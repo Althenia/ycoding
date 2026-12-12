@@ -72,6 +72,10 @@ fn speed_of(model: &Value) -> Option<(&str, usize)> {
     ))
 }
 
+pub(crate) fn speed_tier(model: &Value) -> Option<&'static str> {
+    speed_of(model).map(|(_, tier)| SPEEDS[tier].0)
+}
+
 pub(crate) fn speed_family(model: &Value) -> Option<(&str, &str)> {
     Some((
         field(model, "providerID")?,

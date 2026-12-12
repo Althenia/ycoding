@@ -55,7 +55,7 @@ import { DecisionGrades, DecisionProvenance } from "./decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailWaiting } from "../guardrail-wait"
 import { LinkifiedText, Markdown, MarkdownClipboard, MarkdownLinkContext } from "./markdown"
-import type { ResolvedFileReference } from "./transcript-links"
+import { matchesCapturedFile, previewImageMime, type ResolvedFileReference } from "./transcript-links"
 import { copyText as copyToClipboard } from "./clipboard"
 import { DotTrail } from "./dot-trail"
 import { SharedCompactionDivider, SharedDeliveryStatus, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
@@ -550,9 +550,29 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
     ?? remote.state().sessions.find((session) => session.id === remote.state().activeSessionID)?.directory
   const [overlayAnchor, setOverlayAnchor] = createSignal<{ readonly x: number; readonly y: number }>()
   const [linkNotice, setLinkNotice] = createSignal<string>()
+  const [localFileRequest, setLocalFileRequest] = createSignal<ResolvedFileReference>()
+  const [htmlOpenRequest, setHtmlOpenRequest] = createSignal<ResolvedFileReference>()
+  const [htmlOpening, setHtmlOpening] = createSignal(false)
+  const [filePreview, setFilePreview] = createSignal<{ readonly name: string; readonly filename: string; readonly url?: string; readonly text?: string; readonly binary?: boolean; readonly html?: boolean }>()
+  let fileController: AbortController | undefined
+  let filePicker: HTMLInputElement | undefined
+  let previewURL: string | undefined
+  let htmlSequence = 0
   let linkNoticeTimer: ReturnType<typeof setTimeout> | undefined
   let pointerOrigin: { readonly x: number; readonly y: number } | undefined
-  onCleanup(() => clearTimeout(linkNoticeTimer))
+  const clearFilePreview = () => {
+    htmlSequence++
+    fileController?.abort()
+    if (previewURL) URL.revokeObjectURL(previewURL)
+    previewURL = undefined
+    setLocalFileRequest(undefined)
+    setHtmlOpenRequest(undefined)
+    setHtmlOpening(false)
+    setFilePreview(undefined)
+  }
+  onCleanup(() => { clearTimeout(linkNoticeTimer); clearFilePreview() })
+  const fileScope = createMemo(() => `${remote.state().activeDeviceID ?? ""}:${remote.state().activeSessionID ?? ""}`)
+  createEffect(() => { fileScope(); clearFilePreview() })
 
   const showLinkNotice = (text: string) => {
     setLinkNotice(text)
@@ -565,15 +585,90 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
     return copyToClipboard(text)
   }
 
+  const presentFile = (data: Uint8Array, name: string, filename: string) => {
+    const mime = previewImageMime(data)
+    const html = /\.html?$/i.test(filename)
+    if (mime) {
+      previewURL = URL.createObjectURL(new Blob([Uint8Array.from(data)], { type: mime }))
+      setFilePreview({ name, filename, url: previewURL })
+    } else if (!html && !data.includes(0)) {
+      setFilePreview({ name, filename, text: new TextDecoder().decode(data) })
+    } else {
+      previewURL = URL.createObjectURL(new Blob([Uint8Array.from(data)], { type: "application/octet-stream" }))
+      setFilePreview({ name, filename, url: previewURL, binary: true, html })
+    }
+    setLocalFileRequest(undefined)
+    setLinkNotice(undefined)
+  }
+
   const handleOpenFile = (reference: ResolvedFileReference) => {
+    if (/\.html?$/i.test(reference.path)) {
+      clearFilePreview()
+      setLinkNotice(undefined)
+      setHtmlOpenRequest(reference)
+      return
+    }
     const changed = selectedView()?.capturedChanges?.some((file) =>
-      file.path === reference.path || file.path === reference.resolvedPath || reference.resolvedPath.endsWith(`/${file.path}`))
+      matchesCapturedFile(reference, file.path, sessionDirectory()))
     if (changed) {
       window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" }))
       showLinkNotice(`Opened ${reference.display} in Changes`)
       return
     }
-    showLinkNotice(`Cannot open ${reference.display}: the browser has no file access on the machine running this Session`)
+    const { activeDeviceID, activeSessionID } = remote.state()
+    if (!activeDeviceID || !activeSessionID) {
+      showLinkNotice(`Cannot open ${reference.display}: Session unavailable`)
+      return
+    }
+    clearFilePreview()
+    const controller = new AbortController()
+    fileController = controller
+    showLinkNotice(`Loading ${reference.display}`)
+    void remote.store.loadSessionFile({ deviceID: activeDeviceID, sessionID: activeSessionID, path: reference.resolvedPath }, controller.signal).then((data) => {
+      if (controller.signal.aborted) return
+      presentFile(data, reference.display, reference.path.split(/[\\/]/).at(-1) ?? "file")
+    }, (error: unknown) => {
+      if (!controller.signal.aborted) {
+        showLinkNotice(`Cannot open ${reference.display}: ${error instanceof Error ? error.message : "file unavailable"}`)
+        setLocalFileRequest(reference)
+      }
+    })
+  }
+
+  const openHtmlOnSessionMachine = () => {
+    const reference = htmlOpenRequest()
+    const { activeDeviceID, activeSessionID } = remote.state()
+    if (!reference || !activeDeviceID || !activeSessionID || htmlOpening()) return
+    const sequence = ++htmlSequence
+    setHtmlOpening(true)
+    void remote.store.openSessionHtml({ deviceID: activeDeviceID, sessionID: activeSessionID, path: reference.resolvedPath }).then(() => {
+      if (htmlSequence !== sequence) return
+      setHtmlOpening(false)
+      setHtmlOpenRequest(undefined)
+      showLinkNotice("The Session machine started its file opener; the application may open on that machine")
+    }, (error: unknown) => {
+      if (htmlSequence !== sequence) return
+      setHtmlOpening(false)
+      showLinkNotice(`Could not open HTML on the Session machine: ${error instanceof Error ? error.message : "unknown error"}`)
+    })
+  }
+
+  const selectLocalFile = (event: Event) => {
+    const input = event.currentTarget
+    if (!(input instanceof HTMLInputElement)) return
+    const file = input.files?.[0]
+    input.value = ""
+    const reference = localFileRequest()
+    if (!file || !reference) return
+    if (file.size > 4 * 1024 * 1024) {
+      showLinkNotice("The selected file exceeds 4 MiB")
+      return
+    }
+    const controller = fileController
+    void file.arrayBuffer().then((buffer) => {
+      if (controller?.signal.aborted || localFileRequest() !== reference) return
+      presentFile(new Uint8Array(buffer), `Selected on this device: ${file.name}`, file.name)
+    }, () => showLinkNotice("Could not read the selected file"))
   }
 
   const fileChanges = () => selectedView()?.capturedChanges?.filter((group) => group.placementMessageID === props.message().id) ?? []
@@ -676,6 +771,15 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
 
       </>} unavailable={oversized()?.state === "error" ? "Content too large or unavailable" : oversized()?.state === "pending" ? "Waiting for content" : "Loading content"} onRetry={oversized()?.state === "error" ? () => void remote.store.loadOversizedMessage(props.message().id) : undefined} peerLabel={peer()} peerText={systemText(props.message())} compaction={<CompactionDivider message={props.message} />} recall={<Show when={recallOf(props.message())}>{(entry) => <RecallEntryView entry={entry()} />}</Show>} lifecycle={<Show when={lifecycleOf(props.message())}>{(entry) => <LifecycleEntryView entry={entry()} />}</Show>} />
       <Show when={linkNotice()}>{(text) => <p class="transcript-link-toast" role="status" aria-live="polite">{text()}</p>}</Show>
+      <Show when={htmlOpenRequest()}>{(reference) => <div class="transcript-file-preview" role="status"><span>Open {reference().display} with the default application on the Session machine. It may be a different machine. Interactive content can access the network and local resources under that application's permissions.</span><button type="button" class="button button--ghost" disabled={htmlOpening()} onClick={openHtmlOnSessionMachine}>Open on Session machine</button><button type="button" class="button button--ghost" disabled={htmlOpening()} onClick={clearFilePreview}>Cancel</button></div>}</Show>
+      <Show when={localFileRequest()}><div class="transcript-file-preview" role="status"><span>The Session file could not be read. You can choose a file on this browser device; it may be a different machine.</span><button type="button" class="button button--ghost" onClick={() => filePicker?.click()}>Choose file on this device</button><input ref={filePicker} type="file" class="visually-hidden" tabindex="-1" onChange={selectLocalFile} /></div></Show>
+      <Show when={filePreview()}>{(preview) => <section class="transcript-file-preview" aria-label={`File ${preview().name}`}>
+        <header><span>{preview().name}</span><button type="button" class="button button--ghost" onClick={clearFilePreview}>Close</button></header>
+        <Show when={preview().text !== undefined}><pre tabindex="0">{preview().text}</pre></Show>
+        <Show when={preview().url && !preview().binary}><img src={preview().url} alt={preview().name} /></Show>
+        <Show when={preview().html}><p>Interactive HTML is not rendered here. Download it to open it with a trusted viewer; its companion files are not included.</p></Show>
+        <Show when={preview().binary}><a href={preview().url} download={preview().filename}>Download file</a></Show>
+      </section>}</Show>
       <Show when={overlayAnchor()}>{(anchor) => (
         <MessageActionOverlay
           anchor={anchor()}

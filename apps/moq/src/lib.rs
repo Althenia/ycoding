@@ -377,13 +377,18 @@ impl TrackPublisher {
     }
 
     pub async fn send_wait(&self, frame: impl Into<Bytes>) -> bool {
+        self.queue_wait(session::PublishCmd::Frame(frame.into()))
+            .await
+    }
+
+    async fn queue_wait(&self, command: session::PublishCmd) -> bool {
         if self.is_closed() {
             return false;
         }
         let Some(cmds) = &self.cmds else {
             return false;
         };
-        let command = match cmds.try_send(session::PublishCmd::Frame(frame.into())) {
+        let command = match cmds.try_send(command) {
             Ok(()) => return true,
             Err(async_channel::TrySendError::Closed(_)) => return false,
             Err(async_channel::TrySendError::Full(command)) => command,
@@ -437,6 +442,21 @@ impl TrackPublisher {
                 let _ = abort.send((code, reason.into()));
             }
             self.cmds = None;
+        }
+    }
+
+    pub async fn end_after_queued(mut self, code: PublishDoneCode, reason: &str) {
+        if self
+            .queue_wait(session::PublishCmd::End {
+                code,
+                reason: reason.into(),
+            })
+            .await
+        {
+            self.cmds = None;
+            self.abort_end = None;
+        } else {
+            self.end(code, reason);
         }
     }
 

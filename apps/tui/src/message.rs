@@ -7273,6 +7273,21 @@ width boundary|t14
         assert!(lines.iter().any(|line| line.text.contains(text)));
     }
 
+    #[test]
+    fn failed_provider_answer_renders_its_cause_and_partial_text() {
+        let cause = "The provider did not confirm that the answer was complete.";
+        let partial = "The first finding is";
+        let app = app(json!([
+            {"id": "msg_user_1", "type": "user", "text": "Show the findings", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [{"type": "text", "text": partial}],
+                "error": {"type": "provider.invalid-output", "message": cause}, "finish": "error", "time": {"created": 2, "completed": 3}},
+        ]));
+        let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+        assert!(frame.lines.iter().any(|line| line.text.contains(partial)));
+        assert!(frame.lines.iter().any(|line| line.text.contains(cause)));
+    }
+
     fn notices() -> Value {
         json!([
             {"id": "msg_user_1", "type": "user", "text": "Show notices", "time": {"created": 1, "consumed": 2}},

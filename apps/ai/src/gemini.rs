@@ -325,6 +325,7 @@ struct Parser {
     reasoning: bool,
     reasoning_signature: Option<LosslessString>,
     next_tool_call: usize,
+    tool_calls: Vec<ToolCall>,
     usage: Option<Usage>,
     finish_reason: Option<LosslessString>,
     terminal: bool,
@@ -425,7 +426,7 @@ impl StreamParser for Parser {
                 if let Some(call) = get(part, "functionCall") {
                     self.end_reasoning(&mut events);
                     self.start(&mut events);
-                    events.push(Event::ToolCall(ToolCall {
+                    self.tool_calls.push(ToolCall {
                         id: format!("tool_{}", self.next_tool_call).into(),
                         name: get(call, "name")
                             .and_then(json::string)
@@ -434,7 +435,7 @@ impl StreamParser for Parser {
                         input: get(call, "args").cloned().unwrap_or(JsonValue::Null),
                         provider_executed: None,
                         provider_metadata: signature.and_then(google_metadata),
-                    }));
+                    });
                     self.next_tool_call += 1;
                 }
             }
@@ -460,7 +461,6 @@ impl StreamParser for Parser {
             .finish_reason
             .as_ref()
             .is_none_or(LosslessString::is_empty)
-            && self.usage.is_none()
         {
             return Err(Error::missing_terminal());
         }
@@ -494,6 +494,11 @@ impl StreamParser for Parser {
             Some("MALFORMED_FUNCTION_CALL") => FinishReason::Error,
             _ => FinishReason::Unknown,
         };
+        if reason == FinishReason::ToolCalls {
+            events.extend(self.tool_calls.drain(..).map(Event::ToolCall));
+        } else {
+            self.tool_calls.clear();
+        }
         let finish = Finish {
             reason,
             usage: self.usage.clone(),

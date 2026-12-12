@@ -243,7 +243,11 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   let jumpSlot: HTMLDivElement | undefined
   const anchors = new Map<string, TranscriptPosition>()
   const [pendingAnchor, setPendingAnchor] = createSignal<{ readonly sessionID: string; readonly position: TranscriptPosition }>()
-  let lastScroll = { top: 0, distance: 0 }
+  let lastPosition: TranscriptPosition | undefined
+  const rememberReader = (sessionID: string) => {
+    if (lastPosition === undefined) anchors.delete(sessionID)
+    else anchors.set(sessionID, lastPosition)
+  }
   const scrollTo = (top: number) => {
     if (!scrollHost) return
     scrollHost.scrollTop = top
@@ -255,11 +259,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const sessionID = state().activeSessionID
     if (route === previousScrollContext.route && sessionID === previousScrollContext.sessionID) return
     const routeChanged = previousScrollContext.route !== route
+    if (routeChanged && previousScrollContext.route === "/remote/session" && previousScrollContext.sessionID !== undefined) rememberReader(previousScrollContext.sessionID)
     previousScrollContext = { route, sessionID }
     setPendingAnchor(undefined)
     if (routeChanged && route !== "/remote/session" && scrollHost) queueMicrotask(() => { if (view() === route) scrollTo(0) })
-    if (routeChanged || route !== "/remote/session" || sessionID === undefined || !anchors.has(sessionID)) return
-    setPendingAnchor({ sessionID, position: anchors.get(sessionID)! })
+    if (route !== "/remote/session" || sessionID === undefined) return
+    const position = anchors.get(sessionID)
+    if (position !== undefined) setPendingAnchor({ sessionID, position })
   })
   const officeShown = () => view() === "/remote/session" && ownsSessionDevice() && !phoneLayout() && office.presentation() === "office"
   const activeSession = () => state().selectedSessionInfo ?? state().sessions.find((session) => session.id === state().activeSessionID)
@@ -330,14 +336,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   let focusAfterSelection: string | undefined
   const openSession = (sessionID: string) => {
     const current = state().activeSessionID
-    if (current !== undefined && !conversationHidden() && state().history !== undefined) {
-      if (lastScroll.distance <= 1) anchors.delete(current)
-      else {
-        const bounds = scrollHost?.getBoundingClientRect()
-        const row = bounds ? [...scrollHost!.querySelectorAll<HTMLElement>("[data-message-id]")].find((row) => row.getBoundingClientRect().top >= bounds.top && row.getBoundingClientRect().top < bounds.bottom) : undefined
-        anchors.set(current, { top: lastScroll.top, ...(row && bounds ? { key: row.dataset.messageId, offset: row.getBoundingClientRect().top - bounds.top } : {}) })
-      }
-    }
+    if (current !== undefined && !conversationHidden() && state().history !== undefined) rememberReader(current)
     focusAfterSelection = view() !== "/remote/session" ? sessionID : undefined
     closeNav()
     void navigate({ to: "/remote/session", search: sessionSearch(sessionID, state().activeDeviceID), replace: newSessionOpen() })
@@ -684,7 +683,18 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
               <InteractionControl view={interaction()} inlinePreview={!interactionDocked()} onReveal={revealInteraction} onStop={remote.store.stopInteraction} onResume={remote.store.resumeInteraction} onRefresh={remote.store.refreshInteraction} />
             }</Show>
             <div class="workspace__scroll" ref={scrollHost} onScroll={() => {
-              if (scrollHost) lastScroll = { top: scrollHost.scrollTop, distance: scrollHost.scrollHeight - scrollHost.clientHeight - scrollHost.scrollTop }
+              if (!scrollHost || conversationHidden()) return
+              const top = scrollHost.scrollTop
+              if (scrollHost.scrollHeight - scrollHost.clientHeight - top <= 1) {
+                lastPosition = undefined
+                return
+              }
+              const bounds = scrollHost.getBoundingClientRect()
+              const row = [...scrollHost.querySelectorAll<HTMLElement>(".transcript [data-message-id]")].find((candidate) => {
+                const y = candidate.getBoundingClientRect().top
+                return y >= bounds.top && y < bounds.bottom
+              })
+              lastPosition = { top, ...(row ? { key: row.dataset.messageId, offset: row.getBoundingClientRect().top - bounds.top } : {}) }
             }}>
               <Notices />
               <Show when={state().activeSessionID === undefined && !selected() && state().sessions.length === 0 &&

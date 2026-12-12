@@ -9,11 +9,50 @@ const removedNoteTest = /v0\.(?:11|12)\..*(?:published notes|with its notes|Bun 
 const test = (name: string, body: () => void | Promise<unknown>) => removedNoteTest.test(name) ? bunTest.skip(name, body) : bunTest(name, body)
 
 describe("release entries", () => {
-  test("lists v0.16.4 first and matches its release notes", async () => {
+  test("lists v0.16.8 first and matches its release notes", async () => {
     const entry = RELEASES[0]
-    expect(entry).toMatchObject({ version: "0.16.4", date: "2026-12-10", title: "Session continuity, model speed controls, and unified data directories", tags: ["Changed", "Fixed"] })
-    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.4.md", import.meta.url)).text()
-    expect(notes).toStartWith("# YCoding v0.16.4\n")
+    expect(entry).toMatchObject({ version: "0.16.8", date: "2026-12-11", title: "Automatic prompt suggestions, ChatGPT connectors, and safer recovery", tags: ["Added", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.8.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.16.8\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.16.8")?.version).toBe("0.16.7")
+  })
+
+  test("retains v0.16.7 and matches its release notes", async () => {
+    const entry = byVersion("0.16.7")
+    expect(entry).toMatchObject({ version: "0.16.7", date: "2026-12-11", title: "Answers Auto, terminal updates, and Dot readiness", tags: ["Changed", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.7.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.16.7\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.16.7")?.version).toBe("0.16.6")
+  })
+
+  test("retains v0.16.6 and matches its release notes", async () => {
+    const entry = byVersion("0.16.6")
+    expect(entry).toMatchObject({ version: "0.16.6", date: "2026-12-10", title: "Session file previews and more resilient Session reads", tags: ["Added", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.6.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.16.6\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.16.6")?.version).toBe("0.16.5")
+  })
+
+  test("retains v0.16.5 and matches its release notes", async () => {
+    const entry = byVersion("0.16.5")
+    expect(entry).toMatchObject({ version: "0.16.5", date: "2026-12-10", title: "Foreground shells, model speed icons, and recovery hardening", tags: ["Added", "Changed", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.5.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.16.5\n")
     const changes = notes.split(/^## /m).flatMap((section) => {
       const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
       return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
@@ -2150,7 +2189,11 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 85)).toEqual([
+    expect(versions.slice(0, 89)).toEqual([
+      "0.16.8",
+      "0.16.7",
+      "0.16.6",
+      "0.16.5",
       "0.16.4",
       "0.16.3",
       "0.16.2",

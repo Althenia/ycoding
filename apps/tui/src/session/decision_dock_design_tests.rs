@@ -697,6 +697,8 @@ fn decision_panel_tokens_match_tui_design_md() {
         ("warning", crate::chrome::WARNING),
         ("error", crate::chrome::ERROR),
         ("info", crate::chrome::INFO),
+        ("speed-fast", crate::chrome::FAST),
+        ("speed-ultrafast", crate::chrome::ULTRAFAST),
     ] {
         assert_eq!(
             actual,

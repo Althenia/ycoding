@@ -2443,6 +2443,15 @@ async fn run(
                                     view.companion_activity_dirty = true;
                                 }
                             }
+                            connection::Event::SessionEnded(session_id) => {
+                                lock(&view.live_overlay).clear_session(session_id);
+                                if view.selected.as_ref() == Some(session_id) {
+                                    update(&snapshot, |state| {
+                                        state.notice =
+                                            Some("The Session event track ended.".into());
+                                    });
+                                }
+                            }
                             connection::Event::SessionResync(session_id) => {
                                 lock(&view.live_overlay).clear_session(session_id);
                                 let selected_matches =
@@ -2500,7 +2509,8 @@ async fn run(
                                         None
                                     }
                                     connection::Event::IndexResync
-                                    | connection::Event::SessionResync(_) => unreachable!(),
+                                    | connection::Event::SessionResync(_)
+                                    | connection::Event::SessionEnded(_) => unreachable!(),
                                 };
                                 if let Some(ref event_value) = value {
                                     let overlay_changed = lock(&view.live_overlay)
@@ -3656,18 +3666,34 @@ async fn run(
         let Some(revision) = workspace.revision() else {
             continue;
         };
+        let mut reads = pending_reads;
+        if view.selected.as_deref().is_some_and(|id| {
+            workspace
+                .lease(Some(revision), false)
+                .is_ok_and(|lease| lease.client.session_coverage(id).is_none())
+        }) {
+            reads.chat = false;
+            reads.transcript = false;
+            reads.transcript_history = false;
+        }
         if view.refresh.is_none()
-            && (pending_reads.transcript
-                || pending_reads.rail
-                || pending_reads.chat
-                || pending_reads.page
-                || pending_reads.directories
-                || pending_reads.transcript_history)
+            && (reads.transcript
+                || reads.rail
+                || reads.chat
+                || reads.page
+                || reads.directories
+                || reads.transcript_history)
         {
+            pending_reads.transcript &= !reads.transcript;
+            pending_reads.chat &= !reads.chat;
+            pending_reads.transcript_history &= !reads.transcript_history;
+            pending_reads.rail = false;
+            pending_reads.page = false;
+            pending_reads.directories = false;
             read_id = read_id.wrapping_add(1);
             let request = Refresh {
                 revision,
-                reads: std::mem::take(&mut pending_reads),
+                reads,
                 selected: view.selected.clone(),
                 search: view.search.clone(),
                 cursor: cursor.take(),
@@ -5161,6 +5187,15 @@ async fn refresh_with_overlay(
     recent_models_path: Option<&std::path::Path>,
     live_overlay: Arc<Mutex<crate::live_overlay::TranscriptOverlay>>,
 ) {
+    let session_coverage = request.selected.as_deref().and_then(|id| {
+        let lease = workspace.lease(Some(request.revision), false).ok()?;
+        Some((lease.client.session_coverage(id)?, lease.client))
+    });
+    let covered = |id: &str| {
+        session_coverage
+            .as_ref()
+            .is_some_and(|(serial, client)| client.session_coverage(id) == Some(*serial))
+    };
     let append = request.cursor.is_some();
     let previous = if append {
         match &lock(&snapshot).sessions {
@@ -5267,7 +5302,7 @@ async fn refresh_with_overlay(
         let Some(id) = request
             .selected
             .as_deref()
-            .filter(|_| request.reads.chat || request.reads.transcript)
+            .filter(|id| (request.reads.chat || request.reads.transcript) && covered(id))
         else {
             return;
         };
@@ -5319,11 +5354,12 @@ async fn refresh_with_overlay(
         );
         let mut changed_recent = None;
         publish(&workspace, &snapshot, request.revision, |state| {
-            if state
-                .chat
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id != id)
+            if !covered(id)
+                || state
+                    .chat
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id != id)
             {
                 return;
             }
@@ -5447,8 +5483,9 @@ async fn refresh_with_overlay(
         }
     };
     let captured_origins = async {
-        let Some(id) = request.selected.as_deref().filter(|_| {
-            request.page == ui::Page::Chat
+        let Some(id) = request.selected.as_deref().filter(|id| {
+            covered(id)
+                && request.page == ui::Page::Chat
                 && (request.reads.chat || request.reads.transcript_history)
         }) else {
             return;
@@ -5464,7 +5501,8 @@ async fn refresh_with_overlay(
         )
         .await;
         publish(&workspace, &snapshot, request.revision, |state| {
-            if state.page == ui::Page::Chat
+            if covered(id)
+                && state.page == ui::Page::Chat
                 && state.connection.generation == owner.generation
                 && state.chat.selected_session.as_ref() == Some(&owner.session)
             {
@@ -5477,11 +5515,9 @@ async fn refresh_with_overlay(
         });
     };
     let transcript_history = async {
-        let Some(id) = request
-            .selected
-            .as_deref()
-            .filter(|_| request.reads.transcript_history && request.page == ui::Page::Chat)
-        else {
+        let Some(id) = request.selected.as_deref().filter(|id| {
+            request.reads.transcript_history && request.page == ui::Page::Chat && covered(id)
+        }) else {
             return;
         };
         let generation = lock(&snapshot).connection.generation;
@@ -5504,7 +5540,8 @@ async fn refresh_with_overlay(
         });
         let result = workspace.transcript_history(request.revision, id).await;
         publish(&workspace, &snapshot, request.revision, |state| {
-            if state.connection.generation == generation
+            if covered(id)
+                && state.connection.generation == generation
                 && state.page == ui::Page::Chat
                 && let Some(history) = &mut state.chat.transcript_history
                 && history.session_id == id

@@ -17,8 +17,8 @@ use ycoding_schema::{
 
 const SIDECAR_TIMEOUT: Duration = Duration::from_millis(500);
 const SIDECAR_BYTE_LIMIT: usize = 2048;
-const CONFIDENCE_ESCALATION_THRESHOLD: f64 = 0.8;
-const GRADE_MARGIN_THRESHOLD: f64 = 0.15;
+const CONFIDENCE_ESCALATION_THRESHOLD: f64 = 0.6;
+const GRADE_MARGIN_THRESHOLD: f64 = 0.1;
 
 thread_local! {
     static DECISION_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -430,12 +430,21 @@ pub trait EngineBackend: Send + Sync {
     }
 }
 
-struct ServiceEngineBackend(Arc<Service>);
+struct ServiceEngineBackend {
+    service: Arc<Service>,
+    progression: bool,
+}
 
 impl EngineBackend for ServiceEngineBackend {
     fn evaluate(&self, call: BackendCall) -> BackendFuture {
-        let service = self.0.clone();
+        let service = self.service.clone();
+        let progression = self.progression;
         Box::pin(async move {
+            let input = if progression {
+                redact_value(&call.input)
+            } else {
+                call.input
+            };
             let EvalResult {
                 output,
                 model,
@@ -444,7 +453,7 @@ impl EngineBackend for ServiceEngineBackend {
                 validation_failures,
             } = service
                 .evaluate_with_options(
-                    &call.input,
+                    &input,
                     Invocation {
                         session_id: &call.session_id,
                         input_id: None,
@@ -457,6 +466,7 @@ impl EngineBackend for ServiceEngineBackend {
                         model_override: call.model_override,
                         sidecar: call.sidecar,
                         bypass_cache: call.bypass_cache,
+                        progression,
                     },
                 )
                 .await?;
@@ -475,11 +485,14 @@ impl EngineBackend for ServiceEngineBackend {
         session_id: &session::Id,
         system1: Option<&model::Ref>,
     ) -> Option<model::Ref> {
-        self.0.system2_candidate(session_id, system1)
+        if self.progression {
+            return None;
+        }
+        self.service.system2_candidate(session_id, system1)
     }
 
     fn session_directory(&self, session_id: &session::Id) -> Option<PathBuf> {
-        self.0.session_directory(session_id)
+        self.service.session_directory(session_id)
     }
 }
 
@@ -491,7 +504,19 @@ pub struct DecisionEngine {
 impl DecisionEngine {
     pub fn new(service: Arc<Service>) -> Self {
         Self {
-            backend: Arc::new(ServiceEngineBackend(service)),
+            backend: Arc::new(ServiceEngineBackend {
+                service,
+                progression: false,
+            }),
+        }
+    }
+
+    pub(crate) fn for_progression(service: Arc<Service>) -> Self {
+        Self {
+            backend: Arc::new(ServiceEngineBackend {
+                service,
+                progression: true,
+            }),
         }
     }
 
@@ -796,8 +821,7 @@ fn needs_escalation(answers: &BTreeMap<String, ValidatedAnswer>) -> bool {
                 scores.sort_by(|a, b| b.total_cmp(a));
                 let top = scores.first().copied().unwrap_or(0.0);
                 let second = scores.get(1).copied().unwrap_or(0.0);
-                if top < CONFIDENCE_ESCALATION_THRESHOLD || (top - second) < GRADE_MARGIN_THRESHOLD
-                {
+                if top < CONFIDENCE_ESCALATION_THRESHOLD || !grade_margin_met(top, second) {
                     return true;
                 }
             }
@@ -809,8 +833,7 @@ fn needs_escalation(answers: &BTreeMap<String, ValidatedAnswer>) -> bool {
                 scores.sort_by(|a, b| b.total_cmp(a));
                 let top = scores.first().copied().unwrap_or(0.0);
                 let second = scores.get(1).copied().unwrap_or(0.0);
-                if top < CONFIDENCE_ESCALATION_THRESHOLD || (top - second) < GRADE_MARGIN_THRESHOLD
-                {
+                if top < CONFIDENCE_ESCALATION_THRESHOLD || !grade_margin_met(top, second) {
                     return true;
                 }
             }
@@ -822,6 +845,10 @@ fn needs_escalation(answers: &BTreeMap<String, ValidatedAnswer>) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn grade_margin_met(top: f64, second: f64) -> bool {
+    top + f64::EPSILON >= second + GRADE_MARGIN_THRESHOLD
 }
 
 fn parse_typed_answers(

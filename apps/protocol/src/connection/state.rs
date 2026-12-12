@@ -10,6 +10,10 @@ use std::{cell::RefCell, rc::Rc};
 mod boundary;
 pub use boundary::{Direction, Incoming, Prepared};
 
+const TINY_PONG_HEADROOM: usize = 0;
+const TINY_PING_HEADROOM: usize = 1;
+const TINY_DATA_HEADROOM: usize = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolError {
     Malformed,
@@ -168,6 +172,7 @@ pub struct Connection {
     ready_handed: bool,
     now: u64,
     phase: Phase,
+    close_cause: Option<&'static str>,
     deadline: u64,
     epoch: String,
     source_epoch: String,
@@ -300,7 +305,38 @@ struct Transfer {
     asset_charge: u64,
 }
 
+enum SubscriptionRegistration {
+    Active {
+        direction: Direction,
+        canonical_source_epoch: Option<String>,
+    },
+    Ending,
+}
+
 impl Connection {
+    pub fn is_closed(&self) -> bool {
+        self.phase == Phase::Closed
+    }
+
+    pub fn close_cause(&self) -> Option<&'static str> {
+        self.close_cause
+    }
+
+    pub fn can_fit_normal_result(&self, result: &v5::Result, bytes: u64) -> bool {
+        let payload = match result.outcome.as_ref() {
+            Some(v5::result::Outcome::Success(payload) | v5::result::Outcome::Error(payload)) => {
+                payload.payload.len()
+            }
+            Some(v5::result::Outcome::AssetMetadata(metadata)) => metadata.metadata.payload.len(),
+            None => 0,
+        };
+        bytes > 0
+            && bytes <= self.frame_cap(self.config.local_role)
+            && bytes <= self.send[0].available() + self.send[0].outstanding_bytes()
+            && bytes <= self.config.budgets.normal_queue_bytes
+            && payload as u64 <= limits::INLINE_BODY_BYTES
+    }
+
     pub fn reservation(&self) -> SharedReservation {
         self.reservation.clone()
     }
@@ -870,20 +906,36 @@ impl Connection {
             subscription_id,
             scope,
             now_ms,
-            direction,
-            canonical_source_epoch,
+            SubscriptionRegistration::Active {
+                direction,
+                canonical_source_epoch,
+            },
         );
         if let Err(error) = result {
-            let category = if error == ProtocolError::Unknown {
-                ProtocolError::Malformed
-            } else {
-                error
-            };
-            let decisions = self.close(category);
+            if matches!(error, ProtocolError::Unknown | ProtocolError::Limit) {
+                return Err(error);
+            }
+            let decisions = self.close(error);
             self.notifications.extend(decisions);
-            return Err(category);
+            return Err(error);
         }
         result
+    }
+
+    pub fn accept_subscription_for_end(
+        &mut self,
+        request_id: &str,
+        subscription_id: String,
+        scope: v5::Scope,
+        now_ms: u64,
+    ) -> Result<(), ProtocolError> {
+        self.register_subscription(
+            request_id,
+            subscription_id,
+            scope,
+            now_ms,
+            SubscriptionRegistration::Ending,
+        )
     }
 
     fn register_subscription(
@@ -892,13 +944,19 @@ impl Connection {
         subscription_id: String,
         scope: v5::Scope,
         now_ms: u64,
-        direction: Direction,
-        canonical_source_epoch: Option<String>,
+        registration: SubscriptionRegistration,
     ) -> Result<(), ProtocolError> {
         self.time(now_ms)?;
         if self.phase != Phase::Established {
             return Err(ProtocolError::Closed);
         }
+        let (direction, canonical_source_epoch, ending_only) = match registration {
+            SubscriptionRegistration::Active {
+                direction,
+                canonical_source_epoch,
+            } => (direction, canonical_source_epoch, false),
+            SubscriptionRegistration::Ending => (Direction::Send, None, true),
+        };
         let key = if direction == Direction::Receive {
             request_id.to_owned()
         } else {
@@ -966,7 +1024,7 @@ impl Connection {
             self.awaiting_subscription.remove(&key);
             return Ok(());
         }
-        if subscriptions.len() >= limits::SUBSCRIPTIONS as usize {
+        if !ending_only && subscriptions.len() >= limits::SUBSCRIPTIONS as usize {
             return Err(ProtocolError::Limit);
         }
         self.awaiting_subscription.remove(&key);
@@ -1169,7 +1227,7 @@ impl Connection {
                 self.release(transfer.start.byte_count + transfer.asset_charge)?;
             }
             self.requests.remove(&request_id);
-            let mut decisions = if self.tiny_room() {
+            let mut decisions = if self.tiny_room(TINY_DATA_HEADROOM, limits::TINY_FRAME_BYTES) {
                 match self.enqueue_control(v5::control::Kind::Cancel(v5::Cancel {
                     target: Some(v5::cancel::Target::TransferId(transfer_id.into())),
                 })) {
@@ -1255,6 +1313,9 @@ impl Connection {
         } else {
             self.config.budgets.event_window_bytes
         });
+        if reserve_bytes <= cap && reserve_bytes > self.config.budgets.event_queue_bytes {
+            return Err(ProtocolError::UnsupportedVariant);
+        }
         let ready_at = self.now.saturating_add(match metadata.priority {
             v5::PriorityMode::Interactive => self.config.budgets.interactive_coalesce_ms,
             v5::PriorityMode::Background => self.config.budgets.background_coalesce_ms,
@@ -1444,6 +1505,7 @@ impl Connection {
             ready_handed: false,
             now: now_ms,
             phase: Phase::Initial,
+            close_cause: None,
             epoch: String::new(),
             source_epoch: String::new(),
             send: windows.map(Ledger::new),
@@ -1640,7 +1702,9 @@ impl Connection {
         let track_id = self.incoming_track_id(body);
         let ordinal = frame.delivery_ordinal.ok_or(ProtocolError::Malformed)?;
         self.admit_received_for(track_id.as_deref(), class, ordinal, encoded_bytes)?;
-        if let Some(receipt) = frame.tiny_consumed_through {
+        if let Some(receipt) = frame.tiny_consumed_through
+            && (!self.config.tracks || receipt >= self.send[3].consumed_through())
+        {
             let released = self.send[3]
                 .receipt(receipt)
                 .map_err(|_| ProtocolError::Malformed)?;
@@ -1694,7 +1758,7 @@ impl Connection {
         let mut include = |value: u64| {
             deadline = Some(deadline.map_or(value, |current| current.min(value)));
         };
-        for ledger in &self.send {
+        for ledger in &self.send[..3] {
             if let Some(handed) = ledger.oldest_handoff()
                 && let Some(due) = handed.checked_add(self.config.budgets.delivery_timeout_ms)
             {
@@ -1722,10 +1786,19 @@ impl Connection {
                 }
             }
         }
-        if matches!(self.phase, Phase::Established | Phase::Confirm) && self.tiny_room() {
-            if self.pending_pong.is_some() {
+        if matches!(self.phase, Phase::Established | Phase::Confirm) {
+            if self.pending_pong.is_some()
+                && self.tiny_room(TINY_PONG_HEADROOM, limits::TINY_FRAME_BYTES)
+            {
                 include(self.now);
             }
+            if let Some(due) = self.pong_deadline().or_else(|| self.ping_due()) {
+                include(due.max(self.now));
+            }
+        }
+        if matches!(self.phase, Phase::Established | Phase::Confirm)
+            && self.tiny_room(TINY_DATA_HEADROOM, limits::TINY_FRAME_BYTES)
+        {
             let (deferred, paced) = self.credit_deferred();
             for receive in self.receive[..3].iter().chain(
                 self.track_receive
@@ -1750,13 +1823,6 @@ impl Connection {
                     }
                 }
             }
-            if self.phase == Phase::Established
-                && !self.ping_pending()
-                && let Some(last) = self.last_ping
-                && let Some(due) = last.checked_add(self.config.budgets.ping_interval_ms)
-            {
-                include(due.max(self.now));
-            }
         }
         for queued in &self.queues[1] {
             if queued.ready_at > self.now {
@@ -1780,9 +1846,13 @@ impl Connection {
         if !matches!(self.phase, Phase::Established | Phase::Confirm) {
             return Ok(Vec::new());
         }
+        if self.pong_deadline().is_some_and(|due| self.now >= due) {
+            self.close_cause = Some("ping_timeout");
+            return Err(ProtocolError::Limit);
+        }
         let decisions = self.collect_stalled_tracks();
         if let Some(id) = self.pending_pong
-            && self.tiny_room()
+            && self.tiny_room(TINY_PONG_HEADROOM, limits::TINY_FRAME_BYTES)
         {
             self.enqueue_control(v5::control::Kind::Pong(v5::Pong { id }))?;
             self.pending_pong = None;
@@ -1796,7 +1866,9 @@ impl Connection {
                     }))
             {
                 let consumed = receive.consumed;
-                if self.tiny_room() && !self.credit_deferred().0 {
+                if self.tiny_room(TINY_DATA_HEADROOM, limits::TINY_FRAME_BYTES)
+                    && !self.credit_deferred().0
+                {
                     self.enqueue_control(v5::control::Kind::Credit(v5::Credit {
                         ledger: (index + 1) as i32,
                         consumed_through: consumed,
@@ -1832,7 +1904,9 @@ impl Connection {
                 })
                 .collect::<Vec<_>>();
             for (track_id, index, consumed) in ready_tracks {
-                if !self.tiny_room() || self.credit_deferred().0 {
+                if !self.tiny_room(TINY_DATA_HEADROOM, limits::TINY_FRAME_BYTES)
+                    || self.credit_deferred().0
+                {
                     break;
                 }
                 self.enqueue_control(v5::control::Kind::Credit(v5::Credit {
@@ -1851,13 +1925,7 @@ impl Connection {
                 }
             }
         }
-        if self.phase == Phase::Established
-            && self.ping.is_none()
-            && self.last_ping.is_some_and(|last| {
-                self.now.saturating_sub(last) >= self.config.budgets.ping_interval_ms
-            })
-            && self.tiny_room()
-        {
+        if self.ping_due().is_some_and(|due| self.now >= due) {
             self.queue_ping()?;
         }
         Ok(decisions)
@@ -1912,10 +1980,11 @@ impl Connection {
             self.ready_handed = true;
             self.deadline = self.now.saturating_add(limits::HANDSHAKE_TIMEOUT_MS);
         }
-        let consumed_tiny = self.receive[3].consumed;
-        self.receive[3]
-            .bytes
-            .retain(|ordinal, _| *ordinal > consumed_tiny);
+        if let Some(receipt) = frame.tiny_consumed_through {
+            self.receive[3]
+                .bytes
+                .retain(|ordinal, _| *ordinal > receipt);
+        }
         if let Some(v5::frame::Body::Control(v5::Control {
             kind: Some(v5::control::Kind::Credit(credit)),
         })) = &frame.body
@@ -2458,11 +2527,11 @@ impl Connection {
                         Ok(Vec::new())
                     }
                     v5::control::Kind::Ping(ping) => {
-                        if self.peer_ping == Some(ping.id) {
+                        if self.peer_ping.is_some_and(|last| ping.id <= last) {
                             return Ok(Vec::new());
                         }
                         self.peer_ping = Some(ping.id);
-                        if self.tiny_room() {
+                        if self.tiny_room(TINY_PONG_HEADROOM, limits::TINY_FRAME_BYTES) {
                             self.pending_pong = None;
                             self.enqueue_control(v5::control::Kind::Pong(v5::Pong {
                                 id: ping.id,
@@ -3030,11 +3099,11 @@ impl Connection {
         if self.phase != Phase::Established && self.now >= self.deadline {
             return Err(ProtocolError::Incompatible);
         }
-        if self
-            .send
+        if self.send[..3]
             .iter()
             .any(|ledger| ledger.expired(self.now, self.config.budgets.delivery_timeout_ms))
         {
+            self.close_cause = Some("delivery_timeout");
             return Err(ProtocolError::Limit);
         }
         Ok(())
@@ -3325,7 +3394,12 @@ impl Connection {
         }
     }
 
-    fn tiny_room(&self) -> bool {
+    fn tiny_room(&self, headroom: usize, bytes: u64) -> bool {
+        let count_limit = self.config.budgets.tiny_queue_count;
+        let byte_limit = self.config.budgets.tiny_queue_bytes;
+        let reserved = (headroom as u64)
+            .min((byte_limit / limits::TINY_FRAME_BYTES).saturating_sub(1))
+            * limits::TINY_FRAME_BYTES;
         self.queues[3].len()
             + usize::from(
                 self.prepared
@@ -3333,9 +3407,9 @@ impl Connection {
                     .is_some_and(|record| record.class == 3),
             )
             + self.send[3].outstanding_count()
-            < self.config.budgets.tiny_queue_count
-            && self.queued_bytes[3] + self.send[3].outstanding_bytes() + limits::TINY_FRAME_BYTES
-                <= self.config.budgets.tiny_queue_bytes
+            < count_limit - headroom.min(count_limit.saturating_sub(1))
+            && self.queued_bytes[3] + self.send[3].outstanding_bytes() + bytes
+                <= byte_limit - reserved
     }
 
     fn queued_event_count(&self) -> usize {
@@ -3373,6 +3447,39 @@ impl Connection {
                     }))
                 )
             })
+    }
+
+    fn pong_deadline(&self) -> Option<u64> {
+        self.ping?;
+        Some(
+            self.last_ping?
+                .saturating_add(self.config.budgets.delivery_timeout_ms),
+        )
+    }
+
+    fn ping_due(&self) -> Option<u64> {
+        if self.phase != Phase::Established
+            || self.ping_pending()
+            || !self.tiny_room(TINY_PING_HEADROOM, limits::TINY_FRAME_BYTES)
+        {
+            return None;
+        }
+        let count = self.send[3].outstanding_count();
+        let threshold = (self.config.budgets.tiny_queue_count / 2).max(2);
+        if self.queues[3].is_empty()
+            && self
+                .prepared
+                .as_ref()
+                .is_none_or(|record| record.class != 3)
+            && (self.receive[3].bytes.len() >= threshold
+                || count >= threshold
+                || count >= 2
+                    && self.send[3].outstanding_bytes() >= self.config.budgets.tiny_queue_bytes / 2)
+        {
+            return Some(self.now);
+        }
+        self.last_ping
+            .map(|last| last.saturating_add(self.config.budgets.ping_interval_ms))
     }
 
     fn queue_ping(&mut self) -> Result<(), ProtocolError> {
@@ -3436,12 +3543,19 @@ impl Connection {
         {
             return Err(ProtocolError::Limit);
         }
-        if class == 3
-            && (!self.tiny_room()
-                || self.queued_bytes[3] + self.send[3].outstanding_bytes() + bytes
-                    > self.config.budgets.tiny_queue_bytes)
-        {
-            return Err(ProtocolError::Limit);
+        if class == 3 {
+            let headroom = match &frame.body {
+                Some(v5::frame::Body::Control(v5::Control {
+                    kind: Some(v5::control::Kind::Pong(_)),
+                })) => TINY_PONG_HEADROOM,
+                Some(v5::frame::Body::Control(v5::Control {
+                    kind: Some(v5::control::Kind::Ping(_)),
+                })) => TINY_PING_HEADROOM,
+                _ => TINY_DATA_HEADROOM,
+            };
+            if !self.tiny_room(headroom, bytes) {
+                return Err(ProtocolError::Limit);
+            }
         }
         if class == 1
             && self.queued_event_count()

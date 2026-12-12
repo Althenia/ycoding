@@ -39,6 +39,7 @@ import {
 import {
   MOQ_PUBLISH_DONE_GOING_AWAY,
   MOQ_PUBLISH_DONE_INTERNAL_ERROR,
+  MOQ_PUBLISH_DONE_TRACK_ENDED,
   MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
   MOQ_REQUEST_ERROR_UNAUTHORIZED,
   MOQ_RESET_DELIVERY_TIMEOUT,
@@ -605,6 +606,47 @@ test("agent PUBLISH_DONE faults only the affected track while a sibling session 
   })
 })
 
+test("clean durable FIN and completion preserve the published tail and leave a sibling delivering", async () => {
+  await withDevice(async (d) => {
+    const agent = d.peer("agent", "device", operations, "tracks")
+    const browser = d.peer("client", "browser", operations, "tracks")
+    await agent.open(60_000)
+    await browser.open(60_000)
+    const finite = "session/ses_finite/live"
+    const live = "session/ses_live/live"
+    const browserFinite = await browser.subscribeTrack(finite)
+    await browser.subscribeTrack(live)
+    await agent.exchange()
+    const upstream = (track: string) => {
+      const event = agent.trackEvents.find((item) => item.type === "subscribe" && item.track === track)
+      if (event?.type !== "subscribe") throw new Error("Missing upstream subscription")
+      return event.requestID
+    }
+    const finiteID = upstream(finite)
+    const liveID = upstream(live)
+    await agent.acceptTrack(finiteID)
+    await agent.acceptTrack(liveID)
+    await browser.exchange()
+
+    const tail = sampleEventFrame("ses_finite", "sub_finite", "epoch", "evt_tail", 1n)
+    await agent.sendOnTrack(finiteID, tail)
+    await agent.finishSubgroup(finiteID, 0)
+    await browser.exchange()
+    expect(browser.trackFrames.filter((item) => item.track === finite).map((item) => item.bytes)).toEqual([tail])
+    expect(browser.trackEvents.filter((item) => item.type === "publishDone")).toEqual([])
+
+    await agent.publishDone(finiteID, MOQ_PUBLISH_DONE_TRACK_ENDED, "complete")
+    const next = sampleEventFrame("ses_live", "sub_live", "epoch", "evt_next", 1n)
+    await agent.sendOnTrack(liveID, next)
+    await browser.exchange()
+    expect(browser.trackEvents).toContainEqual(expect.objectContaining({
+      type: "publishDone", requestID: browserFinite, track: finite, code: MOQ_PUBLISH_DONE_TRACK_ENDED,
+    }))
+    expect(browser.trackFrames.filter((item) => item.track === live).map((item) => item.bytes)).toEqual([next])
+    expect(d.closed).toEqual([])
+  })
+})
+
 test("a legacy agent's new source epoch ends only that Session's shared track and the browser resubscribes on the same connection", async () => {
   await withDevice(async (d) => {
     const agent = d.peer("agent", "device", operations, "legacy")
@@ -1101,6 +1143,35 @@ test("a Frame for an agent whose socket left before its close event settles that
       agent = d.peer("agent", "device", operations, "tracks")
       await agent.open(600_000)
     }
+  })
+})
+
+test("a failed downstream send leaves the agent and sibling browser usable", async () => {
+  await withDevice(async (d) => {
+    const agent = d.peer("agent", "device", operations, "tracks")
+    const failing = d.peer("client", "failing", operations, "tracks")
+    const sibling = d.peer("client", "sibling", operations, "tracks")
+    await agent.open(60_000)
+    await failing.open(60_000)
+    await sibling.open(60_000)
+    failing.socket.send = () => { throw new Error("Transport stopped during send") }
+
+    enqueueStatus(agent, "ses_survivor")
+    await agent.exchange()
+    await sibling.exchange()
+    await d.advance(closeDelayMs)
+    expect(failing.closes).toHaveLength(1)
+    expect(forwardedStatus(sibling)).toContainEqual(["ses_survivor"])
+    expect(agent.closes).toEqual([])
+    expect(sibling.closes).toEqual([])
+
+    const listed = request(sibling, "session.list", machineScope, encodeStrict(session_list_RequestSchema, create(session_list_RequestSchema, { query: {} })))
+    await sibling.exchange()
+    await agent.exchange()
+    const input = take(agent, "dispatch", "session.list")
+    await agent.send(result(input, encodeStrict(session_list_ResultSchema, create(session_list_ResultSchema, { data: { data: { items: [] }, cursor: {} } }))))
+    await sibling.exchange()
+    expect(sibling.decisions).toContainEqual(expect.objectContaining({ type: "settled", requestID: listed, status: "success" }))
   })
 })
 

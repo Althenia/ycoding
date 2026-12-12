@@ -1,4 +1,4 @@
-pub const DESKTOP_VERSION: &str = "26.1023.50603";
+pub const DESKTOP_VERSION: &str = "26.1204.51411";
 pub const ORIGINATOR: &str = "Codex Desktop";
 
 fn platform_name(os: &str) -> &str {

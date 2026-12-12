@@ -347,9 +347,15 @@ fn reasoning_signatures_usage_lifecycle_and_replay() {
         matches!(&response.events[3], Event::ReasoningEnd(block) if block.provider_metadata == Some(value(r#"{"google":{"thoughtSignature":"thought_sig"}}"#)))
     );
     assert!(matches!(&response.events[4], Event::TextStart(_)));
-    assert!(matches!(&response.events[8], Event::TextEnd(_)));
-    assert!(matches!(&response.events[9], Event::StepFinish { .. }));
-    assert!(matches!(&response.events[10], Event::Finish(_)));
+    assert!(matches!(
+        &response.events[7..],
+        [
+            Event::TextEnd(_),
+            Event::ToolCall(_),
+            Event::StepFinish { .. },
+            Event::Finish(_)
+        ]
+    ));
     let mut request = request();
     request.messages.push(response.message);
     let encoded = stringify_json(&Gemini.lower(&request).unwrap());
@@ -449,7 +455,9 @@ fn finish_reasons_usage_absence_zero_and_replacement() {
         ),
     ] {
         let frame = format!(r#"{{"usageMetadata":{raw}}}"#);
-        let usage = response(&[&frame]).usage.unwrap();
+        let usage = response(&[&frame, r#"{"candidates":[{"finishReason":"STOP"}]}"#])
+            .usage
+            .unwrap();
         assert_eq!(
             (
                 usage.input_tokens,
@@ -466,12 +474,51 @@ fn finish_reasons_usage_absence_zero_and_replacement() {
     let usage = response(&[
         r#"{"usageMetadata":{"promptTokenCount":8,"cachedContentTokenCount":2}}"#,
         r#"{"usageMetadata":{"candidatesTokenCount":1}}"#,
+        r#"{"candidates":[{"finishReason":"STOP"}]}"#,
     ])
     .usage
     .unwrap();
     assert_eq!(usage.input_tokens, None);
     assert_eq!(usage.cache_read_input_tokens, None);
     assert_eq!(usage.output_tokens, Some(1.0));
+}
+
+#[test]
+fn calls_wait_for_successful_finish_and_usage_is_not_a_terminal() {
+    let call = value(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}}}]}}],"usageMetadata":{"promptTokenCount":1}}"#,
+    );
+    for reason in [
+        None,
+        Some("MAX_TOKENS"),
+        Some("SAFETY"),
+        Some("MALFORMED_FUNCTION_CALL"),
+    ] {
+        let mut parser = Gemini::parser(&request());
+        let mut events = parser.push(&call).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCall(_)))
+        );
+        if let Some(reason) = reason {
+            events.extend(
+                parser
+                    .push(&value(&format!(
+                        r#"{{"candidates":[{{"finishReason":"{reason}"}}]}}"#
+                    )))
+                    .unwrap(),
+            );
+            events.extend(parser.finish().unwrap());
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Event::ToolCall(_)))
+            );
+        } else {
+            assert!(parser.finish().is_err());
+        }
+    }
 }
 
 #[test]
@@ -607,7 +654,7 @@ fn sse_utf8_and_every_frame_split_preserve_events_and_surrogates() {
         let mut events = Vec::new();
         for chunk in [&wire.as_bytes()[..split], &wire.as_bytes()[split..]] {
             for frame in framing.push(chunk) {
-                events.extend(parser.push(&value(&frame)).unwrap());
+                events.extend(parser.push(&value(&frame.unwrap())).unwrap());
             }
         }
         assert_eq!(framing.finish(), Ok(()));

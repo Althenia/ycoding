@@ -509,6 +509,33 @@ async fn the_goal_agent_answers_an_ordinary_free_text_form_and_attributes_the_re
 }
 
 #[compio::test]
+async fn a_goal_does_not_evaluate_an_external_acknowledgment() {
+    let harness = Harness::new();
+    let owner = harness.owner("manual");
+    let wait = harness.ask_form(
+        &owner,
+        "frm_ack",
+        r#"{"key":"notice","type":"external","url":"https://example.test/notice"}"#,
+    );
+    harness.goals().inspect(&owner).await;
+
+    assert_eq!(harness.synth.calls(), 0);
+    assert_eq!(harness.outcomes(&owner), vec!["waiting:answer-required"]);
+    assert!(harness.events("form.replied").is_empty());
+    let pending = harness.forms.snapshots(&owner, 8);
+    assert_eq!(pending.len(), 1);
+    let reply = parse_json(r#"{"notice":true}"#).unwrap();
+    harness
+        .forms
+        .reply(
+            &pending[0].request.id,
+            form::Answer::decode(&reply).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(answer_of(settled(wait).await.unwrap()), reply);
+}
+
+#[compio::test]
 async fn the_goal_agent_answers_an_ordinary_free_text_child_question() {
     let harness = Harness::new();
     let owner = harness.owner("manual");

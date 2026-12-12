@@ -90,13 +90,14 @@ impl Rig {
         }
     }
 
-    fn spawn(&self) -> ycoding_core::exec::TaskHandle<Settlement> {
+    fn spawn(&self, input: &str) -> ycoding_core::exec::TaskHandle<Settlement> {
         let registry = self.registry.clone();
         let context = self.fixture.context();
+        let input = parse_json(input).unwrap();
         ycoding_core::exec::spawn(async move {
             registry
                 .materialize(&[])
-                .invoke("question", parse_json(INPUT).unwrap(), context)
+                .invoke("question", input, context)
                 .await
                 .unwrap()
         })
@@ -140,17 +141,6 @@ fn get<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
     find(value, key).unwrap_or_else(|| panic!("missing {key}"))
 }
 
-fn first_field(value: &JsonValue) -> &JsonValue {
-    let JsonValue::Array(fields) = get(get(value, "assessment"), "fields") else {
-        panic!("fields is an array")
-    };
-    &fields[0]
-}
-
-fn string(text: &str) -> JsonValue {
-    JsonValue::String(text.into())
-}
-
 fn message(result: &Settlement) -> String {
     match &result.result {
         llm::ToolResultValue::Text(JsonValue::String(text)) => text.to_utf8().unwrap(),
@@ -159,25 +149,33 @@ fn message(result: &Settlement) -> String {
 }
 
 #[compio::test]
-async fn an_auto_answer_returns_its_via_and_unassessed_fields_without_confidence() {
+async fn an_auto_answer_contains_only_answers() {
     for asleep in [false, true] {
         let rig = Rig::new(modes::auto(true), asleep).await;
-        let result = ycoding_core::exec::timeout(BOUND, rig.spawn())
+        let input = INPUT.replace(r#""label":"Fast""#, r#""label":"Fast (Recommended)""#);
+        let result = ycoding_core::exec::timeout(BOUND, rig.spawn(&input))
             .await
             .unwrap()
             .unwrap();
         let out = output(&result);
         assert_contract(out);
-        assert_eq!(get(out, "answers"), &parse_json(r#"[["Fast"]]"#).unwrap());
-        assert_eq!(get(out, "automatic"), &JsonValue::Bool(true));
-        assert_eq!(get(out, "via"), &string("auto-answer"));
-        assert!(find(out, "confidence").is_none());
-        assert_eq!(get(get(out, "assessment"), "mode"), &string("auto"));
-        assert_eq!(get(first_field(out), "status"), &string("not_assessed"));
-        assert!(find(out, "source").is_none() && find(out, "deferredItemID").is_none());
+        assert_eq!(
+            get(out, "answers"),
+            &parse_json(r#"[["Fast (Recommended)"]]"#).unwrap()
+        );
+        for key in [
+            "automatic",
+            "via",
+            "confidence",
+            "assessment",
+            "source",
+            "deferredItemID",
+        ] {
+            assert!(find(out, key).is_none(), "{key}");
+        }
         assert_eq!(
             message(&result),
-            r#"Questions answered: "Which plan?"="Fast". Continue with the recorded answers."#
+            r#"Questions answered: "Which plan?"="Fast (Recommended)". Continue with the recorded answers."#
         );
         assert!(rig.forms.list(None).is_empty());
         rig.close();
@@ -185,9 +183,9 @@ async fn an_auto_answer_returns_its_via_and_unassessed_fields_without_confidence
 }
 
 #[compio::test]
-async fn a_human_answer_returns_the_unassessed_field_without_automatic_markers() {
+async fn a_human_answer_contains_only_answers() {
     let rig = Rig::new(modes::auto(false), false).await;
-    let task = rig.spawn();
+    let task = rig.spawn(INPUT);
     let pending = rig.pending().await;
     rig.forms
         .reply(
@@ -208,15 +206,15 @@ async fn a_human_answer_returns_the_unassessed_field_without_automatic_markers()
     for key in ["automatic", "via", "confidence", "source"] {
         assert!(find(out, key).is_none(), "{key}");
     }
-    assert_eq!(get(first_field(out), "status"), &string("not_assessed"));
+    assert!(find(out, "assessment").is_none());
     assert!(message(&result).contains("Questions answered"));
     rig.close();
 }
 
 #[compio::test]
-async fn a_coordinator_answer_under_manual_returns_its_source() {
+async fn a_coordinator_answer_under_manual_contains_only_answers() {
     let rig = Rig::new(modes::auto(false), false).await;
-    let task = rig.spawn();
+    let task = rig.spawn(INPUT);
     let pending = rig.pending().await;
     let fingerprint = rig.forms.snapshot(&pending.id).unwrap().fingerprint;
     let settled = rig
@@ -257,14 +255,9 @@ async fn a_coordinator_answer_under_manual_returns_its_source() {
         get(out, "answers"),
         &parse_json(r#"[["Careful"]]"#).unwrap()
     );
-    assert_eq!(get(get(out, "source"), "kind"), &string("coordinator"));
-    assert_eq!(get(get(out, "source"), "via"), &string("coordination"));
-    assert_eq!(
-        get(get(out, "source"), "confidence"),
-        &JsonValue::Number(0.9)
-    );
-    assert!(find(out, "automatic").is_none());
-    assert!(find(out, "assessment").is_some());
+    for key in ["automatic", "via", "confidence", "assessment", "source"] {
+        assert!(find(out, key).is_none(), "{key}");
+    }
     assert_eq!(
         message(&result),
         r#"Questions answered: "Which plan?"="Careful". Continue with the recorded answers."#
@@ -295,11 +288,7 @@ fn the_advertised_contract_carries_every_canonical_field_and_rejects_unknown_one
         properties,
         BTreeSet::from([
             "answers",
-            "automatic",
-            "via",
-            "confidence",
             "assessment",
-            "source",
             "timedOutAfterSeconds",
             "deferredItemID",
             "reviewFull",
@@ -307,7 +296,7 @@ fn the_advertised_contract_carries_every_canonical_field_and_rejects_unknown_one
     );
     let output = jsonschema::validator_for(&definition["outputSchema"]).unwrap();
     let coordinated = serde_json::json!({"answers":[["Careful"]],"source":{"kind":"coordinator","coordinatorSessionID":"ses_coordinator","via":"coordination","confidence":0.9,"rationale":"Fits the scope."}});
-    assert!(output.is_valid(&coordinated), "{coordinated}");
+    assert!(!output.is_valid(&coordinated), "{coordinated}");
     assert!(!output.is_valid(&serde_json::json!({"answers":[[]],"unexpected":true})));
     assert!(!output.is_valid(&serde_json::json!({"answers":[[]],"via":"coordination"})));
     assert!(!output.is_valid(&serde_json::json!({"answers":[[]],"confidence":1.5})));

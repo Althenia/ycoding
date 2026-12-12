@@ -28,7 +28,7 @@ use ycoding_schema::{
 
 const BOUND: Duration = Duration::from_secs(5);
 const OPTIONS: &str = r#"[{"value":"SQLite","label":"SQLite","description":"Local"},{"value":"Postgres","label":"Postgres"},{"value":"Backups","label":"Backups"}]"#;
-const AUTO_REASON: &str = "Auto uses explicit defaults, a unique Recommended option, or a deterministic valid fallback; no model assessment.";
+const AUTO_REASON: &str = "Auto uses explicit defaults or a unique Recommended option. Without an available helper, other answers stay open.";
 const MANUAL_REASON: &str = "Manual answers require your decision; no model assessment.";
 
 fn single(key: &str) -> String {
@@ -151,21 +151,33 @@ async fn manual_waits_for_a_typed_answer_without_any_assessment() {
 }
 
 #[compio::test]
-async fn auto_answers_the_unique_recommended_option_then_the_first_valid_option() {
-    for (field, expected) in [
-        (
-            r#"{"key":"q0","type":"string","options":[{"value":"SQLite","label":"SQLite"},{"value":"Postgres","label":"Postgres (Recommended)"}],"custom":false}"#.to_owned(),
-            r#"{"q0":"Postgres"}"#,
-        ),
-        (single("q0"), r#"{"q0":"SQLite"}"#),
-    ] {
+async fn auto_answers_only_the_unique_recommended_option_without_a_helper() {
+    for recommended in [false, true] {
         let (harness, root) = session(DecisionMode::Auto).await;
         let forms = service(&harness);
+        let field = single("q0").replace(
+            r#""label":"Postgres""#,
+            if recommended {
+                r#""label":"Postgres (Recommended)""#
+            } else {
+                r#""label":"Postgres""#
+            },
+        );
         let info = question_form(&root, "frm_auto", &[field], "");
-        let state = settle(forms.ask(info.clone()).unwrap()).await;
-        assert_eq!(state, form::State::Answered(answer(expected)));
+        let wait = forms.ask(info.clone()).unwrap();
+        if recommended {
+            assert_eq!(
+                settle(wait).await,
+                form::State::Answered(answer(r#"{"q0":"Postgres"}"#))
+            );
+        } else {
+            assert_eq!(forms.state(&info.id).unwrap(), form::State::Pending);
+        }
         let settlement = forms.settlement(&info.id).unwrap();
-        assert_eq!(settlement.automatic, auto_answer());
+        assert_eq!(
+            settlement.automatic,
+            recommended.then(auto_answer).flatten()
+        );
         assert!(settlement.source.is_none());
         let assessment = assessment_of(&forms, &info.id);
         assert_eq!(assessment.mode, form::AssessmentMode::Auto);
@@ -174,12 +186,19 @@ async fn auto_answers_the_unique_recommended_option_then_the_first_valid_option(
             form::FieldAssessmentStatus::NotAssessed
         );
         assert_eq!(text(&assessment.fields[0].reason), AUTO_REASON);
-        assert_eq!(kinds(&harness), ["form.created", "form.replied"]);
+        assert_eq!(
+            kinds(&harness),
+            if recommended {
+                vec!["form.created", "form.replied"]
+            } else {
+                vec!["form.created"]
+            }
+        );
     }
 }
 
 #[compio::test]
-async fn auto_answers_free_text_numbers_and_booleans_with_valid_fallbacks() {
+async fn auto_leaves_required_text_numbers_and_booleans_open_without_a_helper() {
     let (harness, root) = session(DecisionMode::Auto).await;
     let forms = service(&harness);
     let info = plain_form(
@@ -187,24 +206,14 @@ async fn auto_answers_free_text_numbers_and_booleans_with_valid_fallbacks() {
         "frm_fallback",
         r#"[{"key":"name","type":"string","required":true,"minLength":3},{"key":"count","type":"integer","required":true,"minimum":2},{"key":"ok","type":"boolean","required":true}]"#,
     );
-    let form::State::Answered(answered) = settle(forms.ask(info.clone()).unwrap()).await else {
-        panic!("expected an automatic answer")
-    };
-    assert_eq!(
-        answered.0.get(&"count".into()),
-        Some(&JsonValue::Number(2.0))
-    );
-    assert_eq!(answered.0.get(&"ok".into()), Some(&JsonValue::Bool(true)));
-    assert!(matches!(
-        answered.0.get(&"name".into()),
-        Some(JsonValue::String(name)) if name.code_units().count() >= 3
-    ));
-    assert_eq!(forms.settlement(&info.id).unwrap().automatic, auto_answer());
+    let _wait = forms.ask(info.clone()).unwrap();
+    assert_eq!(forms.state(&info.id).unwrap(), form::State::Pending);
+    assert!(forms.settlement(&info.id).unwrap().automatic.is_none());
     assert!(forms.get(&info.id).unwrap().assessment.is_none());
 }
 
 #[compio::test]
-async fn auto_answers_external_acknowledgements_awake_or_asleep() {
+async fn external_forms_stay_open_under_auto_with_or_without_defer() {
     for asleep in [false, true] {
         let (harness, root) = session(DecisionMode::Auto).await;
         if asleep {
@@ -216,14 +225,22 @@ async fn auto_answers_external_acknowledgements_awake_or_asleep() {
             "frm_external",
             r#"[{"key":"setup","type":"external","url":"https://example.test/setup"},{"key":"ok","type":"boolean","required":true}]"#,
         );
-        let state = settle(forms.ask(info.clone()).unwrap()).await;
-        assert_eq!(
-            state,
-            form::State::Answered(answer(r#"{"setup":true,"ok":true}"#)),
-            "asleep {asleep}"
-        );
-        assert_eq!(forms.settlement(&info.id).unwrap().automatic, auto_answer());
-        assert!(harness.reviews.list(&root).unwrap().is_empty());
+        let wait = forms.ask(info.clone()).unwrap();
+        forms.reconcile_autonomy(&root).await.unwrap();
+        assert!(forms.settlement(&info.id).unwrap().automatic.is_none());
+        if asleep {
+            let form::State::Deferred { item_id } = settle(wait).await else {
+                panic!("external form should move to the review box");
+            };
+            let items = harness.reviews.list(&root).unwrap();
+            let item = items
+                .iter()
+                .find(|item| item.deferral.item_id == item_id)
+                .unwrap();
+            assert!(forms.resolve_deferred_answer(item).await.is_none());
+        } else {
+            assert_eq!(forms.state(&info.id).unwrap(), form::State::Pending);
+        }
     }
 }
 
@@ -231,7 +248,8 @@ async fn auto_answers_external_acknowledgements_awake_or_asleep() {
 async fn switching_to_auto_answers_a_pending_form_once() {
     let (harness, root) = session(DecisionMode::Manual).await;
     let forms = service(&harness);
-    let info = question_form(&root, "frm_switch", &[single("q0")], "");
+    let field = single("q0").replace(r#""label":"SQLite""#, r#""label":"SQLite (Recommended)""#);
+    let info = question_form(&root, "frm_switch", &[field], "");
     let wait = forms.ask(info.clone()).unwrap();
     forms.reconcile_autonomy(&root).await.unwrap();
     assert_eq!(forms.state(&info.id).unwrap(), form::State::Pending);
@@ -296,7 +314,8 @@ fn reconsider(
 async fn native_coordination_settles_an_auto_answer_once_with_coordinator_attribution() {
     let (harness, root) = session(DecisionMode::Manual).await;
     let forms = service(&harness);
-    let info = question_form(&root, "frm_reconsider", &[single("q0")], "");
+    let field = single("q0").replace(r#""label":"SQLite""#, r#""label":"SQLite (Recommended)""#);
+    let info = question_form(&root, "frm_reconsider", &[field], "");
     let wait = forms.ask(info.clone()).unwrap();
     let fingerprint = forms.snapshot(&info.id).unwrap().fingerprint;
     let manual = forms

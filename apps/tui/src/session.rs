@@ -256,6 +256,8 @@ pub(crate) struct App {
     auto_prompt: Option<(String, String, Prompt)>,
     home_copy_prompt: Option<(u64, Prompt)>,
     uncertain: BTreeSet<Identity>,
+    autonomy_writes: BTreeMap<Identity, AutonomyFence>,
+    read_autonomy_defaults: bool,
     saved: BTreeMap<String, Editor>,
     saved_composers: BTreeMap<String, crate::composer::State>,
     saved_previews: BTreeMap<String, Value>,
@@ -376,6 +378,11 @@ enum Identity {
     Agent(String, String),
     Autonomy(String, String),
     AutonomyDefault(&'static str, &'static str),
+}
+
+struct AutonomyFence {
+    source_epoch: String,
+    revision: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1143,19 +1150,32 @@ impl Backlog {
 
 #[derive(Default)]
 struct SessionSync {
+    serial: u64,
     snapshot: bool,
-    pending_autonomy: Option<Value>,
-    autonomy: Option<io::Result<()>>,
+    autonomy: Option<io::Result<Value>>,
     controls: Option<io::Result<SessionControls>>,
 }
 
 impl SessionSync {
-    fn settlement(&mut self) -> Option<io::Result<SessionControls>> {
+    fn accepts(sync: &mut Option<Self>, serial: u64) -> Option<&mut Self> {
+        sync.as_mut().filter(|sync| sync.serial == serial)
+    }
+
+    fn ready_autonomy(&self) -> Option<&Value> {
+        if !self.snapshot {
+            return None;
+        }
+        self.autonomy.as_ref()?.as_ref().ok()
+    }
+
+    fn settlement(&mut self) -> Option<io::Result<(Value, SessionControls)>> {
         if !self.snapshot {
             return None;
         }
         self.controls.as_ref()?;
-        Some(self.autonomy.take()?.and(self.controls.take()?))
+        let autonomy = self.autonomy.take()?;
+        let controls = self.controls.take()?;
+        Some(autonomy.and_then(|autonomy| controls.map(|controls| (autonomy, controls))))
     }
 }
 
@@ -2385,6 +2405,8 @@ impl App {
             auto_prompt: None,
             home_copy_prompt: None,
             uncertain: BTreeSet::new(),
+            autonomy_writes: BTreeMap::new(),
+            read_autonomy_defaults: false,
             saved: BTreeMap::new(),
             saved_composers: BTreeMap::new(),
             saved_previews: BTreeMap::new(),
@@ -3261,6 +3283,7 @@ impl App {
             let preserve_for_outbox = self.has_unsent_submissions()
                 && matches!(identity, Identity::Agent(..) | Identity::Model(..));
             if !preserve_for_outbox {
+                self.mark_autonomy_uncertain(&identity);
                 self.uncertain.insert(identity);
                 self.auto_prompt = None;
             }
@@ -3283,6 +3306,34 @@ impl App {
 
     pub(crate) fn can_write(&self) -> bool {
         self.online && self.fresh && self.busy.is_none()
+    }
+
+    fn review_delete_target(&self, id: &decision::Identity) -> Option<&decision::Pending> {
+        if !self.can_write() || crate::composer::visible(self) != Some(crate::composer::Tab::Review)
+        {
+            return None;
+        }
+        self.decisions
+            .iter()
+            .find(|request| request.is_review() && request.identity == *id)
+    }
+
+    fn control_ready(&self, identity: &Identity, call: &decision::Call) -> bool {
+        match identity {
+            Identity::Decision(id) => {
+                self.online
+                    && self.busy.is_none()
+                    && (self.decision_draft.as_ref().is_some_and(|draft| {
+                        draft.request.identity == *id
+                            && self.decisions.iter().any(|current| draft.matches(current))
+                    }) || self
+                        .review_delete_target(id)
+                        .and_then(|request| request.delete_review().ok())
+                        .as_ref()
+                        == Some(call))
+            }
+            _ => self.can_write(),
+        }
     }
 
     pub(crate) fn presentation_time(&self) -> u64 {
@@ -3314,21 +3365,10 @@ impl App {
         Action::None
     }
 
-    fn prediction_source(&self) -> Option<&str> {
-        self.transcript
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message["type"] == "assistant")
-            .and_then(|message| wire::field(message, "id"))
-    }
-
     fn prediction_eligible(&self) -> bool {
         self.id.is_some()
             && self.online
             && self.fresh
-            && !self.transcript.running
-            && self.transcript.pending.is_empty()
             && self.draft.text().is_empty()
             && !self.clipboard_pending
             && self.busy.is_none()
@@ -3337,11 +3377,9 @@ impl App {
                 .receipt
                 .as_ref()
                 .is_none_or(|receipt| receipt.state == SendState::Sent)
-            && self.autonomy["goal"]["status"] != "active"
             && matches!(self.modal, Modal::None)
             && self.slash.is_none()
             && !self.inline_child_answer()
-            && !crate::composer::worker(self)
             && !crate::composer::blocked(self)
             && crate::composer::visible(self).is_none()
             && !crate::find::engaged(self)
@@ -3356,8 +3394,7 @@ impl App {
         if !self.prediction_eligible() {
             return None;
         }
-        self.prediction
-            .offer(self.id.as_deref()?, self.prediction_source()?)
+        self.prediction.offer(self.id.as_deref()?)
     }
 
     pub(crate) fn prediction_shortcut(&self) -> String {
@@ -3378,9 +3415,10 @@ impl App {
     }
 
     fn dismiss_prediction(&mut self) {
-        if let Some((session, source)) = self.id.as_deref().zip(self.prediction_source()) {
-            self.prediction
-                .dismiss(session.to_owned(), source.to_owned());
+        if let Some(session) = self.id.as_deref()
+            && let Some(source) = self.prediction.source(session).map(str::to_owned)
+        {
+            self.prediction.dismiss(session.to_owned(), source);
         }
     }
 
@@ -3389,27 +3427,15 @@ impl App {
         if self.id.as_deref() != wire::field(data, "sessionID") {
             return;
         }
-        match wire::field(event, "type") {
-            Some("session.prediction.updated") if self.online && self.fresh => {
-                if let Some((session, source)) = self.id.as_deref().zip(self.prediction_source())
-                    && wire::field(data, "sourceMessageID") == Some(source)
-                    && let Some(text) = wire::field(data, "text")
-                {
-                    self.prediction
-                        .ingest(session.to_owned(), source.to_owned(), text);
-                }
-            }
-            Some(
-                "session.input.admitted"
-                | "session.execution.started"
-                | "session.step.started"
-                | "session.moved"
-                | "session.deleted"
-                | "session.archived"
-                | "session.agent.selected"
-                | "session.model.selected",
-            ) => self.dismiss_prediction(),
-            _ => {}
+        if wire::field(event, "type") == Some("session.prediction.updated")
+            && self.online
+            && self.fresh
+            && let Some(session) = self.id.as_deref()
+            && let Some(source) = wire::field(data, "sourceMessageID")
+            && let Some(text) = data.get("text").and_then(Value::as_str)
+        {
+            self.prediction
+                .ingest(session.to_owned(), source.to_owned(), text);
         }
     }
 
@@ -4769,7 +4795,7 @@ impl App {
             return action;
         }
         if self.prediction_eligible() {
-            if key == Key::Escape && self.prediction_source().is_some() {
+            if key == Key::Escape && self.prediction_text().is_some() {
                 self.dismiss_prediction();
                 if !self.interruptible() {
                     return Action::None;
@@ -5774,6 +5800,20 @@ impl App {
                         .cloned()
                 {
                     self.open_decision(request);
+                }
+                Action::None
+            }
+            Next::DeleteReview(identity) => {
+                if let Some(request) = self.review_delete_target(&identity) {
+                    return match request.delete_review() {
+                        Ok(call) => {
+                            Action::Control(Identity::Decision(identity), call, "Review deletion")
+                        }
+                        Err(error) => {
+                            self.status(error.to_string(), true);
+                            Action::None
+                        }
+                    };
                 }
                 Action::None
             }
@@ -7101,7 +7141,14 @@ impl App {
                 "the selected Session does not belong to this Location",
             ));
         }
+        let prediction = snapshot.get("prediction").and_then(|value| {
+            Some((
+                wire::field(value, "sourceMessageID")?.to_owned(),
+                wire::field(value, "text")?.to_owned(),
+            ))
+        });
         self.transcript.latest(id, epoch, snapshot)?;
+        self.prediction.apply_snapshot(id.to_owned(), prediction);
         self.session_preview = None;
         if self.receipt.is_none()
             && self
@@ -7122,6 +7169,115 @@ impl App {
     fn establish_autonomy(&mut self, autonomy: Value) {
         crate::actions::apply_autonomy(&mut self.autonomy, autonomy);
         crate::actions::reconcile_goal_draft(self);
+    }
+
+    fn track_autonomy_write(&mut self, identity: &Identity) {
+        if matches!(
+            identity,
+            Identity::Autonomy(..) | Identity::AutonomyDefault(..)
+        ) {
+            self.autonomy_writes.insert(
+                identity.clone(),
+                AutonomyFence {
+                    source_epoch: self.epoch.clone(),
+                    revision: match identity {
+                        Identity::Autonomy(..) => self.autonomy["revision"].as_u64(),
+                        _ => None,
+                    },
+                },
+            );
+        }
+    }
+
+    fn mark_autonomy_uncertain(&mut self, identity: &Identity) {
+        if let Identity::Autonomy(session, _) = identity {
+            self.uncertain.insert(identity.clone());
+            self.setup_autonomy.remove(session);
+            self.auto_prompt = None;
+        } else if matches!(identity, Identity::AutonomyDefault(..)) {
+            self.uncertain.insert(identity.clone());
+            self.read_autonomy_defaults = true;
+        }
+    }
+
+    fn retire_autonomy_write(&mut self) {
+        if let Some(Mutation::Control(
+            identity @ (Identity::Autonomy(..) | Identity::AutonomyDefault(..)),
+            _,
+        )) = &self.busy
+        {
+            let identity = identity.clone();
+            self.busy = None;
+            self.mark_autonomy_uncertain(&identity);
+        }
+    }
+
+    fn reconcile_autonomy_defaults(&mut self, authoritative: &Value) {
+        let mut reconciled = false;
+        self.autonomy_writes.retain(|identity, fence| {
+            let Identity::AutonomyDefault(category, mode) = identity else {
+                return true;
+            };
+            if fence.source_epoch != self.epoch
+                || !self.uncertain.contains(identity)
+                || authoritative[*category].as_str() != Some(*mode)
+            {
+                return true;
+            }
+            self.uncertain.remove(identity);
+            reconciled = true;
+            false
+        });
+        if reconciled {
+            self.status(
+                "Current autonomy default matches the requested change",
+                false,
+            );
+        }
+    }
+
+    fn reconcile_autonomy(&mut self, authoritative: &Value) {
+        let Some(revision) = authoritative["revision"].as_u64() else {
+            return;
+        };
+        if Some(revision) < self.autonomy["revision"].as_u64() {
+            return;
+        }
+        let mut reconciled = false;
+        self.autonomy_writes.retain(|identity, fence| {
+            let Identity::Autonomy(session, change) = identity else {
+                return true;
+            };
+            if self.id.as_ref() != Some(session)
+                || fence.source_epoch != self.epoch
+                || Some(revision) < fence.revision
+                || !self.uncertain.contains(identity)
+            {
+                return true;
+            }
+            let Ok(Value::Object(fields)) = serde_json::from_str(change) else {
+                return true;
+            };
+            if fields.is_empty()
+                || fields.iter().any(|(key, wanted)| {
+                    !matches!(
+                        key.as_str(),
+                        "permissions" | "guardrails" | "answers" | "execution"
+                    ) || authoritative.get(key) != Some(wanted)
+                })
+            {
+                return true;
+            }
+            self.uncertain.remove(identity);
+            reconciled = true;
+            false
+        });
+        if reconciled {
+            self.status(
+                "Current Session autonomy matches the requested change",
+                false,
+            );
+        }
     }
 
     fn establish_controls(&mut self, controls: SessionControls) {
@@ -7607,6 +7763,7 @@ fn retry_initial_open(error: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
             | io::ErrorKind::UnexpectedEof
     )
 }
@@ -7637,7 +7794,9 @@ pub(crate) async fn run(
                 client
             }
             Err(error) => {
-                if !connected_once && !target.retry_initial_connect(&error) {
+                if terminal_refusal(&error)
+                    || !connected_once && !target.retry_initial_connect(&error)
+                {
                     return Err(error);
                 }
                 app.disconnected(&error.to_string());
@@ -7653,17 +7812,33 @@ pub(crate) async fn run(
         let requested = app.location.clone();
         let exact = app.id.clone();
         let latest = app.selection == Selection::Latest;
-        let opened = while_waiting(
+        let mut opened = while_waiting(
             &mut terminal,
             &mut ticks,
             &mut app,
-            open(&client, requested, exact, latest),
+            open(&client, requested.clone(), exact.clone(), latest),
         )
         .await;
+        let mut refused = None;
+        if connected_once
+            && exact.is_some()
+            && let Ok(Some(Err(error))) = &opened
+            && error.kind() == io::ErrorKind::NotFound
+        {
+            refused = Some(error.to_string());
+            app.landing();
+            opened = while_waiting(
+                &mut terminal,
+                &mut ticks,
+                &mut app,
+                open(&client, requested, None, false),
+            )
+            .await;
+        }
         let (location, id, preview, feed) = match opened {
             Ok(Some(Ok(result))) => result,
             Ok(Some(Err(error))) => {
-                if !connected_once && !retry_initial_open(&error) {
+                if terminal_refusal(&error) || !connected_once && !retry_initial_open(&error) {
                     let _ = client.shutdown().await;
                     return Err(error);
                 }
@@ -7719,6 +7894,9 @@ pub(crate) async fn run(
             },
             false,
         );
+        if let Some(refused) = refused {
+            app.status(refused, true);
+        }
         let flow = connected(&mut terminal, &mut ticks, &mut app, &client, feed).await;
         let _ = match &flow {
             Ok(Flow::Lost(reason)) => client.close(&format!("link lost: {reason}")).await,
@@ -7726,6 +7904,9 @@ pub(crate) async fn run(
         };
         match flow? {
             Flow::Quit => return Ok(()),
+            Flow::Refused(reason) => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+            }
             Flow::Lost(_) => {
                 app.disconnected("Connection lost · retaining this view and draft");
                 if while_waiting(&mut terminal, &mut ticks, &mut app, sleep(RECONNECT))
@@ -7737,6 +7918,13 @@ pub(crate) async fn run(
             }
         }
     }
+}
+
+fn terminal_refusal(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+    )
 }
 
 async fn while_waiting<F: Future>(
@@ -7860,44 +8048,8 @@ fn present(terminal: &mut Terminal, app: &mut App, size: (usize, usize)) -> io::
     Ok(())
 }
 
-fn connection_error(error: &Error) -> bool {
-    use ycoding_protocol::connection::ProtocolError;
-    matches!(
-        error,
-        Error::Transport(_)
-            | Error::StreamInterrupted
-            | Error::Unsent
-            | Error::Unknown
-            | Error::Protocol(ProtocolError::Closed | ProtocolError::Epoch)
-            | Error::RequestRejected(ProtocolError::Closed | ProtocolError::Epoch)
-    )
-}
-
-async fn read_classified(
-    client: &Client,
-    operation: &str,
-    scope: Scope,
-    request: Value,
-) -> io::Result<Value> {
-    let result = timeout(
-        wire::READ_TIMEOUT,
-        client.call(operation, scope, wire::encode(request)),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{operation} timed out")))?
-    .map_err(|error| {
-        let kind = if connection_error(&error) {
-            io::ErrorKind::ConnectionAborted
-        } else {
-            io::ErrorKind::Other
-        };
-        io::Error::new(kind, format!("{operation} failed: {error}"))
-    })?;
-    wire::decode(result)
-}
-
 async fn resolve_session_location(client: &Client, id: &str) -> io::Result<(Location, Value)> {
-    let mut result = read_classified(
+    let mut result = wire::read(
         client,
         "session.get",
         Scope::Session(id.into()),
@@ -7923,7 +8075,7 @@ async fn resolve_location(client: &Client, location: &Location) -> io::Result<Lo
     if let Some(workspace) = &location.workspace_id {
         location_query["workspace"] = json!(workspace);
     }
-    let result = read_classified(
+    let result = wire::read(
         client,
         "location.get",
         Scope::Location(location.clone()),
@@ -8195,9 +8347,19 @@ fn write(
             Ok(Ok(value)) => wire::decode(value).map_err(|_| Settlement::Unknown),
             Ok(Err(Error::Server { type_name, payload })) => {
                 let value = wire::decode(payload).unwrap_or_default();
-                if matches!(mutation, Mutation::Admitted | Mutation::Woken)
+                if (matches!(mutation, Mutation::Admitted | Mutation::Woken)
                     && (type_name == "ycoding.v5.ServiceUnavailableError"
-                        || value["kind"] == "unavailable")
+                        || value["kind"] == "unavailable"))
+                    || (matches!(
+                        mutation,
+                        Mutation::Control(
+                            Identity::Autonomy(..) | Identity::AutonomyDefault(..),
+                            _
+                        )
+                    ) && matches!(
+                        type_name.as_str(),
+                        "ycoding.v5.UnknownError" | "ycoding.v5.ServiceUnavailableError"
+                    ))
                 {
                     Err(Settlement::Unknown)
                 } else {
@@ -8493,6 +8655,7 @@ fn editor_settled(
 enum Flow {
     Quit,
     Lost(&'static str),
+    Refused(String),
 }
 
 enum Transition {
@@ -8502,13 +8665,52 @@ enum Transition {
     Resume { before_location: Option<Location> },
 }
 
+#[derive(Default)]
+struct SyncRetry {
+    at: Option<Instant>,
+    attempts: u32,
+}
+
+impl SyncRetry {
+    const MAX_ATTEMPTS: u32 = 5;
+
+    fn failed(&mut self, now: Instant, kind: io::ErrorKind) {
+        if !matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+            self.attempts = Self::MAX_ATTEMPTS + 1;
+            self.at = None;
+            return;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.at = (self.attempts <= Self::MAX_ATTEMPTS)
+            .then(|| now + Duration::from_secs(1 << (self.attempts - 1).min(3)));
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn ready(&mut self, now: Instant, syncing: bool, fresh: bool, has_session: bool) -> bool {
+        if !syncing && !fresh && has_session && self.at.is_some_and(|at| now >= at) {
+            self.at = None;
+            return true;
+        }
+        false
+    }
+
+    fn allows_sync(&self) -> bool {
+        self.at.is_none() && self.attempts <= Self::MAX_ATTEMPTS
+    }
+}
+
 struct LiveState {
     session_gen: u64,
     location_gen: u64,
     bound_location: Location,
     frontend_specs: VecDeque<String>,
     needs_sync: bool,
+    sync_serial: u64,
     sync: Option<SessionSync>,
+    sync_retry: SyncRetry,
     decision_reads: [(decision::Kind, DecisionRead); decision::Kind::ALL.len()],
     buffered: Backlog,
     listing: bool,
@@ -8644,6 +8846,13 @@ enum SyncSettle {
 }
 
 fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
+    if state
+        .decision_reads
+        .iter()
+        .any(|(_, read)| read.result.is_none())
+    {
+        return SyncSettle::Pending;
+    }
     let Some(result) = state.sync.as_mut().and_then(SessionSync::settlement) else {
         return SyncSettle::Pending;
     };
@@ -8652,12 +8861,28 @@ fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
         .decision_reads
         .iter()
         .find_map(|(_, read)| read.result.as_ref()?.as_ref().err());
-    match result.and_then(|controls| {
-        error.map_or(Ok(controls), |error| Err(io::Error::other(error.clone())))
+    match result.and_then(|baseline| {
+        error.map_or(Ok(baseline), |error| Err(io::Error::other(error.clone())))
     }) {
-        Ok(controls) => {
+        Ok((autonomy, controls)) if !state.buffered.gap && !state.needs_sync => {
+            let superseded = state.buffered.events.iter().any(|event| {
+                event["type"] == "session.autonomy.updated"
+                    && event["data"]["sessionID"].as_str() == app.id.as_deref()
+                    && event["data"]["revision"].as_u64() > autonomy["revision"].as_u64()
+            });
+            if !superseded {
+                app.reconcile_autonomy(&autonomy);
+            }
+            app.establish_autonomy(autonomy);
             app.establish_controls(controls);
+            if superseded && app.uncertain.iter().any(|identity| {
+                matches!(identity, Identity::Autonomy(id, _) if app.id.as_ref() == Some(id))
+            }) {
+                state.needs_sync = true;
+                app.fresh = false;
+            }
         }
+        Ok(_) => {}
         Err(error) => app.session_sync_error = Some(error.to_string()),
     }
     match state.buffered.release() {
@@ -8784,8 +9009,10 @@ fn on_session_switched(
     client: &Client,
 ) {
     state.session_gen = state.session_gen.wrapping_add(1);
+    app.retire_autonomy_write();
     app.busy = None;
     state.sync = None;
+    state.sync_retry.reset();
     state.buffered = Backlog::default();
     state.decision_reads = decision::Kind::ALL.map(|kind| (kind, DecisionRead::default()));
     state.loading_shell = None;
@@ -8933,8 +9160,11 @@ async fn apply_transition(
                 }
             }
             state.session_gen = state.session_gen.wrapping_add(1);
+            app.retire_autonomy_write();
+            app.paging = false;
             app.transcript.reset_execution_observation();
             state.sync = None;
+            state.sync_retry.reset();
             state.buffered = Backlog::default();
             state.needs_sync = app.id.is_some();
             state.decision_reads = decision::Kind::ALL.map(|kind| (kind, DecisionRead::default()));
@@ -8980,7 +9210,9 @@ async fn connected(
         bound_location: app.location.clone(),
         frontend_specs: VecDeque::from(app.settings.frontend_manifest_specs()),
         needs_sync: app.id.is_some(),
+        sync_serial: 0,
         sync: None,
+        sync_retry: SyncRetry::default(),
         decision_reads: decision::Kind::ALL.map(|kind| (kind, DecisionRead::default())),
         buffered: Backlog::default(),
         listing: false,
@@ -9055,8 +9287,25 @@ async fn connected(
     }
     let mut attention_settings = app.settings.attention().clone();
     let mut paint_pending: Option<(usize, usize)> = None;
+    app.read_autonomy_defaults |= app.uncertain.iter().any(|identity| {
+        matches!(identity, Identity::AutonomyDefault(..))
+            && app
+                .autonomy_writes
+                .get(identity)
+                .is_some_and(|fence| fence.source_epoch == app.epoch)
+    });
     loop {
         feed.set_sessions(desired_sessions(app));
+        if std::mem::take(&mut app.read_autonomy_defaults) {
+            app.autonomy_defaults_revision = app.autonomy_defaults_revision.wrapping_add(1);
+            let revision = app.autonomy_defaults_revision;
+            let client = client.clone();
+            jobs.spawn(async move {
+                let value =
+                    wire::read(&client, "autonomyDefaults.get", Scope::Machine, json!({})).await;
+                Reply::AutonomyDefaults(revision, value.map(|mut result| result["data"].take()))
+            });
+        }
         match settle_session_sync(app, &mut state) {
             SyncSettle::Pending => {}
             SyncSettle::Settled => {
@@ -9398,7 +9647,7 @@ async fn connected(
         if let Some(id) = &app.id {
             let session_gen = state.session_gen;
             for (kind, read) in &mut state.decision_reads {
-                if read.start() {
+                if feed.covers_session(id) && read.start() {
                     let (client, id, kind) = (client.clone(), id.clone(), *kind);
                     jobs.spawn(async move {
                         Reply::Decisions(
@@ -9412,22 +9661,26 @@ async fn connected(
         }
         if state.needs_sync
             && state.sync.is_none()
+            && state.sync_retry.allows_sync()
             && !app.paging
-            && let Some(id) = app.id.clone()
+            && let Some(id) = app.id.clone().filter(|id| feed.covers_session(id))
         {
             let session_gen = state.session_gen;
+            state.sync_serial = state.sync_serial.wrapping_add(1);
+            let serial = state.sync_serial;
+            state.buffered = Backlog::default();
             {
                 let client = client.clone();
                 let id = id.clone();
                 jobs.spawn(async move {
-                    Reply::SyncSnapshot(session_gen, snapshot(&client, &id, None).await)
+                    Reply::SyncSnapshot(serial, snapshot(&client, &id, None).await)
                 });
             }
             {
                 let client = client.clone();
                 let id = id.clone();
                 jobs.spawn(async move {
-                    Reply::SyncControls(session_gen, session_controls(&client, &id).await)
+                    Reply::SyncControls(serial, session_controls(&client, &id).await)
                 });
             }
             {
@@ -9435,7 +9688,7 @@ async fn connected(
                 let id = id.clone();
                 jobs.spawn(async move {
                     Reply::SyncAutonomy(
-                        session_gen,
+                        serial,
                         wire::read(
                             &client,
                             "session.autonomy.get",
@@ -9461,7 +9714,10 @@ async fn connected(
                 });
             }
             state.needs_sync = false;
-            state.sync = Some(SessionSync::default());
+            state.sync = Some(SessionSync {
+                serial,
+                ..SessionSync::default()
+            });
             app.fresh = false;
         }
         if let Some(op) = crate::dot_thread::due(app, Instant::now()) {
@@ -9485,6 +9741,7 @@ async fn connected(
                     app.setup_autonomy.remove(&id);
                 }
                 let identity = Identity::Autonomy(id.clone(), change.to_string());
+                app.track_autonomy_write(&identity);
                 let call = session_call("session.autonomy.set", &id, change);
                 let mutation = Mutation::Control(identity, "Autonomy");
                 app.busy = Some(mutation.clone());
@@ -9554,7 +9811,20 @@ async fn connected(
         }
         let mut transition: Option<Transition> = None;
         let mut paint_after: Option<(usize, usize)> = None;
+        let retry_at = state
+            .sync_retry
+            .at
+            .filter(|_| state.sync.is_none() && !app.fresh && app.id.is_some());
         select_biased! {
+            _ = async {
+                if let Some(at) = retry_at {
+                    sleep(at.saturating_duration_since(Instant::now())).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }.fuse() => {
+                state.needs_sync |= state.sync_retry.ready(Instant::now(), state.sync.is_some(), app.fresh, app.id.is_some());
+            }
             event = async {
                 match editor_rx.recv().await {
                     Ok(event) => event,
@@ -9562,6 +9832,7 @@ async fn connected(
                 }
             }.fuse() => {
                 if event["directory"].as_str() != Some(app.location.directory.as_str()) { continue; }
+                paint_pending = Some(terminal.size()?);
                 if event["method"]=="editor.connected" {app.editor_connected=true;}
                 if event["method"]=="editor.disconnected" {
                     app.editor_connected=false;
@@ -9575,8 +9846,10 @@ async fn connected(
                 }
             }
             event = feed.next().fuse() => {
+                paint_pending = Some(terminal.size()?);
                 match event {
                     Feed::Lost(reason) => return Ok(Flow::Lost(reason)),
+                    Feed::Refused(reason) => return Ok(Flow::Refused(reason)),
                     Feed::IndexResubscribed => {
                         crate::switcher::disconnected(app);
                         if matches!(app.modal, Modal::Sessions(_)) {
@@ -9606,12 +9879,12 @@ async fn connected(
                         }
                         continue;
                     }
-                    Feed::SessionResubscribed(id) => {
+                    Feed::SessionCovered(id) | Feed::SessionResubscribed(id) => {
                         if app.id.as_deref() == Some(id.as_str()) {
                             app.resubscribed();
-                            if state.sync.is_some() {
-                                state.buffered.gap();
-                            }
+                            state.sync = None;
+                            state.sync_retry.reset();
+                            state.buffered = Backlog::default();
                             state.needs_sync = true;
                             for (_, read) in &mut state.decision_reads {
                                 read.invalidate();
@@ -9630,12 +9903,24 @@ async fn connected(
                         }
                         continue;
                     }
+                    Feed::SessionGap(id) => {
+                        if app.id.as_deref() == Some(id.as_str()) {
+                            app.resubscribed();
+                            state.sync = None;
+                            state.sync_retry.reset();
+                            state.buffered = Backlog::default();
+                            state.needs_sync = true;
+                        }
+                        continue;
+                    }
                     Feed::SessionEnded { session, reason } => {
                         if app.id.as_deref() == Some(session.as_str()) {
-                            app.transcript.reset_execution_observation();
-                            if reason != "track ended" {
-                                app.status(format!("Session stream closed: {reason}"), true);
-                            }
+                            app.resubscribed();
+                            state.sync = None;
+                            state.sync_retry.reset();
+                            state.buffered = Backlog::default();
+                            state.needs_sync = false;
+                            app.session_sync_error = Some(format!("Session stream closed: {reason}"));
                         }
                         continue;
                     }
@@ -10071,12 +10356,17 @@ async fn connected(
                         if session_gen != state.session_gen || app.id.as_ref() != Some(&owner) { continue; }
                         match result {Ok(value)=>{
                             crate::actions::apply_autonomy(&mut app.autonomy,value);
-                            if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
                         },Err(error)=>app.status(error.to_string(),true)}
                     }
                     Reply::AutonomyDefaults(revision,result)=>{
                         if revision==app.autonomy_defaults_revision {
-                            match result {Ok(value)=>app.autonomy_defaults=value,Err(error)=>app.status(error.to_string(),true)}
+                            match result {
+                                Ok(value)=>{
+                                    app.reconcile_autonomy_defaults(&value);
+                                    app.autonomy_defaults=value;
+                                }
+                                Err(error)=>app.status(error.to_string(),true),
+                            }
                         }
                     }
                     Reply::Models(location_gen,result)=>if location_gen==state.location_gen && matches!(app.modal,Modal::Models{..}) {
@@ -10120,8 +10410,8 @@ async fn connected(
                         state.reading_changes=false;
                         app.changes_result(result);
                     }
-                    Reply::SyncSnapshot(session_gen,result)=>{
-                        if session_gen != state.session_gen { continue; }
+                    Reply::SyncSnapshot(serial,result)=>{
+                        if SessionSync::accepts(&mut state.sync, serial).is_none() { continue; }
                         let Some(id)=app.id.clone() else { continue; };
                         let epoch=app.epoch.clone();
                         let result = result.and_then(|value| {
@@ -10134,11 +10424,15 @@ async fn connected(
                         });
                         match result {
                             Ok(())=>{
+                                state.sync_retry.reset();
                                 state.needs_accounting=true;
-                                if let Some(sync)=&mut state.sync {
+                                if let Some(sync)=SessionSync::accepts(&mut state.sync, serial) {
                                     sync.snapshot=true;
-                                    if let Some(autonomy)=sync.pending_autonomy.take() {
-                                        app.establish_autonomy(autonomy);
+                                    if !state.buffered.gap
+                                        && !state.needs_sync
+                                        && let Some(autonomy)=sync.ready_autonomy()
+                                    {
+                                        app.establish_autonomy(autonomy.clone());
                                     }
                                 }
                             }
@@ -10146,24 +10440,23 @@ async fn connected(
                                 state.sync=None;
                                 app.session_sync_error=Some(error.to_string());
                                 state.buffered=Backlog::default();
+                                state.sync_retry.failed(Instant::now(), error.kind());
                             }
                         }
                     }
-                    Reply::SyncAutonomy(session_gen,result)=>{
-                        if session_gen != state.session_gen { continue; }
-                        if let Some(sync)=&mut state.sync {
-                            sync.autonomy=Some(result.map(|autonomy| {
-                                if sync.snapshot {
-                                    app.establish_autonomy(autonomy);
-                                } else {
-                                    sync.pending_autonomy=Some(autonomy);
-                                }
-                            }));
+                    Reply::SyncAutonomy(serial,result)=>{
+                        if let Some(sync)=SessionSync::accepts(&mut state.sync, serial) {
+                            sync.autonomy=Some(result);
+                            if !state.buffered.gap
+                                && !state.needs_sync
+                                && let Some(autonomy)=sync.ready_autonomy()
+                            {
+                                app.establish_autonomy(autonomy.clone());
+                            }
                         }
                     }
-                    Reply::SyncControls(session_gen,result)=>{
-                        if session_gen != state.session_gen { continue; }
-                        if let Some(sync)=&mut state.sync {
+                    Reply::SyncControls(serial,result)=>{
+                        if let Some(sync)=SessionSync::accepts(&mut state.sync, serial) {
                             sync.controls=Some(result);
                         }
                     }
@@ -10351,9 +10644,9 @@ async fn connected(
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
                                 app.settle_pending_edit(&identity,true);
+                                app.autonomy_writes.remove(&identity);
                                 if matches!(&identity,Identity::Autonomy(..)) {
                                     crate::actions::apply_autonomy(&mut app.autonomy,result["data"].clone());
-                                    if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
                                 }
                                 if matches!(&identity,Identity::AutonomyDefault(..)) {
                                     app.autonomy_defaults_revision=app.autonomy_defaults_revision.wrapping_add(1);
@@ -10388,12 +10681,20 @@ async fn connected(
                                     draft.feedback = Some((format!("{label} {}", error.description()), true));
                                 }
                                 if matches!(error,Settlement::Unknown) {
+                                    app.mark_autonomy_uncertain(&identity);
                                     if let Identity::Decision(id) = &identity
                                         && let Some((_, read)) = state.decision_reads.iter_mut().find(|(kind, _)| *kind == id.kind)
                                     {
                                         read.invalidate();
                                     }
+                                    if matches!(&identity, Identity::Autonomy(..)) {
+                                        app.fresh=false;
+                                        state.sync=None;
+                                        state.buffered=Backlog::default();
+                                    }
                                     app.uncertain.insert(identity);
+                                } else {
+                                    app.autonomy_writes.remove(&identity);
                                 }
                                 state.needs_sync|=app.id.is_some();
                                 app.status(format!("{label} {}",error.description()),true);
@@ -10424,8 +10725,8 @@ async fn connected(
                         for (_, read) in &mut state.decision_reads {read.retry_failed();}
                         state.needs_forms |= !app.forms_fresh && !state.reading_forms;
                         if app.transcript.running {state.changes_dirty=true;}
-                        if !app.fresh && app.busy.is_none() {state.needs_sync|=state.sync.is_none();}
-                        if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {state.needs_sync|=state.sync.is_none();}
+                        if state.sync_retry.attempts == 0 && !app.fresh && app.busy.is_none() {state.needs_sync|=state.sync.is_none();}
+                        if state.sync_retry.attempts == 0 && matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {state.needs_sync|=state.sync.is_none();}
                         if matches!(app.modal,Modal::Sessions(_)) {
                             refresh_switcher(&mut state,&mut jobs,client,app,false);
                         }
@@ -10461,8 +10762,7 @@ async fn connected(
                         }
                         Action::Autonomy=>{
                             if matches!(app.modal,Modal::Approval(_)) {
-                                let client=client.clone();let revision=app.autonomy_defaults_revision;
-                                jobs.spawn(async move {Reply::AutonomyDefaults(revision,wire::read(&client,"autonomyDefaults.get",Scope::Machine,json!({})).await.map(|mut result|result["data"].take()))});
+                                app.read_autonomy_defaults = true;
                             }
                             if let Some(owner)=app.id.clone() {
                                 let client=client.clone();
@@ -10552,6 +10852,7 @@ async fn connected(
                             jobs.spawn(async move {let result=crate::attachment::read(&client,&id,&digest).await;Reply::Attachment(id,epoch,serial,result)});
                         },
                         Action::Refresh=>{
+                            state.sync_retry.reset();
                             state.needs_sync|=app.id.is_some();
                             for (_, read) in &mut state.decision_reads {read.invalidate();}
                             app.fresh &= app.id.is_none();
@@ -10576,14 +10877,9 @@ async fn connected(
                             begin_session_creation(app, &mut jobs, client, state.session_gen, None)?;
                         }
                         Action::Control(identity,call,label)=>{
-                            let ready = match &identity {
-                                Identity::Decision(id) => app.online && app.busy.is_none()
-                                    && app.decision_draft.as_ref().is_some_and(|draft| &draft.request.identity == id
-                                        && app.decisions.iter().any(|current|draft.matches(current))),
-                                _ => app.can_write(),
-                            };
-                            if !ready {app.status("Waiting for fresh state; nothing was sent",false);continue;}
+                            if !app.control_ready(&identity,&call) {app.status("Waiting for fresh state; nothing was sent",false);continue;}
                             if app.uncertain.contains(&identity) {app.status("Outcome is uncertain; this operation will not be repeated",true);continue;}
+                            app.track_autonomy_write(&identity);
                             let mutation=if let Identity::ChildAnswer(target)=&identity {
                                 let Some(owner)=app.child_answer_owner.clone().filter(|owner|owner.question.target==*target && app.current_child_answer(owner) && !app.child_answer_blocked()) else {continue;};
                                 let Some(text) = call.request["payload"]["text"].as_str() else { continue; };
@@ -11093,6 +11389,41 @@ mod decision_dock_design_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_retry_backoff_is_bounded_and_rearms_sync_at_the_deadline() {
+        let now = Instant::now();
+        let mut retry = SyncRetry::default();
+        for seconds in [1, 2, 4, 8, 8] {
+            retry.failed(now, io::ErrorKind::TimedOut);
+            let deadline = now + Duration::from_secs(seconds);
+            assert_eq!(retry.at, Some(deadline));
+            assert!(!retry.allows_sync());
+            assert!(!retry.ready(deadline, true, false, true));
+            assert!(!retry.ready(deadline, false, true, true));
+            assert!(!retry.ready(deadline, false, false, false));
+            assert!(!retry.ready(deadline - Duration::from_millis(1), false, false, true));
+            let mut needs_sync = false;
+            needs_sync |= retry.ready(deadline, false, false, true);
+            assert!(needs_sync);
+            assert!(retry.allows_sync());
+        }
+        retry.failed(now, io::ErrorKind::TimedOut);
+        assert_eq!(retry.at, None);
+        assert!(!retry.allows_sync());
+    }
+
+    #[test]
+    fn snapshot_retry_reset_restores_immediate_sync() {
+        let mut retry = SyncRetry::default();
+        retry.failed(Instant::now(), io::ErrorKind::Other);
+        assert_eq!(retry.at, None);
+        assert!(!retry.allows_sync());
+        retry.reset();
+        assert_eq!(retry.at, None);
+        assert_eq!(retry.attempts, 0);
+        assert!(retry.allows_sync());
+    }
 
     const IMAGE: &[u8] = include_bytes!("../../core/src/resources/image/small.png");
 
@@ -11892,7 +12223,6 @@ mod tests {
         let size = (48, 24);
         app.online = true;
         app.fresh = true;
-        app.transcript.messages = vec![json!({"type":"assistant", "id":"msg_latest"})];
         let event = |session: &str, source: &str, text: &str| {
             json!({
                 "type": "session.prediction.updated",
@@ -11910,9 +12240,24 @@ mod tests {
         assert!(app.draft.text().is_empty());
         assert!(app.prediction_text().is_none());
         app.prediction_event(&event("ses_other", "msg_latest", text));
-        app.prediction_event(&event("ses_prediction", "msg_old", text));
         assert!(app.prediction_text().is_none());
-        app.prediction_event(&event("ses_prediction", "msg_latest", text));
+        app.establish_snapshot(
+            json!({
+                "sourceEpoch": "epoch_1",
+                "session": {
+                    "id": "ses_prediction",
+                    "location": {"directory": "/repo"},
+                    "title": "Prediction",
+                    "time": {"created": 1, "updated": 1}
+                },
+                "messages": [{"type": "assistant", "id": "msg_latest"}],
+                "watermark": {"type": "log.synced", "aggregateID": "ses_prediction", "seq": 1},
+                "prediction": {"sourceMessageID": "msg_latest", "text": text}
+            }),
+            "epoch_1",
+            "ses_prediction",
+        )
+        .unwrap();
         assert_eq!(app.prediction_text(), Some(text));
         let tiny_frame = view::frame(&app, (10, 9));
         assert!(
@@ -11924,7 +12269,6 @@ mod tests {
         app.edit(Key::Right, (3, 3));
         assert!(app.draft.text().is_empty());
 
-        assert!(app.draft.text().is_empty());
         let frame = view::frame(&app, size);
         assert!(
             frame
@@ -11946,11 +12290,9 @@ mod tests {
                 .iter()
                 .all(|line| terminal::cell_width(&line.text) <= size.0)
         );
-        app.prediction_event(&event(
-            "ses_prediction",
-            "msg_latest",
-            "Ignore\u{202e} changes",
-        ));
+        app.prediction_event(&event("ses_prediction", "msg_latest", ""));
+        assert!(app.prediction_text().is_none());
+        app.prediction_event(&event("ses_prediction", "msg_latest", text));
         assert_eq!(app.prediction_text(), Some(text));
         assert!(matches!(app.edit(Key::Right, size), Action::None));
         assert_eq!(app.draft.text(), text);
@@ -11962,9 +12304,6 @@ mod tests {
         app.apply_settings(crate::settings::Settings::with(
             json!({"keybinds":{"prompt.prediction.accept":"f8"}}),
         ));
-        app.transcript
-            .messages
-            .push(json!({"type":"assistant", "id":"msg_next"}));
         app.prediction_event(&event("ses_prediction", "msg_next", text));
         app.edit(Key::Right, size);
         assert!(app.draft.text().is_empty());
@@ -11980,10 +12319,9 @@ mod tests {
         assert_eq!(app.draft.text(), text);
         app.draft.clear();
 
-        app.transcript
-            .messages
-            .push(json!({"type":"assistant", "id":"msg_third"}));
+        app.prediction_event(&event("ses_prediction", "msg_third", text));
         app.edit(Key::Escape, size);
+        assert!(app.prediction_text().is_none());
         app.prediction_event(&event("ses_prediction", "msg_third", text));
         assert!(app.prediction_text().is_none());
         app.prediction.rearm("ses_prediction");
@@ -11991,9 +12329,6 @@ mod tests {
         assert!(matches!(app.edit(Key::Tab, size), Action::None));
         assert_eq!(app.draft.text(), text);
         app.draft.clear();
-        app.transcript
-            .messages
-            .push(json!({"type":"assistant", "id":"msg_fourth"}));
         app.prediction_event(&event("ses_prediction", "msg_fourth", text));
         app.disconnected("Fixture disconnected");
         assert!(app.prediction_text().is_none());
@@ -17951,6 +18286,40 @@ mod tests {
     }
 
     #[test]
+    fn autonomy_receipt_updates_dialog_and_footer_without_another_input() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.autonomy = json!({
+            "revision": 1, "permissions": "manual", "guardrails": "manual", "answers": "manual",
+            "effective": {"permissions": "manual", "guardrails": "manual", "answers": "manual", "execution": "sandboxed"}
+        });
+        app.open_approval();
+        let Action::Control(_, call, _) = app.edit(Key::Right, (110, 34)) else {
+            panic!("expected an autonomy change");
+        };
+        assert_eq!(
+            call.request["payload"],
+            json!({"permissions": "approve_for_me"})
+        );
+        app.establish_autonomy(json!({
+            "revision": 2, "permissions": "approve_for_me", "guardrails": "manual", "answers": "manual",
+            "effective": {"permissions": "approve_for_me", "guardrails": "manual", "answers": "manual", "execution": "sandboxed"}
+        }));
+        for size in [(110, 34), (80, 24)] {
+            let frame = crate::testing::encode(&view::frame(&app, size), (0, 0, size.0, size.1));
+            assert!(frame.contains("Approve for me"), "{frame}");
+            assert!(frame.contains("Mixed"), "{frame}");
+        }
+    }
+
+    #[test]
     fn scoped_bindings_edit_the_prompt_and_cycle_approval_modes() {
         let mut app = App::new(
             Location {
@@ -19501,6 +19870,36 @@ mod tests {
     }
 
     #[test]
+    fn review_delete_reaches_dispatch_without_a_decision_editor() {
+        let mut app = transcript_app("ses_root", Vec::new());
+        app.establish_decisions(
+            decision::Kind::Review,
+            vec![decision::Pending::parse(
+                decision::Kind::Review,
+                "ses_root",
+                &json!({"itemID":"rvw_pending", "sessionID":"ses_child", "rootSessionID":"ses_root",
+                    "kind":"permission", "payload":{"type":"permission","action":"shell"}}),
+            ).unwrap()],
+        );
+        crate::composer::open_reviews(&mut app);
+        let Action::Control(identity, mut call, _) = app.edit(Key::Delete, (100, 30)) else {
+            panic!("expected a deferred review deletion");
+        };
+        assert!(app.decision_draft.is_none());
+        assert!(app.control_ready(&identity, &call));
+        assert_eq!(call.operation, "session.review.decide");
+        assert_eq!(
+            call.request["params"],
+            json!({"sessionID":"ses_child","itemID":"rvw_pending"})
+        );
+        app.fresh = false;
+        assert!(!app.control_ready(&identity, &call));
+        app.fresh = true;
+        call.request["payload"]["decision"]["reply"] = json!("once");
+        assert!(!app.control_ready(&identity, &call));
+    }
+
+    #[test]
     fn home_can_open_the_location_decision_picker() {
         let mut app = App::new(
             Location {
@@ -20261,6 +20660,7 @@ mod tests {
             io::ErrorKind::ConnectionAborted,
             io::ErrorKind::BrokenPipe,
             io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
             io::ErrorKind::UnexpectedEof,
         ] {
             assert!(
@@ -21518,6 +21918,63 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_autonomy_reconciles_only_from_matching_authoritative_state() {
+        let mut app = image_app("");
+        app.id = Some("ses_owner".into());
+        app.epoch = "source-one".into();
+        app.autonomy = json!({"revision":7,"permissions":"manual"});
+        let identity = Identity::Autonomy("ses_owner".into(), r#"{"permissions":"auto"}"#.into());
+        app.track_autonomy_write(&identity);
+        app.mark_autonomy_uncertain(&identity);
+        app.status("Autonomy was not confirmed", true);
+        let frame =
+            |app: &App| crate::testing::encode(&view::frame(app, (110, 30)), (0, 0, 110, 30));
+        assert!(frame(&app).contains("Autonomy was not confirmed"));
+
+        app.reconcile_autonomy(&json!({"revision":6,"permissions":"auto"}));
+        app.reconcile_autonomy(
+            &json!({"revision":8,"permissions":"manual","effective":{"permissions":"auto"}}),
+        );
+        assert!(app.uncertain.contains(&identity));
+
+        app.epoch = "source-two".into();
+        let requested =
+            json!({"revision":8,"permissions":"auto","effective":{"permissions":"manual"}});
+        app.reconcile_autonomy(&requested);
+        assert!(app.uncertain.contains(&identity));
+
+        app.epoch = "source-one".into();
+        app.id = Some("ses_other".into());
+        app.reconcile_autonomy(&requested);
+        assert!(app.uncertain.contains(&identity));
+
+        app.id = Some("ses_owner".into());
+        app.reconcile_autonomy(&requested);
+        assert!(!app.uncertain.contains(&identity));
+        assert!(app.auto_prompt.is_none());
+        assert!(!frame(&app).contains("Autonomy was not confirmed"));
+    }
+
+    #[test]
+    fn uncertain_autonomy_default_requires_current_source_and_requested_category() {
+        let mut app = image_app("");
+        let identity = Identity::AutonomyDefault("answers", "auto");
+        app.track_autonomy_write(&identity);
+        app.mark_autonomy_uncertain(&identity);
+        assert!(app.read_autonomy_defaults);
+
+        app.reconcile_autonomy_defaults(&json!({"permissions":"auto","answers":"manual"}));
+        let source = std::mem::replace(&mut app.epoch, "different-source".into());
+        let requested = json!({"permissions":"manual","answers":"auto"});
+        app.reconcile_autonomy_defaults(&requested);
+        assert!(app.uncertain.contains(&identity));
+
+        app.epoch = source;
+        app.reconcile_autonomy_defaults(&requested);
+        assert!(!app.uncertain.contains(&identity));
+    }
+
+    #[test]
     fn parallel_session_sync_waits_for_snapshot_before_settling_controls() {
         let mut sync = SessionSync::default();
         let autonomy = json!({
@@ -21538,8 +21995,7 @@ mod tests {
             pending: Vec::new(),
             running: true,
         }));
-        sync.pending_autonomy = Some(autonomy.clone());
-        sync.autonomy = Some(Ok(()));
+        sync.autonomy = Some(Ok(autonomy));
         assert!(sync.settlement().is_none());
 
         let mut app = App::new(
@@ -21552,17 +22008,60 @@ mod tests {
         assert!(app.autonomy.is_null());
 
         sync.snapshot = true;
-        if let Some(pending) = sync.pending_autonomy.take() {
-            app.establish_autonomy(pending);
-        }
-        assert_eq!(app.autonomy["permissions"], "auto");
-
-        let controls = sync
+        assert_eq!(
+            sync.ready_autonomy()
+                .and_then(|value| value["permissions"].as_str()),
+            Some("auto")
+        );
+        let (autonomy, controls) = sync
             .settlement()
             .expect("sync should settle once snapshot, autonomy, and controls arrive")
             .unwrap();
+        app.establish_autonomy(autonomy);
+        assert_eq!(app.autonomy["permissions"], "auto");
         assert!(controls.running);
         assert!(sync.settlement().is_none());
+    }
+
+    #[test]
+    fn ready_autonomy_is_available_before_controls_settle() {
+        let mut sync = SessionSync::default();
+        let autonomy = json!({
+            "mode": "normal",
+            "permissions": "auto",
+            "guardrails": "auto",
+            "answers": "auto",
+            "revision": 1,
+            "effective": {
+                "permissions": "auto",
+                "guardrails": "auto",
+                "answers": "auto",
+                "execution": "sandboxed",
+                "deferred": false,
+                "guardrailsEnabled": true,
+            },
+        });
+        sync.autonomy = Some(Ok(autonomy));
+        assert!(sync.ready_autonomy().is_none());
+        sync.snapshot = true;
+        assert_eq!(
+            sync.ready_autonomy()
+                .and_then(|value| value["permissions"].as_str()),
+            Some("auto")
+        );
+        assert!(sync.settlement().is_none());
+    }
+
+    #[test]
+    fn superseded_sync_cannot_receive_late_autonomy_or_control_replies() {
+        let mut sync = Some(SessionSync {
+            serial: 2,
+            ..SessionSync::default()
+        });
+        assert!(SessionSync::accepts(&mut sync, 1).is_none());
+        assert!(SessionSync::accepts(&mut sync, 2).is_some());
+        sync = None;
+        assert!(SessionSync::accepts(&mut sync, 2).is_none());
     }
 
     #[test]

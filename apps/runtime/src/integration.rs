@@ -130,7 +130,8 @@ pub async fn account_skills_read(
     let session = invocation
         .core()?
         .sessions
-        .get(&id)
+        .get_async(&id)
+        .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .ok_or_else(|| account_skills_invalid("session_not_found", "Session not found"))?;
     let query = v5::LocationQuery {

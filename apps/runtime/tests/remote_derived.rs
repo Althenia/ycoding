@@ -2196,7 +2196,7 @@ async fn command_auth_cancels_and_expired_oauth_attempts_cannot_be_polled() {
             prompts: None,
             remote: Some(true),
         },
-        authorize: Arc::new(|_| {
+        authorize: Arc::new(|_, _| {
             Box::pin(async {
                 Ok(integration::Authorization::automatic(
                     "https://auth.invalid".into(),
@@ -2286,7 +2286,7 @@ async fn uncertain_auth_begin_keeps_its_reservation_without_replaying_provider_w
             prompts: None,
             remote: Some(true),
         },
-        authorize: Arc::new(move |_| {
+        authorize: Arc::new(move |_, _| {
             calls.fetch_add(1, Ordering::AcqRel);
             Box::pin(async { Err(ycoding_core::resources::credential::Error::UnknownOutcome) })
         }),

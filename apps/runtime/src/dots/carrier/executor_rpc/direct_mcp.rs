@@ -325,7 +325,7 @@ impl Endpoint {
                 Ok(()) => {}
                 Err(error) => return failure(error),
             }
-            if matches!(self.sessions.get(target), Ok(None)) {
+            if matches!(self.sessions.get_async(target).await, Ok(None)) {
                 return session_not_found(target);
             }
         }
@@ -931,7 +931,7 @@ impl LocalDirectTools {
         else {
             return invalid("sessionID must name a Session");
         };
-        if matches!(core.sessions.get(&target), Ok(None)) {
+        if matches!(core.sessions.get_async(&target).await, Ok(None)) {
             return session_not_found(&target);
         }
         let resolver = Resolver {
@@ -1063,7 +1063,7 @@ impl DirectTools for LocalDirectTools {
             if let Some(target) = target.as_ref()
                 && !mcp::DirectControls::is_mutating(name)
                 && let Some(core) = self.environment.services.core.as_ref()
-                && matches!(core.sessions.get(target), Ok(None))
+                && matches!(core.sessions.get_async(target).await, Ok(None))
             {
                 return session_not_found(target);
             }

@@ -160,11 +160,16 @@ async fn command(
         _ => "steer",
     };
     // A reused command ID returns the admitted record without resolving attachments again.
-    let admitted_before = core
-        .sessions
-        .admission(&id, &message_id, "user")
-        .map_err(|error| crate::handlers::store_failure(error, &id))?
-        .is_some();
+    let sessions = core.sessions.clone();
+    let lookup_session = id.clone();
+    let lookup_message = message_id.clone();
+    let admitted_before = ycoding_core::exec::spawn_blocking(move || {
+        sessions.admission(&lookup_session, &lookup_message, "user")
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+    .map_err(|error| crate::handlers::store_failure(error, &id))?
+    .is_some();
     let (files, paths, _admission_lease) = match payload.files {
         Some(files) if !admitted_before && !files.items.is_empty() => {
             let materialized =

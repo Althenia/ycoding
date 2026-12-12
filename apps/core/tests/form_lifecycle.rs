@@ -240,14 +240,13 @@ async fn autonomous_forms_use_valid_defaults_and_leave_impossible_fields_pending
     let input = form(
         "frm_auto",
         root.as_lossless().as_str().unwrap(),
-        r#"[{"key":"ack","type":"external","url":"https://example.com"},{"key":"flag","type":"boolean"},{"key":"count","type":"integer","minimum":2.3,"default":3},{"key":"items","type":"multiselect","required":true,"options":[{"value":"first","label":"First (Recommended)"},{"value":"second","label":"Second"}]},{"key":"name","type":"string","required":true,"minLength":10,"default":"Continuexx"}]"#,
+        r#"[{"key":"flag","type":"boolean"},{"key":"count","type":"integer","minimum":2.3,"default":3},{"key":"items","type":"multiselect","required":true,"options":[{"value":"first","label":"First (Recommended)"},{"value":"second","label":"Second"}]},{"key":"name","type":"string","required":true,"minLength":10,"default":"Continuexx"}]"#,
     );
     let wait = service.ask(input.clone()).unwrap();
     assert!(service.answered_automatically(&input.id).unwrap());
     let form::State::Answered(answer) = wait.await.unwrap() else {
         panic!("expected automatic answer");
     };
-    assert_eq!(answer.0.get(&"ack".into()), Some(&JsonValue::Bool(true)));
     assert_eq!(answer.0.get(&"count".into()), Some(&JsonValue::Number(3.0)));
     assert_eq!(
         answer.0.get(&"items".into()),
@@ -294,7 +293,7 @@ async fn autonomous_forms_use_valid_defaults_and_leave_impossible_fields_pending
 }
 
 #[compio::test]
-async fn yolo_without_an_evaluator_fills_valid_options_patterns_numbers_and_optional_fields() {
+async fn legacy_auto_mode_without_a_helper_does_not_invent_required_pattern_values() {
     let fixture = Fixture::default();
     fixture.session_with("ses_yolo", None, ["manual", "manual", "yolo"], false, None);
     let service = Forms::new(fixture.authority(), fixture.publisher());
@@ -303,25 +302,10 @@ async fn yolo_without_an_evaluator_fills_valid_options_patterns_numbers_and_opti
         "ses_yolo",
         r#"[{"key":"name","type":"string","required":true,"pattern":"^[A-Z]{3}-\\d{2}$"},{"key":"flag","type":"boolean"},{"key":"count","type":"integer","minimum":2.3},{"key":"choice","type":"string","options":[{"value":"first","label":"First"},{"value":"marked","label":"Second (Recommended)"}]},{"key":"items","type":"multiselect","options":[{"value":"first","label":"First"},{"value":"second","label":"Second"}]}]"#,
     );
-    let form::State::Answered(answer) = service.ask(input.clone()).unwrap().await.unwrap() else {
-        panic!("expected automatic fallback")
-    };
-    assert_eq!(
-        answer.0.get(&"name".into()),
-        Some(&JsonValue::String("AAA-00".into()))
-    );
-    assert_eq!(answer.0.get(&"flag".into()), Some(&JsonValue::Bool(true)));
-    assert_eq!(answer.0.get(&"count".into()), Some(&JsonValue::Number(3.0)));
-    assert_eq!(
-        answer.0.get(&"choice".into()),
-        Some(&JsonValue::String("marked".into()))
-    );
-    assert_eq!(
-        answer.0.get(&"items".into()),
-        Some(&JsonValue::Array(vec![JsonValue::String("first".into())]))
-    );
-    assert!(service.answered_automatically(&input.id).unwrap());
-    assert!(service.list(None).is_empty());
+    let _wait = service.ask(input.clone()).unwrap();
+    assert_eq!(service.state(&input.id).unwrap(), form::State::Pending);
+    assert!(!service.answered_automatically(&input.id).unwrap());
+    assert_eq!(service.list(None).len(), 1);
 }
 
 #[compio::test]

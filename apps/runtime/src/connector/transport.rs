@@ -1,4 +1,5 @@
 use super::{ConnectionFailure, Control, Credentials, Error, Intent, Peer, State, lock, quota};
+use crate::dispatch::{ReadFailure, availability_read_deadline, run_read};
 use crate::{Bulk, Dispatcher, Environment, Settled, ids, wire_trace::Trace};
 use axum::http::header::AUTHORIZATION;
 use futures_util::FutureExt as _;
@@ -417,6 +418,11 @@ struct Work {
     trace: Option<Trace>,
 }
 
+struct Response {
+    result: v5::Result,
+    bulk: Option<Bulk>,
+}
+
 struct Transfer {
     bulk: Bulk,
     id: String,
@@ -431,6 +437,7 @@ struct Driver {
     epoch: String,
     started: Instant,
     work: BTreeMap<String, Work>,
+    responses: VecDeque<Response>,
     transfers: VecDeque<Transfer>,
     active_transfers: BTreeSet<String>,
     next_transfer: u64,
@@ -724,6 +731,7 @@ async fn connect(
         epoch: String::new(),
         started: Instant::now(),
         work: BTreeMap::new(),
+        responses: VecDeque::new(),
         transfers: VecDeque::new(),
         active_transfers: BTreeSet::new(),
         next_transfer: 1,
@@ -790,7 +798,7 @@ async fn connect(
             let woke = std::mem::take(&mut woken) || quota_changed;
             let mut raised = false;
             while let Some(item) = subscriber.next().map_err(|_| Error::Transport)? {
-                driver.notification_event(core, &item)?;
+                driver.notification_event(&item);
                 raised |= matches!(&item.payload, Payload::Durable(event) if event.type_.as_str().is_some_and(|name| name.starts_with("session.created") || name.starts_with("session.deleted") || name.starts_with("session.updated")));
             }
             while coordination.next().map_err(|_| Error::Transport)?.is_some() {
@@ -817,7 +825,9 @@ async fn connect(
                     .map_err(protocol_error)?;
             }
         }
-        driver.feed_notifications(core).await?;
+        if driver.established {
+            driver.notifications.start_reads(core);
+        }
         tasks.pacing.drain(&environment);
         if driver.established {
             if Instant::now() >= next_quota_refresh {
@@ -843,8 +853,9 @@ async fn connect(
         if !control.current(intent.generation) {
             return Err(Error::Transport);
         }
-        driver.feed_transfers()?;
         driver.feed_events()?;
+        driver.feed_responses(&dispatcher)?;
+        driver.feed_transfers()?;
         let mut sent = false;
         if let Some(prepared) = driver.machine.prepare_handoff(driver.now()) {
             let track_id = prepared.track_id().map(str::to_owned);
@@ -916,9 +927,6 @@ async fn connect(
                 _ => {}
             }
         }
-        if sent {
-            continue;
-        }
         let mut deadline = if driver.established {
             Some(
                 driver
@@ -941,10 +949,12 @@ async fn connect(
             Track(Result<TrackRequest, async_channel::RecvError>),
             QuotaChanged(bool),
             Timer,
+            Notification(notifications::Finished),
+            LegacyRead,
             Completed(Result<(Done, Option<Settled>), async_channel::RecvError>),
             Incoming(Incoming),
         }
-        let event = {
+        let wait_event = async {
             let mut expiry = std::pin::pin!(ycoding_core::exec::sleep_until(expiry_at).fuse());
             let mut renew_at = std::pin::pin!(if driver.established && renewal.is_none() {
                 ycoding_core::exec::sleep_until(renew_due).fuse()
@@ -997,6 +1007,8 @@ async fn connect(
             );
             let mut completed_wait = std::pin::pin!(results.recv().fuse());
             let mut incoming_wait = std::pin::pin!(carrier.recv().fuse());
+            let mut notification = std::pin::pin!(driver.notifications.finished().fuse());
+            let mut legacy_read = std::pin::pin!(driver.events.read_ready().fuse());
             futures_util::select! {
                 _ = expiry => Event::Expired,
                 _ = renew_at => Event::StartRenew,
@@ -1006,8 +1018,23 @@ async fn connect(
                 changed = quota_wait => Event::QuotaChanged(changed),
                 _ = timer => Event::Timer,
                 result = completed_wait => Event::Completed(result),
+                result = notification => Event::Notification(result),
+                _ = legacy_read => Event::LegacyRead,
                 incoming = incoming_wait => Event::Incoming(incoming),
             }
+        };
+        let event = if sent {
+            match futures_util::future::select(
+                std::pin::pin!(wait_event),
+                std::pin::pin!(ycoding_core::exec::yield_now()),
+            )
+            .await
+            {
+                futures_util::future::Either::Left((event, _)) => event,
+                futures_util::future::Either::Right(_) => continue,
+            }
+        } else {
+            wait_event.await
         };
         match event {
             Event::Expired => return Err(ConnectionFailure::CredentialRenewal.into()),
@@ -1069,7 +1096,8 @@ async fn connect(
                     quota_published = None;
                 }
             }
-            Event::Timer => {}
+            Event::Timer | Event::LegacyRead => {}
+            Event::Notification(finished) => driver.notification_finished(finished),
             Event::Completed(result) => {
                 let Ok((done, settled)) = result else {
                     return Err(Error::Transport);
@@ -1213,7 +1241,7 @@ async fn connect(
                                     operation = %descriptor.diagnostic_name,
                                     "remote request refused because handler capacity is full"
                                 );
-                                driver.respond(v5::Result {
+                                driver.queue_result(v5::Result {
                                     request_id: request.request_id,
                                     operation_id: request.operation_id,
                                     settlement: descriptor.settlement,
@@ -1223,7 +1251,7 @@ async fn connect(
                                         )
                                         .payload(descriptor),
                                     )),
-                                })?;
+                                });
                                 continue;
                             };
                             let trace = Trace::start(descriptor);
@@ -1330,7 +1358,7 @@ async fn connect(
                                         );
                                     }
                                     driver.forget_deferred(&request_id);
-                                    driver.respond(v5::Result {
+                                    driver.queue_result(v5::Result {
                                         request_id,
                                         operation_id: descriptor.operation_id,
                                         settlement: descriptor.settlement,
@@ -1348,7 +1376,7 @@ async fn connect(
                                             )
                                             .payload(descriptor),
                                         )),
-                                    })?;
+                                    });
                                     continue;
                                 }
                             };
@@ -1479,29 +1507,40 @@ fn spawn_read<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let Some(pool) = ycoding_core::exec::CorePool::global() else {
-        return ycoding_core::exec::spawn(future);
-    };
+    let pool = ycoding_core::exec::CorePool::global();
+    let deadline = availability_read_deadline(&descriptor.diagnostic_name);
     ycoding_core::exec::spawn_local(async move {
-        let Err(error) = pool.read_responsive(None, bound, future).await else {
+        let Err(error) = run_read(pool, None, bound, deadline, future).await else {
             return;
         };
         tracing::warn!(
             operation = %descriptor.diagnostic_name,
             ?error,
-            "remote read refused because no core could serve it"
+            "remote read did not complete"
         );
         let message = match error {
-            TaskError::Overloaded => "remote request capacity is full",
-            TaskError::Cancelled | TaskError::Panicked => "remote request worker is unavailable",
+            ReadFailure::Worker(TaskError::Overloaded) => "remote request capacity is full",
+            ReadFailure::Worker(TaskError::Cancelled | TaskError::Panicked) => {
+                "remote request worker is unavailable"
+            }
+            ReadFailure::Deadline => "The runtime could not complete the read in time",
+        };
+        let failure = if descriptor
+            .error_types
+            .contains(&v5::ConnectorError::full_name())
+        {
+            crate::Failure::Connector {
+                code: v5::ConnectorErrorCode::InternalError as i32,
+                message,
+            }
+        } else {
+            crate::Failure::Unavailable(message.into())
         };
         let settled = Settled::Result(v5::Result {
             request_id: request_id.clone(),
             operation_id: descriptor.operation_id,
             settlement: descriptor.settlement,
-            outcome: Some(v5::result::Outcome::Error(
-                crate::Failure::Unavailable(message.into()).payload(&descriptor),
-            )),
+            outcome: Some(v5::result::Outcome::Error(failure.payload(&descriptor))),
         });
         let _ = completed
             .send((Done::Request(request_id), Some(settled)))
@@ -1582,14 +1621,61 @@ impl Driver {
             .map_err(protocol_error)
     }
 
-    fn respond(&mut self, result: v5::Result) -> Result<(), Error> {
-        let reserved = self.reserve(
-            v5::LedgerClass::Normal,
-            v5::frame::Body::Result(result.clone()),
-        );
-        self.machine
-            .respond(result, reserved, self.now())
-            .map_err(protocol_error)
+    fn queue_result(&mut self, result: v5::Result) {
+        self.responses.push_back(Response { result, bulk: None });
+    }
+
+    fn feed_responses(&mut self, dispatcher: &Dispatcher) -> Result<(), Error> {
+        for _ in 0..self.responses.len() {
+            let mut response = self.responses.pop_front().unwrap();
+            let mut replaced = false;
+            loop {
+                let reserved = self.reserve(
+                    v5::LedgerClass::Normal,
+                    v5::frame::Body::Result(response.result.clone()),
+                );
+                match self
+                    .machine
+                    .respond(response.result.clone(), reserved, self.now())
+                {
+                    Ok(()) => {
+                        if let Some(bulk) = response.bulk {
+                            self.push_transfer(bulk)?;
+                        }
+                        break;
+                    }
+                    Err(ProtocolError::Unknown) => {
+                        self.forget_deferred(&response.result.request_id);
+                        break;
+                    }
+                    Err(ProtocolError::Limit)
+                        if self
+                            .machine
+                            .can_fit_normal_result(&response.result, reserved) =>
+                    {
+                        self.responses.push_back(response);
+                        break;
+                    }
+                    Err(ProtocolError::Limit) if !replaced => {
+                        let result = &mut response.result;
+                        let descriptor = dispatcher
+                            .descriptor(result.operation_id)
+                            .ok_or(Error::Transport)?;
+                        self.forget_deferred(&result.request_id);
+                        result.outcome = Some(v5::result::Outcome::Error(
+                            crate::Failure::Unavailable(
+                                "Response exceeds connection wire limit".into(),
+                            )
+                            .payload(descriptor),
+                        ));
+                        response.bulk = None;
+                        replaced = true;
+                    }
+                    Err(error) => return Err(protocol_error(error)),
+                }
+            }
+        }
+        Ok(())
     }
 
     fn complete(
@@ -1601,7 +1687,7 @@ impl Driver {
         let (bulk, metadata) = match settled {
             Settled::Result(result) => {
                 if let Some(result) = self.subscription_result(result, scope)? {
-                    self.respond(result)?;
+                    self.queue_result(result);
                 }
                 return Ok(());
             }
@@ -1611,7 +1697,13 @@ impl Driver {
         let queued: usize = self
             .transfers
             .iter()
-            .map(|transfer| transfer.bulk.body.len())
+            .map(|transfer| &transfer.bulk)
+            .chain(
+                self.responses
+                    .iter()
+                    .filter_map(|response| response.bulk.as_ref()),
+            )
+            .map(|bulk| bulk.body.len())
             .sum();
         if queued + bulk.body.len() > limits::BULK_MESSAGE_BYTES as usize {
             let descriptor = dispatcher
@@ -1621,7 +1713,7 @@ impl Driver {
                 operation = %descriptor.diagnostic_name,
                 "result refused because queued bulk transfers exceed the message bound"
             );
-            return self.respond(v5::Result {
+            self.queue_result(v5::Result {
                 request_id: bulk.request_id,
                 operation_id: bulk.operation_id,
                 settlement: descriptor.settlement,
@@ -1630,13 +1722,22 @@ impl Driver {
                         .payload(descriptor),
                 )),
             });
+            return Ok(());
         }
+        if let Some(result) = metadata {
+            self.responses.push_back(Response {
+                result,
+                bulk: Some(bulk),
+            });
+            return Ok(());
+        }
+        self.push_transfer(bulk)
+    }
+
+    fn push_transfer(&mut self, bulk: Bulk) -> Result<(), Error> {
         let id = format!("connector-{}", self.next_transfer);
         self.next_transfer = self.next_transfer.checked_add(1).ok_or(Error::Transport)?;
         self.active_transfers.insert(id.clone());
-        if let Some(metadata) = metadata {
-            self.respond(metadata)?;
-        }
         self.transfers.push_back(Transfer {
             bulk,
             id,
@@ -1649,7 +1750,8 @@ impl Driver {
 
     fn cancel(&mut self, target: &v5::cancel::Target) {
         if let v5::cancel::Target::RequestId(id) = target {
-            self.events.associations.remove(id);
+            self.responses
+                .retain(|response| response.result.request_id != *id);
             self.forget_deferred(id);
         }
         let mut removed = Vec::new();

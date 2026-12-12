@@ -262,7 +262,8 @@ async fn session_get(
     let id = invocation.session(&request.params.session_id)?;
     let info = core
         .sessions
-        .get(&id)
+        .get_async(&id)
+        .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .ok_or_else(|| Failure::SessionNotFound(String::from_utf16_lossy(&units(&id))))?;
     Ok(v5::SessionGetResult {
@@ -295,11 +296,16 @@ async fn session_prompt(
         None => session_message::Id::from_event(&event_id),
     };
     // A reused input ID returns the admitted record without resolving its attachments again.
-    let admitted_before = core
-        .sessions
-        .admission(&session_id, &id, "user")
-        .map_err(|error| store_failure(error, &session_id))?
-        .is_some();
+    let sessions = core.sessions.clone();
+    let lookup_session = session_id.clone();
+    let lookup_id = id.clone();
+    let admitted_before = ycoding_core::exec::spawn_blocking(move || {
+        sessions.admission(&lookup_session, &lookup_id, "user")
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+    .map_err(|error| store_failure(error, &session_id))?
+    .is_some();
     let inline_text = convert::domain(&payload.text)?;
     let text = if let Some(upload) = &payload.text_upload {
         if !admitted_before && inline_text.code_units().next().is_some() {
@@ -415,38 +421,54 @@ async fn session_snapshot(
         .identity
         .source_epoch
         .clone();
-    let mut limit = request.query.limit.unwrap_or(SNAPSHOT_WINDOW) as usize;
+    let limit = request.query.limit.unwrap_or(SNAPSHOT_WINDOW) as usize;
     ycoding_core::exec::spawn_blocking(move || {
-        loop {
-            let snapshot = core
-                .sessions
-                .snapshot(&id, limit, before.as_deref(), &core.generation)
-                .map_err(|error| store_failure(error, &id))?;
-            let mut result = v5::SessionSnapshotResult {
-                data: v5::SessionProjection {
-                    source_epoch: convert::text(&source_epoch),
-                    session: convert::session_info(&snapshot.session)
-                        .map_err(unrepresentable_info)?,
-                    messages: v5::SessionProjectionMessages {
-                        items: messages(&snapshot.messages)?,
-                    },
-                    watermark: v5::EventLogSynced {
-                        r#type: 1,
-                        aggregate_id: convert::wire(id.as_lossless()),
-                        seq: snapshot.watermark.map(|watermark| watermark as u64),
-                    },
-                    generation_speed: snapshot
-                        .generation_speed
-                        .as_ref()
-                        .map(convert::generation_speed)
-                        .transpose()
-                        .map_err(unrepresentable_info)?,
-                    before: snapshot.before.as_deref().map(convert::text),
+        let mut snapshot = core
+            .sessions
+            .snapshot(&id, limit, before.as_deref(), &core.generation)
+            .map_err(|error| store_failure(error, &id))?;
+        let prediction = if before.is_none() {
+            core.locations
+                .cached_prediction(&snapshot.session)
+                .map(|current| v5::SessionProjectionPrediction {
+                    source_message_id: convert::wire(current.source_message_id.as_lossless()),
+                    text: convert::wire(&current.text),
+                })
+        } else {
+            None
+        };
+        let mut result = v5::SessionSnapshotResult {
+            data: v5::SessionProjection {
+                source_epoch: convert::text(&source_epoch),
+                session: convert::session_info(&snapshot.session).map_err(unrepresentable_info)?,
+                messages: v5::SessionProjectionMessages {
+                    items: messages(&snapshot.messages)?,
                 },
-            };
+                watermark: v5::EventLogSynced {
+                    r#type: 1,
+                    aggregate_id: convert::wire(id.as_lossless()),
+                    seq: snapshot.watermark.map(|watermark| watermark as u64),
+                },
+                generation_speed: snapshot
+                    .generation_speed
+                    .as_ref()
+                    .map(convert::generation_speed)
+                    .transpose()
+                    .map_err(unrepresentable_info)?,
+                before: snapshot.before.as_deref().map(convert::text),
+                prediction,
+            },
+        };
+        loop {
             match snapshot_validation(&result) {
                 Ok(()) => return Ok(result),
-                Err("byte limit" | "field count limit") if limit > 1 => limit /= 2,
+                Err("byte limit" | "field count limit") if snapshot.messages.len() > 1 => {
+                    let keep = (snapshot.messages.len() / 2).max(1);
+                    let drop_count = snapshot.messages.len() - keep;
+                    snapshot.retain_newest(keep);
+                    result.data.messages.items.drain(..drop_count);
+                    result.data.before = snapshot.before.as_deref().map(convert::text);
+                }
                 Err("byte limit" | "field count limit") => {
                     let Some(original) = snapshot.messages.first() else {
                         return Err(Failure::Unavailable(
@@ -543,9 +565,11 @@ async fn session_messages(
 ) -> Result<v5::SessionMessagesResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    let transcript = core
-        .sessions
-        .transcript(&id)
+    let sessions = core.sessions.clone();
+    let lookup = id.clone();
+    let transcript = ycoding_core::exec::spawn_blocking(move || sessions.transcript(&lookup))
+        .await
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| store_failure(error, &id))?;
     Ok(v5::SessionMessagesResult {
         data: v5::SessionMessagesResponse {
@@ -566,9 +590,11 @@ async fn session_message(
         &request.params.message_id,
     )?))
     .map_err(|_| Failure::Invalid("invalid message ID".into()))?;
-    let found = core
-        .sessions
-        .message(&message_id)
+    let sessions = core.sessions.clone();
+    let lookup = message_id.clone();
+    let found = ycoding_core::exec::spawn_blocking(move || sessions.message(&lookup))
+        .await
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| store_failure(error, &id))?;
     let Some((owner, info)) = found.filter(|(owner, _)| owner.as_lossless() == id.as_lossless())
     else {
@@ -728,8 +754,11 @@ async fn session_log(
                 .ok_or_else(|| Failure::Invalid("invalid session log cursor".into()))
         })
         .transpose()?;
-    core.sessions
-        .log(&id, after, 1)
+    let sessions = core.sessions.clone();
+    let lookup = id.clone();
+    ycoding_core::exec::spawn_blocking(move || sessions.log(&lookup, after, 1))
+        .await
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| store_failure(error, &id))?;
     Ok(v5::SessionLogResult {
         subscription_id: convert::text(&format!(

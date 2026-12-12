@@ -1,6 +1,7 @@
 mod auth;
 pub(crate) mod captured;
 mod catalog;
+mod file;
 mod session;
 pub(crate) mod target;
 
@@ -12,6 +13,8 @@ pub(crate) fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationEr
     dispatcher.handle("catalog.get", catalog::get)?;
     dispatcher.handle("session.status", session::status)?;
     dispatcher.handle("session.capturedChanges.list", captured::list)?;
+    dispatcher.handle("session.file.read", file::read)?;
+    dispatcher.handle("session.file.open", file::open)?;
     dispatcher.handle("session.family.activity", session::activity)?;
     dispatcher.handle("session.side-chat.create", session::side_create)?;
     dispatcher.handle("session.side-chat.list", session::side_list)?;

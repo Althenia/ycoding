@@ -120,6 +120,17 @@ impl Factory {
             store: store.clone(),
             settings: helpers.clone(),
         });
+        let decisions = Arc::new(ycoding_core::resources::decision::Service {
+            generation: self.globals.generation.clone(),
+            clock: self.globals.clock.clone(),
+            store: store.clone(),
+            agents: agents.clone(),
+            models: helper_models.clone(),
+            executor: self.executor.clone(),
+            flights: Default::default(),
+        });
+        services.questions.set_reviewer(decisions.clone());
+        services.forms.set_reviewer(decisions);
         let scope = state.clone();
         services
             .permissions

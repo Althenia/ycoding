@@ -1821,7 +1821,26 @@ async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
         .lines()
         .map(|line| parse_json(line).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(prompts, [parse_json(r#"{"sessionId":"fixture-session","prompt":[{"type":"text","text":"run fixture tools"}]}"#).unwrap()]);
+    assert_eq!(prompts.len(), 1, "reattaching does not replay the prompt");
+    let request = &prompts[0];
+    assert_eq!(string(field(request, "sessionId")), Some("fixture-session"));
+    let blocks = array(field(request, "prompt"));
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(string(field(&blocks[0], "type")), Some("text"));
+    let submitted = string(field(&blocks[0], "text")).unwrap();
+    let (history, current) = submitted.split_once("\n\nCurrent user request:\n").unwrap();
+    assert_eq!(current, "run fixture tools");
+    let history = parse_json(history.split_once('\n').unwrap().1).unwrap();
+    let history = array(&history);
+    assert_eq!(history.len(), 1);
+    assert_eq!(string(field(&history[0], "role")), Some("user"));
+    let content = array(field(&history[0], "content"));
+    assert_eq!(content.len(), 1);
+    assert_eq!(string(field(&content[0], "type")), Some("text"));
+    let context = string(field(&content[0], "text")).unwrap();
+    let view = parse_json(context.lines().last().unwrap()).unwrap();
+    assert!(array(field(&view, "children")).is_empty());
+    assert!(array(field(field(&view, "activeShellJobs"), "jobs")).is_empty());
     let replay = log(&client, &session, Some(cursor)).await;
     assert!(replay.iter().filter_map(sequence).all(|seq| seq > cursor));
     for kind_expected in [

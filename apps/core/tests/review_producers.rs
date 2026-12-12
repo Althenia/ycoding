@@ -273,21 +273,23 @@ async fn a_sleeping_question_without_auto_answer_defers_disabled_and_a_human_ans
 }
 
 #[compio::test]
-async fn a_sleeping_free_text_question_answers_with_auto_answer_on_and_defers_unsatisfiable() {
+async fn a_sleeping_question_distinguishes_an_unavailable_helper_from_invalid_choices() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
     modes::answers(&harness.autonomy, &root, modes::auto(true)).await;
     asleep(&harness, &root).await;
-    let Admission::Answered(answers) = harness
+    let Admission::Pending(wait) = harness
         .questions(16)
         .ask(question(&root, "que_free", "[]"))
         .unwrap()
     else {
-        panic!("auto answers free text with progression text even while asleep");
+        panic!("an unavailable helper must not invent a free-text answer");
     };
-    assert_eq!(answers.len(), 1);
-    assert!(!answers[0].is_empty());
-    assert!(harness.items(&root).is_empty());
+    assert!(matches!(
+        wait.await.unwrap(),
+        Err(questions::Error::Deferred { .. })
+    ));
+    assert_eq!(harness.items(&root)[0].deferral.reason, Reason::Unavailable);
 
     let unsatisfiable = question::Request::decode(
         &parse_json(&format!(
@@ -304,9 +306,11 @@ async fn a_sleeping_free_text_question_answers_with_auto_answer_on_and_defers_un
         wait.await.unwrap(),
         Err(questions::Error::Deferred { .. })
     ));
-    assert_eq!(
-        harness.items(&root)[0].deferral.reason,
-        Reason::InvalidRequest
+    assert!(
+        harness
+            .items(&root)
+            .iter()
+            .any(|item| item.deferral.reason == Reason::InvalidRequest)
     );
 }
 
@@ -372,7 +376,7 @@ async fn a_sleeping_required_free_text_form_answers_its_explicit_default_with_au
 }
 
 #[compio::test]
-async fn a_sleeping_required_free_text_form_without_a_default_answers_with_auto_answer_on() {
+async fn a_sleeping_required_free_text_form_without_a_helper_defers_under_auto() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
     modes::answers(&harness.autonomy, &root, modes::auto(true)).await;
@@ -387,13 +391,10 @@ async fn a_sleeping_required_free_text_form_without_a_default_answers_with_auto_
     )
     .unwrap();
     let state = forms.ask(info.clone()).unwrap().await.unwrap();
-    let form::State::Answered(answer) = state else {
-        panic!("expected an automatic fallback answer, got {state:?}");
-    };
-    assert!(answer.0.get(&"text".into()).is_some());
-    assert!(forms.answered_automatically(&info.id).unwrap());
-    assert!(harness.items(&root).is_empty());
-    assert!(harness.events("form.deferred").is_empty());
+    assert!(matches!(state, form::State::Deferred { .. }));
+    assert!(!forms.answered_automatically(&info.id).unwrap());
+    assert_eq!(harness.items(&root)[0].deferral.reason, Reason::Unavailable);
+    assert_eq!(harness.events("form.deferred").len(), 1);
 }
 
 #[compio::test]
@@ -681,7 +682,7 @@ async fn sleeping_auto_answers_questions_and_forms_with_original_values_without_
         .ask(question(
             &root,
             "que_auto",
-            r#"[{"label":"TOKEN=alpha-secret","description":"First"},{"label":"Safe","description":"Second"}]"#,
+            r#"[{"label":"TOKEN=alpha-secret (Recommended)","description":"First"},{"label":"Safe","description":"Second"}]"#,
         ))
         .unwrap()
     else {
@@ -689,10 +690,15 @@ async fn sleeping_auto_answers_questions_and_forms_with_original_values_without_
     };
     assert_eq!(
         answers,
-        vec![vec![LosslessString::from("TOKEN=alpha-secret")]]
+        vec![vec![LosslessString::from(
+            "TOKEN=alpha-secret (Recommended)"
+        )]]
     );
     let forms = harness.forms(16);
-    let info = boolean_form(&root, "frm_auto");
+    let info = form::Info::decode(&parse_json(&format!(
+        r#"{{"id":"frm_auto","sessionID":"{}","title":"Choose","fields":[{{"key":"proceed","type":"boolean","required":true,"default":true}}]}}"#,
+        text(root.as_lossless()),
+    )).unwrap()).unwrap();
     assert_eq!(
         forms.ask(info.clone()).unwrap().await.unwrap(),
         form::State::Answered(

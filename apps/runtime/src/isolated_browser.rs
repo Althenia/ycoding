@@ -11,7 +11,8 @@ async fn service(invocation: &Invocation, id: &session::Id) -> Result<Arc<Servic
     let core = invocation.core()?;
     let info = core
         .sessions
-        .get(id)
+        .get_async(id)
+        .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
     let resolver = core

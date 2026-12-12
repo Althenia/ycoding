@@ -762,14 +762,17 @@ impl Drain for RuntimeDrain {
         let active = self.active.clone();
         let successors = self.successors.clone();
         Box::pin(async move {
+            let id = request.session_id.clone();
+            let force = request.force;
+            let runner = crate::exec::spawn_blocking(move || -> Result<Option<Arc<dyn Runner>>, Error> {
             successors
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .begin(
-                    &request.session_id,
-                    pending_input_ids(&store, &request.session_id)?,
+                    &id,
+                    pending_input_ids(&store, &id)?,
                 );
-            let session = store.get(&request.session_id)?.ok_or_else(|| {
+            let session = store.get(&id)?.ok_or_else(|| {
                 Error::Runner(session_error::Error {
                     r#type: "not_found".into(),
                     message: "Session not found".into(),
@@ -778,15 +781,15 @@ impl Drain for RuntimeDrain {
             if let Some(task) = store
                 .client
                 .snapshot()?
-                .get::<TaskTable>(&super::key(request.session_id.as_lossless()))?
+                .get::<TaskTable>(&super::key(id.as_lossless()))?
             {
                 if task.state.as_str() != Some("running") {
                     tracing::warn!(
-                        sessionID = %String::from_utf16_lossy(&request.session_id.as_lossless().code_units().collect::<Vec<_>>()),
+                        sessionID = %String::from_utf16_lossy(&id.as_lossless().code_units().collect::<Vec<_>>()),
                         state = %String::from_utf16_lossy(&task.state.code_units().collect::<Vec<_>>()),
                         "Session drain skipped for non-running managed task"
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
                 if let Some(owner_pid) = task.owner_pid
                     && ledger::current_owner().is_none_or(|owner| {
@@ -796,17 +799,21 @@ impl Drain for RuntimeDrain {
                     })
                 {
                     tracing::warn!(
-                        sessionID = %String::from_utf16_lossy(&request.session_id.as_lossless().code_units().collect::<Vec<_>>()),
+                        sessionID = %String::from_utf16_lossy(&id.as_lossless().code_units().collect::<Vec<_>>()),
                         ownerPid = owner_pid,
                         "Session drain skipped for a managed task claimed by another process"
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
             }
-            if !request.force && !store.has_eligible_pending(&request.session_id)? {
-                return Ok(());
+            if !force && !store.has_eligible_pending(&id)? {
+                return Ok(None);
             }
-            let runner = locations.get(&session)?;
+            locations.get(&session).map(Some)
+            }).await.map_err(|_| Error::Closed)??;
+            let Some(runner) = runner else {
+                return Ok(());
+            };
             active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())

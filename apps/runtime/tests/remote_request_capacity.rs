@@ -187,7 +187,7 @@ async fn a_cancelled_mutation_holding_handler_capacity_refuses_only_the_next_req
     };
     assert_eq!(error.type_name, v5::ConnectorError::full_name());
     let error: v5::ConnectorError = decode_strict(&error.payload).unwrap();
-    assert_eq!(error.code, v5::ConnectorErrorCode::AgentUnavailable as i32);
+    assert_eq!(error.code, v5::ConnectorErrorCode::InternalError as i32);
 
     let _ = release.send_replace(true);
     for id in &queued {
@@ -260,7 +260,7 @@ async fn a_read_no_core_can_serve_settles_unavailable_without_closing_the_connec
     };
     assert_eq!(error.type_name, v5::ConnectorError::full_name());
     let error: v5::ConnectorError = decode_strict(&error.payload).unwrap();
-    assert_eq!(error.code, v5::ConnectorErrorCode::AgentUnavailable as i32);
+    assert_eq!(error.code, v5::ConnectorErrorCode::InternalError as i32);
 
     ycoding_core::exec::CorePool::clear_global();
     let _ = release_tx.send(());

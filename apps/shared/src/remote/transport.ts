@@ -1,7 +1,9 @@
 import { fromBinary, isFieldSet } from "@bufbuild/protobuf"
 import {
   Connection,
+  MutationClass,
   PeerRole,
+  Streaming,
   remoteDescriptors,
   remoteEventTypes,
   receiveBinary,
@@ -157,6 +159,7 @@ export type RemoteTransportRequest = {
   readonly input?: Readonly<Record<string, unknown>>
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
+  readonly hydrateLive?: false
   readonly httpBulk?: { readonly deviceID: string; readonly fetch?: BulkFetch }
   readonly moqAttachment?: { readonly deviceID: string }
 }
@@ -212,6 +215,8 @@ type Pending = {
   readonly scope: Scope
   readonly resolve: (outcome: RemoteRequestOutcome) => void
   readonly timeout: number
+  readonly deadline?: number
+  readonly expire: () => void
   readonly bulk?: { readonly path: string; readonly controller: AbortController } & (
     { readonly kind: "http"; readonly fetch: BulkFetch } | { readonly kind: "moq" }
   )
@@ -260,6 +265,7 @@ type Owner = {
   readonly socket: WebSocket
   readonly connection: Connection
   readonly pending: Map<string, Pending>
+  readonly queuedWithdrawals: Set<{ readonly start: () => void; readonly finish: (outcome: RemoteRequestOutcome) => void }>
   readonly logs: Map<string, { readonly requestID: string; readonly entry: Pending; synced: boolean; watermark?: number; execution?: unknown; readonly recall: unknown[]; readonly lifecycle: unknown[] }>
   readonly snapshots: Map<string, string>
   readonly sessionEpochs: Map<string, string>
@@ -342,6 +348,7 @@ function assembleTrackBatch(owner: Owner, requestID: number, batch: EventBatch) 
 
 const deliveryOrdinalField = FrameSchema.fields.find((field) => field.localName === "deliveryOrdinal")!
 const neverWritten = new WeakSet<RemoteRequestOutcome>()
+const readTimedOut: RemoteRequestOutcome = { status: "failed", error: { code: "timeout", message: "The request timed out." } }
 // Track rejection reasons that name a lost or replaced machine connection rather than the Session.
 const agentReasons: ReadonlySet<string> = new Set([
   "agent-unavailable",
@@ -360,8 +367,11 @@ function unsentOutcome(): RemoteRequestOutcome {
   return outcome
 }
 
+const wireField = (value: unknown, key: string): unknown => typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined
+
 export function createRemoteTransport(options: RemoteTransportOptions): RemoteTransport {
   const handlers = options.handlers ?? {}
+  const maxInFlight = options.maxInFlight ?? 32
   const now = options.now ?? (() => performance.now())
   const schedule =
     options.schedule ??
@@ -455,9 +465,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     value.cancelProbe?.()
     value.remove?.()
     for (const entry of value.pending.values()) {
-      entry.cancel()
       entry.resolve(
-        entry.sent
+        entry.deadline !== undefined && now() >= entry.deadline
+          ? readTimedOut
+          : entry.sent
           ? {
               status: "unknown",
               error: { code: "outcome_unknown", message: "The connection changed after this request was sent. Check the current state before repeating it." },
@@ -475,6 +486,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         },
       })
     }
+    for (const withdrawal of value.queuedWithdrawals) withdrawal.finish({ status: "unavailable", reason: "connection-changed" })
     value.pending.clear()
     value.pendingTrackSubs.clear()
     value.trackSubsByRequest.clear()
@@ -613,8 +625,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (decision.type === "resync") {
         if (decision.scope.target.case === "session") {
           const subscription = value.subscriptions.get(decision.scope.target.value)
-          if (decision.subscriptionID && subscription && decision.subscriptionID !== subscription.id &&
-            !value.logs.has(decision.subscriptionID)) continue
+          if (decision.subscriptionID && decision.subscriptionID !== subscription?.id) continue
           if (subscription) subscription.hydration = "invalidated"
           handlers.onResync?.(decision.scope.target.value, decision.messageID)
         }
@@ -643,7 +654,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (decision.type === "settled") {
         const entry = value.pending.get(decision.requestID)
         if (!entry) continue
-        entry.cancel()
+        if (entry.deadline !== undefined && now() >= entry.deadline) {
+          const asset = completed.find((delivery) => delivery.start.requestId === decision.requestID)
+          if (asset) value.connection.releaseBulk(asset.transferID)
+          entry.resolve(readTimedOut)
+          continue
+        }
         if (decision.status === "unsent") {
           entry.resolve(unsentOutcome())
           continue
@@ -720,7 +736,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         if (entry.operation === "session.attachment.read") {
           const delivery = completed.find((delivery) => delivery.start.requestId === decision.requestID)
           const asset = delivery && takeAsset(value.connection, delivery, value.assets)
-          if (!asset) throw new Error("Attachment ownership limit")
+          if (!asset) {
+            if (delivery) value.connection.releaseBulk(delivery.transferID)
+            entry.resolve({ status: "failed", error: { code: "internal_error", message: delivery ? "The browser attachment budget is full" : "The attachment result had no body" } })
+            continue
+          }
           const content: RemoteAsset = { ...asset, mime: decodeLossless(asset.metadata.mime!) }
           entry.resolve({
             status: "ok",
@@ -786,23 +806,26 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             }
           }
         }
-        if (entry.operation === "session.snapshot" && entry.scope.target.case === "session") {
+        if (entry.operation === "session.snapshot" && entry.admissionRequestID !== undefined && entry.scope.target.case === "session") {
           const subscription = value.subscriptions.get(entry.scope.target.value)
-          const projection = fields.data as { sourceEpoch?: string }
-          if (projection.sourceEpoch) value.sessionEpochs.set(entry.scope.target.value, projection.sourceEpoch)
-          if (subscription && subscription.requestID === entry.admissionRequestID && projection.sourceEpoch) {
-            const trackSub = value.trackSubsByID.get(subscription.id)
-            if (trackSub) completeTrackHydration(trackSub, projection.sourceEpoch)
-            if (!trackSub) {
-              subscription.hydration = "idle"
-              process(value, value.connection.completeHydration(subscription.id, projection.sourceEpoch, now()))
+          const sourceEpoch = wireField(fields.data, "sourceEpoch")
+          const snapshotSession = wireField(wireField(fields.data, "session"), "id")
+          const watermarkSession = wireField(wireField(fields.data, "watermark"), "aggregateID")
+          const sessionID = entry.scope.target.value
+          if (typeof sourceEpoch === "string" && sourceEpoch && (snapshotSession === undefined || snapshotSession === sessionID) &&
+            (watermarkSession === undefined || watermarkSession === sessionID)) {
+            value.sessionEpochs.set(sessionID, sourceEpoch)
+            if (subscription?.requestID === entry.admissionRequestID) {
+              const trackSub = value.trackSubsByID.get(subscription.id)
+              if (trackSub) completeTrackHydration(trackSub, sourceEpoch)
+              if (!trackSub) {
+                subscription.hydration = "idle"
+                process(value, value.connection.completeHydration(subscription.id, sourceEpoch, now()))
+              }
+            } else if (hasPendingAdmission(value, entry.admissionRequestID)) {
+              value.snapshots.set(entry.admissionRequestID, sourceEpoch)
             }
-          } else if (
-            projection.sourceEpoch &&
-            entry.admissionRequestID !== undefined &&
-            hasPendingAdmission(value, entry.admissionRequestID)
-          )
-            value.snapshots.set(entry.admissionRequestID, projection.sourceEpoch)
+          }
         }
         entry.resolve({ status: "ok", value: result })
         continue
@@ -856,11 +879,21 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   }
   const pump = (value: Owner) => {
     if (!currentOwner(value) || value.socket.readyState !== 1 || !value.carrier || !value.started) return
+    if (value.connection.requestSlots > 0 && value.pending.size + value.pendingTrackSubs.size < maxInFlight)
+      value.queuedWithdrawals.values().next().value?.start()
     const carrier = value.carrier
     for (;;) {
       const prepared = value.connection.prepareHandoff(now())
       process(value, value.connection.takeDecisions())
       if (!prepared || !currentOwner(value)) return
+      if (prepared.frame.body.case === "request") {
+        const entry = value.pending.get(prepared.frame.body.value.requestId)
+        if (entry?.deadline !== undefined && now() >= entry.deadline) {
+          value.connection.abortPrepared(prepared)
+          entry.expire()
+          return
+        }
+      }
       if (prepared.frame.ledger === LedgerClass.NORMAL && clientFrameDelay(value.sentAt, now()) > 0) {
         value.connection.abortPrepared(prepared)
         return
@@ -992,10 +1025,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         operations: remoteDescriptors,
         eventTypes: [...remoteEventTypes, IndexNoticeSchema.typeName],
         now: now(),
-        budgets: { pendingRequests: options.maxInFlight ?? 32, pingIntervalMs: options.pingIntervalMs ?? 20_000 },
+        budgets: { pendingRequests: maxInFlight, pingIntervalMs: options.pingIntervalMs ?? 20_000 },
         transferAbort: true,
       }),
       pending: new Map(),
+      queuedWithdrawals: new Set(),
       logs: new Map(),
       snapshots: new Map(),
       sessionEpochs: new Map(),
@@ -1103,11 +1137,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         })
         return
       }
-      if (trackEvent.type === "trackFailed") {
+      if (trackEvent.type === "trackFailed" || (trackEvent.type === "subgroupReset" && trackEvent.subgroup === 0)) {
         const trackSub = value.trackSubsByRequest.get(trackEvent.requestID)
         if (!trackSub) return
         removeTrackSub(value, trackSub, {
           notify: true,
+          unsubscribe: true,
           detail: trackEvent.code === undefined ? { reason: "track_failed" } : { code: trackEvent.code, reason: "track_failed" },
         })
       }
@@ -1299,7 +1334,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     tick(value)
   }
-  const send: RemoteTransport["request"] = (requestedOperation, input = {}) => {
+  const send = (requestedOperation: string, input: RemoteTransportRequest = {}, deadline?: number): Promise<RemoteRequestOutcome> => {
     const operation = requestedOperation === "session.message.delete" ? "session.deleteMessage" : requestedOperation
     const value = owner
     const unavailable = (reason: Extract<RemoteRequestOutcome, { status: "unavailable" }>["reason"]) => {
@@ -1315,8 +1350,26 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         error: { code: "unknown_operation", message: "This operation is not available over the remote connection." },
       })
     }
-    if (value.pending.size + value.pendingTrackSubs.size >= (options.maxInFlight ?? 32))
-      return unavailable("in-flight-limit")
+    const subscriptionID = input.input?.subscription_id
+    const trackWithdrawal = value.moqMode === "tracks" && operation === "event.unsubscribe" && typeof subscriptionID === "string" && subscriptionID.startsWith("track:")
+    const saturated = value.pending.size + value.pendingTrackSubs.size >= maxInFlight
+    if (!trackWithdrawal && (saturated || (operation === "event.unsubscribe" && value.connection.requestSlots === 0))) {
+      if (operation !== "event.unsubscribe" || value.queuedWithdrawals.size >= maxInFlight) return unavailable("in-flight-limit")
+      prepareRemoteRequest(operation, input)
+      return new Promise((resolve) => {
+        const clear = () => {
+          value.queuedWithdrawals.delete(withdrawal)
+          input.signal?.removeEventListener("abort", abort)
+        }
+        const abort = () => withdrawal.finish({ status: "unavailable", reason: "cancelled" })
+        const withdrawal = {
+          start: () => { clear(); resolve(send(operation, input)) },
+          finish: (outcome: RemoteRequestOutcome) => { clear(); resolve(outcome) },
+        }
+        value.queuedWithdrawals.add(withdrawal)
+        input.signal?.addEventListener("abort", abort, { once: true })
+      })
+    }
     const prepared = prepareRemoteRequest(operation, input)
     if (
       value.moqMode === "tracks" &&
@@ -1393,15 +1446,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         write(value, subscribed.send)
       })
     }
-    if (
-      value.moqMode === "tracks" &&
-      operation === "event.unsubscribe" &&
-      typeof input.input?.subscription_id === "string" &&
-      (value.trackSubsByID.has(input.input.subscription_id) || input.input.subscription_id.startsWith("track:"))
-    ) {
-      const targetID = input.input.subscription_id
-      const trackSub = value.trackSubsByID.get(targetID)
+    if (trackWithdrawal) {
+      const trackSub = value.trackSubsByID.get(subscriptionID)
       if (trackSub) {
+        if (prepared.scope.target.case !== "session" || prepared.scope.target.value !== trackSub.sessionID)
+          return Promise.resolve({ status: "failed", error: { code: "invalid_message", message: "The subscription belongs to another Session" } })
         trackSub.subscription.retired = true
         removeTrackSub(value, trackSub, { notify: false, unsubscribe: true })
       }
@@ -1416,7 +1465,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       controller: new AbortController(),
     } : undefined
     const admissionRequestID =
-      operation === "session.snapshot" && prepared.scope.target.case === "session"
+      operation === "session.snapshot" && input.input?.before === undefined && input.hydrateLive !== false && prepared.scope.target.case === "session"
         ? ([...value.pendingTrackSubs.values()].findLast(
             (pending) => !pending.superseded && pending.sessionID === prepared.scope.target.value,
           )?.id ??
@@ -1477,8 +1526,19 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         )
         pump(value)
       }
+      const expire = () => {
+        if (!value.pending.has(id)) return
+        if (deadline !== undefined) {
+          value.pending.delete(id)
+          process(value, value.connection.expireRequest(id, now()))
+          entry.resolve(readTimedOut)
+        } else process(value, value.connection.expireRequest(id, now()))
+        pump(value)
+      }
       const entry: Pending = {
         operation,
+        deadline,
+        expire,
         admissionRequestID,
         scope: prepared.scope,
         bulk,
@@ -1488,6 +1548,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         resolve: (outcome) => {
           if (settled) return
           settled = true
+          entry.cancel()
           value.pending.delete(id)
           bulk?.controller.abort()
           // The peer can already have handed off events or StreamEnd before it reads our unsubscribe.
@@ -1510,6 +1571,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             operation === "session.snapshot" &&
             prepared.scope.target.case === "session" &&
             outcome.status !== "ok" &&
+            !input.signal?.aborted &&
             currentOwner(value) &&
             value.connection.state === "established"
           ) {
@@ -1545,11 +1607,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         transmit: () => {
           entry.sent = true
           transmitted = now()
-          if (entry.timeout > 0)
-            entry.cancel = schedule(() => {
-              process(value, value.connection.expireRequest(id, now()))
-              pump(value)
-            }, entry.timeout)
+          if (deadline === undefined && entry.timeout > 0) entry.cancel = schedule(expire, entry.timeout)
         },
       }
       if (operation === "event.subscribe" && prepared.scope.target.case === "session") {
@@ -1558,6 +1616,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             pending.scope.target.value === prepared.scope.target.value) pending.superseded = true
       }
       value.pending.set(id, entry)
+      if (deadline !== undefined) entry.cancel = schedule(expire, Math.max(0, deadline - now()))
       input.signal?.addEventListener("abort", abort, { once: true })
       process(value, admitted.decisions)
       if (operation === "session.snapshot" && prepared.scope.target.case === "session") {
@@ -1579,21 +1638,56 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     })
   }
   const request: RemoteTransport["request"] = async (operation, input = {}) => {
+    const timeout = input.timeoutMs ?? options.requestTimeoutMs ?? 30_000
+    const descriptor = remotePayloadCodecs.get(operation)?.operation
+    const deadline = timeout > 0 && descriptor?.mutation === MutationClass.READ && descriptor.streaming !== Streaming.EVENTS
+      ? now() + timeout : undefined
     const issuedRevision = options.revision()
     const issuedEpoch = owner?.sourceEpoch
-    const outcome = await send(operation, input)
+    const outcome = await send(operation, input, deadline)
     if (!neverWritten.has(outcome) || input.signal?.aborted) return outcome
-    if (!(await untilOpen(input.signal))) return outcome
-    const admitted =
-      issuedEpoch !== undefined &&
-      owner?.sourceEpoch === issuedEpoch &&
-      (await options.admit({
-        operation,
-        ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
-        ...(input.workspaceID === undefined ? {} : { workspaceID: input.workspaceID }),
-        issuedRevision,
-      }))
-    return admitted ? send(operation, input) : { status: "unavailable", reason: "connection-changed" }
+    const admit = () => options.admit({
+      operation,
+      ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
+      ...(input.workspaceID === undefined ? {} : { workspaceID: input.workspaceID }),
+      issuedRevision,
+    })
+    if (deadline === undefined) {
+      if (!(await untilOpen(input.signal))) return outcome
+      const retryOwner = owner
+      const admitted = issuedEpoch !== undefined && retryOwner?.sourceEpoch === issuedEpoch && await admit()
+      return admitted && owner === retryOwner && currentOwner(retryOwner) ? send(operation, input) : { status: "unavailable", reason: "connection-changed" }
+    }
+    if (now() >= deadline) return readTimedOut
+    const controller = new AbortController()
+    let cancelWait: () => void = () => {}
+    const cancelled = new Promise<"cancelled">((resolve) => { cancelWait = () => resolve("cancelled") })
+    const abort = () => { controller.abort(); cancelWait() }
+    input.signal?.addEventListener("abort", abort, { once: true })
+    if (input.signal?.aborted) abort()
+    let cancelTimer = () => {}
+    const expired = new Promise<"expired">((resolve) => {
+      cancelTimer = schedule(() => { controller.abort(); resolve("expired") }, Math.max(0, deadline - now()))
+    })
+    try {
+      const open = await Promise.race([untilOpen(controller.signal), expired, cancelled])
+      if (now() >= deadline || open === "expired") return readTimedOut
+      if (open === "cancelled") return { status: "unavailable", reason: "cancelled" }
+      if (!open) return input.signal?.aborted ? { status: "unavailable", reason: "cancelled" } : outcome
+      const retryOwner = owner
+      const admitted = issuedEpoch !== undefined && retryOwner?.sourceEpoch === issuedEpoch && await Promise.race([
+        Promise.resolve(admit()),
+        expired,
+        cancelled,
+      ])
+      if (now() >= deadline || admitted === "expired") return readTimedOut
+      if (admitted === "cancelled" || input.signal?.aborted) return { status: "unavailable", reason: "cancelled" }
+      return admitted && owner === retryOwner && currentOwner(retryOwner) ? send(operation, input, deadline) : { status: "unavailable", reason: "connection-changed" }
+    } finally {
+      cancelTimer()
+      controller.abort()
+      input.signal?.removeEventListener("abort", abort)
+    }
   }
   return {
     connect,
@@ -1692,7 +1786,7 @@ function presentationView(item: Presentation): NoticePresentationView {
 
 function failureCode(type: string, kind?: string): RemoteError["code"] {
   // Operations without ServiceUnavailableError encode backend failures as InvalidRequestError.
-  if (type === "ycoding.v5.InvalidRequestError" && kind === "unavailable") return "internal_error"
+  if (type === "ycoding.v5.InvalidRequestError" && kind === "unavailable") return "service_unavailable"
   if (
     [
       "ycoding.v5.SessionNotFoundError",
@@ -1711,6 +1805,6 @@ function failureCode(type: string, kind?: string): RemoteError["code"] {
   if (type === "ycoding.v5.UnauthorizedError") return "unauthorized"
   if (type === "ycoding.v5.ForbiddenError") return "forbidden"
   if (type === "ycoding.v5.TelemetryDisabled") return "telemetry_disabled"
-  if (type === "ycoding.v5.ServiceUnavailableError") return "agent_unavailable"
+  if (type === "ycoding.v5.ServiceUnavailableError") return "service_unavailable"
   return "internal_error"
 }

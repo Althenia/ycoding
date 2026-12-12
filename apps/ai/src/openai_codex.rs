@@ -18,7 +18,7 @@ pub const ROUTE_ID: &str = "openai-codex-responses";
 pub const WEBSOCKET_ROUTE_ID: &str = "openai-codex-websocket-responses";
 pub const CATALOG_CLIENT_VERSION: &str = "0.163.0-alpha.10.2";
 pub const DESKTOP_VERSION: &str = "26.1013.31256";
-pub const CCA_DESKTOP_VERSION: &str = "26.1023.50603";
+pub const CCA_DESKTOP_VERSION: &str = "26.1204.51411";
 pub const ORIGINATOR: &str = "Codex Desktop";
 
 pub fn runtime_arch() -> &'static str {
@@ -267,7 +267,7 @@ mod identity_tests {
 
     #[test]
     fn cca_identity_changes_only_the_desktop_version() {
-        assert_eq!(CCA_DESKTOP_VERSION, "26.1023.50603");
+        assert_eq!(CCA_DESKTOP_VERSION, "26.1204.51411");
         assert_eq!(
             cca_user_agent(),
             user_agent().replace(DESKTOP_VERSION, CCA_DESKTOP_VERSION)

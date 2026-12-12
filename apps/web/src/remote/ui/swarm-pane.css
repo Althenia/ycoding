@@ -4,7 +4,7 @@
 .swarm-pane__header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--yc-space-2); }
 .swarm-pane__status { color: var(--yc-ink-secondary); font: var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); font-variant-numeric: tabular-nums; }
 .swarm-pane__tabs { display: flex; gap: var(--yc-space-1); border-block-end: var(--yc-border-width) solid var(--yc-line-subtle); }
-.swarm-pane button { min-block-size: var(--yc-control-h-dense); padding-inline: var(--yc-space-3); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-control); background: var(--yc-plane-raised); color: var(--yc-ink); font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); cursor: pointer; }
+.swarm-pane button { min-block-size: var(--yc-control-h-dense); padding-inline: var(--yc-space-3); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-control); background: var(--yc-plane-raised); color: var(--yc-ink); font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); }
 .swarm-pane button:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
 @media (hover: hover) { .swarm-pane button:hover { background: var(--yc-plane-selected); } }
 .swarm-pane__tabs button { border-color: transparent; border-end-start-radius: 0; border-end-end-radius: 0; background: transparent; }

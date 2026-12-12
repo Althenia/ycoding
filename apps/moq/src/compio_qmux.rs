@@ -308,21 +308,20 @@ impl Drop for QmuxRecvStream {
             let mut state = self.inner.state.lock().unwrap();
             let outcome = state.recv_streams.get_mut(&self.id).map(|stream| {
                 stream.handle_dropped = true;
-                let stopped_drained =
-                    if !stream.fin_received && stream.reset.is_none() && stream.stopped.is_none() {
-                        let drained = stream.drain_buffered();
-                        stream.stopped = Some(0);
-                        Some(drained)
-                    } else {
-                        None
-                    };
-                (stopped_drained, stream.can_gc())
+                let drained = stream.drain_buffered();
+                let stop =
+                    !stream.fin_received && stream.reset.is_none() && stream.stopped.is_none();
+                if stop {
+                    stream.stopped = Some(0);
+                }
+                (drained, stop, stream.can_gc())
             });
-            if let Some((stopped_drained, can_gc)) = outcome {
-                if let Some(drained) = stopped_drained {
-                    state.conn_consumed += drained;
+            if let Some((drained, stop, can_gc)) = outcome {
+                state.conn_consumed += drained;
+                if stop {
                     state.push_stop_sending(self.id, 0);
-                    state.maybe_grant_conn_data();
+                }
+                if state.maybe_grant_conn_data() || stop {
                     state.wake_driver();
                 }
                 if can_gc {

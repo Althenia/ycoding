@@ -195,7 +195,7 @@ impl Fixture {
                 prompts: None,
                 remote: None,
             },
-            authorize: Arc::new(authorize),
+            authorize: Arc::new(move |inputs, _| authorize(inputs)),
             refresh: None,
             label: None,
         };

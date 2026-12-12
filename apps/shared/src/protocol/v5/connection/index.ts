@@ -68,6 +68,10 @@ export { eventFrameBytes, eventReservationBytes, lateHeaderReservation } from ".
 export { defaultBudgets, ReservationBudget } from "./budgets.js"
 export type { Budgets, ConfigurableBudgets } from "./budgets.js"
 
+const tinyPongHeadroom = 0
+const tinyPingHeadroom = 1
+const tinyDataHeadroom = 2
+
 export type Options = {
   role: PeerRole
   peer: PeerRole
@@ -245,6 +249,7 @@ export class Connection {
   private pingID = 0n
   private outstandingPing?: bigint
   private peerPing = 0n
+  private pendingPong?: bigint
   private tinyReceiptSent = 0n
   private readyHanded = false
   private helloHanded = false
@@ -919,10 +924,12 @@ export class Connection {
   acceptIncoming(token: Incoming, frame: Frame, now: number): Decision[] {
     if (!this.incoming.has(token)) throw new Error("incoming reservation")
     if (token.authority !== this.authority) return this.close(FailureCategory.DIRECTION, 4403)
-    const decisions = this.advance(now)
+    const decisions = this.check(now)
     if (this.phase === "closed") return decisions
-    if (this.phase === "established" || this.phase === "confirm")
-      return [...decisions, ...this.established(token, frame, now)]
+    if (this.phase === "established" || this.phase === "confirm") {
+      const received = this.established(token, frame, now)
+      return [...decisions, ...received, ...this.advance(now)]
+    }
     this.releaseIncoming(token)
     if (frame.revision !== Number(WireLimit.REVISION))
       return this.close(FailureCategory.INCOMPATIBLE, undefined, contractVersionMismatch(frame.revision))
@@ -1206,8 +1213,9 @@ export class Connection {
     const prepared = this.prepared && this.classify(this.prepared.record.frame) === kind ? [this.prepared.record] : []
     const records = [...queued, ...prepared]
     const bytes = records.reduce((total, record) => total + record.bytes, 0)
-    const ledger = this.ledgers.get(kind)!
     const count = frame.body.case === "eventBatch" ? frame.body.value.events.length : 0
+    const control = frame.body.case === "control" ? frame.body.value.kind.case : undefined
+    const headroom = control === "pong" ? tinyPongHeadroom : control === "ping" ? tinyPingHeadroom : tinyDataHeadroom
     const over =
       kind === LedgerClass.NORMAL
         ? bytes + reserveBytes > this.budgets.normalQueueBytes
@@ -1218,9 +1226,7 @@ export class Connection {
             count > this.budgets.eventBatchCount
           : kind === LedgerClass.BULK
             ? bytes + reserveBytes > this.budgets.bulkWindowBytes
-            : reserveBytes > this.budgets.tinyFrameBytes ||
-              bytes + reserveBytes + ledger.handedBytes > this.budgets.tinyBytes ||
-              records.length + ledger.sent.length >= this.budgets.tinyCount
+            : reserveBytes > this.budgets.tinyFrameBytes || !this.hasTinyRoom(headroom, reserveBytes)
     if (over) {
       if (kind === LedgerClass.TINY) return []
       return this.close(FailureCategory.LIMIT)
@@ -1410,7 +1416,9 @@ export class Connection {
           connectionEpoch: this.epoch,
           ledger: kind,
           deliveryOrdinal: sentOrdinal + 1n,
-          tinyConsumedThrough: this.ledgers.get(LedgerClass.TINY)!.consumed,
+          ...(record.trackID === undefined
+            ? { tinyConsumedThrough: this.ledgers.get(LedgerClass.TINY)!.consumed }
+            : {}),
         })
       : record.frame
     const token: Prepared = {
@@ -1442,7 +1450,7 @@ export class Connection {
     if (kind) {
       const trackID = this.prepared.record.trackID
       const priority = this.prepared.record.priority
-      this.tinyReceiptSent = token.frame.tinyConsumedThrough
+      if (has(token.frame, "tinyConsumedThrough")) this.tinyReceiptSent = token.frame.tinyConsumedThrough
       const delivery: Delivery = {
         ordinal: 0n,
         bytes: exactBytes,
@@ -1491,6 +1499,10 @@ export class Connection {
     }
     if (!kind) this.reservation.release(token.reservedBytes)
     if (token.frame.body.case === "hello") this.helloHanded = true
+    if (token.frame.body.case === "control" && token.frame.body.value.kind.case === "ping") {
+      this.outstandingPing = token.frame.body.value.kind.value.id
+      this.lastPing = now
+    }
     if (token.frame.body.case === "ready") {
       this.readyHanded = true
       this.deadline = now + this.budgets.handshakeTimeoutMs
@@ -1519,15 +1531,14 @@ export class Connection {
     const decisions = this.check(now)
     if (this.phase === "closed") return decisions
     if (this.phase === "established") {
+      const pongDeadline = this.pongDeadline()
+      if (pongDeadline !== undefined && now >= pongDeadline) return [...decisions, ...this.close(FailureCategory.LIMIT)]
+      const pong = this.flushPong(now)
       const httpCredits = this.flushHttpCredits(now)
       const credits = this.flushCredits(now)
-      const heartbeat =
-        this.options.role !== PeerRole.RELAY &&
-        now - this.lastPing >= this.budgets.pingIntervalMs &&
-        this.outstandingPing === undefined
-          ? this.ping(now)
-          : []
-      return [...decisions, ...httpCredits, ...credits, ...heartbeat]
+      const due = this.pingDue()
+      const heartbeat = due !== undefined && now >= due ? this.ping(now) : []
+      return [...decisions, ...pong, ...httpCredits, ...credits, ...heartbeat]
     }
     return decisions
   }
@@ -1535,9 +1546,8 @@ export class Connection {
   nextDeadline(): number | undefined {
     if (this.phase === "closed") return undefined
     let deadline = this.deadline
-    const relay = this.options.role === PeerRole.RELAY
     for (const ledger of this.ledgers.values()) {
-      if (relay && ledger.kind === LedgerClass.TINY) continue
+      if (ledger.kind === LedgerClass.TINY) continue
       const oldest = ledger.sent[0]
       if (oldest) deadline = Math.min(deadline, oldest.time + this.budgets.deliveryTimeoutMs)
     }
@@ -1564,9 +1574,10 @@ export class Connection {
       for (const record of this.queue) {
         if (record.available > this.now) deadline = Math.min(deadline, record.available)
       }
-      if (this.hasTinyRoom()) {
-        if (!relay && this.outstandingPing === undefined)
-          deadline = Math.min(deadline, this.lastPing + this.budgets.pingIntervalMs)
+      const probe = this.pongDeadline() ?? this.pingDue()
+      if (probe !== undefined) deadline = Math.min(deadline, Math.max(probe, this.now))
+      if (this.pendingPong !== undefined && this.hasTinyRoom(tinyPongHeadroom)) deadline = Math.min(deadline, this.now)
+      if (this.hasTinyRoom(tinyDataHeadroom)) {
         const credit = this.creditDeferred(this.now)
         const creditLedgers = [
           ...this.ledgers.values(),
@@ -1597,6 +1608,7 @@ export class Connection {
       this.phase !== "established" ||
       this.queue.length ||
       this.prepared ||
+      this.pendingPong !== undefined ||
       this.incoming.size ||
       this.notifications.length ||
       this.pending.size ||
@@ -1752,7 +1764,7 @@ export class Connection {
     if (!this.reservation.reserve(this.retainedBytes)) throw new Error("reservation")
   }
 
-  private hasTinyRoom(): boolean {
+  private hasTinyRoom(headroom: number, frameBytes = this.budgets.tinyFrameBytes): boolean {
     const ledger = this.ledgers.get(LedgerClass.TINY)!
     let count = ledger.sent.length
     let bytes = ledger.handedBytes
@@ -1766,7 +1778,12 @@ export class Connection {
       count++
       bytes += prepared.bytes
     }
-    return count < this.budgets.tinyCount && bytes + this.budgets.tinyFrameBytes <= this.budgets.tinyBytes
+    const countLimit = this.budgets.tinyCount - Math.min(headroom, Math.max(0, this.budgets.tinyCount - 1))
+    const reserved = Math.min(
+      headroom,
+      Math.max(0, Math.floor(this.budgets.tinyBytes / this.budgets.tinyFrameBytes) - 1),
+    )
+    return count < countLimit && bytes + frameBytes <= this.budgets.tinyBytes - reserved * this.budgets.tinyFrameBytes
   }
 
   private check(now: number): Decision[] {
@@ -1775,11 +1792,7 @@ export class Connection {
     if (this.phase === "closed") return []
     if (now >= this.deadline) return this.close(FailureCategory.INCOMPATIBLE)
     if (
-      [...this.ledgers.values()].some(
-        (ledger) =>
-          !(this.options.role === PeerRole.RELAY && ledger.kind === LedgerClass.TINY) &&
-          ledger.stalled(now, this.budgets),
-      )
+      [...this.ledgers.values()].some((ledger) => ledger.kind !== LedgerClass.TINY && ledger.stalled(now, this.budgets))
     )
       return this.close(FailureCategory.LIMIT)
     if (
@@ -2011,24 +2024,25 @@ export class Connection {
       this.tracksEnabled &&
       kind !== LedgerClass.TINY &&
       token.byteLength > classCap - this.totalOutstandingReceivedBytes(kind)
-    const windowLimit =
-      trackID !== undefined && kind !== LedgerClass.TINY ? this.trackWindowCap(kind) : ledger.window
+    const windowLimit = trackID !== undefined && kind !== LedgerClass.TINY ? this.trackWindowCap(kind) : ledger.window
     if (
       aggregateExceeded ||
       token.byteLength > windowLimit - ledger.outstandingBytes ||
       (kind === LedgerClass.TINY &&
-        (token.byteLength > this.budgets.tinyFrameBytes || ledger.received.length >= this.budgets.tinyCount)) ||
+        (token.byteLength > this.budgets.tinyFrameBytes ||
+          ledger.receivedOrdinal - this.tinyReceiptSent >= BigInt(this.budgets.tinyCount))) ||
       !this.rate("receive", kind, token.byteLength, now)
     )
       return this.close(FailureCategory.LIMIT)
     if (has(frame, "tinyConsumedThrough")) {
-      const freed = this.ledgers.get(LedgerClass.TINY)!.credit(frame.tinyConsumedThrough, true)
-      if (freed === undefined) return this.close(FailureCategory.MALFORMED)
-      this.reservation.release(freed)
-    }
-    if (this.options.role === PeerRole.RELAY && this.ledgers.get(LedgerClass.TINY)!.stalled(now, this.budgets)) {
-      this.releaseIncoming(token)
-      return this.close(FailureCategory.LIMIT)
+      const tiny = this.ledgers.get(LedgerClass.TINY)!
+      const receipt = frame.tinyConsumedThrough
+      if (receipt < 0n) return this.close(FailureCategory.MALFORMED)
+      if (!this.tracksEnabled || receipt >= tiny.credited) {
+        const freed = tiny.credit(receipt, true)
+        if (freed === undefined) return this.close(FailureCategory.MALFORMED)
+        this.reservation.release(freed)
+      }
     }
     this.incoming.delete(token)
     ledger.receivedOrdinal++
@@ -2211,19 +2225,7 @@ export class Connection {
     }
     if (control.case === "ping" && control.value.id > this.peerPing) {
       this.peerPing = control.value.id
-      const generated = this.queueFrame(
-        {
-          case: "control",
-          value: create(ControlSchema, {
-            kind: { case: "pong", value: create(PongSchema, { id: control.value.id }) },
-          }),
-        },
-        this.budgets.tinyFrameBytes,
-        now,
-        false,
-        true,
-      )
-      if (this.state === "closed") return generated
+      this.pendingPong = control.value.id
     }
     if (control.case === "pong" && control.value.id === this.outstandingPing) this.outstandingPing = undefined
     const cancellations: Decision[] = []
@@ -2260,13 +2262,7 @@ export class Connection {
     if (kind === LedgerClass.TINY) {
       const bytes = ledger.consume(frame.deliveryOrdinal, now)!
       this.reservation.release(bytes)
-      const receipt =
-        forwarded.some((entry) => entry.type === "httpBulkReleased" && entry.consumed) &&
-        this.outstandingPing === undefined &&
-        ledger.consumed - this.tinyReceiptSent >= BigInt(Math.max(1, Math.floor(this.budgets.tinyCount / 2)))
-          ? this.ping(now)
-          : []
-      return [...cancellations, ...forwarded, ...receipt]
+      return [...cancellations, ...forwarded]
     }
     return [...forwarded, { type: "control", frame }]
   }
@@ -2681,9 +2677,51 @@ export class Connection {
     this.prepared = undefined
   }
 
+  private pongDeadline(): number | undefined {
+    return this.outstandingPing === undefined ? undefined : this.lastPing + this.budgets.deliveryTimeoutMs
+  }
+
+  private pingDue(): number | undefined {
+    if (this.phase !== "established" || this.outstandingPing !== undefined || !this.hasTinyRoom(tinyPingHeadroom))
+      return undefined
+    const tiny = this.ledgers.get(LedgerClass.TINY)!
+    const queued = this.queue.filter((record) => this.classify(record.frame) === LedgerClass.TINY)
+    const prepared = this.prepared?.record.frame
+    const isPing = (frame: Frame) => frame.body.case === "control" && frame.body.value.kind.case === "ping"
+    if ((prepared && isPing(prepared)) || queued.some((record) => isPing(record.frame))) return undefined
+    const threshold = Math.max(2, Math.floor(this.budgets.tinyCount / 2))
+    if (
+      !queued.length &&
+      (!prepared || this.classify(prepared) !== LedgerClass.TINY) &&
+      (tiny.consumed - this.tinyReceiptSent >= BigInt(threshold) ||
+        tiny.sent.length >= threshold ||
+        (tiny.sent.length >= 2 && tiny.handedBytes >= this.budgets.tinyBytes / 2))
+    )
+      return this.now
+    return this.options.role === PeerRole.RELAY ? undefined : this.lastPing + this.budgets.pingIntervalMs
+  }
+
+  private flushPong(now: number): Decision[] {
+    if (this.pendingPong === undefined || !this.hasTinyRoom(tinyPongHeadroom)) return []
+    const before = this.queue.length
+    const decisions = this.queueFrame(
+      {
+        case: "control",
+        value: create(ControlSchema, { kind: { case: "pong", value: create(PongSchema, { id: this.pendingPong }) } }),
+      },
+      this.budgets.tinyFrameBytes,
+      now,
+      false,
+      true,
+    )
+    if (this.queue.length > before) this.pendingPong = undefined
+    return decisions
+  }
+
   private ping(now: number): Decision[] {
     const before = this.queue.length
     const id = this.pingID + 1n
+    if (id >= 1n << 64n) return this.close(FailureCategory.LIMIT)
     const decisions = this.queueFrame(
       {
         case: "control",
@@ -2698,8 +2736,6 @@ export class Connection {
     )
     if (this.queue.length === before) return decisions
     this.pingID = id
-    this.outstandingPing = id
-    this.lastPing = now
     return decisions
   }
 

@@ -666,11 +666,12 @@ async fn serve(application: Application<'_>, message: &JsonValue, id: JsonValue)
         Application::Direct(_) => None,
     };
     if method.starts_with("resources/") {
-        let Some(cx) = relay else {
+        if let Some(cx) = relay {
+            if !cx.authorized() {
+                return super::unavailable();
+            }
+        } else if !matches!(method, "resources/list" | "resources/templates/list") {
             return failure(404, -32601, "Method not found", None, id);
-        };
-        if !cx.authorized() {
-            return super::unavailable();
         }
     }
     let params = get(message, "params");
@@ -819,15 +820,32 @@ async fn serve(application: Application<'_>, message: &JsonValue, id: JsonValue)
                 Err(()) => in_band(id, -32001, "MCP catalog is unavailable"),
             }
         }
+        "ping" if relay.is_none() => {
+            success(id, method, JsonValue::Object(Default::default()), false)
+        }
+        "prompts/list" if relay.is_none() => success(
+            id,
+            method,
+            object([("prompts", JsonValue::Array(vec![]))]),
+            false,
+        ),
         "resources/templates/list" => success(
             id,
             method,
             object([("resourceTemplates", JsonValue::Array(vec![]))]),
             false,
         ),
-        "resources/list" => match relay.and_then(|cx| cx.access.list().ok()) {
-            Some(result) => success(id, method, result, false),
-            None => super::unavailable(),
+        "resources/list" => match relay {
+            Some(cx) => match cx.access.list().ok() {
+                Some(result) => success(id, method, result, false),
+                None => super::unavailable(),
+            },
+            None => success(
+                id,
+                method,
+                object([("resources", JsonValue::Array(vec![]))]),
+                false,
+            ),
         },
         "resources/read" => {
             let Some(uri) = params.and_then(|params| get(params, "uri")).and_then(text) else {

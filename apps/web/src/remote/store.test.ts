@@ -6,7 +6,10 @@ import {
 import { fixtureSourceEpoch } from "../../test/wire-peer"
 import { storeTracksFixture } from "../../test/tracks-store"
 
-test("PUBLISH_DONE(INTERNAL_ERROR) ends only the session track and resumes on the same connection without Reconnecting", async () => {
+test.each([
+  { reason: "encoder_fault", notice: "interrupted" },
+  { reason: "event exceeds transfer bound", notice: "exceeded the transfer limit" },
+])("PUBLISH_DONE(INTERNAL_ERROR: $reason) ends only the session track and resumes on the same connection", async ({ reason, notice }) => {
   const f = storeTracksFixture()
   try {
     await f.flushMicrotasks()
@@ -23,7 +26,7 @@ test("PUBLISH_DONE(INTERNAL_ERROR) ends only the session track and resumes on th
     f.transportKinds.length = 0
     f.connectionKinds.length = 0
 
-    socket.publishDone(firstReqID!, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "encoder_fault")
+    socket.publishDone(firstReqID!, MOQ_PUBLISH_DONE_INTERNAL_ERROR, reason)
     await f.flushMicrotasks()
 
     expect(f.sockets).toHaveLength(1)
@@ -33,7 +36,7 @@ test("PUBLISH_DONE(INTERNAL_ERROR) ends only the session track and resumes on th
     expect(f.transportKinds.every((kind) => kind === "open")).toBe(true)
     expect(f.connectionKinds.every((kind) => kind === "connected")).toBe(true)
     expect(f.notices.some((notice) => notice?.includes("Reconnecting") === true)).toBe(false)
-    expect(f.store.state().notice).toContain("interrupted")
+    expect(f.store.state().notice).toContain(notice)
     expect(f.subscribes(socket, "session/ses_a/live")).toHaveLength(2)
     expect(f.snapshotCounts.get("ses_a")).toBe(2)
 
@@ -51,6 +54,8 @@ test("PUBLISH_DONE(INTERNAL_ERROR) ends only the session track and resumes on th
     ])
     await f.advance(10)
     expect(f.store.state().view?.status).toBe("running")
+    expect(f.subscribes(socket, "session/ses_a/live")).toHaveLength(2)
+    expect(f.snapshotCounts.get("ses_a")).toBe(2)
   } finally {
     f.cleanup()
   }

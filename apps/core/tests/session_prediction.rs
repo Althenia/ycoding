@@ -28,18 +28,120 @@ fn plain() -> Input {
 }
 
 #[compio::test]
-async fn execution_success_does_not_request_or_publish_a_prediction() {
+async fn auto_mode_generates_caches_deduplicates_and_clears_on_invalidation() {
     within(async {
         let f = ready(Options::default()).await;
+        let service = f.prediction();
         let observer = f.observe();
         f.publish(
             "session.execution.succeeded.1",
             r#"{"sessionID":"ses_one"}"#,
         )
         .await;
-        ycoding_core::exec::sleep(Duration::from_millis(200)).await;
+        let mut received = Vec::new();
+        for _ in 0..100 {
+            received.extend(predictions(&drain(&observer)));
+            if !received.is_empty() {
+                break;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(received.len(), 1);
+        assert_eq!(text(&field(&received[0], "sessionID")), "ses_one");
+        assert_eq!(
+            text(&field(&received[0], "sourceMessageID")),
+            "msg_assistant"
+        );
+        assert_eq!(text(&field(&received[0], "text")), SUGGESTION);
+        let cached = service.current(&f.id).expect("cached prediction");
+        assert_eq!(
+            cached.source_message_id.as_lossless().as_str(),
+            Some("msg_assistant")
+        );
+        assert_eq!(cached.text.as_str(), Some(SUGGESTION));
+
+        f.publish(
+            "session.execution.succeeded.1",
+            r#"{"sessionID":"ses_one"}"#,
+        )
+        .await;
+        ycoding_core::exec::sleep(Duration::from_millis(120)).await;
+        assert_eq!(f.provider.seen().len(), 1);
+
+        f.admit("Start the next task").await;
+        let mut cleared = Vec::new();
+        for _ in 0..100 {
+            cleared.extend(predictions(&drain(&observer)));
+            if !cleared.is_empty() {
+                break;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(text(&field(&cleared[0], "sessionID")), "ses_one");
+        assert_eq!(
+            text(&field(&cleared[0], "sourceMessageID")),
+            "msg_assistant"
+        );
+        assert_eq!(text(&field(&cleared[0], "text")), "");
+        assert!(service.current(&f.id).is_none());
+        service.shutdown();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn manual_and_off_modes_control_auto_and_manual_prediction() {
+    within(async {
+        let f = ready(Options::default()).await;
+        let manual = prediction::Service::with_mode(
+            f.dependencies.clone(),
+            f.autonomy.clone(),
+            ycoding_core::tools::policy::helper::PredictionMode::Manual,
+        );
+        let observer = f.observe();
+        f.publish(
+            "session.execution.succeeded.1",
+            r#"{"sessionID":"ses_one"}"#,
+        )
+        .await;
+        ycoding_core::exec::sleep(Duration::from_millis(150)).await;
         assert!(f.provider.seen().is_empty());
         assert!(predictions(&drain(&observer)).is_empty());
+
+        assert_eq!(
+            manual.request(&f.id, plain()).await.as_deref(),
+            Some(SUGGESTION)
+        );
+        assert!(manual.current(&f.id).is_some());
+        assert_eq!(predictions(&drain(&observer)).len(), 1);
+
+        f.publish(
+            "session.model.selected.1",
+            r#"{"sessionID":"ses_one","model":{"providerID":"openai","id":"other"}}"#,
+        )
+        .await;
+        let mut cleared = Vec::new();
+        for _ in 0..100 {
+            cleared.extend(predictions(&drain(&observer)));
+            if !cleared.is_empty() {
+                break;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(text(&field(&cleared[0], "text")), "");
+        assert!(manual.current(&f.id).is_none());
+        manual.shutdown();
+
+        let off = prediction::Service::with_mode(
+            f.dependencies.clone(),
+            f.autonomy.clone(),
+            ycoding_core::tools::policy::helper::PredictionMode::Off,
+        );
+        assert_eq!(off.request(&f.id, plain()).await, None);
+        assert_eq!(f.provider.seen().len(), 1);
+        off.shutdown();
     })
     .await;
 }

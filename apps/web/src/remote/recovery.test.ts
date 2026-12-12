@@ -8,6 +8,76 @@ import { promptReceipt, transcriptPresentation } from "./view-model"
 
 type Dispatch = Extract<Decision, { type: "dispatch" }>
 
+test("a failed watermark probe never turns inventory refresh into another head snapshot", async () => {
+  let probes = 0
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.log.read" || request.input?.execution !== true) return false
+    probes += 1
+    if (probes === 1) return false
+    peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", ref: "fixture", message: "Log temporarily unavailable" })
+    return true
+  } })
+  try {
+    await f.store.selectSession("ses_a")
+    for (let i = 0; i < 3; i += 1) {
+      f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
+      await f.advance(1_000)
+    }
+    expect(probes).toBeGreaterThan(1)
+    expect(f.snapshotCounts.get("ses_a")).toBe(1)
+    expect(f.store.state().live).toMatchObject({ sessionID: "ses_a", status: "live", verified: true })
+  } finally { f.cleanup() }
+})
+
+test("an inventory probe repairs a confirmed newer watermark only once while it is unchanged", async () => {
+  let watermark = 0
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.log.read" || request.input?.execution !== true) return false
+    peer.result(dispatch, { data: { items: [], watermark } })
+    return true
+  } })
+  try {
+    await f.store.selectSession("ses_a")
+    await f.advance(1_000)
+    watermark = 7
+    for (let i = 0; i < 3; i += 1) {
+      f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
+      await f.advance(1_000)
+    }
+    expect(f.snapshotCounts.get("ses_a")).toBe(2)
+    expect(f.store.state().view?.watermark).toBe(0)
+  } finally { f.cleanup() }
+})
+
+test("switching Sessions cancels an obsolete head instead of letting it replace the selected history", async () => {
+  let oldHead: string | undefined
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.snapshot" || request.sessionID !== "ses_a") return false
+    oldHead = dispatch.requestID
+    peer.holdMessages = true
+    peer.result(dispatch, snapshot("ses_a", [userMessage("msg_old", "Obsolete")], 10))
+    return true
+  } })
+  try {
+    const first = f.store.selectSession("ses_a")
+    await f.flushMicrotasks()
+    expect(oldHead).toBeDefined()
+    const peer = f.sockets[0]!
+    const second = f.store.selectSession("ses_b")
+    expect(peer.sent.flatMap(({ body }) => body.case === "control" && body.value.kind.case === "cancel" ? [body.value.kind.value.target] : []))
+      .toContainEqual({ case: "requestId", value: oldHead! })
+    peer.releaseMessages()
+    await f.advance(1_100)
+    await second
+    await first
+    expect(f.store.state().view).toMatchObject({ id: "ses_b" })
+    expect(f.store.state().view?.messages.some((message) => message.id === "msg_old")).toBe(false)
+    expect(f.store.state().live).toMatchObject({ sessionID: "ses_b", status: "live", verified: true })
+    expect(f.snapshotCounts.get("ses_b")).toBe(1)
+    expect(peer.failures).toEqual([])
+  } finally { f.cleanup() }
+})
+
 const userMessage = (id: string, text: string) => ({ id, type: "user", text, files: [], agents: [], time: { created: 1 } })
 
 const snapshot = (sessionID: string, messages: readonly unknown[], seq: number, sourceEpoch = fixtureSourceEpoch) => ({
@@ -390,4 +460,3 @@ describe("transcript presentation", () => {
     expect(transcriptPresentation(input as Parameters<typeof transcriptPresentation>[0])).toEqual(expected as ReturnType<typeof transcriptPresentation>)
   })
 })
-

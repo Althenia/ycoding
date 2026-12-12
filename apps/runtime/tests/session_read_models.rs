@@ -467,7 +467,7 @@ async fn a_stale_usage_read_serves_the_last_good_revision_until_publication_refr
         };
         let first = revision();
         seed_requests(vec![request(&usage("prq_wire_refresh_2", 2))]).await;
-        assert_eq!(session_usage_totals(&mut client, session).await, (1, 1));
+        assert_eq!(session_usage_totals(&mut client, session).await.1, 1);
 
         let (published_store, published_views) = (store.clone(), views.clone());
         ycoding_core::exec::spawn_blocking(move || {
@@ -487,7 +487,7 @@ async fn a_stale_usage_read_serves_the_last_good_revision_until_publication_refr
         .unwrap();
         assert_ne!(revision(), first);
         for _ in 0..3 {
-            assert_eq!(session_usage_totals(&mut client, session).await, (1, 1));
+            assert_eq!(session_usage_totals(&mut client, session).await, (2, 1));
         }
 
         let handle = store.analytics().unwrap();

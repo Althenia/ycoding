@@ -1143,7 +1143,15 @@ fn durable_text_ended_record(session_id: &str, seq: u64, text_len: usize) -> v5:
             sequence: seq,
             version: 1,
         }),
-        event: payload("ycoding.v5.PublicEvent", &value),
+        event: v5::TypedPayload {
+            type_name: v5::PublicEvent::full_name(),
+            payload: domain_json::encode(
+                &v5::PublicEvent::full_name(),
+                &value,
+                limits::BULK_MESSAGE_BYTES as usize,
+            )
+            .unwrap(),
+        },
     }
 }
 
@@ -1919,6 +1927,155 @@ fn log_track_record(seq: u64, synced: bool) -> v5::EventRecord {
         }),
         event: payload("ycoding.v5.SessionLogItem", &value),
     }
+}
+
+fn event_fragments(record: &v5::EventRecord) -> Vec<v5::EventRecord> {
+    let bytes = record.encode_to_vec();
+    let piece_bytes = limits::BULK_PIECE_BYTES as usize;
+    bytes
+        .chunks(piece_bytes)
+        .enumerate()
+        .map(|(index, data)| v5::EventRecord {
+            event_id: record.event_id.clone(),
+            created_ms: record.created_ms,
+            durable: None,
+            event: v5::TypedPayload {
+                type_name: v5::TrackEventFragment::full_name(),
+                payload: v5::TrackEventFragment {
+                    total_bytes: bytes.len() as u32,
+                    offset: (piece_bytes * index) as u32,
+                    data: data.to_vec(),
+                }
+                .encode_to_vec(),
+            },
+        })
+        .collect()
+}
+
+#[compio::test]
+async fn native_fragment_scope_must_match_the_live_track() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let requests = peer.socket.take_track_requests().unwrap();
+    let (mut live, _, publisher) = accepted(client.subscribe_session(SESSION), &requests).await;
+    let record = durable_text_ended_record("ses_other", 10, limits::SERVER_FRAME_BYTES as usize);
+    let other_scope = wire::scope(v5::scope::Target::Session("ses_other".into()));
+    for (index, fragment) in event_fragments(&record).into_iter().enumerate() {
+        assert!(publisher.send(track_event_frame(
+            "live",
+            other_scope.clone(),
+            Some(index as u64 + 1),
+            vec![fragment],
+        )));
+    }
+    assert!(matches!(
+        timeout(GUARD, live.next()).await.unwrap(),
+        Err(Error::ResyncRequired("event track scope changed"))
+    ));
+
+    let (mut live, _, publisher) = accepted(client.subscribe_session(SESSION), &requests).await;
+    assert!(publisher.send(track_event_frame(
+        "live",
+        session_scope(),
+        Some(1),
+        vec![durable_text_ended_record(SESSION, 11, 8)],
+    )));
+    let event = timeout(GUARD, live.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        wire::field(&event, "id"),
+        Some(&wire::text(&format!("evt-{SESSION}-11")))
+    );
+}
+
+#[compio::test]
+async fn interrupted_native_fragment_never_advances_log_cursor_and_clean_retry_reassembles() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let requests = peer.socket.take_track_requests().unwrap();
+    let (mut log, track, publisher) =
+        accepted(client.subscribe_session_log(SESSION), &requests).await;
+    let scope = session_scope();
+    let sub_id = track.rsplit('/').next().unwrap();
+    assert!(publisher.send(track_event_frame(
+        sub_id,
+        scope.clone(),
+        Some(1),
+        vec![log_track_record(5, false)],
+    )));
+    assert!(timeout(GUARD, log.next()).await.unwrap().unwrap().is_some());
+    assert_eq!(log.cursor(), Some(5));
+
+    let record = durable_text_ended_record(SESSION, 6, limits::SERVER_FRAME_BYTES as usize);
+    let record = v5::EventRecord {
+        event: v5::TypedPayload {
+            type_name: v5::SessionLogItem::full_name(),
+            payload: domain_json::encode(
+                &v5::SessionLogItem::full_name(),
+                &wire::decode(&record.event).unwrap(),
+                limits::BULK_MESSAGE_BYTES as usize,
+            )
+            .unwrap(),
+        },
+        ..record
+    };
+    let fragments = event_fragments(&record);
+    assert!(fragments.len() > 1);
+    assert!(publisher.send(track_event_frame(
+        sub_id,
+        scope.clone(),
+        Some(2),
+        vec![fragments[0].clone()],
+    )));
+    publisher.end(PublishDoneCode::TrackEnded, "ended mid-record");
+    assert!(matches!(
+        timeout(GUARD, log.next()).await.unwrap(),
+        Err(Error::ResyncRequired("incomplete event transfer"))
+    ));
+    assert_eq!(log.cursor(), Some(5));
+
+    let (mut retry, track, publisher) =
+        accepted(client.subscribe_session_log(SESSION), &requests).await;
+    let sub_id = track.rsplit('/').next().unwrap();
+    let synced_ordinal = fragments.len() as u64 + 1;
+    for (index, fragment) in fragments.into_iter().enumerate() {
+        assert!(publisher.send(track_event_frame(
+            sub_id,
+            scope.clone(),
+            Some(index as u64 + 1),
+            vec![fragment],
+        )));
+    }
+    assert!(publisher.send(track_event_frame(
+        sub_id,
+        scope,
+        Some(synced_ordinal),
+        vec![log_track_record(8, true)],
+    )));
+    publisher.end(PublishDoneCode::TrackEnded, "log complete");
+    let event = timeout(GUARD, retry.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(event, wire::decode(&record.event).unwrap());
+    assert_eq!(retry.cursor(), Some(6));
+    let synced = timeout(GUARD, retry.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wire::field(&synced, "type"),
+        Some(&wire::text("log.synced"))
+    );
+    assert_eq!(retry.cursor(), Some(8));
+    assert!(
+        timeout(GUARD, retry.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 }
 
 async fn yield_now() {

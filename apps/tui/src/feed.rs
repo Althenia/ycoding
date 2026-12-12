@@ -21,12 +21,15 @@ pub(crate) enum Feed {
         event: Domain,
     },
     IndexResubscribed,
+    SessionCovered(String),
+    SessionGap(String),
     SessionResubscribed(String),
     SessionEnded {
         session: String,
         reason: &'static str,
     },
     Lost(&'static str),
+    Refused(String),
 }
 
 enum SubscribeError {
@@ -85,7 +88,15 @@ impl EventFeed {
         let index = subscribe_index(client.clone())
             .await
             .map_err(|error| match error {
-                SubscribeError::TimedOut => io::Error::other("event subscription timed out"),
+                SubscribeError::TimedOut => {
+                    io::Error::new(io::ErrorKind::TimedOut, "event subscription timed out")
+                }
+                SubscribeError::Client(error) if error.track_terminal() => {
+                    io::Error::new(io::ErrorKind::PermissionDenied, error.to_string())
+                }
+                SubscribeError::Client(error) if connection_retired(&error) => {
+                    io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string())
+                }
                 SubscribeError::Client(error) => {
                     io::Error::other(format!("could not subscribe to index events: {error}"))
                 }
@@ -116,6 +127,10 @@ impl EventFeed {
                 },
             );
         }
+    }
+
+    pub(crate) fn covers_session(&self, id: &str) -> bool {
+        matches!(self.live.get(id), Some(State::Live { .. }))
     }
 
     pub(crate) async fn next(&mut self) -> Feed {
@@ -168,7 +183,7 @@ impl EventFeed {
                     }
                     Err(error) if error.track_terminal() => {
                         self.index = State::Stopped;
-                        return Feed::Lost("index event stream rejected");
+                        return Feed::Refused(error.to_string());
                     }
                     Ok(None)
                     | Err(
@@ -216,6 +231,9 @@ impl EventFeed {
                         Err(SubscribeError::Client(error)) if error.source_changed() => {
                             return Feed::Lost("runtime source changed");
                         }
+                        Err(SubscribeError::Client(error)) if error.track_terminal() => {
+                            return Feed::Refused(error.to_string());
+                        }
                         Err(SubscribeError::Client(error)) if connection_retired(&error) => {
                             return Feed::Lost("connection closed");
                         }
@@ -262,7 +280,8 @@ impl EventFeed {
                             }
                             None => continue,
                         };
-                        self.live.insert(id, next);
+                        self.live.insert(id.clone(), next);
+                        return Feed::SessionGap(id);
                     }
                     Err(_) => {
                         self.live.insert(id.clone(), State::Stopped);
@@ -307,6 +326,7 @@ impl EventFeed {
                             if resubscribe {
                                 return Feed::SessionResubscribed(id);
                             }
+                            return Feed::SessionCovered(id);
                         }
                         Err(SubscribeError::Client(error)) if error.source_changed() => {
                             self.live.insert(id, State::Stopped);
@@ -316,9 +336,11 @@ impl EventFeed {
                             self.live.insert(id, State::Stopped);
                             return Feed::Lost("connection closed");
                         }
-                        Err(SubscribeError::Client(error @ Error::ResyncRequired(reason)))
-                            if error.track_terminal() =>
-                        {
+                        Err(SubscribeError::Client(error)) if error.track_terminal() => {
+                            let reason = match error {
+                                Error::ResyncRequired(reason) => reason,
+                                _ => "Session event subscription refused",
+                            };
                             self.live.insert(id.clone(), State::Stopped);
                             return Feed::SessionEnded {
                                 session: id,
@@ -756,7 +778,16 @@ mod tests {
     }
 
     async fn next(feed: &mut EventFeed) -> Feed {
-        timeout(GUARD, feed.next()).await.unwrap()
+        timeout(GUARD, async {
+            loop {
+                match feed.next().await {
+                    Feed::SessionCovered(_) | Feed::SessionGap(_) => {}
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .unwrap()
     }
 
     async fn resubscription(feed: &mut EventFeed, runtime: &mut Runtime, id: &str) -> Feed {
@@ -930,7 +961,10 @@ mod tests {
         let ses_a_pub = session_pubs.remove("session/ses_a/live").unwrap();
         let ses_b_pub = session_pubs.remove("session/ses_b/live").unwrap();
 
-        ses_a_pub.end(PublishDoneCode::InternalError, "encode failed");
+        ses_a_pub.end(
+            PublishDoneCode::InternalError,
+            "event exceeds transfer bound",
+        );
 
         let (outcome, retry_pub) = futures_util::join!(next(&mut feed), async {
             let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -994,6 +1028,41 @@ mod tests {
         };
         assert_eq!(wire::decode(notice).unwrap()["session_id"], "ses_b");
         assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
+    }
+
+    #[compio::test]
+    async fn session_coverage_precedes_events_and_is_revoked_on_a_gap() {
+        let mut fixture = Fixture::bind().await;
+        let (client, mut runtime) = fixture.connect().await;
+        let requests = runtime.socket().take_track_requests().unwrap();
+        let (feed, _index) = futures_util::join!(EventFeed::open(&client), async {
+            requests.recv().await.unwrap().accept(1)
+        });
+        let mut feed = feed.unwrap();
+        feed.set_sessions(BTreeSet::from(["ses_covered".into()]));
+        assert!(!feed.covers_session("ses_covered"));
+
+        let (covered, publisher) = futures_util::join!(timeout(GUARD, feed.next()), async {
+            let request = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(request.track(), "session/ses_covered/live");
+            let publisher = request.accept(1);
+            assert!(publisher.send(track_event_frame(
+                "track:session/ses_covered/live",
+                session_scope("ses_covered"),
+                SOURCE,
+                Some(1),
+                vec![session_event_record("evt-first", "ses_covered", 1)],
+            )));
+            publisher
+        });
+        assert!(matches!(covered.unwrap(), Feed::SessionCovered(id) if id == "ses_covered"));
+        assert!(feed.covers_session("ses_covered"));
+        assert!(matches!(next(&mut feed).await, Feed::SessionEvent { .. }));
+
+        publisher.end(PublishDoneCode::TooFarBehind, "test gap");
+        let gap = timeout(GUARD, feed.next()).await.unwrap();
+        assert!(matches!(gap, Feed::SessionGap(id) if id == "ses_covered"));
+        assert!(!feed.covers_session("ses_covered"));
     }
 
     #[compio::test]
@@ -1190,38 +1259,18 @@ mod tests {
     }
 
     #[compio::test]
-    async fn failed_index_resubscription_retries_with_backoff_on_the_same_connection() {
+    async fn refused_index_resubscription_stops_without_reconnecting() {
         let mut fixture = Fixture::bind_legacy().await;
         let (_client, mut runtime, mut feed) = fixture.subscribe_legacy("sub-1").await;
         runtime.end("sub-1").await;
-        let started = std::time::Instant::now();
-        let (outcome, elapsed) = {
-            let serve = async {
-                let request = runtime.request("event.subscribe").await;
-                runtime.reject(request, "event.subscribe").await;
-                runtime.accept("sub-2").await;
-                started.elapsed()
-            }
-            .fuse();
-            let mut serve = std::pin::pin!(serve);
-            select! {
-                outcome = feed.next().fuse() => panic!(
-                    "a refused index resubscription must not end the connection, got {outcome:?}"
-                ),
-                elapsed = serve => (next(&mut feed).await, elapsed),
-            }
-        };
+        let (outcome, ()) = futures_util::join!(next(&mut feed), async {
+            let request = runtime.request("event.subscribe").await;
+            runtime.reject(request, "event.subscribe").await;
+        });
         assert!(
-            matches!(outcome, Feed::IndexResubscribed),
-            "expected IndexResubscribed after the retry, got {outcome:?}"
+            matches!(&outcome, Feed::Refused(message) if message.contains("fixture rejection")),
+            "expected the typed refusal, got {outcome:?}"
         );
-        assert!(
-            elapsed >= INITIAL_RESUBSCRIBE_BACKOFF - Duration::from_millis(15),
-            "a refused resubscription must back off before retrying (elapsed {elapsed:?})"
-        );
-        assert_eq!(index_event_type(next(&mut feed).await), "server.connected");
-        runtime.publish("sub-2", "evt-after").await;
-        assert_eq!(index_event_id(next(&mut feed).await), "evt-after");
         assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
     }
 

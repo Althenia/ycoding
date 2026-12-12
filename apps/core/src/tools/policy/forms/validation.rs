@@ -359,14 +359,10 @@ pub fn automatic_answer(form: &form::Info) -> Option<form::Answer> {
     let question = question_form(form);
     let mut answer = form::Answer(JsonObject::new());
     for field in &form.fields.0 {
-        if matches!(field, form::Field::External(_)) {
-            answer.0.insert(key(field).clone(), JsonValue::Bool(true));
-            continue;
-        }
         if !active(field, &answer) {
             continue;
         }
-        let Some(value) = automatic_value(field) else {
+        let Some(value) = progression_value(field) else {
             if required(field) || question {
                 return None;
             }
@@ -375,296 +371,6 @@ pub fn automatic_answer(form: &form::Info) -> Option<form::Answer> {
         answer.0.insert(key(field).clone(), value);
     }
     validate_answer(form, &answer).ok().map(|_| answer)
-}
-
-pub(super) fn fallback_answer(form: &form::Info) -> Option<form::Answer> {
-    let mut answer = form::Answer(JsonObject::new());
-    for field in &form.fields.0 {
-        if !active(field, &answer) {
-            continue;
-        }
-        answer.0.insert(key(field).clone(), fallback_value(field)?);
-    }
-    validate_answer(form, &answer).ok().map(|_| answer)
-}
-
-fn fallback_value(field: &form::Field) -> Option<JsonValue> {
-    let valid = |value: &JsonValue| validate_field(field, value).is_ok();
-    let options = match field {
-        form::Field::String(field) => field.options.as_deref().unwrap_or_default(),
-        form::Field::Multiselect(field) => &field.options,
-        _ => &[],
-    };
-    let marked = options
-        .iter()
-        .filter(|option| crate::tools::policy::recommended(&option.label))
-        .map(|option| option.value.clone())
-        .collect::<Vec<_>>();
-    let default = match field {
-        form::Field::String(field) => field.default.as_ref().map(DomainEncode::encode),
-        form::Field::Multiselect(field) => field.default.as_ref().map(DomainEncode::encode),
-        form::Field::Boolean(field) => field.default.map(JsonValue::Bool),
-        form::Field::Number(field) => field.default.map(JsonValue::Number),
-        form::Field::Integer(field) => field.default.map(JsonValue::Number),
-        form::Field::External(_) => return Some(JsonValue::Bool(true)),
-    };
-    if let form::Field::Multiselect(field) = field {
-        let count = field.min_items.map_or(1, |min| (min.get() as usize).max(1));
-        if marked.is_empty()
-            && let Some(default) = &default
-            && valid(default)
-        {
-            return Some(default.clone());
-        }
-        let mut choices = marked.clone();
-        for option in options {
-            if !choices.contains(&option.value) {
-                choices.push(option.value.clone());
-            }
-        }
-        if field.custom == Some(true) {
-            if count > 8192 {
-                return None;
-            }
-            while choices.len() < count {
-                choices.push(if choices.is_empty() {
-                    super::super::PROGRESSION.into()
-                } else {
-                    format!("Bounded step {}", choices.len() + 1).into()
-                });
-            }
-        }
-        choices.truncate(
-            count
-                .max(marked.len())
-                .min(field.max_items.map_or(usize::MAX, |max| max.get() as usize)),
-        );
-        let value = choices.encode();
-        return valid(&value)
-            .then_some(value)
-            .or_else(|| default.filter(valid));
-    }
-    if let Some(value) = marked.first().map(DomainEncode::encode).filter(valid) {
-        return Some(value);
-    }
-    if let Some(value) = default.filter(valid) {
-        return Some(value);
-    }
-    let number = match field {
-        form::Field::Boolean(_) => return Some(JsonValue::Bool(true)),
-        form::Field::Number(field) => Some(
-            field
-                .minimum
-                .unwrap_or_else(|| field.maximum.unwrap_or(0.0).min(0.0)),
-        ),
-        form::Field::Integer(field) => Some(
-            field
-                .minimum
-                .map_or_else(|| field.maximum.unwrap_or(0.0).floor().min(0.0), f64::ceil),
-        ),
-        _ => None,
-    };
-    if let Some(number) = number {
-        let value = JsonValue::Number(number);
-        return valid(&value).then_some(value);
-    }
-    if let Some(option) = options.iter().find(|option| valid(&option.value.encode())) {
-        return Some(option.value.encode());
-    }
-    let form::Field::String(field) = field else {
-        return None;
-    };
-    if field.min_length.is_some_and(|min| min.get() > 8192) {
-        return None;
-    }
-    let format = field.format.map(|format| match format {
-        form::StringFormat::Email => "progress@example.invalid",
-        form::StringFormat::Uri => "https://example.invalid/next-step",
-        form::StringFormat::Date => "2000-01-01",
-        form::StringFormat::DateTime => "2000-01-01T00:00:00.000Z",
-    });
-    let pattern = field
-        .pattern
-        .as_ref()
-        .and_then(|pattern| pattern.to_utf8().ok())
-        .map(|pattern| pattern_text(&pattern));
-    for candidate in [
-        field.placeholder.clone(),
-        format.map(Into::into),
-        pattern.map(Into::into),
-        Some(super::super::PROGRESSION.into()),
-        Some("Continue".into()),
-        Some("a".into()),
-        Some("0".into()),
-        Some("".into()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let mut units = candidate.code_units().collect::<Vec<_>>();
-        units.resize(
-            units
-                .len()
-                .max(field.min_length.map_or(0, |min| min.get() as usize)),
-            b'a' as u16,
-        );
-        if let Some(max) = field.max_length {
-            units.truncate(max.get() as usize);
-        }
-        let value = LosslessString::from_utf16(units).encode();
-        if valid(&value) {
-            return Some(value);
-        }
-    }
-    None
-}
-
-fn pattern_text(pattern: &str) -> String {
-    fn sequence(chars: &[char], offset: &mut usize, groups: &mut Vec<String>) -> String {
-        let mut result = String::new();
-        let mut alternative = None;
-        while *offset < chars.len() && chars[*offset] != ')' {
-            let token = chars[*offset];
-            *offset += 1;
-            if token == '|' {
-                if alternative.is_none() {
-                    alternative = Some(result.clone());
-                }
-                result.clear();
-                continue;
-            }
-            if matches!(token, '^' | '$') {
-                continue;
-            }
-            let atom = match token {
-                '(' => {
-                    let modifier = chars.get(*offset..*offset + 2);
-                    let assertion = matches!(modifier, Some(['?', '='] | ['?', '!']));
-                    let noncapturing = modifier == Some(&['?', ':']);
-                    if assertion || noncapturing {
-                        *offset += 2;
-                    }
-                    let nested = sequence(chars, offset, groups);
-                    if chars.get(*offset) == Some(&')') {
-                        *offset += 1;
-                    }
-                    if !assertion && !noncapturing {
-                        groups.push(nested.clone());
-                    }
-                    if assertion { String::new() } else { nested }
-                }
-                '[' => {
-                    let start = *offset - 1;
-                    while *offset < chars.len() {
-                        let token = chars[*offset];
-                        *offset += 1;
-                        if token == '\\' {
-                            *offset = (*offset + 1).min(chars.len());
-                        } else if token == ']' {
-                            break;
-                        }
-                    }
-                    let pattern = chars[start..*offset].iter().collect::<String>();
-                    let mut expression =
-                        RegExp::new(&pattern.encode_utf16().collect::<Vec<_>>(), "").ok();
-                    let mut accepts = |candidate: char| {
-                        expression.as_mut().is_some_and(|expression| {
-                            expression
-                                .test(
-                                    &candidate.to_string().encode_utf16().collect::<Vec<_>>(),
-                                    &mut Budget::unlimited(),
-                                )
-                                .unwrap_or(false)
-                        })
-                    };
-                    "aA01_- .@/:"
-                        .chars()
-                        .find(|candidate| accepts(*candidate))
-                        .or_else(|| {
-                            (32..65536)
-                                .filter_map(char::from_u32)
-                                .find(|candidate| accepts(*candidate))
-                        })
-                        .map_or_else(String::new, |candidate| candidate.to_string())
-                }
-                '\\' => {
-                    let escaped = chars.get(*offset).copied().unwrap_or_default();
-                    *offset = (*offset + 1).min(chars.len());
-                    match escaped {
-                        'd' => "0".into(),
-                        'w' | 'D' | 'S' => "a".into(),
-                        's' => " ".into(),
-                        'W' => "-".into(),
-                        'b' | 'B' => String::new(),
-                        'n' => "\n".into(),
-                        't' => "\t".into(),
-                        '1'..='9' => groups
-                            .get(escaped as usize - '1' as usize)
-                            .cloned()
-                            .unwrap_or_default(),
-                        other => other.to_string(),
-                    }
-                }
-                '.' => "a".into(),
-                other => other.to_string(),
-            };
-            let count = match chars.get(*offset).copied() {
-                Some('*' | '?') => {
-                    *offset += 1;
-                    0
-                }
-                Some('+') => {
-                    *offset += 1;
-                    1
-                }
-                Some('{') => {
-                    let start = *offset;
-                    let mut end = start + 1;
-                    while chars.get(end).is_some_and(char::is_ascii_digit) {
-                        end += 1;
-                    }
-                    let minimum = chars[start + 1..end]
-                        .iter()
-                        .collect::<String>()
-                        .parse::<usize>()
-                        .ok();
-                    if chars.get(end) == Some(&',') {
-                        end += 1;
-                        while chars.get(end).is_some_and(char::is_ascii_digit) {
-                            end += 1;
-                        }
-                    }
-                    if let Some(minimum) = minimum
-                        && chars.get(end) == Some(&'}')
-                    {
-                        *offset = end + 1;
-                        minimum.min(8192)
-                    } else {
-                        1
-                    }
-                }
-                _ => 1,
-            };
-            if chars.get(*offset) == Some(&'?') {
-                *offset += 1;
-            }
-            let width = atom.encode_utf16().count();
-            let remaining = 8192usize.saturating_sub(result.encode_utf16().count());
-            result.push_str(
-                &atom.repeat(
-                    remaining
-                        .checked_div(width)
-                        .map_or(0, |limit| count.min(limit)),
-                ),
-            );
-        }
-        alternative.unwrap_or(result)
-    }
-    sequence(
-        &pattern.chars().collect::<Vec<_>>(),
-        &mut 0,
-        &mut Vec::new(),
-    )
 }
 
 pub fn field_key(field: &form::Field) -> &LosslessString {
@@ -677,36 +383,47 @@ pub fn question_form(form: &form::Info) -> bool {
     })
 }
 
+pub(crate) fn progression_value(field: &form::Field) -> Option<JsonValue> {
+    automatic_value(field).or_else(|| {
+        let value = recommended_value(field)?;
+        validate_field(field, &value).ok().map(|()| value)
+    })
+}
+
 fn automatic_value(field: &form::Field) -> Option<JsonValue> {
-    let marked = |options: &[form::Option]| {
-        options
-            .iter()
-            .filter(|option| crate::tools::policy::recommended(&option.label))
-            .map(|option| option.value.encode())
-            .collect::<Vec<_>>()
-    };
     let candidate = match field {
         form::Field::Boolean(field) => JsonValue::Bool(field.default?),
         form::Field::Number(field) => JsonValue::Number(field.default?),
         form::Field::Integer(field) => JsonValue::Number(field.default?),
-        form::Field::Multiselect(field) => match &field.default {
+        form::Field::Multiselect(data) => match &data.default {
             Some(default) => default.encode(),
-            None => {
-                let marked = marked(&field.options);
-                if marked.len() != 1 {
-                    return None;
-                }
-                JsonValue::Array(marked)
-            }
+            None => recommended_value(field)?,
         },
-        form::Field::String(field) => match &field.default {
+        form::Field::String(data) => match &data.default {
             Some(default) => default.encode(),
-            None => match marked(field.options.as_deref().unwrap_or_default()).as_slice() {
-                [only] => only.clone(),
-                _ => return None,
-            },
+            None => recommended_value(field)?,
         },
-        form::Field::External(_) => return Some(JsonValue::Bool(true)),
+        form::Field::External(_) => return None,
     };
     validate_field(field, &candidate).ok().map(|_| candidate)
+}
+
+fn recommended_value(field: &form::Field) -> Option<JsonValue> {
+    let options = match field {
+        form::Field::String(field) => field.options.as_deref()?,
+        form::Field::Multiselect(field) => &field.options,
+        _ => return None,
+    };
+    let mut marked = options
+        .iter()
+        .filter(|option| crate::tools::policy::recommended(&option.label));
+    let value = marked.next()?.value.encode();
+    if marked.next().is_some() {
+        return None;
+    }
+    Some(if matches!(field, form::Field::Multiselect(_)) {
+        JsonValue::Array(vec![value])
+    } else {
+        value
+    })
 }

@@ -240,6 +240,7 @@ type PeerSubscription = {
   requestID: string
   accepted?: boolean
   orphaned?: boolean
+  resyncNotified?: boolean
 }
 type Peer = {
   identity: RelayConnection
@@ -250,6 +251,7 @@ type Peer = {
   notices: boolean
   requests: Map<string, Admission>
   subscriptions: Map<string, PeerSubscription>
+  outgoingBulk: Set<string>
 }
 type Admission = {
   peer: Peer
@@ -561,6 +563,7 @@ export function createRelay(deps: RelayDeps) {
           }
         }
         deps.send(peer.identity.connectionID, bytes)
+        if (frame.body.case === "bulkEnd" && peer.outgoingBulk.delete(frame.body.value.transferId)) notifyBulk()
       } finally {
         peer.connection.reservation.release(prepared.reservedBytes)
       }
@@ -611,9 +614,18 @@ export function createRelay(deps: RelayDeps) {
     for (const waiter of waiters) waiter()
   }
   async function resumeHeld() {
-    const resumed = [...holding].flatMap((admission) => admissionTasks.get(admission) ?? [])
+    const resumed = [...holding].flatMap((admission) => {
+      const task = admissionTasks.get(admission)
+      return task ? untilParked(admission, task) : []
+    })
     wakeAgentWaiters()
     await Promise.all(resumed)
+  }
+  function untilParked(admission: Admission, task: Promise<void>) {
+    const parked = new Promise<void>((resolve) => {
+      admission.parked = resolve
+    })
+    return Promise.race([task, parked])
   }
   function park(admission: Admission) {
     for (const peer of peers.values())
@@ -725,8 +737,10 @@ export function createRelay(deps: RelayDeps) {
     if (admission.cancelled) return
     admission.cancelled = true
     stopHttp(admission, new Error("HTTP transfer cancelled"))
-    if (admission.clientTransferID)
+    if (admission.clientTransferID) {
       decisions(admission.peer, admission.peer.connection.cancelTransfer(admission.clientTransferID, deps.monotonic()))
+      admission.peer.outgoingBulk.delete(admission.clientTransferID)
+    }
     if (admission.agent && admission.agentID)
       decisions(admission.agent, admission.agent.connection.cancel(admission.agentID, deps.monotonic()))
     for (const forward of forwards)
@@ -1522,20 +1536,33 @@ export function createRelay(deps: RelayDeps) {
     }
     if (!alive(peer) || !alive(admission.peer)) return
     if (frame.body.case === "bulkStart") {
-      forward(
+      const browser = admission.peer
+      const transferID = admission.clientTransferID!
+      while (browser.outgoingBulk.size >= browser.connection.budgets.transfers) {
+        await waitBulk(
+          () => admission.cancelled || !alive(peer) || !alive(browser) || browser.outgoingBulk.size < browser.connection.budgets.transfers,
+        )
+        if (admission.cancelled || !(await authorize(peer)) || !(await authorize(browser))) {
+          consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
+          return
+        }
+      }
+      browser.outgoingBulk.add(transferID)
+      const forwarded = forward(
         peer,
         frame,
-        admission.peer,
+        browser,
         {
           case: "bulkStart",
           value: {
             ...frame.body.value,
             requestId: admission.dispatch.requestID,
-            transferId: admission.clientTransferID!,
+            transferId: transferID,
           },
         },
         admission.dispatch.requestID,
       )
+      if (!forwarded && browser.outgoingBulk.delete(transferID)) notifyBulk()
     }
     if (frame.body.case === "bulkPiece")
       if (httpReads.has(admission)) {
@@ -1715,12 +1742,9 @@ export function createRelay(deps: RelayDeps) {
     flushAll()
   }
   function canonicalEpoch(peer: Peer, scope: Scope, epoch: string) {
-    if (peer.identity.role !== "agent" || !alive(peer) || scope.target.case !== "session") return
+    if (peer.identity.role !== "agent" || !alive(peer) || scope.target.case !== "session") return false
     const sessionID = scope.target.value
-    if (![...peers.values()].some((item) => interestSessions(item).includes(sessionID))) {
-      drop(peer, 1002, "DIRECTION", "uninterested-session")
-      return
-    }
+    if (![...peers.values()].some((item) => interestSessions(item).includes(sessionID))) return false
     const previous = backendEpochs.get(scope.target.value)
     if (previous && previous.epoch !== epoch) {
       const bytes = epoch.length * 3 + RelayLimits.forwardingMetadataBytes
@@ -1728,7 +1752,7 @@ export function createRelay(deps: RelayDeps) {
       if (!budget.reserve(bytes)) {
         backendEpochs.delete(sessionID)
         drop(peer, 1009, "LIMIT", "budget-epoch")
-        return
+        return false
       }
       backendEpochs.set(sessionID, { epoch, bytes })
       const affected = [...peers.values()].filter(
@@ -1751,15 +1775,16 @@ export function createRelay(deps: RelayDeps) {
           (subscription) => subscription.scope.target.case === "session" && subscription.scope.target.value === sessionID,
         )
       for (const client of affected) sendInterestSnapshot(client)
-      return
+      return alive(peer)
     }
-    if (previous) return
+    if (previous) return true
     const bytes = epoch.length * 3 + RelayLimits.forwardingMetadataBytes
     if (!budget.reserve(bytes)) {
       drop(peer, 1009, "LIMIT", "budget-epoch")
-      return
+      return false
     }
     backendEpochs.set(scope.target.value, { epoch, bytes })
+    return true
   }
   async function fanOutTrackBytes(liveTrack: LiveTrack, subgroup: number, bytes: Uint8Array) {
     const priority = subgroup === 0 ? 1 : 2
@@ -2112,7 +2137,7 @@ export function createRelay(deps: RelayDeps) {
     ) {
       queued(peer, { case: "control", value: decodeCompatible(ControlSchema, statusBytes) })
     }
-    if (!established && agent === peer && peer.connection.state === "established") await resumeHeld()
+    if (!established && agent === peer && peer.connection.state === "established") tasks.push(resumeHeld())
     receipts()
     for (const entry of received.decisions) {
       if (!alive(peer)) break
@@ -2131,16 +2156,13 @@ export function createRelay(deps: RelayDeps) {
             : undefined
         const admission: Admission = { peer, dispatch: entry, cancelled: false, lane }
         peer.requests.set(entry.requestID, admission)
-        const parked = new Promise<void>((resolve) => {
-          admission.parked = resolve
-        })
         const task = lane === undefined ? admit(admission) : inLane(lane, () => admit(admission))
         const forget = () => {
           admissionTasks.delete(admission)
         }
         admissionTasks.set(admission, task)
         void task.then(forget, forget)
-        tasks.push(Promise.race([task, parked]))
+        tasks.push(untilParked(admission, task))
       }
       if (entry.type === "cancelled") {
         for (const item of forwards)
@@ -2148,6 +2170,7 @@ export function createRelay(deps: RelayDeps) {
         const admission = peer.requests.get(entry.requestID)
         if (!admission) continue
         admission.cancelled = true
+        if (admission.clientTransferID) peer.outgoingBulk.delete(admission.clientTransferID)
         stopHttp(admission, new Error("HTTP request cancelled"))
         if (admission.agent && admission.agentID !== undefined && (await authorize(peer)))
           decisions(admission.agent, admission.agent.connection.cancel(admission.agentID, deps.monotonic()))
@@ -2239,8 +2262,7 @@ export function createRelay(deps: RelayDeps) {
       ) {
         const scope = entry.scope
         const target = scope.target
-        if (target.case === "session") {
-          canonicalEpoch(peer, scope, entry.sourceEpoch)
+        if (target.case === "session" && canonicalEpoch(peer, scope, entry.sourceEpoch)) {
           tasks.push(
             inLane(`${connectionID}:events:${target.value}`, async () => {
               if (!(await authorize(peer))) return
@@ -2277,7 +2299,38 @@ export function createRelay(deps: RelayDeps) {
         if (target?.case === "session")
           tasks.push(inLane(`${connectionID}:events:${target.value}`, () => events(peer, entry, fromTrackID)))
       }
-      if (entry.type === "resync" && received.frame?.body.case === "eventBatch") drop(peer, 1002, "EPOCH", "resync-batch")
+      if (entry.type === "resync" && received.frame?.body.case === "eventBatch" && entry.scope.target.case === "session") {
+        const sessionID = entry.scope.target.value
+        const subscriptionID = received.frame.body.value.subscriptionId
+        const sourceEpoch = backendEpochs.get(sessionID)?.epoch
+        if (!sourceEpoch) continue
+        tasks.push(inLane(`${connectionID}:events:${sessionID}`, async () => {
+          if (!(await authorize(peer)) || backendEpochs.get(sessionID)?.epoch !== sourceEpoch) return
+          const body: Frame["body"] = {
+            case: "control",
+            value: create(ControlSchema, { kind: { case: "resyncRequired", value: { scope: entry.scope, sourceEpoch } } }),
+          }
+          const liveTrack = liveTracks.get(`session/${sessionID}/live`)
+          if (liveTrack?.upstream?.mode === "legacy" && liveTrack.upstream.subscriptionID === subscriptionID) {
+            const browsers = [...liveTrack.browsers]
+            for (const [browserID, browser] of browsers) {
+              if (alivePeer(browserID)) deps.publishDone?.(browserID, browser.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "source resync")
+            }
+            deleteLiveTrack(liveTrack.track)
+            for (const [browserID] of browsers) {
+              const browser = peers.get(browserID)
+              if (browser && alive(browser)) sendInterestSnapshot(browser)
+            }
+          }
+          for (const client of peers.values()) {
+            const held = client.subscriptions.get(subscriptionID)
+            if (!held || held.orphaned || held.resyncNotified || !(await authorize(client))) continue
+            if (client.subscriptions.get(subscriptionID) !== held) continue
+            held.resyncNotified = true
+            queued(client, body)
+          }
+        }))
+      }
       if (entry.type === "streamEnded" && received.frame?.body.case === "streamEnd") {
         const frame = received.frame
         const scope = acceptedInterests.get(entry.subscriptionID)
@@ -2766,7 +2819,7 @@ export function createRelay(deps: RelayDeps) {
       }
       const saved: PeerSnapshot[] = []
       for (const peer of peers.values()) {
-        const connection = peer.requests.size ? undefined : peer.connection.snapshot()
+        const connection = peer.requests.size || peer.outgoingBulk.size ? undefined : peer.connection.snapshot()
         if (!connection) return undefined
         saved.push({
           connectionID: peer.identity.connectionID,
@@ -2775,7 +2828,8 @@ export function createRelay(deps: RelayDeps) {
           notices: peer.notices,
           subscriptions: [...peer.subscriptions].map(([id, item]) => [
             id,
-            { scope: item.scope, epoch: item.epoch, operation: item.operation, requestID: item.requestID },
+            { scope: item.scope, epoch: item.epoch, operation: item.operation, requestID: item.requestID,
+              ...(item.resyncNotified ? { resyncNotified: true } : {}) },
           ]),
           connection,
         })
@@ -2839,6 +2893,7 @@ export function createRelay(deps: RelayDeps) {
           notices: saved.notices,
           requests: new Map(),
           subscriptions: new Map(saved.subscriptions.map(([id, item]) => [id, { ...item, accepted: true }])),
+          outgoingBulk: new Set(),
         }
         for (const [id, item] of saved.subscriptions)
           if (item.operation.diagnosticName === "session.log") acceptedLogSubscriptions.add(id)
@@ -2966,6 +3021,7 @@ export function createRelay(deps: RelayDeps) {
         notices: false,
         requests: new Map(),
         subscriptions: new Map(),
+        outgoingBulk: new Set(),
       }
       peers.set(connection.connectionID, peer)
       if (!(await authorize(peer))) return

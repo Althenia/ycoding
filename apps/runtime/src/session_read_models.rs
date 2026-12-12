@@ -125,11 +125,14 @@ pub async fn captured_inputs(
         .map_err(|_| Failure::Invalid("invalid captured input page".into()))?;
     let limit = usize::try_from(request.query.limit.unwrap_or(CAPTURED_LIMIT))
         .map_err(|_| Failure::Invalid("invalid captured input page".into()))?;
-    let page = core
-        .sessions
-        .captured_inputs(&id, after, limit)
-        .map_err(|error| {
-            if let Error::Record(record) = &error
+    let sessions = core.sessions.clone();
+    let lookup = id.clone();
+    let page =
+        ycoding_core::exec::spawn_blocking(move || sessions.captured_inputs(&lookup, after, limit))
+            .await
+            .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+            .map_err(|error| {
+                if let Error::Record(record) = &error
                 && let Some(decode) = record
                     .downcast_ref::<ycoding_core::session::captured_changes::MessageDecodeError>(
                 )
@@ -149,8 +152,8 @@ pub async fn captured_inputs(
                     reference,
                 };
             }
-            failure(error, &id)
-        })?;
+                failure(error, &id)
+            })?;
     Ok(v5::SessionCapturedInputsResult {
         data: wire_captured(&page)?,
     })
@@ -162,9 +165,11 @@ pub async fn compaction_list(
 ) -> Result<v5::SessionCompactionListResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    let history = core
-        .sessions
-        .compaction_history(&id)
+    let sessions = core.sessions.clone();
+    let lookup = id.clone();
+    let history = ycoding_core::exec::spawn_blocking(move || sessions.compaction_history(&lookup))
+        .await
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| failure(error, &id))?;
     Ok(v5::SessionCompactionListResult {
         data: wire_history(&history)?,

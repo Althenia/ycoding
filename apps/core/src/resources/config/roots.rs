@@ -79,6 +79,51 @@ pub struct Roots {
 }
 
 impl Roots {
+    pub fn is_global_root(&self, path: &Path) -> Result<bool, Error> {
+        self.contains_roots(
+            path,
+            &[
+                &self.config,
+                &self.data,
+                &self.cache,
+                &self.state,
+                &self.log,
+                &self.repos,
+                &self.bin,
+            ],
+        )
+    }
+
+    pub fn contains_runtime_data(&self, path: &Path) -> Result<bool, Error> {
+        self.contains_roots(
+            path,
+            &[
+                &self.data,
+                &self.cache,
+                &self.state,
+                &self.log,
+                &self.repos,
+                &self.bin,
+            ],
+        )
+    }
+
+    fn contains_roots(&self, path: &Path, roots: &[&PathBuf]) -> Result<bool, Error> {
+        let path = absolute(path)?;
+        let canonical = canonical_existing(&path).ok();
+        for root in roots {
+            let root = absolute(root)?;
+            if root.starts_with(&path)
+                || canonical.as_ref().is_some_and(|path| {
+                    canonical_existing(&root).is_ok_and(|root| root.starts_with(path))
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn runtime(
         home: &Path,
         temp: &Path,
@@ -162,16 +207,21 @@ impl Roots {
         ] {
             let legacy = self.os_home.join(format!("{relative}{suffix}"));
             if !overridden && legacy != *target && owned_directory(&legacy)? {
+                check_migration_path(&self.os_home, legacy.parent().unwrap())?;
+                check_migration_path(&self.os_home, target)?;
                 moves.push((legacy, target));
             }
         }
+        let mut leases = Vec::new();
         for (legacy, target) in &moves {
             if *target == &self.data {
-                ensure_unlocked(legacy, |name| name.ends_with(".lock"))?;
+                hold_legacy_leases(legacy, |name| name.ends_with(".lock"), &mut leases)?;
             } else if *target == &self.state {
-                ensure_unlocked(legacy, |name| {
-                    name.starts_with("service") && name.ends_with(".json.lock")
-                })?;
+                hold_legacy_leases(
+                    legacy,
+                    |name| name.starts_with("service") && name.ends_with(".json.lock"),
+                    &mut leases,
+                )?;
             }
         }
         for (legacy, target) in moves {
@@ -803,29 +853,61 @@ fn owned_directory(path: &Path) -> Result<bool, Error> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(io_error(path, error)),
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no arguments and queries the effective process identity.
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            return Ok(false);
-        }
-    }
-    Ok(metadata.is_dir())
+    Ok(metadata.is_dir() && owned(&metadata))
 }
 
-fn ensure_unlocked(root: &Path, leases: impl Fn(&str) -> bool) -> Result<(), Error> {
+#[cfg(unix)]
+fn owned(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned(_: &fs::Metadata) -> bool {
+    true
+}
+
+fn check_migration_path(home: &Path, path: &Path) -> Result<(), Error> {
+    let relative = path
+        .strip_prefix(home)
+        .map_err(|_| io_error(path, ErrorKind::InvalidInput.into()))?;
+    let mut path = home.to_owned();
+    for part in relative {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && owned(&metadata) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io_error(&path, error)),
+            Ok(_) => {
+                return Err(io_error(
+                    &path,
+                    io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "migration requires an owned directory, not a symlink or other file",
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hold_legacy_leases(
+    root: &Path,
+    matches_lease: impl Fn(&str) -> bool,
+    leases: &mut Vec<fs::File>,
+) -> Result<(), Error> {
     for entry in fs::read_dir(root).map_err(|cause| io_error(root, cause))? {
         let entry = entry.map_err(|cause| io_error(root, cause))?;
         let path = entry.path();
-        if !leases(entry.file_name().to_string_lossy().as_ref())
+        if !matches_lease(entry.file_name().to_string_lossy().as_ref())
             || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
         {
             continue;
         }
         let lease = fs::File::open(&path).map_err(|cause| io_error(&path, cause))?;
         match lease.try_lock_shared() {
-            Ok(()) => {}
+            Ok(()) => leases.push(lease),
             Err(fs::TryLockError::WouldBlock) => {
                 return Err(Error {
                     path: Some(path.clone()),
@@ -845,9 +927,9 @@ fn ensure_unlocked(root: &Path, leases: impl Fn(&str) -> bool) -> Result<(), Err
 }
 
 fn migrate_directory(legacy: &Path, target: &Path) -> io::Result<()> {
-    match fs::metadata(target) {
-        Ok(metadata) if metadata.is_dir() => merge_directory(legacy, target),
-        Ok(_) => Ok(()),
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.is_dir() && owned(&metadata) => merge_directory(legacy, target),
+        Ok(_) => Err(ErrorKind::PermissionDenied.into()),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
@@ -860,20 +942,45 @@ fn migrate_directory(legacy: &Path, target: &Path) -> io::Result<()> {
 
 fn move_path(source: &Path, target: &Path) -> io::Result<()> {
     match fs::rename(source, target) {
-        Err(error) if error.kind() == ErrorKind::CrossesDevices => {
-            copy_tree(source, target)?;
-            if fs::symlink_metadata(source)?.is_dir() {
-                fs::remove_dir_all(source)
-            } else {
-                fs::remove_file(source)
-            }
-        }
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => copy_path(source, target),
         result => result,
+    }
+}
+
+fn copy_path(source: &Path, target: &Path) -> io::Result<()> {
+    let parent = target.parent().ok_or(ErrorKind::InvalidInput)?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let staging = loop {
+        let staging = parent.join(format!(
+            ".migration-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match private_directory(&staging) {
+            Ok(()) => break staging,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let candidate = staging.join("entry");
+    let publication = copy_tree(source, &candidate).and_then(|()| fs::rename(&candidate, target));
+    let cleanup = fs::remove_dir_all(staging);
+    publication?;
+    cleanup?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    if fs::symlink_metadata(source)?.is_dir() {
+        fs::remove_dir_all(source)
+    } else {
+        fs::remove_file(source)
     }
 }
 
 fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(source)?;
+    if !owned(&metadata) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     if metadata.is_symlink() {
         #[cfg(unix)]
         {
@@ -885,14 +992,22 @@ fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
         }
     }
     if !metadata.is_dir() {
-        return fs::copy(source, target).map(drop);
+        fs::copy(source, target)?;
+        #[cfg(unix)]
+        fs::File::open(target)?.sync_all()?;
+        return Ok(());
     }
     fs::create_dir(target)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         copy_tree(&entry.path(), &target.join(entry.file_name()))?;
     }
-    fs::set_permissions(target, metadata.permissions())
+    #[cfg(unix)]
+    let directory = fs::File::open(target)?;
+    fs::set_permissions(target, metadata.permissions())?;
+    #[cfg(unix)]
+    directory.sync_all()?;
+    Ok(())
 }
 
 fn merge_directory(legacy: &Path, target: &Path) -> io::Result<()> {
@@ -909,6 +1024,9 @@ fn merge_directory(legacy: &Path, target: &Path) -> io::Result<()> {
             }
             Err(error) => return Err(error),
         };
+        if !owned(&source_metadata) || !owned(&destination_metadata) {
+            continue;
+        }
         if source_metadata.is_dir() && destination_metadata.is_dir() {
             merge_directory(&source, &destination)?;
         } else if source_metadata.is_file() && destination_metadata.is_file() {
@@ -955,7 +1073,7 @@ pub(super) fn absolute(path: &Path) -> Result<PathBuf, Error> {
         }))
 }
 
-fn canonical_existing(path: &Path) -> Result<PathBuf, Error> {
+pub(super) fn canonical_existing(path: &Path) -> Result<PathBuf, Error> {
     let mut existing = path;
     let mut missing = Vec::new();
     loop {
@@ -991,4 +1109,37 @@ pub(super) fn io_error(path: &Path, cause: std::io::Error) -> Error {
         ),
         cause: Some(cause),
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn cross_device_copy_failure_keeps_the_source_and_does_not_publish_partial_data() {
+    use std::os::unix::net::UnixListener;
+
+    let root = std::env::temp_dir().join(format!("ym-{}", std::process::id()));
+    private_directory(&root).unwrap();
+    let source = root.join("s");
+    let target = root.join("t");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("record"), "fixture").unwrap();
+    let socket = source.join("x");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let failure = copy_path(&source, &target);
+    let record = fs::read_to_string(source.join("record")).unwrap();
+    let published = target.exists();
+    let entries = fs::read_dir(&root).unwrap().count();
+    drop(listener);
+    fs::remove_file(socket).unwrap();
+    copy_path(&source, &target).unwrap();
+    let moved = fs::read_to_string(target.join("record")).unwrap();
+    let source_removed = !source.exists();
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(failure.is_err());
+    assert_eq!(record, "fixture");
+    assert!(!published);
+    assert_eq!(entries, 1);
+    assert_eq!(moved, "fixture");
+    assert!(source_removed);
 }

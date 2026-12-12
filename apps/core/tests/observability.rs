@@ -120,6 +120,23 @@ fn bootstrap_child() {
         options.rotation.max_bytes = 2000;
     }
     let mut guard = observability::install(options).unwrap();
+    if case == "locked-close" {
+        let log_lock = roots.log.join("ycoding.lock");
+        let lease = fs::OpenOptions::new().write(true).open(log_lock).unwrap();
+        lease.lock().unwrap();
+        tracing::info!("pending diagnostic record");
+        let (done, closed) = std::sync::mpsc::channel();
+        let closer = thread::spawn(move || done.send(guard.close()).unwrap());
+        let result = closed.recv_timeout(Duration::from_secs(2));
+        drop(lease);
+        closer.join().unwrap();
+        assert_eq!(
+            result,
+            Ok(Ok(())),
+            "diagnostics waited for another owner's log lock"
+        );
+        return;
+    }
     match case.as_str() {
         "rotation" => {
             for index in 0..10 {
@@ -233,6 +250,11 @@ fn bootstrap_child() {
     if case == "events" {
         assert_eq!(feed.subscribers(), 0);
     }
+}
+
+#[test]
+fn shutdown_does_not_depend_on_another_owner_releasing_the_log_lock() {
+    Directory::new().run("locked-close", &[]);
 }
 
 #[test]

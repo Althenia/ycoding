@@ -27,7 +27,7 @@ pub const CALL_TIMEOUT: Duration = Duration::from_millis(30_000);
 const METHOD_NAME_UNITS: usize = 256;
 const ECHOED_METHOD_UNITS: usize = 64;
 
-pub const SUPPORTED_METHODS: [&str; 25] = [
+pub const SUPPORTED_METHODS: [&str; 26] = [
     "initialize",
     "environment/info",
     "environment/status",
@@ -39,6 +39,7 @@ pub const SUPPORTED_METHODS: [&str; 25] = [
     "fs/readFile",
     "fs/writeFile",
     "fs/getMetadata",
+    "fs/getMetadataBatch",
     "fs/readDirectory",
     "fs/canonicalize",
     "environmentConfig/read",
@@ -661,6 +662,12 @@ impl RpcSession {
                 let decoded = wire_base::decode_get_metadata(params)?;
                 Ok(wire_base::encode_metadata_result(
                     &handler.get_metadata(decoded, context).await?,
+                ))
+            }
+            "fs/getMetadataBatch" => {
+                let decoded = wire_base::decode_get_metadata_batch(params)?;
+                Ok(wire_base::encode_metadata_batch_result(
+                    &handler.get_metadata_batch(decoded, context).await?,
                 ))
             }
             "fs/readDirectory" => {

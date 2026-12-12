@@ -4,7 +4,7 @@ use ycoding_core::dots::enrollment::cca_headers::{
 
 #[test]
 fn the_desktop_constants_match_the_pinned_registration_contract() {
-    assert_eq!(DESKTOP_VERSION, "26.1023.50603");
+    assert_eq!(DESKTOP_VERSION, "26.1204.51411");
     assert_eq!(ORIGINATOR, "Codex Desktop");
 }
 
@@ -14,32 +14,32 @@ fn user_agents_match_the_pinned_platform_and_architecture_table() {
         (
             "macos",
             "aarch64",
-            "Codex Desktop/26.1023.50603 (Mac OS; arm64)",
+            "Codex Desktop/26.1204.51411 (Mac OS; arm64)",
         ),
         (
             "linux",
             "x86_64",
-            "Codex Desktop/26.1023.50603 (X11; Linux; x64)",
+            "Codex Desktop/26.1204.51411 (X11; Linux; x64)",
         ),
         (
             "windows",
             "x86_64",
-            "Codex Desktop/26.1023.50603 (Windows NT 10.0; x64)",
+            "Codex Desktop/26.1204.51411 (Windows NT 10.0; x64)",
         ),
         (
             "windows",
             "aarch64",
-            "Codex Desktop/26.1023.50603 (Windows NT 10.0; arm64)",
+            "Codex Desktop/26.1204.51411 (Windows NT 10.0; arm64)",
         ),
         (
             "windows",
             "x86",
-            "Codex Desktop/26.1023.50603 (Windows NT 10.0; ia32)",
+            "Codex Desktop/26.1204.51411 (Windows NT 10.0; ia32)",
         ),
         (
             "freebsd",
             "aarch64",
-            "Codex Desktop/26.1023.50603 (freebsd; arm64)",
+            "Codex Desktop/26.1204.51411 (freebsd; arm64)",
         ),
     ] {
         assert_eq!(desktop_user_agent(os, arch), expected, "{os} {arch}");
@@ -50,11 +50,11 @@ fn user_agents_match_the_pinned_platform_and_architecture_table() {
 fn architectures_without_a_pinned_rename_keep_their_runtime_name() {
     assert_eq!(
         desktop_user_agent("linux", "riscv64"),
-        "Codex Desktop/26.1023.50603 (X11; Linux; riscv64)"
+        "Codex Desktop/26.1204.51411 (X11; Linux; riscv64)"
     );
     assert_eq!(
         desktop_user_agent("linux", "s390x"),
-        "Codex Desktop/26.1023.50603 (X11; Linux; s390x)"
+        "Codex Desktop/26.1204.51411 (X11; Linux; s390x)"
     );
 }
 

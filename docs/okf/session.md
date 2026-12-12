@@ -22,8 +22,8 @@ sources:
 - id: agents
   resource: repo:///AGENTS.md
 generated:
-  by: ycoding/0.16.3
-  at: '2026-12-10T07:22:55Z'
+  by: agent:ycoding
+  at: '2026-12-11T00:39:15Z'
 verified: []
 ---
 
@@ -44,11 +44,15 @@ YCoding prompts steer by default, and a `queue` input stays pending until its Se
 
 One YCoding Step is one logical model call with one provider stream call per physical attempt, and every Step that records a start records exactly one end or failure.[^agents]
 
+A silent, truncated or safely recoverable malformed provider response can start one text-only recovery Step for the same promoted input. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool.[^runtime-doc][^spec-v2]
+
 ## Autonomy
 
-YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto settles Question, Form and child questions deterministically without an evaluator call.[^arch-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
+YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto uses a hidden tool-less typed decision route for eligible ordinary questions after valid defaults and unique recommendations, using the asking Session’s model, profile and variant unless `agents.auto.model` overrides them. Unavailable or uncertain results remain unanswered, and settlement rechecks the request and authority.[^arch-doc] Forms with external acknowledgment fields require an explicit reply and are not evaluated by answer helpers.[^runtime-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
 
 `/goal` sets a durable YCoding Goal with states `active`, `completed`, `stopped` and `exhausted` and records `accepted` when durably stored; three reports of no progress exhaust it by default, and completion requires verified acceptance criteria (no open rework and a passing `shell` run after the latest edit, write or patch in the family).[^arch-doc]
+
+The TUI resolves a lost autonomy reply by checking the requested stored settings in a fresh read from the same source and Session, or in a machine-defaults read for a default change. It never replays the uncertain mutation.[^runtime-doc]
 
 ## Restart
 
@@ -60,9 +64,11 @@ Unmerged branches, working-tree changes, plans and backlog files are not current
 
 ## Compaction and Transcript
 
-YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents]
+YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
 
 A YCoding compaction checkpoint carries bounded excerpts of the first covered user request and up to two recent distinct covered requests into subsequent checkpoints, within the checkpoint size limit. The excerpts are historical context, not newly promoted inputs.[^runtime-doc]
+
+The YCoding `shell` tool waits in the foreground by default. Explicit background calls return a shell ID and deliver completion to the owning Session.[^runtime-doc]
 
 YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
 

@@ -33,7 +33,7 @@ const connection = new Connection({
   now: now(),
   budgets: { eventWindowBytes: 64 * 1024 },
 })
-const carrier = MoqCarrier.create({ side: "initiator", maxIncomingFrameBytes: 16 * 1024 * 1024 })
+const carrier = MoqCarrier.create({ side: "initiator", maxIncomingFrameBytes: 16 * 1024 * 1024, mode: "legacy" })
 const socket = new WebSocket(url.replace(/^http/, "ws") + "/moq/v5/local", [MOQ_SUBPROTOCOL])
 socket.binaryType = "arraybuffer"
 const global = create(ScopeSchema, { target: { case: "global", value: {} } })

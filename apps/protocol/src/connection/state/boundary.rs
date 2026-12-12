@@ -155,7 +155,10 @@ impl Connection {
             frame.ledger = Some((class + 1) as i32);
             frame.delivery_ordinal =
                 Some(self.next_send_ordinal(record.track_id.as_deref(), class));
-            frame.tiny_consumed_through = Some(self.receive[3].consumed);
+            frame.tiny_consumed_through = record
+                .track_id
+                .is_none()
+                .then_some(self.receive[3].consumed);
         }
         let request_id = match frame.body.as_ref() {
             Some(v5::frame::Body::Request(request)) => Some(request.request_id.clone()),

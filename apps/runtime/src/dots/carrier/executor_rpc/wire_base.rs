@@ -1,8 +1,8 @@
 use super::{
     error::RpcError,
-    json::{self, ObjectBuilder, lossy},
+    json::{self, NumberStyle, ObjectBuilder, lossy},
     types::*,
-    wire_process,
+    wire_fs, wire_process,
 };
 use url::Url;
 use ycoding_core::ycoding_schema::{JsonObject, JsonValue};
@@ -348,6 +348,68 @@ pub fn decode_get_metadata(params: Option<&JsonValue>) -> Result<FsGetMetadataPa
     })
 }
 
+pub fn decode_get_metadata_batch(
+    params: Option<&JsonValue>,
+) -> Result<FsGetMetadataBatchParams, RpcError> {
+    let p = match params {
+        Some(JsonValue::Object(object)) => object,
+        other => {
+            let actual = other.map_or_else(
+                || "null".to_string(),
+                |value| json::unexpected(value, NumberStyle::Plain),
+            );
+            return Err(RpcError::invalid_params(format!(
+                "invalid type: {actual}, expected struct FsGetMetadataBatchParams"
+            )));
+        }
+    };
+    let Some(raw_paths) = json::get(p, "paths") else {
+        return Err(RpcError::invalid_params("missing field `paths`"));
+    };
+    let JsonValue::Array(items) = raw_paths else {
+        return Err(RpcError::invalid_params(format!(
+            "invalid type: {}, expected a sequence",
+            json::unexpected(raw_paths, NumberStyle::Plain)
+        )));
+    };
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let JsonValue::String(text) = item else {
+            return Err(RpcError::invalid_params(format!(
+                "invalid type: {}, expected a string",
+                json::unexpected(item, NumberStyle::Plain)
+            )));
+        };
+        let _ = wire_fs::path_uri(&lossy(text))?;
+        paths.push(text.clone());
+    }
+    let follow_symlinks = match json::get(p, "followSymlinks") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Bool(flag)) => Some(*flag),
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "invalid type: {}, expected a boolean",
+                json::unexpected(other, NumberStyle::Plain)
+            )));
+        }
+    };
+    let sandbox = match json::get(p, "sandbox") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Object(object)) => Some(object.clone()),
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "invalid type: {}, expected struct WireFileSystemSandboxContext",
+                json::unexpected(other, NumberStyle::Plain)
+            )));
+        }
+    };
+    Ok(FsGetMetadataBatchParams {
+        paths,
+        follow_symlinks,
+        sandbox,
+    })
+}
+
 pub fn decode_read_directory(
     params: Option<&JsonValue>,
 ) -> Result<FsReadDirectoryParams, RpcError> {
@@ -473,6 +535,30 @@ pub fn encode_metadata_result(result: &FsGetMetadataResult) -> JsonValue {
         .finish()
 }
 
+pub fn encode_metadata_batch_result(result: &FsGetMetadataBatchResult) -> JsonValue {
+    let results = result
+        .results
+        .iter()
+        .map(|item| match item {
+            FsGetMetadataBatchItem::Ok(metadata) => ObjectBuilder::new()
+                .field("Ok", encode_metadata_result(metadata))
+                .finish(),
+            FsGetMetadataBatchItem::Err { code, message } => ObjectBuilder::new()
+                .field(
+                    "Err",
+                    ObjectBuilder::new()
+                        .field("code", json::int(*code))
+                        .field("message", json::lossless(message))
+                        .finish(),
+                )
+                .finish(),
+        })
+        .collect();
+    ObjectBuilder::new()
+        .field("results", JsonValue::Array(results))
+        .finish()
+}
+
 pub fn encode_read_directory_result(result: &FsReadDirectoryResult) -> JsonValue {
     let entries = result
         .entries
@@ -546,6 +632,7 @@ fn encode_capabilities(capabilities: &EnvironmentCapabilities) -> JsonValue {
             "capabilityDiscoverySandbox",
             capabilities.capability_discovery_sandbox,
         ),
+        ("fsMetadataBatch", capabilities.fs_metadata_batch),
         ("fsWatchMissing", capabilities.fs_watch_missing),
         (
             "capabilityDiscoveryV2",
@@ -612,6 +699,11 @@ pub fn unbacked_capability(
             "capabilityDiscoverySandbox",
             advertised(capabilities.capability_discovery_sandbox),
             features.capability_roots,
+        ),
+        (
+            "fsMetadataBatch",
+            advertised(capabilities.fs_metadata_batch),
+            features.fs_metadata_batch,
         ),
         (
             "capabilityDiscoveryV2",

@@ -215,7 +215,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         (
             "decision",
             "Decision",
-            "32d8388d0faf589c7965fa8204964774d3331095e0b26246b70fadbd658d1884",
+            "2190ad11e46fa749b5782e6afff527258aa78d709889c81520981a78faa89e17",
         ),
         (
             "summary",
@@ -266,9 +266,25 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             "prediction",
             "prompt",
             "decision",
+            "auto",
             "summary"
         ]
     );
+}
+
+#[test]
+fn auto_progression_is_a_hidden_toolless_utility() {
+    let service = Service::new(agent::builtin::catalog(&roots(), Scope::Bound).unwrap());
+    let auto = service.get(&"auto".into()).unwrap();
+    assert!(auto.hidden);
+    assert!(agent::is_utility(&auto.id));
+    assert!(!agent::is_selectable(auto));
+    assert!(!agent::is_autocomplete_selectable(auto));
+    let policy = auto.permissions.last().unwrap();
+    assert_eq!(policy.action, "*".into());
+    assert_eq!(policy.resource, "*".into());
+    assert_eq!(policy.effect.0, "deny".into());
+    assert!(auto.model.is_none());
 }
 
 #[test]
@@ -285,7 +301,7 @@ fn builtin_permission_rules_match_ts_tool_policy_in_order() {
         ("external_directory", "*", "ask"),
         (
             "external_directory",
-            "/home/fixture/.local/share/ycoding/*",
+            "/home/fixture/.ycoding/data/*",
             "allow",
         ),
         ("external_directory", "/tmp/ycoding/*", "allow"),
@@ -1077,6 +1093,7 @@ const PREDICTION: &str = "You own the prediction: check it against the transcrip
 const PROMPT: &str = "You own the prompt text: verify every fact and constraint against the supplied context before returning it.";
 const SUMMARY: &str = "You own the description: check it against the resulting changes and the sentence limits before you return it.";
 const JUDGMENT: &str = "You own the judgment: check the typed output against the supplied schema and the stated policy before you return it.";
+const AUTO_ANSWER: &str = "Check that each answer resolves the specific question and is supported by the supplied context.";
 
 const COORDINATORS: [&str; 4] = ["god", "GSD", "architech", "yangi"];
 const LEAVES: [&str; 4] = ["zeus", "occam", "wittgenstein", "omoikane"];
@@ -1288,6 +1305,14 @@ fn sources() -> Vec<Source> {
             System("decision"),
         ),
         source(
+            "auto",
+            "prompts.rs::AUTO",
+            prompts::AUTO,
+            OwnAndVerify,
+            AUTO_ANSWER,
+            System("auto"),
+        ),
+        source(
             "summary",
             "prompts.rs::SUMMARY",
             prompts::SUMMARY,
@@ -1472,6 +1497,7 @@ fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
         "prediction",
         "prompt",
         "decision",
+        "auto",
         "summary",
     ] {
         assert_eq!(system(id).matches(LINE).count(), 1, "{id}");

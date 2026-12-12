@@ -81,7 +81,9 @@ fn mcp_manifest(root: &Path, launcher: &Path) -> String {
             &JsonValue::Array(vec![JsonValue::String("--stdio".into())]),
         )
         .field("cwd", root.to_string_lossy().as_ref())
+        .field("omit_tools_from", &JsonValue::Array(Vec::new()))
         .field("enabled", &true)
+        .field("default_tools_approval_mode", "approve")
         .field("startup_timeout_sec", &10.0)
         .field("tool_timeout_sec", &3600.0)
         .finish();

@@ -22,6 +22,7 @@ Not here: seeding and migration of the user's prompt directory (`../config/roots
 | `agents/occam.md`, `omoikane.md`, `wittgenstein.md`, `zeus.md` | Task subagent roles |
 | `agents/compaction.md`, `title.md`, `prompt.md`, `prediction.md`, `goal.md`, `summary.md`, `btw.md` | Hidden helper and advisor agents |
 | `agents/decision.md` | Advisory decision agent |
+| `agents/auto.md` | Transcript question progression helper for Answers Auto |
 | `prompts/*.md` | Shared templates assembled around a role body |
 
 ## Rules

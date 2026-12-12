@@ -212,7 +212,7 @@ impl DotProjects {
 
         if let Some(key) = mapping_key.as_ref()
             && let Some(existing_id) = read_thread_mapping(core.locations.client(), key)
-            && let Ok(Some(existing)) = core.sessions.get(&existing_id)
+            && let Ok(Some(existing)) = core.sessions.get_async(&existing_id).await
             && existing.parent_id.is_none()
             && existing.time.archived.is_none()
         {

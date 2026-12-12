@@ -4,13 +4,16 @@ import {
   BulkPieceSchema,
   BulkStartSchema,
   ContentKind,
+  ControlSchema,
   create,
+  FailureCategory,
   encodeLossless,
   encodeStrict,
   FrameSchema,
   LedgerClass,
   operations,
   PeerRole,
+  PongSchema,
   ResultSchema,
   ScopeSchema,
   session_attachment_read_RequestSchema,
@@ -19,16 +22,19 @@ import {
   session_todo_list_ResultSchema,
   TypedPayloadSchema,
 } from "../src/protocol/v5"
-import type { Decision, Frame } from "../src/protocol/v5/connection"
+import type { Frame } from "../src/protocol/v5"
+import type { Decision } from "../src/protocol/v5/connection"
 import { Connection, defaultBudgets } from "../src/protocol/v5/connection"
 
-function makePair(now = 0) {
+function makePair(now = 0, tracks = false, tinyCount: number = defaultBudgets.tinyCount) {
   const client = new Connection({
     role: PeerRole.REMOTE_CLIENT,
     peer: PeerRole.RELAY,
     operations,
     eventTypes: [],
     now,
+    tracks,
+    budgets: { tinyCount },
   })
   const relay = new Connection({
     role: PeerRole.RELAY,
@@ -38,6 +44,8 @@ function makePair(now = 0) {
     epoch: "conn-epoch",
     sourceEpoch: "source-epoch",
     now,
+    tracks,
+    budgets: { tinyCount },
   })
   client.start(now)
   exchange(client, relay, now)
@@ -56,25 +64,30 @@ function receive(peer: Connection, frame: Frame, now: number) {
   return { decisions, bytes: bytes.byteLength }
 }
 
+function handoff(from: Connection, now: number): Frame | undefined {
+  const prepared = from.prepareHandoff(now)
+  expect(from.takeDecisions().find((decision) => decision.type === "closed")).toBeUndefined()
+  if (!prepared) return undefined
+  const bytes = encodeStrict(FrameSchema, prepared.frame)
+  const decisions = from.handoff(prepared, bytes.byteLength, now)
+  expect(decisions.find((decision) => decision.type === "closed")).toBeUndefined()
+  return prepared.frame
+}
+
 function drain(from: Connection, to: Connection, now: number): { sent: Frame[]; decisions: Decision[] } {
   const sent: Frame[] = []
   const decisions: Decision[] = []
   for (;;) {
-    from.advance(now)
-    const prepared = from.prepareHandoff(now)
-    expect(from.takeDecisions().find((decision) => decision.type === "closed")).toBeUndefined()
-    if (!prepared) return { sent, decisions }
-    const bytes = encodeStrict(FrameSchema, prepared.frame)
-    const handoff = from.handoff(prepared, bytes.byteLength, now)
-    expect(handoff.find((decision) => decision.type === "closed")).toBeUndefined()
-    sent.push(prepared.frame)
-    const received = receive(to, prepared.frame, now)
+    const frame = handoff(from, now)
+    if (!frame) return { sent, decisions }
+    sent.push(frame)
+    const received = receive(to, frame, now)
     if (
-      prepared.frame.ledger === LedgerClass.NORMAL &&
-      (prepared.frame.body.case === "result" || prepared.frame.body.case === "control") &&
+      frame.ledger === LedgerClass.NORMAL &&
+      (frame.body.case === "result" || frame.body.case === "control") &&
       !received.decisions.some((decision) => decision.type === "resync" || decision.type === "assetMetadata")
     )
-      to.consume(LedgerClass.NORMAL, prepared.frame.deliveryOrdinal, now)
+      to.consume(LedgerClass.NORMAL, frame.deliveryOrdinal, now)
     decisions.push(...received.decisions)
   }
 }
@@ -91,6 +104,159 @@ function nextWake(now: number, peers: readonly Connection[]) {
   const deadlines = peers.map((peer) => peer.nextDeadline()).filter((value): value is number => value !== undefined)
   return deadlines.length ? Math.max(now + 1, Math.min(...deadlines)) : now + 1
 }
+
+test("idle relay accepts traffic after its trailing Pong is unacknowledged for thirty seconds", () => {
+  const { relay } = makePair()
+  expect(relay.ledger(LedgerClass.TINY).handedCount).toBe(1)
+  const now = defaultBudgets.deliveryTimeoutMs + 1
+  expect(relay.advance(now)).toEqual([])
+  receive(
+    relay,
+    create(FrameSchema, {
+      revision: 5,
+      connectionEpoch: "conn-epoch",
+      ledger: LedgerClass.TINY,
+      deliveryOrdinal: 2n,
+      body: {
+        case: "control",
+        value: create(ControlSchema, { kind: { case: "pong", value: create(PongSchema, { id: 99n }) } }),
+      },
+    }),
+    now,
+  )
+  expect(relay.state).toBe("established")
+  expect(relay.prepareHandoff(now)).toBeUndefined()
+})
+
+test("a handed heartbeat waits for its matching Pong, not its cumulative receipt", () => {
+  const { client, relay } = makePair()
+  const probe = drain(client, relay, defaultBudgets.pingIntervalMs).sent[0]!
+  const deadline = defaultBudgets.pingIntervalMs + defaultBudgets.deliveryTimeoutMs
+  const reply = create(FrameSchema, {
+    revision: 5,
+    connectionEpoch: "conn-epoch",
+    ledger: LedgerClass.TINY,
+    deliveryOrdinal: 2n,
+    tinyConsumedThrough: probe.deliveryOrdinal,
+    body: {
+      case: "control",
+      value: create(ControlSchema, { kind: { case: "pong", value: create(PongSchema, { id: 99n }) } }),
+    },
+  })
+  receive(client, reply, deadline - 1)
+  expect(client.ledger(LedgerClass.TINY).handedCount).toBe(0)
+  expect(client.nextDeadline()).toBe(deadline)
+  expect(client.advance(deadline)).toContainEqual(
+    expect.objectContaining({ type: "closed", category: FailureCategory.LIMIT }),
+  )
+})
+
+test("a matching Pong already available at the probe deadline keeps the peer connected", () => {
+  const { client, relay } = makePair()
+  const now = defaultBudgets.pingIntervalMs
+  drain(client, relay, now)
+  const prepared = relay.prepareHandoff(now)!
+  expect(prepared.frame.body).toMatchObject({ case: "control", value: { kind: { case: "pong" } } })
+  relay.handoff(prepared, encodeStrict(FrameSchema, prepared.frame).byteLength, now)
+  const deadline = now + defaultBudgets.deliveryTimeoutMs
+  receive(client, prepared.frame, deadline)
+  expect(client.state).toBe("established")
+  expect(client.prepareHandoff(deadline)?.frame.body).toMatchObject({
+    case: "control",
+    value: { kind: { case: "ping" } },
+  })
+})
+
+test("simultaneous Tiny credit bursts reserve room for both probe replies", () => {
+  const { client, relay } = makePair(0, false, 4)
+  const operation = operations.find((item) => item.diagnosticName === "session.todo.list")!
+  const scope = create(ScopeSchema, { target: { case: "session", value: "ses_flow" } })
+  const payload = encodeStrict(
+    session_todo_list_RequestSchema,
+    create(session_todo_list_RequestSchema, {
+      params: { sessionID: encodeLossless("ses_flow") },
+    }),
+  )
+  const result = encodeStrict(
+    session_todo_list_ResultSchema,
+    create(session_todo_list_ResultSchema, { data: { items: [] } }),
+  )
+  const credits = { client: [] as Frame[], relay: [] as Frame[] }
+  for (const now of [1, 27]) {
+    const { requestID } = client.request(operation.operationId, scope, payload, 1024, now)
+    const request = drain(client, relay, now).sent[0]!
+    expect(request.body.case).toBe("request")
+    relay.consume(LedgerClass.NORMAL, request.deliveryOrdinal, now)
+    relay.enqueue(
+      {
+        case: "result",
+        value: create(ResultSchema, {
+          requestId: requestID!,
+          operationId: operation.operationId,
+          settlement: operation.settlement,
+          outcome: {
+            case: "success",
+            value: create(TypedPayloadSchema, { typeName: operation.resultType, payload: result }),
+          },
+        }),
+      },
+      1024,
+      now,
+    )
+    expect(drain(relay, client, now).decisions).toContainEqual(expect.objectContaining({ type: "settled", requestID }))
+    const due = now + defaultBudgets.creditDelayMs
+    credits.client.push(handoff(client, due)!)
+    credits.relay.push(handoff(relay, due)!)
+  }
+  const now = 27 + defaultBudgets.creditDelayMs
+  expect(client.nextDeadline()).toBe(now)
+  expect(relay.nextDeadline()).toBe(now)
+  for (const [from, pending] of [
+    [client, credits.client],
+    [relay, credits.relay],
+  ] as const) {
+    const probe = handoff(from, now)!
+    expect(probe.body).toMatchObject({ case: "control", value: { kind: { case: "ping" } } })
+    pending.push(probe)
+  }
+  for (const frame of credits.client) receive(relay, frame, now + 1)
+  for (const frame of credits.relay) receive(client, frame, now + 1)
+  const clientPong = handoff(client, now + 1)!
+  const relayPong = handoff(relay, now + 1)!
+  for (const [peer, pong] of [
+    [client, relayPong],
+    [relay, clientPong],
+  ] as const) {
+    expect(pong.body).toMatchObject({ case: "control", value: { kind: { case: "pong" } } })
+    receive(peer, pong, now + 2)
+    expect(peer.ledger(LedgerClass.TINY).handedCount).toBe(1)
+    expect(handoff(peer, now + 2)).toBeUndefined()
+  }
+})
+
+test("an older peer's reordered track receipt is harmless, but an unsent receipt is refused", () => {
+  const { client } = makePair(0, true)
+  const delayed = create(FrameSchema, {
+    revision: 5,
+    connectionEpoch: "conn-epoch",
+    ledger: LedgerClass.BULK,
+    deliveryOrdinal: 1n,
+    tinyConsumedThrough: 0n,
+    body: {
+      case: "bulkPiece",
+      value: create(BulkPieceSchema, { transferId: "finished", index: 0, offset: 0n, data: new Uint8Array([1]) }),
+    },
+  })
+  expect(receive(client, delayed, 1).decisions).toContainEqual({ type: "dropped", reason: "late" })
+  expect(client.ledger(LedgerClass.TINY).handedCount).toBe(0)
+  delayed.deliveryOrdinal = 2n
+  delayed.tinyConsumedThrough = 2n
+  const bytes = encodeStrict(FrameSchema, delayed)
+  const token = client.admitIncoming(bytes.byteLength)!
+  expect(client.acceptIncoming(token, delayed, 2)).toContainEqual(
+    expect.objectContaining({ type: "closed", category: FailureCategory.MALFORMED }),
+  )
+})
 
 test("request bursts pace within the rate window instead of closing the connection", () => {
   const { client, relay } = makePair(0)
@@ -189,10 +355,8 @@ test("healthy bulk delivery paces credits within the peer tiny rate", () => {
       outcome: {
         case: "assetMetadata" as const,
         value: {
-          typeName: operation.resultType,
           mime: encodeLossless("application/octet-stream"),
           byteCount: BigInt(length),
-          digest: encodeLossless("a".repeat(64)),
           metadata: create(TypedPayloadSchema, { typeName: operation.resultType, payload: metadataPayload }),
         },
       },
@@ -223,7 +387,10 @@ test("healthy bulk delivery paces credits within the peer tiny rate", () => {
   while (!completed) {
     wakes++
     expect(wakes).toBeLessThan(20_000)
-    while (pieceIndex < chunkCount && relay.retainedBytes + pieceData.byteLength + 256 <= defaultBudgets.bulkWindowBytes) {
+    while (
+      pieceIndex < chunkCount &&
+      relay.retainedBytes + pieceData.byteLength + 256 <= defaultBudgets.bulkWindowBytes
+    ) {
       const piece = {
         case: "bulkPiece" as const,
         value: create(BulkPieceSchema, {

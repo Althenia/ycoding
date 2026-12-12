@@ -69,16 +69,15 @@ HOME={} exec {} "$@"
         ),
     )
     .unwrap();
-    std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let result = "ANTIGRAVITY_NATIVE_READ_OK";
     let file = project.join("synthetic.txt");
     std::fs::write(&file, format!("{result}\n")).unwrap();
+    let executable = wrapper.canonicalize().unwrap();
     let configuration = format!(
-        r#"{{"efficiency":{{"title":"local","goal_synthesis":"local"}},"permissions":[{{"action":"*","resource":"*","effect":"deny"}},{{"action":"shell","resource":{},"effect":"allow"}},{{"action":"read","resource":"synthetic.txt","effect":"allow"}}]}}"#,
-        quoted(&format!(
-            "{} *",
-            bin.join("agy").canonicalize().unwrap().display()
-        )),
+        r#"{{"efficiency":{{"title":"local","goal_synthesis":"local"}},"permissions":[{{"action":"*","resource":"*","effect":"deny"}},{{"action":"sandbox_escalation","resource":{},"effect":"allow"}},{{"action":"shell","resource":{},"effect":"allow"}},{{"action":"read","resource":"synthetic.txt","effect":"allow"}}]}}"#,
+        quoted(executable.to_str().unwrap()),
+        quoted(&format!("{} *", executable.display())),
     );
     let mut configuration = parse_json(&configuration).unwrap();
     let child = if delegate {

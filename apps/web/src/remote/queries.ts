@@ -579,8 +579,8 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       enabled: scope !== undefined && enabled && sessionID.length > 0,
       staleTime: Infinity,
       retry: false,
-      queryFn: async () => {
-        const outcome = await link.request(current, "session.snapshot", { sessionID, input: { limit: 40 } })
+      queryFn: async ({ signal }) => {
+        const outcome = await link.request(current, "session.snapshot", { sessionID, input: { limit: 40 }, hydrateLive: false, signal })
         if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Child conversation"))
         const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
         const snapshot = readSnapshot(data)

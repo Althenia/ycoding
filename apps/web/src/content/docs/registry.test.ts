@@ -95,6 +95,8 @@ describe("documentation index", () => {
     const rows = resource?.blocks.flatMap((block) => block.kind === "table" ? block.rows : []) ?? []
     expect(rows.find((row) => row[0] === "`shell_memory_limit_mb`")?.[3]).toContain("overrides it per call")
     expect(rows.find((row) => row[0] === "`sandbox`")?.[3]).toContain("isolation")
+    const items = resource?.blocks.flatMap((block) => block.kind === "list" ? block.items : []) ?? []
+    expect(items.find((item) => item.includes("`background: true`"))).toContain("foreground by default")
     expect(JSON.stringify(DOC_PAGES)).not.toContain("shell_queue")
   })
 
@@ -187,14 +189,15 @@ describe("structured decision documentation", () => {
     expect(JSON.stringify(findDocPage("configuration/agents")?.sections)).toContain("`decision`")
   })
 
-  test("documents explicit judgments and runtime grading with thresholds and fallback", () => {
+  test("documents explicit judgments, runtime grading and the Auto model default", () => {
     const tools = findDocPage("configuration/tools")
     const text = JSON.stringify(tools?.sections)
     expect(text).toContain("Agent judgments use `decision`")
     expect(text).toContain("review box while deferred")
     expect(text).not.toContain("/guardrail-decision")
-    expect(text).toContain("valid deterministic fallback")
-    expect(text).toContain("Answers Auto settles ordinary questions and Forms without a model: a valid explicit default, then the unique Recommended option")
+    expect(text).toContain("Answers Auto uses a valid explicit default or unique Recommended option first")
+    expect(text).toContain("using the Session model or `agents.auto.model` override")
+    expect(text).toContain("uncertain answers stay open")
     expect(text).not.toContain("auto_answer")
     expect(text).not.toContain("decide_reviews: true (default false)")
     expect(text).toContain("permission ceilings")

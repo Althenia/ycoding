@@ -96,6 +96,8 @@ async fn an_unanswered_question_stays_waiting_until_its_matching_answer() {
     assert_eq!(pending.len(), 2);
     let payload = stringify_json(&pending[1].data);
     assert!(payload.contains("Redis"), "{payload}");
+    assert!(payload.contains("Subagent answer"), "{payload}");
+    assert!(!payload.contains("Parent answer:"), "{payload}");
     assert!(!payload.contains("own best judgment"), "{payload}");
     assert!(matches!(
         harness
@@ -124,8 +126,10 @@ async fn pending_child_auto_reconciliation_is_session_owned_and_settles_once() {
             &child,
             "Which cache?",
             Some(
-                domain::Json::decode(&parse_json(r#"{"options":["Redis","Memory"]}"#).unwrap())
-                    .unwrap(),
+                domain::Json::decode(
+                    &parse_json(r#"{"options":["Redis (Recommended)","Memory"]}"#).unwrap(),
+                )
+                .unwrap(),
             ),
         )
         .await
@@ -147,7 +151,7 @@ async fn pending_child_auto_reconciliation_is_session_owned_and_settles_once() {
     );
     let pending = harness.sessions.pending_list(&child).unwrap();
     assert_eq!(pending.len(), before + 1);
-    assert!(stringify_json(&pending.last().unwrap().data).contains("Redis"));
+    assert!(stringify_json(&pending.last().unwrap().data).contains("Redis (Recommended)"));
     assert!(reviews.list(&child).unwrap().is_empty());
 }
 
@@ -303,19 +307,15 @@ async fn restart_recovery_questions_are_never_automatically_closed() {
 }
 
 #[compio::test]
-async fn auto_child_questions_answer_with_the_recommended_first_listed_or_progression_text() {
+async fn auto_child_questions_keep_unresolved_answers_open_without_a_helper() {
     for (index, data, expected) in [
         (
             0,
             r#"{"options":["Memory","Redis (Recommended)"]}"#,
-            "Redis (Recommended)",
+            Some("Redis (Recommended)"),
         ),
-        (1, r#"{"options":["Redis","Memory"]}"#, "Redis"),
-        (
-            2,
-            r#"{"options":[]}"#,
-            "Continue with the next bounded step",
-        ),
+        (1, r#"{"options":["Redis","Memory"]}"#, None),
+        (2, r#"{"options":[]}"#, None),
     ] {
         for asleep in [false, true] {
             let mut harness = harness();
@@ -335,6 +335,19 @@ async fn auto_child_questions_answer_with_the_recommended_first_listed_or_progre
                 )
                 .await
                 .unwrap();
+            let Some(expected) = expected else {
+                assert!(!asked.auto_answered);
+                assert_eq!(
+                    harness.service.get(&id("ses_one"), &child).unwrap().state,
+                    State::Waiting
+                );
+                let items = reviews.list(&child).unwrap();
+                assert_eq!(items.len(), usize::from(asleep));
+                if asleep {
+                    assert_eq!(items[0].deferral.reason, Reason::Unavailable);
+                }
+                continue;
+            };
             assert!(asked.auto_answered, "{index} {asleep}");
             assert!(reviews.list(&child).unwrap().is_empty());
             assert_eq!(
@@ -344,7 +357,8 @@ async fn auto_child_questions_answer_with_the_recommended_first_listed_or_progre
             let pending = harness.sessions.pending_list(&child).unwrap();
             let steer = stringify_json(&pending.last().unwrap().data);
             assert!(steer.contains(expected), "{steer}");
-            assert!(steer.contains("Parent subagent answer"), "{steer}");
+            assert!(steer.contains("Subagent answer"), "{steer}");
+            assert!(!steer.contains("Parent answer:"), "{steer}");
             assert!(!steer.contains("Autonomous"), "{steer}");
         }
     }

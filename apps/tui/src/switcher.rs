@@ -11,8 +11,12 @@ use crate::{
     wire::{self, field},
 };
 use compio::time::timeout;
+use futures_util::FutureExt;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 use ycoding_client::{Client, Error, Location, Scope};
 
 const TITLE: &str = "Switch session";
@@ -741,6 +745,7 @@ async fn remove(client: &Client, id: &str, deadline: Duration) -> Result<(), Str
 }
 
 async fn activity(client: &Client, mut known: Vec<Value>) -> Activity {
+    let deadline = Instant::now() + wire::READ_TIMEOUT;
     let (pinned, decisions, outstanding) = futures_util::join!(
         wire::read(
             client,
@@ -789,30 +794,15 @@ async fn activity(client: &Client, mut known: Vec<Value>) -> Activity {
     let outstanding = outstanding.ok();
     let queued = outstanding.as_ref().and_then(|value| ids(value, "waiting"));
     let busy = outstanding.as_ref().and_then(|value| ids(value, "running"));
-    let cache = std::sync::Mutex::new(std::collections::HashMap::<String, Option<Value>>::new());
-    let resolve = async |list: Option<BTreeSet<String>>| {
-        let list = list?;
-        let loaded = futures_util::future::join_all(list.iter().map(|id| {
-            resolve_root(id, &known, |current| {
-                let cache = &cache;
-                async move {
-                    if let Some(known) = cache.lock().ok()?.get(&current) {
-                        return known.clone();
-                    }
-                    let info = session_info(client, &current).await;
-                    cache.lock().ok()?.insert(current, info.clone());
-                    info
-                }
-            })
-        }))
-        .await;
-        Some(loaded.into_iter().flatten().collect::<Vec<_>>())
-    };
     let waiting_ids = match (decided, queued) {
-        (None, None) => None,
-        (decided, queued) => Some(decided.into_iter().chain(queued).flatten().collect()),
+        (Some(decided), Some(queued)) => Some(decided.into_iter().chain(queued).collect()),
+        _ => None,
     };
-    let (waiting, running) = futures_util::join!(resolve(waiting_ids), resolve(busy));
+    let (waiting, running) =
+        resolve_activity(&known, waiting_ids, busy, deadline, |id| async move {
+            session_info(client, &id).await
+        })
+        .await;
     let mut roots = Vec::<Value>::new();
     let mut ids_of = |found: Option<Vec<Value>>| {
         found.map(|found| {
@@ -839,44 +829,96 @@ async fn activity(client: &Client, mut known: Vec<Value>) -> Activity {
     }
 }
 
-async fn session_info(client: &Client, id: &str) -> Option<Value> {
-    wire::read(
+async fn session_info(client: &Client, id: &str) -> Result<Option<Value>, ()> {
+    match wire::read(
         client,
         "session.get",
         Scope::Session(id.to_owned()),
         json!({"params":{"sessionID":id}}),
     )
     .await
-    .ok()
-    .map(|mut response| response["data"].take())
+    {
+        Ok(mut response) => {
+            let info = response["data"].take();
+            if field(&info, "id") != Some(id) {
+                return Err(());
+            }
+            Ok(Some(info))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(()),
+    }
 }
 
-async fn resolve_root<F, Fut>(id: &str, known: &[Value], mut load: F) -> Option<Value>
+async fn resolve_activity<F, Fut>(
+    known: &[Value],
+    waiting: Option<BTreeSet<String>>,
+    running: Option<BTreeSet<String>>,
+    deadline: Instant,
+    load: F,
+) -> (Option<Vec<Value>>, Option<Vec<Value>>)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>, ()>>,
+{
+    let cache = std::cell::RefCell::new(std::collections::HashMap::new());
+    let resolve = async |list: Option<BTreeSet<String>>| {
+        let list = list?;
+        let loaded = futures_util::future::try_join_all(list.iter().map(|id| {
+            resolve_root(id, known, |current| {
+                let mut cache = cache.borrow_mut();
+                cache
+                    .entry(current.clone())
+                    .or_insert_with(|| load(current).boxed_local().shared())
+                    .clone()
+            })
+        }));
+        timeout(deadline.saturating_duration_since(Instant::now()), loaded)
+            .await
+            .ok()?
+            .ok()
+            .map(|values| values.into_iter().flatten().collect())
+    };
+    futures_util::join!(resolve(waiting), resolve(running))
+}
+
+async fn resolve_root<F, Fut>(id: &str, known: &[Value], mut load: F) -> Result<Option<Value>, ()>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Option<Value>>,
+    Fut: std::future::Future<Output = Result<Option<Value>, ()>>,
 {
     let mut current = id.to_owned();
     for _ in 0..16 {
-        if let Some(session) = known
+        let info = if let Some(session) = known
             .iter()
             .find(|item| field(item, "id") == Some(current.as_str()))
         {
-            if session["origin"] == "dots-unattributed" {
-                return None;
-            }
-            return Some(session.clone());
+            session.clone()
+        } else {
+            let Some(info) = load(current.clone()).await? else {
+                return Ok(None);
+            };
+            info
+        };
+        if field(&info, "id") != Some(current.as_str()) {
+            return Err(());
         }
-        let info = load(current).await?;
         if info["origin"] == "dots-unattributed" {
-            return None;
+            return Ok(None);
         }
         let Some(parent) = field(&info, "parentID").map(str::to_owned) else {
-            return Some(info);
+            return Ok(Some(info));
         };
         current = parent;
     }
-    None
+    Err(())
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
@@ -899,7 +941,19 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
                 app.switcher.pinned = pinned;
             }
             if activity.waiting.is_some() || activity.running.is_some() {
-                app.switcher.roots = activity.roots;
+                let retained = app.switcher.roots.drain(..).filter(|root| {
+                    field(root, "id").is_some_and(|id| {
+                        (activity.waiting.is_none() && app.switcher.waiting.contains(id))
+                            || (activity.running.is_none() && app.switcher.running.contains(id))
+                    })
+                });
+                let mut roots = activity.roots;
+                for root in retained {
+                    if !roots.iter().any(|item| item["id"] == root["id"]) {
+                        roots.push(root);
+                    }
+                }
+                app.switcher.roots = roots;
             }
             if let Some(waiting) = activity.waiting {
                 app.switcher.waiting = waiting;
@@ -1773,29 +1827,123 @@ mod tests {
         rt.block_on(async {
             let load = |id: String| {
                 let value = store.get(&id).cloned();
-                async move { value }
+                async move { Ok(value) }
             };
-            let dots_root = resolve_root("ses_dots_root", &[], load).await;
+            let dots_root = resolve_root("ses_dots_root", &[], load).await.unwrap();
             assert_eq!(
                 dots_root.as_ref().and_then(|v| field(v, "id")),
                 Some("ses_dots_root")
             );
-            let dots_child = resolve_root("ses_dots_child", &[], load).await;
+            let dots_child = resolve_root("ses_dots_child", &[], load).await.unwrap();
             assert_eq!(
                 dots_child.as_ref().and_then(|v| field(v, "id")),
                 Some("ses_dots_root")
             );
-            assert_eq!(resolve_root("ses_unattributed_root", &[], load).await, None);
+            assert_eq!(
+                resolve_root("ses_unattributed_root", &[], load).await,
+                Ok(None)
+            );
             assert_eq!(
                 resolve_root("ses_unattributed_child", &[], load).await,
-                None
+                Ok(None)
             );
-            let plain = resolve_root("ses_plain_titled", &[], load).await;
+            let plain = resolve_root("ses_plain_titled", &[], load).await.unwrap();
             assert_eq!(
                 plain.as_ref().and_then(|v| field(v, "id")),
                 Some("ses_plain_titled")
             );
         });
+    }
+
+    #[compio::test]
+    async fn activity_coalesces_shared_ancestry_without_serializing_independent_chains() {
+        let calls = std::cell::RefCell::new(std::collections::BTreeMap::<String, usize>::new());
+        let (release, gate) = async_channel::bounded(1);
+        let load = |id: String| {
+            *calls.borrow_mut().entry(id.clone()).or_default() += 1;
+            let gate = &gate;
+            async move {
+                Ok(Some(match id.as_str() {
+                    "left" | "right" => json!({"id":id,"parentID":"root"}),
+                    _ => {
+                        gate.recv().await.unwrap();
+                        json!({"id":id,"title":"Root"})
+                    }
+                }))
+            }
+        };
+        let activity = resolve_activity(
+            &[],
+            Some(["left".into()].into_iter().collect()),
+            Some(["right".into(), "left".into()].into_iter().collect()),
+            Instant::now() + wire::READ_TIMEOUT,
+            load,
+        );
+        let mut activity = std::pin::pin!(activity);
+        assert!(futures_util::poll!(activity.as_mut()).is_pending());
+        assert_eq!(calls.borrow().get("left"), Some(&1));
+        assert_eq!(calls.borrow().get("right"), Some(&1));
+        assert_eq!(calls.borrow().get("root"), Some(&1));
+        release.try_send(()).unwrap();
+        let (waiting, running) = activity.await;
+        assert_eq!(field(&waiting.unwrap()[0], "id"), Some("root"));
+        assert!(
+            running
+                .unwrap()
+                .iter()
+                .all(|root| field(root, "id") == Some("root"))
+        );
+    }
+
+    #[compio::test]
+    async fn activity_failure_preserves_rendered_group_and_updates_sibling() {
+        let (waiting, running) = resolve_activity(
+            &[],
+            Some(["unavailable".into()].into_iter().collect()),
+            Some(["new".into()].into_iter().collect()),
+            Instant::now() + wire::READ_TIMEOUT,
+            |id| async move {
+                if id == "unavailable" {
+                    Err(())
+                } else {
+                    Ok(Some(
+                        json!({"id":id,"title":"New running","time":{"updated":2}}),
+                    ))
+                }
+            },
+        )
+        .await;
+        assert!(waiting.is_none());
+        let roots = running.unwrap();
+        let mut app = crate::browse::sample();
+        app.list.clear();
+        app.switcher.waiting.insert("old".into());
+        app.switcher.roots =
+            vec![json!({"id":"old","title":"Preserved waiting","time":{"updated":1}})];
+        apply(
+            &mut app,
+            Outcome::Activity(Activity {
+                roots,
+                running: Some(["new".into()].into_iter().collect()),
+                waiting: None,
+                ..Default::default()
+            }),
+        );
+        let panel = panel(&app, &Select::default(), (100, 40));
+        let rendered = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Waiting for action") && rendered.contains("Preserved waiting"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Running") && rendered.contains("New running"),
+            "{rendered}"
+        );
     }
 
     #[test]

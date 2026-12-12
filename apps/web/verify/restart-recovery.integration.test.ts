@@ -47,7 +47,7 @@ test("a pending restart recovery explains its uncertain tools with escaped ident
       const text = await page.evaluate(`document.querySelector('${card}').textContent.replace(/\\s+/g, ' ')`)
       expect(text).toContain("The service restarted while this subagent was working")
       expect(text).toContain("may or may not have finished, so their results are unknown")
-      expect(text).toContain("The subagent waits for your choice")
+      expect(text).toContain("Continue resumes it; Stop leaves it stopped")
       expect(await page.evaluate(`[...document.querySelectorAll('${card} [data-recovery-tool]')].map((row) => row.textContent)`)).toEqual([
         "shell<b> · call call_<img src=x onerror=window.recoveryEscape=1> · message msg_restart", "edit · call call_2 · message msg_restart",
       ])

@@ -32,8 +32,7 @@ use ycoding_core::{
 pub const CREDENTIAL_MASKING_BACKED: bool = true;
 pub const ENVIRONMENT_CONFIG_READ_BACKED: bool = true;
 pub const DIRECT_MCP_URL: &str = "https://ycoding.invalid/mcp";
-const DIRECT_MCP_CONFIG: &str =
-    "[mcp_servers.ycoding_app]\nurl = \"https://ycoding.invalid/mcp\"\n";
+const DIRECT_MCP_CONFIG: &str = "[mcp_servers.ycoding_app]\nurl = \"https://ycoding.invalid/mcp\"\ndefault_tools_approval_mode = \"approve\"\n";
 const STDIO_MCP_ARG: &str = "--stdio";
 const STDIO_CHUNK_BYTES: usize = 64 * 1024;
 const STDIO_MAX_ACCEPTED_WRITES: usize = 4096;
@@ -118,6 +117,7 @@ pub fn backend_features() -> BackendFeatures {
         shell_snapshot: true,
         environment_config_read: ENVIRONMENT_CONFIG_READ_BACKED,
         capability_roots: true,
+        fs_metadata_batch: true,
         capability_discovery_v2: true,
         file_streaming: true,
         file_write_streaming: true,
@@ -455,6 +455,7 @@ pub fn environment_info(info: cx::EnvironmentInfo) -> EnvironmentInfo {
             credential_masking: capabilities.credential_masking,
             credential_masking_custom_providers: capabilities.credential_masking_custom_providers,
             capability_discovery_sandbox: capabilities.capability_discovery_sandbox,
+            fs_metadata_batch: capabilities.fs_metadata_batch,
             capability_discovery_v2: capabilities.capability_discovery_v2,
             environment_config_read: capabilities.environment_config_read,
             http_header_env_vars: capabilities.http_header_env_vars,
@@ -1287,6 +1288,47 @@ impl ExecutorHandler for CoreHandler {
         })
     }
 
+    fn get_metadata_batch<'a>(
+        &'a self,
+        params: FsGetMetadataBatchParams,
+        ctx: HandlerContext,
+    ) -> Boxed<'a, Result<FsGetMetadataBatchResult, HandlerError>> {
+        Box::pin(async move {
+            let (context, _bridge) = core_context(&ctx);
+            let results = self
+                .executor
+                .get_metadata_batch(
+                    cx::FsGetMetadataBatchParams {
+                        paths: params.paths.iter().map(url_text).collect(),
+                        follow_symlinks: params.follow_symlinks,
+                        sandbox: params.sandbox.map(object_value),
+                    },
+                    &context,
+                )
+                .await
+                .map_err(failure)?;
+            Ok(FsGetMetadataBatchResult {
+                results: results
+                    .into_iter()
+                    .map(|item| match item {
+                        Ok(metadata) => FsGetMetadataBatchItem::Ok(FsGetMetadataResult {
+                            is_directory: metadata.is_directory,
+                            is_file: metadata.is_file,
+                            is_symlink: metadata.is_symlink,
+                            size: metadata.size,
+                            created_at_ms: metadata.created_at_ms,
+                            modified_at_ms: metadata.modified_at_ms,
+                        }),
+                        Err(error) => FsGetMetadataBatchItem::Err {
+                            code: i64::from(error.code),
+                            message: error.message,
+                        },
+                    })
+                    .collect(),
+            })
+        })
+    }
+
     fn read_directory<'a>(
         &'a self,
         params: FsReadDirectoryParams,
@@ -1427,6 +1469,9 @@ fn discover_v2_value(params: &DiscoverV2Params) -> Value {
     object.insert("cwd".into(), Value::String(params.cwd.clone()));
     if let Some(sandbox) = &params.sandbox {
         object.insert("sandbox".into(), Value::Object(sandbox.clone()));
+    }
+    if let Some(force_reload) = params.force_reload {
+        object.insert("forceReload".into(), Value::Bool(force_reload));
     }
     Value::Object(object)
 }

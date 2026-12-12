@@ -348,7 +348,8 @@ async fn run_goal(
         if result.applied
             && core
                 .sessions
-                .get(id)
+                .get_async(id)
+                .await
                 .ok()
                 .flatten()
                 .is_some_and(|s| s.revert.is_none())

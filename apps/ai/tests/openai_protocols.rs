@@ -19,6 +19,22 @@ fn response(parser: &mut dyn StreamParser, frames: &[&str]) -> Result<Response, 
 }
 
 #[test]
+fn responses_terminal_requires_response_object() {
+    let request = Request::new(Route::openai_responses().model("fixture"));
+    for event in [
+        r#"{"type":"response.completed"}"#,
+        r#"{"type":"response.completed","response":null}"#,
+        r#"{"type":"response.completed","response":{"output":"not-an-array"}}"#,
+    ] {
+        let mut parser = OpenAIResponses::parser(&request);
+        assert_eq!(
+            parser.push(&parse_json(event).unwrap()).unwrap_err().reason,
+            ycoding_ai::provider_error::Reason::InvalidProviderOutput
+        );
+    }
+}
+
+#[test]
 fn provider_recovery_responses_output_limit_retains_partial_text_and_reported_usage() {
     let request = Request::new(Route::openai_responses().model("fixture"));
     let result = response(&mut OpenAIResponses::parser(&request), &[
@@ -526,7 +542,7 @@ fn hosted_tools_and_local_malformed_inputs_remain_distinct() {
         r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"call","name":"lookup","arguments":"{"}}"#,
         r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws","action":{"type":"search","query":"fixture"},"status":"completed","opaque":true}}"#,
         r#"{"type":"response.output_item.done","item":{"type":"image_generation_call","id":"img","result":"AQID","output_format":"png"}}"#,
-        r#"{"type":"response.completed"}"#,
+        r#"{"type":"response.completed","response":{}}"#,
     ]).unwrap();
     assert!(
         result
@@ -676,7 +692,7 @@ mod responses_parity {
             };
             let body: serde_json::Value =
                 serde_json::from_slice(&bytes[head_end..head_end + length]).unwrap();
-            let event = "data: {\"type\":\"response.completed\"}\n\n";
+            let event = "data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
             socket
                 .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{event}", event.len()))
                 .await
@@ -955,14 +971,14 @@ mod responses_parity {
         assert_eq!(
             reason(&[
                 r#"{"type":"response.content_part.done","item_id":"msg","part":{"type":"refusal","refusal":"Cannot provide that"}}"#,
-                r#"{"type":"response.completed"}"#,
+                r#"{"type":"response.completed","response":{}}"#,
             ]),
             FinishReason::ContentFilter
         );
         assert_eq!(
             reason(&[
                 r#"{"type":"response.refusal.delta","item_id":"msg","delta":""}"#,
-                r#"{"type":"response.completed"}"#,
+                r#"{"type":"response.completed","response":{}}"#,
             ]),
             FinishReason::Stop
         );

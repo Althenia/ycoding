@@ -104,7 +104,8 @@ pub async fn create(
     let owner = invocation
         .core()?
         .sessions
-        .get(&session_id)
+        .get_async(&session_id)
+        .await
         .map_err(|error| Failure::Unavailable(error.to_string()))?
         .ok_or_else(|| Failure::SessionNotFound(convert::readable(session_id.as_lossless())))?;
     if owner.location.directory != location.directory

@@ -13,6 +13,80 @@ use ycoding_schema::{DomainDecode, JsonValue, parse_json};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn runtime_discovery_excludes_global_container_and_deduplicates_home_integrations() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let project = home.join("workspace/project");
+    let worktree = home.join(".ycoding/data/worktrees/repo/branch");
+    for path in [
+        project.join(".ycoding"),
+        worktree.join(".ycoding"),
+        home.join(".claude"),
+        home.join(".agents"),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for channel in ["stable", "beta"] {
+        for custom_config in [false, true] {
+            let mut env = BTreeMap::new();
+            if custom_config {
+                env.insert(
+                    "XDG_CONFIG_HOME".into(),
+                    fixture.0.join("custom-config").to_str().unwrap().into(),
+                );
+            }
+            let mut roots = Roots::runtime(&home, &fixture.0, &env).unwrap();
+            roots.apply_channel(channel, &env);
+            assert!(roots.is_global_root(&home.join(".ycoding")).unwrap());
+            for directory in [&project, &worktree] {
+                let configuration = Configuration::load(LoadOptions {
+                    directory: directory.clone(),
+                    roots: roots.clone(),
+                    project: true,
+                    file: None,
+                    content: None,
+                    env: BTreeMap::new(),
+                })
+                .unwrap();
+                assert!(
+                    configuration
+                        .entries
+                        .contains(&Entry::Directory(directory.join(".ycoding")))
+                );
+                assert!(
+                    !configuration
+                        .entries
+                        .contains(&Entry::Directory(home.join(".ycoding")))
+                );
+                for entry in [
+                    Entry::ClaudeDirectory(home.join(".claude")),
+                    Entry::AgentsDirectory(home.join(".agents")),
+                ] {
+                    assert_eq!(
+                        configuration
+                            .entries
+                            .iter()
+                            .filter(|item| **item == entry)
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
+    let roots = Roots::development(&fixture.0).unwrap();
+    assert!(!roots.is_global_root(&fixture.0.join(".ycoding")).unwrap());
+    #[cfg(unix)]
+    {
+        let alias = fixture.0.join("home-alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let roots = Roots::runtime(&home, &fixture.0, &BTreeMap::new()).unwrap();
+        assert!(roots.is_global_root(&alias.join(".ycoding")).unwrap());
+        assert!(!roots.contains_runtime_data(&roots.config).unwrap());
+    }
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -135,8 +209,14 @@ fn first_boot_creates_only_the_canonical_config_resources() {
     assert_eq!(roots.state, fixture.0.join("state/ycoding"));
     let configuration = roots.config.join("ycoding.jsonc");
     assert_eq!(fs::read_to_string(&configuration).unwrap(), "{}\n");
-    for name in ["commands", "guardrails", "plugins", "skills"] {
+    for name in ["commands", "plugins", "skills"] {
         assert_eq!(fs::read_dir(roots.config.join(name)).unwrap().count(), 0);
+    }
+    let guardrails = roots.config.join("guardrails");
+    let rules = ycoding_core::process::guardrails::DEFAULT_RULES;
+    assert_eq!(fs::read_dir(&guardrails).unwrap().count(), rules.len());
+    for (name, content) in rules {
+        assert_eq!(fs::read(guardrails.join(name)).unwrap(), content.as_bytes());
     }
     let prompts = roots.config.join("prompts");
     for name in ["project.md", "main.md", "notice.md", "child.md", "base.md"] {
@@ -805,7 +885,7 @@ fn home_roots_false_excludes_exact_home_roots_even_from_ancestors() {
         r#"{"capabilities":{"home_roots":true}}"#,
     );
     config.reload().unwrap();
-    assert_eq!(ecosystem(&config).len(), 7);
+    assert_eq!(ecosystem(&config).len(), 5);
     assert_eq!(strings(&config, "shell"), ["global"]);
     fs::write(&global, r#"{"shell":"global"}"#).unwrap();
     fs::write(
@@ -1292,6 +1372,37 @@ fn legacy_migration_respects_xdg_overrides_and_running_runtimes() {
     drop(lease);
     roots.migrate_legacy("latest", &environment).unwrap();
     assert!(roots.state.join("service.json.lock").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_migration_never_merges_through_a_symlinked_target() {
+    use std::os::unix::fs::symlink;
+
+    for alias in ["home/.ycoding/config", "home/.ycoding"] {
+        let fixture = Fixture::new();
+        let (home, temp) = legacy_environment(&fixture);
+        let source = fixture.write("home/.config/ycoding/important", "keep");
+        let data = fixture.write("home/.local/share/ycoding/data", "also keep");
+        let target = if alias.ends_with("/config") {
+            fs::create_dir(home.join(".ycoding")).unwrap();
+            source.parent().unwrap().to_owned()
+        } else {
+            fixture.write("outside/config/important", "keep");
+            fixture.0.join("outside")
+        };
+        symlink(&target, fixture.0.join(alias)).unwrap();
+        let environment = BTreeMap::new();
+        let roots = Roots::runtime(&home, &temp, &environment).unwrap();
+        assert!(
+            roots.migrate_legacy("latest", &environment).is_err(),
+            "{alias}"
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(data).unwrap(), "also keep");
+        assert!(!roots.data.exists());
+        assert_eq!(fs::read_link(fixture.0.join(alias)).unwrap(), target);
+    }
 }
 
 #[test]

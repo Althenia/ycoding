@@ -16,20 +16,24 @@ async fn a_stalled_typescript_client_resumes_from_the_durable_cursor_after_overf
             ..Budgets::default()
         };
         let server = start(configured, standard().unwrap()).await;
+        let baseline = world().core.events.subscribers();
         let mut child = Worker::spawn(
             "events-ts-client.ts",
             &[&format!("http://{}", server.address())],
         );
 
         child.phase("subscribed", Duration::from_secs(30)).await;
-        subscribers_settle_at(2).await;
+        subscribers_settle_at(baseline + 2).await;
         child.phase("cursor", Duration::from_secs(30)).await;
         child.phase("stalling", Duration::from_secs(30)).await;
 
         for index in 0..FLOOD {
             world().core.events.publish(interaction(index));
+            if index == 15 {
+                ycoding_core::exec::sleep(Duration::from_millis(50)).await;
+            }
         }
-        subscribers_settle_at(0).await;
+        subscribers_settle_at(baseline).await;
 
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let _: v5::SessionPromptResult = success(

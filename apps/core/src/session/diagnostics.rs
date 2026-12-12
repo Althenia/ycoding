@@ -117,6 +117,14 @@ pub(crate) fn active_speed(
     {
         return Ok(None);
     }
+    active_speed_for_session(snapshot, id, activity)
+}
+
+pub(crate) fn active_speed_for_session(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    activity: &crate::generation_activity::Service,
+) -> Result<Option<cache_diagnostics::GenerationSpeedHistory>, Error> {
     let Some((model, live)) = activity.current(id) else {
         return Ok(None);
     };
@@ -184,8 +192,14 @@ fn read(
         provider_cache: diagnostics.and_then(|value| value.provider_cache),
     })?;
     diagnostics.requests = Some(super::provider_request::summary_in(snapshot, id)?);
-    diagnostics.generation_speed =
-        recent_speed(snapshot, id, boundary, &assistant.id, &diagnostics.model)?;
+    diagnostics.generation_speed = recent_speed(
+        snapshot,
+        id,
+        boundary,
+        &assistant.id,
+        &diagnostics.model,
+        None,
+    )?;
     Ok(Some(StepDiagnostics {
         occupancy: (context_used.is_some() || estimate_occupancy)
             .then_some(diagnostics.context.total),
@@ -197,6 +211,7 @@ pub(crate) fn generation_speed_in(
     snapshot: &Snapshot,
     id: &session::Id,
     boundary: Option<&session_message::Id>,
+    selected: Option<&model::Ref>,
 ) -> Result<Option<cache_diagnostics::GenerationSpeedHistory>, Error> {
     let Some(assistant) = measured_before(snapshot, id, boundary)? else {
         return Ok(None);
@@ -206,7 +221,14 @@ pub(crate) fn generation_speed_in(
         .map_err(super::projector::record_error)?
         .field("model")
         .map_err(super::projector::record_error)?;
-    recent_speed(snapshot, id, boundary, &assistant.id, &measured)
+    recent_speed(
+        snapshot,
+        id,
+        boundary,
+        &assistant.id,
+        &measured,
+        Some(selected),
+    )
 }
 
 fn measured_before(
@@ -240,10 +262,12 @@ fn recent_speed(
     boundary: Option<&session_message::Id>,
     assistant: &LosslessString,
     measured: &model::Ref,
+    selected: Option<Option<&model::Ref>>,
 ) -> Result<Option<cache_diagnostics::GenerationSpeedHistory>, Error> {
-    let selected = match boundary {
-        Some(_) => None,
-        None => snapshot
+    let selected = match (boundary, selected) {
+        (None, Some(selected)) => selected.cloned(),
+        (Some(_), _) => None,
+        (None, None) => snapshot
             .get::<ycoding_store::session::SessionTable>(&key(id.as_lossless()))?
             .and_then(|row| row.model)
             .map(|model| model.domain())

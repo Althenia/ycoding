@@ -63,7 +63,7 @@ fn responses_provider_routes_map_builtin_errors_to_provider_executed_results() {
             let mut events = parser.push(&frame).unwrap();
             events.extend(
                 parser
-                    .push(&parse_json(r#"{"type":"response.completed"}"#).unwrap())
+                    .push(&parse_json(r#"{"type":"response.completed","response":{}}"#).unwrap())
                     .unwrap(),
             );
             events.extend(parser.finish().unwrap());

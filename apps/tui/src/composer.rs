@@ -213,6 +213,7 @@ pub(crate) enum Next {
     Output(String),
     Answer(ChildTarget),
     Review(crate::decision::Identity),
+    DeleteReview(crate::decision::Identity),
     RefreshReviews,
     ProjectWrite(Box<crate::projects::Write>),
     ProjectSettings,
@@ -311,6 +312,13 @@ fn review_key(app: &mut App, key: &Key) -> Option<Next> {
     let rows: Vec<_> = app.decisions.iter().filter(|row| row.is_review()).collect();
     let index = review_index(app, &rows);
     match key {
+        Key::Delete => Some(if app.can_write() {
+            rows.get(index).map_or(Next::None, |request| {
+                Next::DeleteReview(request.identity.clone())
+            })
+        } else {
+            Next::None
+        }),
         Key::Up | Key::Down => {
             let selected = if *key == Key::Up {
                 index.saturating_sub(1)
@@ -1760,16 +1768,23 @@ fn reviews(app: &App, width: usize) -> Dock {
                 }),
         });
     }
-    let hints = if rows.is_empty() {
+    let mut hints = if rows.is_empty() {
         vec![("r", "refresh"), ("Esc", "close")]
     } else {
         vec![
             ("Enter", "inspect"),
             ("↑↓", "move"),
+            ("del", "delete"),
             ("r", "refresh"),
             ("Esc", "close"),
         ]
     };
+    for key in ["↑↓", "r", "Enter", "del"] {
+        if hints_width(&hints) <= width {
+            break;
+        }
+        hints.retain(|(hint, _)| *hint != key);
+    }
     Dock {
         body,
         focus: lead + selected,
@@ -3521,6 +3536,20 @@ mod tests {
         app
     }
 
+    #[test]
+    fn review_delete_targets_selected_fresh_item_only() {
+        let mut app = review_app();
+        app.fresh = true;
+        let expected = app.decisions[1].identity.clone();
+        assert_eq!(review_key(&mut app, &Key::Down), Some(Next::None));
+        assert_eq!(
+            review_key(&mut app, &Key::Delete),
+            Some(Next::DeleteReview(expected))
+        );
+        app.fresh = false;
+        assert_eq!(review_key(&mut app, &Key::Delete), Some(Next::None));
+    }
+
     fn shell_app() -> App {
         let mut app = app();
         let location = app.location.clone();
@@ -3731,7 +3760,23 @@ mod tests {
 
     #[test]
     fn review_rows_share_columns_and_mark_the_selection_in_the_gutter() {
-        for (size, count) in [(WIDE, 3), (NARROW, 3), (SLIM, 2)] {
+        for (size, count, footer) in [
+            (
+                WIDE,
+                3,
+                "   Enter inspect   ↑↓ move   del delete   r refresh   Esc close",
+            ),
+            (
+                NARROW,
+                3,
+                "   Enter inspect   ↑↓ move   del delete   r refresh   Esc close",
+            ),
+            (
+                SLIM,
+                2,
+                "   Enter inspect   del delete   r refresh   Esc close",
+            ),
+        ] {
             let app = review_app();
             let lines = dock(&app, size);
             let screen = lines.join("\n");
@@ -3747,10 +3792,7 @@ mod tests {
             assert_eq!(rows[0][0].0, 3, "{size:?}\n{screen}");
             let selected = &lines[row_of(&lines, "Guardrail review")];
             assert_eq!(selected.chars().position(|cell| cell == '▸'), Some(1));
-            assert_eq!(
-                lines[lines.len() - 2],
-                "   Enter inspect   ↑↓ move   r refresh   Esc close"
-            );
+            assert_eq!(lines[lines.len() - 2], footer);
         }
     }
 

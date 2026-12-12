@@ -27,11 +27,12 @@ fn authority(invocation: &Invocation) -> Result<&Arc<Authority>, Failure> {
         .as_ref()
         .ok_or_else(|| Failure::Unavailable("Interaction is not composed".into()))
 }
-fn require(invocation: &Invocation, id: &session::Id) -> Result<session::Info, Failure> {
+async fn require(invocation: &Invocation, id: &session::Id) -> Result<session::Info, Failure> {
     let core = invocation.core()?;
     let session = core
         .sessions
-        .get(id)
+        .get_async(id)
+        .await
         .map_err(|_| Failure::Unavailable("Session store is unavailable".into()))?;
     let Some(session) = session else {
         if let Some(authority) = core.interaction.as_ref() {
@@ -56,7 +57,7 @@ pub(crate) async fn status(
     request: v5::SessionInteractionStatusRequest,
 ) -> Result<v5::SessionInteractionStatusResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    require(&invocation, &id)?;
+    require(&invocation, &id).await?;
     let status: schema::Status = interaction::to_domain(
         &authority(&invocation)?.status(&convert::readable(id.as_lossless())),
     )
@@ -70,7 +71,7 @@ pub(crate) async fn request(
     request: v5::SessionInteractionRequestRequest,
 ) -> Result<v5::SessionInteractionRequestResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    require(&invocation, &id)?;
+    require(&invocation, &id).await?;
     let selection: schema::Request = decode(&request.payload)?;
     let status = authority(&invocation)?
         .request(
@@ -88,7 +89,7 @@ pub(crate) async fn preview(
     request: v5::SessionInteractionPreviewRequest,
 ) -> Result<v5::SessionInteractionPreviewResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    let session = require(&invocation, &id)?;
+    let session = require(&invocation, &id).await?;
     let fence: schema::Fence = decode(&request.query)?;
     let generation = fence
         .generation
@@ -151,7 +152,7 @@ pub(crate) async fn stop(
     request: v5::SessionInteractionStopRequest,
 ) -> Result<v5::SessionInteractionStopResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    require(&invocation, &id)?;
+    require(&invocation, &id).await?;
     let fence: schema::Fence = decode(&request.payload)?;
     let generation = fence
         .generation
@@ -177,7 +178,7 @@ pub(crate) async fn resume(
     request: v5::SessionInteractionResumeRequest,
 ) -> Result<v5::SessionInteractionResumeResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    require(&invocation, &id)?;
+    require(&invocation, &id).await?;
     let fence: schema::Fence = decode(&request.payload)?;
     let generation = fence
         .generation

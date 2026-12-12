@@ -12,7 +12,7 @@ tags:
 - memory-recall
 generated:
   by: agent:ycoding
-  at: '2026-12-10T08:07:45Z'
+  at: '2026-12-10T09:11:51Z'
 verified: []
 sources:
 - id: cue-doc
@@ -44,6 +44,7 @@ sources:
 - id: web
   resource: repo:///apps/web/src/remote/presentation/cue-recall.ts
 ---
+
 
 ## Flow
 
@@ -96,6 +97,8 @@ A child Session restores the references its parent selected before the child's f
 
 The TUI, Desktop and Web fold `session.cue.detected` and `session.recall.recorded` from the event feed and from the paged `session.log.read` history. They do not fall back to the full log or retrieve, rank, or generate recall text.[^client][^web][^arch-doc][^cue-doc]
 The receipt is the only record of what the engine saw and decided at selection time, so a client that searched again would show a different corpus, calibration or model state than the one behind the request.[^cue-doc]
+
+Web reads Recall and lifecycle history on open and refresh without moving the transcript watermark. A read beyond the 20,000-row client limit reports the limit without applying an incomplete history.[^cue-doc]
 
 ## Distinctions
 

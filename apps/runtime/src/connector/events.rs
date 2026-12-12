@@ -3,9 +3,15 @@ use crate::{Environment, Settled, connector::Error, convert, dispatch::Failure};
 use prost::{Message, Name};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
-use ycoding_core::event_feed::{Item, Payload, SUBSCRIBER_CAPACITY, Scope, Subscriber};
+use ycoding_core::{
+    event_feed::{Item, Payload, SUBSCRIBER_CAPACITY, Scope, Subscriber},
+    exec::{TaskError, TaskHandle, spawn_blocking},
+    ycoding_schema::session,
+};
 use ycoding_protocol::{
     connection::{Direction, EventMetadata, ProtocolError},
     decode_compatible, decode_strict, v5,
@@ -13,14 +19,16 @@ use ycoding_protocol::{
 
 pub(super) struct Interests {
     pending_logs: BTreeMap<String, v5::SessionLogRequest>,
+    bindings: BTreeMap<String, LogBinding>,
     logs: BTreeMap<String, Log>,
     pub(super) environment: Arc<Environment>,
     identities: BTreeMap<String, String>,
-    pub(super) associations: BTreeMap<String, (String, v5::Scope)>,
+    associations: BTreeMap<String, (String, v5::Scope)>,
     ready: BTreeSet<String>,
     observer: Option<Subscriber>,
     wake: Arc<maitake_sync::WaitQueue>,
     pending: BTreeMap<String, VecDeque<Arc<Item>>>,
+    observed_reads: BTreeMap<String, Read<ObservedRecord>>,
     pending_count: usize,
     starting: BTreeMap<String, Starting>,
     unavailable: BTreeSet<String>,
@@ -41,19 +49,68 @@ pub(super) struct Start {
 }
 
 struct Log {
-    session: ycoding_core::ycoding_schema::session::Id,
-    owner: ycoding_core::ycoding_schema::session::Info,
+    session: session::Id,
+    owner: session::Info,
     scope: v5::Scope,
     after: Option<i64>,
     follow: bool,
     dirty: bool,
     created: i64,
+    replay: Replay,
+}
+
+struct LogBinding {
+    result: v5::Result,
+    id: String,
+    scope: v5::Scope,
+    session: session::Id,
+    query: v5::SessionLogRequestQuery,
+    owner: Read<Result<session::Info, Error>>,
+}
+
+const LOG_PAGE: usize = 128;
+type ObservedRecord = Result<Option<v5::EventRecord>, crate::message::Unrepresentable>;
+type LogRead = Result<Option<LogPage>, Error>;
+
+struct LogPage {
+    records: VecDeque<LogRecord>,
+    synced: bool,
+}
+
+struct LogRecord {
+    seq: Option<i64>,
+    record: Option<v5::EventRecord>,
+}
+
+enum Replay {
+    Idle,
+    Reading(Read<LogRead>),
+    Page(LogPage),
+    Ending,
+}
+
+enum Read<T> {
+    Pending(TaskHandle<T>),
+    Ready(Result<T, TaskError>),
+}
+
+impl<T> Read<T> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> bool {
+        if let Self::Pending(job) = self
+            && let Poll::Ready(result) = Pin::new(job).poll(cx)
+        {
+            *self = Self::Ready(result);
+            return true;
+        }
+        false
+    }
 }
 
 impl Interests {
     pub(super) fn new(environment: Arc<Environment>, wake: Arc<maitake_sync::WaitQueue>) -> Self {
         Self {
             pending_logs: BTreeMap::new(),
+            bindings: BTreeMap::new(),
             logs: BTreeMap::new(),
             environment,
             identities: BTreeMap::new(),
@@ -62,11 +119,32 @@ impl Interests {
             observer: None,
             wake,
             pending: BTreeMap::new(),
+            observed_reads: BTreeMap::new(),
             pending_count: 0,
             starting: BTreeMap::new(),
             unavailable: BTreeSet::new(),
             next_start: 0,
         }
+    }
+
+    pub(super) async fn read_ready(&mut self) {
+        std::future::poll_fn(|cx| {
+            if self
+                .bindings
+                .values_mut()
+                .any(|binding| binding.owner.poll(cx))
+                || self.logs.values_mut().any(|log| match &mut log.replay {
+                    Replay::Reading(read) => read.poll(cx),
+                    _ => false,
+                })
+                || self.observed_reads.values_mut().any(|read| read.poll(cx))
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     }
 
     pub(super) fn take_log_for_track(
@@ -96,6 +174,7 @@ impl Interests {
             if let Some(pending) = self.pending.remove(session) {
                 self.pending_count -= pending.len();
             }
+            self.observed_reads.remove(session);
             if let Some(id) = self.identities.remove(session) {
                 self.ready.remove(&id);
                 self.environment.subscriptions.remove(epoch, &id);
@@ -142,6 +221,7 @@ impl Driver {
             if let Some(pending) = self.events.pending.remove(&session) {
                 self.events.pending_count -= pending.len();
             }
+            self.events.observed_reads.remove(&session);
             if let Some(id) = self.events.identities.remove(&session) {
                 self.events.ready.remove(&id);
                 self.events
@@ -153,7 +233,7 @@ impl Driver {
             if let Some(starting) = self.events.starting.remove(&session) {
                 for (result, scope) in starting.deferred {
                     if let Some(result) = self.subscription_result(result, scope)? {
-                        self.respond(result)?;
+                        self.queue_result(result);
                     }
                 }
             }
@@ -242,7 +322,7 @@ impl Driver {
         }
         for (result, scope) in starting.deferred {
             if let Some(result) = self.subscription_result(result, scope)? {
-                self.respond(result)?;
+                self.queue_result(result);
             }
         }
         Ok(())
@@ -300,6 +380,15 @@ impl Driver {
 
     pub(super) fn forget_deferred(&mut self, request_id: &str) {
         self.events.pending_logs.remove(request_id);
+        self.events.bindings.remove(request_id);
+        if let Some((id, _)) = self.events.associations.remove(request_id)
+            && self.events.logs.remove(&id).is_some()
+        {
+            self.events
+                .environment
+                .subscriptions
+                .remove(&self.epoch, &id);
+        }
         for starting in self.events.starting.values_mut() {
             starting
                 .deferred
@@ -323,15 +412,7 @@ impl Driver {
                 return Ok(None);
             }
             self.events.pending_logs.remove(&result.request_id);
-            let descriptor = ycoding_protocol::OPERATIONS
-                .iter()
-                .find(|operation| operation.operation_id == result.operation_id)
-                .ok_or(Error::Incompatible)?;
-            result.outcome = Some(v5::result::Outcome::Error(
-                Failure::Unavailable("Session event interest is unavailable".into())
-                    .payload(descriptor),
-            ));
-            return Ok(Some(result));
+            return Ok(Some(unavailable_log_interest(result)?));
         }
         if let Some(request) = self.events.pending_logs.remove(&result.request_id) {
             if let Some(v5::result::Outcome::Success(payload)) = &result.outcome {
@@ -340,52 +421,32 @@ impl Driver {
                 let id = convert::readable(
                     &convert::domain(&answer.subscription_id).map_err(|_| Error::Incompatible)?,
                 );
-                let session = convert::identifier(&request.params.session_id)
+                let session: session::Id = convert::identifier(&request.params.session_id)
                     .map_err(|_| Error::Incompatible)?;
-                self.events
+                let core = self
+                    .events
                     .environment
-                    .subscriptions
-                    .arm(&self.epoch, id.clone());
-                let owner = crate::remote_derived::target::verify_recorded(
-                    self.events
-                        .environment
-                        .services
-                        .core
-                        .as_ref()
-                        .ok_or(Error::Setup)?,
-                    &session,
-                )
-                .map_err(|_| Error::Transport)?;
-                self.events.logs.insert(
-                    id.clone(),
-                    Log {
+                    .services
+                    .core
+                    .clone()
+                    .ok_or(Error::Setup)?;
+                let checked = session.clone();
+                let owner = Read::Pending(spawn_blocking(move || {
+                    crate::remote_derived::target::verify_recorded(&core, &checked)
+                        .map_err(|_| Error::Transport)
+                }));
+                self.events.bindings.insert(
+                    result.request_id.clone(),
+                    LogBinding {
+                        result,
+                        id,
+                        scope,
                         session,
+                        query: request.query,
                         owner,
-                        scope: scope.clone(),
-                        after: request.query.after.map(|after| after as i64),
-                        follow: request.query.follow.unwrap_or(false),
-                        dirty: true,
-                        created: 0,
                     },
                 );
-                if self.events.observer.is_none() {
-                    let wake = self.events.wake.clone();
-                    self.events.observer = Some(
-                        self.events
-                            .environment
-                            .services
-                            .core
-                            .as_ref()
-                            .ok_or(Error::Setup)?
-                            .events
-                            .subscribe_with_watermark(Scope::Global, None, move || wake.wake())
-                            .map(|(subscriber, _)| subscriber)
-                            .map_err(|_| Error::Transport)?,
-                    );
-                }
-                self.events
-                    .associations
-                    .insert(result.request_id.clone(), (id, scope));
+                return Ok(None);
             }
             return Ok(Some(result));
         }
@@ -450,7 +511,64 @@ impl Driver {
         Ok(())
     }
 
+    fn finish_log_bindings(&mut self) -> Result<(), Error> {
+        let ready = self
+            .events
+            .bindings
+            .extract_if(.., |_, binding| matches!(binding.owner, Read::Ready(_)));
+        for (request_id, binding) in ready.collect::<Vec<_>>() {
+            if let Some(v5::scope::Target::Session(session)) = &binding.scope.target
+                && !self.events.identities.contains_key(session)
+            {
+                self.queue_result(unavailable_log_interest(binding.result)?);
+                continue;
+            }
+            let Read::Ready(owner) = binding.owner else {
+                unreachable!();
+            };
+            let owner = owner.map_err(|_| Error::Transport)??;
+            if self.events.observer.is_none() {
+                let wake = self.events.wake.clone();
+                self.events.observer = Some(
+                    self.events
+                        .environment
+                        .services
+                        .core
+                        .as_ref()
+                        .ok_or(Error::Setup)?
+                        .events
+                        .subscribe_with_watermark(Scope::Global, None, move || wake.wake())
+                        .map(|(subscriber, _)| subscriber)
+                        .map_err(|_| Error::Transport)?,
+                );
+            }
+            self.events
+                .environment
+                .subscriptions
+                .arm(&self.epoch, binding.id.clone());
+            self.events.logs.insert(
+                binding.id.clone(),
+                Log {
+                    session: binding.session,
+                    owner,
+                    scope: binding.scope.clone(),
+                    after: binding.query.after.map(|after| after as i64),
+                    follow: binding.query.follow.unwrap_or(false),
+                    dirty: true,
+                    created: 0,
+                    replay: Replay::Idle,
+                },
+            );
+            self.events
+                .associations
+                .insert(request_id, (binding.id, binding.scope));
+            self.queue_result(binding.result);
+        }
+        Ok(())
+    }
+
     pub(super) fn feed_events(&mut self) -> Result<(), Error> {
+        self.finish_log_bindings()?;
         self.feed_logs()?;
         if self.events.observer.is_none() {
             return Ok(());
@@ -547,7 +665,7 @@ impl Driver {
         }
     }
 
-    fn enqueue_observed(&mut self, session: &str, item: &Item) -> Result<bool, Error> {
+    fn enqueue_observed(&mut self, session: &str, item: &Arc<Item>) -> Result<bool, Error> {
         let Some(id) = self.events.identities.get(session).cloned() else {
             return Ok(true);
         };
@@ -561,13 +679,40 @@ impl Driver {
             .identity
             .source_epoch
             .clone();
-        let record = match crate::connection::event_streams::event_record(
-            item,
-            &source_epoch.as_str().into(),
-            self.events.environment.services.core.as_ref(),
+        let record = if matches!(
+            &item.payload,
+            Payload::Durable(event) if event.type_.as_str() == Some("session.shell.started.1")
         ) {
+            match self.events.observed_reads.entry(session.into()) {
+                Entry::Vacant(entry) => {
+                    let item = item.clone();
+                    let epoch = source_epoch.as_str().into();
+                    let core = self.events.environment.services.core.clone();
+                    entry.insert(Read::Pending(spawn_blocking(move || {
+                        crate::connection::event_streams::event_record(&item, &epoch, core.as_ref())
+                    })));
+                    return Ok(false);
+                }
+                Entry::Occupied(entry) => match entry.get() {
+                    Read::Pending(_) => return Ok(false),
+                    Read::Ready(Ok(Ok(record))) => Ok(record.clone()),
+                    Read::Ready(Ok(Err(error))) => Err(crate::message::Unrepresentable(error.0)),
+                    Read::Ready(Err(_)) => Err(crate::message::Unrepresentable("shell metadata")),
+                },
+            }
+        } else {
+            crate::connection::event_streams::event_record(
+                item,
+                &source_epoch.as_str().into(),
+                None,
+            )
+        };
+        let record = match record {
             Ok(Some(record)) => record,
-            Ok(None) => return Ok(true),
+            Ok(None) => {
+                self.events.observed_reads.remove(session);
+                return Ok(true);
+            }
             Err(error) => {
                 tracing::warn!(
                     subscription = %id,
@@ -591,7 +736,10 @@ impl Driver {
             },
             self.now(),
         ) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.events.observed_reads.remove(session);
+                Ok(true)
+            }
             Err(ProtocolError::Limit) => Ok(false),
             Err(error) => Err(super::protocol_error(error)),
         }
@@ -615,6 +763,7 @@ impl Driver {
         }
         self.events.identities.remove(session);
         self.events.ready.remove(&id);
+        self.events.observed_reads.remove(session);
         if let Some(pending) = self.events.pending.remove(session) {
             self.events.pending_count -= pending.len();
         }
@@ -647,140 +796,82 @@ impl Driver {
                 continue;
             }
             if self.events.environment.subscriptions.ended(&self.epoch, id) == Some(true) {
-                ended.push(id.clone());
-                continue;
+                log.replay = Replay::Ending;
             }
-            if !log.dirty {
-                if !log.follow {
-                    ended.push(id.clone());
-                }
-                continue;
-            }
-            let current = crate::remote_derived::target::verify_recorded(core, &log.session)
-                .map_err(|_| Error::Transport)?;
-            if current.parent_id != log.owner.parent_id
-                || current.location != log.owner.location
-                || current.project_id != log.owner.project_id
-            {
-                return Err(Error::Transport);
-            }
-            let Ok(page) = core.sessions.log(&log.session, log.after, 128) else {
-                tracing::warn!(
-                    subscription = %id,
-                    "remote event stream ended because its Session log could not be read"
-                );
-                ended.push(id.clone());
-                continue;
-            };
-            let mut records = Vec::new();
-            let mut retired = false;
-            for entry in &page.events {
-                let versioned = format!(
-                    "{}.{}",
-                    entry.event.0.event_type.as_str().unwrap_or(""),
-                    entry.version
-                );
-                if crate::log::excluded(&versioned) {
-                    records.push((Some(entry.seq), None));
-                    continue;
-                }
-                let record = match crate::log::record(entry, &log.session, &epoch.as_str().into()) {
-                    Ok(record) => record,
-                    Err(error) => {
-                        tracing::warn!(
-                            subscription = %id,
-                            event_type = entry.event.0.event_type.as_str().unwrap_or("unreadable"),
-                            reason = error.0,
-                            "remote event stream ended because an event has no wire shape"
-                        );
-                        retired = true;
-                        break;
-                    }
+            if matches!(log.replay, Replay::Reading(Read::Ready(_))) {
+                let Replay::Reading(Read::Ready(page)) =
+                    std::mem::replace(&mut log.replay, Replay::Ending)
+                else {
+                    unreachable!();
                 };
-                records.push((
-                    Some(entry.seq),
-                    Some(v5::EventRecord {
-                        event_id: record.event_id,
-                        created_ms: record.created_ms,
-                        durable: Some(v5::DurablePosition {
-                            aggregate_id: convert::readable(log.session.as_lossless()),
-                            sequence: record.seq,
-                            version: record.version,
-                        }),
-                        event: v5::TypedPayload {
-                            type_name: v5::SessionLogItem::full_name(),
-                            payload: record.item.encode_to_vec(),
+                if let Some(page) = page.map_err(|_| Error::Transport)?? {
+                    log.replay = Replay::Page(page);
+                }
+            }
+            if let Replay::Page(page) = &mut log.replay {
+                while let Some(item) = page.records.front() {
+                    let Some(record) = &item.record else {
+                        log.after = item.seq;
+                        page.records.pop_front();
+                        continue;
+                    };
+                    match self.machine.enqueue_event(
+                        record.clone(),
+                        EventMetadata {
+                            subscription_id: id.clone(),
+                            scope: log.scope.clone(),
+                            source_epoch: epoch.clone(),
+                            message_id: None,
+                            priority: v5::PriorityMode::Interactive,
                         },
-                    }),
-                ));
-            }
-            if retired {
-                ended.push(id.clone());
-                continue;
-            }
-            if page.events.len() < 128 {
-                records.push((
-                    None,
-                    Some(v5::EventRecord {
-                        event_id: format!("log-synced-{}", page.watermark.unwrap_or(-1)),
-                        created_ms: log.created,
-                        durable: Some(v5::DurablePosition {
-                            aggregate_id: convert::readable(log.session.as_lossless()),
-                            sequence: page.watermark.unwrap_or(0) as u64,
-                            version: 1,
-                        }),
-                        event: v5::TypedPayload {
-                            type_name: v5::SessionLogItem::full_name(),
-                            payload: crate::log::synced(
-                                &log.session,
-                                page.watermark,
-                                &epoch.as_str().into(),
-                            )
-                            .encode_to_vec(),
-                        },
-                    }),
-                ));
-            }
-            for (seq, record) in records {
-                let Some(record) = record else {
-                    log.after = seq;
-                    continue;
-                };
-                let created = record.created_ms;
-                match self.machine.enqueue_event(
-                    record,
-                    EventMetadata {
-                        subscription_id: id.clone(),
-                        scope: log.scope.clone(),
-                        source_epoch: epoch.clone(),
-                        message_id: None,
-                        priority: v5::PriorityMode::Interactive,
-                    },
-                    now,
-                ) {
-                    Ok(()) => {
-                        if let Some(seq) = seq {
-                            log.after = Some(seq);
-                            log.created = created;
-                        } else {
-                            log.dirty = false;
-                            if !log.follow {
-                                ended.push(id.clone());
+                        now,
+                    ) {
+                        Ok(()) => {
+                            if let Some(seq) = item.seq {
+                                log.after = Some(seq);
+                                log.created = record.created_ms;
                             }
+                            page.records.pop_front();
                         }
+                        Err(ProtocolError::Limit) => break,
+                        Err(ProtocolError::UnsupportedVariant) => {
+                            tracing::warn!(
+                                subscription = %id,
+                                sequence = item.seq,
+                                "remote log stream ended because the event requires a track transfer"
+                            );
+                            log.replay = Replay::Ending;
+                            break;
+                        }
+                        Err(error) => return Err(super::protocol_error(error)),
                     }
-                    Err(ProtocolError::Limit) => break,
-                    Err(ProtocolError::UnsupportedVariant) => {
-                        tracing::warn!(
-                            subscription = %id,
-                            sequence = seq,
-                            "remote log stream ended because the event requires a track transfer"
-                        );
-                        ended.push(id.clone());
-                        break;
-                    }
-                    Err(error) => return Err(super::protocol_error(error)),
                 }
+                if let Replay::Page(page) = &log.replay
+                    && page.records.is_empty()
+                {
+                    if page.synced && !log.follow {
+                        log.replay = Replay::Ending;
+                    } else {
+                        log.dirty |= !page.synced;
+                        log.replay = Replay::Idle;
+                    }
+                }
+            }
+            match log.replay {
+                Replay::Idle if log.dirty => {
+                    let core = core.clone();
+                    let owner = log.owner.clone();
+                    let epoch = epoch.clone();
+                    let id = id.clone();
+                    let after = log.after;
+                    let created = log.created;
+                    log.dirty = false;
+                    log.replay = Replay::Reading(Read::Pending(spawn_blocking(move || {
+                        read_log(&core, &owner, after, created, &epoch, &id)
+                    })));
+                }
+                Replay::Ending => ended.push(id.clone()),
+                _ => {}
             }
         }
         for id in ended {
@@ -805,6 +896,103 @@ impl Driver {
         }
         Ok(())
     }
+}
+
+fn unavailable_log_interest(mut result: v5::Result) -> Result<v5::Result, Error> {
+    let descriptor = ycoding_protocol::OPERATIONS
+        .iter()
+        .find(|operation| operation.operation_id == result.operation_id)
+        .ok_or(Error::Incompatible)?;
+    result.outcome = Some(v5::result::Outcome::Error(
+        Failure::Unavailable("Session event interest is unavailable".into()).payload(descriptor),
+    ));
+    Ok(result)
+}
+
+fn read_log(
+    core: &crate::Core,
+    owner: &session::Info,
+    after: Option<i64>,
+    created: i64,
+    epoch: &str,
+    subscription: &str,
+) -> LogRead {
+    let session = &owner.id;
+    let current = crate::remote_derived::target::verify_recorded(core, session)
+        .map_err(|_| Error::Transport)?;
+    if current.parent_id != owner.parent_id
+        || current.location != owner.location
+        || current.project_id != owner.project_id
+    {
+        return Err(Error::Transport);
+    }
+    let Ok(page) = core.sessions.log(session, after, LOG_PAGE) else {
+        tracing::warn!(
+            subscription,
+            "remote event stream ended because its Session log could not be read"
+        );
+        return Ok(None);
+    };
+    let mut records = VecDeque::with_capacity(page.events.len());
+    let source_epoch = epoch.into();
+    for entry in &page.events {
+        let event_type = entry.event.0.event_type.as_str().unwrap_or("unreadable");
+        let versioned = format!("{event_type}.{}", entry.version);
+        let record = if crate::log::excluded(&versioned) {
+            None
+        } else {
+            let record = match crate::log::record(entry, session, &source_epoch) {
+                Ok(record) => record,
+                Err(error) => {
+                    tracing::warn!(
+                        subscription,
+                        event_type,
+                        reason = error.0,
+                        "remote event stream ended because an event has no wire shape"
+                    );
+                    return Ok(None);
+                }
+            };
+            Some(v5::EventRecord {
+                event_id: record.event_id,
+                created_ms: record.created_ms,
+                durable: Some(v5::DurablePosition {
+                    aggregate_id: convert::readable(session.as_lossless()),
+                    sequence: record.seq,
+                    version: record.version,
+                }),
+                event: v5::TypedPayload {
+                    type_name: v5::SessionLogItem::full_name(),
+                    payload: record.item.encode_to_vec(),
+                },
+            })
+        };
+        records.push_back(LogRecord {
+            seq: Some(entry.seq),
+            record,
+        });
+    }
+    let synced = page.events.len() < LOG_PAGE;
+    if synced {
+        records.push_back(LogRecord {
+            seq: None,
+            record: Some(v5::EventRecord {
+                event_id: format!("log-synced-{}", page.watermark.unwrap_or(-1)),
+                created_ms: created,
+                durable: Some(v5::DurablePosition {
+                    aggregate_id: convert::readable(session.as_lossless()),
+                    sequence: page.watermark.unwrap_or(0) as u64,
+                    version: 1,
+                }),
+                event: v5::TypedPayload {
+                    type_name: v5::SessionLogItem::full_name(),
+                    payload: crate::log::synced(session, page.watermark, &source_epoch)
+                        .encode_to_vec(),
+                },
+            }),
+        });
+    }
+    Ok(Some(LogPage { records, synced }))
 }
 
 #[cfg(test)]
@@ -967,6 +1155,7 @@ mod tests {
             epoch: "epoch".into(),
             started: Instant::now(),
             work: BTreeMap::new(),
+            responses: VecDeque::new(),
             transfers: VecDeque::new(),
             active_transfers: BTreeSet::new(),
             next_transfer: 1,
@@ -1069,8 +1258,8 @@ mod tests {
     }
 
     #[test]
-    fn observed_event_refreshes_ready_log_before_returning() {
-        if !isolated("observed_event_refreshes_ready_log_before_returning") {
+    fn observed_event_starts_log_replay_without_blocking_sibling_events() {
+        if !isolated("observed_event_starts_log_replay_without_blocking_sibling_events") {
             return;
         }
         let mut fixture = fixture(budgets(), true);
@@ -1087,14 +1276,50 @@ mod tests {
                 follow: true,
                 dirty: false,
                 created: 0,
+                replay: Replay::Idle,
             },
         );
         fixture.driver.events.ready.insert("log_a".into());
         publish(&fixture.feed, "ses_a", "event_a", "delta");
-        assert!(matches!(
-            fixture.driver.feed_events(),
-            Err(Error::Transport)
-        ));
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["event_a".into()])
+        );
+        let log = fixture.driver.events.logs.get_mut("log_a").unwrap();
+        let Replay::Reading(Read::Pending(job)) = std::mem::replace(&mut log.replay, Replay::Idle)
+        else {
+            panic!("the observed event must start a replay worker");
+        };
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (release, gate) = futures_channel::oneshot::channel();
+            fixture.driver.events.logs.get_mut("log_a").unwrap().replay =
+                Replay::Reading(Read::Pending(ycoding_core::exec::spawn_local(async move {
+                    gate.await.unwrap();
+                    job.await.unwrap()
+                })));
+            publish(&fixture.feed, "ses_b", "event_b", "independent");
+            fixture.driver.feed_events().unwrap();
+            assert_eq!(
+                next_event(&mut fixture.driver),
+                ("sub_b".into(), vec!["event_b".into()])
+            );
+            assert!(matches!(
+                fixture.driver.events.logs["log_a"].replay,
+                Replay::Reading(Read::Pending(_))
+            ));
+            release.send(()).unwrap();
+            ycoding_core::exec::timeout(
+                std::time::Duration::from_secs(2),
+                fixture.driver.events.read_ready(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                fixture.driver.feed_events(),
+                Err(Error::Transport)
+            ));
+        });
     }
 
     #[test]
@@ -1220,7 +1445,7 @@ mod tests {
             return;
         }
         let mut fixture = fixture(budgets(), true);
-        let bad = unrepresentable_durable_item("ses_a", "evt_future_a", 1);
+        let bad = Arc::new(unrepresentable_durable_item("ses_a", "evt_future_a", 1));
         assert!(fixture.driver.enqueue_observed("ses_a", &bad).unwrap());
         assert!(!fixture.driver.events.identities.contains_key("ses_a"));
         assert!(!fixture.driver.events.ready.contains("sub_a"));

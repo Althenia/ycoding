@@ -371,6 +371,8 @@ export type RemoteStore = {
   readonly loadOlderMessages: () => Promise<void>
   readonly loadOversizedMessage: (messageID: string) => Promise<void>
   readonly loadImageSource: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string }) => Promise<string>
+  readonly loadSessionFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly path: string }, signal: AbortSignal) => Promise<Uint8Array>
+  readonly openSessionHtml: (input: { readonly deviceID: string; readonly sessionID: string; readonly path: string }) => Promise<void>
   readonly loadAttachmentFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string; readonly bytes: number }, signal: AbortSignal) => Promise<Blob>
   readonly loadMcpApp: (sessionID: string, messageID: string, callID: string) => Promise<AppView | undefined>
   readonly loadShellOutputPage: (shellID: string) => Promise<void>
@@ -423,6 +425,7 @@ const maxStatusReadRetries = 5
 const maxFormReadRetries = 5
 const permanentFormReadFailures: ReadonlySet<string> = new Set(["unknown_operation", "invalid_message", "session_not_allowed", "not_found", "unauthorized", "forbidden"])
 const historyPageSize = 100
+const selectedLogRowLimit = 20_000
 const noticeTitleReads = 8
 const noticeUnavailableMessage = "Some notifications could not be saved. Stored unread notifications remain available."
 const noticeUnreadableMessage = "Notifications could not be read from the relay."
@@ -439,9 +442,21 @@ const unreadablePage = "The device returned an output page this client cannot re
  */
 type HydrationWindow = {
   readonly sessionID: string
+  readonly controller: AbortController
+  readonly completion: ReturnType<typeof Promise.withResolvers<void>>
+  readonly owns: () => boolean
   readonly events: unknown[]
   readonly streamed: ReadonlyMap<string, string>
   overflow?: boolean
+  repair?: boolean
+}
+
+type LiveStream = {
+  readonly owner: RemoteTransport
+  readonly subscriptions: Map<string, string>
+  readonly token: number
+  readonly sessionID: string
+  readonly id: string
 }
 
 const publicDurableVersions = new Map<string, number>(Object.entries(durableVersions))
@@ -500,10 +515,11 @@ const publishDoneNames: Readonly<Record<number, string>> = {
 }
 /** Refusals that name the Session itself; they are retried only when the machine reconnects or its inventory changes. */
 const sessionRefusals: ReadonlySet<string> = new Set(["not_found", "unauthorized", "forbidden", "session_not_allowed", "invalid_message", "subagent_read_only"])
+type LiveRecoveryMode = "reconnect" | "interrupted" | "catch-up" | "transfer-limit"
 type LiveRecovery = {
   readonly connection: Map<string, string>
   readonly token: number
-  mode: "reconnect" | "interrupted" | "catch-up"
+  mode: LiveRecoveryMode
   again: boolean
   subscribed: boolean
   run: Promise<void>
@@ -586,7 +602,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
   let activeUpload: { readonly controller: AbortController; readonly mutationID?: string; cancelledByUser: boolean } | undefined
   let selectionToken = 0
-  let reconcilingSessionToken: number | undefined
+  let reconcilingSession: { readonly token: number } | undefined
   const submittedGoals = new Map<string, { generation: number; text: string }>()
   const goalsInFlight = new Map<string, symbol>()
   let selectionReadyToken: number | undefined
@@ -653,9 +669,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let sealed: { readonly sessionID: string; readonly parts: Set<string>; readonly covered: Set<string> } | undefined
   let hydration: HydrationWindow | undefined
   let pendingRead: { readonly sessionID: string; readonly token: number; readonly promoted: Set<string>; readonly retained: Set<string> } | undefined
-  let resyncRead: Promise<void> | undefined
-  let resyncTarget: { readonly owner: RemoteTransport; readonly sessionID: string; readonly token: number } | undefined
-  let resyncAgain = false
+  let resyncRead: { readonly stream: LiveStream; run: Promise<void>; again: boolean } | undefined
+  let watermarkRead: { readonly stream: LiveStream; readonly controller: AbortController; trailing: boolean } | undefined
+  let watermarkRepair: { readonly stream: LiveStream; readonly through: number } | undefined
+  let historyRead: AbortController | undefined
   let liveRecovery: LiveRecovery | undefined
   /**
    * Live file changes that arrive while a ledger read is pending. The read describes
@@ -1094,6 +1111,46 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    */
   const isGoalSetting = (mutation: PendingMutation) => mutation.kind === "goal" && mutation.operation === "session.autonomy.set" && typeof mutation.input.goal === "string"
   const ownedSubscriptions = new WeakMap<RemoteTransport, Map<string, string>>()
+  const liveStream = (owner: RemoteTransport, sessionID: string, token: number): LiveStream | undefined => {
+    const subscriptions = ownedSubscriptions.get(owner)
+    const id = subscriptions?.get(sessionID)
+    return subscriptions && id ? { owner, subscriptions, sessionID, token, id } : undefined
+  }
+  const ownsStream = (stream: LiveStream) => isCurrentConnection(stream.owner) && selectionToken === stream.token &&
+    container.state.activeSessionID === stream.sessionID && ownedSubscriptions.get(stream.owner) === stream.subscriptions &&
+    stream.subscriptions.get(stream.sessionID) === stream.id
+  const sameStream = (a: LiveStream, b: LiveStream) => a.subscriptions === b.subscriptions && a.token === b.token && a.id === b.id && a.sessionID === b.sessionID
+  const cancelSnapshotWork = () => {
+    const snapshot = hydration
+    hydration = undefined
+    snapshot?.controller.abort()
+    snapshot?.completion.resolve()
+    watermarkRead?.controller.abort()
+    watermarkRead = undefined
+    watermarkRepair = undefined
+    historyRead?.abort()
+    historyRead = undefined
+  }
+  const beginHydration = (sessionID: string, owns: () => boolean): HydrationWindow => {
+    const window: HydrationWindow = { sessionID, owns, controller: new AbortController(), completion: Promise.withResolvers<void>(),
+      events: [], streamed: streamedPartText(container.state.view?.id === sessionID ? container.state.view.messages : []) }
+    hydration = window
+    return window
+  }
+  const endHydration = (window: HydrationWindow) => {
+    if (hydration !== window) return
+    hydration = undefined
+    if (!window.repair || !window.owns()) {
+      window.completion.resolve()
+      return
+    }
+    if (resyncRead?.stream.sessionID === window.sessionID && ownsStream(resyncRead.stream)) {
+      resyncRead.again = true
+      window.completion.resolve(resyncRead.run)
+      return
+    }
+    window.completion.resolve(resyncSelected())
+  }
   const pageDocument = () => options.document ?? (typeof document === "undefined" ? undefined : document)
   const subscriptionLossRetries = new WeakMap<RemoteTransport, Map<string, number>>()
   let cancelSubscriptionResubscribe: (() => void) | undefined
@@ -1708,6 +1765,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const rejected = status.kind === "closed" && (status.code === 4401 || status.code === 4403)
     lastStatusKind = status.kind
     if (status.kind === "closed") {
+      cancelSnapshotWork()
+      cancelBatch?.()
+      cancelBatch = undefined
+      queued = []
       stopFormRead()
       clearSubscriptionResubscribe()
       subscriptionLossRetries.delete(owner)
@@ -1977,6 +2038,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       id: sessionID,
       messages: visibleTranscript(combined),
       generationSpeed: snapshot.generationSpeed ?? (sameSession ? base.generationSpeed : undefined),
+      prediction: snapshot.prediction,
       contextWindow: samePosition ? base.contextWindow : snapshot.contextWindow ?? (sameSession && !compacted ? base.contextWindow : undefined),
       ...(snapshot.title === undefined ? {} : { title: snapshot.title }),
       ...(snapshot.sessionID !== sessionID || snapshot.scope === undefined ? {} : { scope: snapshot.scope }),
@@ -2101,6 +2163,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const loadSessionReads = async (sessionID: string, token: number, notice?: string, admitted?: Promise<boolean>) => {
     const active = transport
     if (!active) return
+    const socket = ownedSubscriptions.get(active)
     const requestsDuringRead = { sessionID, live: [] as { readonly event: unknown; readonly at: number }[] }
     requestReads.add(requestsDuringRead)
     void loadTodos(active, sessionID, token, admitted)
@@ -2113,7 +2176,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         active.request("session.guardrail.status", { sessionID }),
       ])
       if (admitted !== undefined && !await admitted) return
-      if (token !== selectionToken || container.state.activeSessionID !== sessionID) return
+      if (token !== selectionToken || container.state.activeSessionID !== sessionID || !isCurrentConnection(active) || ownedSubscriptions.get(active) !== socket) return
       const view = container.state.view
       if (!view) return
       const requests = [
@@ -2288,10 +2351,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * failure or applies the snapshot after verifying that the selection that opened
    * this read still owns the view.
    */
-  const readSnapshotPayload = async (sessionID: string, before?: string): Promise<RemoteRequestOutcome | undefined> => {
-    const active = transport
-    if (!active) return undefined
-    const outcome = await active.request("session.snapshot", { sessionID, input: { limit: historyPageSize, ...(before === undefined ? {} : { before }) } })
+  const readSnapshotPayload = async (owner: RemoteTransport, sessionID: string, signal: AbortSignal, before?: string): Promise<RemoteRequestOutcome> => {
+    const outcome = await owner.request("session.snapshot", { sessionID, signal, input: { limit: historyPageSize, ...(before === undefined ? {} : { before }) } })
     if (outcome.status !== "ok") return outcome
     const value = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
     return { status: "ok", value }
@@ -2331,15 +2392,23 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     const token = selectionToken
+    const stream = liveStream(owner, sessionID, token)
+    if (stream === undefined || !ownsStream(stream)) return
+    const controller = new AbortController()
+    historyRead?.abort()
+    historyRead = controller
     setState({ history: { status: "loading", before } })
-    const outcome = await readSnapshotPayload(sessionID, before)
-    if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID || container.state.history?.before !== before) return
-    if (outcome === undefined || outcome.status !== "ok") {
-      setState({ history: { status: "error", before, error: outcome === undefined ? notConnectedPage : historyFailure(outcome) } })
+    const outcome = await readSnapshotPayload(owner, sessionID, controller.signal, before)
+    if (historyRead === controller) historyRead = undefined
+    if (controller.signal.aborted || !ownsStream(stream) || container.state.history?.before !== before) return
+    if (outcome.status !== "ok") {
+      setState({ history: { status: "error", before, error: historyFailure(outcome) } })
       return
     }
     const page = readSnapshot(outcome.value)
-    if (page === undefined || page.watermark === undefined) {
+    if (page === undefined || page.watermark === undefined || page.before === before ||
+      page.sessionID !== undefined && page.sessionID !== sessionID || page.watermarkSessionID !== undefined && page.watermarkSessionID !== sessionID ||
+      page.sourceEpoch !== undefined && container.state.view?.sourceEpoch !== undefined && page.sourceEpoch !== container.state.view.sourceEpoch) {
       setState({ history: { status: "error", before, error: "The older history page was not readable." } })
       return
     }
@@ -2389,21 +2458,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
-  const reloadSnapshot = async (
-    sessionID: string | undefined,
-    token: number,
-  ): Promise<"applied" | "refused" | "unavailable"> => {
-    if (sessionID === undefined || container.state.activeSessionID !== sessionID) return "unavailable"
+  const reloadSnapshot = async (stream: LiveStream): Promise<"applied" | "refused" | "unavailable"> => {
+    if (!ownsStream(stream)) return "unavailable"
+    const { owner, sessionID, token } = stream
     const transcriptStarted = monotonicNow()
     const transcriptDeviceID = container.state.activeDeviceID
     const transcriptGeneration = container.state.generation
-    const owned: HydrationWindow = { sessionID, events: [], streamed: streamedPartText(container.state.view?.id === sessionID ? container.state.view.messages : []) }
-    hydration = owned
+    const owned = beginHydration(sessionID, () => ownsStream(stream))
     try {
-      const outcome = await readSnapshotPayload(sessionID)
-      if (token !== selectionToken || container.state.activeSessionID !== sessionID || outcome === undefined) {
-        return "unavailable"
-      }
+      const outcome = await readSnapshotPayload(owner, sessionID, owned.controller.signal)
+      if (hydration !== owned || !owned.owns()) return "unavailable"
       if (outcome.status !== "ok") {
         setState({ notice: historyFailure(outcome), ...liveCause(sessionID, refusalCause("snapshot", outcome)) })
         return "unavailable"
@@ -2424,28 +2488,27 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           latency.recordClient("transcript.load", monotonicNow() - transcriptStarted)
       }))
       void loadCompactionHistory(sessionID, token)
-      if (transport !== undefined) void loadRecall(transport, sessionID, token)
+      void loadRecall(stream)
       view.messages.filter((message) => message.kind === "oversized" && message.state === "pending").forEach((message) => { void loadOversizedMessage(message.id) })
-      const owner = transport
-      if (teamWatching && owner !== undefined && container.state.team !== undefined) void loadTeam(owner, token, container.state.team.rootID, undefined, true)
+      if (teamWatching && container.state.team !== undefined) void loadTeam(owner, token, container.state.team.rootID, undefined, true)
       return "applied"
     } finally {
-      if (hydration === owned) {
-        hydration = undefined
-        if (owned.overflow) void resyncSelected()
-      }
+      endHydration(owned)
     }
   }
 
   const liveCause = (sessionID: string, cause: LiveCause): Partial<RemoteStoreState> =>
     container.state.live?.sessionID === sessionID ? { live: { ...container.state.live, cause } } : {}
 
-  const listFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>, label: string): Pick<RemoteStoreState, "connection"> => {
+  const listFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>, label: string): Partial<RemoteStoreState> => {
     if (outcome.status === "failed" && outcome.error.code === "agent_unavailable") {
       reportMachineOffline()
-      return { connection: { kind: "offline", deviceName: deviceName(container.state.activeDeviceID ?? "device") } }
+      return { connection: { kind: "offline", deviceName: deviceName(container.state.activeDeviceID ?? "device") }, sessionListStatus: "error" }
     }
-    return { connection: { kind: "error", message: describeOutcome(outcome, label) } }
+    return {
+      sessionListStatus: container.state.sessionListStatus === "ready" || sessionPages.length > 0 ? "ready" : "error",
+      sessionListNotice: describeOutcome(outcome, label),
+    }
   }
 
   const recoveredConnection = (owner: RemoteTransport): Partial<Pick<RemoteStoreState, "connection">> => {
@@ -2651,7 +2714,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           setState({ sessionListNotice: sessionListRefreshNotice(listed) })
           return undefined
         }
-        setState({ ...listFailure(listed, "Session list"), sessionListStatus: "error" })
+        setState(listFailure(listed, "Session list"))
         return undefined
       }
       const response = typeof listed.value === "object" && listed.value !== null ? Reflect.get(listed.value, "data") : undefined
@@ -2743,7 +2806,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const outcome = await owner.request("workspace.list", { input: { sessionsOnly: true } })
     if (token !== sessionsToken || !isCurrentConnection(owner)) return
     if (outcome.status !== "ok") {
-      setState({ ...listFailure(outcome, "Session workspaces"), sessionListStatus: "error" })
+      setState(listFailure(outcome, "Session workspaces"))
       return
     }
     const groups = readWorkspaces(outcome.value)
@@ -2815,14 +2878,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     const read = { owner, trailing: false }
     inventoryRead = read
-    do {
+    await Promise.resolve()
+    while (isCurrentConnection(owner)) {
       read.trailing = false
       await loadSessionGroups(sessionsToken)
-    } while (read.trailing && isCurrentConnection(owner))
+      if (!read.trailing) break
+    }
     if (inventoryRead === read) inventoryRead = undefined
   }
 
   const selectSession = async (sessionID: string, verified?: SessionInfoView) => {
+    cancelSnapshotWork()
     clearSubscriptionResubscribe()
     resetSubscriptionLossRetries(transport)
     resetCapturedRefresh()
@@ -2832,9 +2898,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     oversizedReads.clear()
     if (activeUpload) cancelUpload("Attachment upload was cancelled by Session selection. Files were not sent.")
     const active = transport
+    const socket = active && ownedSubscriptions.get(active)
     // One selection owns the view; a superseded selection never writes state again.
     const token = ++selectionToken
-    reconcilingSessionToken = token
+    const reconciliation = { token }
+    reconcilingSession = reconciliation
     syncInteraction()
     olderMessageIDs = new Set()
     const resetSessionList = container.state.sessionQuery.trim() !== "" || container.state.sessionFilter !== "all"
@@ -2863,14 +2931,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       familyActivity: activityWatching ? sameFamily ? container.state.familyActivity : { rootID, status: "loading", members: [] } : undefined,
       teamCues: sameFamily ? container.state.teamCues : [], todos: reopening ? container.state.todos : undefined,
       history: reopening ? container.state.history : undefined, notice: undefined, live: { sessionID, status: "loading", verified: reopening } })
-    if (!active) {
+    if (!active || !socket) {
       selectionFailedToken = token
       if (teamWatching) setState({ team: emptyTeam(rootID, "error") })
       return
     }
+    const ownsSocket = () => isCurrentConnection(active) && ownedSubscriptions.get(active) === socket && active.status().kind === "open"
+    const ownsSelection = () => ownsSocket() && token === selectionToken && container.state.activeSessionID === sessionID
     if (known === undefined) {
       const lookedUp = await active.request("session.get", { sessionID, timeoutMs: 5_000 })
-      if (token !== selectionToken || !isCurrentConnection(active)) return
+      if (!ownsSelection()) return
       const value = lookedUp.status === "ok" && typeof lookedUp.value === "object" && lookedUp.value !== null ? Reflect.get(lookedUp.value, "data") : undefined
       const resolved = readSessionInfo(value)
       if (resolved?.id === sessionID) {
@@ -2882,7 +2952,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const selectedRootID = selectedInfo?.parentID ?? sessionID
     if (selectedRootID !== sessionID && openRootInfo?.id !== selectedRootID) {
       const parent = await active.request("session.get", { sessionID: selectedRootID, timeoutMs: 5_000 })
-      if (token !== selectionToken || !isCurrentConnection(active)) return
+      if (!ownsSelection()) return
       const value = parent.status === "ok" && typeof parent.value === "object" && parent.value !== null ? Reflect.get(parent.value, "data") : undefined
       const resolved = readSessionInfo(value)
       if (resolved?.id === selectedRootID && resolved.parentID === undefined) openRootInfo = resolved
@@ -2901,22 +2971,28 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     // Their results apply only once the subscription is confirmed, events that arrive after it are
     // queued and reconciled against the snapshot watermark, and a watermark check after the snapshot
     // applies covers events between the snapshot read and the subscription taking effect.
+    if (!ownsSelection()) return
     if (subscribedSessionID === sessionID) releaseSubscription(active, sessionID)
+    let stream: LiveStream | undefined
+    const owned = beginHydration(sessionID, () => stream === undefined ? ownsSelection() : ownsStream(stream))
     const subscribing = active.request("event.subscribe", { sessionID })
-    const snapshotRead = readSnapshotPayload(sessionID)
+    const snapshotRead = readSnapshotPayload(active, sessionID, owned.controller.signal)
     const confirmed = subscribing.then((outcome) => outcome.status === "ok")
     const snapshotStage = Promise.withResolvers<boolean>()
     const sessionReads = loadSessionReads(sessionID, token, undefined, confirmed)
     const pendingInputs = loadPendingInputs(active, sessionID, token, snapshotStage.promise)
     const subscribed = await subscribing
     const id = subscriptionID(subscribed)
-    if (token !== selectionToken || !isCurrentConnection(active) || container.state.activeSessionID !== sessionID) {
+    if (!ownsSelection() || hydration !== owned) {
       snapshotStage.resolve(false)
-      if (id) void active.request("event.unsubscribe", { sessionID, input: { subscription_id: id } })
+      if (id && ownsSocket()) void active.request("event.unsubscribe", { sessionID, input: { subscription_id: id } })
+      endHydration(owned)
       return
     }
     if (!id) {
       snapshotStage.resolve(false)
+      owned.controller.abort()
+      endHydration(owned)
       // The selection left the previous session behind, so its stream ends even when
       // this one is not available.
       if (subscribedSessionID !== undefined && subscribedSessionID !== sessionID) {
@@ -2933,17 +3009,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     registerSubscription(active, sessionID, id)
+    stream = liveStream(active, sessionID, token)
     const previous = subscribedSessionID
     subscribedSessionID = sessionID
     interactionToken = token
     syncInteraction()
     if (previous !== undefined && previous !== sessionID) releaseSubscription(active, previous)
     setState({ live: liveOf(sessionID, "live") })
-    const owned: HydrationWindow = { sessionID, events: [], streamed: streamedPartText(container.state.view?.id === sessionID ? container.state.view.messages : []) }
-    hydration = owned
     const continueWithoutHistory = async (notice?: string, cause?: LiveCause) => {
-      if (hydration === owned) hydration = undefined
       selectionReadyToken = token
+      endHydration(owned)
       setState({ ...(notice === undefined ? { history: { status: "stale" } as const } : { notice }),
         ...(cause === undefined ? {} : { live: liveOf(sessionID, "live", cause) }),
         ...(teamWatching && !sameFamily ? { team: emptyTeam(rootID, "loading") } : {}) })
@@ -2953,12 +3028,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       void loadReview(active, sessionID, token)
       snapshotStage.resolve(true)
       await Promise.all([sessionReads, pendingInputs])
-      if (reconcilingSessionToken === token) reconcilingSessionToken = undefined
+      if (!owned.owns()) return
+      if (reconcilingSession === reconciliation) reconcilingSession = undefined
       resumeSends()
     }
     try {
       const outcome = await snapshotRead
-      if (token !== selectionToken || container.state.activeSessionID !== sessionID || outcome === undefined) return
+      if (hydration !== owned || !owned.owns()) return
       if (outcome.status !== "ok") {
         return await continueWithoutHistory(historyFailure(outcome), refusalCause("snapshot", outcome))
       }
@@ -2967,8 +3043,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return await continueWithoutHistory("The session snapshot was not readable, so the current history is kept.", unreadableSnapshot)
       }
       if (applied === "stale") {
+        if (owned.overflow) owned.repair = true
         await continueWithoutHistory()
-        if (owned.overflow && token === selectionToken && isCurrentConnection(active)) void resyncSelected()
         return
       }
       const view = applied.view
@@ -2989,39 +3065,65 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       void loadCompactionHistory(sessionID, token)
       void loadCapturedChanges(active, sessionID, token)
       void loadReview(active, sessionID, token)
-      void confirmWatermark(active, sessionID, token)
+      void confirmWatermark(active, sessionID, token, true)
       if (teamWatching && (!retained || container.state.team?.status !== "ready")) void loadTeam(active, token, teamRootID)
       if (retained && activityWatching) void loadFamilyActivity(active, teamRootID)
     } finally {
-      snapshotStage.resolve(true)
-      if (hydration === owned) hydration = undefined
+      snapshotStage.resolve(owned.owns())
+      endHydration(owned)
     }
     await Promise.all([sessionReads, pendingInputs])
-    if (reconcilingSessionToken === token) reconcilingSessionToken = undefined
+    if (!owned.owns()) return
+    if (reconcilingSession === reconciliation) reconcilingSession = undefined
     resumeSends()
   }
 
   /** Resyncs when the Session logged events past the watermark applied at reply time, as when an event landed between a snapshot read and the subscription taking effect or while the connector or its event stream was away. Events still in transit are already applied by then and do not count. */
-  const confirmWatermark = async (owner: RemoteTransport, sessionID: string, token: number) => {
-    const asked = container.state.view?.watermark
-    if (asked === undefined) return
-    const outcome = await readLog(owner, sessionID, { execution: true }, asked)
-    if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
-    if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return
-    if (outcome.status !== "ok") {
-      void resyncSelected()
+  const confirmWatermark = async (owner: RemoteTransport, sessionID: string, token: number, opening = false) => {
+    const stream = liveStream(owner, sessionID, token)
+    if (stream === undefined || !ownsStream(stream)) return
+    if (watermarkRead && sameStream(watermarkRead.stream, stream)) {
+      watermarkRead.trailing = true
       return
     }
-    const watermark = outcome.watermark
-    const execution = outcome.items.findLast(isLoggedExecution)
-    const applied = container.state.view?.watermark
-    if (typeof watermark === "number" && applied !== undefined && watermark <= applied) return
-    if (execution !== undefined) {
-      const seq = sessionLogPosition(execution, sessionID)
-      if (seq === null || seq !== undefined && applied !== undefined && seq <= applied) return
-      reconcileLoggedExecution(sessionID, token, [execution])
+    const read = { stream, controller: new AbortController(), trailing: false }
+    const ownsRead = () => watermarkRead === read && ownsStream(stream)
+    watermarkRead?.controller.abort()
+    watermarkRead = read
+    try {
+      do {
+        read.trailing = false
+        const verifyingAdmission = opening
+        opening = false
+        const asked = container.state.view?.watermark
+        if (asked === undefined) {
+          if (verifyingAdmission) void loadRecall(stream)
+          return
+        }
+        const outcome = await readLog(stream, { execution: true }, asked, read.controller.signal)
+        if (!ownsRead()) return
+        if (outcome.status !== "ok") {
+          if (verifyingAdmission && outcome.status === "failed" && outcome.error.code !== "unknown_operation") await resyncSelected()
+          continue
+        }
+        if (queued.length > 0) {
+          cancelBatch?.()
+          flush()
+        }
+        const applied = container.state.view?.watermark
+        if (outcome.watermark === undefined || applied === undefined || outcome.watermark <= applied) {
+          if (verifyingAdmission) void loadRecall(stream)
+          continue
+        }
+        if (watermarkRepair && sameStream(watermarkRepair.stream, stream) && outcome.watermark <= watermarkRepair.through) continue
+        watermarkRepair = { stream, through: outcome.watermark }
+        const execution = outcome.items.findLast(isLoggedExecution)
+        if (execution !== undefined) reconcileLoggedExecution(sessionID, token, [execution])
+        await resyncSelected()
+      } while (read.trailing && ownsRead())
+    } finally {
+      if (watermarkRead === read) watermarkRead = undefined
     }
-    void resyncSelected()
   }
 
   const reconcileLoggedExecution = (sessionID: string, token: number, events: readonly unknown[]) => {
@@ -3042,19 +3144,24 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   /** Reads the selected durable log views after a cursor, following `next` until the page chain ends. Items keep Session sequence order and the watermark is the log position when the last page was read. */
   const readLog = async (
-    owner: RemoteTransport,
-    sessionID: string,
+    stream: LiveStream,
     views: { readonly recall?: boolean; readonly lifecycle?: boolean; readonly execution?: boolean },
     after?: number,
+    signal?: AbortSignal,
   ): Promise<Exclude<RemoteRequestOutcome, { status: "ok" }> | { readonly status: "ok"; readonly items: readonly unknown[]; readonly watermark?: number }> => {
     const items: unknown[] = []
     let cursor = after
+    const { owner, sessionID } = stream
+    const owns = () => !signal?.aborted && ownsStream(stream)
+    if (!owns()) return { status: "unavailable", reason: "cancelled" }
     for (;;) {
-      const outcome = await owner.request("session.log.read", { sessionID, input: { ...views, ...(cursor === undefined ? {} : { after: cursor }) } })
+      const outcome = await owner.request("session.log.read", { sessionID, ...(signal === undefined ? {} : { signal }), input: { ...views, ...(cursor === undefined ? {} : { after: cursor }) } })
+      if (!owns()) return { status: "unavailable", reason: "cancelled" }
       if (outcome.status !== "ok") return outcome
       const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
       const page = typeof data === "object" && data !== null ? Reflect.get(data, "items") : undefined
       if (!Array.isArray(page)) return { status: "failed", error: { code: "invalid_message", message: "The log read returned no items" } }
+      if (items.length + page.length > selectedLogRowLimit) return { status: "failed", error: { code: "message_too_large", message: "The selected Session log exceeds the client limit." } }
       items.push(...page)
       const next = Reflect.get(data, "next")
       if (typeof next !== "number") {
@@ -3066,9 +3173,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
-  const loadRecall = async (owner: RemoteTransport, sessionID: string, token: number) => {
-    const outcome = await readLog(owner, sessionID, { recall: true, lifecycle: true })
-    if (outcome.status !== "ok" || token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
+  const loadRecall = async (stream: LiveStream) => {
+    const { sessionID } = stream
+    const outcome = await readLog(stream, { recall: true, lifecycle: true })
+    if (!ownsStream(stream)) return
+    if (outcome.status !== "ok") {
+      if (outcome.status === "failed" && outcome.error.code === "message_too_large") setState({ notice: outcome.error.message })
+      return
+    }
     const view = container.state.view
     if (view?.id !== sessionID) return
     const folded = outcome.items.reduce<SessionView>((next, event) => {
@@ -3078,9 +3190,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (folded !== view) setState({ view: folded })
   }
 
-  const reconcileLogAfter = async (owner: RemoteTransport, sessionID: string, token: number, after: number) => {
-    const outcome = await readLog(owner, sessionID, { execution: true }, after)
-    if (outcome.status !== "ok" || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
+  const reconcileLogAfter = async (stream: LiveStream, after: number) => {
+    const { sessionID, token } = stream
+    const outcome = await readLog(stream, { execution: true }, after)
+    if (outcome.status !== "ok" || !ownsStream(stream)) return
     const execution = outcome.items.findLast(isLoggedExecution)
     if (execution !== undefined) reconcileLoggedExecution(sessionID, token, [execution])
   }
@@ -3089,27 +3202,25 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const owner = transport
     const sessionID = container.state.activeSessionID
     const token = selectionToken
-    if (!owner || !sessionID || subscribedSessionID !== sessionID || selectionReadyToken !== token) return Promise.resolve()
-    if (resyncRead) {
-      if (resyncTarget?.owner === owner && resyncTarget.sessionID === sessionID && resyncTarget.token === token) {
-        resyncAgain = true
-        return resyncRead
-      }
-      return resyncRead.then(() => resyncSelected())
+    if (hydration !== undefined && hydration.sessionID === sessionID && hydration.owns()) {
+      hydration.repair = true
+      return hydration.completion.promise
     }
-    const run = (async () => {
-      do {
-        resyncAgain = false
-        const reloaded = await reloadSnapshot(sessionID, token)
-        if (reloaded === "applied") resetSubscriptionLossRetries(owner, sessionID)
-        if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
-        await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(owner, sessionID, token), loadReview(owner, sessionID, token)])
-      } while (resyncAgain && token === selectionToken && isCurrentConnection(owner))
-    })()
-    resyncRead = run
-    resyncTarget = { owner, sessionID, token }
-    void run.then(() => { if (resyncRead === run) { resyncRead = undefined; resyncTarget = undefined } }, () => { if (resyncRead === run) { resyncRead = undefined; resyncTarget = undefined } })
-    return run
+    if (!owner || !sessionID || subscribedSessionID !== sessionID || selectionReadyToken !== token) return Promise.resolve()
+    const stream = liveStream(owner, sessionID, token)
+    if (stream === undefined || !ownsStream(stream)) return Promise.resolve()
+    if (resyncRead && sameStream(resyncRead.stream, stream)) return resyncRead.run
+    const read = { stream, run: Promise.resolve(), again: false }
+    resyncRead = read
+    read.run = Promise.resolve().then(async () => {
+      if (!ownsStream(stream)) return
+      const reloaded = await reloadSnapshot(stream)
+      const repaired = read.again && ownsStream(stream) ? await reloadSnapshot(stream) : reloaded
+      if (repaired !== "applied" || !ownsStream(stream)) return
+      resetSubscriptionLossRetries(owner, sessionID)
+      await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(owner, sessionID, token), loadReview(owner, sessionID, token)])
+    }).finally(() => { if (resyncRead === read) resyncRead = undefined })
+    return read.run
   }
 
   const reloadMessages = async () => {
@@ -3275,7 +3386,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const deviceID = container.state.activeDeviceID
     const sessionID = container.state.activeSessionID
     if (deviceID === undefined || sessionID === undefined || container.state.transport.kind !== "open" ||
-      container.state.connection.kind === "offline" || reconcilingSessionToken === selectionToken ||
+      container.state.connection.kind === "offline" || reconcilingSession?.token === selectionToken ||
       subscribedSessionID !== sessionID || !placementReady(sessionID)) return
     for (const progress of sends.values()) {
       if (progress.deviceID !== deviceID || progress.mutation.sessionID !== sessionID) continue
@@ -3421,6 +3532,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const disconnectDevice = (retainMachineOffline = false, offlinePatch?: Partial<RemoteStoreState>) => {
     batch(() => {
+      cancelSnapshotWork()
       clearPendingLatency()
       latency.clear()
       goalsInFlight.clear()
@@ -3866,6 +3978,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return result
     },
     connect: (deviceID) => {
+      cancelSnapshotWork()
       writeRememberedMachine(storage, deviceID)
       goalsInFlight.clear()
       submittedGoals.clear()
@@ -4038,6 +4151,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             if (!stillActive() || owned.get(sessionID) !== id) return
             owned.delete(sessionID)
             subscribedSessionID = undefined
+            cancelSnapshotWork()
             syncInteraction()
             cancelBatch?.()
             flush()
@@ -4052,6 +4166,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
               stage: "live-track",
               code: detail?.code === undefined ? "stream_end" : publishDoneNames[detail.code] ?? String(detail.code),
               message: detail?.reason || "The live stream ended",
+            }
+            if (detail?.code === MOQ_PUBLISH_DONE_INTERNAL_ERROR && detail.reason === "event exceeds transfer bound") {
+              setState({ notice: "A live event exceeded the transfer limit. Refreshing from a session snapshot.",
+                live: liveOf(sessionID, "recovering", cause) })
+              void recoverLive(created, "transfer-limit")
+              return
             }
             setState({ notice: `Live updates were interrupted: ${liveCauseText(cause)}. Resuming this session. Some streamed text may be missing.`,
               live: liveOf(sessionID, "recovering", cause) })
@@ -4513,6 +4633,32 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const value = outcome.value
       if (!value || typeof value !== "object" || !("data" in value)) return undefined
       return isAppView(value.data) ? value.data : undefined
+    },
+    openSessionHtml: async (input) => {
+      const owner = transport
+      const token = selectionToken
+      const owns = () => owner !== undefined && isCurrentConnection(owner) && owner.status().kind === "open" &&
+        token === selectionToken && input.deviceID === container.state.activeDeviceID && input.sessionID === container.state.activeSessionID
+      if (!owner || !owns()) throw new Error("Session unavailable")
+      const outcome = await owner.request("session.file.open", { sessionID: input.sessionID, input: { path: input.path }, timeoutMs: 120_000 })
+      if (!owns()) throw new Error("Session changed; the open outcome is unknown")
+      if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? outcome.reason : outcome.error.message)
+      if (typeof outcome.value !== "object" || outcome.value === null || !("started" in outcome.value) || outcome.value.started !== true)
+        throw new Error("The Session machine did not confirm that its opener started")
+    },
+    loadSessionFile: async (input, signal) => {
+      const owner = transport
+      const token = selectionToken
+      const owns = () => owner !== undefined && isCurrentConnection(owner) && owner.status().kind === "open" &&
+        token === selectionToken && input.deviceID === container.state.activeDeviceID && input.sessionID === container.state.activeSessionID
+      if (!owner || !owns() || signal.aborted) throw new Error("Session file unavailable")
+      const outcome = await owner.request("session.file.read", { sessionID: input.sessionID, input: { path: input.path }, signal, timeoutMs: 120_000 })
+      if (!owns() || signal.aborted) throw new Error("Session file unavailable")
+      if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? outcome.reason : outcome.error.message)
+      const value = outcome.value
+      if (typeof value !== "object" || value === null || !("data" in value) || !(value.data instanceof Uint8Array) || value.data.length > 4 * 1024 * 1024)
+        throw new Error("Invalid file response")
+      return value.data
     },
     loadAttachmentFile: async (input, signal) => {
       const owner = transport
@@ -5015,6 +5161,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       setState({ view: { ...view, autonomy } })
     },
     dispose: () => {
+      cancelSnapshotWork()
       endOfflineEpisode()
       interactionWatching = false
       syncInteraction()
@@ -5245,7 +5392,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * agent that returns mid-attempt is not missed and a burst of signals sends one subscription. Once the
    * attempt holds a stream, a new request means that stream ended, so a fresh attempt starts at once.
    */
-  function recoverLive(owner: RemoteTransport, mode: "reconnect" | "interrupted" | "catch-up"): Promise<void> {
+  function recoverLive(owner: RemoteTransport, mode: LiveRecoveryMode): Promise<void> {
     const connection = ownedSubscriptions.get(owner)
     const token = selectionToken
     const sessionID = container.state.activeSessionID
@@ -5269,14 +5416,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return attempt.run
   }
 
-  async function resumeSession(owner: RemoteTransport, sessionID: string, mode: "reconnect" | "interrupted" | "catch-up", onSubscribed: () => void): Promise<"refused" | "settled"> {
+  async function resumeSession(owner: RemoteTransport, sessionID: string, mode: LiveRecoveryMode, onSubscribed: () => void): Promise<"refused" | "settled"> {
     const token = selectionToken
-    reconcilingSessionToken = token
     const socketSubscriptions = ownedSubscriptions.get(owner)
-    if (!socketSubscriptions) {
-      if (reconcilingSessionToken === token) reconcilingSessionToken = undefined
-      return "settled"
-    }
+    if (!socketSubscriptions) return "settled"
+    const reconciliation = { token }
+    reconcilingSession = reconciliation
     const ownsSocket = () => isCurrentConnection(owner) && ownedSubscriptions.get(owner) === socketSubscriptions
     const ownsSelection = () => ownsSocket() && token === selectionToken && container.state.activeSessionID === sessionID
     try {
@@ -5312,16 +5457,25 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     setState({ live: liveOf(sessionID, "live") })
     compactionAttemptedToken = undefined
     const missedAfter = container.state.view?.id === sessionID ? container.state.view.watermark : undefined
-    const ownsStream = () => ownsSelection() && socketSubscriptions.get(sessionID) === id
-    const reloaded = await reloadSnapshot(sessionID, token)
-    if (!ownsStream()) return "settled"
+    const stream: LiveStream = { owner, sessionID, token, subscriptions: socketSubscriptions, id }
+    const reloaded = await reloadSnapshot(stream)
+    if (!ownsStream(stream)) return "settled"
     await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(owner, sessionID, token),
-      ...(missedAfter === undefined ? [] : [reconcileLogAfter(owner, sessionID, token, missedAfter)])])
-    if (!ownsStream()) return "settled"
-    if (reconcilingSessionToken === token) reconcilingSessionToken = undefined
+      ...(missedAfter === undefined ? [] : [reconcileLogAfter(stream, missedAfter)])])
+    if (!ownsStream(stream)) return "settled"
+    if (reconcilingSession === reconciliation) reconcilingSession = undefined
     void loadCapturedChanges(owner, sessionID, token)
     void loadReview(owner, sessionID, token)
     resumeSends()
+    if (mode === "transfer-limit") {
+      if (reloaded === "applied") resetSubscriptionLossRetries(owner, sessionID)
+      setState({
+        notice: reloaded === "applied"
+          ? "A live event exceeded the transfer limit and could not be replayed. Live updates resumed from the session snapshot."
+          : "A live event exceeded the transfer limit. Live updates resumed, but the session snapshot could not be refreshed.",
+      })
+      return "settled"
+    }
     if (mode === "catch-up") {
       setState({
         notice:
@@ -5355,7 +5509,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     })
     return "settled"
     } finally {
-      if (reconcilingSessionToken === token) reconcilingSessionToken = undefined
+      if (reconcilingSession === reconciliation) reconcilingSession = undefined
     }
   }
 

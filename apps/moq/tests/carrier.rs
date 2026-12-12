@@ -25,6 +25,7 @@ use ycoding_moq::{
     ALPN, Carrier, Error, Incoming, LOCAL_PATH, Listener, Mapping, Options, PublishDoneCode,
     PublishDoneStatus, REQUEST_ERROR_DOES_NOT_EXIST, REQUEST_ERROR_UNAUTHORIZED,
     RESET_DELIVERY_TIMEOUT, SUBPROTOCOL, TrackEvent, accept_websocket_with_options,
+    compio_qmux::{accept_qmux, dial_qmux},
     compio_webtransport::{WtError, WtListener, dial_session},
     dial_websocket, dial_websocket_with_options, dial_webtransport, dial_webtransport_with_options,
     offers_subprotocol,
@@ -201,6 +202,45 @@ async fn websocket_pair_with_options(
         initiator.unwrap().unwrap(),
         responder.unwrap().unwrap().unwrap(),
     )
+}
+
+#[compio::test]
+async fn qmux_returns_credit_when_finished_streams_are_dropped_unread() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}{LOCAL_PATH}", listener.local_addr().unwrap());
+    timeout(WAIT, async {
+        let (sender, receiver) = join(dial_qmux(&url, &[]), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            accept_qmux(socket).await
+        })
+        .await;
+        let sender = sender.unwrap();
+        let receiver = receiver.unwrap();
+
+        let mut sibling = sender.open_uni().await.unwrap();
+        sibling.write_all(b"before").await.unwrap();
+        let mut live = receiver.accept_uni().await.unwrap();
+        assert_eq!(live.read_chunk(6).await.unwrap().unwrap(), &b"before"[..]);
+
+        let payload = Bytes::from(vec![0x5a; 256 * 1024]);
+        for _ in 0..16 {
+            let mut send = sender.open_uni().await.unwrap();
+            send.write_chunk(payload.clone()).await.unwrap();
+            send.finish().unwrap();
+            let mut receive = receiver.accept_uni().await.unwrap();
+            receive.closed().await.unwrap();
+        }
+
+        sibling.write_all(b"after").await.unwrap();
+        sibling.finish().unwrap();
+        let mut tail = Vec::new();
+        while let Some(chunk) = live.read_chunk(5).await.unwrap() {
+            tail.extend_from_slice(&chunk);
+        }
+        assert_eq!(tail, b"after");
+    })
+    .await
+    .expect("a sibling stream must progress after finished streams are discarded");
 }
 
 #[compio::test]

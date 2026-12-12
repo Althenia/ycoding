@@ -91,23 +91,13 @@ impl Native {
             .unwrap_or(value))
     }
     pub async fn stream(&self, id: &str, history: bool) -> Result<Subscription, Fault> {
-        let (op, scope, body) = if history {
-            (
-                "session.log",
-                Scope::Session(id.into()),
-                json!({"params":{"sessionID":id},"query":{"follow":false}}),
-            )
-        } else {
-            (
-                "event.subscribe",
-                Scope::Global,
-                json!({"scope":{"session":id}}),
-            )
-        };
-        compio::time::timeout(
-            Duration::from_secs(30),
-            self.client().await?.subscribe(op, scope, domain(&body)?),
-        )
+        let client = self.client().await?;
+        compio::time::timeout(Duration::from_secs(30), async {
+            if history {
+                return client.subscribe_session_log(id).await;
+            }
+            client.subscribe_session(id).await
+        })
         .await
         .map_err(|_| Fault::internal("Runtime event subscription timed out"))?
         .map_err(fault)

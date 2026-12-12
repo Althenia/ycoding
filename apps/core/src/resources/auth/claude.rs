@@ -1,4 +1,4 @@
-use super::{Client, Error, Status, base64, now, oauth_secret, random_bytes};
+use super::{Client, Error, Status, base64, now, oauth_secret};
 use crate::{exec::TaskHandle, resources::credential};
 use futures_util::FutureExt;
 use icu_normalizer::ComposingNormalizer;
@@ -6,7 +6,7 @@ use ring::digest;
 use see::sync as watch;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     future::Future,
     path::{Path, PathBuf},
@@ -143,19 +143,40 @@ pub fn keychain_service(directory: &Path) -> Result<String, Error> {
 }
 
 fn valid_source(source: &str) -> bool {
-    source.len() == 36
-        && source.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                return byte == b'-';
-            }
-            if index == 14 {
-                return matches!(byte, b'1'..=b'8');
-            }
-            if index == 19 {
-                return matches!(byte.to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b');
-            }
-            byte.is_ascii_hexdigit()
-        })
+    let bytes = source.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
+fn slug(label: &str) -> String {
+    let mut name = String::new();
+    for value in label.chars() {
+        if value.is_ascii_alphanumeric() {
+            name.push(value.to_ascii_lowercase());
+        } else if !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    name.truncate(48);
+    name.trim_end_matches('-').to_owned()
+}
+
+/// Directory name of the managed profile that signs in under `label`.
+///
+/// The name is the label's lowercase slug, so the folder identifies its profile on
+/// disk. A name that another credential already uses gets the next free `-N` suffix;
+/// a label without any ASCII letters or digits falls back to `claude`.
+pub fn profile_name(label: Option<&str>, taken: &[String]) -> String {
+    let base = Some(slug(label.unwrap_or_default()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "claude".into());
+    std::iter::once(base.clone())
+        .chain((2..).map(|index| format!("{base}-{index}")))
+        .find(|name| !taken.contains(name))
+        .expect("an unbounded suffix sequence has a free name")
 }
 
 pub fn credential_source(value: &ycoding_schema::credential::Value) -> Option<&str> {
@@ -180,6 +201,7 @@ type KeychainFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Sen
 pub trait Keychain: Send + Sync {
     fn read<'a>(&'a self, service: &'a str) -> KeychainFuture<'a, Option<String>>;
     fn write<'a>(&'a self, service: &'a str, raw: &'a str) -> KeychainFuture<'a, bool>;
+    fn delete<'a>(&'a self, service: &'a str) -> KeychainFuture<'a, bool>;
 }
 pub struct SystemKeychain;
 impl Keychain for SystemKeychain {
@@ -212,6 +234,13 @@ impl Keychain for SystemKeychain {
             };
             let input = keychain_update(service, account, raw);
             Ok(security(&["-i"], Some(input.as_bytes()))
+                .await
+                .is_ok_and(|output| output.status.success()))
+        })
+    }
+    fn delete<'a>(&'a self, service: &'a str) -> KeychainFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(security(&["delete-generic-password", "-s", service], None)
                 .await
                 .is_ok_and(|output| output.status.success()))
         })
@@ -279,6 +308,7 @@ async fn security(args: &[&str], input: Option<&[u8]>) -> Result<std::process::O
 pub struct Source {
     root: PathBuf,
     keychain: Option<Arc<dyn Keychain>>,
+    discarding: Arc<Mutex<BTreeSet<String>>>,
 }
 impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -290,7 +320,11 @@ impl Source {
         if !root.is_absolute() {
             return Err(Error::Rejected);
         }
-        Ok(Self { root, keychain })
+        Ok(Self {
+            root,
+            keychain,
+            discarding: Arc::default(),
+        })
     }
     pub fn system(root: PathBuf) -> Result<Self, Error> {
         Self::new(
@@ -338,6 +372,25 @@ impl Source {
             .map_err(|_| Error::ClaudeCliMissing)?;
         let receipt = cli::probe(&executable, &directory).await?;
         Ok((directory, executable, receipt))
+    }
+
+    /// Delete a managed profile: its keychain item (best effort) and its directory.
+    pub async fn discard(&self, source: &str) -> Result<(), Error> {
+        let root = match crate::exec::fs::canonicalize(&self.root).await {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(Error::Rejected),
+        };
+        let directory = profile_directory(&root, source)?;
+        if let Some(keychain) = &self.keychain {
+            let _ = keychain.delete(&keychain_service(&directory)?).await;
+        }
+        if entry(&directory, true).await? {
+            crate::exec::fs::remove_dir_all(&directory)
+                .await
+                .map_err(|_| Error::Rejected)?;
+        }
+        Ok(())
     }
 
     async fn raw(&self, source: &str) -> Result<Option<String>, Error> {
@@ -919,9 +972,35 @@ pub fn managed_secret(source: &str) -> Result<Secret, Error> {
     )
 }
 
+/// A profile directory this enrollment created; discarded unless the login completes.
+struct NewProfile {
+    source: Source,
+    name: String,
+    created: bool,
+}
+impl Drop for NewProfile {
+    fn drop(&mut self) {
+        if self.created {
+            let source = self.source.clone();
+            let name = std::mem::take(&mut self.name);
+            if let Ok(mut discarding) = source.discarding.lock() {
+                discarding.insert(name.clone());
+            }
+            crate::exec::spawn(async move {
+                let _ = source.discard(&name).await;
+                if let Ok(mut discarding) = source.discarding.lock() {
+                    discarding.remove(&name);
+                }
+            })
+            .detach();
+        }
+    }
+}
+
 pub struct Enrollment {
     pub source: String,
     pub url: String,
+    profile: NewProfile,
     submission: Submission,
     receiver: watch::Receiver<Option<Result<CliProfilePreflight, Error>>>,
     task: Option<TaskHandle<()>>,
@@ -978,26 +1057,11 @@ impl fmt::Debug for Enrollment {
 impl Enrollment {
     pub async fn start(
         source: Source,
+        name: &str,
         command: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<Self, Error> {
-        let mut bytes = random_bytes(16)?;
-        bytes[6] = bytes[6] & 15 | 64;
-        bytes[8] = bytes[8] & 63 | 128;
-        let id = bytes
-            .iter()
-            .enumerate()
-            .map(|(index, byte)| {
-                format!(
-                    "{}{byte:02x}",
-                    if matches!(index, 4 | 6 | 8 | 10) {
-                        "-"
-                    } else {
-                        ""
-                    }
-                )
-            })
-            .collect::<String>();
+        let id = name.to_owned();
         let program = executable_on_path(command.first().map_or("claude", String::as_str), env)
             .ok_or(Error::ClaudeCliMissing)?;
         let prefix = command.iter().skip(1).cloned().collect::<Vec<_>>();
@@ -1008,9 +1072,32 @@ impl Enrollment {
             .await
             .map_err(|_| Error::Rejected)?;
         let directory = profile_directory(&root, &id)?;
-        crate::exec::fs::create_dir(&directory)
-            .await
-            .map_err(|_| Error::Rejected)?;
+        for _ in 0..250 {
+            if !source
+                .discarding
+                .lock()
+                .map_err(|_| Error::Closed)?
+                .contains(&id)
+            {
+                break;
+            }
+            crate::exec::sleep(Duration::from_millis(20)).await;
+        }
+        let created = match crate::exec::fs::create_dir(&directory).await {
+            Ok(()) => true,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && entry(&directory, true).await? =>
+            {
+                false
+            }
+            Err(_) => return Err(Error::Rejected),
+        };
+        let profile = NewProfile {
+            source: source.clone(),
+            name: id.clone(),
+            created,
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1117,6 +1204,7 @@ impl Enrollment {
         let mut attempt = Self {
             source: id,
             url: String::new(),
+            profile,
             submission,
             receiver,
             task: Some(task),
@@ -1157,6 +1245,7 @@ impl Enrollment {
                     task.await.map_err(|_| Error::Rejected)?;
                 }
                 self.status = if result.is_ok() {
+                    self.profile.created = false;
                     Status::Complete
                 } else {
                     Status::Failed
@@ -1171,6 +1260,7 @@ impl Enrollment {
                     task.await.map_err(|_| Error::Rejected)?;
                 }
                 self.status = if result.is_ok() {
+                    self.profile.created = false;
                     Status::Complete
                 } else {
                     Status::Failed
@@ -1286,6 +1376,21 @@ fn authorization_url(text: &str) -> Option<String> {
 }
 
 impl Store {
+    pub fn managed(&self) -> super::integration::Managed {
+        let source = self.0.source.clone();
+        super::integration::Managed {
+            source: Arc::new(|secret| {
+                let value = secret.domain().ok()?;
+                credential_source(&value).map(str::to_owned)
+            }),
+            discard: Arc::new(move |name| {
+                let source = source.clone();
+                Box::pin(async move {
+                    let _ = source.discard(&name).await;
+                })
+            }),
+        }
+    }
     pub fn implementation(
         &self,
         command: Vec<String>,
@@ -1301,12 +1406,16 @@ impl Store {
                 prompts: None,
                 remote: Some(true),
             },
-            authorize: Arc::new(move |_| {
+            authorize: Arc::new(move |_, profile| {
                 let source = source.clone();
                 let command = command.clone();
                 let env = env.clone();
                 Box::pin(async move {
-                    let mut attempt = Enrollment::start(source, &command, &env).await?;
+                    let name = profile_name(
+                        profile.label.as_ref().and_then(|label| label.as_str()),
+                        &profile.taken,
+                    );
+                    let mut attempt = Enrollment::start(source, &name, &command, &env).await?;
                     let submit = attempt.submission();
                     let url = attempt.url.clone();
                     let instructions = attempt.instructions().into();

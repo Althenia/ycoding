@@ -232,7 +232,7 @@ describe("watermark confirmation", () => {
       await test.runUntil(() => test.count("session.snapshot") === 2)
       log = "unsupported"
       await test.store.selectSession("ses_b")
-      await test.runUntil(() => test.count("session.log.read") === 2)
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log.read" && request.sessionID === "ses_b" && request.input?.execution === true))
       await test.flush()
       expect(test.count("session.snapshot")).toBe(3)
     } finally { await test.stop() }
@@ -247,7 +247,7 @@ describe("watermark confirmation", () => {
     try {
       await test.connect()
       await test.store.selectSession("ses_a")
-      await test.runUntil(() => test.count("session.log.read") === 1)
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log.read" && request.input?.execution === true))
       await test.flush()
       expect(test.count("session.snapshot")).toBe(1)
     } finally { await test.stop() }

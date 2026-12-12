@@ -128,6 +128,7 @@ pub fn catalog_with_repository(
         ("prediction", "Prediction"),
         ("prompt", "Prompt"),
         ("decision", "Decision"),
+        ("auto", "Auto"),
         ("summary", "Summary"),
     ] {
         let mut agent = empty(id.into());

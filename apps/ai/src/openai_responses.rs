@@ -1497,19 +1497,23 @@ impl Parser {
             }
             "response.refusal.done" => self.refused = true,
             "response.completed" | "response.incomplete" => {
-                let response = get(event, "response");
-                let output = response
-                    .and_then(|value| get(value, "output"))
-                    .and_then(json::array)
-                    .unwrap_or(&[]);
+                let Some(response @ JsonValue::Object(_)) = get(event, "response") else {
+                    return Err(Error::output(
+                        "OpenAI Responses terminal event requires a response object",
+                    ));
+                };
+                let output = get(response, "output").map_or(Ok(&[][..]), |value| {
+                    json::array(value).ok_or_else(|| {
+                        Error::output("OpenAI Responses terminal output is not an array")
+                    })
+                })?;
                 let refused = self.refused || output.iter().any(message_refusal);
-                let reason = response
-                    .and_then(|value| get(value, "incomplete_details"))
+                let reason = get(response, "incomplete_details")
                     .and_then(|value| get(value, "reason"))
                     .and_then(json::text);
                 let completed = kind == "response.completed"
                     && reason.is_none()
-                    && response.is_none_or(|value| allowed(value, "status", &["completed"]));
+                    && allowed(response, "status", &["completed"]);
                 let allow_calls = completed && !refused;
                 let mut tool_items = std::mem::take(&mut self.tool_items);
                 for item in output {
@@ -1544,11 +1548,9 @@ impl Parser {
                     .or(self.usage.as_ref())
                     .map(|value| openai_shared::usage(value, false, self.reasoning_observed, None));
                 let mut extra = json::empty();
-                if let Some(response) = response {
-                    for (key, wire) in [("id", "responseId"), ("service_tier", "serviceTier")] {
-                        if let Some(value) = get(response, key) {
-                            json::set(&mut extra, wire, value.clone());
-                        }
+                for (key, wire) in [("id", "responseId"), ("service_tier", "serviceTier")] {
+                    if let Some(value) = get(response, key) {
+                        json::set(&mut extra, wire, value.clone());
                     }
                 }
                 if self.remote {
@@ -1559,10 +1561,10 @@ impl Parser {
                     );
                 }
                 let metadata = if self.remote
-                    || response.is_some_and(|value| {
-                        string(value, "id").is_some_and(|value| !value.is_empty())
-                            || string(value, "service_tier").is_some_and(|value| !value.is_empty())
-                    }) {
+                    || ["id", "service_tier"]
+                        .iter()
+                        .any(|key| string(response, key).is_some_and(|value| !value.is_empty()))
+                {
                     metadata(extra)
                 } else {
                     None

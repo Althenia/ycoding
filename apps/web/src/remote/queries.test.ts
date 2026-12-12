@@ -67,7 +67,7 @@ describe("descendant reads", () => {
     const snapshot = { session: { id: "ses_child" }, messages: [], watermark: { aggregateID: "ses_child", seq: 4 }, sourceEpoch: "epoch_child" }
     const h = incidents(() => ({ status: "ok", value: { data: snapshot } }))
     expect(await h.client.fetchQuery(h.queries.childSnapshot(scope, true, "ses_child", 1))).toMatchObject({ sessionID: "ses_child", watermark: 4, sourceEpoch: "epoch_child", messages: [] })
-    expect(h.calls).toEqual([{ operation: "session.snapshot", scope, request: { sessionID: "ses_child", input: { limit: 40 } } }])
+    expect(h.calls).toEqual([{ operation: "session.snapshot", scope, request: { sessionID: "ses_child", input: { limit: 40 }, hydrateLive: false, signal: expect.any(AbortSignal) } }])
     h.client.clear()
     for (const value of [snapshot, { data: { ...snapshot, session: { id: "ses_other" } } }, { data: { ...snapshot, watermark: { aggregateID: "ses_other", seq: 4 } } }]) {
       const invalid = incidents(() => ({ status: "ok", value }))

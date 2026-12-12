@@ -191,7 +191,7 @@ fn registration_conflicts_retry_with_the_canonical_bounded_backoff() {
 fn the_exec_server_identity_is_the_canonical_cli_user_agent() {
     let agent = user_agent();
     assert!(
-        agent.starts_with("codex_cli_rs/0.165.0-alpha.1.2 ("),
+        agent.starts_with("codex_cli_rs/0.176.0-alpha.10 ("),
         "{agent}"
     );
     assert!(agent.ends_with(") unknown"), "{agent}");
@@ -205,11 +205,11 @@ fn the_exec_server_identity_is_the_canonical_cli_user_agent() {
 fn the_exec_server_identity_is_composed_like_the_canonical_template() {
     assert_eq!(
         format_user_agent("Windows 10.0.22631", "x86_64"),
-        "codex_cli_rs/0.165.0-alpha.1.2 (Windows 10.0.22631; x86_64) unknown"
+        "codex_cli_rs/0.176.0-alpha.10 (Windows 10.0.22631; x86_64) unknown"
     );
     assert_eq!(
         format_user_agent("Linux 6.8.0", "aarch64"),
-        "codex_cli_rs/0.165.0-alpha.1.2 (Linux 6.8.0; aarch64) unknown"
+        "codex_cli_rs/0.176.0-alpha.10 (Linux 6.8.0; aarch64) unknown"
     );
 }
 

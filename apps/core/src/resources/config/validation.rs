@@ -495,6 +495,7 @@ const ROOT: Shape = Shape::Object(&[
         "efficiency",
         Shape::Object(&[
             optional("title", Shape::Enum(&["local", "model", "off"])),
+            optional("prediction", Shape::Enum(&["auto", "manual", "off"])),
             optional(
                 "helper_models",
                 Shape::Object(&[

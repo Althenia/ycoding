@@ -56,6 +56,10 @@ impl Ledger {
         self.next
     }
 
+    pub(super) fn consumed_through(&self) -> u64 {
+        self.consumed
+    }
+
     pub fn outstanding_count(&self) -> usize {
         self.handed.len()
     }

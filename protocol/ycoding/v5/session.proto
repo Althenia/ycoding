@@ -5695,6 +5695,12 @@ message SessionProjection {
   required EventLog_Synced watermark = 4;
   optional Session_GenerationSpeedHistory generationSpeed = 5;
   optional LosslessString before = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 utf16_max: 256 }];
+  optional SessionProjection_prediction prediction = 7;
+}
+
+message SessionProjection_prediction {
+  required LosslessString sourceMessageID = 1;
+  required LosslessString text = 2;
 }
 
 message SessionProjection_messages {

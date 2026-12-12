@@ -19,17 +19,23 @@ sources:
   resource: repo:///specs/instruction-sync-proposal.md
 - id: arch-doc
   resource: repo:///docs/architecture.md
+- id: runtime-picker
+  resource: repo:///docs/runtime.md#pin-and-unpin
 - id: harness-doc
   resource: repo:///docs/harness.md
+- id: runtime-remote
+  resource: repo:///docs/runtime.md#remote-relay-agent
 generated:
   by: agent:ycoding
-  at: '2026-12-10T08:07:45Z'
+  at: '2026-12-11T02:52:36Z'
 verified: []
 ---
 
 ## Operations
 
 A YCoding client sends `session.prompt` with text, attachments and a delivery of `steer` or `queue`.[^arch-doc] Every YCoding operation other than the runtime's eight HTTP routes is a v5 operation whose descriptor lists the peer roles that may call it.[^arch-doc]
+
+`session.get` reads the prepared Session index without a Location boot. Unavailable service is distinct from Session absence or invalid input, and availability reads have a handler deadline independent of worker liveness.[^spec-session]
 
 ## Admission, Promotion and Consumption
 
@@ -45,7 +51,7 @@ YCoding event routing has two scopes, `Global` and one Session, and `event.subsc
 
 ## Snapshots and Logs
 
-A YCoding `session.snapshot` defaults to up to 100 projected messages and caps at 200. The runtime can shrink the page or substitute an omission notice for an oversized row while preserving paging, the durable watermark, and the runtime's `sourceEpoch`.[^spec-session][^arch-doc] YCoding `session.log` reads durable events from the store in pages of 64 locally and 128 through the connector, ends after a `log.synced` record that carries the watermark unless `follow` is set, and the core read ceiling is 512 events per page.[^arch-doc] The YCoding runtime omits `session.profile.bound`, `session.tool.progress`, `session.guardrail.approved`, `session.permission.approved`, `session.question.settled`, `session.usage.recorded`, `session.provider.request.recorded`, `session.harness.before`, `session.harness.after` and the legacy v1 compaction records from `session.log`; current automatic compaction admission carries the input pressure and safe input budget.[^spec-session][^arch-doc] YCoding allocates event sequences without gaps, and pruning can later delete stored events.[^arch-doc]
+A YCoding `session.snapshot` defaults to up to 100 projected messages and caps at 200. The runtime can shrink the already-read page, moving the cursor to the oldest retained row, or substitute an omission notice for an oversized row. Both preserve the durable watermark and the runtime's `sourceEpoch`.[^spec-session][^arch-doc] YCoding `session.log` reads durable events from the store in pages of 64 locally and 128 through the connector, ends after a `log.synced` record that carries the watermark unless `follow` is set, and the core read ceiling is 512 events per page.[^arch-doc] The YCoding runtime omits `session.profile.bound`, `session.tool.progress`, `session.guardrail.approved`, `session.permission.approved`, `session.question.settled`, `session.usage.recorded`, `session.provider.request.recorded`, `session.harness.before`, `session.harness.after` and the legacy v1 compaction records from `session.log`; current automatic compaction admission carries the input pressure and safe input budget.[^spec-session][^arch-doc] YCoding allocates event sequences without gaps, and pruning can later delete stored events.[^arch-doc]
 
 `session.log.read` returns only the selected Recall, lifecycle, or execution rows in sequence order, with an exclusive continuation cursor and a watermark from the same snapshot. In tracks mode, a reliable event too large for one frame is transferred as bounded pieces of its complete record; clients reassemble it before exposing the event.[^spec-session][^arch-doc]
 
@@ -53,6 +59,12 @@ A YCoding `session.snapshot` defaults to up to 100 projected messages and caps a
 
 A YCoding gap is a feed overflow, a runtime-reported delivery gap or changed source, a lost connection, or, in the Web client, a durable sequence above the watermark plus one, and after a gap the client opens a new subscription and reads a fresh snapshot because `event.subscribe` never replays missed items.[^arch-doc]
 A YCoding client applies a snapshot and then only the durable events whose sequence is above its watermark, and sequence numbers can skip legitimately after a fork or retention pruning.[^arch-doc]
+
+The TUI and Desktop wait for selected-Session coverage before recovery reads. Web recovery accepts only a head snapshot fenced to the current connection, selection, and live subscription; inventory signals trigger coalesced watermark probes, not automatic head reloads.[^arch-doc]
+
+The terminal Session picker coalesces pending ancestor reads in one refresh and retains the last confirmed rows for any activity group that cannot be confirmed.[^runtime-picker]
+
+The Web client keeps confirmed workspace and Session rows when an inventory read fails; an inventory service failure does not mark the connected machine offline.[^runtime-remote]
 
 ## Review Box
 
@@ -75,7 +87,9 @@ YCoding stores each instruction hash body once in the machine-local `instruction
 - [Cue and Recall](./cue-recall.md)
 
 [^arch-doc]: repo:///docs/architecture.md
-[^harness-doc]: repo:///docs/harness.md
 [^spec-session]: repo:///specs/session.md
+[^harness-doc]: repo:///docs/harness.md
+[^runtime-picker]: repo:///docs/runtime.md#pin-and-unpin
+[^runtime-remote]: repo:///docs/runtime.md#remote-relay-agent
 [^spec-restart]: repo:///specs/session-restart-continuation.md
 [^spec-instructions]: repo:///specs/instruction-sync-proposal.md

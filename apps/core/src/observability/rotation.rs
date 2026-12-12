@@ -5,7 +5,8 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -40,6 +41,7 @@ pub(super) struct RotatingFile {
     bytes: u64,
     date: NaiveDate,
     policy: Rotation,
+    closing: Arc<OnceLock<Instant>>,
 }
 
 struct Held<'a>(&'a File);
@@ -53,6 +55,34 @@ impl<'a> Held<'a> {
     fn exclusive(lock: &'a File) -> io::Result<Self> {
         lock.lock()?;
         Ok(Self(lock))
+    }
+
+    fn interruptible(
+        lock: &'a File,
+        closing: &OnceLock<Instant>,
+        exclusive: bool,
+    ) -> io::Result<Self> {
+        loop {
+            let attempt = if exclusive {
+                lock.try_lock()
+            } else {
+                lock.try_lock_shared()
+            };
+            match attempt {
+                Ok(()) => return Ok(Self(lock)),
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+                Err(fs::TryLockError::WouldBlock)
+                    if closing
+                        .get()
+                        .is_some_and(|deadline| Instant::now() >= *deadline) =>
+                {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+            }
+        }
     }
 }
 
@@ -197,6 +227,7 @@ impl RotatingFile {
             bytes,
             date: active_date,
             policy,
+            closing: Arc::default(),
         };
         this.recover()?;
         this.prune(now)?;
@@ -206,10 +237,14 @@ impl RotatingFile {
         Ok(this)
     }
 
+    pub(super) fn closing(&self) -> Arc<OnceLock<Instant>> {
+        self.closing.clone()
+    }
+
     pub(super) fn write_record(&mut self, record: &[u8], now: SystemTime) -> io::Result<()> {
         let record_date = date(now);
         loop {
-            let held = Held::shared(&self.lock)?;
+            let held = Held::interruptible(&self.lock, &self.closing, false)?;
             let generation = read_generation(&self.lock)?;
             if generation != self.generation || !self.is_current()? {
                 (self.file, self.bytes, self.date) = reopen(&self.path, now)?;
@@ -301,7 +336,7 @@ impl RotatingFile {
     }
 
     fn rotate(&mut self, now: SystemTime) -> io::Result<()> {
-        let held = Held::exclusive(&self.lock)?;
+        let held = Held::interruptible(&self.lock, &self.closing, true)?;
         let generation = read_generation(&self.lock)?;
         if generation != self.generation || !self.is_current()? {
             (self.file, self.bytes, self.date) = reopen(&self.path, now)?;

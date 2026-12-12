@@ -96,6 +96,10 @@ impl Error {
         matches!(self, Self::ResyncRequired(reason) if *reason == SOURCE_CHANGED)
     }
 
+    pub fn service_unavailable(&self) -> bool {
+        matches!(self, Self::Server { type_name, payload } if unavailable(type_name, payload))
+    }
+
     pub fn track_terminal(&self) -> bool {
         matches!(
             self,
@@ -107,8 +111,17 @@ impl Error {
                         | TRACK_NOT_SUPPORTED
                         | TRACK_REJECTED
                 )
-        )
+        ) || matches!(self, Self::Server { type_name, .. }
+            if !self.service_unavailable() &&
+            matches!(type_name.as_str(), "ycoding.v5.UnauthorizedError"
+                | "ycoding.v5.SessionNotFoundError" | "ycoding.v5.InvalidRequestError"))
     }
+}
+
+fn unavailable(type_name: &str, payload: &Domain) -> bool {
+    type_name == "ycoding.v5.ServiceUnavailableError"
+        || (type_name == "ycoding.v5.InvalidRequestError"
+            && matches!(wire::field(payload, "kind"), Some(Domain::Text(units)) if units.iter().copied().eq("unavailable".encode_utf16())))
 }
 
 fn format_server_error(type_name: &str, payload: &Domain) -> String {
@@ -119,6 +132,9 @@ fn format_server_error(type_name: &str, payload: &Domain) -> String {
         })
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty());
+    if unavailable(type_name, payload) {
+        return message.unwrap_or_else(|| "The runtime service is temporarily unavailable".into());
+    }
     match message {
         Some(message) => format!("The runtime rejected the operation with {type_name}: {message}"),
         None => format!("The runtime rejected the operation with {type_name}"),
@@ -314,7 +330,7 @@ impl Client {
                 .owner
                 .subscribe_track(
                     format!("session/{session_id}/live"),
-                    driver::TrackKind::Session,
+                    driver::TrackKind::Session(session_id),
                 )
                 .await?;
             return Ok(Subscription {

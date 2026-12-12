@@ -1149,17 +1149,13 @@ async fn workspace_sidecar_attaches_read_only_git_status_and_breaker_caps_escala
     );
     std::fs::write(repo.join("sidecar_probe.txt"), "hello").unwrap();
 
-    let world = World::new(
-        vec![
-            grade_reply(0.95, 0.05),
-            grade_reply(0.2, 0.8),
-            grade_reply(0.2, 0.8),
-            grade_reply(0.2, 0.8),
-        ],
-        None,
-        false,
-    )
-    .await;
+    const MAX_CONSECUTIVE_ESCALATIONS: usize = 8;
+    let mut replies = Vec::with_capacity(1 + MAX_CONSECUTIVE_ESCALATIONS);
+    replies.push(grade_reply(0.95, 0.05));
+    for _ in 0..MAX_CONSECUTIVE_ESCALATIONS {
+        replies.push(grade_reply(0.2, 0.8));
+    }
+    let world = World::new(replies, None, false).await;
     let session = world.session("ses_sidecar", repo.to_str().unwrap(), "reasoner");
 
     let outcome = world
@@ -1195,7 +1191,7 @@ async fn workspace_sidecar_attaches_read_only_git_status_and_breaker_caps_escala
     assert!(sent.contains("Workspace sidecar"), "{sent}");
     assert!(sent.contains("sidecar_probe.txt"), "{sent}");
 
-    for idx in 1..=4 {
+    for idx in 1..=(MAX_CONSECUTIVE_ESCALATIONS + 1) {
         let id = format!("per_brk_{idx}");
         let permissions = world.permissions.clone();
         let req = permission::Request {
@@ -1234,8 +1230,8 @@ async fn workspace_sidecar_attaches_read_only_git_status_and_breaker_caps_escala
     }
     assert_eq!(
         world.calls(),
-        4,
-        "4th consecutive escalation must trip circuit breaker with 0 additional model calls"
+        1 + MAX_CONSECUTIVE_ESCALATIONS,
+        "9th consecutive escalation must trip circuit breaker with 0 additional model calls"
     );
 
     std::fs::remove_dir_all(&repo).unwrap();

@@ -94,7 +94,8 @@ pub async fn daybreak_set(
     }
     let info = core
         .sessions
-        .get(&id)
+        .get_async(&id)
+        .await
         .map_err(|error| failure(error, &id))?
         .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
     Ok(v5::SessionDaybreakSetResult {
@@ -302,10 +303,12 @@ pub async fn instruction_entry_list(
 ) -> Result<v5::SessionInstructionsEntryListResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id)?;
-    let entries = core
-        .sessions
-        .instruction_entries(&id)
+    require_session(&core.sessions, &id).await?;
+    let sessions = core.sessions.clone();
+    let lookup = id.clone();
+    let entries = ycoding_core::exec::spawn_blocking(move || sessions.instruction_entries(&lookup))
+        .await
+        .map_err(|_| Failure::Unavailable("Session instruction entries unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session instruction entries unavailable".into()))?;
     Ok(v5::SessionInstructionsEntryListResult {
         data: v5::SessionInstructionsEntryListResultData {
@@ -331,7 +334,7 @@ pub async fn instruction_entry_put(
 ) -> Result<v5::SessionInstructionsEntryPutResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id)?;
+    require_session(&core.sessions, &id).await?;
     let key =
         instruction_entry::Key::decode(&JsonValue::String(convert::domain(&request.params.key)?))
             .map_err(|_| Failure::Invalid("invalid instruction entry key".into()))?;
@@ -365,7 +368,7 @@ pub async fn instruction_entry_remove(
 ) -> Result<v5::SessionInstructionsEntryRemoveResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id)?;
+    require_session(&core.sessions, &id).await?;
     let key =
         instruction_entry::Key::decode(&JsonValue::String(convert::domain(&request.params.key)?))
             .map_err(|_| Failure::Invalid("invalid instruction entry key".into()))?;
@@ -396,8 +399,8 @@ pub async fn background(
     Ok(v5::SessionBackgroundResult { data: v5::Empty {} })
 }
 
-fn require_session(sessions: &SessionStore, id: &session::Id) -> Result<(), Failure> {
-    match sessions.get(id) {
+async fn require_session(sessions: &SessionStore, id: &session::Id) -> Result<(), Failure> {
+    match sessions.get_async(id).await {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(Failure::SessionNotFound(convert::readable(
             id.as_lossless(),

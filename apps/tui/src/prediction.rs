@@ -8,15 +8,31 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn apply_snapshot(&mut self, session: String, prediction: Option<(String, String)>) {
+        match prediction {
+            Some((source, text)) if !text.is_empty() => self.ingest(session, source, &text),
+            _ => self.clear(),
+        }
+    }
+
     pub(crate) fn ingest(&mut self, session: String, source: String, text: &str) {
-        if self.dismissed.get(&session) != Some(&source) && valid(text) {
+        if text.is_empty() {
+            self.clear();
+            return;
+        }
+        if self.dismissed.get(&session) != Some(&source) {
             self.current = Some((session, source, text.to_owned()));
         }
     }
 
-    pub(crate) fn offer(&self, session: &str, source: &str) -> Option<&str> {
-        let (owner, message, text) = self.current.as_ref()?;
-        (owner == session && message == source).then_some(text)
+    pub(crate) fn offer(&self, session: &str) -> Option<&str> {
+        let (owner, _, text) = self.current.as_ref()?;
+        (owner == session).then_some(text)
+    }
+
+    pub(crate) fn source(&self, session: &str) -> Option<&str> {
+        let (owner, source, _) = self.current.as_ref()?;
+        (owner == session).then_some(source)
     }
 
     pub(crate) fn dismiss(&mut self, session: String, source: String) {
@@ -32,23 +48,6 @@ impl State {
     pub(crate) fn clear(&mut self) {
         self.current = None;
     }
-}
-
-fn valid(text: &str) -> bool {
-    if text.encode_utf16().count() > 400
-        || text.chars().any(|ch| {
-            ch.is_control()
-                || matches!(ch, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-    {
-        return false;
-    }
-    let words = icu_segmenter::WordSegmenter::new_auto(Default::default())
-        .segment_str(text)
-        .iter_with_word_type()
-        .filter(|(_, kind)| kind.is_word_like())
-        .count();
-    (2..=40).contains(&words)
 }
 
 pub(crate) fn lines(text: &str, shortcut: &str, width: usize, rows: usize) -> Vec<String> {

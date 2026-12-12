@@ -9,8 +9,10 @@ use compio::{
 use compio_ws::tungstenite::{client::IntoClientRequest, http::HeaderValue};
 use std::{path::Path, process::Stdio, time::Duration};
 use ycoding_moq::{
-    AGENT_PATH, CONTROL_TRACK, MAX_PRIORITY, RESET_DELIVERY_TIMEOUT,
+    AGENT_PATH, CONTROL_TRACK, Incoming, MAX_PRIORITY, PublishDoneCode, PublishDoneStatus,
+    RESET_DELIVERY_TIMEOUT, TrackEvent,
     compio_qmux::{QmuxRecvStream, QmuxSendStream, QmuxSession, accept_qmux, dial_qmux},
+    dial_websocket,
     transport::{TransportError, TransportRecvStream, TransportSendStream, TransportSession},
 };
 
@@ -521,6 +523,77 @@ async fn responder_tracks_handshake(session: &QmuxSession) -> TracksPeer {
         base_recv,
         base_extensions,
     }
+}
+
+#[compio::test]
+async fn track_ended_waits_for_a_delayed_durable_subgroup_without_blocking_control() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let request = format!("ws://{}{AGENT_PATH}", listener.local_addr().unwrap())
+        .into_client_request()
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        let (carrier, server) = futures_util::future::join(dial_websocket(request, 1024), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let session = accept_qmux(socket).await.unwrap();
+            let peer = responder_tracks_handshake(&session).await;
+            (session, peer)
+        })
+        .await;
+        let mut carrier = carrier.unwrap();
+        let (session, mut peer) = server;
+        let mut track = carrier.subscribe_track("session/synthetic/live").unwrap();
+        let (kind, body) = peer.ctrl_recv.message().await.unwrap();
+        assert_eq!(kind, SUBSCRIBE);
+        let id = Body(body).varint();
+        write_all(&mut peer.ctrl_send, encode_subscribe_ok(id, 1))
+            .await
+            .unwrap();
+        track.take_accepted().unwrap().await.unwrap();
+
+        let mut done = BytesMut::new();
+        put_varint(&mut done, id);
+        put_varint(&mut done, PublishDoneCode::TrackEnded.as_u64());
+        put_varint(&mut done, 1);
+        put_sized(&mut done, b"complete");
+        write_all(&mut peer.ctrl_send, encode_message(0x0b, done))
+            .await
+            .unwrap();
+        write_all(&mut peer.base_send, encode_object(b"control"))
+            .await
+            .unwrap();
+        assert!(matches!(carrier.recv().await, Incoming::Frame(bytes) if bytes == b"control"[..]));
+        assert!(
+            timeout(Duration::from_millis(500), track.recv())
+                .await
+                .is_err(),
+            "completion cannot overtake its advertised durable stream"
+        );
+
+        let mut durable = session.open_uni().await.unwrap();
+        write_all(&mut durable, encode_subgroup_header(1, 0, 1))
+            .await
+            .unwrap();
+        write_all(&mut durable, encode_object(b"last"))
+            .await
+            .unwrap();
+        durable.finish().unwrap();
+        assert_eq!(
+            track.recv().await,
+            Some(TrackEvent::Frame {
+                subgroup: 0,
+                payload: Bytes::from_static(b"last"),
+            })
+        );
+        assert_eq!(
+            track.recv().await,
+            Some(TrackEvent::Done {
+                code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
+                reason: "complete".into(),
+            })
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[compio::test]

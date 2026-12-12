@@ -108,11 +108,11 @@ test("records sent timeout once and a rejected preflight with no wire time", asy
     const id = socket.dispatches[0]!.requestID
     expect(socket.requests()).toEqual([expect.objectContaining({ operation: "session.snapshot", sessionID: "ses_a" })])
     f.advance(35)
-    expect((await outcome).status).toBe("unknown")
+    expect((await outcome).status).toBe("failed")
     expect(socket.cancelled.has(id)).toBe(true)
     expect(timings).toEqual([{
       operation: "session.snapshot",
-      outcome: "unknown",
+      outcome: "failed",
       queueMs: 0,
       settlementMs: 35,
       totalMs: 35,
@@ -490,6 +490,137 @@ test("session/<id>/live delivers durable subgroup 0 and delta subgroup >= 1, sur
   }
 })
 
+test("reliable subgroup reset withdraws only the failed live track", async () => {
+  const lost: string[] = []
+  const f = transportFixture({ mode: "tracks", handlers: { onSubscriptionLost: (id) => lost.push(id) },
+    handler(request, dispatch, peer) {
+      if (request.operation === "session.snapshot" && request.sessionID) peer.result(dispatch, fixtureSnapshot(request.sessionID))
+    },
+  })
+  try {
+    for (const sessionID of ["ses_a", "ses_b"]) {
+      expect((await f.transport.request("event.subscribe", { sessionID })).status).toBe("ok")
+      expect((await f.transport.request("session.snapshot", { sessionID })).status).toBe("ok")
+    }
+    const socket = f.sockets[0]!
+    const first = socket.trackRequestID("ses_a")!
+    const update = (sessionID: string) => ({ id: `evt_${sessionID}`, type: "session.status", created: 1, sourceEpoch: fixtureSourceEpoch,
+      data: { sessionID, status: { type: "busy" } } })
+    socket.events("ses_a", [update("ses_a")], { subgroup: 0 })
+    socket.resetSubgroup(first, 0)
+    socket.events("ses_b", [update("ses_b")], { subgroup: 0 })
+    f.advance(50)
+    expect(lost).toEqual(["ses_a"])
+    expect(socket.trackEvents).toContainEqual({ type: "unsubscribe", requestID: first, track: "session/ses_a/live" })
+    expect(f.batches.at(-1)?.sessionID).toBe("ses_b")
+    expect(f.transport.status().kind).toBe("open")
+  } finally { f.transport.close() }
+})
+
+test("track cleanup bypasses saturated RPC slots and a history page does not hydrate live events", async () => {
+  const f = transportFixture({ mode: "tracks", maxInFlight: 1,
+    handler(request, dispatch, peer) {
+      if (request.operation === "session.snapshot" && request.sessionID) peer.result(dispatch, fixtureSnapshot(request.sessionID))
+    },
+  })
+  try {
+    const sessionID = "ses_a"
+    const admitted = await f.transport.request("event.subscribe", { sessionID })
+    const socket = f.sockets[0]!
+    const requestID = socket.trackRequestID(sessionID)!
+    expect(admitted).toEqual({ status: "ok", value: { subscription_id: `track:${requestID}` } })
+    socket.events(sessionID, [{ id: "evt_buffered", type: "session.status", created: 1, sourceEpoch: fixtureSourceEpoch,
+      data: { sessionID, status: { type: "busy" } } }], { subgroup: 0 })
+    expect((await f.transport.request("session.snapshot", { sessionID, input: { limit: 25, before: "older" } })).status).toBe("ok")
+    expect(f.batches).toEqual([])
+    expect((await f.transport.request("session.snapshot", { sessionID, hydrateLive: false })).status).toBe("ok")
+    expect(f.batches).toEqual([])
+    expect((await f.transport.request("session.snapshot", { sessionID })).status).toBe("ok")
+    expect(f.batches).toHaveLength(1)
+
+    const controller = new AbortController()
+    const occupying = f.transport.request("session.list", { signal: controller.signal })
+    expect(await f.transport.request("workspace.list")).toMatchObject({ status: "unavailable", reason: "in-flight-limit" })
+    expect((await f.transport.request("event.unsubscribe", { sessionID, input: { subscription_id: `track:${requestID}` } })).status).toBe("ok")
+    expect(socket.trackEvents).toContainEqual({ type: "unsubscribe", requestID, track: "session/ses_a/live" })
+    controller.abort()
+    expect(await occupying).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
+  } finally { f.transport.close() }
+})
+
+test("legacy subscription cleanup waits for an ordinary RPC slot on the same connection", async () => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: 1,
+    handler(request, dispatch, peer) {
+      if (request.operation === "event.subscribe") peer.result(dispatch, { subscription_id: "sub_a" })
+      if (request.operation === "event.unsubscribe") peer.result(dispatch, { data: {} })
+    },
+  })
+  try {
+    const sessionID = "ses_a"
+    expect((await f.transport.request("event.subscribe", { sessionID })).status).toBe("ok")
+    const socket = f.sockets[0]!
+    const occupying = f.transport.request("session.list")
+    const withdrawal = f.transport.request("event.unsubscribe", { sessionID, input: { subscription_id: "sub_a" } })
+    expect(socket.requests().map((request) => request.operation)).toEqual(["event.subscribe", "session.list"])
+    socket.result(socket.dispatches.at(-1)!, listResult(sessionID))
+    expect((await occupying).status).toBe("ok")
+    expect((await withdrawal).status).toBe("ok")
+    expect(socket.requests().map((request) => request.operation)).toEqual(["event.subscribe", "session.list", "event.unsubscribe"])
+    expect(f.transport.status().kind).toBe("open")
+  } finally { f.transport.close() }
+})
+
+test("attachment ownership exhaustion fails only the attachment and releasing it restores capacity", async () => {
+  const bytes = new Uint8Array(17 * 1024 * 1024)
+  const creditSpacingMs = Math.ceil((2 * WireLimit.RATE_WINDOW_MS) / WireLimit.TINY_RATE)
+  const f = transportFixture({ handler(request, dispatch, peer) {
+    if (request.operation === "session.attachment.read") peer.asset(dispatch, bytes, "image/png", true)
+  } })
+  try {
+    const peer = f.sockets[0]!
+    const receive = peer.receive.bind(peer)
+    peer.receive = (raw) => {
+      receive(raw)
+      if (typeof raw === "string") return
+      const body = decodeStrict(FrameSchema, new Uint8Array(raw)).body
+      if (body.case === "control" && body.value.kind.case === "credit" && body.value.kind.value.transferId)
+        queueMicrotask(() => f.advance(creditSpacingMs))
+    }
+    const read = () => f.transport.request("session.attachment.read", { sessionID: "ses_a", input: { digest: "a".repeat(64) },
+      httpBulk: { deviceID: "dev_1", fetch: async (path) => peer.readHttp(new URL(path, "https://fixture.invalid")) } })
+    const deliver = peer.deliver.bind(peer)
+    peer.deliver = (frame) => {
+      if (decodeStrict(FrameSchema, frame).body.case === "bulkEnd") f.clock.now += 30_000
+      deliver(frame)
+    }
+    for (let count = 0; count < 4; count++) {
+      expect(await read()).toMatchObject({ status: "failed", error: { code: "timeout" } })
+      f.advance(0)
+    }
+    peer.deliver = deliver
+    const owned = async (): Promise<() => void> => {
+      const result = await read()
+      expect(result.status).toBe("ok")
+      if (result.status !== "ok" || typeof result.value !== "object" || result.value === null ||
+        !("release" in result.value) || typeof result.value.release !== "function") throw new Error("Expected an owned attachment")
+      return result.value.release.bind(result.value)
+    }
+    const first = await owned()
+    try {
+      const sibling = f.transport.request("session.list")
+      const siblingDispatch = peer.dispatches.at(-1)!
+      expect(await read()).toMatchObject({ status: "failed", error: { code: "internal_error", message: "The browser attachment budget is full" } })
+      expect(f.transport.status().kind).toBe("open")
+      peer.result(siblingDispatch, listResult("ses_sibling"))
+      expect(await sibling).toEqual({ status: "ok", value: listResult("ses_sibling") })
+    } finally { first() }
+    const next = await owned()
+    next()
+    expect(peer.failures).toEqual([])
+    expect(peer.closes).toEqual([])
+  } finally { f.transport.close() }
+})
+
 test.each([
   { label: "INTERNAL_ERROR", code: MOQ_PUBLISH_DONE_INTERNAL_ERROR, reason: "encoder_fault" },
   { label: "TOO_FAR_BEHIND", code: MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, reason: "too far behind" },
@@ -550,4 +681,59 @@ test.each([
   } finally {
     f.transport.close()
   }
+})
+
+test.each([
+  { operation: "session.list", input: {} },
+  { operation: "session.get", input: { sessionID: "ses_a" } },
+  { operation: "catalog.get", input: { sessionID: "ses_a" } },
+  { operation: "telemetry.consent.get", input: {} },
+  { operation: "session.message", input: { sessionID: "ses_a", input: { messageID: "msg_a" } } },
+])("a queued finite $operation read expires without transmission or retry", async ({ operation, input }) => {
+  const f = transportFixture()
+  try {
+    await fillWindow(f, requestCapacity)
+    const outcome = f.transport.request(operation, { ...input, timeoutMs: 40 })
+    f.advance(40)
+    expect(await outcome).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    f.advance(WireLimit.RATE_WINDOW_MS)
+    expect(f.sockets[0]!.requests()).toHaveLength(requestCapacity)
+  } finally { f.transport.close() }
+})
+
+test("a queued finite read spends its original budget after handoff", async () => {
+  const f = transportFixture()
+  try {
+    await fillWindow(f, requestCapacity)
+    f.advance(WireLimit.RATE_WINDOW_MS - 20)
+    const outcome = f.transport.request("session.get", { sessionID: "ses_a", timeoutMs: 50 })
+    f.advance(20)
+    const socket = f.sockets[0]!
+    const dispatch = socket.dispatches.at(-1)!
+    expect(socket.requests().at(-1)).toMatchObject({ operation: "session.get" })
+    f.advance(30)
+    expect(await outcome).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    expect(socket.cancelled.has(dispatch.requestID)).toBe(true)
+  } finally { f.transport.close() }
+})
+
+test.each([
+  ["ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", message: "temporarily unavailable" }, "service_unavailable"],
+  ["ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "invalid", message: "invalid input" }, "invalid_message"],
+] as const)("maps %s %p to %s", async (type, error, code) => {
+  const f = transportFixture()
+  try {
+    const result = f.transport.request("session.get", { sessionID: "ses_a" })
+    f.sockets[0]!.error(f.sockets[0]!.dispatches[0]!, type, error)
+    expect(await result).toMatchObject({ status: "failed", error: { code } })
+  } finally { f.transport.close() }
+})
+
+test("maps typed service unavailability without treating the agent as offline", async () => {
+  const f = transportFixture()
+  try {
+    const result = f.transport.request("mcp.app.view", { sessionID: "ses_a", input: { messageID: "msg_a", callID: "call_a" } })
+    f.sockets[0]!.error(f.sockets[0]!.dispatches[0]!, "ycoding.v5.ServiceUnavailableError", { _tag: "ServiceUnavailableError", message: "service unavailable" })
+    expect(await result).toMatchObject({ status: "failed", error: { code: "service_unavailable" } })
+  } finally { f.transport.close() }
 })

@@ -1008,6 +1008,62 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
     }
     assert!(seen, "legacy peer did not receive session event");
 
+    let log_scope = session_scope("ses_tracks_legacy");
+    append_tool_success(
+        "ses_tracks_legacy",
+        &"x".repeat(limits::SERVER_FRAME_BYTES as usize),
+    )
+    .await;
+    let oversized_seq = ycoding_core::ycoding_store::session::latest_sequence(
+        &world().store.snapshot().unwrap(),
+        &"ses_tracks_legacy".into(),
+    )
+    .unwrap() as u64;
+    append_rename("ses_tracks_legacy", "evt_legacy_later", "After Large").await;
+    for (after, expected_ids) in [
+        (oversized_seq - 1, vec![]),
+        (
+            oversized_seq,
+            vec![
+                "evt_legacy_later".to_owned(),
+                format!("log-synced-{}", oversized_seq + 1),
+            ],
+        ),
+    ] {
+        let request_id = client
+            .send(
+                "session.log",
+                log_scope.clone(),
+                v5::SessionLogRequest {
+                    params: v5::SessionLogRequestParams {
+                        session_id: text("ses_tracks_legacy"),
+                    },
+                    query: v5::SessionLogRequestQuery {
+                        after: Some(after),
+                        follow: Some(false),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await;
+        let log = client.subscribe_log(&request_id, log_scope.clone()).await;
+        timeout(WAIT, async {
+            while !client.ended.contains(&log) {
+                client.step().await;
+                assert!(client.close.is_none());
+            }
+        })
+        .await
+        .expect("legacy log did not settle");
+        let ids: Vec<_> = client
+            .batches
+            .iter()
+            .filter(|batch| batch.subscription_id == log)
+            .flat_map(|batch| batch.events.iter().map(|record| record.event_id.clone()))
+            .collect();
+        assert_eq!(ids, expected_ids);
+    }
+
     drop(client);
     server.shutdown().await.unwrap();
 }
@@ -1018,7 +1074,8 @@ async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongsid
     insert_session("ses_tracks_direct_log", "/project", None).await;
     let oversized = "x".repeat(limits::SERVER_FRAME_BYTES as usize);
     append_tool_success("ses_tracks_direct_log", &oversized).await;
-    append_batch_renames("ses_tracks_direct_log", "evt_direct_log", 80).await;
+    let rename_count = 640;
+    append_batch_renames("ses_tracks_direct_log", "evt_direct_log", rename_count).await;
 
     let server = start(
         services(LocalAuth::with_password("secret"), true),
@@ -1048,7 +1105,7 @@ async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongsid
     assert_ne!(health, ycoding_client::Domain::Null);
 
     let mut renames = 0usize;
-    let mut synced = false;
+    let mut synced = None;
     let mut saw_oversized = false;
     while let Some(event) = timeout(WAIT, log.next()).await.unwrap().unwrap() {
         let json = ycoding_client::to_json(event).unwrap();
@@ -1080,17 +1137,190 @@ async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongsid
                     saw_oversized = true;
                 }
                 Some("session.renamed") => renames += 1,
-                Some("log.synced") => synced = true,
+                Some("log.synced") => {
+                    assert!(synced.is_none(), "replay must have exactly one watermark");
+                    synced = log.cursor();
+                }
                 _ => {}
             }
         }
     }
-    assert_eq!(renames, 80);
+    assert_eq!(renames, rename_count);
     assert!(saw_oversized);
-    assert!(synced);
+    assert_eq!(
+        synced,
+        Some(
+            ycoding_core::ycoding_store::session::latest_sequence(
+                &world().store.snapshot().unwrap(),
+                &"ses_tracks_direct_log".into(),
+            )
+            .unwrap() as u64,
+        )
+    );
 
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn persisted_event_over_transfer_bound_recovers_from_snapshot_on_the_same_connection() {
+    use ycoding_client::{
+        Client as NativeClient, Domain, Endpoint, Error, Scope, from_json, to_json,
+    };
+    use ycoding_core::ycoding_schema::{JsonValue, stringify_json};
+
+    let _serial = SERIAL.lock().await;
+    timeout(Duration::from_secs(90), async {
+        let session = "ses_tracks_persisted_large";
+        insert_session(session, "/project", None).await;
+        let publish = |id, text: LosslessString, created| {
+            world().core.sessions.publish(NewEvent {
+                id,
+                aggregate_id: session.into(),
+                created,
+                type_: "session.synthetic.1".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", session)
+                    .field("text", &text)
+                    .finish(),
+            })
+        };
+        let older = publish("evt_tracks_older".into(), "older message".into(), 1_000)
+            .await
+            .unwrap()
+            .seq as u64;
+        let units_per_text = limits::BULK_MESSAGE_BYTES as usize / 3 + 1;
+        let large = publish(
+            "evt_tracks_persisted_large".into(),
+            "界".repeat(units_per_text).into(),
+            1_001,
+        )
+        .await
+        .unwrap()
+        .seq as u64;
+        assert_eq!(large, older + 1);
+
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let client = NativeClient::connect(
+            Endpoint::explicit(&format!("http://{}", server.address()), None).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(client.supports_tracks());
+        let mut log = client.subscribe_session_log(session).await.unwrap();
+        loop {
+            match log.next().await {
+                Ok(Some(item)) => {
+                    let json = stringify_json(&to_json(item).unwrap());
+                    assert!(!json.contains("log.synced"));
+                    assert!(!json.contains("evt_tracks_persisted_large"));
+                }
+                Err(Error::ResyncRequired("event exceeds transfer bound")) => break,
+                other => panic!("expected isolated oversized replay error, got {other:?}"),
+            }
+        }
+        assert!(log.cursor().is_none_or(|cursor| cursor < large));
+
+        let mut live = client.subscribe_session(session).await.unwrap();
+        let snapshot = |before: Option<&str>| {
+            let query = match before {
+                Some(cursor) => format!(r#"{{"limit":1,"before":"{cursor}"}}"#),
+                None => r#"{"limit":1}"#.to_owned(),
+            };
+            client.call(
+                "session.snapshot",
+                Scope::Session(session.into()),
+                from_json(
+                    parse_json(&format!(
+                        r#"{{"params":{{"sessionID":"{session}"}},"query":{query}}}"#
+                    ))
+                    .unwrap(),
+                ),
+            )
+        };
+        let projection = |value: Domain| {
+            let JsonValue::Object(mut value) = to_json(value).unwrap() else {
+                panic!("missing snapshot object");
+            };
+            let Some(JsonValue::Object(projection)) = value.remove(&LosslessString::from("data"))
+            else {
+                panic!("missing snapshot projection");
+            };
+            projection
+        };
+        let newest = projection(snapshot(None).await.unwrap());
+        let Some(JsonValue::Object(watermark)) = newest.get(&LosslessString::from("watermark"))
+        else {
+            panic!("missing snapshot watermark");
+        };
+        assert_eq!(
+            watermark.get(&LosslessString::from("seq")),
+            Some(&JsonValue::Number(large as f64))
+        );
+        assert!(
+            stringify_json(newest.get(&LosslessString::from("messages")).unwrap())
+                .contains("message omitted from snapshot: exceeds wire limits")
+        );
+        let Some(JsonValue::String(before)) = newest.get(&LosslessString::from("before")) else {
+            panic!("missing cursor before oversized message");
+        };
+        let prior = projection(snapshot(before.as_str()).await.unwrap());
+        assert_eq!(
+            prior.get(&LosslessString::from("watermark")),
+            Some(&JsonValue::Object(watermark.clone()))
+        );
+        assert!(
+            stringify_json(prior.get(&LosslessString::from("messages")).unwrap())
+                .contains("older message")
+        );
+
+        let next = publish("evt_tracks_after_large".into(), "new message".into(), 1_002)
+            .await
+            .unwrap()
+            .seq as u64;
+        assert_eq!(next, large + 1);
+        let event = live.next().await.unwrap().unwrap();
+        let JsonValue::Object(event) = to_json(event).unwrap() else {
+            panic!("missing live event");
+        };
+        assert_eq!(
+            event.get(&LosslessString::from("id")),
+            Some(&JsonValue::String("evt_tracks_after_large".into()))
+        );
+        let Some(JsonValue::Object(position)) = event.get(&LosslessString::from("durable")) else {
+            panic!("missing live durable position");
+        };
+        assert_eq!(
+            position.get(&LosslessString::from("seq")),
+            Some(&JsonValue::Number(next as f64))
+        );
+
+        let mut resumed = client
+            .subscribe(
+                "session.log",
+                Scope::Session(session.into()),
+                from_json(
+                    parse_json(&format!(
+                        r#"{{"params":{{"sessionID":"{session}"}},"query":{{"after":{large},"follow":false}}}}"#
+                    ))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.cursor(), Some(large));
+        let resumed_item = resumed.next().await.unwrap().unwrap();
+        assert_eq!(to_json(resumed_item).unwrap(), JsonValue::Object(event));
+        assert_eq!(resumed.cursor(), Some(next));
+        let synced = resumed.next().await.unwrap().unwrap();
+        assert!(stringify_json(&to_json(synced).unwrap()).contains("log.synced"));
+        assert_eq!(resumed.cursor(), Some(next));
+        assert!(resumed.next().await.unwrap().is_none());
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("persisted large event recovery exceeded its time bound");
 }
 
 #[compio::test]

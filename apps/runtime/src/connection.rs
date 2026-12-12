@@ -2,13 +2,13 @@ pub(crate) mod event_streams;
 
 use crate::{
     convert,
-    dispatch::{Boxed, Bulk, Failure, Settled},
+    dispatch::{Boxed, Bulk, Failure, ReadFailure, Settled, availability_read_deadline, run_read},
     log,
     server::Shared,
     wire_trace::Trace,
 };
 use futures_util::FutureExt as _;
-use maitake_sync::WaitQueue;
+use maitake_sync::{Semaphore, WaitQueue};
 use prost::{Message, Name};
 use see::sync as watch;
 use std::{
@@ -17,6 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 use ycoding_core::event_feed::Subscriber;
@@ -73,13 +74,20 @@ struct LiveSub {
     follow: bool,
     accepted: bool,
     result_handed: bool,
-    hydrated: bool,
     dirty: bool,
     last_created_ms: i64,
-    prefetched: Option<(
-        Option<i64>,
-        Result<ycoding_core::session::log::Page, ycoding_core::ycoding_store::Error>,
-    )>,
+    page: LogPage,
+}
+
+type LogRead = Result<ycoding_core::session::log::Page, ycoding_core::ycoding_store::Error>;
+
+#[derive(Default)]
+enum LogPage {
+    #[default]
+    Idle,
+    Loading(TaskHandle<LogRead>),
+    Ready(LogRead, usize),
+    Ending,
 }
 
 fn durable_aggregate(scope: &v5::Scope, sub_id: &str) -> String {
@@ -184,27 +192,34 @@ struct Unsettled {
 }
 
 impl Unsettled {
-    async fn settle(self, error: TaskError) {
+    async fn settle(self, error: ReadFailure) {
         if self.cancelled.load(Ordering::Acquire) {
             return;
         }
+        let settled = self.failure(error);
+        let _ = self
+            .completions
+            .send((self.request_id, Some(settled)))
+            .await;
+    }
+
+    fn failure(&self, error: ReadFailure) -> Settled {
         let message = match error {
-            TaskError::Cancelled => "Request worker stopped before the request completed",
-            TaskError::Overloaded => "Request worker is overloaded",
-            TaskError::Panicked => "Request handler failed",
+            ReadFailure::Worker(TaskError::Cancelled) => {
+                "Request worker stopped before the request completed"
+            }
+            ReadFailure::Worker(TaskError::Overloaded) => "Request worker is overloaded",
+            ReadFailure::Worker(TaskError::Panicked) => "Request handler failed",
+            ReadFailure::Deadline => "The runtime could not complete the read in time",
         };
-        let settled = Settled::Result(v5::Result {
+        Settled::Result(v5::Result {
             request_id: self.request_id.clone(),
             operation_id: self.descriptor.operation_id,
             settlement: self.descriptor.settlement,
             outcome: Some(v5::result::Outcome::Error(
                 Failure::Unavailable(message.into()).payload(&self.descriptor),
             )),
-        });
-        let _ = self
-            .completions
-            .send((self.request_id, Some(settled)))
-            .await;
+        })
     }
 }
 
@@ -222,7 +237,7 @@ where
     ycoding_core::exec::spawn_local(async move {
         let outcome = pool.spawn_on_core_bounded(core, job).await.await;
         if let (Err(error), Some(unsettled)) = (outcome, unsettled) {
-            unsettled.settle(error).await;
+            unsettled.settle(ReadFailure::Worker(error)).await;
         }
     })
 }
@@ -231,14 +246,14 @@ fn offload_read<F>(session: Option<&str>, job: F, unsettled: Unsettled) -> TaskH
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let Some(pool) = ycoding_core::exec::CorePool::global() else {
-        return ycoding_core::exec::spawn(job);
-    };
-    let exclude = session.map(|id| pool.core_for_session(id));
+    let pool = ycoding_core::exec::CorePool::global();
+    let exclude = session
+        .zip(pool.as_ref())
+        .map(|(id, pool)| pool.core_for_session(id));
+    let deadline = availability_read_deadline(&unsettled.descriptor.diagnostic_name);
     ycoding_core::exec::spawn_local(async move {
-        if let Err(error) = pool
-            .read_responsive(exclude, crate::liveness::STALL_BOUND, job)
-            .await
+        if let Err(error) =
+            run_read(pool, exclude, crate::liveness::STALL_BOUND, deadline, job).await
         {
             unsettled.settle(error).await;
         }
@@ -254,6 +269,7 @@ struct Driver {
     closed: Arc<AtomicBool>,
     started: Instant,
     inflight: HashMap<String, Inflight>,
+    handler_slots: Arc<Semaphore>,
     lanes: Lanes,
     completions: async_channel::Sender<(String, Option<Settled>)>,
     close: Option<Close>,
@@ -317,6 +333,7 @@ pub(crate) async fn run(
         closed: Arc::new(AtomicBool::new(false)),
         started: Instant::now(),
         inflight: HashMap::new(),
+        handler_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
         lanes: Lanes::new(),
         completions,
         close: None,
@@ -335,7 +352,6 @@ pub(crate) async fn run(
     };
     let wake = driver.wake.clone();
     loop {
-        driver.prefetch_subs().await;
         for frame in driver.pump() {
             let stopped = if stop.pending() {
                 v5::Frame::decode(frame.as_slice())
@@ -362,6 +378,7 @@ pub(crate) async fn run(
                 initiator = "local",
                 code = close.code,
                 reason = %close.reason(),
+                cause = driver.connection.close_cause().unwrap_or("none"),
                 uptime_ms = driver.started.elapsed().as_millis() as u64,
                 streams = driver.subs.len() + driver.streams.len(),
                 "closing v5 connection"
@@ -377,13 +394,16 @@ pub(crate) async fn run(
             Incoming(Incoming),
             Completed(Result<(String, Option<Settled>), async_channel::RecvError>),
             Track(Result<TrackRequest, async_channel::RecvError>),
+            LogPage,
             Wake,
             Timer,
             Shutdown,
         }
         let event = {
             let mut incoming = std::pin::pin!(carrier.recv().fuse());
-            let mut completed = std::pin::pin!(if driver.pending_completions.is_empty() {
+            let mut completed = std::pin::pin!(if driver.pending_completions.len()
+                < limits::PENDING_REQUESTS as usize
+            {
                 results.recv().fuse()
             } else {
                 futures_util::future::Fuse::terminated()
@@ -408,10 +428,12 @@ pub(crate) async fn run(
                 .fuse()
             );
             let mut halted = std::pin::pin!(shutdown.changed().fuse());
+            let mut page = std::pin::pin!(driver.log_page_ready().fuse());
             futures_util::select! {
                 incoming = incoming => Event::Incoming(incoming),
                 completed = completed => Event::Completed(completed),
                 request = track => Event::Track(request),
+                _ = page => Event::LogPage,
                 _ = woke => Event::Wake,
                 _ = timer => Event::Timer,
                 _ = halted => Event::Shutdown,
@@ -442,7 +464,7 @@ pub(crate) async fn run(
             Event::Completed(Err(_)) => {}
             Event::Track(Ok(request)) => driver.handle_track_request(request),
             Event::Track(Err(_)) => track_requests = None,
-            Event::Wake | Event::Timer => {}
+            Event::Wake | Event::Timer | Event::LogPage => {}
             Event::Shutdown => driver.fail_with(Close {
                 code: 1012,
                 category: ProtocolError::Closed,
@@ -805,11 +827,6 @@ impl Driver {
             _ => None,
         };
         let request_id = request.request_id.clone();
-        let stashed = stash_log(&shared, &request);
-        if let Some(scope) = stash_events(&shared, &request) {
-            self.pending_events
-                .insert(request.request_id.clone(), scope);
-        }
         let cancelled = Arc::new(AtomicBool::new(false));
         let unsettled = Unsettled {
             completions: self.completions.clone(),
@@ -817,6 +834,20 @@ impl Driver {
             request_id: request_id.clone(),
             descriptor: descriptor.clone(),
         };
+        let Ok(permit) = self.handler_slots.try_acquire_owned(1) else {
+            let settled = unsettled.failure(ReadFailure::Worker(TaskError::Overloaded));
+            if let Some(trace) = trace {
+                trace.settled("local", &self.epoch, &request_id, Some(&settled));
+            }
+            self.pending_completions.push_back((request_id, settled));
+            self.feed_completions();
+            return;
+        };
+        let stashed = stash_log(&shared, &request);
+        if let Some(scope) = stash_events(&shared, &request) {
+            self.pending_events
+                .insert(request.request_id.clone(), scope);
+        }
         let job = {
             let completions = self.completions.clone();
             let cancelled = cancelled.clone();
@@ -835,6 +866,7 @@ impl Driver {
                 if closed.load(Ordering::Acquire) {
                     shared.environment.uploads.clear_connection(&connection_id);
                 }
+                drop(permit);
                 let _ = completions.send((request_id, result)).await;
             }
         };
@@ -933,46 +965,71 @@ impl Driver {
     }
 
     fn feed_completions(&mut self) {
-        while self.close.is_none() {
-            let Some((request_id, settled)) = self.pending_completions.pop_front() else {
-                break;
+        let mut index = 0;
+        while index < self.pending_completions.len() && self.close.is_none() {
+            let (request_id, settled) = self.pending_completions.remove(index).unwrap();
+            let (result, bulk) = match settled {
+                Settled::Bulk(bulk) => {
+                    self.push_transfer(bulk);
+                    continue;
+                }
+                Settled::Asset { metadata, bulk } => (metadata, Some(bulk)),
+                Settled::Result(result) => (result, None),
             };
-            match settled {
-                Settled::Asset { metadata, bulk } => {
+            let reserved = self.reserve(
+                v5::LedgerClass::Normal,
+                v5::frame::Body::Result(result.clone()),
+            );
+            let now = self.now();
+            match self.connection.respond(result.clone(), reserved, now) {
+                Ok(()) => {
+                    if let Some(bulk) = bulk {
+                        self.push_transfer(bulk);
+                    } else {
+                        self.subscribe(request_id, &result);
+                    }
+                }
+                Err(ProtocolError::Unknown) => {}
+                Err(ProtocolError::Limit) => {
+                    if self.connection.can_fit_normal_result(&result, reserved) {
+                        let settled = match bulk {
+                            Some(bulk) => Settled::Asset {
+                                metadata: result,
+                                bulk,
+                            },
+                            None => Settled::Result(result),
+                        };
+                        self.pending_completions
+                            .insert(index, (request_id, settled));
+                        index += 1;
+                        continue;
+                    }
+                    let Some(descriptor) = self.shared.dispatcher.descriptor(result.operation_id)
+                    else {
+                        self.fail(ProtocolError::Direction);
+                        continue;
+                    };
+                    let failure = v5::Result {
+                        request_id: result.request_id,
+                        operation_id: result.operation_id,
+                        settlement: result.settlement,
+                        outcome: Some(v5::result::Outcome::Error(
+                            Failure::Unavailable("Response exceeds connection wire limit".into())
+                                .payload(descriptor),
+                        )),
+                    };
                     let reserved = self.reserve(
                         v5::LedgerClass::Normal,
-                        v5::frame::Body::Result(metadata.clone()),
+                        v5::frame::Body::Result(failure.clone()),
                     );
-                    let now = self.now();
-                    match self.connection.respond(metadata.clone(), reserved, now) {
-                        Ok(()) => self.push_transfer(bulk),
-                        Err(ProtocolError::Unknown) => {}
-                        Err(ProtocolError::Limit) => {
-                            self.pending_completions
-                                .push_front((request_id, Settled::Asset { metadata, bulk }));
-                            break;
-                        }
-                        Err(error) => self.fail(error),
+                    if !self.connection.can_fit_normal_result(&failure, reserved) {
+                        self.fail(ProtocolError::Limit);
+                        continue;
                     }
+                    self.pending_completions
+                        .insert(index, (request_id, Settled::Result(failure)));
                 }
-                Settled::Bulk(bulk) => self.push_transfer(bulk),
-                Settled::Result(result) => {
-                    let reserve = self.reserve(
-                        v5::LedgerClass::Normal,
-                        v5::frame::Body::Result(result.clone()),
-                    );
-                    let now = self.now();
-                    match self.connection.respond(result.clone(), reserve, now) {
-                        Ok(()) => self.subscribe(request_id, &result),
-                        Err(ProtocolError::Unknown) => {}
-                        Err(ProtocolError::Limit) => {
-                            self.pending_completions
-                                .push_front((request_id, Settled::Result(result)));
-                            break;
-                        }
-                        Err(error) => self.fail(error),
-                    }
-                }
+                Err(error) => self.fail(error),
             }
         }
     }
@@ -1103,10 +1160,9 @@ impl Driver {
             follow: params.follow,
             accepted: false,
             result_handed: false,
-            hydrated: false,
             dirty: true,
             last_created_ms: 0,
-            prefetched: None,
+            page: LogPage::Idle,
         });
     }
 
@@ -1127,31 +1183,24 @@ impl Driver {
         }
     }
 
-    async fn prefetch_subs(&mut self) {
-        self.drain_follow_feed();
-        let Some(core) = self.shared.environment.services.core.clone() else {
-            return;
-        };
-        for sub in &mut self.subs {
-            if (!sub.accepted && !sub.result_handed)
-                || (sub.hydrated && (!sub.follow || !sub.dirty))
-                || sub
-                    .prefetched
-                    .as_ref()
-                    .is_some_and(|(cursor, _)| *cursor == sub.next)
-            {
-                continue;
+    async fn log_page_ready(&mut self) {
+        std::future::poll_fn(|cx| {
+            for sub in &mut self.subs {
+                if let LogPage::Loading(job) = &mut sub.page
+                    && let Poll::Ready(result) = std::pin::Pin::new(job).poll(cx)
+                {
+                    sub.page = LogPage::Ready(
+                        result.unwrap_or(Err(ycoding_core::ycoding_store::Error::Rejected(
+                            "Session log worker failed",
+                        ))),
+                        0,
+                    );
+                    return Poll::Ready(());
+                }
             }
-            let sessions = core.sessions.clone();
-            let session = sub.session.clone();
-            let next = sub.next;
-            if let Ok(result) =
-                ycoding_core::exec::spawn_blocking(move || sessions.log(&session, next, LOG_PAGE))
-                    .await
-            {
-                sub.prefetched = Some((next, result));
-            }
-        }
+            Poll::Pending
+        })
+        .await
     }
 
     fn feed_subs(&mut self) {
@@ -1163,10 +1212,27 @@ impl Driver {
                 Progress::Done => {
                     self.subs.remove(position);
                 }
-                Progress::Failed(error) => self.fail_with(Close {
-                    code: 1002,
-                    category: error,
-                }),
+                Progress::Failed(error) => {
+                    if self.connection.is_closed() {
+                        self.fail_with(Close {
+                            code: 1002,
+                            category: error,
+                        });
+                    } else {
+                        tracing::warn!(connection = %self.epoch, cause = "subscription_failure", "event stream ended");
+                        let sub = self.subs.remove(position);
+                        self.shared
+                            .environment
+                            .subscriptions
+                            .remove(&self.epoch, &sub.sub_id);
+                        if sub.accepted {
+                            let _ = self.connection.release_subscription(
+                                &sub.sub_id,
+                                ycoding_protocol::connection::Direction::Send,
+                            );
+                        }
+                    }
+                }
             }
         }
         if !self.subs.iter().any(|sub| sub.follow) {
@@ -1207,48 +1273,56 @@ impl Driver {
             match self.accept_stream(&request_id, &sub_id, &scope) {
                 Ok(true) => self.subs[position].accepted = true,
                 Ok(false) => return Progress::Blocked,
+                Err(ProtocolError::Limit) => {
+                    tracing::warn!(connection = %self.epoch, cause = "subscription_limit", "event stream ended");
+                    let now = self.now();
+                    if let Err(error) =
+                        self.connection
+                            .accept_subscription_for_end(&request_id, sub_id, scope, now)
+                    {
+                        return Progress::Failed(error);
+                    }
+                    self.subs[position].accepted = true;
+                    return self.end_sub(position);
+                }
                 Err(error) => return Progress::Failed(error),
             }
         }
-        let (hydrated, follow, dirty) = {
-            let sub = &self.subs[position];
-            (sub.hydrated, sub.follow, sub.dirty)
-        };
-        if hydrated {
-            if !follow {
-                return self.end_sub(position);
+        let sub = &mut self.subs[position];
+        match &sub.page {
+            LogPage::Idle if sub.dirty => {
+                let Some(core) = &self.shared.environment.services.core else {
+                    return self.end_sub(position);
+                };
+                let sessions = core.sessions.clone();
+                let session = sub.session.clone();
+                let next = sub.next;
+                sub.dirty = false;
+                sub.page = LogPage::Loading(ycoding_core::exec::spawn_blocking(move || {
+                    sessions.log(&session, next, LOG_PAGE)
+                }));
+                Progress::Blocked
             }
-            if !dirty {
-                return Progress::Live;
-            }
+            LogPage::Idle => Progress::Live,
+            LogPage::Loading(_) => Progress::Blocked,
+            LogPage::Ready(_, _) => self.emit_page(position),
+            LogPage::Ending => self.end_sub(position),
         }
-        self.subs[position].dirty = false;
-        let progress = self.emit_page(position);
-        if matches!(progress, Progress::Blocked) {
-            self.subs[position].dirty = true;
-        }
-        progress
     }
 
     fn emit_page(&mut self, position: usize) -> Progress {
-        let (session, scope, sub_id, next, follow) = {
+        let (session, scope, sub_id, follow) = {
             let sub = &self.subs[position];
             (
                 sub.session.clone(),
                 sub.scope.clone(),
                 sub.sub_id.clone(),
-                sub.next,
                 sub.follow,
             )
         };
-        let page_result = match self.subs[position].prefetched.take() {
-            Some((cursor, result)) if cursor == next => result,
-            _ => {
-                let Some(core) = &self.shared.environment.services.core else {
-                    return Progress::Failed(ProtocolError::Closed);
-                };
-                core.sessions.log(&session, next, LOG_PAGE)
-            }
+        let LogPage::Ready(page_result, mut offset) = std::mem::take(&mut self.subs[position].page)
+        else {
+            unreachable!();
         };
         let page = match page_result {
             Ok(page) => page,
@@ -1266,7 +1340,7 @@ impl Driver {
                 return self.end_sub(position);
             }
         };
-        for entry in &page.events {
+        while let Some(entry) = page.events.get(offset) {
             let versioned = format!(
                 "{}.{}",
                 entry.event.0.event_type.as_str().unwrap_or(""),
@@ -1274,6 +1348,7 @@ impl Driver {
             );
             if log::excluded(&versioned) {
                 self.subs[position].next = Some(entry.seq);
+                offset += 1;
                 continue;
             }
             let record = match log::record(entry, &session, &self.source_epoch()) {
@@ -1293,8 +1368,12 @@ impl Driver {
                 Ok(()) => {
                     self.subs[position].next = Some(entry.seq);
                     self.subs[position].last_created_ms = record.created_ms;
+                    offset += 1;
                 }
-                Err(ProtocolError::Limit) => return Progress::Blocked,
+                Err(ProtocolError::Limit) if !self.connection.is_closed() => {
+                    self.subs[position].page = LogPage::Ready(Ok(page), offset);
+                    return Progress::Blocked;
+                }
                 Err(ProtocolError::UnsupportedVariant) => {
                     tracing::warn!(
                         connection = %self.epoch,
@@ -1303,6 +1382,10 @@ impl Driver {
                         sequence = entry.seq,
                         "log stream ended because the event requires a track transfer"
                     );
+                    return self.end_sub(position);
+                }
+                Err(_) if !self.connection.is_closed() => {
+                    tracing::warn!(connection = %self.epoch, cause = "event_encoding", "event stream ended");
                     return self.end_sub(position);
                 }
                 Err(error) => return Progress::Failed(error),
@@ -1317,11 +1400,21 @@ impl Driver {
         let watermark = page.watermark;
         let created_ms = self.subs[position].last_created_ms;
         match self.emit_synced(&scope, &sub_id, &session, watermark, created_ms) {
-            Ok(()) => self.subs[position].hydrated = true,
-            Err(ProtocolError::Limit) => return Progress::Blocked,
+            Ok(()) => {}
+            Err(ProtocolError::Limit) if !self.connection.is_closed() => {
+                self.subs[position].page = LogPage::Ready(Ok(page), offset);
+                return Progress::Blocked;
+            }
+            Err(_) if !self.connection.is_closed() => {
+                tracing::warn!(connection = %self.epoch, cause = "sync_encoding", "event stream ended");
+                return self.end_sub(position);
+            }
             Err(error) => return Progress::Failed(error),
         }
         if follow {
+            if self.subs[position].dirty {
+                self.wake.wake();
+            }
             return Progress::Live;
         }
         self.end_sub(position)
@@ -1407,6 +1500,7 @@ impl Driver {
     }
 
     fn end_sub(&mut self, position: usize) -> Progress {
+        self.subs[position].page = LogPage::Ending;
         let sub_id = self.subs[position].sub_id.clone();
         self.end_stream(&sub_id)
     }
@@ -1689,6 +1783,7 @@ mod tests {
                 closed: Arc::new(AtomicBool::new(false)),
                 started: Instant::now(),
                 inflight: HashMap::new(),
+                handler_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
                 lanes: Lanes::new(),
                 completions,
                 close: None,
@@ -2089,6 +2184,70 @@ mod tests {
     }
 
     #[compio::test]
+    async fn legacy_log_page_in_flight_does_not_block_an_independent_result() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        harness.seed_session("ses_slow_log").await;
+        let log_request = harness.send_request(
+            "session.log",
+            session_scope("ses_slow_log"),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: convert::text("ses_slow_log"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: None,
+                    follow: Some(false),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(id, log_request);
+        let sub_id = subscription_id_from_log_result(&settled);
+        harness.driver.complete(id, settled);
+        let opening = harness.driver.pump();
+        let LogPage::Loading(read) = std::mem::take(&mut harness.driver.subs[0].page) else {
+            panic!("the log page must wait for its worker rather than running in the pump");
+        };
+        let (release, gate) = futures_channel::oneshot::channel();
+        harness.driver.subs[0].page =
+            LogPage::Loading(ycoding_core::exec::spawn_local(async move {
+                gate.await.unwrap();
+                read.await.unwrap()
+            }));
+        assert!(opening.iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::Result(result)) if result.request_id == log_request
+        )));
+
+        let request = harness.send_request("health.get", machine_scope(), Vec::new());
+        let (id, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(id, request);
+        harness.driver.complete(id, settled);
+        let frames = harness.driver.pump();
+        assert!(frames.iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::Result(result)) if result.request_id == request
+                && matches!(result.outcome, Some(v5::result::Outcome::Success(_)))
+        )));
+        assert!(matches!(harness.driver.subs[0].page, LogPage::Loading(_)));
+
+        release.send(()).unwrap();
+        ycoding_core::exec::timeout(Duration::from_secs(2), harness.driver.log_page_ready())
+            .await
+            .unwrap();
+        assert!(harness.driver.pump().iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::StreamEnd(end)) if end.subscription_id == sub_id
+        )));
+        assert!(harness.driver.close.is_none());
+    }
+
+    #[compio::test]
     async fn finite_session_log_retries_emit_synced_and_ends_after_limit_backpressure() {
         let budgets = Budgets {
             event_queue_count: 1,
@@ -2116,7 +2275,9 @@ mod tests {
         let sub_id = subscription_id_from_log_result(&settled);
         harness.driver.complete(done_id, settled);
 
-        let frames = harness.driver.pump();
+        let mut frames = harness.driver.pump();
+        harness.driver.log_page_ready().await;
+        frames.extend(harness.driver.pump());
         assert!(
             harness.driver.close.is_none(),
             "connection closed unexpectedly: {:?}",
@@ -2183,7 +2344,9 @@ mod tests {
         let sub_id = subscription_id_from_log_result(&settled);
         harness.driver.complete(done_id, settled);
 
-        let frames = harness.driver.pump();
+        let mut frames = harness.driver.pump();
+        harness.driver.log_page_ready().await;
+        frames.extend(harness.driver.pump());
         assert!(
             harness.driver.close.is_none(),
             "connection closed unexpectedly: {:?}",
@@ -2288,5 +2451,97 @@ mod tests {
         assert_eq!(frames4.len(), 1);
         settled_ids.extend(harness.deliver_server_get_results(&frames4, 65_500, false));
         assert_eq!(settled_ids, vec![r1, r2, r3]);
+    }
+
+    #[compio::test]
+    async fn completion_backpressure_does_not_block_smaller_sibling() {
+        let budgets = Budgets {
+            normal_window_bytes: 128 * 1024,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        let op = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("server.get")
+            .unwrap();
+        let ids = (0..4)
+            .map(|_| harness.send_request("server.get", machine_scope(), Vec::new()))
+            .collect::<Vec<_>>();
+        for _ in 0..4 {
+            let _ = harness.results.recv().await.unwrap();
+        }
+        harness.driver.complete(
+            ids[0].clone(),
+            Some(inline_server_get_result(&ids[0], op, 65_500)),
+        );
+        let frames = harness.driver.pump();
+        assert_eq!(
+            harness.deliver_server_get_results(&frames, 65_500, false),
+            [ids[0].clone()]
+        );
+        harness.driver.complete(
+            ids[1].clone(),
+            Some(inline_server_get_result(&ids[1], op, 65_500)),
+        );
+        let _ = harness.driver.pump();
+        harness.driver.complete(
+            ids[2].clone(),
+            Some(inline_server_get_result(&ids[2], op, 65_500)),
+        );
+        harness.driver.complete(
+            ids[3].clone(),
+            Some(inline_server_get_result(&ids[3], op, 8)),
+        );
+        assert_eq!(harness.driver.pending_completions.len(), 1);
+        assert_eq!(harness.driver.pending_completions[0].0, ids[2]);
+        let frames = harness.driver.pump();
+        assert_eq!(
+            harness.deliver_server_get_results(&frames, 8, false),
+            [ids[3].clone()]
+        );
+        assert!(harness.driver.close.is_none());
+    }
+
+    #[compio::test]
+    async fn oversized_completion_returns_typed_error_and_allows_sibling() {
+        let budgets = Budgets::default();
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        let op = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("server.get")
+            .unwrap();
+        let first = harness.send_request("server.get", machine_scope(), Vec::new());
+        let second = harness.send_request("server.get", machine_scope(), Vec::new());
+        for _ in 0..2 {
+            let _ = harness.results.recv().await.unwrap();
+        }
+        harness.driver.complete(
+            first.clone(),
+            Some(inline_server_get_result(&first, op, 70_000)),
+        );
+        harness.driver.complete(
+            second.clone(),
+            Some(inline_server_get_result(&second, op, 8)),
+        );
+        let frames = harness.driver.pump();
+        let results = frames
+            .iter()
+            .filter_map(
+                |bytes| match decode_strict::<v5::Frame>(bytes).unwrap().body {
+                    Some(v5::frame::Body::Result(result)) => Some(result),
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>();
+        assert!(results.iter().any(|result| result.request_id == first
+            && matches!(result.outcome, Some(v5::result::Outcome::Error(_)))));
+        assert!(results.iter().any(|result| result.request_id == second
+            && matches!(result.outcome, Some(v5::result::Outcome::Success(_)))));
+        assert!(harness.driver.pending_completions.is_empty());
+        assert!(harness.driver.close.is_none());
     }
 }

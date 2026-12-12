@@ -1,5 +1,5 @@
 use compio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
 };
 use futures_util::FutureExt;
@@ -579,6 +579,72 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
 }
 
 #[compio::test]
+async fn responses_question_answer_extends_prefix_without_answer_source() {
+    use ycoding_core::{
+        session::autonomy::{DecisionChange, DecisionMode, Service as Autonomy},
+        tools::{builtin::question::Question, policy::forms::Forms},
+    };
+
+    const QUESTION: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_question\",\"call_id\":\"call_question\",\"type\":\"function_call\",\"name\":\"question\",\"arguments\":\"{\\\"questions\\\":[{\\\"header\\\":\\\"Build\\\",\\\"question\\\":\\\"Which build mode?\\\",\\\"options\\\":[{\\\"label\\\":\\\"Debug (Recommended)\\\",\\\"description\\\":\\\"Local development\\\"}]}]}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_question\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let fixture = tool_fixture::ToolFixture::new();
+    fixture.authority.session("ses_one", None, 2, false, None);
+    let session_id = session::Id::new("ses_one").unwrap();
+    Autonomy::new(fixture.authority.store.client())
+        .set_decisions(
+            &session_id,
+            DecisionChange::new(None, None, Some(DecisionMode::Auto)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let store = support::store();
+    initial_context(&store);
+    admit(&Service::new(store.client())).await;
+    let tools = registry();
+    let registration = tools
+        .register(
+            vec![(
+                "question".into(),
+                Arc::new(Question {
+                    forms: Forms::new(fixture.authority.authority(), fixture.authority.publisher()),
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![QUESTION, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_agent(
+        &store,
+        &endpoint,
+        tools,
+        agent::empty("test".into()),
+    )));
+    coordinator.run(&session_id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "ordinary question result");
+    let next: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
+    let output = next["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        output,
+        "Questions answered: \"Which build mode?\"=\"Debug (Recommended)\". Continue with the recorded answers."
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    drop(registration);
+    fixture.cleanup();
+}
+
+#[compio::test]
 async fn responses_shell_escalation_result_preserves_prefix() {
     use ycoding_core::{
         platform::shell::Shell,
@@ -653,6 +719,19 @@ async fn responses_shell_escalation_result_preserves_prefix() {
     let first = requests.recv().await.unwrap();
     let second = requests.recv().await.unwrap();
     assert_prefix(&first, &second, "shell escalation result");
+    let first: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
+    let shell_definition = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "shell")
+        .unwrap();
+    let guidance = shell_definition["parameters"]["properties"]["background"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(guidance.contains("foreground"), "{guidance}");
+    assert!(guidance.contains("decision"), "{guidance}");
     assert!(ycoding_schema::stringify_json(&second).contains("prefix-shell"));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
@@ -1841,66 +1920,6 @@ async fn admit_synthetic(service: &Service, name: &str, text: &str, delivery: &s
         .unwrap();
 }
 
-async fn server_post_write_gated(
-    replies: Vec<(u16, &'static str, &'static str)>,
-    mut gate: Option<futures_channel::oneshot::Receiver<()>>,
-) -> (
-    String,
-    async_channel::Receiver<ycoding_schema::JsonValue>,
-    ycoding_core::exec::TaskHandle<()>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = async_channel::unbounded();
-    let task = ycoding_core::exec::spawn_local(async move {
-        for (status, extra, reply) in replies {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let boundary = loop {
-                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
-                assert!(read > 0);
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                    break boundary + 4;
-                }
-            };
-            let header = std::str::from_utf8(&request[..boundary]).unwrap();
-            let length = header
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|value| value.trim().parse::<usize>().unwrap())
-                })
-                .unwrap();
-            while request.len() - boundary < length {
-                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
-                assert!(read > 0);
-                request.extend_from_slice(&buffer[..read]);
-            }
-            let body =
-                parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
-                    .unwrap();
-            send.try_send(body).unwrap();
-            let response = format!(
-                "HTTP/1.1 {status} Response\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{reply}",
-                if status == 200 {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-                reply.len() + usize::from(extra.contains("x-fixture-truncate: true"))
-            );
-            stream.write_all(response.into_bytes()).await.0.unwrap();
-            stream.flush().await.unwrap();
-            if let Some(gate) = gate.take() {
-                gate.await.unwrap();
-            }
-        }
-    });
-    (address, receive, task)
-}
-
 async fn server_unlimited(
     reply: &'static str,
 ) -> (
@@ -2087,13 +2106,6 @@ fn anthropic_opus_local(
     )
 }
 
-const RESPONSES_REASONING_ONLY: &str = concat!(
-    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_hidden_only\",\"type\":\"reasoning\",\"encrypted_content\":\"enc_hidden_only\",\"summary\":[]}}\n\n",
-    "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_hidden_only\",\"summary_index\":0,\"delta\":\"Hidden responses thought\"}\n\n",
-    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_hidden_only\",\"type\":\"reasoning\",\"encrypted_content\":\"enc_hidden_only\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Hidden responses thought\"}]}}\n\n",
-    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_reasoning_only\",\"status\":\"completed\",\"output\":[{\"id\":\"rs_hidden_only\",\"type\":\"reasoning\",\"encrypted_content\":\"enc_hidden_only\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Hidden responses thought\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
-);
-
 const ANTHROPIC_THINKING_ONLY: &str = concat!(
     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
     "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
@@ -2102,11 +2114,6 @@ const ANTHROPIC_THINKING_ONLY: &str = concat!(
     "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
     "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
     "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-);
-
-const RESPONSES_HOSTED_TOOL_TRUNCATED: &str = concat!(
-    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ws_recovery\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"action\":{\"type\":\"search\",\"query\":\"prefix\"}}}\n\n",
-    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_recovery\",\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"prefix\"}}}\n\n",
 );
 
 const ANTHROPIC_TOOL_TRUNCATED: &str = concat!(
@@ -2430,6 +2437,10 @@ async fn fallback_reroute_restart_does_not_invert_assistant_before_observations(
 
 #[compio::test]
 async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_prompt() {
+    const CORRUPT_RESPONSES: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_part\",\"output_index\":0,\"content_index\":0,\"delta\":\"Corrupt partial answer\"}\n\n",
+        "data: {not json}\n\n",
+    );
     let mut failures = Vec::new();
 
     {
@@ -2437,12 +2448,8 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, requests, llm_server) = server(vec![
-            RESPONSES_REASONING_ONLY,
-            RESPONSES_TEXT,
-            RESPONSES_TEXT,
-        ])
-        .await;
+        let (endpoint, requests, llm_server) =
+            server(vec![CORRUPT_RESPONSES, RESPONSES_TEXT, RESPONSES_TEXT]).await;
         let services = responses_services_custom(
             &store,
             &endpoint,
@@ -2456,7 +2463,7 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
         let coordinator = Coordinator::new(Arc::new(Local::new(services)));
         let id = session::Id::new("ses_one").unwrap();
         coordinator.run(&id).await.unwrap();
-        let _first = requests.recv().await.unwrap();
+        let first = requests.recv().await.unwrap();
         let second = requests.recv().await.unwrap();
         admit_input(&service, "next", "Next user prompt", "steer").await;
         coordinator.run(&id).await.unwrap();
@@ -2466,10 +2473,10 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
 
         let second_wire = ycoding_schema::stringify_json(&second);
         assert!(
-            !second_wire.contains("Hidden responses thought")
-                && !second_wire.contains("rs_hidden_only"),
+            !second_wire.contains("Corrupt partial answer"),
             "step 2 recovery should strip unfinished step 1 assistant: {second_wire}"
         );
+        assert_prefix(&first, &second, "responses corrupt output recovery");
         if let Err(error) = check_prefix(
             &second,
             &third,
@@ -2480,8 +2487,7 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
         let second_json = to_serde(&second);
         let third_json = to_serde(&third);
         let third_wire = third_json.to_string();
-        if third_wire.contains("Hidden responses thought") || third_wire.contains("rs_hidden_only")
-        {
+        if third_wire.contains("Corrupt partial answer") {
             failures.push(format!(
                 "responses: stripped unfinished step 1 assistant reappeared in step 3 input: {:#}",
                 third_json["input"]
@@ -2546,148 +2552,33 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
 }
 
 #[compio::test]
-async fn tool_recovery_retains_tool_definitions_on_responses_and_anthropic() {
-    let mut failures = Vec::new();
-
-    for (label, anthropic) in [("responses", false), ("anthropic", true)] {
-        let store = support::store();
-        initial_context(&store);
-        let service = Service::new(store.client());
-        admit(&service).await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let tools = registry();
-        let (released, gate) = futures_channel::oneshot::channel();
-        let released = Arc::new(std::sync::Mutex::new(Some(released)));
-        let called = calls.clone();
-        let _registration = tools
-            .register(
-                vec![(
-                    "echo".into(),
-                    Arc::new(ycoding_core::tools::registry::DynamicTool::new(
-                        "Echo input",
-                        parse_json(
-                            r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#,
-                        )
-                        .unwrap(),
-                        None,
-                        None,
-                        move |input, _| {
-                            let called = called.clone();
-                            let released = released.clone();
-                            Box::pin(async move {
-                                called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                if let Some(released) = released.lock().unwrap().take() {
-                                    released.send(()).unwrap();
-                                }
-                                Ok(ycoding_ai::llm::ToolOutput {
-                                    structured: input,
-                                    content: Vec::new(),
-                                })
-                            })
-                        },
-                    )),
-                )],
-                ycoding_core::tools::registry::Options::direct(),
-            )
-            .unwrap();
-        let (replies, gate) = if anthropic {
-            (
-                vec![
-                    (
-                        200,
-                        "x-fixture-truncate: true\r\n",
-                        ANTHROPIC_TOOL_TRUNCATED,
-                    ),
-                    (200, "", THINKING),
-                ],
-                Some(gate),
-            )
-        } else {
-            (
-                vec![
-                    (
-                        200,
-                        "x-fixture-truncate: true\r\n",
-                        RESPONSES_HOSTED_TOOL_TRUNCATED,
-                    ),
-                    (200, "", RESPONSES_TEXT),
-                ],
-                None,
-            )
-        };
-        let (endpoint, requests, llm_server) = server_post_write_gated(replies, gate).await;
-        let local = if anthropic {
-            anthropic_opus_local(&store, &endpoint, tools, Arc::new(SteadyClock::new()))
-        } else {
-            Local::new(responses_services_custom(
-                &store,
-                &endpoint,
-                tools,
-                vec![agent::empty("build".into())],
-                vec![],
-                Arc::new(SteadyClock::new()),
-                false,
-                true,
-            ))
-        };
-        let coordinator = Coordinator::new(Arc::new(local));
-        ycoding_core::exec::timeout(
-            std::time::Duration::from_secs(10),
-            coordinator.run(&session::Id::new("ses_one").unwrap()),
-        )
+async fn anthropic_unsettled_tool_does_not_change_the_recovery_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let (endpoint, requests, llm_server) = server(vec![ANTHROPIC_TOOL_TRUNCATED, THINKING]).await;
+    let coordinator = Coordinator::new(Arc::new(anthropic_opus_local(
+        &store,
+        &endpoint,
+        tools,
+        Arc::new(SteadyClock::new()),
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
         .await
-        .unwrap_or_else(|_| panic!("{label}: tool recovery timed out"))
         .unwrap();
-        let first = requests.recv().await.unwrap();
-        let second = requests.recv().await.unwrap();
-        llm_server.await.unwrap();
-        coordinator.shutdown().await.unwrap();
-
-        if anthropic {
-            assert_eq!(
-                calls.load(std::sync::atomic::Ordering::SeqCst),
-                1,
-                "{label}: tool must execute once"
-            );
-        }
-        let first_json = to_serde(&first);
-        let second_json = to_serde(&second);
-        assert!(
-            first_json
-                .get("tools")
-                .and_then(|tools| tools.as_array())
-                .is_some_and(|tools| !tools.is_empty()),
-            "{label}: step 1 must send tool definitions"
-        );
-        if second_json.get("tools") != first_json.get("tools") {
-            failures.push(format!(
-                "{label}: tool recovery cleared/changed tools\nstep 1: {:#?}\nstep 2: {:#?}",
-                first_json.get("tools"),
-                second_json.get("tools")
-            ));
-        }
-        let expected_tool_choice = if anthropic {
-            serde_json::json!({"type": "none"})
-        } else {
-            serde_json::json!("none")
-        };
-        if second_json.get("tool_choice") != Some(&expected_tool_choice) {
-            failures.push(format!(
-                "{label}: expected tool_choice {expected_tool_choice}, got {:?}",
-                second_json.get("tool_choice")
-            ));
-        }
-        let prefix = if anthropic {
-            check_anthropic_prefix(&first_json, &second_json)
-        } else {
-            check_prefix(&first, &second, "responses tool recovery")
-        };
-        if let Err(error) = prefix {
-            failures.push(format!("{label}: {error}"));
-        }
-    }
-
-    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    let first = to_serde(&requests.recv().await.unwrap());
+    let recovery = to_serde(&requests.recv().await.unwrap());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!recovery.to_string().contains("call_recovery"));
+    assert_eq!(first["tools"], recovery["tools"]);
+    assert_eq!(recovery["tool_choice"], serde_json::json!({"type": "none"}));
+    check_anthropic_prefix(&first, &recovery).unwrap();
+    llm_server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
 }
 
 #[compio::test]

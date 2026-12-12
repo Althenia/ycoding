@@ -277,12 +277,22 @@ fn v2_sandbox(value: &JsonValue) -> Result<Option<JsonObject>, RpcError> {
     Ok(Some(record.clone()))
 }
 
+fn expect_bool(value: &JsonValue) -> Result<bool, RpcError> {
+    match value {
+        JsonValue::Bool(flag) => Ok(*flag),
+        other => Err(invalid(format!(
+            "invalid type: {}, expected a boolean",
+            unexpected(Some(other))
+        ))),
+    }
+}
+
 pub fn decode_discover_v2(params: Option<&JsonValue>) -> Result<DiscoverV2Params, RpcError> {
     match params {
         Some(JsonValue::Array(items)) => {
             if items.is_empty() {
                 return Err(invalid(
-                    "invalid length 0, expected struct DiscoverV2CapabilitiesRequest with 2 elements",
+                    "invalid length 0, expected struct DiscoverV2CapabilitiesRequest with 3 elements",
                 ));
             }
             let cwd = v2_path_uri(&items[0])?;
@@ -291,26 +301,41 @@ pub fn decode_discover_v2(params: Option<&JsonValue>) -> Result<DiscoverV2Params
             } else {
                 None
             };
-            if items.len() > 2 {
+            let force_reload = if items.len() > 2 {
+                Some(expect_bool(&items[2])?)
+            } else {
+                None
+            };
+            if items.len() > 3 {
                 return Err(invalid(format!(
                     "invalid length {}, expected fewer elements in array",
                     items.len()
                 )));
             }
-            Ok(DiscoverV2Params { cwd, sandbox })
+            Ok(DiscoverV2Params {
+                cwd,
+                sandbox,
+                force_reload,
+            })
         }
         Some(JsonValue::Object(record)) => {
             let mut cwd = None;
             let mut sandbox = None;
+            let mut force_reload = None;
             for (key, value) in record.iter() {
                 match lossy(key).as_str() {
                     "cwd" => cwd = Some(v2_path_uri(value)?),
                     "sandbox" => sandbox = v2_sandbox(value)?,
+                    "forceReload" => force_reload = Some(expect_bool(value)?),
                     _ => {}
                 }
             }
             match cwd {
-                Some(cwd) => Ok(DiscoverV2Params { cwd, sandbox }),
+                Some(cwd) => Ok(DiscoverV2Params {
+                    cwd,
+                    sandbox,
+                    force_reload,
+                }),
                 None => Err(invalid("missing field `cwd`")),
             }
         }

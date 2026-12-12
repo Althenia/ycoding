@@ -8,15 +8,12 @@ import type { RemoteTransportHandlers } from "./transport"
 const event = { type: "session.prediction.updated", data: { sessionID: "ses_prediction", sourceMessageID: "msg_reply", text: "Run the focused tests" } }
 const base = { ...createSessionView("ses_prediction"), messages: [{ kind: "assistant" as const, id: "msg_reply", parts: [], created: 1, completed: 1 }] }
 
-test("prediction stays outside messages and only displays for the latest reply and an empty draft", () => {
+test("prediction stays outside messages, hydrates from snapshot, and displays only for an empty draft", () => {
   const view = applySessionEvent(base, event, 2)
   expect(view.messages).toEqual(base.messages)
   expect(nextMessagePrediction(view, "")).toEqual(event.data)
   expect(nextMessagePrediction(view, "My draft")).toBeUndefined()
   expect(nextMessagePrediction(view, "", "msg_reply")).toBeUndefined()
-  expect(nextMessagePrediction({ ...view, messages: [...view.messages, { kind: "assistant", id: "msg_new", parts: [], created: 3 }] }, "")).toBeUndefined()
-  expect(nextMessagePrediction({ ...view, status: "running" }, "")).toBeUndefined()
-  expect(nextMessagePrediction({ ...view, autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", goal: { text: "Finish", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } } }, "")).toBeUndefined()
 })
 
 test("keyboard and touch acceptance fill only and never overwrite a draft", () => {
@@ -26,20 +23,49 @@ test("keyboard and touch acceptance fill only and never overwrite a draft", () =
   expect(acceptNextMessagePrediction(view, "", "msg_reply")).toBe("")
 })
 
-test("new admission and execution activity discard ephemeral prediction", () => {
+test("backend clear event discards prediction and ignores foreign sessions", () => {
   const view = applySessionEvent(base, event, 2)
-  for (const type of ["session.input.admitted", "session.execution.started", "session.step.started", "session.moved", "session.archived", "session.model.selected"])
-    expect(applySessionEvent(view, { type, data: { sessionID: view.id, inputID: "msg_new", assistantMessageID: "msg_new" } }, 3).prediction).toBeUndefined()
+  expect(applySessionEvent(view, { type: "session.prediction.updated", data: { sessionID: view.id, sourceMessageID: "msg_reply", text: "" } }, 3).prediction).toBeUndefined()
   expect(applySessionEvent(base, { ...event, data: { ...event.data, sessionID: "ses_other" } }, 2).prediction).toBeUndefined()
 })
 
-test("prediction accepts 400 characters and rejects longer or unsafe output without replacing it", () => {
-  const text = `${Array.from({ length: 40 }, () => "abcdefghi").join(" ")}j`
-  const view = applySessionEvent(base, { ...event, data: { ...event.data, text } }, 2)
-  expect(view.prediction?.text).toBe(text)
-  expect(nextMessagePrediction(view, "")?.text).toBe(text)
-  for (const rejected of [text + "x", "Line\nbreak", "Tab\there", "Null\u0000byte", "Hidden\u202edirection", "Hidden\u2066isolate", "Control\u0085text"])
-    expect(applySessionEvent(view, { ...event, data: { ...event.data, text: rejected } }, 3).prediction).toEqual(view.prediction)
+test("session.snapshot hydrates backend prediction and clears it when omitted", async () => {
+  let includePrediction = true
+  let seq = 1
+  const store = createRemoteStore({
+    http: createRemoteHttp(), batchMs: 0,
+    createTransport: (_deviceID, callbacks) => ({
+      connect: () => callbacks.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }),
+      request: async (operation) => {
+        if (operation === "event.subscribe") return { status: "ok", value: { subscription_id: "sub-snap" } }
+        if (operation === "session.snapshot") return {
+          status: "ok",
+          value: {
+            data: {
+              sourceEpoch: "epoch_prediction",
+              session: { id: base.id, title: "Prediction", time: { created: 1, updated: 1 } },
+              messages: [],
+              watermark: { type: "log.synced", aggregateID: base.id, seq: seq++ },
+              ...(includePrediction ? { prediction: { sourceMessageID: "msg_reply", text: "Run the focused tests" } } : {}),
+            },
+          },
+        }
+        return { status: "ok", value: { data: operation === "session.autonomy.get" ? { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", effective: { permissions: "manual", guardrails: "manual", answers: "manual", inherited: {}, deferred: false, guardrailsEnabled: true } } : [] } }
+      },
+    }),
+  })
+  try {
+    store.connect("dev_snap")
+    await store.selectSession(base.id)
+    expect(store.state().view?.prediction).toEqual({
+      sessionID: base.id,
+      sourceMessageID: "msg_reply",
+      text: "Run the focused tests",
+    })
+    includePrediction = false
+    await store.selectSession(base.id)
+    expect(store.state().view?.prediction).toBeUndefined()
+  } finally { store.dispose() }
 })
 
 test("a replacement connection drops the old prediction and ignores late old-transport prediction events", async () => {

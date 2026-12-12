@@ -23,7 +23,7 @@ use std::{
 use support::{record, services, start, world};
 use ycoding_core::{
     resources::{catalog::models_dev, config},
-    ycoding_schema::{parse_json, session::Id, session_pending},
+    ycoding_schema::{LosslessString, ObjectEncoder, parse_json, session::Id, session_pending},
     ycoding_store::{
         Metadata, Options, Store, native, project,
         session::{self, MessageTable, SessionTable},
@@ -1044,6 +1044,26 @@ async fn registered_app_server_lists_workspace_threads_and_rejects_outside_reads
 #[compio::test]
 async fn reconnect_attaches_a_thread_and_rehydrates_all_structured_conversation_pages() {
     seed_history().await;
+    world()
+        .core
+        .sessions
+        .publish(session::NewEvent {
+            id: "evt_native_app_large".into(),
+            aggregate_id: HISTORY.into(),
+            created: 104,
+            type_: "session.synthetic.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", HISTORY)
+                .field(
+                    "text",
+                    &LosslessString::from(
+                        "x".repeat(ycoding_protocol::limits::SERVER_FRAME_BYTES as usize),
+                    ),
+                )
+                .finish(),
+        })
+        .await
+        .unwrap();
     let runtime = RuntimeFixture::start("history").await;
     let mut first = runtime.open(WORKSPACE).await;
     let observed = first

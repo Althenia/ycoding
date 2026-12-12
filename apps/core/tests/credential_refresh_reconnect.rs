@@ -140,7 +140,7 @@ fn harness() -> Harness {
                     prompts: None,
                     remote: Some(true),
                 },
-                authorize: Arc::new(move |_| {
+                authorize: Arc::new(move |_, _| {
                     let authorize = authorize.clone();
                     Box::pin(async move {
                         authorize.authorizations.fetch_add(1, Ordering::SeqCst);
@@ -183,7 +183,7 @@ fn harness() -> Harness {
                     prompts: None,
                     remote: Some(true),
                 },
-                authorize: Arc::new(|_| Box::pin(async { Err(Error::Rejected) })),
+                authorize: Arc::new(|_, _| Box::pin(async { Err(Error::Rejected) })),
                 refresh: None,
                 label: None,
             });

@@ -13,8 +13,6 @@ pub use state::{Authority, Error, Event, Publisher, SessionAuthority, Wait};
 use ycoding_schema::{LosslessString, permission};
 
 pub(crate) const ANSWER_THRESHOLD: f64 = 0.8;
-pub(crate) const PROGRESSION: &str =
-    "Continue with the next bounded step within the authorized scope.";
 
 pub(crate) fn recommended(label: &LosslessString) -> bool {
     let suffix = " (Recommended)".encode_utf16().collect::<Vec<_>>();

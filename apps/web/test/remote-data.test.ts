@@ -304,16 +304,16 @@ describe("remote data", () => {
   })
   test("coalesces missing attention roots into one first-page reload during a status burst", async () => {
     const test = await setup()
+    const workspaceReads = () => test.relay.requests.filter((request) => request.operation === "session.list" && request.input?.workspace !== undefined)
     try {
       await test.store.load()
-      await waitFor(() => test.store.state().sessions.length === 2)
-      const before = test.relay.requests.filter((request) => request.operation === "session.list").length
+      await waitFor(() => test.store.state().sessions.length === 2 && test.store.state().carouselStatus === "ready")
+      const before = workspaceReads().length
       test.relay.pushStatus([], ["ses_missing"])
       test.relay.pushStatus(["ses_missing"], ["ses_missing"])
       test.relay.pushStatus(["ses_missing"], [])
-      await waitFor(() => test.relay.requests.filter((request) => request.operation === "session.list").length > before)
-      expect(test.relay.requests.filter((request) => request.operation === "session.list")).toHaveLength(before + 1)
-      expect(test.store.state().sessionStatus?.running.has("ses_missing")).toBe(true)
+      await waitFor(() => workspaceReads().length > before && test.store.state().sessionStatus?.running.has("ses_missing") === true && test.store.state().sessionStatus?.attention.size === 0)
+      expect(workspaceReads()).toHaveLength(before + 1)
     } finally { await test.stop() }
   })
 

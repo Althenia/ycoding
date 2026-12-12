@@ -1,5 +1,5 @@
 use crate::client::{
-    AttachmentAsset, Cancellation, Client, DOTS_ALLOW_ERROR, DOTS_ALLOW_ERROR_BYTES,
+    AttachmentAsset, Cancellation, Client, ClientError, DOTS_ALLOW_ERROR, DOTS_ALLOW_ERROR_BYTES,
 };
 use crate::ui::MessagePart;
 use serde::{Deserialize, Serialize};
@@ -543,6 +543,12 @@ impl Workspace {
         } else {
             WorkspaceError::Read
         };
+        let failed = |error| match error {
+            ClientError::ReadUnavailable if !mutation => {
+                after("The backend is temporarily unable to complete this read.")
+            }
+            _ => after(FAILED),
+        };
         let descriptor = OPERATIONS
             .iter()
             .find(|entry| entry.diagnostic_name == name)
@@ -587,9 +593,9 @@ impl Workspace {
                 let mut future = lease.client.request(request, lease.cancel.clone());
                 let first = future.as_mut().poll(cx);
                 in_flight = Some(future);
-                first.map_err(|_| after(FAILED))
+                first.map_err(failed)
             } else if let Some(future) = &mut in_flight {
-                future.as_mut().poll(cx).map_err(|_| after(FAILED))
+                future.as_mut().poll(cx).map_err(failed)
             } else {
                 Poll::Ready(Err(before("Native request was not started.")))
             }

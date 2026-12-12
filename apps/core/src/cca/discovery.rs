@@ -1515,6 +1515,9 @@ pub fn parse_skill_metadata(contents: &str) -> Result<ParsedSkillMetadata, Strin
 const PLUGINS_CACHE_DIR: &str = "plugins/cache";
 const REMOTE_PLUGIN_INSTALL_METADATA_FILE: &str = ".codex-remote-plugin-install.json";
 const DEFAULT_PLUGIN_VERSION: &str = "local";
+const BUNDLED_DOTS_PLUGIN_ID: &str = "ycoding-app-tools@ycoding";
+const BUNDLED_DOTS_PLUGIN_DIR: &str = "ycoding-app-tools";
+const BUNDLED_DOTS_PLUGIN_DEFAULT_VERSION: &str = "0.1.0";
 const AGENTS_SKILLS_SUFFIX: &str = ".agents/skills";
 const MAX_LOCATIONS: usize = 512;
 const MAX_LOCATION_WARNINGS: usize = 64;
@@ -1848,6 +1851,7 @@ struct LocationRequest {
     user_home: Option<String>,
     system_skills_root: String,
     dots_skills_root: String,
+    dots_app_plugin_root: String,
 }
 
 async fn resolve_location_request(
@@ -1901,6 +1905,10 @@ async fn resolve_location_request(
         dots_skills_root: join(
             &environment.data_directory.to_string_lossy(),
             &["dots", "skills"],
+        ),
+        dots_app_plugin_root: join(
+            &environment.data_directory.to_string_lossy(),
+            &["dots", "plugins", BUNDLED_DOTS_PLUGIN_DIR],
         ),
     })
 }
@@ -2105,6 +2113,36 @@ async fn discover_cached_plugins(
     }
     Ok((locations, warnings))
 }
+async fn read_bundled_plugin_version(tree: &super::connection::ReadTree, root: &str) -> String {
+    let Ok(target) = uri(&join(root, &[".codex-plugin", "plugin.json"])) else {
+        return BUNDLED_DOTS_PLUGIN_DEFAULT_VERSION.to_owned();
+    };
+    let Ok(bytes) = tree.read_file(&target).await else {
+        return BUNDLED_DOTS_PLUGIN_DEFAULT_VERSION.to_owned();
+    };
+    let Ok(contents) = String::from_utf8(bytes) else {
+        return BUNDLED_DOTS_PLUGIN_DEFAULT_VERSION.to_owned();
+    };
+    let Ok(parsed) = parse_json(&contents) else {
+        return BUNDLED_DOTS_PLUGIN_DEFAULT_VERSION.to_owned();
+    };
+    let Ok(fields) = json_struct(&parsed, &["version"]) else {
+        return BUNDLED_DOTS_PLUGIN_DEFAULT_VERSION.to_owned();
+    };
+    json_string(get(&fields, "version"), false)
+        .ok()
+        .flatten()
+        .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| BUNDLED_DOTS_PLUGIN_DEFAULT_VERSION.to_owned())
+}
+
+enum PrewarmKind {
+    Cache,
+    BundledPlugin,
+    Standalone(String),
+}
+
 async fn prewarm_locations(
     source: &Arc<dyn ReadTreeSource>,
     request: &LocationRequest,
@@ -2138,34 +2176,58 @@ async fn prewarm_locations(
             standalone.push((id, root));
         }
     }
-    let mut trees: Vec<(super::connection::ReadTree, String, Option<String>)> = vec![];
+    let mut trees: Vec<(super::connection::ReadTree, String, PrewarmKind)> = vec![];
     let outcome = async {
-        let all = std::iter::once((None, cache.clone()))
+        let all = std::iter::once((PrewarmKind::Cache, cache.clone()))
+            .chain(std::iter::once((
+                PrewarmKind::BundledPlugin,
+                request.dots_app_plugin_root.clone(),
+            )))
             .chain(
                 standalone
                     .iter()
-                    .map(|(id, root)| (Some(id.clone()), root.clone())),
+                    .map(|(id, root)| (PrewarmKind::Standalone(id.clone()), root.clone())),
             )
             .collect::<Vec<_>>();
-        for (id, root) in all {
+        for (kind, root) in all {
             if let Some(tree) = existing_directory_tree(source, &root, ctx).await? {
-                trees.push((tree, root, id));
+                trees.push((tree, root, kind));
             }
         }
         let mut result = CapabilityLocations {
             locations: vec![],
             warnings: vec![],
         };
-        for (tree, root, id) in &trees {
-            match id {
-                None => {
+        for (tree, root, kind) in &trees {
+            match kind {
+                PrewarmKind::Cache => {
                     let (locations, warnings) = discover_cached_plugins(tree, root)
                         .await
                         .map_err(|message| ExecutorError::new(-32603, message))?;
                     result.locations.extend(locations);
                     result.warnings.extend(warnings);
                 }
-                Some(id) => result.locations.push(CapabilityLocation {
+                PrewarmKind::BundledPlugin => {
+                    let root_uri = uri(root)?;
+                    if !result.locations.iter().any(|existing| {
+                        existing
+                            .plugin
+                            .as_ref()
+                            .is_some_and(|plugin| plugin.id == BUNDLED_DOTS_PLUGIN_ID)
+                    }) {
+                        let version = read_bundled_plugin_version(tree, root).await;
+                        result.locations.push(CapabilityLocation {
+                            root: root_uri,
+                            standalone_root_id: None,
+                            plugin: Some(InstalledPlugin {
+                                id: BUNDLED_DOTS_PLUGIN_ID.to_owned(),
+                                version,
+                                remote_plugin_id: None,
+                            }),
+                        });
+                    }
+                }
+                PrewarmKind::Standalone(id) => result.locations.push(CapabilityLocation {
                     root: uri(root)?,
                     standalone_root_id: Some(id.clone()),
                     plugin: None,
@@ -2775,14 +2837,20 @@ pub fn decode_discover_v2_params(params: &PValue) -> Result<Option<PValue>, Exec
         PValue::Array(items) => {
             if items.is_empty() {
                 return Err(params_error(
-                    "invalid length 0, expected struct DiscoverV2CapabilitiesRequest with 2 elements",
+                    "invalid length 0, expected struct DiscoverV2CapabilitiesRequest with 3 elements",
                 ));
             }
             decode_path_uri(&items[0])?;
             if items.len() > 1 {
                 sandbox = decode_sandbox(&items[1])?;
             }
-            if items.len() > 2 {
+            if items.len() > 2 && !matches!(items[2], PValue::Bool(_)) {
+                return Err(params_error(format!(
+                    "invalid type: {}, expected a boolean",
+                    unexpected(&items[2])
+                )));
+            }
+            if items.len() > 3 {
                 return Err(params_error(format!(
                     "invalid length {}, expected fewer elements in array",
                     items.len()
@@ -2797,6 +2865,11 @@ pub fn decode_discover_v2_params(params: &PValue) -> Result<Option<PValue>, Exec
                     cwd = true;
                 } else if key.as_str() == Some("sandbox") {
                     sandbox = decode_sandbox(value)?;
+                } else if key.as_str() == Some("forceReload") && !matches!(value, PValue::Bool(_)) {
+                    return Err(params_error(format!(
+                        "invalid type: {}, expected a boolean",
+                        unexpected(value)
+                    )));
                 }
             }
             if !cwd {

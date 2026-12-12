@@ -24,12 +24,13 @@ import { frameReservation } from "../../../apps/shared/src/remote/index"
 import { harness } from "./support/relay"
 
 test.each([
-  ["same epoch", "backend-epoch", false],
-  ["replacement epoch", "replacement-epoch", false],
-  ["same epoch after a finite session log ends", "backend-epoch", true],
+  ["same epoch", "backend-epoch", false, false],
+  ["replacement epoch", "replacement-epoch", false, false],
+  ["same epoch after a finite session log ends", "backend-epoch", true, false],
+  ["an unannounced event epoch", "backend-epoch", false, true],
 ] as const)(
   "scoped invalidation with %s keeps sibling streams and fences the changed Session's epoch",
-  async (_name, epoch, finishedLog) => {
+  async (_name, epoch, finishedLog, mismatchedBatch) => {
     const h = await harness()
     const agent = await h.attach("agent", "agent")
     const first = await h.attach("first")
@@ -174,6 +175,22 @@ test.each([
       )
     }
     const epochs = [first.connectionEpoch, second.connectionEpoch]
+    if (mismatchedBatch) {
+      expect(await emit([["affected", "ses_affected", "unannounced"], ["other", "ses_other", source]])).toEqual({
+        first: ["other"],
+        second: ["other"],
+      })
+      expect(h.collected.get("first")?.flatMap((entry) => entry.decisions)).toContainEqual(expect.objectContaining({
+        type: "resync", scope: scope("ses_affected"), sourceEpoch: source,
+      }))
+      expect(h.collected.get("second")?.flatMap((entry) => entry.decisions)).not.toContainEqual(expect.objectContaining({
+        type: "resync", scope: scope("ses_affected"),
+      }))
+      expect([first.connectionEpoch, second.connectionEpoch]).toEqual(epochs)
+      expect(h.close).toEqual([])
+      expect(h.relay.agentConnected()).toBe(true)
+      return
+    }
     const body = {
       case: "control" as const,
       value: create(ControlSchema, {

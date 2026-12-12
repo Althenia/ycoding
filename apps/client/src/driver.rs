@@ -177,7 +177,7 @@ impl Owner {
 
 pub(crate) enum TrackKind {
     Index,
-    Session,
+    Session(String),
     Log(StreamPlan),
 }
 
@@ -679,7 +679,7 @@ impl Driver {
         };
         let desired = match kind {
             TrackKind::Index => INDEX_BUDGET_BYTES,
-            TrackKind::Session | TrackKind::Log(_) => SESSION_BUDGET_BYTES,
+            TrackKind::Session(_) | TrackKind::Log(_) => SESSION_BUDGET_BYTES,
         };
         let Some(budget) = self.budgets.allocate(desired) else {
             let _ = reply.send(Err(Error::RequestRejected(ProtocolError::Limit)));
@@ -706,7 +706,7 @@ impl Driver {
         };
         let (durable_tx, receive) = async_channel::bounded(limits::EVENT_BATCH_COUNT as usize);
         let (delta_tx, deltas) = match kind {
-            TrackKind::Session => {
+            TrackKind::Session(_) => {
                 let (tx, rx) = async_channel::bounded(limits::EVENT_BATCH_COUNT as usize);
                 (Some(tx), Some(rx))
             }
@@ -764,10 +764,11 @@ impl Driver {
             .collect::<Vec<_>>();
         for id in abandoned {
             let now = self.now();
-            let decisions = self
-                .connection
-                .cancel_request(&id, now)
-                .map_err(Error::Protocol)?;
+            let decisions = match self.connection.cancel_request(&id, now) {
+                Ok(decisions) => decisions,
+                Err(ProtocolError::Limit) if !self.connection.is_closed() => break,
+                Err(error) => return Err(Error::Protocol(error)),
+            };
             self.apply(decisions, 0)?;
         }
         let now = self.now();
@@ -1340,12 +1341,11 @@ fn assemble_event_batch(
         .map_err(|_| MALFORMED_FRAGMENT)?;
     let total = piece.total_bytes as usize;
     let offset = piece.offset as usize;
-    let end = offset + piece.data.len();
     let bound = limits::BULK_PIECE_BYTES as usize;
     if total > limits::BULK_MESSAGE_BYTES as usize
         || piece.data.is_empty()
         || !offset.is_multiple_of(bound)
-        || end > total
+        || offset >= total
         || piece.data.len() != (total - offset).min(bound)
     {
         return Err(MALFORMED_FRAGMENT);
@@ -1376,7 +1376,7 @@ fn assemble_event_batch(
         return Err(MALFORMED_FRAGMENT);
     }
     partial.bytes.extend_from_slice(&piece.data);
-    if end != total {
+    if partial.bytes.len() != total {
         return Ok(None);
     }
     let partial = fragment.take().ok_or(MALFORMED_FRAGMENT)?;
@@ -1393,6 +1393,11 @@ fn assemble_event_batch(
 }
 
 async fn run_track(mut task: TrackTask) {
+    let expected_scope = match &task.kind {
+        TrackKind::Index => wire::scope(v5::scope::Target::Machine(v5::Empty {})),
+        TrackKind::Session(session) => wire::scope(v5::scope::Target::Session(session.clone())),
+        TrackKind::Log(plan) => plan.scope(),
+    };
     let delta_budget = task
         .delta_tx
         .as_ref()
@@ -1443,12 +1448,19 @@ async fn run_track(mut task: TrackTask) {
                 }
                 match frame.body {
                     Some(v5::frame::Body::EventBatch(batch)) => {
+                        if batch.scope != expected_scope {
+                            if subgroup == 0 {
+                                finish(Err(Error::ResyncRequired("event track scope changed")));
+                                return;
+                            }
+                            continue;
+                        }
                         let droppable = subgroup >= 1
-                            || (matches!(task.kind, TrackKind::Session)
+                            || (matches!(task.kind, TrackKind::Session(_))
                                 && frame.delivery_ordinal.is_none()
                                 && batch.events.iter().all(|record| record.durable.is_none()));
                         if droppable {
-                            if !matches!(task.kind, TrackKind::Session) {
+                            if !matches!(task.kind, TrackKind::Session(_)) {
                                 continue;
                             }
                             let (Some(delta_tx), Some(delta_budget)) =
@@ -1496,7 +1508,7 @@ async fn run_track(mut task: TrackTask) {
                                 TrackKind::Log(plan) => {
                                     plan.events(batch, &task.source_epoch, &mut synced)
                                 }
-                                TrackKind::Index | TrackKind::Session => {
+                                TrackKind::Index | TrackKind::Session(_) => {
                                     wire::decode_track_batch(batch, &task.source_epoch)
                                 }
                             };
@@ -1635,6 +1647,11 @@ fn closed_reason(code: Option<u16>, reason: &str) -> &'static str {
 
 fn publish_done_reason(code: PublishDoneStatus, reason: &str) -> &'static str {
     match code {
+        PublishDoneStatus::Known(PublishDoneCode::InternalError)
+            if reason == "event exceeds transfer bound" =>
+        {
+            "event exceeds transfer bound"
+        }
         PublishDoneStatus::Known(PublishDoneCode::InternalError) => "track internal error",
         PublishDoneStatus::Known(PublishDoneCode::Unauthorized) => crate::TRACK_UNAUTHORIZED,
         PublishDoneStatus::Known(PublishDoneCode::TrackEnded) => "track ended",
@@ -1667,6 +1684,103 @@ fn send_disposition(sent: &AtomicBool) -> Error {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn cancellation_waits_for_tiny_capacity_without_retiring_driver() {
+        fn config(role: v5::PeerRole, peer: v5::PeerRole) -> Config {
+            Config {
+                local_role: role,
+                peer_role: peer,
+                source_epoch: "source".into(),
+                connection_epoch: "epoch".into(),
+                budgets: Budgets::default(),
+                authorized_sessions: BTreeSet::new(),
+                authorized_workspaces: BTreeSet::new(),
+                reservation: None,
+                event_types: BTreeSet::new(),
+                tracks: false,
+            }
+        }
+        fn transfer(from: &mut Connection, to: &mut Connection) {
+            while let Some(prepared) = from.prepare_handoff(0) {
+                let bytes = prepared.frame().encode_to_vec();
+                from.handoff(prepared, bytes.len() as u64, 0).unwrap();
+                let token = to.admit_incoming(bytes.len() as u64).unwrap();
+                to.accept_incoming(&token, decode_strict(&bytes).unwrap(), 0)
+                    .unwrap();
+            }
+        }
+        let mut client = Connection::new(
+            config(v5::PeerRole::LocalClient, v5::PeerRole::Server),
+            OPERATIONS.clone(),
+            0,
+        )
+        .unwrap();
+        let mut server = Connection::new(
+            config(v5::PeerRole::Server, v5::PeerRole::LocalClient),
+            OPERATIONS.clone(),
+            0,
+        )
+        .unwrap();
+        client.start(0).unwrap();
+        for _ in 0..4 {
+            transfer(&mut client, &mut server);
+            transfer(&mut server, &mut client);
+        }
+        let mut driver = Driver {
+            connection: client,
+            tracks_enabled: false,
+            source_epoch: Arc::from("source"),
+            connection_epoch: Some("epoch".into()),
+            ready: None,
+            start: Instant::now(),
+            pending: HashMap::new(),
+            backlog: VecDeque::new(),
+            streams: HashMap::new(),
+            tracks: HashMap::new(),
+            next_track: 0,
+            budgets: BudgetPool::new(),
+            fragment_budget: Arc::new(Semaphore::new(limits::BULK_MESSAGE_BYTES as usize)),
+            close: None,
+            stop: Arc::new(Stop::default()),
+        };
+        let request = Request::new("server.get", Scope::Machine, wire::object([]), false).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..limits::PENDING_REQUESTS {
+            let id = driver.enqueue(&request).unwrap();
+            let now = driver.now();
+            let prepared = driver.connection.prepare_handoff(now).unwrap();
+            let bytes = prepared.frame().encoded_len() as u64;
+            driver.connection.handoff(prepared, bytes, now).unwrap();
+            ids.push(id);
+        }
+        let mut blocked = None;
+        for id in ids {
+            let now = driver.now();
+            match driver.connection.cancel_request(&id, now) {
+                Ok(_) => {}
+                Err(ProtocolError::Limit) => {
+                    blocked = Some(id);
+                    break;
+                }
+                Err(error) => panic!("unexpected error: {error:?}"),
+            }
+        }
+        let id = blocked.expect("tiny queue must fill");
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        driver.pending.insert(
+            id.clone(),
+            Pending {
+                sent: Arc::new(AtomicBool::new(true)),
+                plan: None,
+                reply: Reply::Call(reply),
+            },
+        );
+        assert!(driver.cancel_abandoned().is_ok());
+        assert!(driver.pending.contains_key(&id));
+        assert!(!driver.connection.is_closed());
+    }
 
     #[test]
     fn fragments_hold_shared_budget_until_complete_or_abandoned() {

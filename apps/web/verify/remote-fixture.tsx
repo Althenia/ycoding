@@ -1174,6 +1174,10 @@ function createFixtureStore(): Fixture {
       return { placementMessageID: "msg_ledger_assistant", ...file, status: "modified", files: [{ ...file, status: "modified", diff }] }
     }) } }
     if (acceptedPreview && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "msg_assistant", path: "src/remote/store.ts", additions: 2, deletions: 1, status: "modified", files: [{ path: "src/remote/store.ts", diff: "@@ -1 +1,2 @@\n-const old = 1\n+const next = 2\n+export { next }", additions: 2, deletions: 1, status: "modified" }] }] } }
+    if (transcriptProbe && operation === "session.file.read") return input?.path === "/workspace/ycoding/docs/missing.md"
+      ? { status: "ok", value: { data: new TextEncoder().encode("Synthetic file content") } }
+      : { status: "failed", error: { code: "invalid_message", message: "File unavailable" } }
+    if (transcriptProbe && operation === "session.file.open") return { status: "ok", value: { started: true } }
     if (transcriptProbe && operation === "session.todo.list") return { status: "ok", value: { data: [{ content: "Verify stable transcript", status: "in_progress", priority: "high" }] } }
     if (transcriptProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "probe_reply_4", path: "src/probe.ts", additions: 1, deletions: 1, status: "modified", files: [{ path: "src/probe.ts", diff: `@@ -1 +1 @@\n-before\n+${probeCaptured}`, additions: 1, deletions: 1, status: "modified" }] }] } }
     if (connectionMode === "offline" || (sessionInventoryOffline && operation === "session.list")) return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
@@ -1632,7 +1636,7 @@ function createFixtureStore(): Fixture {
       emitEvent(sessionID, { type: "session.input.consumed", data: { sessionID, inputIDs: [inputID] } })
     },
   })
-  Object.assign(window, { remotePendingOperations: pendingOperations, remoteStaleInput: (id: string) => staleInputs.add(id), remoteEmit: (event: unknown) => emitEvent(sessionID, event), remoteSetPendingInputs: (rows: readonly unknown[]) => { pendingInputs = rows; return store.reloadMessages() } })
+  Object.assign(window, { remotePendingOperations: pendingOperations, remoteStaleInput: (id: string) => staleInputs.add(id), remoteEmit: (event: unknown) => emitEvent(sessionID, event), remoteCaptureStep: (assistantMessageID: string) => emitEvent(sessionID, { type: "session.step.ended", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, assistantMessageID, finish: "stop", cost: 0, tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } } } }), remoteSetPendingInputs: (rows: readonly unknown[]) => { pendingInputs = rows; return store.reloadMessages() } })
 
   const laptopSession = { id: "ses_laptop", title: "Laptop release check", projectID: "prj_laptop", location: { directory: "/workspace/laptop" }, agent: "god", model, time: { created: ago(20), updated: ago(2) } }
   const laptopGroup = { id: "workspace_laptop", projectID: "prj_laptop", directory: "/workspace/laptop", name: "Laptop repository" }

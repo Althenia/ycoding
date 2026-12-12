@@ -23,6 +23,8 @@ pub(crate) const SUCCESS: Color = rgb(103, 215, 164);
 pub(crate) const WARNING: Color = rgb(240, 190, 98);
 pub(crate) const ERROR: Color = rgb(239, 125, 132);
 pub(crate) const INFO: Color = rgb(121, 184, 255);
+pub(crate) const FAST: Color = rgb(128, 188, 255);
+pub(crate) const ULTRAFAST: Color = rgb(184, 153, 245);
 pub(crate) const DESTRUCTIVE_TEXT: Color = rgb(10, 10, 10);
 const AGENT_COLORS: [Color; 5] = [
     rgb(92, 156, 245),
@@ -40,6 +42,7 @@ pub(crate) struct Identity<'a> {
     pub agent: Option<(String, Color)>,
     pub profile: Option<&'a str>,
     pub model: Option<String>,
+    pub model_speed_ink: Option<Color>,
     pub variant: Option<&'a str>,
     pub pending: Vec<String>,
     pub leader: bool,
@@ -96,10 +99,7 @@ pub(crate) fn titlecase(value: &str) -> String {
 pub(crate) fn model_label(model: &Value, catalog: &[Value], providers: &[Value]) -> Option<String> {
     let provider = field(model, "providerID")?;
     let id = field(model, "id")?;
-    let entry = catalog
-        .iter()
-        .find(|item| field(item, "providerID") == Some(provider) && field(item, "id") == Some(id));
-    let name = entry
+    let name = catalog_model(catalog, provider, id)
         .and_then(|item| crate::model::display_name(item, catalog))
         .map(str::to_owned)
         .unwrap_or_else(|| titlecase(&id.replace('-', " ")));
@@ -115,6 +115,21 @@ pub(crate) fn model_label(model: &Value, catalog: &[Value], providers: &[Value])
         &provider_name
     };
     Some(format!("{provider_name}/{name}"))
+}
+
+fn catalog_model<'a>(catalog: &'a [Value], provider: &str, id: &str) -> Option<&'a Value> {
+    catalog
+        .iter()
+        .find(|item| field(item, "providerID") == Some(provider) && field(item, "id") == Some(id))
+}
+
+pub(crate) fn model_speed_ink(model: &Value, catalog: &[Value]) -> Option<Color> {
+    let entry = catalog_model(catalog, field(model, "providerID")?, field(model, "id")?)?;
+    match crate::model::speed_tier(entry)? {
+        "fast" => Some(FAST),
+        "ultrafast" => Some(ULTRAFAST),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -249,7 +264,16 @@ enum Segment {
     Agent,
     Profile,
     Model,
+    SpeedIcon,
     Variant,
+}
+
+fn separator(before: Segment, after: Segment) -> &'static str {
+    if before == Segment::SpeedIcon || after == Segment::SpeedIcon {
+        " "
+    } else {
+        " · "
+    }
 }
 
 pub(crate) fn header(identity: &Identity, status: &Status, width: usize) -> Vec<Line> {
@@ -288,6 +312,9 @@ pub(crate) fn header(identity: &Identity, status: &Status, width: usize) -> Vec<
     }
     if let Some(model) = &identity.model {
         segments.push((Segment::Model, model.clone(), SUBDUED));
+        if let Some(ink) = identity.model_speed_ink {
+            segments.push((Segment::SpeedIcon, "⚡︎".into(), ink));
+        }
     }
     if let Some(variant) = identity.variant {
         segments.push((Segment::Variant, variant.to_owned(), SUCCESS));
@@ -297,7 +324,10 @@ pub(crate) fn header(identity: &Identity, status: &Status, width: usize) -> Vec<
             .iter()
             .map(|(_, label, _)| terminal::cell_width(label))
             .sum::<usize>()
-            + items.len().saturating_sub(1) * 3
+            + items
+                .windows(2)
+                .map(|pair| terminal::cell_width(separator(pair[0].0, pair[1].0)))
+                .sum::<usize>()
     };
     let others = segments
         .iter()
@@ -324,6 +354,7 @@ pub(crate) fn header(identity: &Identity, status: &Status, width: usize) -> Vec<
         Segment::Profile,
         Segment::Variant,
         Segment::Agent,
+        Segment::SpeedIcon,
     ] {
         if joined(&segments) > available {
             segments.retain(|(key, ..)| *key != drop);
@@ -339,21 +370,27 @@ pub(crate) fn header(identity: &Identity, status: &Status, width: usize) -> Vec<
     ];
     let middle_room = available;
     let mut middle = 0;
+    let has_speed_icon = segments.iter().any(|(key, ..)| *key == Segment::SpeedIcon);
     for (index, (key, label, color)) in segments.iter().enumerate() {
         if index > 0 {
-            spans.push((chrome(SEPARATOR), " · ".into()));
-            middle += 3;
+            let separator = separator(segments[index - 1].0, *key);
+            spans.push((chrome(SEPARATOR), separator.into()));
+            middle += terminal::cell_width(separator);
         }
+        let bg = if identity.leader && *key != Segment::SpeedIcon {
+            BAND
+        } else {
+            CHROME
+        };
+        spans.push((style(*color, bg, false), label.clone()));
+        middle += terminal::cell_width(label);
         if !identity.leader {
-            spans.push((chrome(*color), label.clone()));
-            middle += terminal::cell_width(label);
             continue;
         }
-        spans.push((style(*color, BAND, false), label.clone()));
-        middle += terminal::cell_width(label);
         let hint = match key {
             Segment::Agent => Some("⌃x a change"),
-            Segment::Model => Some("⌃x m change"),
+            Segment::SpeedIcon => Some("⌃x m change"),
+            Segment::Model if !has_speed_icon => Some("⌃x m change"),
             Segment::Variant => Some("⌃t cycle"),
             _ => None,
         };
@@ -904,6 +941,95 @@ mod tests {
     }
 
     #[test]
+    fn model_speed_icons_render_in_session_and_landing_headers() {
+        let mut app = app(view_of("manual", "manual", "manual", false));
+        app.models = vec![
+            json!({"providerID":"openai","id":"solver","name":"Solver","enabled":true}),
+            json!({"providerID":"openai","id":"solver-fast","name":"Solver Fast","enabled":true,"speed":{"base":"solver","tier":"fast"}}),
+            json!({"providerID":"openai","id":"solver-ultrafast","name":"Solver Ultrafast","enabled":true,"speed":{"base":"solver","tier":"ultrafast"}}),
+            json!({"providerID":"openai","id":"other-fast","name":"Other","enabled":true}),
+            json!({"providerID":"anthropic","id":"a-model","name":"A Model","enabled":true}),
+            json!({"providerID":"anthropic","id":"accelerated","name":"A Model Fast","enabled":true,"speed":{"base":"a-model","tier":"fast"}}),
+        ];
+        app.transcript.info["model"] =
+            json!({"providerID":"openai","id":"solver-fast","profile":"work","variant":"high"});
+
+        for size in [(80, 24), (110, 50)] {
+            let frame = view::session_frame(&app, size, "local", None, &[], 0);
+            let grid = crate::testing::grid(&frame);
+            let row = grid.row(1);
+            let text: String = row.iter().map(crate::testing::GridCell::symbol).collect();
+            assert!(text.contains("OpenAI/Solver ⚡︎ high"), "{text}");
+            let bolt = row.iter().find(|cell| cell.symbol() == "⚡︎").unwrap();
+            assert_eq!(bolt.bg, crate::testing::rgb(super::CHROME));
+            assert_eq!(
+                bolt.fg,
+                iocraft::Color::Rgb {
+                    r: 128,
+                    g: 188,
+                    b: 255
+                }
+            );
+        }
+
+        for (provider, id, label, dark, light) in [
+            (
+                "openai",
+                "solver-ultrafast",
+                "OpenAI/Solver",
+                (184, 153, 245),
+                (109, 57, 180),
+            ),
+            (
+                "anthropic",
+                "accelerated",
+                "Anthropic/A Model",
+                (128, 188, 255),
+                (31, 97, 166),
+            ),
+        ] {
+            app.preferred_models.insert(
+                app.id.clone(),
+                json!({"providerID":provider,"id":id,"variant":"high"}),
+            );
+            let mut frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+            assert!(frame.lines[1].text.contains(&format!("{label} ⚡︎ high")));
+            for (index, (r, g, b)) in [dark, light].into_iter().enumerate() {
+                if index != 0 {
+                    crate::theme::apply_light(&mut frame, crate::theme::DEFAULT);
+                }
+                let grid = crate::testing::grid(&frame);
+                let bolt = grid
+                    .row(1)
+                    .iter()
+                    .find(|cell| cell.symbol() == "⚡︎")
+                    .unwrap();
+                assert_eq!(bolt.fg, iocraft::Color::Rgb { r, g, b });
+            }
+        }
+
+        for id in ["solver", "other-fast", "unknown-fast"] {
+            app.preferred_models.insert(
+                app.id.clone(),
+                json!({"providerID":"openai","id":id,"variant":"high"}),
+            );
+            let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+            let text = &frame.lines[1].text;
+            assert!(!text.contains('⚡'), "{id}: {text}");
+            assert!(text.contains(" · high"), "{id}: {text}");
+        }
+
+        app.preferred_models.clear();
+        app.id = None;
+        app.preferred_models.insert(
+            None,
+            json!({"providerID":"openai","id":"solver-fast","profile":"work"}),
+        );
+        let frame = view::landing_frame(&app, (80, 24), &[]);
+        assert!(frame.lines[1].text.contains("OpenAI/Solver ⚡︎"));
+    }
+
+    #[test]
     fn session_chrome_cells_match_the_bun_oracle() {
         let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let manual = view_of("manual", "manual", "manual", false);
@@ -1236,6 +1362,7 @@ mod tests {
             agent: Some(("God".into(), super::INFO)),
             profile: Some("work-account"),
             model: Some("Anthropic/Claude Opus 4.6".into()),
+            model_speed_ink: None,
             variant: Some("high"),
             pending: Vec::new(),
             leader: false,

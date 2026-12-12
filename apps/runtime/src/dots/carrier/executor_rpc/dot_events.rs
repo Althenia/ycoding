@@ -952,7 +952,7 @@ impl DotEventRouter {
                             let Some(inner) = weak.upgrade() else {
                                 break;
                             };
-                            DotEventRouter(inner).handle_item(&item).await;
+                            DotEventRouter(inner).handle_item(item).await;
                         }
                         Ok(None) => {
                             let mut stop = std::pin::pin!(stopped.changed().fuse());
@@ -1116,16 +1116,11 @@ impl DotEventRouter {
             .map(str::to_owned)
     }
 
-    async fn handle_item(&self, item: &Item) {
+    async fn handle_item(&self, item: Arc<Item>) {
         let seq = self.0.next_seq.fetch_add(1, Ordering::Relaxed);
-        let Some(mapped) = self.map_item_tracked(item, seq) else {
+        let Some((mapped, chain)) = self.map_item_tracked(item, seq).await else {
             return;
         };
-        let chain = mapped
-            .session_id
-            .as_deref()
-            .map(|id| ancestor_chain(&self.0.sessions, id))
-            .unwrap_or_default();
         let wanted = {
             let mut state = self
                 .0
@@ -1251,10 +1246,17 @@ impl DotEventRouter {
         }
     }
 
-    fn session_label(&self, session_id: Option<&str>, fallback: &str) -> String {
-        let title = session_id
-            .and_then(|id| session::Id::new(id).ok())
-            .and_then(|id| self.0.sessions.get(&id).ok().flatten())
+    async fn session_label(&self, session_id: Option<&str>, fallback: &str) -> String {
+        let Some(id) = session_id.and_then(|id| session::Id::new(id).ok()) else {
+            return label(None, fallback);
+        };
+        let title = self
+            .0
+            .sessions
+            .get_async(&id)
+            .await
+            .ok()
+            .flatten()
             .and_then(|info| info.title.as_str().map(str::to_owned));
         label(title.as_deref(), fallback)
     }
@@ -1263,7 +1265,8 @@ impl DotEventRouter {
         if mapped.name != "coordination.updated" {
             return Some(describe(
                 mapped,
-                self.session_label(mapped.session_id.as_deref(), "Session"),
+                self.session_label(mapped.session_id.as_deref(), "Session")
+                    .await,
             ));
         }
         let group = mapped.item_id.clone();
@@ -1274,7 +1277,8 @@ impl DotEventRouter {
         let (Some(summary), Some(group)) = (summary, group) else {
             return Some(describe(
                 mapped,
-                self.session_label(mapped.session_id.as_deref(), "Project"),
+                self.session_label(mapped.session_id.as_deref(), "Project")
+                    .await,
             ));
         };
         let change = {
@@ -1295,26 +1299,32 @@ impl DotEventRouter {
         if change.is_unchanged() {
             return Some(describe(
                 mapped,
-                self.session_label(mapped.session_id.as_deref(), "Project"),
+                self.session_label(mapped.session_id.as_deref(), "Project")
+                    .await,
             ));
         }
         let name = Some(summary.name.as_str()).filter(|name| !name.trim().is_empty());
         Some(board_presentation(label(name, "Project"), &change))
     }
 
-    fn map_item_tracked(&self, item: &Item, seq: u64) -> Option<MappedEvent> {
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        map_item(
-            item,
-            &self.0.sessions,
-            self.0.store_client.get(),
-            &mut state,
-            seq,
-        )
+    async fn map_item_tracked(
+        &self,
+        item: Arc<Item>,
+        seq: u64,
+    ) -> Option<(MappedEvent, Vec<String>)> {
+        let inner = self.0.clone();
+        ycoding_core::exec::spawn_blocking(move || {
+            map_item(
+                &item,
+                &inner.sessions,
+                inner.store_client.get(),
+                &inner.state,
+                seq,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub async fn call(
@@ -2148,23 +2158,17 @@ impl DotEventRouter {
                 match subscriber.next() {
                     Ok(Some(item)) => {
                         let seq = self.0.next_seq.fetch_add(1, Ordering::Relaxed);
-                        if let Some(mapped) = self.map_item_tracked(&item, seq) {
-                            let chain = mapped
-                                .session_id
-                                .as_deref()
-                                .map(|id| ancestor_chain(&self.0.sessions, id))
-                                .unwrap_or_default();
-                            if matches_filter(
+                        if let Some((mapped, chain)) = self.map_item_tracked(item, seq).await
+                            && matches_filter(
                                 &mapped,
                                 &chain,
                                 session_id.as_deref(),
                                 include_descendants,
                                 &events,
-                            ) && let Some(presentation) = self.present(&mapped, false).await
-                            {
-                                collected
-                                    .push(mapped.encode_with_summary(&presentation.headline()));
-                            }
+                            )
+                            && let Some(presentation) = self.present(&mapped, false).await
+                        {
+                            collected.push(mapped.encode_with_summary(&presentation.headline()));
                         }
                     }
                     Ok(None) => break,
@@ -2959,9 +2963,9 @@ fn map_item(
     item: &Item,
     sessions: &store::Service,
     store_client: Option<&ycoding_store::Client>,
-    state_tracker: &mut RouterState,
+    state: &Mutex<RouterState>,
     seq: u64,
-) -> Option<MappedEvent> {
+) -> Option<(MappedEvent, Vec<String>)> {
     let (raw_type, source_id, created, data) = match &item.payload {
         event_feed::Payload::Durable(event) => (
             event.type_.as_str()?,
@@ -2986,6 +2990,7 @@ fn map_item(
     let mut is_question_form = false;
     let mut is_child_question = false;
     let mut revision = None;
+    let mut state_tracker = state.lock().unwrap_or_else(|error| error.into_inner());
     let (name, state) = match kind {
         "question.asked" => {
             request_id = text(get(&data, "id")).map(str::to_owned);
@@ -3170,30 +3175,11 @@ fn map_item(
                 if let Some(id) = item_id.clone() {
                     state_tracker.track_review_meta(id, category.clone(), request_id.clone());
                 }
-            } else {
-                if let Some(id) = item_id.as_deref()
-                    && let Some((saved_kind, saved_req)) = state_tracker.take_review_meta(id)
-                {
-                    if category.is_none() {
-                        category = saved_kind;
-                    }
-                    if request_id.is_none() {
-                        request_id = saved_req;
-                    }
-                }
-                if category.is_none() || request_id.is_none() {
-                    let (folded_kind, folded_req) = lookup_folded_review(
-                        store_client,
-                        session_id.as_deref(),
-                        item_id.as_deref(),
-                    );
-                    if category.is_none() {
-                        category = folded_kind;
-                    }
-                    if request_id.is_none() {
-                        request_id = folded_req;
-                    }
-                }
+            } else if let Some(id) = item_id.as_deref()
+                && let Some((saved_kind, saved_req)) = state_tracker.take_review_meta(id)
+            {
+                category = category.or(saved_kind);
+                request_id = request_id.or(saved_req);
             }
             reason = if kind == "session.review.withdrawn" {
                 text(get(&data, "reason")).map(str::to_owned)
@@ -3345,30 +3331,43 @@ fn map_item(
         }
         _ => return None,
     };
+    drop(state_tracker);
+    if name == "session.review.changed"
+        && kind != "session.review.deferred"
+        && (category.is_none() || request_id.is_none())
+    {
+        let (folded_kind, folded_req) =
+            lookup_folded_review(store_client, session_id.as_deref(), item_id.as_deref());
+        category = category.or(folded_kind);
+        request_id = request_id.or(folded_req);
+    }
     let chain = session_id
         .as_deref()
         .map(|id| ancestor_chain(sessions, id))
         .unwrap_or_default();
     let parent_session_id = chain.get(1).cloned();
     let root_session_id = chain.last().cloned();
-    Some(MappedEvent {
-        name,
-        state,
-        session_id,
-        parent_session_id,
-        root_session_id,
-        source_id,
-        request_id,
-        item_id,
-        task_id,
-        category,
-        reason,
-        created,
-        seq,
-        revision,
-        is_question_form,
-        is_child_question,
-    })
+    Some((
+        MappedEvent {
+            name,
+            state,
+            session_id,
+            parent_session_id,
+            root_session_id,
+            source_id,
+            request_id,
+            item_id,
+            task_id,
+            category,
+            reason,
+            created,
+            seq,
+            revision,
+            is_question_form,
+            is_child_question,
+        },
+        chain,
+    ))
 }
 
 fn ancestor_chain(sessions: &store::Service, session_id: &str) -> Vec<String> {

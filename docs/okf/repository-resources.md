@@ -16,8 +16,8 @@ sources:
 - id: config-doc
   resource: repo:///docs/configuration.md
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:06:45Z'
+  by: agent:ycoding
+  at: '2026-12-10T13:52:31Z'
 verified: []
 ---
 
@@ -25,7 +25,7 @@ verified: []
 
 YCoding discovers `ycoding.json`, `ycoding.jsonc` and the `.ycoding`, `.claude` and `.agents` directories in every directory from the Location directory up to the filesystem root, plus the global YCoding config directory and its `.ycoding` subdirectory.[^repo-resources]
 Global `~/.claude` and `~/.agents` directories are included unless `capabilities.home_roots` is `false`.[^repo-resources]
-Discovery assembles one ordered list of entries from global `.claude` and `.agents` roots, the global config directory, its `.ycoding` subdirectory, ancestor `ycoding.json(c)` files and ancestor `.ycoding` directories from broadest to nearest, and a later entry overrides or extends an earlier one with the same ID.[^repo-resources]
+Discovery assembles one ordered list of entries from global `.claude` and `.agents` roots, the global config directory, its `.ycoding` subdirectory, ancestor `ycoding.json(c)` files and ancestor `.ycoding` directories from broadest to nearest, and a later entry overrides or extends an earlier one with the same ID. An ancestor `.ycoding` containing global runtime roots is skipped, and a global `.claude` or `.agents` root that is also an ancestor appears only once.[^repo-resources]
 Startup creates `agents/`, `commands/`, `guardrails/`, `plugins/`, `prompts/` and `skills/` in the global config directory when they are missing.[^config-doc]
 
 ## Agents, Commands and Guardrails

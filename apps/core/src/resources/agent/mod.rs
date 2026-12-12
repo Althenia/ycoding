@@ -52,6 +52,7 @@ pub fn is_utility(id: &Id) -> bool {
         "prediction",
         "prompt",
         "decision",
+        "auto",
         "summary",
     ]
     .iter()

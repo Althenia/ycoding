@@ -26,10 +26,12 @@ const windowsAbsPattern = /^[A-Za-z]:[\\/]/
 const schemePattern = /^[A-Za-z][A-Za-z0-9+.-]*:/
 
 function decodePath(value: string): string {
-  return value.replace(/%([0-9A-Fa-f]{2})/g, (match, hex: string) => {
-    const code = Number.parseInt(hex, 16)
-    return Number.isNaN(code) || code < 0x20 ? match : String.fromCharCode(code)
-  })
+  try {
+    const decoded = decodeURIComponent(value)
+    return /[\u0000-\u001f\u007f]/.test(decoded) ? value : decoded
+  } catch {
+    return value
+  }
 }
 
 function splitPathAndPosition(raw: string): { readonly path: string; readonly line?: number; readonly column?: number } {
@@ -58,6 +60,7 @@ export function parseFileReference(raw: string): FileReference | undefined {
   if (trimmed.startsWith("file://")) {
     const withoutScheme = trimmed.slice("file://".length)
     const strippedHost = withoutScheme.startsWith("localhost/") ? withoutScheme.slice("localhost".length) : withoutScheme
+    if (!strippedHost.startsWith("/")) return undefined
     const parsed = splitPathAndPosition(decodePath(strippedHost))
     if (parsed.path.length === 0) return undefined
     return { raw: trimmed, path: parsed.path, ...(parsed.line === undefined ? {} : { line: parsed.line }), ...(parsed.column === undefined ? {} : { column: parsed.column }) }
@@ -108,6 +111,20 @@ export function resolveFileReference(reference: FileReference, baseDirectory?: s
     : normalizePosix(`${baseDirectory.replace(/\/+$/, "")}/${path}`)
   const suffix = reference.line === undefined ? "" : `:${reference.line}${reference.column === undefined ? "" : `:${reference.column}`}`
   return { ...reference, resolvedPath, display: `${resolvedPath}${suffix}` }
+}
+
+export function previewImageMime(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && [137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => bytes[index] === byte)) return "image/png"
+  if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "image/jpeg"
+  const header = String.fromCharCode(...bytes.subarray(0, 12))
+  if (header.startsWith("GIF87a") || header.startsWith("GIF89a")) return "image/gif"
+  if (header.startsWith("RIFF") && header.slice(8, 12) === "WEBP") return "image/webp"
+  return undefined
+}
+
+export function matchesCapturedFile(reference: ResolvedFileReference, capturedPath: string, baseDirectory?: string): boolean {
+  const captured = resolveFileReference({ raw: capturedPath, path: capturedPath }, baseDirectory)
+  return reference.resolvedPath === captured.resolvedPath
 }
 
 const linkTokenPattern = /\bhttps?:\/\/[^\s<>"'`]+|file:\/\/[^\s<>"'`]+|(?:(?:\.\.?\/|~\/|\/)(?:[A-Za-z0-9._@-]+\/)*[A-Za-z0-9._@-]+(?:(?::\d+(?::\d+)?)|(?:#L\d+(?:C\d+)?))?)|(?:[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)+\.[A-Za-z][A-Za-z0-9]{0,11}(?::\d+(?::\d+)?)?)|(?:[A-Za-z0-9._@-]+\.[A-Za-z][A-Za-z0-9]{0,11}:\d+(?::\d+)?)/g

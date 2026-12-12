@@ -80,7 +80,9 @@ pub const SESSIONS: &[&str] = &[
     "ses_predict_cancel",
     "ses_predict_unwired",
     "ses_predict_child",
+    "ses_predict_auto",
     "ses_prompt_text",
+    "ses_prompt_blank",
     "ses_prompt_cancel",
     "ses_prompt_unwired",
 ];
@@ -91,7 +93,9 @@ const PREDICTABLE: &[&str] = &[
     "ses_predict_cancel",
     "ses_predict_unwired",
     "ses_predict_child",
+    "ses_predict_auto",
     "ses_prompt_text",
+    "ses_prompt_blank",
     "ses_prompt_cancel",
     "ses_prompt_unwired",
 ];

@@ -14,7 +14,7 @@ fn sse_every_byte_boundary() {
         frames.extend(parser.push(&bytes[index..]));
         assert_eq!(parser.finish(), Ok(()));
         assert_eq!(
-            frames,
+            frames.into_iter().collect::<Result<Vec<_>, _>>().unwrap(),
             ["{\"text\":\"ไทย\"}", "first\nsecond"],
             "split {index}"
         );
@@ -23,7 +23,8 @@ fn sse_every_byte_boundary() {
     let frames: Vec<_> = bytes
         .iter()
         .flat_map(|byte| parser.push(&[*byte]))
-        .collect();
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(frames, ["{\"text\":\"ไทย\"}", "first\nsecond"]);
 }
 
@@ -36,7 +37,11 @@ fn sse_truncated_final_frame_is_retryable() {
     ] {
         let mut parser = Sse::default();
         assert_eq!(
-            parser.push(b"data: {\"text\":\"first\"}\n\n"),
+            parser
+                .push(b"data: {\"text\":\"first\"}\n\n")
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
             ["{\"text\":\"first\"}"]
         );
         assert!(parser.push(fragment).is_empty());
@@ -45,4 +50,20 @@ fn sse_truncated_final_frame_is_retryable() {
         assert_eq!(failure.transport_kind, Some("read"));
         assert!(!failure.is_missing_terminal());
     }
+}
+
+#[test]
+fn sse_rejects_invalid_utf8_instead_of_replacing_content() {
+    let mut parser = Sse::default();
+    let frames = parser.push(b"data: first\n\ndata: {\"text\":\"\xff\"}\n\ndata: last\n\n");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].as_deref(), Ok("first"));
+    assert_eq!(
+        frames[1].as_ref().unwrap_err().reason,
+        Reason::InvalidProviderOutput
+    );
+    assert_eq!(
+        parser.finish().unwrap_err().reason,
+        Reason::InvalidProviderOutput
+    );
 }

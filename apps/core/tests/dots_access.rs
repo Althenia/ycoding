@@ -797,6 +797,7 @@ fn rejection_labels_are_trimmed_bounded_and_dropped_when_blank() {
         error_code: Some(format!("  bad\u{1b}code{}", "x".repeat(200))),
         error_type: Some("   ".into()),
         message: Some("\u{85}spaced\u{9f}".into()),
+        ..UpstreamRejection::default()
     });
     let code = format!("bad code{}", "x".repeat(120));
     assert_eq!(

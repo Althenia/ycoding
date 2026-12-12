@@ -117,9 +117,7 @@ export function detachConfirmationValid(input: { readonly status?: RemoteDotsSta
 
 export function nextMessagePrediction(view: SessionView | undefined, draft: string, dismissedSource?: string) {
   const prediction = view?.prediction
-  if (!view || !prediction || draft !== "" || prediction.sourceMessageID === dismissedSource || view.status !== "idle" || view.autonomy?.goal?.status === "active") return
-  const latest = view.messages.findLast(message => message.kind === "assistant")
-  if (latest?.id !== prediction.sourceMessageID) return
+  if (!prediction || draft !== "" || prediction.sourceMessageID === dismissedSource) return undefined
   return prediction
 }
 

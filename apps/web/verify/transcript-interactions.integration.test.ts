@@ -389,6 +389,7 @@ describe("transcript links and tool display", () => {
 
   test("web links open safely in a new tab and never open the overlay", async () => {
     const page = await browser!.openPage()
+    let restoreRail = false
     try {
       await open(page)
       await inject(page, richRows, richReady)
@@ -399,16 +400,23 @@ describe("transcript links and tool display", () => {
         expect(decodeString(link["rel"])).toContain("noopener")
       }
       await page.evaluate(`window.activated = []; window.addEventListener('click', (event) => { const link = event.target.closest('a'); if (link) { window.activated.push(link.href); event.preventDefault() } }, true)`)
+      restoreRail = decodeBoolean(await page.evaluate(`document.querySelector('[aria-label="Hide session list"]') !== null`))
+      if (restoreRail) await click(page, `[aria-label="Hide session list"]`)
+      await wait(page, `document.querySelector('[aria-label="Show session list"]') !== null`)
+      await wait(page, `(() => { const link = document.querySelector('${reply} .transcript-md a'); const box = link.getBoundingClientRect(); return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest('a') === link })()`)
       await click(page, `${reply} .transcript-md a`)
       await frames(page, 4)
       expect(decodeArray(decodeString)(await page.evaluate(`window.activated`))).toEqual(["https://example.com/docs"])
       expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
       expect(decodeString(await page.evaluate(`document.querySelector('${reply} .transcript-md p').textContent`))).toContain("Slash command /help and ratio 1/2.5 stay text.")
       expect(decodeBoolean(await page.evaluate(`[...document.querySelectorAll('${reply} [data-file-ref]')].every((node) => !/help|1\\/2\\.5/.test(node.textContent))`))).toBe(true)
-    } finally { await page.close() }
+    } finally {
+      if (restoreRail) await page.evaluate(`document.querySelector('[aria-label="Show session list"]')?.click()`)
+      await page.close()
+    }
   }, 60_000)
 
-  test("a file reference opens the captured Changes or says plainly that it cannot be opened, by mouse and keyboard, without the overlay", async () => {
+  test("a file reference previews the Session file or opens captured Changes without the overlay", async () => {
     const page = await browser!.openPage()
     try {
       await open(page)
@@ -417,8 +425,8 @@ describe("transcript links and tool display", () => {
       expect(refs).toEqual(["/workspace/ycoding/src/probe.ts:3:7", "/workspace/ycoding/docs/missing.md:12"])
 
       await click(page, `${reply} [data-file-ref="/workspace/ycoding/docs/missing.md:12"]`)
-      await wait(page, `document.querySelector('.transcript-link-toast') !== null`)
-      expect(decodeString(await page.evaluate(`document.querySelector('.transcript-link-toast').textContent`))).toContain("Cannot open /workspace/ycoding/docs/missing.md:12")
+      await wait(page, `document.querySelector('.transcript-file-preview pre') !== null`)
+      expect(decodeString(await page.evaluate(`document.querySelector('.transcript-file-preview pre').textContent`))).toBe("Synthetic file content")
       expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
       expect(decodeBoolean(await page.evaluate(`document.querySelector('.rl-pane-tab[data-tab="changes"] [role="tab"][aria-selected="true"]') === null`))).toBe(true)
 
@@ -427,6 +435,35 @@ describe("transcript links and tool display", () => {
       await wait(page, `document.querySelector('.rl-pane-tab[data-tab="changes"] [role="tab"][aria-selected="true"]') !== null`)
       expect(decodeString(await page.evaluate(`document.querySelector('.transcript-link-toast').textContent`))).toContain("Opened /workspace/ycoding/src/probe.ts:3:7 in Changes")
       expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("a failed Session read offers an explicitly selected browser file without executing HTML", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, [assistantRow("probe_local", [textPart("Open /outside/missing.txt")], 3)], `document.querySelector('[data-message-id="probe_local"] [data-file-ref]') !== null`)
+      await click(page, `[data-message-id="probe_local"] [data-file-ref]`)
+      await wait(page, `document.querySelector('[data-message-id="probe_local"] input[type=file]') !== null`)
+      await page.evaluate(`(() => { const input = document.querySelector('[data-message-id="probe_local"] input[type=file]'); const files = new DataTransfer(); files.items.add(new File(['<script>parent.exposed = true</script>'], 'report.html', { type: 'text/html' })); input.files = files.files; input.dispatchEvent(new Event('change', { bubbles: true })); })()`)
+      await wait(page, `document.querySelector('[data-message-id="probe_local"] .transcript-file-preview a[download]') !== null`)
+      expect(decodeString(await page.evaluate(`document.querySelector('[data-message-id="probe_local"] .transcript-file-preview').textContent`))).toContain("Selected on this device: report.html")
+      expect(decodeBoolean(await page.evaluate(`window.exposed === true || document.querySelector('[data-message-id="probe_local"] iframe') !== null`))).toBe(false)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("an HTML link asks before opening it on the Session machine", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, [assistantRow("probe_html", [textPart("Open /outside/summary.html")], 3)], `document.querySelector('[data-message-id="probe_html"] [data-file-ref]') !== null`)
+      await click(page, `[data-message-id="probe_html"] [data-file-ref]`)
+      await wait(page, `document.querySelector('[data-message-id="probe_html"] .transcript-file-preview button') !== null`)
+      expect(decodeNumber(await page.evaluate(`window.requestLog.filter((entry) => entry.operation === 'session.file.open').length`))).toBe(0)
+      await click(page, `[data-message-id="probe_html"] .transcript-file-preview button`)
+      await wait(page, `window.requestLog.some((entry) => entry.operation === 'session.file.open')`)
+      expect(decodeRecord(await page.evaluate(`window.requestLog.find((entry) => entry.operation === 'session.file.open').input`))["path"]).toBe("/outside/summary.html")
+      await wait(page, `document.querySelector('[data-message-id="probe_html"] .transcript-link-toast')?.textContent.includes('started its file opener')`)
     } finally { await page.close() }
   }, 60_000)
 

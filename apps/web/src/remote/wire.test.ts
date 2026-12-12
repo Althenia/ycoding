@@ -59,6 +59,22 @@ test("canonical request preparation places Session IDs, queries and workspace sc
   )
 })
 
+test("Session file reads carry the Session scope and the requested path", () => {
+  const input = { path: "/work/project/src/item.txt" }
+  const request = prepareRemoteRequest("session.file.read", { sessionID: "ses_browser", input })
+  expect(request.scope.target).toEqual({ case: "session", value: "ses_browser" })
+  expect(readWireMessage(request.codec.request.schema, request.codec.request.decode(request.payload))).toMatchObject({ params: { sessionID: "ses_browser", ...input } })
+  expect(parseClientMessage(serializeRequest({ type: "request", id: "req_1", operation: "session.file.read", sessionID: "ses_browser", input })).ok).toBe(true)
+})
+
+test("HTML handoffs carry the requested path in the Session scope", () => {
+  const input = { path: "/tmp/results/interactive.html" }
+  const request = prepareRemoteRequest("session.file.open", { sessionID: "ses_browser", input })
+  expect(request.scope.target).toEqual({ case: "session", value: "ses_browser" })
+  expect(readWireMessage(request.codec.request.schema, request.codec.request.decode(request.payload))).toMatchObject({ params: { sessionID: "ses_browser", ...input } })
+  expect(parseClientMessage(serializeRequest({ type: "request", id: "req_2", operation: "session.file.open", sessionID: "ses_browser", input })).ok).toBe(true)
+})
+
 test("raw upload octets and contiguous byte offsets use the canonical upload payload", () => {
   const request = prepareRemoteRequest("session.attachment.upload", {
     sessionID: "ses_browser",

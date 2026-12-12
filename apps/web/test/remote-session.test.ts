@@ -1477,6 +1477,30 @@ describe("remote store integration", () => {
     }
   })
 
+  test("an unavailable workspace read preserves the confirmed inventory and machine connection", async () => {
+    let workspaceReadUnavailable = false
+    const test = await harness({ handler: (request) =>
+      workspaceReadUnavailable && request.operation === "workspace.list"
+        ? { ok: false, code: "internal_error", message: "The runtime could not complete the read in time" }
+        : "default",
+    })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length === 2)
+      const confirmed = test.store.state().sessions.map((session) => session.id)
+      workspaceReadUnavailable = true
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().sessionListNotice?.includes("could not complete the read") === true)
+      expect(test.store.state().connection.kind).toBe("connected")
+      expect(test.store.state().sessionListStatus).toBe("ready")
+      expect(test.store.state().sessions.map((session) => session.id)).toEqual(confirmed)
+      expect(test.store.state().notifications.some((notice) => notice.category === "machine-offline")).toBe(false)
+      workspaceReadUnavailable = false
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().sessionListNotice === undefined)
+    } finally { await test.stop() }
+  })
+
   test("does not call a browser relay drop a machine disconnect and retains its latest close reason", async () => {
     const test = await harness()
     try {
@@ -2471,6 +2495,7 @@ describe("remote store integration", () => {
     try {
       await test.store.load()
       expect(test.sockets).toHaveLength(1)
+      await waitFor(() => test.store.state().connection.kind === "connected")
       expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
       await test.store.selectSession("ses_a")
       test.sockets[0]?.statusFrame(["ses_a"], [])

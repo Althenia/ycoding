@@ -1045,6 +1045,89 @@ async fn initial_relay_4401_stops_before_establishment_without_retrying() {
 }
 
 #[compio::test]
+async fn a_read_deadline_waits_for_normal_queue_room_without_losing_siblings() {
+    let status = v5::SessionStatusResult {
+        running: v5::SessionStatusResultRunning {
+            items: (0..40)
+                .map(|index| text(&format!("ses_pressure_{index:04}")))
+                .collect(),
+        },
+        ..Default::default()
+    };
+    let budgets = Budgets {
+        normal_queue_bytes: status.encoded_len() as u64 + 120,
+        normal_window_bytes: status.encoded_len() as u64 + 256,
+        ..Budgets::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut dispatcher = Dispatcher::new(OPERATIONS.clone());
+    dispatcher
+        .handle("session.status", move |_, _: v5::SessionStatusRequest| {
+            let status = status.clone();
+            async move { Ok(status) }
+        })
+        .unwrap();
+    dispatcher
+        .handle("workspace.list", move |_, _: v5::WorkspaceListRequest| {
+            count.fetch_add(1, Ordering::AcqRel);
+            std::future::pending::<Result<v5::WorkspaceListResult, ycoding_runtime::Failure>>()
+        })
+        .unwrap();
+    let mut relay = Relay::start(
+        5,
+        false,
+        Budgets {
+            credit_delay_ms: 6_000,
+            ..budgets.clone()
+        },
+    )
+    .await;
+    let (control, connector, _) =
+        setup_with_budgets(dispatcher, access(&relay, None), budgets.clone()).await;
+    let opening = relay.opening().await;
+    wait_state(&control, State::On).await;
+    let read_status = || {
+        opening.request(
+            operation("session.status").operation_id,
+            machine(),
+            v5::SessionStatusRequest::default().encode_to_vec(),
+        )
+    };
+    let first = read_status().await;
+    let first = relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == first && matches!(result.outcome, Some(v5::result::Outcome::Success(_))))).await;
+    assert!(2 * first.encoded_len() as u64 > budgets.normal_window_bytes);
+
+    let sibling = read_status().await;
+    let slow = opening
+        .request(
+            operation("workspace.list").operation_id,
+            machine(),
+            v5::WorkspaceListRequest::default().encode_to_vec(),
+        )
+        .await;
+    relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == sibling && matches!(result.outcome, Some(v5::result::Outcome::Success(_))))).await;
+    let frame = relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == slow)).await;
+    assert!((first.encoded_len() + frame.encoded_len()) as u64 > budgets.normal_queue_bytes);
+    let Some(v5::frame::Body::Result(v5::Result {
+        outcome: Some(v5::result::Outcome::Error(error)),
+        ..
+    })) = frame.body
+    else {
+        panic!("expected a typed read refusal");
+    };
+    let error = decode_strict::<v5::ConnectorError>(&error.payload).unwrap();
+    assert_eq!(error.code, v5::ConnectorErrorCode::InternalError as i32);
+    assert_eq!(
+        units(&error.message),
+        "The runtime could not complete the read in time"
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[compio::test]
 async fn expired_delivery_credit_reconnects_instead_of_stopping_the_connector() {
     let mut relay = Relay::spawn(
         5,

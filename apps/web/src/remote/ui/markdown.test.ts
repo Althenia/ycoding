@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { createComponent } from "solid-js"
 import { renderToString } from "solid-js/web"
 import { Markdown, MarkdownLinkContext, fencedMarkdown, safeHref, tableToMarkdown } from "./markdown"
-import { detectTranscriptLinks, parseFileReference, resolveFileReference } from "./transcript-links"
+import { detectTranscriptLinks, matchesCapturedFile, parseFileReference, previewImageMime, resolveFileReference } from "./transcript-links"
 
 const render = (text: string) => renderToString(() => createComponent(Markdown, { text }))
 
@@ -102,6 +102,20 @@ test("serializes canonical Markdown tables and fences with literal content", () 
   expect(fencedMarkdown("x ``` y", undefined)).toBe("````\nx ``` y\n````")
 })
 
+test("file preview only recognizes safe raster image signatures", () => {
+  expect(previewImageMime(Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10))).toBe("image/png")
+  expect(previewImageMime(new TextEncoder().encode("<svg onload=alert(1)>"))).toBeUndefined()
+  expect(previewImageMime(new TextEncoder().encode("<html>"))).toBeUndefined()
+})
+
+test("captured changes match the resolved Session path, not an unrelated suffix", () => {
+  const reference = resolveFileReference(parseFileReference("/other/src/item.ts:3")!, "/work/project")
+  expect(matchesCapturedFile(reference, "src/item.ts", "/work/project")).toBe(false)
+  const inSession = resolveFileReference(parseFileReference("./src/item.ts:3")!, "/work/project")
+  expect(matchesCapturedFile(inSession, "src/item.ts", "/work/project")).toBe(true)
+  expect(matchesCapturedFile(inSession, "/work/project/src/item.ts", "/work/project")).toBe(true)
+})
+
 test("detects https URLs, file URLs, and relative/absolute path:line:col references safely", () => {
   const segments = detectTranscriptLinks("See https://example.com/docs, file:///repo/src/a.ts:10:2, and apps/web/src/app.tsx:42:7.")
   expect(segments.filter((segment) => segment.kind !== "text")).toEqual([
@@ -110,6 +124,9 @@ test("detects https URLs, file URLs, and relative/absolute path:line:col referen
     { kind: "file", text: "apps/web/src/app.tsx:42:7", reference: { raw: "apps/web/src/app.tsx:42:7", path: "apps/web/src/app.tsx", line: 42, column: 7 } },
   ])
 
+  expect(parseFileReference("file:///workspace/caf%C3%A9.txt:2")?.path).toBe("/workspace/café.txt")
+  expect(parseFileReference("file:///workspace/%00.txt")?.path).toBe("/workspace/%00.txt")
+  expect(parseFileReference("file://other-host/workspace/item.txt")).toBeUndefined()
   const relative = parseFileReference("./src/remote/ui/markdown.tsx:120")
   expect(relative).toEqual({ raw: "./src/remote/ui/markdown.tsx:120", path: "./src/remote/ui/markdown.tsx", line: 120 })
   expect(resolveFileReference(relative!, "/Users/dev/ycoding")).toMatchObject({

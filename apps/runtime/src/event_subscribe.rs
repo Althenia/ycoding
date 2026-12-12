@@ -13,7 +13,7 @@ pub async fn subscribe(
 ) -> Result<v5::EventSubscribeResult, Failure> {
     let core = invocation.core()?;
     if let Scope::Session(id) = target(&request.scope)? {
-        match core.sessions.get(&id) {
+        match core.sessions.get_async(&id).await {
             Ok(Some(_)) => {}
             Ok(None) => {
                 return Err(Failure::SessionNotFound(String::from_utf16_lossy(

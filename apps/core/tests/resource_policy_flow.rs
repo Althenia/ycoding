@@ -198,7 +198,7 @@ async fn denied_selected_profile_never_refreshes_credentials() {
                     prompts: None,
                     remote: None,
                 },
-                authorize: Arc::new(|_| Box::pin(async { Err(credential::Error::Rejected) })),
+                authorize: Arc::new(|_, _| Box::pin(async { Err(credential::Error::Rejected) })),
                 refresh: Some(Arc::new(move |value| {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Box::pin(async move { Ok(resources::Secret::new(value.encode()).unwrap()) })

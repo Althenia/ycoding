@@ -100,11 +100,15 @@ fn local_titles_strip_terminal_controls_markdown_and_truncate_unicode_characters
 fn helper_settings_use_validated_latest_efficiency_document() {
     use std::{collections::BTreeMap, path::Path};
     use ycoding_core::resources::config::{Configuration, LoadOptions, Roots};
-    let config=Configuration::load(LoadOptions { directory: "/tmp/ycoding-authority-helper/project".into(),roots:Roots::development(Path::new("/tmp/ycoding-authority-helper")).unwrap(),project:false,file:None,content:Some(r#"{"efficiency":{"title":"model","helper_models":{"goal":"session","prompt":"session","prediction":"Owner#fixture/selected#high","decision":"Owner#fixture/selected#high","compaction":{"main":"fixture/main"}}}}"#.into()),env:BTreeMap::new() }).unwrap();
+    let config=Configuration::load(LoadOptions { directory: "/tmp/ycoding-authority-helper/project".into(),roots:Roots::development(Path::new("/tmp/ycoding-authority-helper")).unwrap(),project:false,file:None,content:Some(r#"{"efficiency":{"title":"model","prediction":"manual","helper_models":{"goal":"session","prompt":"session","prediction":"Owner#fixture/selected#high","decision":"Owner#fixture/selected#high","compaction":{"main":"fixture/main"}}}}"#.into()),env:BTreeMap::new() }).unwrap();
     let settings = Settings::from_configuration(&config).unwrap();
     assert_eq!(
         settings.title_mode,
         ycoding_core::tools::policy::helper::TitleMode::Model
+    );
+    assert_eq!(
+        settings.prediction_mode,
+        ycoding_core::tools::policy::helper::PredictionMode::Manual
     );
     assert_eq!(
         settings.models.get(&Role::Goal),

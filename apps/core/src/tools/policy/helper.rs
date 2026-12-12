@@ -26,6 +26,12 @@ pub enum TitleMode {
     Model,
     Off,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PredictionMode {
+    Auto,
+    Manual,
+    Off,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelSelection {
     Session,
@@ -34,6 +40,7 @@ pub enum ModelSelection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub title_mode: TitleMode,
+    pub prediction_mode: PredictionMode,
     pub models: BTreeMap<Role, ModelSelection>,
     pub compaction_scopes: BTreeMap<CompactionScope, ModelSelection>,
 }
@@ -41,6 +48,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             title_mode: TitleMode::Local,
+            prediction_mode: PredictionMode::Auto,
             models: BTreeMap::new(),
             compaction_scopes: BTreeMap::new(),
         }
@@ -57,9 +65,17 @@ impl Settings {
             Some(JsonValue::String(value)) if value.as_str() == Some("off") => TitleMode::Off,
             _ => TitleMode::Local,
         };
+        let prediction_mode = match efficiency.get(&"prediction".into()) {
+            Some(JsonValue::String(value)) if value.as_str() == Some("manual") => {
+                PredictionMode::Manual
+            }
+            Some(JsonValue::String(value)) if value.as_str() == Some("off") => PredictionMode::Off,
+            _ => PredictionMode::Auto,
+        };
         let Some(JsonValue::Object(helpers)) = efficiency.get(&"helper_models".into()) else {
             return Ok(Self {
                 title_mode,
+                prediction_mode,
                 ..Self::default()
             });
         };
@@ -95,6 +111,7 @@ impl Settings {
             };
         Ok(Self {
             title_mode,
+            prediction_mode,
             models,
             compaction_scopes,
         })

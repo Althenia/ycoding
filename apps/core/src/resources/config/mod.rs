@@ -303,6 +303,9 @@ fn discover(
             ] {
                 let path = current.join(target);
                 options.roots.check(&path)?;
+                if target == ".ycoding" && options.roots.is_global_root(&path)? {
+                    continue;
+                }
                 if path
                     .try_exists()
                     .map_err(|cause| roots::io_error(&path, cause))?
@@ -326,15 +329,22 @@ fn discover(
         options.roots.check(&global)?;
         if global.is_dir() {
             entries.push(if claude {
-                Entry::ClaudeDirectory(global)
+                Entry::ClaudeDirectory(global.clone())
             } else {
-                Entry::AgentsDirectory(global)
+                Entry::AgentsDirectory(global.clone())
             });
         }
         entries.extend(
             discovered
                 .iter()
                 .filter(|path| path.file_name().is_some_and(|item| item == name))
+                .filter(|path| {
+                    roots::absolute(path).is_ok_and(|path| path != global)
+                        && !matches!(
+                            (roots::canonical_existing(path), roots::canonical_existing(&global)),
+                            (Ok(path), Ok(global)) if path == global
+                        )
+                })
                 .cloned()
                 .map(|path| {
                     if claude {

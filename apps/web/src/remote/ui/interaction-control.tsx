@@ -142,6 +142,9 @@ export function InteractionControl(props: {
   readonly onRequest?: (platform: InteractionPlatform) => void
 }) {
   const state = () => typeof props.view.status === "string" ? props.view.status : props.view.status.state
+  const busy = () => props.view.busy !== undefined
+  const stopping = () => props.view.busy === "stop"
+  const resumeBusy = () => props.view.busy === "resume" || stopping()
   const generation = () => stoppableGeneration(props.view.status)
   const resumeGeneration = () => resumableGeneration(props.view.status)
   const pip = interactionPictureInPicture(() => props.view)
@@ -152,7 +155,7 @@ export function InteractionControl(props: {
         <span>{props.view.busy === "request" && !generation() ? "Requesting platform approval…" : interactionViewLabel(props.view.status)}</span>
       </span>
       <Show when={state() === "active"}>
-        <button type="button" class="interaction-control__button" aria-label={props.view.revealed ? "Hide interaction preview" : "Show interaction preview"} aria-expanded={props.view.revealed} aria-disabled={!!props.view.busy} onClick={() => { if (!props.view.busy) props.onReveal(!props.view.revealed) }}>{props.view.revealed ? "Hide preview" : "Show preview"}<Icon name={props.view.revealed ? "chevron-up" : "chevron-down"} size={14} /></button>
+        <button type="button" class="interaction-control__button" aria-label={props.view.revealed ? "Hide interaction preview" : "Show interaction preview"} aria-expanded={props.view.revealed} aria-disabled={busy()} aria-busy={busy()} onClick={() => { if (!busy()) props.onReveal(!props.view.revealed) }}>{props.view.revealed ? "Hide preview" : "Show preview"}<Icon name={props.view.revealed ? "chevron-up" : "chevron-down"} size={14} /></button>
         <Show when={pip.supported}>
           <button type="button" class="interaction-control__button" aria-label={pip.phase() === "denied" ? "Picture-in-picture unavailable" : "Open picture-in-picture"} disabled={pip.disabled()} onClick={(event) => void pip.open(event.currentTarget)}>
             <span class="interaction-control__pip-label" data-denied={pip.phase() === "denied"}>
@@ -163,10 +166,10 @@ export function InteractionControl(props: {
         </Show>
       </Show>
       <Show when={resumeGeneration()} keyed>{(current) =>
-        <button type="button" class="interaction-control__button interaction-control__resume" aria-label="Resume interaction" aria-disabled={props.view.busy === "resume" || props.view.busy === "stop"} onClick={() => { if (!props.view.busy) props.onResume?.(current) }}>{props.view.busy === "resume" ? "Resuming…" : "Resume"}</button>
+        <button type="button" class="interaction-control__button interaction-control__resume" aria-label="Resume interaction" aria-disabled={resumeBusy()} aria-busy={resumeBusy()} onClick={() => { if (!busy()) props.onResume?.(current) }}>{props.view.busy === "resume" ? "Resuming…" : "Resume"}</button>
       }</Show>
       <Show when={generation()} keyed>{(current) =>
-        <button type="button" class="interaction-control__button interaction-control__stop" aria-label="Stop interaction" aria-disabled={props.view.busy === "stop"} onClick={() => props.onStop(current)}><Icon name="stop" size={14} /> {props.view.busy === "stop" ? "Stopping…" : "Stop"}</button>
+        <button type="button" class="interaction-control__button interaction-control__stop" aria-label="Stop interaction" aria-disabled={stopping()} aria-busy={stopping()} onClick={() => props.onStop(current)}><Icon name="stop" size={14} /> {stopping() ? "Stopping…" : "Stop"}</button>
       }</Show>
       <Show when={props.onRequest && (state() === "unavailable" || state() === "stopped") && props.view.busy === undefined}>
         <button type="button" class="interaction-control__button" onClick={() => props.onRequest?.("chrome")}>Request Chrome control</button>

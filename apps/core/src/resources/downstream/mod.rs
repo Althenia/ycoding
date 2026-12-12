@@ -16,6 +16,8 @@ pub const DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider o
 
 pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Use only tools advertised by the YCoding MCP bridge (including `execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers) for all external actions. Do not invoke Antigravity built-in tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `ask_question`, `update_steps`, `invoke_subagent`, `define_subagent`, `manage_subagents`, `swarm`, `schedule`, `run_workflow`, `manage_task`, `send_message`), native skills, native subagents, or non-bridged MCP servers; they are disabled and rejected by YCoding. Delegate all execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration. Always parallelize independent work: issue independent tool calls and launch independent subagents concurrently instead of serially.";
 
+pub(crate) const ANTIGRAVITY_TOOL_INVOCATION: &str = "Call YCoding tools by the exact direct name advertised by Antigravity (`mcp_ycoding_<name>` or `mcp_ycoding_<hash>_<name>`). Do not use `call_mcp_tool`; it does not reliably carry structured arguments.";
+
 pub const CLAUDE_MCP_PREFIX: &str = "mcp__ycoding__";
 pub const ANTIGRAVITY_MCP_PREFIX: &str = "mcp_ycoding_";
 pub const YCODING_MCP_SERVER_NAME: &str = "ycoding";
@@ -695,15 +697,10 @@ pub(crate) fn compose_system_prompt(
                 .to_owned(),
         );
     } else if !tool_names.is_empty() {
-        let invocation = match kind {
-            ProviderKind::ClaudeCode => {
-                "All YCoding tools are exposed on the `ycoding` MCP server as `mcp__ycoding__<name>`. Never attempt to invoke Claude Code native tools, native skills, or native subagents."
-            }
-            ProviderKind::Antigravity => {
-                "Use the names and parameters in the inline YCoding MCP tool reference. Prefer the exact direct tool name advertised by Antigravity (`mcp_ycoding_<name>` / `mcp_ycoding_<hash>_<name>`). With `call_mcp_tool`, copy the exact server name shown in `<mcp_servers>` (`ycoding` or `ycoding_<hash>`) into `ServerName` and use the reference name without the direct-call prefix for `ToolName`. Never guess a server or tool name. A failed resource lookup or rejected native tool does not mean the YCoding bridge is unavailable: use the matching advertised YCoding tool and its actual result. Never attempt to invoke Antigravity native tools."
-            }
-        };
-        sections.push(invocation.to_owned());
+        sections.push(match kind {
+            ProviderKind::ClaudeCode => "All YCoding tools are exposed on the `ycoding` MCP server as `mcp__ycoding__<name>`. Never attempt to invoke Claude Code native tools, native skills, or native subagents.".to_owned(),
+            ProviderKind::Antigravity => format!("{ANTIGRAVITY_TOOL_INVOCATION} Use the inline tool reference for suffixes and parameters. A failed resource lookup or rejected native tool does not mean the YCoding bridge is unavailable. Never attempt to invoke Antigravity native tools."),
+        });
         let has = |target: &str| tool_names.contains(&target);
         match kind {
             ProviderKind::Antigravity => {
@@ -749,7 +746,7 @@ pub(crate) fn render_compact_tool_catalog(tools: &[(String, String, String, Valu
     let mut lines = Vec::with_capacity(tools.len() + 3);
     lines.push("# YCoding MCP tool reference".to_owned());
     lines.push(
-        "The entries below give the MCP `ToolName` and parameters. The inline list is enough to invoke each tool; no resource read is required. For additional schema detail, use `skill://ycoding-tools/references/TOOLS.md` only through the advertised YCoding MCP resource interface."
+        "Match each tool suffix below to its advertised direct name. The list gives the parameters; no resource read is required. For additional schema detail, use `skill://ycoding-tools/references/TOOLS.md` only through the advertised YCoding MCP resource interface."
             .to_owned(),
     );
     for (logical_name, mcp_name, description, schema) in tools {
@@ -1609,7 +1606,7 @@ mod tests {
         assert!(antigravity.contains("mcp_ycoding_<hash>_<name>"));
         assert!(antigravity.contains("`execute` for YCoding code-mode tools"));
         assert!(antigravity.contains("`background: false`"));
-        assert!(antigravity.contains("call_mcp_tool"));
+        assert!(antigravity.contains("Do not use `call_mcp_tool`"));
         assert!(antigravity.contains("mcp_ycoding_subagent"));
         assert!(antigravity.contains("Never call Antigravity's `invoke_subagent`"));
         assert!(antigravity.contains("mcp_ycoding_subagent_control"));

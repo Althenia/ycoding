@@ -24,10 +24,29 @@ type Transform = Arc<dyn Fn(&mut Draft) + Send + Sync>;
 type Authorize = Arc<
     dyn Fn(
             integration::Inputs,
+            Profile,
         ) -> Pin<Box<dyn Future<Output = Result<Authorization, Error>> + Send>>
         + Send
         + Sync,
 >;
+type SourceOf = Arc<dyn Fn(&Secret) -> Option<String> + Send + Sync>;
+type Discard = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// The profile an authorization signs in: its label and the managed sources that
+/// other credentials of the integration already own.
+#[derive(Clone, Default)]
+pub struct Profile {
+    pub label: Option<LosslessString>,
+    pub taken: Vec<String>,
+}
+
+/// Credentials backed by a managed local source such as a Claude profile directory.
+/// The registry discards a source once no credential references it.
+#[derive(Clone)]
+pub struct Managed {
+    pub source: SourceOf,
+    pub discard: Discard,
+}
 type Refresh = Arc<dyn Fn(ycoding_schema::credential::OAuth) -> Exchange + Send + Sync>;
 type Label = Arc<dyn Fn(&Secret) -> Option<LosslessString> + Send + Sync>;
 
@@ -87,6 +106,7 @@ struct Entry {
     reference: integration::Ref,
     methods: Vec<integration::Method>,
     implementations: BTreeMap<IntegrationMethodId, OAuthImplementation>,
+    managed: Option<Managed>,
 }
 #[derive(Clone, Default)]
 pub struct Draft {
@@ -165,6 +185,7 @@ impl Draft {
             },
             methods: Vec::new(),
             implementations: BTreeMap::new(),
+            managed: None,
         })
     }
     pub fn get(&self, id: &LosslessString) -> Option<&integration::Ref> {
@@ -217,6 +238,12 @@ impl Draft {
         self.entry(implementation.integration.clone())
             .implementations
             .insert(implementation.method.id.clone(), implementation);
+    }
+    pub fn managed(&mut self, integration: LosslessString, managed: Managed) {
+        if ensure_supported(integration.as_str().unwrap_or_default()).is_err() {
+            return;
+        }
+        self.entry(integration).managed = Some(managed);
     }
     pub fn remove_method(&mut self, id: &LosslessString, method: &integration::Method) {
         let Some(entry) = self.entries.get_mut(id) else {
@@ -1053,6 +1080,7 @@ impl Registry {
         let stored = self.0.credentials.get(&id)?;
         self.0.credentials.remove(id, time).await?;
         if let Some(stored) = stored {
+            self.sweep(stored.integration_id(), stored.secret()).await;
             self.publish_connection(stored.integration_id().clone());
             return Ok(());
         }
@@ -1081,6 +1109,32 @@ impl Registry {
         self.target(&integration, &credential_id)?;
         self.start(integration, method, inputs, None, Some(credential_id), time)
             .await
+    }
+    fn managed(&self, integration: &LosslessString) -> Option<Managed> {
+        self.0
+            .state
+            .lock()
+            .ok()?
+            .draft
+            .entries
+            .get(integration)?
+            .managed
+            .clone()
+    }
+    async fn sweep(&self, integration: &LosslessString, secret: &Secret) {
+        let Some(managed) = self.managed(integration) else {
+            return;
+        };
+        let Some(source) = (managed.source)(secret) else {
+            return;
+        };
+        let referenced = self.0.credentials.list(integration).map_or(true, |rows| {
+            rows.iter()
+                .any(|row| (managed.source)(row.secret()).as_deref() == Some(source.as_str()))
+        });
+        if !referenced {
+            (managed.discard)(source).await;
+        }
     }
     fn target(&self, integration: &LosslessString, id: &LosslessString) -> Result<Info, Error> {
         ensure_supported(integration.as_str().unwrap_or_default())?;
@@ -1112,7 +1166,28 @@ impl Registry {
             .and_then(|entry| entry.implementations.get(&method))
             .cloned()
             .ok_or(Error::Rejected)?;
-        let authorization = (implementation.authorize)(inputs).await?;
+        let label = match &credential_id {
+            Some(id) => Some(self.target(&integration, id)?.label().clone()),
+            None => label,
+        };
+        let managed = self.managed(&integration);
+        let taken = match &managed {
+            Some(managed) => self
+                .0
+                .credentials
+                .list(&integration)?
+                .iter()
+                .filter(|row| Some(row.label()) != label.as_ref())
+                .filter_map(|row| (managed.source)(row.secret()))
+                .collect(),
+            None => Vec::new(),
+        };
+        let profile = Profile {
+            label: label.clone(),
+            taken,
+        };
+        let authorization = (implementation.authorize)(inputs, profile).await?;
+        let label = if credential_id.is_some() { None } else { label };
         self.insert_attempt(
             integration,
             method,
@@ -1398,11 +1473,31 @@ impl Registry {
                 attempt.persisting = true;
                 (integration, label, result)
             };
+        let secret = result?;
+        let previous = self.0.credentials.list(&integration).ok().and_then(|rows| {
+            let key = label.clone().unwrap_or_else(|| "default".into());
+            rows.into_iter()
+                .find(|row| row.label() == &key)
+                .map(|row| row.secret().clone())
+        });
         let result = self
             .0
             .credentials
-            .create(credential_id()?, integration.clone(), label, result?, time)
+            .create(
+                credential_id()?,
+                integration.clone(),
+                label,
+                secret.clone(),
+                time,
+            )
             .await;
+        match (&result, &previous) {
+            (Ok(_), Some(previous)) => self.sweep(&integration, previous).await,
+            (Err(error), _) if *error != Error::UnknownOutcome => {
+                self.sweep(&integration, &secret).await
+            }
+            _ => {}
+        }
         {
             let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
             let attempt = state.attempts.get_mut(id).ok_or(Error::UnknownOutcome)?;

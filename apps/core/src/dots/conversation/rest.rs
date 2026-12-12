@@ -352,6 +352,7 @@ impl Rest {
                 problem: Problem::Rejected,
                 rejection: Some(UpstreamRejection {
                     code: Some(f64::from(status)),
+                    grpc_status_code: None,
                     error_code: detail
                         .and_then(|value| string(value, "code"))
                         .map(str::to_owned),

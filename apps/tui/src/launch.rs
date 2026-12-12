@@ -334,6 +334,10 @@ fn client_error(error: ycoding_client::Error) -> io::Error {
             | "health request timed out"
             | "service response timed out",
         ) => io::ErrorKind::TimedOut,
+        Error::Authentication | Error::EndpointStatus(401 | 403) => io::ErrorKind::PermissionDenied,
+        Error::IdentityMismatch | Error::InvalidRegistration | Error::InvalidHealth => {
+            io::ErrorKind::InvalidData
+        }
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, error.to_string())

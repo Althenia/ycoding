@@ -41,6 +41,25 @@ afterAll(async () => {
 })
 
 describe("remote route transitions with a slow relay", () => {
+  test("returning from Settings retains the visible transcript row and its offset", async () => {
+    const page = await requireBrowser().openPage()
+    try {
+      await page.setReducedMotion(true)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&transcriptProbe=1`)
+      await until(page, `document.querySelector('[data-message-id="probe_tail"]')`)
+      await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel',{deltaY:-500,bubbles:true})); root.scrollTop=400; root.dispatchEvent(new Event('scroll')); })()`)
+      await until(page, `document.querySelector('[aria-label="Jump to latest"]')`)
+      await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'),bounds=root.getBoundingClientRect();const row=[...root.querySelectorAll('.transcript [data-message-id]')].find(row=>row.getBoundingClientRect().top>=bounds.top&&row.getBoundingClientRect().top<bounds.bottom);window.readerAnchor={row,offset:row.getBoundingClientRect().top-bounds.top}; })()`)
+      await page.evaluate(`document.querySelector('.activity-bar a[href="/remote/settings"]').click()`)
+      await until(page, `document.querySelector('.remote-conversation-view.route-panel--idle') && document.querySelector('.workspace__scroll').scrollTop===0`)
+      expect(await page.evaluate(`window.readerAnchor.row.isConnected`)).toBe(true)
+      await page.evaluate(`document.querySelector('.workspace-resume').click()`)
+      await until(page, `document.querySelector('.remote-conversation-view.route-panel--active')`)
+      const offset = await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'),{row,offset}=window.readerAnchor;return row.isConnected ? Math.abs(row.getBoundingClientRect().top-root.getBoundingClientRect().top-offset) : null; })()`)
+      expect(typeof offset === "number" ? offset : Infinity).toBeLessThanOrEqual(1)
+    } finally { await page.close() }
+  }, 30_000)
+
   for (const route of [usage, settings]) test(`opening ${route.href} paints its frame at once and never blanks the panel`, async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -109,13 +128,12 @@ describe("remote route transitions with a slow relay", () => {
     const page = await requireBrowser().openPage()
     try {
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&latency=50`)
-      await until(page, `document.querySelector(".transcript-message") && window.requestLog.filter((entry) => entry.operation === "workspace.list").length >= 2`)
-      await Bun.sleep(1_000)
+      await until(page, `document.querySelector(".transcript-message") && window.requestLog.filter((entry) => entry.operation === "workspace.list").length >= 2 && window.requestLog.some((entry) => entry.operation === "keepAwake.get")`)
       const cold = await drain(page)
       const keys = cold.map((entry) => `${entry.operation} ${JSON.stringify(entry.input ?? null)}`)
       expect(keys.filter((key, index) => keys.indexOf(key) !== index), "no read repeats with the same input").toEqual([])
-      expect(cold.map((entry) => entry.operation).filter((operation) => operation.startsWith("usage.") || operation === "machine.keepAwake.get").sort(),
-        "the idle warm-up reads keep-awake once and never reads Usage").toEqual(["machine.keepAwake.get"])
+      expect(cold.map((entry) => entry.operation).filter((operation) => operation.startsWith("usage.") || operation === "keepAwake.get").sort(),
+        "the idle warm-up reads keep-awake once and never reads Usage").toEqual(["keepAwake.get"])
       const tour = []
       for (const route of [usage, settings, { href: "/remote/session?session_id=ses_fixture&device_id=dev_studio", frame: `${panel}?.querySelector(".transcript-message")`, content: `${panel}?.querySelector(".transcript-message")` }, usage]) {
         await follow(page, route)
@@ -126,8 +144,8 @@ describe("remote route transitions with a slow relay", () => {
         "Usage issues one composed read per entry").toEqual(["usage.dashboard", "usage.dashboard"])
       expect(tour.map((entry) => entry.operation).filter((operation) => operation === "workspace.list"),
         "warmed workspace reads are not read again during the tour").toEqual([])
-      expect(tour.map((entry) => entry.operation).filter((operation) => operation === "machine.keepAwake.get"),
-        "opening Settings re-reads keep-awake once because the machine can change it outside the browser").toEqual(["machine.keepAwake.get"])
+      expect(tour.map((entry) => entry.operation).filter((operation) => operation === "keepAwake.get"),
+        "opening Settings re-reads keep-awake once because the machine can change it outside the browser").toEqual(["keepAwake.get"])
       // 20 reads open the workspace and Session, 1 warms keep-awake and workspaces, and the tour adds one keep-awake re-read
       // plus the two per-Session list reads Conversation refreshes: well inside the relay's 117-per-window budget.
       expect(cold.length + tour.length, `requests: ${JSON.stringify([...cold, ...tour].map((entry) => entry.operation))}`).toBeLessThanOrEqual(30)

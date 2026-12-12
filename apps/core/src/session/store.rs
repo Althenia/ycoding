@@ -198,6 +198,22 @@ impl Service {
         Ok(self.get_cached(id)?.map(|entry| entry.info.clone()))
     }
 
+    pub async fn get_async(&self, id: &session::Id) -> Result<Option<session::Info>, Error> {
+        match self.index.snapshot() {
+            Ok(snapshot) => Ok(snapshot
+                .get(id.as_lossless())
+                .map(|entry| entry.info.clone())),
+            Err(error) if super::index::is_recovering(&error) => {
+                let store = self.clone();
+                let id = id.clone();
+                crate::exec::spawn_blocking(move || store.get(&id))
+                    .await
+                    .map_err(|_| Error::Closed)?
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn message(
         &self,
         id: &session_message::Id,

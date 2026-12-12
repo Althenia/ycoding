@@ -8,6 +8,7 @@ pub struct Sse {
     first_line: bool,
     stop_at_done: bool,
     done: bool,
+    invalid_utf8: bool,
 }
 impl Sse {
     pub(crate) fn new(stop_at_done: bool) -> Self {
@@ -19,10 +20,10 @@ impl Sse {
     pub(crate) fn done(&self) -> bool {
         self.done
     }
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Result<String, Error>> {
         let mut frames = Vec::new();
         for byte in bytes {
-            if self.done {
+            if self.done || self.invalid_utf8 {
                 break;
             }
             if self.after_cr {
@@ -40,13 +41,18 @@ impl Sse {
         }
         frames
     }
-    fn complete_line(&mut self, frames: &mut Vec<String>) {
-        let line = String::from_utf8_lossy(&self.line);
+    fn complete_line(&mut self, frames: &mut Vec<Result<String, Error>>) {
+        let Ok(line) = std::str::from_utf8(&self.line) else {
+            self.invalid_utf8 = true;
+            self.line.clear();
+            frames.push(Err(invalid_utf8()));
+            return;
+        };
         let line = if !self.first_line {
             self.first_line = true;
             line.trim_start_matches('\u{feff}')
         } else {
-            &line
+            line
         };
         if line.is_empty() {
             let data = self.data.join("\n");
@@ -54,7 +60,7 @@ impl Sse {
             if data == "[DONE]" {
                 self.done = self.stop_at_done;
             } else if !data.is_empty() {
-                frames.push(data);
+                frames.push(Ok(data));
             }
         } else if let Some(data) = line.strip_prefix("data:") {
             self.data
@@ -65,7 +71,9 @@ impl Sse {
         self.line.clear();
     }
     pub fn finish(&self) -> Result<(), Error> {
-        if self.line.is_empty() && self.data.is_empty() {
+        if self.invalid_utf8 {
+            Err(invalid_utf8())
+        } else if self.line.is_empty() && self.data.is_empty() {
             Ok(())
         } else {
             Err(Error::transport(
@@ -74,6 +82,9 @@ impl Sse {
             ))
         }
     }
+}
+fn invalid_utf8() -> Error {
+    Error::output("SSE stream contains invalid UTF-8")
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {

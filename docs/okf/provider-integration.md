@@ -27,9 +27,10 @@ sources:
   resource: repo:///apps/core/src/resources/acp/language.rs
 generated:
   by: agent:ycoding
-  at: '2026-12-10T08:07:45Z'
+  at: '2026-12-11T00:39:15Z'
 verified: []
 ---
+
 
 ## Provider Request Lowering
 
@@ -38,6 +39,8 @@ The YCoding AI component owns provider request lowering, response normalization,
 Every model call leaves the YCoding runner through one `services.executor.stream(request)` call per physical attempt.[^arch-doc]
 
 A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, a tool-result continuation starts a new logical request, `x-should-retry: false` stops automatic retry immediately, and downstream agent routes (`claude-agent`, `antigravity-acp`) are never automatically replayed after streaming begins.[^runtime-doc]
+
+The executor releases local calls only after successful provider settlement. Text-only recovery adds a logical Step, not a physical retry, and disables stored Responses continuation and local tool execution.[^runtime-doc][^efficiency-doc]
 
 ## Inference and Tool Execution by Route
 
@@ -59,7 +62,7 @@ The settings that YCoding passes to `agy` set `agentMode` to `""`, `toolPermissi
 
 YCoding's ACP client answers `session/request_permission` with `allow_once` only for a well-formed call on the bridged `ycoding` MCP server matching one tool on the step's advertised YCoding list (or `list_resources` / `read_resource` on that bridged `ycoding` server while tools are advertised), and with `reject_once` / `reject_always` for every native tool, non-bridged MCP server, unmatched call, or request when no YCoding tools are advertised.[^acp-contract][^acp-lang]
 
-Every authorized bridge invocation executes through YCoding's permissions, guardrails, Location, and durable transcript. The Antigravity prompt includes the active MCP tool names and parameters so the downstream agent can invoke tools without first reading a resource. YCoding records a reported failure before an approved call reaches the bridge without dispatching it. A terminal prompt error closes open output blocks without reporting success or replaying settled calls.[^runtime-doc][^acp-lang]
+Every authorized bridge invocation executes through YCoding's permissions, guardrails, Location, and durable transcript. Antigravity ACP eagerly registers only the private YCoding bridge and directs the agent to use each tool’s declared direct name and argument schema rather than the generic dispatcher. YCoding records a reported failure before an approved call reaches the bridge without dispatching it. A terminal prompt error closes open output blocks without reporting success or replaying settled calls.[^runtime-doc][^acp-lang] A standalone provider notice for HTTP 400 invalid argument or 404 missing resource settles as an invalid request, even when ACP returns a normal end-of-turn marker.[^acp-contract][^acp-lang] A verification notice fails authentication without retry and directs the owner to the provider’s official sign-in flow.[^acp-contract][^acp-lang]
 
 YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sandbox_escalation` permission once per turn for the resolved `agy` executable while a YCoding Session family’s execution mode is `sandboxed`, and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
 
@@ -74,7 +77,7 @@ On every route YCoding owns request assembly, Session history, the tool registry
 
 When an ACP tool receiver ends, a YCoding tool-result continuation can open a fresh provider Session from retained history and recorded outcomes. Antigravity fits the current request first, then a validated checkpoint or earliest retained user request, then recent history. Direct OAuth does not use the Antigravity ACP byte limit.[^runtime-doc][^acp-contract]
 
-ACP can prompt again when the latest current user input is followed only by unanswered assistant output, such as reasoning or a provider-run tool result. It refuses an answered tail or one belonging to a newer user input.[^runtime-doc][^acp-lang]
+ACP can prompt again when the latest current user input is followed only by unanswered assistant output, such as reasoning or a provider-run tool result. It refuses a request that was already answered or superseded by a newer input. Restored skills, Recall, and observations remain context even when encoded in the user role. A selected compaction checkpoint can represent a pruned current input during recovery.[^acp-contract][^acp-lang]
 
 ## Stable Prefix and Namespace
 
@@ -122,8 +125,8 @@ Provider usage diagnostics must not block model execution or expose credentials.
 
 [^arch-doc]: repo:///docs/architecture.md
 [^runtime-doc]: repo:///docs/runtime.md
-[^acp-contract]: repo:///docs/acp-agent-backends-plan.md
 [^efficiency-doc]: repo:///docs/provider-efficiency.md
+[^acp-contract]: repo:///docs/acp-agent-backends-plan.md
 [^acp-lang]: repo:///apps/core/src/resources/acp/language.rs
 [^config-doc]: repo:///docs/configuration.md
 [^product-dir]: repo:///docs/product-direction.md

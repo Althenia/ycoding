@@ -80,6 +80,7 @@ pub(crate) struct Pending {
     source: Value,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Call {
     pub operation: &'static str,
     pub scope: Scope,
@@ -808,6 +809,24 @@ impl Pending {
             )
     }
 
+    pub(crate) fn delete_review(&self) -> io::Result<Call> {
+        if self.identity.kind != Kind::Review {
+            return Err(io::Error::other("not a review item"));
+        }
+        let action = match field(&self.source, "kind") {
+            Some("permission" | "guardrail") => "Deny",
+            Some("question" | "subagent_question") => "Dismiss",
+            Some("recovery") => "Stop",
+            _ => return Err(io::Error::other("review cannot be deleted")),
+        };
+        let selected = self
+            .actions
+            .iter()
+            .position(|item| *item == action)
+            .ok_or_else(|| io::Error::other("review action is unavailable"))?;
+        self.control(selected, "")
+    }
+
     pub fn control(&self, selected: usize, draft: &str) -> io::Result<Call> {
         let invalid = || io::Error::other("that action is not available for this request");
         let action = *self.actions.get(selected).ok_or_else(invalid)?;
@@ -1359,6 +1378,57 @@ async fn children(client: &Client, id: &str) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_reviews_uses_exact_non_authorizing_decisions() {
+        for (kind, payload, expected) in [
+            (
+                "permission",
+                json!({"type":"permission"}),
+                json!({"kind":"permission","reply":"reject"}),
+            ),
+            (
+                "guardrail",
+                json!({"type":"guardrail"}),
+                json!({"kind":"guardrail","reply":"reject"}),
+            ),
+            (
+                "question",
+                json!({"type":"question"}),
+                json!({"kind":"question","dismissed":true}),
+            ),
+            (
+                "question",
+                json!({"type":"form"}),
+                json!({"kind":"question","dismissed":true}),
+            ),
+            (
+                "subagent_question",
+                json!({"type":"subagent_question","text":"Question"}),
+                json!({"kind":"subagent_question","dismissed":true}),
+            ),
+            (
+                "recovery",
+                json!({"type":"recovery"}),
+                json!({"kind":"recovery","choice":"stop"}),
+            ),
+        ] {
+            let item = Pending::parse(
+                Kind::Review,
+                "ses_owner",
+                &json!({
+                    "itemID":"rev_exact", "sessionID":"ses_owner", "kind":kind, "payload":payload
+                }),
+            )
+            .unwrap();
+            let call = item.delete_review().unwrap();
+            assert_eq!(call.operation, "session.review.decide");
+            assert_eq!(
+                call.request,
+                json!({"params":{"sessionID":"ses_owner","itemID":"rev_exact"},"payload":{"decision":expected}})
+            );
+        }
+    }
 
     #[test]
     fn guardrail_cancel_cannot_interrupt_or_approve() {

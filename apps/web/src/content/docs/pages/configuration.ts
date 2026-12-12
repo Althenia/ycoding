@@ -1161,7 +1161,7 @@ ycoding mcp add docs --global -- bunx @example/docs-mcp`,
             rows: [
               ["Manual", "At ask time, humans decide and no helper model is called. An active goal may use the Goal agent for pending routine questions; permissions and reviews keep their human gates."],
               ["Approve for me", "Fail-closed model assessment (`approve_for_me`): a configured decision helper evaluates each pending permission, guardrail review, or question and settles only when confident; uncertain, unsupported, or failed assessments stay with you for manual review (or wait in the review box while deferred)."],
-              ["Auto", "Deterministic rules only, with no model call. Permissions settle every `ask` request once (only configured `deny` rules, permission ceilings, Project coordinator denies, and native spending remain). Guardrails approve every `ask` review regardless of defer; `deny` always blocks. Answers settle every Question, Form, and child question including external acknowledgements without a model: a valid explicit default, then the unique `Recommended` option, then a valid deterministic fallback (a valid option or field default, bounded progression text, a valid minimum or zero, or `true`)."],
+              ["Auto", "Permissions settle every `ask` request once (only configured `deny` rules, permission ceilings, Project coordinator denies, and native spending remain). Guardrails approve every `ask` review regardless of defer; `deny` always blocks. Answers use a valid explicit default or the unique `Recommended` option first, then the tool-less Auto agent for eligible ordinary questions. It uses the Session model, profile and variant unless `agents.auto.model` overrides them. If it cannot answer, the question stays open."],
             ],
           },
           {
@@ -1651,7 +1651,7 @@ Confirm the account, cluster, namespace, and change plan.`,
         blocks: [
           {
             kind: "paragraph",
-            text: "Agent judgments use `decision`; preserve owner choices and never treat their output as approval or completion proof. Insufficient evidence permits refusal. Answers Auto settles ordinary questions and Forms without a model: a valid explicit default, then the unique Recommended option, then a valid deterministic fallback. Unresolved manual decisions wait in the review box while deferred. Explicit decision requests use `provider: \"agent\"`, JSON `state`, and named typed questions; confidence is self-reported and uncalibrated. Send only authorized redacted evidence.",
+            text: "Agent judgments use `decision`; preserve owner choices and never treat their output as approval or completion proof. Insufficient evidence permits refusal. Answers Auto uses a valid explicit default or unique Recommended option first, then a tool-less helper using the Session model or `agents.auto.model` override; uncertain answers stay open. Unresolved manual decisions wait in the review box while deferred. Explicit decision requests use `provider: \"agent\"`, JSON `state`, and named typed questions; confidence is self-reported and uncalibrated. Send only authorized redacted evidence.",
           },
           {
             kind: "code",
@@ -1705,7 +1705,7 @@ Confirm the account, cluster, namespace, and change plan.`,
               "Every predicate, choice, score, or text question can abstain for insufficient evidence: type `refusal`, null `answer`, `choice`, and `score`, and confidence `0`. A refusal is distinct from a real choice, including keep-current, or a low-confidence pick. The tool retains it in structured output and adds a model-visible explanation to gather missing evidence or ask the user.",
               "Set the action threshold by the cost of being wrong. Refusal, errors, low or close confidence, and disagreement with evidence are uncertainty. Reuse settled judgments until evidence changes; never bypass permission ceilings or guardrails.",
               "Invalid calls return a corrective JSON field path, expected shape/allowed values, and a minimal valid example without echoing secrets or evidence. Empty questions asks for one bounded question or skipping the tool. Unavailable-helper errors identify model settings and authentication to check; invalid TOON errors direct evidence or uncertainty handling. Calls remain cancellable and have no local wall-clock deadline or automatic retry; interruption does not establish provider billing cancellation.",
-              "Session startup uses normal defaults; guardrail reviews use the normal review path; goal continuation uses the goal helper and explicit goal actions. Answers Auto calls no model: it supplies a valid explicit default, then the unique Recommended option, then a valid deterministic fallback, and form validation remains unchanged. The top-level `decisions` config key is unsupported and produces a removed-key diagnostic, while helper model settings remain supported.",
+              "Session startup uses normal defaults; guardrail reviews use the normal review path; goal continuation uses the goal helper and explicit goal actions. Answers Auto uses a valid explicit default or unique Recommended option first, then its tool-less helper with the Session model or `agents.auto.model` override; form validation remains unchanged and uncertain answers stay open. The top-level `decisions` config key is unsupported and produces a removed-key diagnostic, while helper model settings remain supported.",
             ],
           },
         ],
@@ -1765,7 +1765,7 @@ Confirm the account, cluster, namespace, and change plan.`,
           {
             kind: "list",
             items: [
-              "The `shell` tool runs in the background by default. Once the command starts, it returns a shell ID and delivers completion to the owning Session. Set `background: false` to wait in the foreground.",
+              "The `shell` tool waits for the result in the foreground by default. Set `background: true` for long-running commands when independent work can continue. The tool returns a shell ID and delivers completion to the owning Session.",
               "When the sandbox blocks a command, the model reruns it with `escalate: true`. That asks the `sandbox_escalation` permission with the same POSIX prefix grants as `shell` (for example `bun *`) and runs the one approved command unconfined.",
               "The shell tool's `timeout` input accepts up to 3,600,000 ms (one hour); omission or `0` selects the 600,000 ms default. A foreground command still running after 300,000 ms moves to the background with its selected timeout preserved.",
               "A finite memory limit sets `GOMEMLIMIT=<limit>MiB`, appends `--max-old-space-size=<limit>` to `NODE_OPTIONS`, and samples the command's process group every 250 ms on macOS and Linux, ending it with status `memory-limit`. It is resource control, not a security boundary.",

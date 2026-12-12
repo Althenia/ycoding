@@ -415,7 +415,7 @@ impl Fixture {
                 prompts,
                 remote: Some(remote),
             },
-            authorize: Arc::new(move |_| {
+            authorize: Arc::new(move |_, _| {
                 calls.fetch_add(1, Ordering::AcqRel);
                 let url = url.clone();
                 let method = method_id.clone();

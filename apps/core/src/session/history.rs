@@ -19,6 +19,7 @@ const OBSERVATION_SOURCES: usize = 3;
 pub struct Window {
     pub messages: Vec<session_message::Info>,
     pub before: Option<String>,
+    pub cursors: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,8 +33,20 @@ pub struct SessionSnapshot {
     pub session: session::Info,
     pub messages: Vec<session_message::Info>,
     pub before: Option<String>,
+    pub cursors: Vec<String>,
     pub watermark: Option<i64>,
     pub generation_speed: Option<ycoding_schema::session_cache_diagnostics::GenerationSpeedHistory>,
+}
+
+impl SessionSnapshot {
+    pub fn retain_newest(&mut self, limit: usize) {
+        let start = self.messages.len().saturating_sub(limit);
+        if start > 0 && limit > 0 {
+            self.before = Some(self.cursors[start].clone());
+            self.messages.drain(..start);
+            self.cursors.drain(..start);
+        }
+    }
 }
 
 impl Service {
@@ -61,20 +74,26 @@ impl Service {
         let session = info::from_row(&row)?;
         let boundary = session.revert.as_ref().map(|revert| &revert.message_id);
         let mut generation_speed = if before.is_none() && boundary.is_none() {
-            super::diagnostics::active_speed(&snapshot, id, activity)?
+            super::diagnostics::active_speed_for_session(&snapshot, id, activity)?
         } else {
             None
         };
         if generation_speed.is_none()
             && super::diagnostics::has_measured_assistant(&window.messages, boundary)?
         {
-            generation_speed = super::diagnostics::generation_speed_in(&snapshot, id, boundary)?;
+            generation_speed = super::diagnostics::generation_speed_in(
+                &snapshot,
+                id,
+                boundary,
+                session.model.as_ref(),
+            )?;
         }
         Ok(SessionSnapshot {
             generation_speed,
             session,
             messages: window.messages,
             before: window.before,
+            cursors: window.cursors,
             watermark: (sequence >= 0).then_some(sequence),
         })
     }
@@ -324,6 +343,11 @@ pub fn window(
     let start = entries.len().saturating_sub(limit);
     let has_older = rows.len() > limit || start > 0;
     let before = has_older.then(|| encode_cursor(id, entries[start].seq));
+    let cursors = entries
+        .iter()
+        .skip(start)
+        .map(|entry| encode_cursor(id, entry.seq))
+        .collect();
     Ok(Window {
         messages: entries
             .into_iter()
@@ -331,6 +355,7 @@ pub fn window(
             .map(|entry| entry.message)
             .collect(),
         before,
+        cursors,
     })
 }
 

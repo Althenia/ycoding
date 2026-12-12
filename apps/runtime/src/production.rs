@@ -47,9 +47,7 @@ use ycoding_core::{
         registry::{Registration, Registry},
     },
     ycoding_ai::route::Executor,
-    ycoding_schema::{
-        self, DomainDecode, JsonValue, LosslessString, ObjectEncoder, location, session,
-    },
+    ycoding_schema::{self, DomainDecode, JsonValue, LosslessString, location, session},
     ycoding_store::Client,
 };
 
@@ -94,6 +92,9 @@ pub struct Composed {
     tasks: Mutex<Vec<TaskHandle<()>>>,
     watch_stop: watch::Sender<bool>,
     mcp_tools: maitake_sync::Mutex<Option<ycoding_core::tools::builtin::mcp::McpTools>>,
+    chatgpt_tools: maitake_sync::Mutex<
+        Option<ycoding_core::resources::account_connectors::chatgpt::ChatGptTools>,
+    >,
     mcp_owner: Arc<mcp_owner::Owner>,
     lsp: Arc<ycoding_core::lsp::service::Service>,
     lsp_location: std::path::PathBuf,
@@ -614,6 +615,21 @@ impl Core {
             sessions.clone(),
             Arc::new(crate::services::LocalExecution(execution)),
         )
+        .with_questions({
+            let locations = locations.downgrade();
+            Arc::new(move |child| {
+                let locations = locations.clone();
+                Box::pin(async move {
+                    let (_, services) = locations
+                        .upgrade()
+                        .ok_or(())?
+                        .session_async(&child)
+                        .await
+                        .map_err(|_| ())?;
+                    Ok(services.questions.clone())
+                })
+            })
+        })
         .with_reviews(policy::Reviews {
             service: reviews.clone(),
             limit: review_limit,
@@ -2049,6 +2065,19 @@ impl Factory {
                         }
                     }),
             );
+            let chatgpt_service =
+                ycoding_core::resources::account_connectors::chatgpt::build_service(
+                    prepared.disk.clone(),
+                    integrations.clone(),
+                    directory.clone(),
+                    env!("CARGO_PKG_VERSION").to_owned(),
+                );
+            let chatgpt_tools =
+                ycoding_core::resources::account_connectors::chatgpt::ChatGptTools::start(
+                    chatgpt_service,
+                    registry.clone(),
+                    leaf.clone(),
+                );
             let activation = ycoding_core::extension::Activation::new(
                 directory.clone(),
                 ycoding_core::extension::Options::default(),
@@ -2295,9 +2324,6 @@ impl Factory {
             services.guardrails.set_reviewer(decisions.clone());
             services.questions.set_reviewer(decisions.clone());
             services.forms.set_reviewer(decisions.clone());
-            if let Some(orchestration) = self.orchestration.get() {
-                orchestration.set_reviewer(decisions.clone());
-            }
             let session_tools = self.session_tools(
                 services,
                 &prepared,
@@ -2517,6 +2543,7 @@ impl Factory {
                 tasks: Mutex::new(reload_tasks),
                 watch_stop,
                 mcp_tools: maitake_sync::Mutex::new(Some(mcp_tools)),
+                chatgpt_tools: maitake_sync::Mutex::new(Some(chatgpt_tools)),
                 mcp_owner,
                 lsp: self.globals.lsp.clone(),
                 lsp_location: directory.clone(),
@@ -2926,6 +2953,13 @@ impl Factory {
                 | config::Entry::ClaudeDirectory(path) => Some(path.clone()),
                 _ => None,
             })
+            .filter(|path| {
+                !self
+                    .options
+                    .roots
+                    .contains_runtime_data(path)
+                    .unwrap_or(false)
+            })
             .collect::<Vec<_>>();
         let files = disk
             .entries
@@ -2990,14 +3024,17 @@ impl Factory {
         let events = self.events.clone();
         Ok(Box::pin(async move {
             let Some(locations) = locations else { return };
-            let (sender, updates) = async_channel::unbounded();
+            let (sender, updates) = async_channel::bounded(1);
             let updates_open = !subscriptions.is_empty();
             let mut forwarders = ycoding_core::exec::JoinSet::new();
             for mut subscription in subscriptions {
                 let sender = sender.clone();
                 forwarders.spawn(async move {
                     while subscription.recv().await.is_ok() {
-                        if sender.try_send(()).is_err() {
+                        if matches!(
+                            sender.try_send(()),
+                            Err(async_channel::TrySendError::Closed(_))
+                        ) {
                             return;
                         }
                     }
@@ -3064,7 +3101,11 @@ async fn run_watch_loop<F, Fut>(
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
+    let mut backoff = Duration::from_secs(1);
     loop {
+        if *stopped.borrow() {
+            break;
+        }
         enum WatchWake {
             Stop,
             Continue,
@@ -3182,6 +3223,13 @@ async fn run_watch_loop<F, Fut>(
         if on_reload().await {
             break;
         }
+        let mut stop = std::pin::pin!(stopped.changed().fuse());
+        let mut delay = std::pin::pin!(ycoding_core::exec::sleep(backoff).fuse());
+        futures_util::select! {
+            _ = stop => break,
+            _ = delay => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -4270,54 +4318,23 @@ async fn reconcile_autonomy(consumers: &AutonomyConsumers, id: &session::Id) {
         tracing::warn!(?error, "Unable to reconcile child-question autonomy");
     }
     if let Err(error) = reviews
-        .reconcile_answers(id, ids::now_millis(), |item| async move {
-            use ycoding_schema::session_review::{Answers, Payload};
-            match item.deferral.payload {
-                Payload::Question(payload) => {
-                    let request = ycoding_schema::question::Request {
-                        id: ycoding_schema::question::Id::decode(&JsonValue::String(
-                            format!(
-                                "que_{}",
-                                item.deferral
-                                    .item_id
-                                    .as_lossless()
-                                    .to_utf8()
-                                    .unwrap_or_default()
-                            )
-                            .into(),
-                        ))
-                        .ok()?,
-                        session_id: item.session_id,
-                        questions: payload.questions,
-                        tool: None,
-                    };
-                    ycoding_core::tools::policy::questions::auto_answers(&request)
-                        .map(Answers::Questions)
+        .reconcile_answers(id, ids::now_millis(), |item| {
+            let services = &services;
+            async move {
+                use ycoding_schema::session_review::{Answers, Payload};
+                match &item.deferral.payload {
+                    Payload::Question(_) => services
+                        .questions
+                        .resolve_deferred_answer(&item)
+                        .await
+                        .map(Answers::Questions),
+                    Payload::Form(_) => services
+                        .forms
+                        .resolve_deferred_answer(&item)
+                        .await
+                        .map(Answers::Form),
+                    _ => None,
                 }
-                Payload::Form(payload) => {
-                    let info = ycoding_schema::form::Info::decode(
-                        &ObjectEncoder::new()
-                            .field(
-                                "id",
-                                format!(
-                                    "frm_{}",
-                                    item.deferral
-                                        .item_id
-                                        .as_lossless()
-                                        .to_utf8()
-                                        .unwrap_or_default()
-                                )
-                                .as_str(),
-                            )
-                            .field("sessionID", &item.session_id)
-                            .field("title", &payload.title)
-                            .field("fields", &payload.fields)
-                            .finish(),
-                    )
-                    .ok()?;
-                    ycoding_core::tools::policy::forms::auto_answer(&info).map(Answers::Form)
-                }
-                _ => None,
             }
         })
         .await
@@ -4330,6 +4347,10 @@ async fn reconcile_autonomy(consumers: &AutonomyConsumers, id: &session::Id) {
 }
 
 impl Composed {
+    pub(crate) fn stop_watch(&self) {
+        let _ = self.watch_stop.send_replace(true);
+    }
+
     pub(crate) async fn native_mcp_ready(&self) -> Result<(), Failure> {
         let mut ready = self
             .mcp_tools
@@ -4346,7 +4367,7 @@ impl Composed {
         }
     }
     async fn stop_tasks(&self) -> Result<(), Failure> {
-        let _ = self.watch_stop.send_replace(true);
+        self.stop_watch();
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
         let mut failure = None;
         for task in tasks {
@@ -4390,6 +4411,11 @@ impl Composed {
             && let Err(error) = tools.stop().await
         {
             tracing::error!(?error, "MCP tool watcher ended with an error");
+        }
+        if let Some(tools) = self.chatgpt_tools.lock().await.take()
+            && let Err(error) = tools.stop().await
+        {
+            tracing::error!(?error, "ChatGPT connector watcher ended with an error");
         }
         let last = self
             .mcp_owner

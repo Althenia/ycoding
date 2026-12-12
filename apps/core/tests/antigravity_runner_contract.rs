@@ -530,15 +530,19 @@ mod runner {
             .await
             .unwrap();
         checkpoint::admit(&service, "ses_agy_recover", "msg_recover", "Answer me", 4).await;
-        let completion = ycoding_core::exec::spawn({
+        let mut completion = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), async {
+            futures_util::select! {
+                event = futures_util::FutureExt::fuse(events.recv()) => event.unwrap(),
+                done = futures_util::FutureExt::fuse(&mut completion) => panic!("runner settled before launch review: {done:?}"),
+            }
+        })
+        .await
+        .expect("runner did not request launch review");
         assert_eq!(asked.type_, "permission.asked");
         let pending = permissions.list();
         permissions

@@ -5,13 +5,63 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
+use ycoding_core::exec::{self, CorePool, TaskError};
 use ycoding_core::ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, session,
 };
 use ycoding_protocol::{Asset, AssetMetadata, decode_compatible, decode_strict, limits, v5};
 
 pub type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+pub(crate) fn availability_read_deadline(operation: &str) -> Option<Instant> {
+    matches!(
+        operation,
+        "session.get"
+            | "session.list"
+            | "session.status"
+            | "session.outstanding"
+            | "session.snapshot"
+            | "workspace.list"
+    )
+    .then(|| Instant::now() + Duration::from_secs(4))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadFailure {
+    Worker(TaskError),
+    Deadline,
+}
+
+pub(crate) async fn run_read<F>(
+    pool: Option<Arc<CorePool>>,
+    exclude: Option<usize>,
+    worker_bound: Duration,
+    deadline: Option<Instant>,
+    job: F,
+) -> Result<F::Output, ReadFailure>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let run = async {
+        match pool {
+            Some(pool) => pool
+                .read_responsive(exclude, worker_bound, job)
+                .await
+                .map_err(ReadFailure::Worker),
+            None => Ok(job.await),
+        }
+    };
+    match deadline {
+        Some(deadline) => exec::timeout_at(deadline, run)
+            .await
+            .map_err(|_| ReadFailure::Deadline)?,
+        None => run.await,
+    }
+}
+
 type CustomAuthorizer =
     Arc<dyn Fn(&Environment, &v5::Request) -> Result<(), Failure> + Send + Sync>;
 type Handler = Arc<dyn Fn(Invocation, Vec<u8>) -> Boxed<Result<Body, Failure>> + Send + Sync>;
@@ -1083,7 +1133,7 @@ async fn session_exists(
     };
     let session = session::Id::decode(&JsonValue::String(LosslessString::from(id.as_str())))
         .map_err(|_| Failure::Invalid("invalid Session ID".into()))?;
-    match core.sessions.get(&session) {
+    match core.sessions.get_async(&session).await {
         Ok(Some(session))
             if session.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
                 && !matches!(
@@ -1155,11 +1205,17 @@ impl Failure {
             .error_types
             .contains(&v5::ConnectorError::full_name())
         {
+            let read = descriptor.mutation == v5::MutationClass::Read as i32;
+            let internal = v5::ConnectorErrorCode::InternalError as i32;
             let (code, message) = match self {
+                Failure::Connector { code: 10, message } if read => (internal, message),
                 Failure::Connector { code, message } => (code, message),
                 Failure::Unauthorized(_) => (14, "Remote authentication required"),
                 Failure::Forbidden(_) => (12, "Remote operation forbidden"),
                 Failure::SessionNotFound(_) => (5, "Session is not available on this backend"),
+                Failure::Unavailable(_) | Failure::ServiceUnavailable { .. } if read => {
+                    (internal, "Required backend service unavailable")
+                }
                 Failure::Unavailable(_) => (10, "Required backend service unavailable"),
                 Failure::MessageNotFound { .. }
                 | Failure::PendingInputNotFound { .. }
@@ -1722,6 +1778,108 @@ fn encoded<T: Message + Name>(error: T) -> v5::TypedPayload {
     v5::TypedPayload {
         type_name: T::full_name(),
         payload: error.encode_to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod read_deadline_tests {
+    use super::*;
+
+    #[compio::test]
+    async fn availability_deadline_cancels_pending_work_on_a_responsive_core() {
+        let pool = CorePool::new(1).unwrap();
+        let (started, entered) = async_channel::bounded(1);
+        let (sentinel, dropped) = async_channel::bounded::<()>(1);
+        let read = exec::spawn_local(run_read(
+            Some(pool.clone()),
+            None,
+            Duration::from_secs(15),
+            Some(Instant::now() + Duration::from_millis(500)),
+            async move {
+                started.send(()).await.unwrap();
+                std::future::pending::<()>().await;
+                drop(sentinel);
+            },
+        ));
+        assert_eq!(
+            exec::timeout(Duration::from_secs(2), entered.recv())
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        let sibling = run_read(
+            Some(pool.clone()),
+            None,
+            Duration::from_secs(15),
+            availability_read_deadline("session.get"),
+            async { "sibling" },
+        );
+        assert_eq!(sibling.await, Ok("sibling"));
+        assert_eq!(
+            exec::timeout(Duration::from_secs(2), read)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(ReadFailure::Deadline),
+        );
+        assert!(
+            exec::timeout(Duration::from_secs(2), dropped.recv())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(availability_read_deadline("session.wait").is_none());
+        assert!(availability_read_deadline("session.log").is_none());
+        pool.shutdown();
+    }
+
+    #[test]
+    fn session_get_uses_v5_unavailable_discriminator_not_bad_input() {
+        let descriptor = ycoding_protocol::OPERATIONS
+            .iter()
+            .find(|descriptor| descriptor.diagnostic_name == "session.get")
+            .unwrap();
+        let unavailable = Failure::Unavailable("Read did not complete".into()).payload(descriptor);
+        assert!(descriptor.error_types.contains(&unavailable.type_name));
+        assert_eq!(unavailable.type_name, v5::InvalidRequestError::full_name());
+        let error = decode_strict::<v5::InvalidRequestError>(&unavailable.payload).unwrap();
+        assert_eq!(error.kind, Some(convert::text("unavailable")));
+        assert_eq!(error.message, convert::text("Read did not complete"));
+    }
+
+    #[test]
+    fn connector_inventory_read_failure_does_not_report_the_agent_offline() {
+        for operation in ["session.status", "workspace.list"] {
+            let descriptor = ycoding_protocol::OPERATIONS
+                .iter()
+                .find(|descriptor| descriptor.diagnostic_name == operation)
+                .unwrap();
+            for (failure, message) in [
+                (
+                    Failure::Unavailable("Private diagnostic".into()),
+                    "Required backend service unavailable",
+                ),
+                (
+                    Failure::ServiceUnavailable {
+                        service: "test",
+                        message: "Private diagnostic".into(),
+                    },
+                    "Required backend service unavailable",
+                ),
+                (
+                    Failure::Connector {
+                        code: 10,
+                        message: "Workspace service did not answer",
+                    },
+                    "Workspace service did not answer",
+                ),
+            ] {
+                let unavailable = failure.payload(descriptor);
+                let error = decode_strict::<v5::ConnectorError>(&unavailable.payload).unwrap();
+                assert_eq!(error.code, v5::ConnectorErrorCode::InternalError as i32);
+                assert_eq!(error.message, convert::text(message));
+            }
+        }
     }
 }
 

@@ -34,17 +34,18 @@ pub async fn create(
         None => ids::session_id()
             .map_err(|_| Failure::Unavailable("Session ID generation failed".into()))?,
     };
-    let parent = payload
-        .parent_id
-        .as_ref()
-        .map(|parent| {
-            let parent = convert::identifier::<session::Id>(parent)?;
+    let parent = if let Some(parent) = &payload.parent_id {
+        let parent = convert::identifier::<session::Id>(parent)?;
+        Some(
             core.sessions
-                .get(&parent)
+                .get_async(&parent)
+                .await
                 .map_err(store)?
-                .ok_or_else(|| Failure::SessionNotFound(convert::readable(parent.as_lossless())))
-        })
-        .transpose()?;
+                .ok_or_else(|| Failure::SessionNotFound(convert::readable(parent.as_lossless())))?,
+        )
+    } else {
+        None
+    };
     if parent
         .as_ref()
         .is_some_and(|parent| parent.scope == session::Scope::Standalone)
@@ -65,7 +66,7 @@ pub async fn create(
             parent.location.clone(),
             parent.subpath.clone(),
             None,
-            session_placement::bound(&core.state, parent.location.directory.as_lossless())?,
+            bound(&core.state, parent.location.directory.as_lossless()).await?,
         ),
         None => {
             let requested = payload
@@ -84,11 +85,24 @@ pub async fn create(
             } else {
                 directory
             };
-            let missing = opened && missing_directory(&directory)?;
-            let canonical = session_placement::bound(&core.state, &directory)?;
+            let missing = if opened {
+                let directory = directory.clone();
+                ycoding_core::exec::spawn_blocking(move || missing_directory(&directory))
+                    .await
+                    .map_err(|_| Failure::Unavailable("Directory worker failed".into()))??
+            } else {
+                false
+            };
+            let canonical = bound(&core.state, &directory).await?;
             let services = if opened {
                 if missing {
-                    std::fs::create_dir_all(convert::readable(&directory)).map_err(|_| {
+                    let directory = directory.clone();
+                    ycoding_core::exec::spawn_blocking(move || {
+                        std::fs::create_dir_all(convert::readable(&directory))
+                    })
+                    .await
+                    .map_err(|_| Failure::Unavailable("Directory worker failed".into()))?
+                    .map_err(|_| {
                         invalid_directory("The selected directory could not be created")
                     })?;
                 }
@@ -108,7 +122,7 @@ pub async fn create(
             )
         }
     };
-    if let Some(recorded) = core.sessions.get(&id).map_err(store)? {
+    if let Some(recorded) = core.sessions.get_async(&id).await.map_err(store)? {
         if invocation.remote {
             crate::remote_derived::target::verify_async(core, &id).await?;
             let services = invocation.location_async(None).await?;
@@ -122,12 +136,16 @@ pub async fn create(
                 ));
             }
         }
+        let recorded_directory = recorded.location.directory.as_lossless().clone();
+        let recorded_physical = ycoding_core::exec::spawn_blocking(move || {
+            session_placement::physical(&session_placement::path(&recorded_directory)?)
+        })
+        .await
+        .map_err(|_| Failure::Unavailable("Directory worker failed".into()))??;
         if recorded.scope != session::Scope::Bound
             || recorded.parent_id != parent.as_ref().map(|parent| parent.id.clone())
             || recorded.location.workspace_id != location.workspace_id
-            || session_placement::physical(&session_placement::path(
-                recorded.location.directory.as_lossless(),
-            )?)? != canonical
+            || recorded_physical != canonical
         {
             return Err(Failure::SessionPlacementConflict(convert::readable(
                 id.as_lossless(),
@@ -195,13 +213,17 @@ pub async fn create(
             )
             .await?;
         let (_, services) = core.session_services(&services)?;
-        let inherited_binding = parent
-            .as_ref()
-            .filter(|_| payload.model.is_none())
-            .map(|parent| core.sessions.profile_binding(&parent.id))
-            .transpose()
-            .map_err(store)?
-            .flatten();
+        let inherited_binding =
+            if let Some(parent) = parent.as_ref().filter(|_| payload.model.is_none()) {
+                let sessions = core.sessions.clone();
+                let id = parent.id.clone();
+                ycoding_core::exec::spawn_blocking(move || sessions.profile_binding(&id))
+                    .await
+                    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+                    .map_err(store)?
+            } else {
+                None
+            };
         services
             .runner
             .create(event, inherited_binding.as_ref())
@@ -214,6 +236,14 @@ pub async fn create(
         crate::autonomy_defaults::apply_to_new_root(core, &created.id).await;
     }
     result(&created)
+}
+
+async fn bound(state: &Path, directory: &LosslessString) -> Result<std::path::PathBuf, Failure> {
+    let state = state.to_path_buf();
+    let directory = directory.clone();
+    ycoding_core::exec::spawn_blocking(move || session_placement::bound(&state, &directory))
+        .await
+        .map_err(|_| Failure::Unavailable("Directory worker failed".into()))?
 }
 
 pub(crate) fn session_title(title: LosslessString) -> Result<LosslessString, Failure> {

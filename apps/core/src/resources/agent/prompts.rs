@@ -94,6 +94,7 @@ pub const PROMPT: &str = include_str!("agents/prompt.md");
 pub const PREDICTION: &str = include_str!("agents/prediction.md");
 pub const GOAL: &str = include_str!("agents/goal.md");
 pub const DECISION: &str = include_str!("agents/decision.md");
+pub const AUTO: &str = include_str!("agents/auto.md");
 pub const BTW: &str = include_str!("agents/btw.md");
 pub const SUMMARY: &str = include_str!("agents/summary.md");
 
@@ -112,6 +113,7 @@ pub(crate) const ROLE_SEEDS: &[(&str, &str)] = &[
     ("prediction.md", PREDICTION),
     ("goal.md", GOAL),
     ("decision.md", DECISION),
+    ("auto.md", AUTO),
     ("btw.md", BTW),
     ("summary.md", SUMMARY),
     ("GSD.md", include_str!("agents/GSD.md")),

@@ -110,6 +110,31 @@ impl Active {
             cancellation,
         }
     }
+
+    pub fn cancel(&self, session: &session::Id) {
+        if let Some((_, cancellation)) = self
+            .0
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session)
+        {
+            cancellation.cancel();
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        let entries = std::mem::take(
+            &mut *self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (_, (_, cancellation)) in entries {
+            cancellation.cancel();
+        }
+    }
 }
 
 impl Drop for Ticket {

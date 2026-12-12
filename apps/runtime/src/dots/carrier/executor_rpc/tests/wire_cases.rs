@@ -682,6 +682,7 @@ fn environment_info_encodes_every_canonical_capability() {
         "credentialMasking",
         "credentialMaskingCustomProviders",
         "capabilityDiscoverySandbox",
+        "fsMetadataBatch",
         "capabilityDiscoveryV2",
         "environmentConfigRead",
         "httpHeaderEnvVars",
@@ -726,6 +727,12 @@ fn an_advertised_capability_without_a_backend_is_reported() {
     assert_eq!(
         wire_base::unbacked_capability(&info.capabilities, &features),
         Some("environmentConfigRead")
+    );
+    features = full_features();
+    features.fs_metadata_batch = false;
+    assert_eq!(
+        wire_base::unbacked_capability(&info.capabilities, &features),
+        Some("fsMetadataBatch")
     );
 }
 
@@ -886,6 +893,16 @@ fn discover_v2_params_accept_object_and_tuple_forms() {
             .sandbox,
         None
     );
+    assert_eq!(
+        decode(r#"{"cwd":"file:///w","forceReload":true}"#)
+            .unwrap()
+            .force_reload,
+        Some(true)
+    );
+    assert_eq!(
+        decode(r#"["file:///w",null,true]"#).unwrap().force_reload,
+        Some(true)
+    );
 }
 
 #[test]
@@ -898,11 +915,19 @@ fn discover_v2_params_report_serde_errors() {
         |sandbox: &str| decode(&format!(r#"{{"cwd":"file:///w","sandbox":{sandbox}}}"#));
     assert_eq!(
         failure(decode("[]")),
-        invalid("invalid length 0, expected struct DiscoverV2CapabilitiesRequest with 2 elements")
+        invalid("invalid length 0, expected struct DiscoverV2CapabilitiesRequest with 3 elements")
     );
     assert_eq!(
         failure(decode(r#"["file:///w",null,1]"#)),
-        invalid("invalid length 3, expected fewer elements in array")
+        invalid("invalid type: number, expected a boolean")
+    );
+    assert_eq!(
+        failure(decode(r#"["file:///w",null,true,false]"#)),
+        invalid("invalid length 4, expected fewer elements in array")
+    );
+    assert_eq!(
+        failure(decode(r#"{"cwd":"file:///w","forceReload":"yes"}"#)),
+        invalid("invalid type: string \"yes\", expected a boolean")
     );
     assert_eq!(failure(decode("{}")), invalid("missing field `cwd`"));
     assert_eq!(

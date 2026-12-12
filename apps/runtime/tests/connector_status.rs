@@ -3,6 +3,7 @@ mod connector_support;
 mod support;
 
 use connector_support::{Command, Relay};
+use prost::Message as _;
 use std::{sync::Arc, time::Duration};
 use support::{services, world};
 use ycoding_core::{
@@ -66,6 +67,106 @@ async fn status(relay: &mut Relay, generation: usize, attention: &[&str]) -> v5:
         unreachable!()
     };
     status
+}
+
+#[compio::test]
+async fn connector_serves_an_independent_rpc_while_status_is_loading_a_location() {
+    use ycoding_core::{event_feed::Data, exec::timeout, ycoding_schema::session_status_event};
+
+    let _serial = SERIAL.lock().await;
+    let id = session::Id::new("ses_connector_status_blocked").unwrap();
+    let directory = "/synthetic-status-read";
+    support::insert_session("ses_connector_status_blocked", directory, None).await;
+    let mut configured = services(LocalAuth::disabled(), true);
+    let core = configured.core.as_mut().unwrap();
+    let mut configuration = support::configuration();
+    let (entered, started) = async_channel::bounded(1);
+    let (release, gate) = async_channel::bounded(1);
+    configuration.helpers = Some(Arc::new(move |info| {
+        if info.directory.as_lossless().as_str() == Some(directory) {
+            let _ = entered.try_send(());
+            let _ = gate.recv_blocking();
+        }
+        None
+    }));
+    core.locations = ycoding_runtime::Locations::new(
+        world().store.clone(),
+        core.sessions.clone(),
+        configuration,
+        core.events.clone(),
+        core.autonomy.clone(),
+        core.reviews.clone(),
+    );
+    let feed = core.events.clone();
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let directory =
+        std::env::temp_dir().join(format!("connector-status-blocked-{}", std::process::id()));
+    let control = Control::open(&directory).await.unwrap();
+    let connector = Connector::start(
+        control.clone(),
+        Settings::new(Arc::new(Access(relay.origin()))),
+        Arc::new(Environment {
+            services: configured,
+            urls: Vec::new(),
+            subscriptions: Subscriptions::default(),
+            uploads: Default::default(),
+        }),
+        Arc::new(standard().unwrap()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+    let opening = relay.opening().await;
+    relay
+        .matching(opening.generation, |frame| {
+            matches!(
+                &frame.body,
+                Some(v5::frame::Body::Control(v5::Control {
+                    kind: Some(v5::control::Kind::Status(_))
+                }))
+            )
+        })
+        .await;
+
+    feed.emit(
+        Data::SessionStatus(Box::new(session_status_event::StatusData {
+            session_id: id,
+            status: session_status_event::Info::Busy,
+        })),
+        None,
+    )
+    .unwrap();
+    timeout(Duration::from_secs(3), started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = opening
+        .request(
+            support::operation("keepAwake.get").operation_id,
+            support::machine(),
+            v5::KeepAwakeGetRequest {}.encode_to_vec(),
+        )
+        .await;
+    let frame = timeout(
+        Duration::from_secs(3),
+        relay.matching(opening.generation, |frame| {
+            matches!(
+                &frame.body,
+                Some(v5::frame::Body::Result(result)) if result.request_id == request
+            )
+        }),
+    )
+    .await;
+    let _ = release.try_send(());
+    assert!(matches!(
+        frame.unwrap().body,
+        Some(v5::frame::Body::Result(v5::Result {
+            outcome: Some(v5::result::Outcome::Success(_)),
+            ..
+        }))
+    ));
+    assert_eq!(relay.upgrades(), 1);
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[compio::test]

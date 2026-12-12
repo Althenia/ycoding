@@ -56,10 +56,10 @@ pub async fn list(
     invocation: Invocation,
     _request: v5::ProjectListRequest,
 ) -> Result<v5::ProjectListResult, Failure> {
-    let projects = invocation
-        .core()?
-        .sessions
-        .project_list()
+    let sessions = invocation.core()?.sessions.clone();
+    let projects = ycoding_core::exec::spawn_blocking(move || sessions.project_list())
+        .await
+        .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?;
     Ok(v5::ProjectListResult {
         items: projects.iter().map(project).collect::<Result<_, _>>()?,
@@ -72,11 +72,12 @@ pub async fn directories(
 ) -> Result<v5::ProjectDirectoriesResult, Failure> {
     location_identity(&invocation, request.query.location.as_ref()).await?;
     let project_id = convert::domain(&request.params.project_id)?;
-    let directories = invocation
-        .core()?
-        .sessions
-        .project_directories(&project_id)
-        .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?;
+    let sessions = invocation.core()?.sessions.clone();
+    let directories =
+        ycoding_core::exec::spawn_blocking(move || sessions.project_directories(&project_id))
+            .await
+            .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?
+            .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?;
     Ok(v5::ProjectDirectoriesResult {
         data: v5::ProjectDirectories {
             items: directories

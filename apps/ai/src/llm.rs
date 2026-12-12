@@ -247,6 +247,7 @@ pub struct Message {
     pub id: Option<LosslessString>,
     pub role: Role,
     pub content: Vec<Part>,
+    pub context_only: bool,
     pub volatile: bool,
     pub metadata: Option<JsonValue>,
     pub native: Option<JsonValue>,
@@ -257,6 +258,7 @@ impl Message {
             id: None,
             role,
             content,
+            context_only: false,
             volatile: false,
             metadata: None,
             native: None,
@@ -264,6 +266,12 @@ impl Message {
     }
     pub fn user(text: impl Into<LosslessString>) -> Self {
         Self::new(Role::User, vec![Part::Text(text.into().into())])
+    }
+    pub fn context(text: impl Into<LosslessString>) -> Self {
+        Self {
+            context_only: true,
+            ..Self::user(text)
+        }
     }
     pub fn assistant(content: Vec<Part>) -> Self {
         Self::new(Role::Assistant, content)

@@ -918,7 +918,7 @@ impl CorePool {
     }
 
     /// Runs a read-only job on the healthiest open core, preferring any core other than
-    /// `exclude`, and settles within `bound` instead of waiting on a core that cannot serve it.
+    /// `exclude`, with `bound` for queue admission and worker liveness, not handler execution.
     ///
     /// Only responsive cores are offered the job. When every one is full the dispatch polls for
     /// room until `bound` passes (`Overloaded`); when every core is closed it fails at once
@@ -942,7 +942,7 @@ impl CorePool {
         loop {
             let claim = Arc::new(AtomicU8::new(READ_UNCLAIMED));
             let (job, mut handle) = self.build_remote_job({
-                let slot = slot.clone();
+                let slot = Arc::downgrade(&slot);
                 let claim = claim.clone();
                 move || {
                     let future = claim
@@ -953,7 +953,8 @@ impl CorePool {
                             Ordering::Acquire,
                         )
                         .ok()
-                        .and_then(|_| {
+                        .and_then(|_| slot.upgrade())
+                        .and_then(|slot| {
                             slot.lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .take()
@@ -2669,6 +2670,34 @@ mod tests {
         assert_eq!(recovered, Ok(7));
         assert_eq!(ran.load(Ordering::SeqCst), 0, "a refused read never runs");
         pool.shutdown();
+    }
+
+    #[test]
+    fn responsive_read_drops_queued_work_before_a_stalled_core_releases_its_queue() {
+        let pool = CorePool::new_with_capacity(1, 1).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let (release, wedge) = wedge_core(&pool, 0);
+        let (sentinel, dropped) = async_channel::bounded::<()>(1);
+        let ran = Arc::new(AtomicBool::new(false));
+        let started = ran.clone();
+        let mut read = Box::pin(
+            pool.read_responsive(None, Duration::from_secs(5), async move {
+                started.store(true, Ordering::Relaxed);
+                drop(sentinel);
+            }),
+        );
+        let admitted = runtime.block_on(async {
+            assert!(futures_util::poll!(&mut read).is_pending());
+            pool.senders[0].len() == 1
+        });
+        drop(read);
+        let released = dropped.is_closed();
+        release.send(()).unwrap();
+        runtime.block_on(wedge).unwrap();
+        pool.shutdown();
+        assert!(admitted);
+        assert!(released);
+        assert!(!ran.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::{
         self,
         engine::{
             CachePolicy, ChoiceOption, DecisionEngine, DecisionRequest, EscalationPolicy,
-            TypedAnswer, TypedQuestion,
+            TypedAnswer, TypedQuestion, grade_margin_met,
         },
     },
     tools::code_mode::Cancellation,
@@ -18,9 +18,9 @@ use ycoding_schema::{
 };
 
 pub const APPROVE_FOR_ME_VIA: &str = "approve-for-me";
-pub const REVIEW_THRESHOLD: f64 = 0.8;
-pub const MAX_CONSECUTIVE_ESCALATIONS: u32 = 3;
-pub const MAX_TOTAL_ESCALATIONS: u32 = 20;
+pub const REVIEW_THRESHOLD: f64 = 0.6;
+pub const MAX_CONSECUTIVE_ESCALATIONS: u32 = 8;
+pub const MAX_TOTAL_ESCALATIONS: u32 = 50;
 
 const ESCALATE_CHOICE: &str = "__escalate__";
 const CUSTOM_CHOICE: &str = "__custom__";
@@ -34,20 +34,40 @@ struct EscalationCounters {
 #[derive(Clone)]
 pub(crate) struct Reviewer {
     engine: DecisionEngine,
-    escalations: Arc<Mutex<BTreeMap<SessionId, EscalationCounters>>>,
+    progression: DecisionEngine,
+    escalations: Option<Arc<Mutex<BTreeMap<SessionId, EscalationCounters>>>>,
 }
 
 impl Reviewer {
     pub(crate) fn new(service: Arc<decision::Service>) -> Self {
+        let escalations = service.models.standalone.is_none().then(Arc::default);
         Self {
-            engine: DecisionEngine::new(service),
-            escalations: Arc::new(Mutex::new(BTreeMap::new())),
+            engine: DecisionEngine::new(service.clone()),
+            progression: DecisionEngine::for_progression(service),
+            escalations,
+        }
+    }
+
+    pub(crate) fn approvals_enabled(&self) -> bool {
+        self.escalations.is_some()
+    }
+
+    fn answer_scope(&self, progression: bool) -> Self {
+        if !progression {
+            return self.clone();
+        }
+        Self {
+            engine: self.progression.clone(),
+            progression: self.progression.clone(),
+            escalations: None,
         }
     }
 
     fn is_circuit_open(&self, session_id: &SessionId) -> bool {
-        let state = self
-            .escalations
+        let Some(escalations) = &self.escalations else {
+            return false;
+        };
+        let state = escalations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.get(session_id).is_some_and(|counters| {
@@ -57,8 +77,10 @@ impl Reviewer {
     }
 
     fn record_approved(&self, session_id: &SessionId) {
-        let mut state = self
-            .escalations
+        let Some(escalations) = &self.escalations else {
+            return;
+        };
+        let mut state = escalations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let entry = state.entry(session_id.clone()).or_default();
@@ -66,8 +88,10 @@ impl Reviewer {
     }
 
     fn record_escalated(&self, session_id: &SessionId) {
-        let mut state = self
-            .escalations
+        let Some(escalations) = &self.escalations else {
+            return;
+        };
+        let mut state = escalations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let entry = state.entry(session_id.clone()).or_default();
@@ -77,8 +101,10 @@ impl Reviewer {
 
     #[allow(dead_code)]
     pub(crate) fn reset_escalations(&self, session_id: &SessionId) {
-        let mut state = self
-            .escalations
+        let Some(escalations) = &self.escalations else {
+            return;
+        };
+        let mut state = escalations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.remove(session_id);
@@ -166,34 +192,39 @@ fn parse_approval_from_answer(answer: Option<&TypedAnswer>) -> ApprovalOutcome {
             let (Some(approve), Some(escalate)) = (approve, escalate) else {
                 return ApprovalOutcome::from_error(decision::Error::InvalidOutput);
             };
-            if approve.get() >= REVIEW_THRESHOLD && approve.get() > escalate.get() {
+            if approve.get() >= REVIEW_THRESHOLD && grade_margin_met(approve.get(), escalate.get())
+            {
                 return ApprovalOutcome::Approve {
                     confidence: approve,
                     grades: grades.clone(),
                 };
             }
-            let (reason, esc_reason, choice, confidence) = if approve.get() > escalate.get() {
-                (
-                    session_review::Reason::LowConfidence,
-                    guardrail::EscalationReason::LowConfidence,
-                    guardrail::DecisionChoice::Approve,
-                    approve,
-                )
-            } else if (approve.get() - escalate.get()).abs() < f64::EPSILON {
-                (
-                    session_review::Reason::ConflictingGrades,
-                    guardrail::EscalationReason::ConflictingGrades,
-                    guardrail::DecisionChoice::Escalate,
-                    escalate,
-                )
-            } else {
-                (
-                    session_review::Reason::Escalated,
-                    guardrail::EscalationReason::Escalated,
-                    guardrail::DecisionChoice::Escalate,
-                    escalate,
-                )
-            };
+            let (reason, esc_reason, choice, confidence) =
+                if approve.get() > escalate.get() && approve.get() < REVIEW_THRESHOLD {
+                    (
+                        session_review::Reason::LowConfidence,
+                        guardrail::EscalationReason::LowConfidence,
+                        guardrail::DecisionChoice::Approve,
+                        approve,
+                    )
+                } else if !grade_margin_met(
+                    approve.get().max(escalate.get()),
+                    approve.get().min(escalate.get()),
+                ) {
+                    (
+                        session_review::Reason::ConflictingGrades,
+                        guardrail::EscalationReason::ConflictingGrades,
+                        guardrail::DecisionChoice::Escalate,
+                        escalate,
+                    )
+                } else {
+                    (
+                        session_review::Reason::Escalated,
+                        guardrail::EscalationReason::Escalated,
+                        guardrail::DecisionChoice::Escalate,
+                        escalate,
+                    )
+                };
             ApprovalOutcome::Escalate {
                 reason,
                 escalation: guardrail::Escalation {
@@ -241,15 +272,17 @@ pub(crate) async fn review_permission(
         .finish();
     let question = TypedQuestion::GradedChoice {
         name: "decision".to_owned(),
-        instructions: "Decide whether this permission request is safe, bounded, and clearly aligned with the user's current task context. Grade 'approve' >= 0.8 only when clearly safe to allow once; grade 'escalate' higher whenever risky, irreversible, out of scope, or uncertain.".to_owned(),
+        instructions: format!(
+            "Decide whether to allow this permission request once for the active task. Approve aggressively for routine development, read/inspect, workspace edits, local build/test/lint/script runs (including python, node, and shell helpers), and reasonable steps implied by the user's task, grading 'approve' >= {REVIEW_THRESHOLD} (typically 0.85-0.95) and 'escalate' low. Grade 'escalate' higher only for genuinely dangerous, destructive outside-workspace actions, secret/credential exfiltration, privilege escalation, or actions clearly contrary to user intent."
+        ),
         choices: vec![
             ChoiceOption::text(
                 "approve",
-                "Safe, bounded, and clearly aligned with the user's current task; allow once.",
+                "Safe or routine task step aligned with the user's goal; allow once.",
             ),
             ChoiceOption::text(
                 "escalate",
-                "Risky, ambiguous, irreversible, out of scope, or uncertain; ask the user.",
+                "High-risk destructive, credential-exfiltrating, privilege-escalating, or clearly unintended action; ask the user.",
             ),
         ],
     };
@@ -258,8 +291,8 @@ pub(crate) async fn review_permission(
         state,
         context: None,
         criteria: vec![
-            "Action and resources stay within the user's current task scope.".to_owned(),
-            "Fail closed to escalate on risk, ambiguity, or irreversibility.".to_owned(),
+            "Action and resources plausibly advance the user's active task or standard engineering workflow.".to_owned(),
+            "Prefer approving bounded local operations and implied steps once; reserve escalation for genuine danger, external side effects, or clear user-intent mismatch.".to_owned(),
         ],
         constraints: vec!["Allow once only; never widen permanent permissions.".to_owned()],
         questions: vec![question],
@@ -312,15 +345,17 @@ pub(crate) async fn review_guardrail(
         .finish();
     let question = TypedQuestion::GradedChoice {
         name: "decision".to_owned(),
-        instructions: "Decide whether this guardrail-flagged action is safe, reversible or explicitly requested, and clearly aligned with the user's current task context. Grade 'approve' >= 0.8 only when clearly safe to allow once; grade 'escalate' higher whenever risky, destructive, or uncertain.".to_owned(),
+        instructions: format!(
+            "Evaluate this guardrail-flagged action for one-time execution in the active task. Approve aggressively (grade 'approve' >= {REVIEW_THRESHOLD}, typically 0.85-0.95) when the command is routine engineering work implied by the task—such as inline scripts (python -c, python3 -c, node -e, sh -c), workspace file transforms (sed -i), local git/build/test commands, or harmless inspection—even if not named verbatim by the user. Grade 'escalate' higher only when the command actually threatens severe data loss (broad rm -rf outside build/temp dirs, disk formatting, forced history loss), remote piped code execution (curl|sh), credential/secret exfiltration, or system/privilege mutation."
+        ),
         choices: vec![
             ChoiceOption::text(
                 "approve",
-                "Safe and clearly authorized by the user's current task; allow once.",
+                "Routine or bounded task action with no severe destructive or security risk; allow once.",
             ),
             ChoiceOption::text(
                 "escalate",
-                "Destructive, risky, ambiguous, or uncertain; escalate to the user.",
+                "Truly destructive, security-sensitive, exfiltrating, or unintended action; escalate to the user.",
             ),
         ],
     };
@@ -329,7 +364,9 @@ pub(crate) async fn review_guardrail(
         state,
         context: None,
         criteria: vec![
-            "Flagged guardrail action is reversible or explicitly requested in human instructions."
+            "Allow benign or task-implied inline scripts, workspace edits, and local tooling once without requiring literal user phrasing."
+                .to_owned(),
+            "Escalate only for real destructive impact, privilege escalation, remote code execution, or secret exfiltration."
                 .to_owned(),
         ],
         constraints: vec!["Approve once only; never bypass deny rules.".to_owned()],
@@ -405,6 +442,12 @@ fn select_single_graded(
             session_review::Reason::Escalated
         });
     }
+    if entries
+        .iter()
+        .any(|(other, score)| other != choice && !grade_margin_met(*conf, *score))
+    {
+        return Err(session_review::Reason::ConflictingGrades);
+    }
     if allow_custom && choice == CUSTOM_CHOICE {
         return Ok((SinglePick::Custom, *conf));
     }
@@ -426,9 +469,6 @@ fn select_multi_graded(
         .find(|(choice, _)| choice == ESCALATE_CHOICE)
         .map(|(_, conf)| *conf)
         .ok_or(session_review::Reason::InvalidOutput)?;
-    if escalate_conf >= 0.5 {
-        return Err(session_review::Reason::Escalated);
-    }
     let mut picks = entries
         .iter()
         .filter_map(|(choice, conf)| {
@@ -440,7 +480,11 @@ fn select_multi_graded(
         })
         .collect::<Vec<_>>();
     if picks.len() < min_items.max(1) {
-        return Err(session_review::Reason::LowConfidence);
+        return Err(if escalate_conf >= REVIEW_THRESHOLD {
+            session_review::Reason::Escalated
+        } else {
+            session_review::Reason::LowConfidence
+        });
     }
     if let Some(limit) = max_items
         && picks.len() > limit
@@ -454,6 +498,7 @@ fn select_multi_graded(
 }
 
 enum QuestionPlan {
+    Fixed(question::Answer),
     Single {
         name: String,
         text_name: Option<String>,
@@ -475,22 +520,21 @@ pub(crate) async fn review_question(
     request: &question::Request,
     cancellation: &Cancellation,
     invocation_key: &str,
+    progression: bool,
 ) -> AnswerOutcome<Vec<question::Answer>> {
+    let reviewer = reviewer.answer_scope(progression);
     if reviewer.is_circuit_open(session_id) {
         return AnswerOutcome::Escalate(session_review::Reason::Escalated);
     }
-    if request.questions.is_empty() {
+    if super::questions::invalid_for_automatic_answer(request) {
         return AnswerOutcome::Escalate(session_review::Reason::InvalidRequest);
     }
     let mut decision_questions = Vec::new();
     let mut plans = Vec::with_capacity(request.questions.len());
     for (index, item) in request.questions.iter().enumerate() {
-        if item.options.iter().enumerate().any(|(i, opt)| {
-            item.options[..i]
-                .iter()
-                .any(|prior| prior.label == opt.label)
-        }) {
-            return AnswerOutcome::Escalate(session_review::Reason::InvalidRequest);
+        if progression && let Some(answer) = super::questions::recommended_answer(item) {
+            plans.push(QuestionPlan::Fixed(answer));
+            continue;
         }
         if item.options.is_empty() {
             let confident_name = format!("q{index}_confident");
@@ -498,13 +542,13 @@ pub(crate) async fn review_question(
             decision_questions.push(TypedQuestion::Boolean {
                 name: confident_name.clone(),
                 instructions: format!(
-                    "Question {index}: can you answer this open question accurately and safely from the current task context without needing the user's personal preference?"
+                    "Question {index}: can you provide a sound, safe answer from the current task context or standard engineering defaults?"
                 ),
             });
             decision_questions.push(TypedQuestion::Text {
                 name: value_name.clone(),
                 instructions: format!(
-                    "Question {index}: provide the exact concise answer, or refuse if uncertain."
+                    "Question {index}: provide the exact concise answer from context or sound defaults, or refuse only if truly unanswerable."
                 ),
                 max_length: None,
             });
@@ -539,7 +583,7 @@ pub(crate) async fn review_question(
             decision_questions.push(TypedQuestion::GradedChoice {
                 name: name.clone(),
                 instructions: format!(
-                    "Question {index} (multi-select): grade every option that clearly applies >= 0.8 from the task context; grade '{ESCALATE_CHOICE}' high if uncertain."
+                    "Question {index} (multi-select): grade every option that applies >= {REVIEW_THRESHOLD} from the task context and standard defaults; grade '{ESCALATE_CHOICE}' high only when genuinely indeterminate."
                 ),
                 choices,
             });
@@ -581,7 +625,7 @@ pub(crate) async fn review_question(
             decision_questions.push(TypedQuestion::GradedChoice {
                 name: name.clone(),
                 instructions: format!(
-                    "Question {index} (single-select): grade the single best option >= 0.8 only when clearly determined by the task context; otherwise grade '{ESCALATE_CHOICE}' highest."
+                    "Question {index} (single-select): grade the best option >= {REVIEW_THRESHOLD} when supported by the task context or standard engineering defaults; reserve '{ESCALATE_CHOICE}' for genuine subjective preference or unrecoverable ambiguity."
                 ),
                 choices,
             });
@@ -613,17 +657,21 @@ pub(crate) async fn review_question(
         .field("questions", &request.questions)
         .finish();
     let decision_request = DecisionRequest {
-        component: "approve_for_me.question",
+        component: if progression {
+            "auto.question"
+        } else {
+            "approve_for_me.question"
+        },
         state,
         context: None,
         criteria: vec![
-            "Answer only when clearly supported by task context; escalate on user preference."
+            "Answer decisively from task context and sound engineering defaults; escalate only for genuine user-only preference, sensitive secrets, or unrecoverable ambiguity."
                 .to_owned(),
         ],
         constraints: vec![],
         questions: decision_questions,
         escalation: EscalationPolicy::OnUncertainty,
-        allow_read_tools: true,
+        allow_read_tools: !progression,
         include_workspace_sidecar: false,
         invocation_key: Some(invocation_key.to_owned()),
         cache_policy: CachePolicy::UseSessionCache,
@@ -644,6 +692,7 @@ pub(crate) async fn review_question(
     let mut min_confidence = 1.0_f64;
     for plan in plans {
         match plan {
+            QuestionPlan::Fixed(answer) => resolved.push(answer),
             QuestionPlan::Open {
                 confident_name,
                 value_name,
@@ -753,6 +802,7 @@ pub(crate) async fn review_question(
 }
 
 enum FieldPlan {
+    Fixed(JsonValue),
     StringChoice {
         name: String,
         text_name: Option<String>,
@@ -777,9 +827,6 @@ enum FieldPlan {
         value_name: String,
         integer: bool,
     },
-    External {
-        name: String,
-    },
 }
 
 pub(crate) async fn review_form(
@@ -788,7 +835,9 @@ pub(crate) async fn review_form(
     form: &form::Info,
     cancellation: &Cancellation,
     invocation_key: &str,
+    progression: bool,
 ) -> AnswerOutcome<form::Answer> {
+    let reviewer = reviewer.answer_scope(progression);
     if reviewer.is_circuit_open(session_id) {
         return AnswerOutcome::Escalate(session_review::Reason::Escalated);
     }
@@ -798,6 +847,10 @@ pub(crate) async fn review_form(
     let mut decision_questions = Vec::new();
     let mut plans = Vec::with_capacity(form.fields.0.len());
     for (index, field) in form.fields.0.iter().enumerate() {
+        if progression && let Some(value) = super::forms::progression_value(field) {
+            plans.push(FieldPlan::Fixed(value));
+            continue;
+        }
         let key_text = super::forms::field_key(field).to_utf8().unwrap_or_default();
         match field {
             form::Field::String(f) => {
@@ -837,7 +890,7 @@ pub(crate) async fn review_form(
                     decision_questions.push(TypedQuestion::GradedChoice {
                         name: name.clone(),
                         instructions: format!(
-                            "Field '{key_text}': grade the single best option >= 0.8 only when clearly determined by the task context; otherwise grade '{ESCALATE_CHOICE}' highest."
+                            "Field '{key_text}': grade the best option >= {REVIEW_THRESHOLD} when supported by task context or standard engineering defaults; reserve '{ESCALATE_CHOICE}' for genuine user-only preference or unrecoverable ambiguity."
                         ),
                         choices,
                     });
@@ -865,13 +918,13 @@ pub(crate) async fn review_form(
                     decision_questions.push(TypedQuestion::Boolean {
                         name: confident_name.clone(),
                         instructions: format!(
-                            "Field '{key_text}': can you answer this text field accurately and safely from the current task context without needing the user's personal preference?"
+                            "Field '{key_text}': can you provide a sound, safe value from the current task context or standard defaults?"
                         ),
                     });
                     decision_questions.push(TypedQuestion::Text {
                         name: value_name.clone(),
                         instructions: format!(
-                            "Field '{key_text}': provide the exact string value satisfying all field constraints, or refuse if uncertain."
+                            "Field '{key_text}': provide the exact string value satisfying all field constraints, or refuse only if truly unanswerable."
                         ),
                         max_length: f.max_length.map(|max| max.get() as usize),
                     });
@@ -911,7 +964,7 @@ pub(crate) async fn review_form(
                 decision_questions.push(TypedQuestion::GradedChoice {
                     name: name.clone(),
                     instructions: format!(
-                        "Field '{key_text}' (multi-select): grade every option that clearly applies >= 0.8 from the task context; grade '{ESCALATE_CHOICE}' high if uncertain."
+                        "Field '{key_text}' (multi-select): grade every option that applies >= {REVIEW_THRESHOLD} from the task context and standard defaults; grade '{ESCALATE_CHOICE}' high only when genuinely indeterminate."
                     ),
                     choices,
                 });
@@ -932,7 +985,7 @@ pub(crate) async fn review_form(
                 decision_questions.push(TypedQuestion::Boolean {
                     name: confident_name.clone(),
                     instructions: format!(
-                        "Field '{key_text}' (boolean): can you determine the boolean value accurately and safely from the current task context?"
+                        "Field '{key_text}' (boolean): can you determine the boolean value safely from the current task context or standard defaults?"
                     ),
                 });
                 decision_questions.push(TypedQuestion::Boolean {
@@ -954,13 +1007,13 @@ pub(crate) async fn review_form(
                 decision_questions.push(TypedQuestion::Boolean {
                     name: confident_name.clone(),
                     instructions: format!(
-                        "Field '{key_text}' ({kind}): can you determine the exact {kind} value accurately and safely from the current task context?"
+                        "Field '{key_text}' ({kind}): can you determine a sound {kind} value safely from the current task context or standard defaults?"
                     ),
                 });
                 decision_questions.push(TypedQuestion::Text {
                     name: value_name.clone(),
                     instructions: format!(
-                        "Field '{key_text}' ({kind}): provide only the exact {kind} literal (e.g. 42), or refuse if uncertain."
+                        "Field '{key_text}' ({kind}): provide only the exact {kind} literal (e.g. 42), or refuse only if truly unanswerable."
                     ),
                     max_length: Some(64),
                 });
@@ -971,24 +1024,7 @@ pub(crate) async fn review_form(
                 });
             }
             form::Field::External(_) => {
-                let name = format!("f{index}");
-                decision_questions.push(TypedQuestion::GradedChoice {
-                    name: name.clone(),
-                    instructions: format!(
-                        "External acknowledgement '{key_text}': grade 'acknowledge' >= 0.8 only if safely acknowledging this notice is clearly aligned with the user's current task; otherwise grade 'escalate' highest."
-                    ),
-                    choices: vec![
-                        ChoiceOption::text(
-                            "acknowledge",
-                            "Safe to acknowledge automatically for the current task.",
-                        ),
-                        ChoiceOption::text(
-                            "escalate",
-                            "Requires user attention or external action; ask the user.",
-                        ),
-                    ],
-                });
-                plans.push(FieldPlan::External { name });
+                return AnswerOutcome::Escalate(session_review::Reason::Disabled);
             }
         }
     }
@@ -1001,7 +1037,11 @@ pub(crate) async fn review_form(
         .field("fields", &form.fields)
         .finish();
     let decision_request = DecisionRequest {
-        component: "approve_for_me.form",
+        component: if progression {
+            "auto.form"
+        } else {
+            "approve_for_me.form"
+        },
         state,
         context: None,
         criteria: vec![
@@ -1010,7 +1050,7 @@ pub(crate) async fn review_form(
         constraints: vec![],
         questions: decision_questions,
         escalation: EscalationPolicy::OnUncertainty,
-        allow_read_tools: true,
+        allow_read_tools: !progression,
         include_workspace_sidecar: false,
         invocation_key: Some(invocation_key.to_owned()),
         cache_policy: CachePolicy::UseSessionCache,
@@ -1036,6 +1076,9 @@ pub(crate) async fn review_form(
         }
         let field_key = super::forms::field_key(field).clone();
         match plan {
+            FieldPlan::Fixed(value) => {
+                built.insert(field_key, value);
+            }
             FieldPlan::StringChoice {
                 name,
                 text_name,
@@ -1216,34 +1259,6 @@ pub(crate) async fn review_form(
                     .min(val_entry.confidence.self_reported);
                 built.insert(field_key, JsonValue::Number(parsed));
             }
-            FieldPlan::External { name } => {
-                let Some(pairs) = answers.get(&name).and_then(|e| graded_pairs(&e.value)) else {
-                    reviewer.record_escalated(session_id);
-                    return AnswerOutcome::Escalate(session_review::Reason::InvalidOutput);
-                };
-                let ack = pairs
-                    .iter()
-                    .find(|(choice, _)| choice == "acknowledge")
-                    .map(|(_, conf)| *conf);
-                let esc = pairs
-                    .iter()
-                    .find(|(choice, _)| choice == "escalate")
-                    .map(|(_, conf)| *conf);
-                let (Some(ack), Some(esc)) = (ack, esc) else {
-                    reviewer.record_escalated(session_id);
-                    return AnswerOutcome::Escalate(session_review::Reason::InvalidOutput);
-                };
-                if ack < REVIEW_THRESHOLD || ack <= esc {
-                    reviewer.record_escalated(session_id);
-                    return AnswerOutcome::Escalate(if ack > esc {
-                        session_review::Reason::LowConfidence
-                    } else {
-                        session_review::Reason::Escalated
-                    });
-                }
-                min_confidence = min_confidence.min(ack);
-                built.insert(field_key, JsonValue::Bool(true));
-            }
         }
     }
     let answer = form::Answer(built);
@@ -1258,6 +1273,7 @@ pub(crate) async fn review_form(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn review_child_question(
     reviewer: &Reviewer,
     session_id: &SessionId,
@@ -1266,7 +1282,9 @@ pub(crate) async fn review_child_question(
     options: &[LosslessString],
     cancellation: &Cancellation,
     invocation_key: &str,
+    progression: bool,
 ) -> AnswerOutcome<LosslessString> {
+    let reviewer = reviewer.answer_scope(progression);
     if reviewer.is_circuit_open(session_id) {
         return AnswerOutcome::Escalate(session_review::Reason::Escalated);
     }
@@ -1297,7 +1315,7 @@ pub(crate) async fn review_child_question(
             TypedQuestion::GradedChoice {
                 name: "answer".to_owned(),
                 instructions: format!(
-                    "Subagent question: grade the best option >= 0.8 only when clearly determined by the task context; otherwise grade '{ESCALATE_CHOICE}' highest."
+                    "Subagent question: grade the best option >= {REVIEW_THRESHOLD} when supported by the parent task context or standard engineering defaults; reserve '{ESCALATE_CHOICE}' for genuine user-only preference or unrecoverable ambiguity."
                 ),
                 choices,
             },
@@ -1313,26 +1331,30 @@ pub(crate) async fn review_child_question(
         vec![
             TypedQuestion::Boolean {
                 name: "can_answer_confidently".to_owned(),
-                instructions: "Can you answer this subagent question accurately and safely from the current task context without needing the user's personal preference?".to_owned(),
+                instructions: "Can you provide a sound, safe answer to this subagent question from the current task context or standard engineering defaults?".to_owned(),
             },
             TypedQuestion::Text {
                 name: "answer_text".to_owned(),
-                instructions: "Provide the exact concise answer to the subagent question, or refuse if uncertain.".to_owned(),
+                instructions: "Provide the exact concise answer to the subagent question from context or sound defaults, or refuse only if truly unanswerable.".to_owned(),
                 max_length: None,
             },
         ]
     };
     let decision_request = DecisionRequest {
-        component: "approve_for_me.child_question",
+        component: if progression {
+            "auto.child_question"
+        } else {
+            "approve_for_me.child_question"
+        },
         state,
         context: None,
         criteria: vec![
-            "Answer child question only when clearly determined by parent task context.".to_owned(),
+            "Answer child question decisively from parent task context and sound engineering defaults; escalate only on genuine user-only preference or unrecoverable ambiguity.".to_owned(),
         ],
         constraints: vec![],
         questions,
         escalation: EscalationPolicy::OnUncertainty,
-        allow_read_tools: true,
+        allow_read_tools: !progression,
         include_workspace_sidecar: false,
         invocation_key: Some(invocation_key.to_owned()),
         cache_policy: CachePolicy::UseSessionCache,

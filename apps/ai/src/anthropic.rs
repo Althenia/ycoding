@@ -37,6 +37,7 @@ impl AnthropicMessages {
             };
         Parser {
             tools: BTreeMap::new(),
+            pending_calls: Vec::new(),
             signatures: BTreeMap::new(),
             usage: None,
             unreported,
@@ -841,6 +842,7 @@ struct PendingTool {
 }
 pub struct Parser {
     tools: BTreeMap<String, PendingTool>,
+    pending_calls: Vec<ToolCall>,
     signatures: BTreeMap<String, LosslessString>,
     usage: Option<Usage>,
     unreported: bool,
@@ -1144,13 +1146,18 @@ impl Parser {
                                 provider_executed: None,
                                 provider_metadata: None,
                             }));
-                            events.push(Event::ToolCall(ToolCall {
+                            let call = ToolCall {
                                 id: tool.id,
                                 name: tool.name,
                                 input,
                                 provider_executed: tool.server.then_some(true),
                                 provider_metadata: None,
-                            }));
+                            };
+                            if tool.server {
+                                events.push(Event::ToolCall(call));
+                            } else {
+                                self.pending_calls.push(call);
+                            }
                         }
                         Err(_) => {
                             if tool.server {
@@ -1191,7 +1198,7 @@ impl Parser {
                     Some("refusal") => FinishReason::ContentFilter,
                     _ => FinishReason::Unknown,
                 };
-                if stop.is_some() || self.stop.is_none() {
+                if stop.is_some() {
                     let metadata = delta
                         .and_then(|delta| get(delta, "stop_sequence"))
                         .and_then(json::string)
@@ -1218,6 +1225,11 @@ impl Parser {
                 }
                 for id in self.text.clone() {
                     self.end(&mut events, id, false, None);
+                }
+                if reason == FinishReason::ToolCalls {
+                    events.extend(self.pending_calls.drain(..).map(Event::ToolCall));
+                } else {
+                    self.pending_calls.clear();
                 }
                 let finish = Finish {
                     reason,

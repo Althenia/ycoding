@@ -16,11 +16,11 @@ use crate::{
 use futures_channel::oneshot;
 use futures_util::FutureExt as _;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, OnceLock},
 };
 use ycoding_schema::{
-    DomainDecode, LosslessString, ObjectEncoder, question, session_id::SessionId, session_review,
+    DomainDecode, ObjectEncoder, question, session_id::SessionId, session_review,
 };
 
 pub mod spending;
@@ -40,7 +40,7 @@ struct Pending {
     order: u64,
     request: question::Request,
     sender: oneshot::Sender<Result<Vec<question::Answer>, Error>>,
-    reviewed: bool,
+    reviewed: Option<autonomy::DecisionMode>,
 }
 struct Inner {
     spending_policy: Option<spending::LocationPolicy>,
@@ -50,6 +50,7 @@ struct Inner {
     reviews: OnceLock<Reviews>,
     reviewer: OnceLock<super::reviewer::Reviewer>,
     reconsidering: Arc<Mutex<BTreeSet<question::Id>>>,
+    deferred_attempts: DeferredAttempts,
 }
 #[derive(Clone)]
 pub struct Questions(Arc<Inner>);
@@ -149,6 +150,7 @@ impl Questions {
             reviews: OnceLock::new(),
             reviewer: OnceLock::new(),
             reconsidering: Arc::new(Mutex::new(BTreeSet::new())),
+            deferred_attempts: DeferredAttempts::default(),
         }))
     }
     pub fn with_reviews(self, reviews: Reviews) -> Self {
@@ -171,7 +173,83 @@ impl Questions {
             .and_then(|snapshot| autonomy::inherited_in(&snapshot, session).ok())
     }
 
+    pub(crate) fn reviewer(&self) -> Option<&super::reviewer::Reviewer> {
+        self.0.reviewer.get()
+    }
+
+    pub async fn resolve_deferred_answer(
+        &self,
+        item: &session_review::Item,
+    ) -> Option<Vec<question::Answer>> {
+        let session = &item.session_id;
+        let session_review::Payload::Question(payload) = &item.deferral.payload else {
+            return None;
+        };
+        let request = question::Request {
+            id: question::Id::decode(&ycoding_schema::JsonValue::String(
+                format!(
+                    "que_{}",
+                    item.deferral.item_id.as_lossless().to_utf8().ok()?
+                )
+                .into(),
+            ))
+            .ok()?,
+            session_id: session.clone(),
+            questions: payload.questions.clone(),
+            tool: None,
+        };
+        let fence = self.autonomy_fence(session)?;
+        if !self
+            .0
+            .authority
+            .session(session, None)
+            .ok()?
+            .autonomy
+            .can_auto_answer()
+        {
+            return None;
+        }
+        let answers = if let Some(answers) = deterministic_goal_answers(&request) {
+            answers
+        } else {
+            if !can_review_deferred(item) {
+                return None;
+            }
+            let reviewer = self.reviewer()?;
+            if self.0.deferred_attempts.contains(&item.deferral.item_id) {
+                return None;
+            }
+            let invocation_key = format!(
+                "deferred-question:{}",
+                id_text(&item.deferral.item_id).to_utf8().ok()?
+            );
+            let super::reviewer::AnswerOutcome::Answered { value, .. } =
+                super::reviewer::review_question(
+                    reviewer,
+                    session,
+                    &request,
+                    &Cancellation::default(),
+                    &invocation_key,
+                    true,
+                )
+                .await
+            else {
+                if self.autonomy_fence(session).as_ref() == Some(&fence) {
+                    self.0.deferred_attempts.record(&item.deferral.item_id);
+                }
+                return None;
+            };
+            value
+        };
+        (self.autonomy_fence(session).as_ref() == Some(&fence)
+            && !invalid_answers(&request, &answers))
+        .then_some(answers)
+    }
+
     pub async fn reconcile_autonomy(&self, session: &SessionId) -> Result<(), Error> {
+        let Some(fence) = self.autonomy_fence(session) else {
+            return Ok(());
+        };
         let Ok(effective) = self
             .0
             .authority
@@ -180,95 +258,16 @@ impl Questions {
         else {
             return Ok(());
         };
-        if effective.can_review_answer() {
-            let Some(reviewer) = self.0.reviewer.get().cloned() else {
-                return Ok(());
-            };
-            let entries = {
-                let mut pending = self
-                    .0
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                pending
-                    .values_mut()
-                    .filter(|entry| {
-                        entry.spending.is_none()
-                            && &entry.request.session_id == session
-                            && !entry.reviewed
-                    })
-                    .map(|entry| {
-                        entry.reviewed = true;
-                        (entry.request.clone(), entry.order)
-                    })
-                    .collect::<Vec<_>>()
-            };
-            for (request, order) in entries {
-                let Some(_claim) = Claim::acquire(&self.0.reconsidering, request.id.clone()) else {
-                    continue;
-                };
-                let Some(fence) = self.autonomy_fence(session) else {
-                    continue;
-                };
-                let invocation_key = format!(
-                    "question-reconcile:{}",
-                    id_text(&request.id).to_utf8().unwrap_or_default()
-                );
-                let cancellation = Cancellation::default();
-                let super::reviewer::AnswerOutcome::Answered { value: answers, .. } =
-                    super::reviewer::review_question(
-                        &reviewer,
-                        session,
-                        &request,
-                        &cancellation,
-                        &invocation_key,
-                    )
-                    .await
-                else {
-                    continue;
-                };
-                if invalid_answers(&request, &answers) {
-                    continue;
-                }
-                let mut pending = self
-                    .0
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let Some(item) = pending
-                    .get(&request.id)
-                    .filter(|item| item.order == order && item.spending.is_none())
-                else {
-                    continue;
-                };
-                let unchanged = self.autonomy_fence(session).as_ref() == Some(&fence)
-                    && self
-                        .0
-                        .authority
-                        .session(session, None)
-                        .is_ok_and(|auth| auth.autonomy.can_review_answer());
-                if !unchanged {
-                    continue;
-                }
-                state::emit::<question::Replied>(
-                    &self.0.publish,
-                    &question::RepliedData {
-                        session_id: item.request.session_id.clone(),
-                        request_id: request.id.clone(),
-                        answers: answers.clone(),
-                    },
-                )
-                .map_err(Error::Publish)?;
-                let item = pending
-                    .remove(&request.id)
-                    .expect("pending question held by lock");
-                let _ = item.sender.send(Ok(answers));
-            }
+        let auto = effective.can_auto_answer();
+        if !auto && !effective.can_review_answer() {
             return Ok(());
         }
-        if !effective.can_auto_answer() {
-            return Ok(());
-        }
+        let reviewer = if auto {
+            self.reviewer()
+        } else {
+            self.reviewer()
+                .filter(|reviewer| reviewer.approvals_enabled())
+        };
         let entries = self
             .0
             .pending
@@ -282,24 +281,77 @@ impl Questions {
             let Some(_claim) = Claim::acquire(&self.0.reconsidering, request.id.clone()) else {
                 continue;
             };
-            let Some(answers) = auto_answers(&request) else {
+            if self.autonomy_fence(session).as_ref() != Some(&fence) {
+                break;
+            }
+            let answers = if let Some(answers) =
+                auto.then(|| deterministic_goal_answers(&request)).flatten()
+            {
+                answers
+            } else {
+                let Some(reviewer) = reviewer else { continue };
+                {
+                    let mut pending = self
+                        .0
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let Some(item) = pending.get_mut(&request.id).filter(|item| {
+                        item.order == order && item.reviewed != Some(effective.answers)
+                    }) else {
+                        continue;
+                    };
+                    item.reviewed = Some(effective.answers);
+                }
+                let invocation_key = format!(
+                    "question-reconcile:{}",
+                    id_text(&request.id).to_utf8().unwrap_or_default()
+                );
+                let super::reviewer::AnswerOutcome::Answered { value, .. } =
+                    super::reviewer::review_question(
+                        reviewer,
+                        session,
+                        &request,
+                        &Cancellation::default(),
+                        &invocation_key,
+                        auto,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                value
+            };
+            if invalid_answers(&request, &answers) {
+                continue;
+            }
+            let mut pending = self
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(item) = pending
+                .get(&request.id)
+                .filter(|item| item.order == order && item.spending.is_none())
+            else {
                 continue;
             };
-            let fence = {
-                let snapshot = self
-                    .0
-                    .authority
-                    .store
-                    .snapshot()
-                    .map_err(|error| Error::Review(review::Error::Store(error)))?;
-                autonomy::inherited_in(&snapshot, session).map_err(|error| {
-                    Error::Review(review::Error::InvalidDeferral(error.to_string()))
-                })?
-            };
-            self.settle_automatic(&request, order, &fence, answers, AUTO_VIA, || true)
-                .map_err(|error| {
-                    Error::Review(review::Error::InvalidDeferral(error.to_string()))
-                })?;
+            if self.autonomy_fence(session).as_ref() != Some(&fence) {
+                continue;
+            }
+            state::emit::<question::Replied>(
+                &self.0.publish,
+                &question::RepliedData {
+                    session_id: item.request.session_id.clone(),
+                    request_id: request.id.clone(),
+                    answers: answers.clone(),
+                },
+            )
+            .map_err(Error::Publish)?;
+            let item = pending
+                .remove(&request.id)
+                .expect("pending question held by lock");
+            let _ = item.sender.send(Ok(answers));
         }
         Ok(())
     }
@@ -334,7 +386,10 @@ impl Questions {
                 true,
             )
             .await;
-            if matches!(outcome, Err(Error::Deferred { .. })) {
+            if let Err(Error::Deferred { item_id }) = &outcome {
+                if item.reviewed == Some(autonomy::DecisionMode::Auto) {
+                    self.0.deferred_attempts.record(item_id);
+                }
                 deferred += 1;
             }
             let _ = item.sender.send(outcome);
@@ -350,12 +405,21 @@ impl Questions {
             .map(|session| session.autonomy)
             .unwrap_or_default();
         let auto_answer = autonomy.can_auto_answer();
-        if auto_answer && let Some(answers) = auto_answers(&request) {
+        if auto_answer && let Some(answers) = deterministic_goal_answers(&request) {
             return Ok(Admission::Answered(answers));
         }
-        if autonomy.can_review_answer()
-            && let Some(reviewer) = self.0.reviewer.get().cloned()
-        {
+        let invalid = invalid_for_automatic_answer(&request);
+        let reviewed = if invalid {
+            None
+        } else if auto_answer {
+            self.reviewer()
+        } else if autonomy.can_review_answer() {
+            self.reviewer()
+                .filter(|reviewer| reviewer.approvals_enabled())
+        } else {
+            None
+        };
+        if let Some(reviewer) = reviewed.cloned() {
             let initial_fence = self.autonomy_fence(&request.session_id);
             let (sender, receiver) = oneshot::channel();
             let cancellation = Cancellation::default();
@@ -374,6 +438,7 @@ impl Questions {
                     &req,
                     &cancel_task,
                     &invocation_key,
+                    auto_answer,
                 )
                 .await;
                 if cancel_task.is_cancelled() || sender.is_canceled() {
@@ -388,7 +453,7 @@ impl Questions {
                     .unwrap_or_default();
                 let unchanged = initial_fence.is_some()
                     && service.autonomy_fence(&req.session_id) == initial_fence
-                    && fresh_autonomy.can_review_answer();
+                    && fresh_autonomy.answers == autonomy.answers;
                 match outcome {
                     super::reviewer::AnswerOutcome::Answered { value: answers, .. }
                         if unchanged && !invalid_answers(&req, &answers) =>
@@ -416,13 +481,24 @@ impl Questions {
                         {
                             let outcome =
                                 defer(&service.0.publish, &reviews, &req, reason, false).await;
+                            if auto_answer
+                                && unchanged
+                                && let Err(Error::Deferred { item_id }) = &outcome
+                            {
+                                service.0.deferred_attempts.record(item_id);
+                            }
                             let _ = sender.send(outcome);
                             return;
                         }
                         if cancel_task.is_cancelled() || sender.is_canceled() {
                             return;
                         }
-                        if let Err(error) = service.register_with(req, sender, None, true) {
+                        if let Err(error) = service.register_with(
+                            req,
+                            sender,
+                            None,
+                            unchanged.then_some(autonomy.answers),
+                        ) {
                             tracing::warn!(?error, "failed to register escalated question");
                         }
                     }
@@ -435,13 +511,13 @@ impl Questions {
                 cancel_service.cancel(&id);
             })));
         }
-        let reviewed = autonomy.can_review_answer();
+        let reviewed = autonomy.can_review_answer().then_some(autonomy.answers);
         if autonomy.deferred
             && let Some(reviews) = self.0.reviews.get().cloned()
         {
-            let reason = if auto_answer {
+            let reason = if invalid && (auto_answer || autonomy.can_review_answer()) {
                 session_review::Reason::InvalidRequest
-            } else if reviewed {
+            } else if auto_answer || autonomy.can_review_answer() {
                 session_review::Reason::Unavailable
             } else {
                 session_review::Reason::Disabled
@@ -494,7 +570,7 @@ impl Questions {
         sender: oneshot::Sender<Result<Vec<question::Answer>, Error>>,
         spending: Option<Arc<spending::Approval>>,
     ) -> Result<(), Error> {
-        self.register_with(request, sender, spending, false)
+        self.register_with(request, sender, spending, None)
     }
 
     fn register_with(
@@ -502,7 +578,7 @@ impl Questions {
         request: question::Request,
         sender: oneshot::Sender<Result<Vec<question::Answer>, Error>>,
         spending: Option<Arc<spending::Approval>>,
-        reviewed: bool,
+        reviewed: Option<autonomy::DecisionMode>,
     ) -> Result<(), Error> {
         let id = request.id.clone();
         let mut pending = self
@@ -770,11 +846,12 @@ impl Questions {
         if !effective.can_auto_answer() {
             return escalate("explicit-decision:manual-answers");
         }
-        let Some(answers) = auto_answers(&request) else {
-            return Ok(Reconsidered::escalated(
-                fingerprint,
-                id_text(&session_review::Reason::InvalidRequest),
-            ));
+        let Some(answers) = deterministic_goal_answers(&request) else {
+            return escalate(if invalid_for_automatic_answer(&request) {
+                "invalid-request"
+            } else {
+                "refused"
+            });
         };
         let current = {
             let pending = self
@@ -928,11 +1005,19 @@ impl Questions {
             Err(state::Error::Store(error)) => return Err(CoordError::Store(error)),
             Err(error) => return Err(CoordError::refused(format!("{error:?}"))),
         }
-        let fence = crate::session::autonomy::inherited_in(
-            &self.0.authority.store.snapshot()?,
-            &request.session_id,
-        )
-        .map_err(|error| CoordError::refused(error.to_string()))?;
+        let fence = {
+            let snapshot = self.0.authority.store.snapshot()?;
+            let fence = autonomy::inherited_in(&snapshot, &request.session_id)
+                .map_err(|error| CoordError::refused(error.to_string()))?;
+            if self.reviewer().is_some()
+                && autonomy::effective_in(&snapshot, &request.session_id)
+                    .map_err(|error| CoordError::refused(error.to_string()))?
+                    .can_auto_answer()
+            {
+                return escalate("stale-assessment");
+            }
+            fence
+        };
         if input
             .confidence
             .is_some_and(|confidence| !confidence.is_finite() || confidence < ANSWER_THRESHOLD)
@@ -1089,12 +1174,18 @@ pub(super) fn invalid_answers(request: &question::Request, answers: &[question::
 }
 
 pub fn deterministic_goal_answers(request: &question::Request) -> Option<Vec<question::Answer>> {
-    deterministic(request)
-        .ok()
-        .filter(|answers| !invalid_answers(request, answers))
+    if invalid_for_automatic_answer(request) {
+        return None;
+    }
+    let answers: Vec<_> = request
+        .questions
+        .iter()
+        .map(recommended_answer)
+        .collect::<Option<_>>()?;
+    (!invalid_answers(request, &answers)).then_some(answers)
 }
 
-fn recommended_answer(question: &question::Info) -> Option<question::Answer> {
+pub(super) fn recommended_answer(question: &question::Info) -> Option<question::Answer> {
     let marked = question
         .options
         .iter()
@@ -1104,69 +1195,47 @@ fn recommended_answer(question: &question::Info) -> Option<question::Answer> {
     (marked.len() == 1).then_some(marked)
 }
 
-fn deterministic(request: &question::Request) -> Result<Vec<question::Answer>, LosslessString> {
-    let mut answers = Vec::new();
-    let mut unsettled = false;
-    for question in &request.questions {
-        if duplicate_labels(question) {
-            unsettled = true;
-            answers.push(Vec::new());
-            continue;
-        }
-        match recommended_answer(question) {
-            Some(answer) => answers.push(answer),
-            None => {
-                return Err(if question.options.is_empty() {
-                    "free_text".into()
-                } else {
-                    "disabled".into()
-                });
-            }
-        }
+pub(super) fn invalid_for_automatic_answer(request: &question::Request) -> bool {
+    request.questions.is_empty()
+        || request.questions.iter().any(|question| {
+            duplicate_labels(question)
+                || (question.options.is_empty() && question.custom == Some(false))
+        })
+}
+
+pub(super) fn can_review_deferred(item: &session_review::Item) -> bool {
+    item.deferral.reason != session_review::Reason::Restart
+        && !matches!(
+            item.deferral.origin,
+            session_review::Origin::Request { executor: true, .. }
+        )
+}
+
+#[derive(Default)]
+pub(super) struct DeferredAttempts(Mutex<VecDeque<session_review::Id>>);
+
+impl DeferredAttempts {
+    pub(super) fn contains(&self, id: &session_review::Id) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(id)
     }
-    if unsettled {
-        return Err(id_text(&session_review::Reason::InvalidRequest));
+
+    pub(super) fn record(&self, id: &session_review::Id) {
+        const LIMIT: usize = 1024;
+        let mut items = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if items.contains(id) {
+            return;
+        }
+        if items.len() == LIMIT {
+            items.pop_front();
+        }
+        items.push_back(id.clone());
     }
-    Ok(answers)
 }
 
 const AUTO_VIA: &str = "auto-answer";
-
-/// Answers Auto: a unique Recommended option, then the first labelled option, then bounded
-/// progression text, honouring `custom: false`.
-pub fn auto_answers(request: &question::Request) -> Option<Vec<question::Answer>> {
-    let answers = request
-        .questions
-        .iter()
-        .map(fallback_answer)
-        .collect::<Option<Vec<_>>>()?;
-    (!invalid_answers(request, &answers)).then_some(answers)
-}
-
-fn fallback_answer(question: &question::Info) -> Option<question::Answer> {
-    if duplicate_labels(question) {
-        return None;
-    }
-    let answer = recommended_answer(question).unwrap_or_else(|| {
-        vec![
-            question
-                .options
-                .iter()
-                .find(|option| {
-                    option
-                        .label
-                        .to_utf8()
-                        .is_ok_and(|label| !label.trim().is_empty())
-                })
-                .map_or_else(|| super::PROGRESSION.into(), |option| option.label.clone()),
-        ]
-    });
-    (question.custom != Some(false)
-        || answer
-            .iter()
-            .all(|value| question.options.iter().any(|option| &option.label == value)))
-    .then_some(answer)
-}
 
 async fn defer(
     publish: &Publisher,

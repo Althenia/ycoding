@@ -120,7 +120,6 @@ struct Work {
     abandoned_usage: Mutex<AttemptUsage>,
     prior_route_usage: AttemptUsage,
     attempts: std::sync::atomic::AtomicU32,
-    tool_recovery_attempts: u32,
     timing: Mutex<Timing>,
     meter: Mutex<Option<super::generation_meter::Meter>>,
     recording: Mutex<Option<Recording>>,
@@ -155,7 +154,6 @@ impl Work {
             abandoned_usage: Mutex::new(AttemptUsage::default()),
             prior_route_usage: AttemptUsage::default(),
             attempts: std::sync::atomic::AtomicU32::new(attempts),
-            tool_recovery_attempts: 0,
             timing: Mutex::new(Timing {
                 started: std::time::Instant::now(),
                 first_output: None,
@@ -340,7 +338,7 @@ impl AttemptError {
 
 enum AttemptEnd {
     Finished,
-    RetainedTools { attempts: u32 },
+    Unfinished(Error),
 }
 
 #[derive(Clone, Copy)]
@@ -1593,7 +1591,6 @@ impl Local {
         let mut restart: Option<Restart> = None;
         let mut compaction_restarts = 0usize;
         let mut prior_route_usage = AttemptUsage::default();
-        let mut tool_recovery_attempts = 0;
         let mut route = Route::default();
         let mut request_skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)> =
             Vec::new();
@@ -1865,16 +1862,12 @@ impl Local {
                             == Some(crate::resources::auth::claude::sdk::PACKAGE)
                     })
             });
-            let next = if recovery
-                || tool_recovery_attempts > 0
-                || model_override.is_some()
-                || is_claude_cli
-                || uses_antigravity_cli
-            {
-                None
-            } else {
-                local.next_fallback(&primary, &selection, &route.tried, &saved)
-            };
+            let next =
+                if recovery || model_override.is_some() || is_claude_cli || uses_antigravity_cli {
+                    None
+                } else {
+                    local.next_fallback(&primary, &selection, &route.tried, &saved)
+                };
             let provider_context = if uses_antigravity_cli || is_claude_cli {
                 let message_id = match &restart {
                     Some(restart) => restart.assistant.clone(),
@@ -2030,7 +2023,6 @@ impl Local {
                 step = 1;
                 recovery = false;
                 recovery_used = false;
-                tool_recovery_attempts = 0;
                 if super::coordination_model::current(&services.store, &session.id)?
                     != model_override
                 {
@@ -2665,9 +2657,6 @@ impl Local {
                     )
                 })
                 .collect::<Vec<_>>();
-            if promoted == 0 {
-                without_unfinished_assistant_tail(&mut lowered, &loaded);
-            }
             prepared.messages = lowered.iter().flatten().cloned().collect();
             let mut recall_slots = BTreeMap::new();
             let mut new_recall = None;
@@ -2723,14 +2712,13 @@ impl Local {
                 }
                 slots.sort_by_key(|(index, sequence, _)| (*index, *sequence));
                 for (index, _, id) in slots.into_iter().rev() {
-                    let mut marker = llm::Message::user("");
+                    let mut marker = llm::Message::context("");
                     marker.id = Some(id);
                     marker.volatile = true;
                     prepared.messages.insert(index, marker);
                 }
             }
             let text_only = recovery
-                || tool_recovery_attempts > 0
                 || agent
                     .steps
                     .as_ref()
@@ -2813,7 +2801,7 @@ impl Local {
             if let Some(analysis) = &services.analysis {
                 analysis.restrict(&session.id, &mut prepared)?;
             }
-            if tool_recovery_attempts > 0 {
+            if text_only {
                 if !retains_disabled_tool_definitions(&prepared.model) {
                     prepared.tools.clear();
                 }
@@ -3327,7 +3315,6 @@ impl Local {
                 && efficiency.responses_continuation
                 && !stateless(&prepared)
                 && !recovery
-                && tool_recovery_attempts == 0
                 && !services
                     .analysis
                     .as_ref()
@@ -3393,10 +3380,7 @@ impl Local {
                     .field("sessionKey", cache.wire_key.as_str())
                     .field("fingerprint", ws_fingerprint.as_str())
                     .field("messageBoundary", &(prepared.messages.len() as f64))
-                    .field(
-                        "fullReplay",
-                        &(recovery || recalled || tool_recovery_attempts > 0),
-                    )
+                    .field("fullReplay", &(recovery || recalled))
                     .finish();
                 with_provider_field(
                     &mut prepared.provider_options,
@@ -3500,7 +3484,6 @@ impl Local {
                     .as_ref()
                     .map_or_else(AttemptUsage::default, |restart| restart.usage),
             );
-            work.tool_recovery_attempts = tool_recovery_attempts;
             let work = Arc::new(work);
             self.0
                 .active
@@ -3559,10 +3542,23 @@ impl Local {
                         "provider.content-filter",
                         "Response blocked by content policy",
                     )),
-                    Some(llm::FinishReason::Error) => Err(error(
-                        "provider.invalid-output",
-                        "Provider ended the response with an error",
-                    )),
+                    Some(llm::FinishReason::Error) => {
+                        let failure = error(
+                            "provider.invalid-output",
+                            "Provider ended the response with an error",
+                        );
+                        if unfinished_ending::can_retry_stream(&prepared, &publisher) {
+                            Ok(AttemptEnd::Unfinished(failure))
+                        } else {
+                            Err(failure)
+                        }
+                    }
+                    _ if !publisher.continuation && publisher.has_unsettled_provider_tool() => {
+                        Err(error(
+                            "provider.invalid-output",
+                            "Provider ended the response with an unsettled provider tool call",
+                        ))
+                    }
                     _ => Ok(end),
                 }
             });
@@ -3582,6 +3578,7 @@ impl Local {
                     .finish(),
                 );
             }
+            let mut observed_finish = publisher.settlement.as_ref().map(|finish| finish.reason);
             match result {
                 Err(failure) => {
                     let mut failure = failure;
@@ -3715,168 +3712,142 @@ impl Local {
                     return Err(failure);
                 }
                 Ok(end) => {
-                    tool_recovery_attempts = match end {
-                        AttemptEnd::RetainedTools { attempts } => attempts,
-                        AttemptEnd::Finished => 0,
-                    };
-                    let needs_continuation = publisher.continuation;
                     let settlement = publisher.settlement.as_ref();
-                    match settlement {
-                        None
-                        | Some(llm::Finish {
-                            reason: llm::FinishReason::Incomplete,
-                            ..
-                        }) => {
-                            let failure = error(
-                                "provider.invalid-output",
-                                if settlement.is_none() {
-                                    unfinished_ending::UNSETTLED_STEP_MESSAGE
-                                } else {
-                                    unfinished_ending::INCOMPLETE_RESPONSE_MESSAGE
-                                },
-                            );
-                            local.fail(&session.id, &work, &failure).await?;
-                            let _ = local
-                                .record_request(
-                                    &tracked,
-                                    &agent.id,
-                                    &work,
-                                    (settlement, super::generation_meter::Outcome::Failed),
-                                    &resolved.info.cost,
-                                    &prepared.model.route.id,
-                                    prepared.model.id.as_str().unwrap_or_default(),
-                                    settlement.and_then(|settlement| {
-                                        diagnostics::context(&prepared, settlement)
-                                            .0
-                                            .map(|value| value.get() as f64)
-                                    }),
-                                )
-                                .await;
-                            if recovery && needs_continuation {
-                                self.remove(&session.id);
-                                return Err(failure);
-                            }
+                    let malformed = match end {
+                        AttemptEnd::Unfinished(failure) => Some(failure),
+                        AttemptEnd::Finished => None,
+                    };
+                    if malformed.is_some()
+                        || (observed_finish == Some(llm::FinishReason::ToolCalls)
+                            && !publisher.continuation
+                            && !publisher.has_tool_call()
+                            && !publisher.rejected_local_tool)
+                    {
+                        observed_finish = Some(llm::FinishReason::Incomplete);
+                    }
+                    let failure = malformed.or_else(|| {
+                        unfinished_ending::step_error(
+                            observed_finish,
+                            publisher.assistant_text,
+                            publisher.continuation,
+                            recovery,
+                            publisher.rejected_local_tool,
+                        )
+                        .map(|message| error("provider.invalid-output", message))
+                    });
+                    if let Some(failure) = failure {
+                        if publisher.rejected_local_tool
+                            && observed_finish == Some(llm::FinishReason::Stop)
+                        {
+                            observed_finish = Some(llm::FinishReason::Incomplete);
                         }
-                        Some(settlement) => {
-                            if recovery
-                                && (!publisher.assistant_text || publisher.rejected_local_tool)
-                            {
-                                let failure = error(
-                                    "provider.invalid-output",
-                                    unfinished_ending::ANSWERLESS_AFTER_RECOVERY_MESSAGE,
-                                );
-                                local.fail(&session.id, &work, &failure).await?;
-                                let _ = local
-                                    .record_request(
-                                        &tracked,
-                                        &agent.id,
-                                        &work,
-                                        (
-                                            Some(settlement),
-                                            super::generation_meter::Outcome::Failed,
-                                        ),
-                                        &resolved.info.cost,
-                                        &prepared.model.route.id,
-                                        prepared.model.id.as_str().unwrap_or_default(),
-                                        diagnostics::context(&prepared, settlement)
-                                            .0
-                                            .map(|value| value.get() as f64),
-                                    )
-                                    .await;
-                            } else {
-                                local
-                                    .fail_unsettled(
-                                        &session.id,
-                                        &work,
-                                        &ycoding_schema::session_error::Error {
-                                            r#type: "tool.execution".into(),
-                                            message: "Tool did not return a result".into(),
-                                        },
-                                    )
-                                    .await?;
-                                let terminal = event(
-                                    &session.id,
-                                    Some(&assistant),
-                                    "session.step.ended",
-                                    with_usage(
-                                        local.snapshot_end(
-                                            &work,
-                                            ObjectEncoder::new()
-                                                .field("finish", finish(settlement.reason)),
-                                        ),
-                                        settlement,
-                                        &resolved.info.cost,
-                                        &prepared,
-                                        selection.provider_id.0.as_str().unwrap_or_default(),
-                                        &work,
-                                    )
-                                    .finish(),
-                                    services.clock.now(),
-                                )?;
-                                let refreshed_generation = *work
-                                    .continuation_generation
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
-                                let continuation = tracked
-                                    .continuation
-                                    .eligible
-                                    .then(|| response_id(settlement, &metadata_key))
-                                    .flatten()
-                                    .map(|response_id| {
-                                        let mut fingerprint =
-                                            tracked.continuation.fingerprint.clone();
-                                        if let Some(generation) = refreshed_generation {
-                                            fingerprint.continuation_generation = generation;
-                                        }
-                                        continuation::State {
-                                            fingerprint,
-                                            response_id,
-                                        }
-                                    });
-                                if let Err(failure) = services
-                                    .store
-                                    .publish_step_end(
-                                        terminal,
-                                        prepared.model.provider.0.clone(),
-                                        text(&selection.id),
-                                        std::mem::take(&mut publisher.captures),
-                                        continuation,
-                                    )
-                                    .await
-                                {
-                                    let failure = Error::from(failure);
-                                    local.fail(&session.id, &work, &failure).await?;
-                                    self.remove(&session.id);
-                                    return Err(failure);
+                        local.fail(&session.id, &work, &failure).await?;
+                        let _ = local
+                            .record_request(
+                                &tracked,
+                                &agent.id,
+                                &work,
+                                (settlement, super::generation_meter::Outcome::Failed),
+                                &resolved.info.cost,
+                                &prepared.model.route.id,
+                                prepared.model.id.as_str().unwrap_or_default(),
+                                settlement.and_then(|settlement| {
+                                    diagnostics::context(&prepared, settlement)
+                                        .0
+                                        .map(|value| value.get() as f64)
+                                }),
+                            )
+                            .await;
+                        if recovery && publisher.continuation {
+                            self.remove(&session.id);
+                            return Err(failure);
+                        }
+                    } else if let Some(settlement) = settlement {
+                        local
+                            .fail_unsettled(
+                                &session.id,
+                                &work,
+                                &ycoding_schema::session_error::Error {
+                                    r#type: "tool.execution".into(),
+                                    message: "Tool did not return a result".into(),
+                                },
+                            )
+                            .await?;
+                        let terminal = event(
+                            &session.id,
+                            Some(&assistant),
+                            "session.step.ended",
+                            with_usage(
+                                local.snapshot_end(
+                                    &work,
+                                    ObjectEncoder::new().field("finish", finish(settlement.reason)),
+                                ),
+                                settlement,
+                                &resolved.info.cost,
+                                &prepared,
+                                selection.provider_id.0.as_str().unwrap_or_default(),
+                                &work,
+                            )
+                            .finish(),
+                            services.clock.now(),
+                        )?;
+                        let refreshed_generation = *work
+                            .continuation_generation
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let continuation = tracked
+                            .continuation
+                            .eligible
+                            .then(|| response_id(settlement, &metadata_key))
+                            .flatten()
+                            .map(|response_id| {
+                                let mut fingerprint = tracked.continuation.fingerprint.clone();
+                                if let Some(generation) = refreshed_generation {
+                                    fingerprint.continuation_generation = generation;
                                 }
-                                local
-                                    .record_request(
-                                        &tracked,
-                                        &agent.id,
-                                        &work,
-                                        (
-                                            Some(settlement),
-                                            if matches!(end, AttemptEnd::Finished) {
-                                                super::generation_meter::Outcome::Completed
-                                            } else {
-                                                super::generation_meter::Outcome::Failed
-                                            },
-                                        ),
-                                        &resolved.info.cost,
-                                        &prepared.model.route.id,
-                                        prepared.model.id.as_str().unwrap_or_default(),
-                                        diagnostics::context(&prepared, settlement)
-                                            .0
-                                            .map(|value| value.get() as f64),
-                                    )
-                                    .await?;
-                                if local.0.standalone.is_none() {
-                                    super::autonomy::Service::new(services.store.client.clone())
-                                        .resolve_failure(&session.id, None)
-                                        .await
-                                        .map_err(|cause| error("goal.state", &cause.to_string()))?;
+                                continuation::State {
+                                    fingerprint,
+                                    response_id,
                                 }
-                            }
+                            });
+                        if let Err(failure) = services
+                            .store
+                            .publish_step_end(
+                                terminal,
+                                prepared.model.provider.0.clone(),
+                                text(&selection.id),
+                                std::mem::take(&mut publisher.captures),
+                                continuation,
+                            )
+                            .await
+                        {
+                            let failure = Error::from(failure);
+                            local.fail(&session.id, &work, &failure).await?;
+                            self.remove(&session.id);
+                            return Err(failure);
+                        }
+                        local
+                            .record_request(
+                                &tracked,
+                                &agent.id,
+                                &work,
+                                (
+                                    Some(settlement),
+                                    super::generation_meter::Outcome::Completed,
+                                ),
+                                &resolved.info.cost,
+                                &prepared.model.route.id,
+                                prepared.model.id.as_str().unwrap_or_default(),
+                                diagnostics::context(&prepared, settlement)
+                                    .0
+                                    .map(|value| value.get() as f64),
+                            )
+                            .await?;
+                        if local.0.standalone.is_none() {
+                            super::autonomy::Service::new(services.store.client.clone())
+                                .resolve_failure(&session.id, None)
+                                .await
+                                .map_err(|cause| error("goal.state", &cause.to_string()))?;
                         }
                     }
                 }
@@ -3889,10 +3860,7 @@ impl Local {
             auth_refreshed = false;
             let verdict = react::evaluate(
                 &react::Observation {
-                    finish: publisher
-                        .settlement
-                        .as_ref()
-                        .map(|settlement| settlement.reason),
+                    finish: observed_finish,
                     assistant_text: publisher.assistant_text,
                     continuation: publisher.continuation,
                     recovering: recovery,
@@ -3944,8 +3912,8 @@ impl Local {
             observed: false,
         };
         let mut current = std::borrow::Cow::Borrowed(request);
-        let mut attempt = work.tool_recovery_attempts;
-        let mut observed_output = attempt > 0;
+        let mut attempt = 0;
+        let mut observed_output = false;
         loop {
             attempt += 1;
             work.attempts
@@ -3965,17 +3933,29 @@ impl Local {
             .await
             {
                 Ok(()) => return Ok(AttemptEnd::Finished),
-                Err(AttemptError::Local(error)) => return Err(error),
+                Err(AttemptError::Local(error)) => {
+                    if matches!(&error, Error::Runner(failure) if failure.r#type.as_str() == Some("provider.invalid-output"))
+                        && unfinished_ending::can_retry_stream(&current, publisher)
+                    {
+                        return Ok(AttemptEnd::Unfinished(error));
+                    }
+                    return Err(error);
+                }
                 Err(AttemptError::Provider { failure, stream }) => {
                     if stream && failure.is_missing_terminal() {
                         if publisher.settlement.is_none()
-                            && publisher
-                                .tool_boundary()
-                                .is_some_and(|calls| calls.is_empty() || publisher.continuation)
+                            && unfinished_ending::can_retry_stream(&current, publisher)
                         {
                             return Ok(AttemptEnd::Finished);
                         }
                         return Err(error("provider.invalid-output", &failure.message));
+                    }
+                    if stream
+                        && failure.reason == provider_error::Reason::InvalidProviderOutput
+                        && failure.should_retry != Some(false)
+                        && unfinished_ending::can_retry_stream(&current, publisher)
+                    {
+                        return Ok(AttemptEnd::Unfinished(ai_error(failure)));
                     }
                     observed_output |= publisher.evidence;
                     if work.continuation_used
@@ -4007,7 +3987,6 @@ impl Local {
                             provider_error::Reason::Transport
                                 | provider_error::Reason::ProviderInternal
                         );
-                    let tool_boundary = publisher.tool_boundary();
                     let downstream_route = matches!(
                         current.model.route.transport,
                         ycoding_ai::route::Transport::Language(_)
@@ -4021,7 +4000,8 @@ impl Local {
                     ) && !(downstream_route
                         && (stream || failure.transport_kind == Some("read")));
                     let safe = replay_safe
-                        && tool_boundary.is_some()
+                        && !publisher.has_unsettled_provider_tool()
+                        && !publisher.has_tool_call()
                         && ((!stream && failure.transport_kind != Some("write"))
                             || (!downstream_route
                                 && (current.tool_choice == Some(llm::ToolChoice::None)
@@ -4053,30 +4033,6 @@ impl Local {
                             std::sync::atomic::Ordering::Relaxed,
                         );
                         return Err(ai_error(failure));
-                    }
-                    let calls = tool_boundary.expect("safe retry has a tool boundary");
-                    let retain_tools = !calls.is_empty();
-                    if retain_tools {
-                        self.join_tools(work).await?;
-                        publisher.settle().await?;
-                        let Some((_, session_message::Info::Assistant(assistant))) =
-                            self.0.services.store.message(&publisher.assistant)?
-                        else {
-                            return Err(error(
-                                "tool.execution",
-                                "Cannot recover without the settled tool results",
-                            ));
-                        };
-                        if calls.iter().any(|id| !assistant.content.iter().any(|part| {
-                            matches!(part, session_message::AssistantContent::Tool(tool) if &tool.id == *id && tool.time.ran.is_some() && match &tool.state {
-                                session_message::ToolState::Completed(_) => true,
-                                session_message::ToolState::Error(state) => !matches!(state.error.r#type.as_str(), Some("tool.stalled" | "extension.unknown_outcome" | "extension.timeout")),
-                                _ => false,
-                            })
-                        })) {
-                            return Err(ai_error(failure));
-                        }
-                        publisher.retain_tool_captures(&assistant);
                     }
                     self.account_abandoned_attempt(work);
                     publisher.flush(self.0.services.clock.now()).await?;
@@ -4113,16 +4069,6 @@ impl Local {
                         timing.retry_wait += waiting.elapsed();
                     }
                     drop(timing);
-                    if retain_tools {
-                        publisher.settlement = Some(llm::Finish {
-                            reason: llm::FinishReason::ToolCalls,
-                            usage: None,
-                            provider_metadata: None,
-                        });
-                        publisher.continuation = true;
-                        publisher.assistant_text = false;
-                        return Ok(AttemptEnd::RetainedTools { attempts: attempt });
-                    }
                     let reject_local_tools = publisher.reject_local_tools;
                     *publisher = publisher::Publisher::new(
                         publisher.store.clone(),
@@ -5874,40 +5820,6 @@ fn retains_disabled_tool_definitions(model: &llm::Model) -> bool {
             | "gemini"
             | "google-interactions"
     ) || ["ai-sdk:@ai-sdk/google", "ai-sdk:@ai-sdk/openai"].contains(&model.route.id.as_str())
-}
-
-fn unfinished_assistant(message: Option<&session_message::Info>) -> bool {
-    let Some(session_message::Info::Assistant(assistant)) = message else {
-        return false;
-    };
-    !assistant.content.iter().any(|part| {
-        matches!(part, session_message::AssistantContent::Tool(_))
-    }) && (unfinished_ending::is_unfinished_ending(assistant.error.as_ref())
-        || !assistant.content.iter().any(|part| {
-            matches!(part, session_message::AssistantContent::Text(part) if messages::meaningful(&part.text))
-        }))
-}
-
-fn without_unfinished_assistant_tail(
-    lowered: &mut [Vec<llm::Message>],
-    history: &[session_message::Info],
-) {
-    let tail = lowered
-        .iter()
-        .zip(history)
-        .rposition(|(group, entry)| {
-            !group.is_empty()
-                && !group
-                    .iter()
-                    .all(|message| message.role == llm::Role::System)
-                && !unfinished_assistant(Some(entry))
-        })
-        .map_or(0, |index| index + 1);
-    for (group, entry) in lowered[tail..].iter_mut().zip(&history[tail..]) {
-        if unfinished_assistant(Some(entry)) {
-            group.clear();
-        }
-    }
 }
 
 fn message_id(message: &session_message::Info) -> Option<ycoding_schema::LosslessString> {

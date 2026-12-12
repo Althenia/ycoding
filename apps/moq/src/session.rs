@@ -24,7 +24,6 @@ use std::{
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(1);
 const DRAIN: Duration = Duration::from_millis(250);
-const DONE_ACTIVE_INACTIVITY: Duration = Duration::from_secs(5);
 pub(super) const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const GRACE: Duration = Duration::from_millis(250);
 const FLUSH: Duration = Duration::from_secs(1);
@@ -852,20 +851,15 @@ impl<S: TransportSession> Driver<S> {
     }
 
     fn schedule_pending_done(&mut self, req_id: u64) {
-        let Some((observed_activity, delay)) = self.outgoing_subs.get_mut(&req_id).map(|sub| {
+        let Some(observed_activity) = self.outgoing_subs.get_mut(&req_id).map(|sub| {
             let _ = sub.done_timer.take();
-            let delay = if sub.active_subgroups.contains_key(&0) {
-                DONE_ACTIVE_INACTIVITY
-            } else {
-                DRAIN
-            };
-            (sub.activity.load(Ordering::Acquire), delay)
+            sub.activity.load(Ordering::Acquire)
         }) else {
             return;
         };
         let internal_tx = self.internal_tx.clone();
         let timer = compio::runtime::spawn(async move {
-            sleep(delay).await;
+            sleep(DELIVERY_TIMEOUT).await;
             let _ = internal_tx
                 .send(InternalEvent::FinalizeDone {
                     req_id,
@@ -1016,6 +1010,7 @@ impl<S: TransportSession> Driver<S> {
                     unsub_rx,
                     closed,
                     internal_tx,
+                    DELIVERY_TIMEOUT,
                 ));
             }
         }
@@ -1236,7 +1231,7 @@ impl<S: TransportSession> Driver<S> {
                 if held_by_receiver || sub.activity.load(Ordering::Acquire) != observed_activity {
                     self.schedule_pending_done(req_id);
                 } else {
-                    self.finalize_pending_done(req_id);
+                    self.fault_dynamic_track(req_id);
                 }
             }
             InternalEvent::PublishedEnded { req_id, done } => {
@@ -1615,10 +1610,32 @@ async fn recv_oneshot<T>(receiver: &mut Option<oneshot::Receiver<T>>) -> T {
     }
 }
 
-enum TrackWrite<E> {
+enum TrackStop {
     Unsub,
     Abort(PublishDoneCode, String),
-    Done(Result<(), E>),
+    Failed(&'static str),
+    TimedOut,
+}
+
+async fn track_io<T, E>(
+    unsub: &mut Option<oneshot::Receiver<()>>,
+    abort: &mut Option<oneshot::Receiver<(PublishDoneCode, String)>>,
+    delivery_timeout: Duration,
+    reason: &'static str,
+    operation: impl Future<Output = Result<T, E>>,
+) -> Result<T, TrackStop> {
+    let unsub = recv_oneshot(unsub).fuse();
+    let abort = recv_oneshot(abort).fuse();
+    let operation = timeout(delivery_timeout, operation).fuse();
+    pin_mut!(unsub, abort, operation);
+    select_biased! {
+        () = unsub => Err(TrackStop::Unsub),
+        (code, reason) = abort => Err(TrackStop::Abort(code, reason)),
+        result = operation => match result {
+            Ok(result) => result.map_err(|_| TrackStop::Failed(reason)),
+            Err(_) => Err(TrackStop::TimedOut),
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1632,6 +1649,7 @@ async fn run_track_publisher<S: TransportSession>(
     unsub: oneshot::Receiver<()>,
     closed: see::sync::Sender<bool>,
     internal_tx: async_channel::Sender<InternalEvent>,
+    delivery_timeout: Duration,
 ) {
     let mut abort_end = Some(abort_end);
     let mut unsub = Some(unsub);
@@ -1639,37 +1657,23 @@ async fn run_track_publisher<S: TransportSession>(
     let (cancel_subgroups_tx, cancel_subgroups_rx) = see::sync::channel(false);
     let mut subgroup_tasks = TaskSet::default();
     let mut stream: Option<S::SendStream> = None;
+    let mut trailing_cmd = None;
 
-    let done = loop {
+    let mut done = loop {
         subgroup_tasks.reap();
-        let cmd = {
+        let cmd = if let Some(cmd) = trailing_cmd.take() {
+            cmd
+        } else {
             let unsub_fut = recv_oneshot(&mut unsub).fuse();
             let abort_fut = recv_oneshot(&mut abort_end).fuse();
             let cmd_fut = cmds.recv().fuse();
             pin_mut!(unsub_fut, abort_fut, cmd_fut);
             select_biased! {
-                () = unsub_fut => {
-                    if let Some(mut stream) = stream.take() {
-                        stream.reset(0);
-                    }
-                    let _ = cancel_subgroups_tx.send(true);
-                    break None;
-                }
-                (code, reason) = abort_fut => {
-                    if let Some(mut stream) = stream.take() {
-                        stream.reset(0);
-                    }
-                    let _ = cancel_subgroups_tx.send(true);
-                    break Some((code, reason));
-                }
+                () = unsub_fut => break Err(TrackStop::Unsub),
+                (code, reason) = abort_fut => break Err(TrackStop::Abort(code, reason)),
                 cmd = cmd_fut => match cmd {
                     Ok(cmd) => cmd,
-                    Err(_) => {
-                        if let Some(mut stream) = stream.take() {
-                            let _ = stream.finish();
-                        }
-                        break Some((PublishDoneCode::TrackEnded, String::new()));
-                    }
+                    Err(_) => break Ok((PublishDoneCode::TrackEnded, String::new())),
                 },
             }
         };
@@ -1697,67 +1701,41 @@ async fn run_track_publisher<S: TransportSession>(
                     stream_count,
                 ));
             }
-            PublishCmd::End { code, reason } => {
-                if let Some(mut stream) = stream.take() {
-                    let _ = stream.finish();
-                }
-                break Some((code, reason));
-            }
+            PublishCmd::End { code, reason } => break Ok((code, reason)),
             PublishCmd::Frame(frame) => {
                 if stream.is_none() {
-                    let mut s = {
-                        let unsub_fut = recv_oneshot(&mut unsub).fuse();
-                        let abort_fut = recv_oneshot(&mut abort_end).fuse();
-                        let open_fut = session.open_uni().fuse();
-                        pin_mut!(unsub_fut, abort_fut, open_fut);
-                        select_biased! {
-                            () = unsub_fut => break None,
-                            (code, reason) = abort_fut => break Some((code, reason)),
-                            opened = open_fut => match opened {
-                                Ok(s) => s,
-                                Err(_) => break None,
-                            },
-                        }
+                    let mut s = match track_io(
+                        &mut unsub,
+                        &mut abort_end,
+                        delivery_timeout,
+                        "stream open failed",
+                        session.open_uni(),
+                    )
+                    .await
+                    {
+                        Ok(stream) => stream,
+                        Err(stop) => break Err(stop),
                     };
                     s.set_priority(send_order(priority));
                     stream_count.fetch_add(1, Ordering::AcqRel);
                     let header = wire::subgroup_header(alias, 0, priority);
-                    let wrote = {
-                        let unsub_fut = recv_oneshot(&mut unsub).fuse();
-                        let abort_fut = recv_oneshot(&mut abort_end).fuse();
-                        let write_fut = s.write_all(&header).fuse();
-                        pin_mut!(unsub_fut, abort_fut, write_fut);
-                        select_biased! {
-                            () = unsub_fut => TrackWrite::Unsub,
-                            (code, reason) = abort_fut => TrackWrite::Abort(code, reason),
-                            res = write_fut => TrackWrite::Done(res),
-                        }
-                    };
-                    match wrote {
-                        TrackWrite::Done(Ok(())) => {}
-                        TrackWrite::Unsub => {
-                            s.reset(0);
-                            break None;
-                        }
-                        TrackWrite::Abort(code, reason) => {
-                            s.reset(0);
-                            break Some((code, reason));
-                        }
-                        TrackWrite::Done(Err(_)) => {
-                            s.reset(0);
-                            break Some((
-                                PublishDoneCode::InternalError,
-                                "stream write failed".into(),
-                            ));
-                        }
-                    }
+                    let result = track_io(
+                        &mut unsub,
+                        &mut abort_end,
+                        delivery_timeout,
+                        "stream header write failed",
+                        s.write_all(&header),
+                    )
+                    .await;
                     stream = Some(s);
+                    if let Err(stop) = result {
+                        break Err(stop);
+                    }
                 }
                 let s = stream.as_mut().unwrap();
                 let mut batch = BytesMut::with_capacity((frame.len() + 10).min(WRITE_BYTES + 10));
                 let mut objects = 0;
                 let mut current = frame;
-                let mut trailing_cmd: Option<PublishCmd> = None;
                 let separate_payload = loop {
                     wire::object_header(&mut batch, current.len());
                     if current.len() > WRITE_BYTES.saturating_sub(batch.len()) {
@@ -1777,111 +1755,62 @@ async fn run_track_publisher<S: TransportSession>(
                         Err(_) => break None,
                     }
                 };
-                let write_res = {
-                    let unsub_fut = recv_oneshot(&mut unsub).fuse();
-                    let abort_fut = recv_oneshot(&mut abort_end).fuse();
-                    let write_fut = s.write_chunk(batch.freeze()).fuse();
-                    pin_mut!(unsub_fut, abort_fut, write_fut);
-                    select_biased! {
-                        () = unsub_fut => TrackWrite::Unsub,
-                        (code, reason) = abort_fut => TrackWrite::Abort(code, reason),
-                        res = write_fut => TrackWrite::Done(res),
-                    }
-                };
-                match write_res {
-                    TrackWrite::Done(Ok(())) => {}
-                    TrackWrite::Unsub => {
-                        s.reset(0);
-                        let _ = cancel_subgroups_tx.send(true);
-                        break None;
-                    }
-                    TrackWrite::Abort(code, reason) => {
-                        s.reset(0);
-                        let _ = cancel_subgroups_tx.send(true);
-                        break Some((code, reason));
-                    }
-                    TrackWrite::Done(Err(_)) => {
-                        if let Some(mut s) = stream.take() {
-                            s.reset(0);
+                if let Err(stop) = track_io(
+                    &mut unsub,
+                    &mut abort_end,
+                    delivery_timeout,
+                    "stream object write failed",
+                    async {
+                        s.write_chunk(batch.freeze()).await?;
+                        if let Some(payload) = separate_payload {
+                            s.write_chunk(payload).await?;
                         }
-                        let _ = cancel_subgroups_tx.send(true);
-                        break Some((PublishDoneCode::InternalError, "stream write failed".into()));
-                    }
-                }
-                if let Some(payload) = separate_payload {
-                    let write_res = {
-                        let unsub_fut = recv_oneshot(&mut unsub).fuse();
-                        let abort_fut = recv_oneshot(&mut abort_end).fuse();
-                        let write_fut = s.write_chunk(payload).fuse();
-                        pin_mut!(unsub_fut, abort_fut, write_fut);
-                        select_biased! {
-                            () = unsub_fut => TrackWrite::Unsub,
-                            (code, reason) = abort_fut => TrackWrite::Abort(code, reason),
-                            res = write_fut => TrackWrite::Done(res),
-                        }
-                    };
-                    match write_res {
-                        TrackWrite::Done(Ok(())) => {}
-                        TrackWrite::Unsub => {
-                            s.reset(0);
-                            let _ = cancel_subgroups_tx.send(true);
-                            break None;
-                        }
-                        TrackWrite::Abort(code, reason) => {
-                            s.reset(0);
-                            let _ = cancel_subgroups_tx.send(true);
-                            break Some((code, reason));
-                        }
-                        TrackWrite::Done(Err(_)) => {
-                            if let Some(mut s) = stream.take() {
-                                s.reset(0);
-                            }
-                            let _ = cancel_subgroups_tx.send(true);
-                            break Some((
-                                PublishDoneCode::InternalError,
-                                "stream write failed".into(),
-                            ));
-                        }
-                    }
-                }
-                if let Some(other) = trailing_cmd {
-                    match other {
-                        PublishCmd::OpenSubgroup {
-                            id,
-                            priority: sub_priority,
-                            cmds: sub_cmds,
-                            reset,
-                        } => {
-                            let session = session.clone();
-                            let stream_count = stream_count.clone();
-                            let cancel = cancel_subgroups_rx.clone();
-                            let drain = closed.subscribe();
-                            subgroup_tasks.spawn(run_subgroup_publisher(
-                                session,
-                                alias,
-                                id,
-                                sub_priority,
-                                sub_cmds,
-                                reset,
-                                cancel,
-                                drain,
-                                stream_count,
-                            ));
-                        }
-                        PublishCmd::End { code, reason } => {
-                            if let Some(mut s) = stream.take() {
-                                let _ = s.finish();
-                            }
-                            break Some((code, reason));
-                        }
-                        PublishCmd::Frame(_) => unreachable!(),
-                    }
+                        Ok::<_, S::Error>(())
+                    },
+                )
+                .await
+                {
+                    break Err(stop);
                 }
             }
         }
     };
 
     let _ = closed.send(true);
+    if matches!(done, Ok((PublishDoneCode::TrackEnded, _)))
+        && let Some(s) = stream.as_mut()
+        && let Err(stop) = track_io(
+            &mut unsub,
+            &mut abort_end,
+            delivery_timeout,
+            "stream finish failed",
+            async {
+                s.finish()?;
+                s.closed().await
+            },
+        )
+        .await
+    {
+        done = Err(stop);
+    }
+    if !matches!(done, Ok((PublishDoneCode::TrackEnded, _)))
+        && let Some(s) = stream.as_mut()
+    {
+        s.reset(if matches!(done, Err(TrackStop::TimedOut)) {
+            RESET_DELIVERY_TIMEOUT
+        } else {
+            0
+        });
+    }
+    let done = match done {
+        Ok((code, reason)) | Err(TrackStop::Abort(code, reason)) => Some((code, reason)),
+        Err(TrackStop::Unsub) => None,
+        Err(TrackStop::Failed(reason)) => Some((PublishDoneCode::InternalError, reason.into())),
+        Err(TrackStop::TimedOut) => Some((
+            PublishDoneCode::TooFarBehind,
+            "stream delivery timed out".into(),
+        )),
+    };
     let graceful = matches!(done, Some((PublishDoneCode::TrackEnded, _)));
     if graceful {
         if timeout(FLUSH, subgroup_tasks.join_all()).await.is_err() {
@@ -2544,6 +2473,48 @@ mod tests {
                 code: 0x42,
             })
         );
+    }
+
+    #[compio::test]
+    async fn stalled_durable_publisher_ends_only_its_track() {
+        let (reset_tx, reset_rx) = oneshot::channel();
+        let session = StalledSession {
+            reset_tx: Arc::new(Mutex::new(Some(reset_tx))),
+        };
+        let (cmds_tx, cmds_rx) = async_channel::bounded(4);
+        let (_abort_tx, abort_rx) = oneshot::channel();
+        let (_unsub_tx, unsub_rx) = oneshot::channel();
+        let (closed, _closed_rx) = see::sync::channel(false);
+        let (internal_tx, internal_rx) = async_channel::bounded(4);
+        let task = compio::runtime::spawn(run_track_publisher(
+            session,
+            2,
+            1,
+            1,
+            cmds_rx,
+            abort_rx,
+            unsub_rx,
+            closed,
+            internal_tx,
+            Duration::from_millis(40),
+        ));
+        cmds_tx
+            .try_send(PublishCmd::Frame(Bytes::from_static(b"durable")))
+            .unwrap();
+
+        let event = timeout(Duration::from_secs(2), internal_rx.recv())
+            .await
+            .expect("stalled durable write must settle the track")
+            .unwrap();
+        assert!(matches!(
+            event,
+            InternalEvent::PublishedEnded {
+                req_id: 2,
+                done: Some((PublishDoneCode::TooFarBehind, 1, _)),
+            }
+        ));
+        assert_eq!(reset_rx.await.unwrap(), RESET_DELIVERY_TIMEOUT);
+        task.await.unwrap();
     }
 
     #[compio::test]

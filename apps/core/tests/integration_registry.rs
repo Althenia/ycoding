@@ -267,7 +267,7 @@ async fn manual_attempt_ownership_code_requirement_terminal_retention_and_expiry
                     prompts: None,
                     remote: Some(true),
                 },
-                authorize: Arc::new(|_| {
+                authorize: Arc::new(|_, _| {
                     Box::pin(async {
                         Ok(Authorization::code(
                             "https://example.invalid".into(),
@@ -448,7 +448,7 @@ async fn automatic_attempt_cancel_drops_owned_exchange_and_cannot_store_or_publi
                     prompts: None,
                     remote: None,
                 },
-                authorize: Arc::new(move |_| {
+                authorize: Arc::new(move |_, _| {
                     let (started, blocked) = input.lock().unwrap().take().unwrap();
                     Box::pin(async move {
                         Ok(Authorization::automatic(

@@ -5,8 +5,8 @@ use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
 use ycoding_core::exec::timeout;
-use ycoding_protocol::{connection::Decision, v5};
-use ycoding_runtime::{LocalAuth, standard};
+use ycoding_protocol::{OPERATIONS, connection::Decision, limits, v5};
+use ycoding_runtime::{Dispatcher, LocalAuth, standard};
 
 fn global() -> v5::Scope {
     v5::Scope {
@@ -35,6 +35,76 @@ async fn open(address: std::net::SocketAddr) -> Client {
     Client::open(address, &[("Authorization", basic("secret"))])
         .await
         .unwrap()
+}
+
+#[compio::test]
+async fn a_cancelled_local_mutation_still_occupies_handler_capacity_until_it_settles() {
+    bounded(async {
+        let (entered, started) = async_channel::bounded(1);
+        let (release, released) = see::sync::channel(false);
+        let mut dispatcher = Dispatcher::new(OPERATIONS.clone());
+        dispatcher
+            .handle("keepAwake.set", move |_, _: v5::KeepAwakeSetRequest| {
+                let entered = entered.clone();
+                let mut released = released.clone();
+                async move {
+                    let _ = entered.try_send(());
+                    let _ = released.wait_for(|value| *value).await.unwrap();
+                    Ok(v5::KeepAwakeSetResult {
+                        data: v5::KeepAwakeStatus {
+                            state: 3,
+                            ..Default::default()
+                        },
+                    })
+                }
+            })
+            .unwrap();
+        dispatcher
+            .handle("server.get", |_, _: v5::ServerGetRequest| async {
+                Ok(v5::ServerGetResult {
+                    urls: v5::ServerGetResultUrls { items: vec![] },
+                })
+            })
+            .unwrap();
+        let server = start(
+            services(LocalAuth::with_password("secret"), false),
+            dispatcher,
+        )
+        .await;
+        let mut client = open(server.address()).await;
+        let payload = v5::KeepAwakeSetRequest {
+            payload: v5::KeepAwakeSetRequestPayload { enabled: true },
+        }
+        .encode_to_vec();
+        let running = client
+            .send("keepAwake.set", machine(), payload.clone())
+            .await;
+        started.recv().await.unwrap();
+        let now = client.now();
+        client.connection.cancel_request(&running, now).unwrap();
+        client.pump().await;
+        let mut queued = Vec::new();
+        for _ in 1..limits::PENDING_REQUESTS {
+            queued.push(
+                client
+                    .send("keepAwake.set", machine(), payload.clone())
+                    .await,
+            );
+        }
+        let refusal = client.call("server.get", machine(), Vec::new()).await;
+        let _ = release.send_replace(true);
+        let error = rejected(refusal);
+        assert_eq!(error.type_name, v5::InvalidRequestError::full_name());
+        let error = v5::InvalidRequestError::decode(error.payload.as_slice()).unwrap();
+        assert_eq!(units(&error.message), "Request worker is overloaded");
+        for id in &queued {
+            let _: v5::KeepAwakeSetResult = success(client.settle(id).await);
+        }
+        let _: v5::ServerGetResult =
+            success(client.call("server.get", machine(), Vec::new()).await);
+        server.shutdown().await.unwrap();
+    })
+    .await;
 }
 
 async fn subscribe(client: &mut Client, session: &str) -> String {

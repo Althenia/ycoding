@@ -19,7 +19,11 @@ The Claude Code and Antigravity ACP routes are tool-callback routes under this d
 | Antigravity direct OAuth (`providers.antigravity.route: "oauth"`) | YCoding sends each request to Google Interactions with the retained transcript and tool declarations and runs every tool itself (`apps/core/src/resources/model/providers.rs:150-175`). | A named Antigravity OAuth profile. |
 | Antigravity custom agents, hooks and SDK | Tool allowlists restrict the agent; hooks can gate actions. Neither establishes that the caller owns each inference. The documented custom agent allowlist retains `send_message`. | The SDK documents Gemini API keys and Vertex project credentials, not the CLI's Pro/Ultra entitlement for raw inference. |
 
+On both ACP routes, a new or reused downstream prompt requires a current input that still needs a reply. Restored skills, Recall, and runtime observations can accompany the request but cannot replace it or make an answered request eligible again. After compaction, a checkpoint can represent a pruned current input when the runner selects it for recovery.
+
 ## Antigravity ACP isolation
+
+On `session/new`, YCoding names only its private bridge in `_meta.antigravity.eagerMcpServers`. Antigravity can then declare the authorized tools with their own argument schemas. The system prompt, MCP initialization instructions, and tool skill direct the agent to those names because the generic `call_mcp_tool` dispatcher can [fail mid-stream with `INVALID_ARGUMENT`](https://github.com/google-antigravity/antigravity-cli/issues/2310) on structured arguments. Eager loading changes discovery and argument typing, not permissions or dispatch authority.
 
 On the Antigravity ACP route, YCoding isolates `agy` into a fresh empty mode-`0700` temporary directory, passes `--include-default-customizations=false`, sets `agentMode: ""`, `toolPermission: "strict"`, and `allowNonWorkspaceAccess: false`, denies all native file, command, unsandboxed, URL, download and subagent actions in session settings, and forces `ask` for `mcp(*)` (and `deny` for `mcp(*)` on text-only steps). Each MCP permission request reaches YCoding as an ACP `session/request_permission`. YCoding's ACP client selects `allow_once` only when the call targets the bridged `ycoding` MCP server (`mcp_ycoding_<name>`, `mcp_ycoding_<8hex>_<name>`, or `call_mcp_tool` with `ServerName` equal to `ycoding` or `ycoding_<8hex>`) and matches one tool in the Step's advertised YCoding list, or is a well-formed `list_resources` / `read_resource` call on that bridged `ycoding` server while tools are advertised, and selects `reject_once` / `reject_always` for every native tool, non-bridged MCP server, unmatched call, or request when no YCoding tools are advertised (`apps/core/src/resources/acp/language.rs`). Every approved `ycoding` MCP call executes through YCoding's own tool, permission, guardrail, Location and transcript path.
 
@@ -32,6 +36,8 @@ If `agy` still reports any non-bridged `tool_call` or `tool_call_update` notific
 - Bridged `ycoding` calls appear once, through the bridge, and their ACP notifications are ignored.
 
 ## Harness responsibilities
+
+If an ACP agent ends a prompt with only a single-line provider notice for an invalid argument (400) or a missing resource (404), YCoding records the prompt as an invalid request with the reported status. A standalone verification notice ends the attempt as an authentication failure without retry; the owner completes verification through the provider's official sign-in flow. A notice embedded in a longer answer remains ordinary output.
 
 | Capability | YCoding boundary | Limit of the subscription bridge |
 |---|---|---|

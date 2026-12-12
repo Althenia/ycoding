@@ -20,6 +20,8 @@ const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 const KILL_CONFIRMATION: Duration = Duration::from_secs(1);
 #[cfg(unix)]
 const MEMBERSHIP_POLL: Duration = Duration::from_millis(25);
+#[cfg(unix)]
+const REAP_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
@@ -299,6 +301,8 @@ pub(crate) struct Owned {
     pub(crate) released: bool,
     reaped: Arc<AtomicBool>,
     status: Option<ExitStatus>,
+    #[cfg(unix)]
+    unix_exit: Arc<std::sync::Mutex<Option<ExitStatus>>>,
     waiter: Option<oneshot::Receiver<io::Result<ExitStatus>>>,
     pub(crate) stdin: Option<compio::process::ChildStdin>,
     pub(crate) stdout: Option<compio::process::ChildStdout>,
@@ -313,8 +317,15 @@ impl Owned {
         let stderr = child.stderr.take();
         let reaped = Arc::new(AtomicBool::new(false));
         let reaped_flag = reaped.clone();
+        #[cfg(unix)]
+        let unix_exit = Arc::new(std::sync::Mutex::new(None));
+        #[cfg(unix)]
+        let observed_exit = unix_exit.clone();
         let (tx, rx) = oneshot::channel();
         crate::exec::spawn_local(async move {
+            #[cfg(unix)]
+            let result = reap(child, &observed_exit).await;
+            #[cfg(windows)]
             let result = child.wait().await;
             reaped_flag.store(true, Ordering::Release);
             let _ = tx.send(result);
@@ -326,6 +337,8 @@ impl Owned {
             released: false,
             reaped,
             status: None,
+            #[cfg(unix)]
+            unix_exit,
             waiter: Some(rx),
             stdin,
             stdout,
@@ -362,6 +375,12 @@ impl Owned {
 
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.status {
+            return Ok(status);
+        }
+        #[cfg(unix)]
+        if let Some(status) = try_reap(self.pid, &self.unix_exit)? {
+            self.reaped.store(true, Ordering::Release);
+            self.status = Some(status);
             return Ok(status);
         }
         let waiter = self
@@ -426,46 +445,79 @@ impl Drop for Owned {
 }
 
 #[cfg(unix)]
-async fn snapshot() -> io::Result<String> {
-    crate::exec::spawn_local(async move {
-        use compio::io::AsyncReadExt;
-        let mut cmd = compio::process::Command::new("ps");
-        cmd.args(["-axo", "pid=,pgid=,rss=,stat=,lstart="])
-            .env("LC_ALL", "C")
-            .env("TZ", "UTC");
-        let _ = cmd.stdin(std::process::Stdio::null());
-        let _ = cmd.stdout(std::process::Stdio::piped());
-        let _ = cmd.stderr(std::process::Stdio::null());
-        let mut child = cmd.spawn()?;
-        struct KillOnDrop(Option<u32>);
-        impl Drop for KillOnDrop {
-            fn drop(&mut self) {
-                if let Some(pid) = self.0.take() {
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGKILL);
-                    }
+async fn reap(
+    child: compio::process::Child,
+    exit: &std::sync::Mutex<Option<ExitStatus>>,
+) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = try_reap(child.id(), exit)? {
+            return Ok(status);
+        }
+        crate::exec::sleep_local(REAP_POLL).await;
+    }
+}
+
+#[cfg(unix)]
+fn try_reap(
+    pid: u32,
+    exit: &std::sync::Mutex<Option<ExitStatus>>,
+) -> io::Result<Option<ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut exit = exit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if exit.is_some() {
+        return Ok(*exit);
+    }
+    loop {
+        let mut status = 0;
+        match unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } {
+            0 => return Ok(None),
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
                 }
             }
+            _ => {
+                *exit = Some(ExitStatus::from_raw(status));
+                return Ok(*exit);
+            }
         }
-        let mut guard = KillOnDrop(Some(child.id()));
-        let stdout = child
+    }
+}
+
+#[cfg(unix)]
+async fn snapshot() -> io::Result<String> {
+    crate::exec::spawn_blocking(|| {
+        use std::{
+            io::Read,
+            process::{Command, Stdio},
+        };
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        let mut child = Command::new("ps")
+            .args(["-axo", "pid=,pgid=,rss=,stat=,lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut bytes = Vec::new();
+        let read = child
             .stdout
             .take()
-            .ok_or_else(|| io::Error::other("Missing ps output"))?;
-        let compio::BufResult(res, bytes) = stdout
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_end(Vec::new())
-            .await;
-        res?;
-        if bytes.len() > 4 * 1024 * 1024 {
+            .ok_or_else(|| io::Error::other("Missing ps output"))
+            .and_then(|stdout| stdout.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes));
+        if read.is_err() || bytes.len() > MAX_BYTES {
             let _ = child.kill();
-            let _ = child.wait().await;
-            guard.0 = None;
+        }
+        let status = child.wait();
+        read?;
+        if bytes.len() > MAX_BYTES {
             return Err(io::Error::other("Process listing exceeded its byte limit"));
         }
-        let status = child.wait().await?;
-        guard.0 = None;
-        if !status.success() {
+        if !status?.success() {
             return Err(io::Error::other("Process listing failed"));
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())

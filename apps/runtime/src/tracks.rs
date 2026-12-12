@@ -900,6 +900,16 @@ fn bounded_frame(frame: &v5::Frame) -> Option<Vec<u8>> {
     (frame.encoded_len() <= limits::SERVER_FRAME_BYTES as usize).then(|| frame.encode_to_vec())
 }
 
+const EVENT_TRANSFER_BOUND: &str = "event exceeds transfer bound";
+
+async fn end_event_delivery(publisher: TrackPublisher, code: PublishDoneCode, reason: &str) {
+    if reason == EVENT_TRANSFER_BOUND {
+        publisher.end_after_queued(code, reason).await;
+    } else {
+        publisher.end(code, reason);
+    }
+}
+
 async fn publish_event(
     publisher: &TrackPublisher,
     mut frame: v5::Frame,
@@ -908,7 +918,7 @@ async fn publish_event(
     let backpressure = (PublishDoneCode::TooFarBehind, "track backpressure");
     frame.delivery_ordinal = Some(*next_ordinal);
     if let Some(bytes) = bounded_frame(&frame) {
-        if !publisher.send(bytes) {
+        if !publisher.send_wait(bytes).await {
             return Err(backpressure);
         }
         *next_ordinal += 1;
@@ -928,10 +938,7 @@ async fn publish_event(
             encoded_record_bytes = total_bytes,
             "event track ended because an event exceeds the transfer bound"
         );
-        return Err((
-            PublishDoneCode::InternalError,
-            "event exceeds transfer bound",
-        ));
+        return Err((PublishDoneCode::InternalError, EVENT_TRANSFER_BOUND));
     }
     let fragment_type = v5::TrackEventFragment::full_name();
     let record_bytes = record.encode_to_vec();
@@ -1124,7 +1131,7 @@ pub(crate) async fn run_session_live_track(
                                 for (_, delta) in subgroups.drain() {
                                     delta.finish();
                                 }
-                                publisher.end(code, reason);
+                                end_event_delivery(publisher, code, reason).await;
                                 return;
                             }
                             if let Some(reason) = terminal_lifecycle(&item) {
@@ -1272,7 +1279,7 @@ pub(crate) async fn run_index_track(
                             reason,
                             "index track ended during event delivery"
                         );
-                        publisher.end(code, reason);
+                        end_event_delivery(publisher, code, reason).await;
                         return;
                     }
                 }
@@ -1491,7 +1498,7 @@ async fn run_session_log_track_with_subscribe<S>(
                             reason,
                             "session log track ended during event delivery"
                         );
-                        publisher.end(code, reason);
+                        end_event_delivery(publisher, code, reason).await;
                         return;
                     }
                     next = Some(entry.seq);
@@ -1532,7 +1539,7 @@ async fn run_session_log_track_with_subscribe<S>(
                             reason,
                             "session log track ended during sync delivery"
                         );
-                        publisher.end(code, reason);
+                        end_event_delivery(publisher, code, reason).await;
                         return;
                     }
                     hydrated = true;

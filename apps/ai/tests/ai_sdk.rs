@@ -1366,6 +1366,51 @@ async fn provider_recovery_sdk_language_channel_close_does_not_finish_the_step()
     );
 }
 
+#[compio::test]
+async fn local_calls_require_a_successful_sdk_terminal() {
+    for reason in [
+        None,
+        Some("length"),
+        Some("content-filter"),
+        Some("tool-calls"),
+    ] {
+        let (send, _, request) = language_fixture();
+        let mut stream = Executor::new(Executor::http_client().unwrap())
+            .stream(&request)
+            .await
+            .unwrap();
+        send.send(Ok(value(
+            r#"{"type":"tool-call","toolCallId":"c1","toolName":"read","input":"{}"}"#,
+        )))
+        .await
+        .unwrap();
+        if let Some(reason) = reason {
+            send.send(Ok(value(&format!(r#"{{"type":"finish","finishReason":{{"unified":"{reason}"}},"usage":{EMPTY_USAGE}}}"#)))).await.unwrap();
+        }
+        drop(send);
+        let mut calls = 0;
+        loop {
+            match stream.next().await {
+                Ok(Some(Event::ToolCall(_))) => calls += 1,
+                Ok(Some(_)) => (),
+                Ok(None) => {
+                    assert!(reason.is_some());
+                    break;
+                }
+                Err(error) => {
+                    assert!(reason.is_none() && error.is_missing_terminal());
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            calls,
+            usize::from(reason == Some("tool-calls")),
+            "{reason:?}"
+        );
+    }
+}
+
 #[test]
 fn classifies_structured_http_errors_and_redacts_secrets() {
     let request = request(OPENAI, "gpt-5.6");

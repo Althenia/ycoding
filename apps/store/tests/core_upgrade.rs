@@ -1546,6 +1546,8 @@ fn an_unclean_usage_facts_store_recovers_via_the_current_layout_fast_path() {
         .behind()
         > 0
     {}
+    while !usage_cells::maintain(&store.client()).unwrap() {}
+    assert!(usage_cells::ready(&store.snapshot().unwrap()).unwrap());
     let expected_cells = store
         .snapshot()
         .unwrap()

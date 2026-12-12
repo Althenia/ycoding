@@ -250,8 +250,9 @@ held outputs and close/drain. Store boundary checks reside in
 The launcher calls `observability::install(Options::new(&roots, version, channel,
 local)) -> Result<Guard, Error>` once and retains the guard. This module does not
 install itself at runtime startup. `Guard::close(&mut self)` stops intake, drains
-accepted diagnostics, flushes the file and OTLP batches, joins the worker and
-releases the optional event-feed subscription; Drop performs the same cleanup.
+accepted diagnostics subject to the [shutdown log-lock bound](../../docs/runtime.md#diagnostic-logs),
+flushes the file and OTLP batches, joins the worker and releases the optional
+event-feed subscription; Drop performs the same cleanup.
 Close is idempotent. File and worker failures return safe categories; exporter
 failures leave local logging available without recording transport errors.
 
@@ -1107,9 +1108,10 @@ retry within one logical Step, with two-second minimum, two-minute maximum
 exponential backoff and a ten-attempt ceiling; a provider retry hint extends the
 wait but never shortens it. A provider retry hint above two minutes fails
 without a retry. Interruption during backoff closes the Step with one `aborted`
-failure. A settled empty terminal answer receives one additional
-text-only recovery Step with no synthetic user prompt. A second empty answer
-fails; recovery cannot create a third Step.
+failure. An empty, truncated or safely recoverable malformed answer can start
+one text-only recovery Step for the same input. Recovery does not replay partial
+assistant text or add a synthetic user prompt. If it cannot get a complete
+answer, the Step records the cause and the Session remains available.
 
 `Services::snapshots` supplies the Location's optional `Snapshots` provider. A Step
 captures its starting tree before execution and stores it on `session.step.started`.
@@ -2653,8 +2655,9 @@ to settle pending requests; durable approvals remain.
 Forms validate duplicate keys, earlier typed conditions, closed options,
 cascading inactivity, required values, UTF-16 string lengths/patterns/formats,
 finite numbers, integers, selection bounds, and external acknowledgements.
-Automatic answers use validated defaults/options/bounds/placeholders; impossible
-required fields stay pending. Calendar `date` rejects rollover; `date-time`
+Answers Auto uses valid explicit defaults or uniquely recommended options before
+requesting model help. Without a supported helper, unresolved answers stay pending.
+Forms with external acknowledgements require an explicit reply. Calendar `date` rejects rollover; `date-time`
 accepts JSC-observed ISO/legacy date syntax with day 1–31 normalization and the
 ECMAScript time range. URI validation uses absolute WHATWG URLs after USVString
 conversion. Production validation does not invoke JavaScript. Literal Bun
@@ -3214,6 +3217,8 @@ Shell status is `running`, `exited`, `timeout`, `memory-limit`, or `killed`;
 configured limit. Finite limits set Go/Node memory hints and sample aggregate
 process-group RSS every 250 milliseconds, with process identity checks. Windows
 rejects memory-limited preparation. A zero timeout clears the deadline.
+POSIX child reaping does not reserve compio blocking workers, and process-group
+snapshots collect and reap their `ps` helper on `exec::spawn_blocking`.
 `Shell` and `Pty` accept `with_shell_options(select::Options)` for an explicit
 Git Bash override. Windows selection normalizes MSYS, Cygwin and WSL drive paths,
 resolves bare or `/usr/bin/bash` through Git Bash before PATH, and falls back
@@ -3622,6 +3627,7 @@ exceeds it; the registry then bounds oversized text through the managed output
 Store. A timeout or memory-limit kill settles with its own message and flag, and
 `exit` is reported otherwise. A confined command that exits nonzero with a sandbox-denial marker (permission, read-only filesystem or network errors) in its output gets a trailing hint to retry with `escalate: true`. A running foreground call reports bounded output
 progress once per second and removes its process when the call is cancelled.
+Omitting `background` waits for the command result, just like `background: false`.
 Background execution (`background: true`, a signal on the `Notify` handed to
 `Jobs::foreground`, or the foreground deadline for commands whose timeout exceeds
 it) returns the shell ID, marks the completion notice owed in the shell ledger, and

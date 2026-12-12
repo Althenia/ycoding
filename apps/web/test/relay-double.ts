@@ -763,6 +763,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
 /** Answers `session.log.read` from a handler's `{ data: events }` log: only the requested views come back as items while every logged position, marker included, moves the watermark like the server's latest sequence. */
 export function logReadResult(value: unknown, input: Readonly<Record<string, unknown>> | undefined) {
   const events = typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined
+  if (events !== null && typeof events === "object" && Array.isArray(Reflect.get(events, "items"))) return value
   const logged = Array.isArray(events) ? events : []
   const viewed = (type: unknown) =>
     typeof type === "string" &&

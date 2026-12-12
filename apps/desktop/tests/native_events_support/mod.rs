@@ -467,6 +467,18 @@ fn track_event_frame(
 }
 
 #[compio::test]
+async fn refused_index_track_surfaces_a_terminal_error() {
+    let mut fixture = Fixture::bind().await;
+    let (native, mut runtime) = fixture.connect_tracks().await;
+    let requests = runtime.socket.take_track_requests().unwrap();
+    let (connected, publisher) = futures_util::join!(next(&native), accept(&requests, "index"));
+    assert!(matches!(connected, Ok(Some(ClientEvent::Connected { .. }))));
+    publisher.end(PublishDoneCode::Unauthorized, "revoked");
+    assert_eq!(next(&native).await, Err(ClientError::IndexRefused));
+    assert_eq!(next(&native).await, Ok(None));
+}
+
+#[compio::test]
 async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_sessions() {
     let mut fixture = Fixture::bind().await;
     let (native, mut runtime) = fixture.connect_tracks().await;
@@ -483,6 +495,8 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
     );
 
     native.set_live_sessions(vec!["ses_a".into(), "ses_b".into()]);
+    assert_eq!(native.session_coverage("ses_a"), None);
+    assert_eq!(native.session_coverage("ses_b"), None);
     let notice = v5::EventRecord {
         event_id: "idx-1".into(),
         created_ms: 0,
@@ -508,7 +522,7 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
         vec![notice],
     )));
 
-    let (delivered, ses_pubs) = futures_util::join!(next(&native), async {
+    let (covered, ses_pubs) = futures_util::join!(next(&native), async {
         let first = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
         let first_track = first.track().to_owned();
         let first_pub = first.accept(1);
@@ -516,6 +530,17 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
         let tracks = [first_track, second.track().to_owned()];
         (tracks, first_pub, second.accept(1))
     });
+    assert_eq!(
+        covered,
+        Ok(Some(ClientEvent::SessionResync("ses_a".into())))
+    );
+    let covered_a = native.session_coverage("ses_a").unwrap();
+    assert_eq!(
+        next(&native).await,
+        Ok(Some(ClientEvent::SessionResync("ses_b".into())))
+    );
+    let covered_b = native.session_coverage("ses_b").unwrap();
+    let delivered = next(&native).await;
     let Ok(Some(ClientEvent::Event(raw))) = delivered else {
         panic!("expected IndexNotice event, got {delivered:?}");
     };
@@ -540,6 +565,12 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
         resync_a,
         Ok(Some(ClientEvent::SessionResync("ses_a".into())))
     );
+    assert!(
+        native
+            .session_coverage("ses_a")
+            .is_some_and(|serial| serial != covered_a)
+    );
+    assert_eq!(native.session_coverage("ses_b"), Some(covered_b));
 
     let ses_b_event = v5::EventRecord {
         event_id: "evt-b-1".into(),
@@ -566,6 +597,7 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
     assert_eq!(resync_idx, Ok(Some(ClientEvent::IndexResync)));
 
     native.set_live_sessions(vec!["ses_b".into()]);
+    assert_eq!(native.session_coverage("ses_a"), None);
     let ses_b_event_2 = v5::EventRecord {
         event_id: "evt-b-2".into(),
         created_ms: 0,

@@ -506,7 +506,9 @@ async fn create_directory_reports_created_then_existing() {
 #[compio::test]
 async fn process_output_exit_code_and_environment_order_are_preserved() {
     let root = workspace();
-    let (executor, ctx, _, events) = executor(|_| true, &root).await;
+    let observed = observed_executor(&root).await;
+    let executor = &observed.executor;
+    let ctx = &observed.ctx;
     let id = LosslessString::from("proc-1");
     let script = "printf '%s,%s' \"$B_ONE\" \"$A_TWO\"; exit 7";
     let env = vec![
@@ -525,7 +527,7 @@ async fn process_output_exit_code_and_environment_order_are_preserved() {
                 env,
                 ..Default::default()
             },
-            &ctx,
+            ctx,
         )
         .await
         .unwrap();
@@ -542,7 +544,7 @@ async fn process_output_exit_code_and_environment_order_are_preserved() {
                     max_bytes: None,
                     wait_ms: Some(200),
                 },
-                &ctx,
+                ctx,
             )
             .await
             .unwrap();
@@ -561,7 +563,9 @@ async fn process_output_exit_code_and_environment_order_are_preserved() {
     }
     assert_eq!(String::from_utf8(output).unwrap(), "1,2");
     assert_eq!(exit_code, Some(7));
-    let methods = events
+    closed_event_arrived(&observed, &id).await;
+    let methods = observed
+        .events
         .lock()
         .unwrap()
         .iter()

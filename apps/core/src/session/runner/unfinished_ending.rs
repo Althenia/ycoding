@@ -1,4 +1,6 @@
-use ycoding_schema::{LosslessString, session_error, session_message};
+use super::publisher::Publisher;
+use ycoding_ai::{llm, route::Transport};
+use ycoding_schema::{LosslessString, session_message};
 
 pub const UNSETTLED_STEP_MESSAGE: &str = "Provider did not settle the step";
 
@@ -6,16 +8,38 @@ pub const INCOMPLETE_RESPONSE_MESSAGE: &str = "Provider did not complete the res
 
 pub const ANSWERLESS_AFTER_RECOVERY_MESSAGE: &str = "The provider returned no answer after text-only recovery. Retry the request or choose another model.";
 
-pub fn is_unfinished_ending(error: Option<&session_error::Error>) -> bool {
-    error.is_some_and(|error| {
-        error.r#type.as_str() == Some("provider.invalid-output")
-            && matches!(
-                error.message.as_str(),
-                Some(UNSETTLED_STEP_MESSAGE)
-                    | Some(INCOMPLETE_RESPONSE_MESSAGE)
-                    | Some(ANSWERLESS_AFTER_RECOVERY_MESSAGE)
-            )
-    })
+pub(super) fn can_retry_stream(request: &llm::Request, publisher: &Publisher) -> bool {
+    !matches!(request.model.route.transport, Transport::Language(_))
+        && (request.tool_choice == Some(llm::ToolChoice::None)
+            || request.tools.iter().all(|tool| tool.native.is_none()))
+        && !publisher.continuation
+        && !publisher.has_unsettled_provider_tool()
+        && !publisher.has_tool_call()
+}
+
+pub(super) fn step_error(
+    finish: Option<llm::FinishReason>,
+    text: bool,
+    continuation: bool,
+    recovery: bool,
+    rejected_tool: bool,
+) -> Option<&'static str> {
+    use llm::FinishReason;
+    match finish {
+        None => Some(UNSETTLED_STEP_MESSAGE),
+        Some(FinishReason::Incomplete) => Some(INCOMPLETE_RESPONSE_MESSAGE),
+        Some(FinishReason::Length) if !continuation => Some(
+            "The provider reached its output limit before completing the answer. Ask for a shorter response or choose a model with more output capacity.",
+        ),
+        Some(FinishReason::Unknown) if text && !continuation => {
+            Some("The provider did not confirm that the answer was complete.")
+        }
+        Some(_) if recovery && rejected_tool => Some(
+            "The provider tried to call a tool while recovering the answer. No local tool was run.",
+        ),
+        Some(_) if recovery && !text => Some(ANSWERLESS_AFTER_RECOVERY_MESSAGE),
+        Some(_) => None,
+    }
 }
 
 pub fn excerpt_text(assistant: &session_message::Assistant) -> LosslessString {
@@ -37,40 +61,8 @@ pub fn excerpt_text(assistant: &session_message::Assistant) -> LosslessString {
 
 #[cfg(test)]
 mod tests {
-    use super::{excerpt_text, is_unfinished_ending};
-    use ycoding_schema::{DomainDecode, parse_json, session_error, session_message};
-
-    fn error(kind: &str, message: &str) -> session_error::Error {
-        session_error::Error {
-            r#type: kind.into(),
-            message: message.into(),
-        }
-    }
-
-    #[test]
-    fn classification_matches_only_recoverable_invalid_output_messages() {
-        assert!(is_unfinished_ending(Some(&error(
-            "provider.invalid-output",
-            "Provider did not settle the step"
-        ))));
-        assert!(is_unfinished_ending(Some(&error(
-            "provider.invalid-output",
-            "Provider did not complete the response"
-        ))));
-        assert!(is_unfinished_ending(Some(&error(
-            "provider.invalid-output",
-            "The provider returned no answer after text-only recovery. Retry the request or choose another model."
-        ))));
-        assert!(!is_unfinished_ending(Some(&error(
-            "provider.invalid-output",
-            "Provider returned malformed output"
-        ))));
-        assert!(!is_unfinished_ending(Some(&error(
-            "provider.transport",
-            "Provider did not settle the step"
-        ))));
-        assert!(!is_unfinished_ending(None));
-    }
+    use super::excerpt_text;
+    use ycoding_schema::{DomainDecode, parse_json, session_message};
 
     #[test]
     fn excerpt_reports_the_error_message_instead_of_partial_text() {

@@ -21,12 +21,13 @@ import {
   event_unsubscribe_RequestSchema,
   BulkStartSchema,
   BulkPieceSchema,
+  BulkEndSchema,
   ContentKind,
   session_status_RequestSchema,
 } from "../../../apps/shared/src/protocol/v5"
 import type { Connection, Decision } from "../../../apps/shared/src/protocol/v5/connection"
 import { defaultBudgets } from "../../../apps/shared/src/protocol/v5/connection"
-import { frameReservation } from "../../../apps/shared/src/remote/index"
+import { frameReservation, handoffBinary } from "../../../apps/shared/src/remote/index"
 import type { RelayAuthority } from "../src/relay/binary-core"
 import { harness, relayFailures } from "./support/relay"
 
@@ -937,4 +938,88 @@ test("requests beyond the agent's pending-request budget wait for a free slot in
   expect(settled(h.receive("second"))).toEqual([expect.objectContaining({ requestID: waiting, status: "success" })])
   expect(h.close).toEqual([])
   expect(second.state).toBe("established")
+})
+
+test("reconnect admits a parked burst without blocking the replacement agent's first result", async () => {
+  const h = await harness({ start: 1_000 })
+  await h.attach("agent", "agent")
+  const first = await h.attach("first")
+  const second = await h.attach("second")
+  await h.relay.agentClosed(agentIdentity("agent"))
+
+  const filling = Array.from({ length: defaultBudgets.pendingRequests }, () => h.request(first))
+  const waiting = h.request(second)
+  await h.send("first")
+  await h.send("second")
+  expect(settled(h.receive("first"))).toEqual([])
+  expect(settled(h.receive("second"))).toEqual([])
+
+  const replacement = await h.attach("replacement", "agent")
+  const initial = dispatches(h, "replacement")
+  expect(initial).toHaveLength(filling.length)
+  expect(h.relay.connection("replacement")!.requestSlots).toBe(0)
+  const [firstInput] = initial
+  if (!firstInput) throw new Error("Missing first replacement dispatch")
+  replacement.enqueue(h.result(firstInput), 512, h.now())
+  await h.send("replacement")
+  expect(settled(h.receive("first"))).toContainEqual(expect.objectContaining({ requestID: filling[0], status: "success" }))
+
+  const forwarded = dispatches(h, "replacement")
+  expect(forwarded).toHaveLength(filling.length + 1)
+  replacement.enqueue(h.result(forwarded.at(-1)!), 512, h.now())
+  await h.send("replacement")
+  expect(settled(h.receive("second"))).toContainEqual(expect.objectContaining({ requestID: waiting, status: "success" }))
+  expect(h.close.filter((entry) => entry.id !== "agent")).toEqual([])
+})
+
+test("a new bulk declaration waits for downstream terminal handoff while a sibling RPC settles", async () => {
+  const h = await harness({ start: 1_000 })
+  const agent = await h.attach("agent", "agent")
+  const browser = await h.attach("browser")
+  const sibling = await h.attach("sibling")
+  const transferSlots: number = defaultBudgets.transfers
+  for (let count = 0; count <= transferSlots; count++) h.request(browser)
+  const siblingRequest = h.request(sibling)
+  await h.send("browser")
+  await h.send("sibling")
+  const requests = dispatches(h, "agent")
+  const [firstInput] = requests
+  if (!firstInput) throw new Error("Missing first bulk dispatch")
+  const body = h.result(firstInput)
+  if (body.case !== "result" || body.value.outcome.case !== "success") throw new Error("Missing typed payload")
+  const payload = body.value.outcome.value.payload
+  const start = (index: number) => {
+    const input = requests[index]
+    if (!input) throw new Error("Missing bulk dispatch")
+    const declaration = { case: "bulkStart" as const, value: create(BulkStartSchema, {
+      requestId: input.requestID, transferId: `transfer-${index}`, operationId: input.operation.operationId,
+      typeName: input.operation.resultType, contentKind: ContentKind.TYPED_MESSAGE, byteCount: BigInt(payload.length), chunkCount: 1,
+    }) }
+    expect(agent.enqueue(declaration, frameReservation(declaration), h.now())).toEqual([])
+  }
+  for (let index = 0; index < transferSlots; index++) start(index)
+  await h.send("agent")
+  expect(bodies(h.receive("browser"))).toEqual(["bulkStart", "bulkStart"])
+
+  const piece = { case: "bulkPiece" as const, value: create(BulkPieceSchema, { transferId: "transfer-0", index: 0, offset: 0n, data: payload }) }
+  const end = { case: "bulkEnd" as const, value: create(BulkEndSchema, {
+    transferId: "transfer-0", byteCount: BigInt(payload.length), outcome: { case: "success", value: {} },
+  }) }
+  for (const frame of [piece, end]) expect(agent.enqueue(frame, frameReservation(frame), h.now())).toEqual([])
+  const held: Promise<void>[] = []
+  handoffBinary(agent, (bytes) => { held.push(h.relay.handleAgentMessage("agent", bytes.slice().buffer)) }, h.now())
+  start(transferSlots)
+  handoffBinary(agent, (bytes) => { held.push(h.relay.handleAgentMessage("agent", bytes.slice().buffer)) }, h.now())
+
+  await answer(h, "agent", agent, requests.at(-1)!)
+  expect(settled(h.receive("sibling"))).toContainEqual(expect.objectContaining({ requestID: siblingRequest, status: "success" }))
+  expect(bodies(h.receive("browser"))).toEqual([])
+  expect(h.close).toEqual([])
+
+  h.at(h.now() + defaultBudgets.creditDelayMs)
+  browser.advance(h.now())
+  await h.send("browser")
+  await Promise.all(held)
+  expect(bodies(h.receive("browser"))).toEqual(["bulkPiece", "bulkEnd", "bulkStart"])
+  expect(h.close).toEqual([])
 })

@@ -993,6 +993,70 @@ fn next_deadline_fires_at_idle_heartbeat() {
 }
 
 #[test]
+fn idle_pong_is_not_a_delivery_timeout_and_matching_pong_wins_at_the_deadline() {
+    let (mut client, mut server) = pair();
+    let probe = send(server.poll(30_003));
+    let Some(v5::frame::Body::Control(v5::Control {
+        kind: Some(v5::control::Kind::Ping(ping)),
+    })) = probe.body.as_ref()
+    else {
+        panic!("an idle Pong must not prevent the next probe");
+    };
+    let deadline = server.next_deadline().unwrap();
+    assert_eq!(deadline, 60_003);
+    assert!(
+        client
+            .receive(probe.clone(), probe.encoded_len() as u64, 30_003)
+            .is_empty()
+    );
+    let mut pong = send(client.poll(30_003));
+    assert!(matches!(
+        pong.body.as_ref(),
+        Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Pong(pong)) }))
+            if pong.id == ping.id
+    ));
+    pong.tiny_consumed_through = None;
+    assert!(
+        server
+            .receive(pong.clone(), pong.encoded_len() as u64, deadline)
+            .is_empty()
+    );
+    assert!(server.advance(deadline).is_empty());
+    assert_eq!(server.next_deadline(), None);
+    let next = send(server.poll(deadline));
+    assert!(matches!(
+        next.body,
+        Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Ping(_))
+        }))
+    ));
+}
+
+#[test]
+fn receipt_does_not_satisfy_the_matching_pong_deadline() {
+    let (_, mut server) = pair();
+    let probe = send(server.poll(20_001));
+    let mut receipt = established_frame(
+        v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Pong(v5::Pong { id: 999 })),
+        }),
+        v5::LedgerClass::Tiny,
+        2,
+    );
+    receipt.tiny_consumed_through = probe.delivery_ordinal;
+    assert!(
+        server
+            .receive(receipt.clone(), receipt.encoded_len() as u64, 20_002)
+            .is_empty()
+    );
+    assert_eq!(server.stats().handed_bytes[3], 0);
+    assert_eq!(server.next_deadline(), Some(50_001));
+    assert!(
+        matches!(server.advance(50_001).as_slice(), [Decision::Closed(close)] if close.category == ProtocolError::Limit)
+    );
+}
+
+#[test]
 fn next_deadline_tracks_uncredited_delivery() {
     let (mut client, _) = pair();
     stop(&mut client, 4);
@@ -1010,6 +1074,49 @@ fn next_deadline_tracks_uncredited_delivery() {
             .iter()
             .any(|decision| matches!(decision, Decision::Closed(_)))
     );
+}
+
+#[test]
+fn close_cause_distinguishes_ping_and_delivery_timeouts() {
+    let (_, mut server) = pair();
+    let _ = send(server.poll(20_001));
+    assert!(
+        server
+            .machine
+            .advance(50_001)
+            .iter()
+            .any(|d| matches!(d, Decision::Closed(_)))
+    );
+    assert_eq!(server.machine.close_cause(), Some("ping_timeout"));
+
+    let (mut client, _) = pair();
+    stop(&mut client, 4);
+    let _ = send(client.poll(4));
+    assert!(
+        client
+            .machine
+            .advance(30_004)
+            .iter()
+            .any(|d| matches!(d, Decision::Closed(_)))
+    );
+    assert_eq!(client.machine.close_cause(), Some("delivery_timeout"));
+}
+
+#[test]
+fn missing_subscription_acceptance_does_not_close_connection() {
+    let (_, mut server) = pair();
+    assert_eq!(
+        server.machine.accept_subscription(
+            "missing",
+            "subscription".into(),
+            global_scope(),
+            4,
+            Direction::Send,
+            None,
+        ),
+        Err(ProtocolError::Unknown)
+    );
+    assert!(!server.machine.is_closed());
 }
 
 #[test]

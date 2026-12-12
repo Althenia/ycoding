@@ -1,6 +1,6 @@
 pub(crate) mod client;
 mod language;
-pub(crate) use language::current_user_prompt;
+pub(crate) use language::{PROMPT_CONTEXT, awaits_reply, current_user_prompt};
 pub(crate) mod process;
 
 pub(crate) use language::Conversation;

@@ -34,6 +34,119 @@ mod catalog_fixture;
 const MODELS: &str = r#"{"openai":{"id":"openai","name":"OpenAI","api":"http://127.0.0.1:1","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","models":{"gpt-runtime":{"id":"gpt-runtime","name":"Runtime","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192},"cost":{"input":2,"output":3}},"gpt-helper":{"id":"gpt-helper","name":"Helper","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":false,"limit":{"context":64000,"output":4096},"cost":{"input":1,"output":2}}}}}"#;
 
 static FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn retired_generation_stops_watching_and_evicted_generation_does_not_reload() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let old = f.services(&locations);
+    let composed = old.production.as_ref().unwrap();
+    let generation = composed.generation;
+    let stopped = composed.watch_stop.subscribe();
+    assert!(!*stopped.borrow());
+    assert!(locations.reload_generation(&old.info, generation).unwrap());
+    assert!(*stopped.borrow());
+    let current = f.services(&locations);
+    let current_generation = current.production.as_ref().unwrap().generation;
+    locations
+        .evict(current.info.directory.as_lossless(), None)
+        .unwrap();
+    assert!(
+        !locations
+            .reload_generation(&current.info, current_generation)
+            .unwrap()
+    );
+}
+
+#[compio::test]
+async fn watch_loop_exits_when_already_stopped() {
+    let f = fixture("{}", "{}");
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
+    let notified = notify.clone();
+    let connections = f
+        .feed
+        .subscribe_types(
+            ycoding_core::event_feed::Scope::Global,
+            &["integration.connection.updated"],
+            move || notified.wake(),
+        )
+        .unwrap();
+    let (_stop, stopped) = watch::channel(true);
+    let (_models, models) = watch::channel(0);
+    let (_wellknown, wellknown) = watch::channel(0);
+    let (_sender, updates) = async_channel::unbounded();
+    ycoding_core::exec::timeout(
+        Duration::from_millis(100),
+        run_watch_loop(
+            stopped,
+            None,
+            models,
+            wellknown,
+            f.feed.clone(),
+            connections,
+            notify,
+            updates,
+            true,
+            || async { panic!("stopped watcher must not reload") },
+        ),
+    )
+    .await
+    .expect("already stopped watcher should exit");
+}
+
+#[compio::test]
+async fn failed_watch_reload_backs_off_and_stop_interrupts_delay() {
+    let f = fixture("{}", "{}");
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
+    let notified = notify.clone();
+    let connections = f
+        .feed
+        .subscribe_types(
+            ycoding_core::event_feed::Scope::Global,
+            &["integration.connection.updated"],
+            move || notified.wake(),
+        )
+        .unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let (_models, models) = watch::channel(0);
+    let (_wellknown, wellknown) = watch::channel(0);
+    let (sender, updates) = async_channel::unbounded();
+    let (reloads, observed) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(run_watch_loop(
+        stopped,
+        None,
+        models,
+        wellknown,
+        f.feed.clone(),
+        connections,
+        notify,
+        updates,
+        true,
+        move || {
+            let reloads = reloads.clone();
+            async move {
+                reloads.send(()).await.unwrap();
+                false
+            }
+        },
+    ));
+    sender.send(()).await.unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(2), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    sender.send(()).await.unwrap();
+    assert!(
+        ycoding_core::exec::timeout(Duration::from_millis(200), observed.recv())
+            .await
+            .is_err()
+    );
+    let _ = stop.send_replace(true);
+    ycoding_core::exec::timeout(Duration::from_millis(500), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
 // The analytics engine is a process-wide singleton; tests that start it take turns.
 static ANALYTICS_ENGINE: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 

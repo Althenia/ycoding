@@ -973,7 +973,7 @@ fn registration(
         draft.oauth(integration::OAuthImplementation {
             integration:integration_id.clone(),
             method:ycoding_schema::integration::OAuthMethod { id:ycoding_schema::integration_id::IntegrationMethodId::new(integration_id.clone()).expect("MCP integration ID"),label:name.clone().into(),prompts:None,remote:None },
-            authorize:Arc::new(move |_| { let name=name.clone(); let config=config.clone(); Box::pin(async move {
+            authorize:Arc::new(move |_,_| { let name=name.clone(); let config=config.clone(); Box::pin(async move {
                 let attempt=super::oauth::authorize(&name,&config).await.map_err(|_|crate::resources::credential::Error::Rejected)?;
                 Ok(integration::Authorization::automatic(attempt.url().into(),format!("Authorize {name} in your browser. This window will close automatically."),Box::pin(async move {attempt.finish().await.map_err(|_|crate::resources::credential::Error::Rejected)}),None,None))
             }) }), refresh:None,label:None,

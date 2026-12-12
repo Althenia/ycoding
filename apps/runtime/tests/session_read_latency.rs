@@ -197,6 +197,7 @@ async fn invoke_remote<Q: Message, R: Message + Name + Default>(
 
 #[compio::test]
 async fn a_burst_beyond_the_pending_request_budget_queues_instead_of_failing() {
+    let _shared = GLOBAL_POOL.read().await;
     timeout(Duration::from_secs(60), async {
         let fixture = remote_derived_support::Fixture::new().await;
         let server = start(
@@ -240,6 +241,7 @@ async fn a_burst_beyond_the_pending_request_budget_queues_instead_of_failing() {
 
 #[compio::test]
 async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_and_keep_identity() {
+    let _shared = GLOBAL_POOL.read().await;
     timeout(Duration::from_secs(60), async {
         let fixture = remote_derived_support::Fixture::new().await;
         let alpha = fixture.root.clone();
@@ -386,6 +388,7 @@ async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_a
 
 #[compio::test]
 async fn local_and_remote_report_authoritative_running_promptly_over_index_and_status_reads() {
+    let _shared = GLOBAL_POOL.read().await;
     timeout(Duration::from_secs(60), async {
         let fixture = remote_derived_support::Fixture::new().await;
         let environment = fixture.environment(true);
@@ -558,6 +561,7 @@ async fn local_and_remote_report_authoritative_running_promptly_over_index_and_s
 #[compio::test]
 async fn local_client_reconnect_recovery_reestablishes_session_snapshot_and_index_without_stale_running()
  {
+    let _shared = GLOBAL_POOL.read().await;
     timeout(Duration::from_secs(60), async {
         let fixture = remote_derived_support::Fixture::new().await;
         let session_id = fixture.root.clone();
@@ -1021,6 +1025,7 @@ async fn storage_bounded_growth_snapshot_retention_and_page_reuse() {
 
 #[compio::test]
 async fn session_snapshot_stays_prompt_while_retention_deletes_a_large_family() {
+    let _shared = GLOBAL_POOL.read().await;
     use std::time::Instant;
     use ycoding_core::ycoding_store::{
         Metadata, Options, Store, backup, native,
@@ -1084,6 +1089,10 @@ async fn session_snapshot_stays_prompt_while_retention_deletes_a_large_family() 
         let row = session(id, parent, updated);
         let id = id.to_owned();
         let pad = "x".repeat(8 * 1024);
+        let data = parse_json(&format!(
+            r#"{{"time":{{"created":{updated}}},"agent":"build","model":{{"id":"m1","providerID":"p1"}},"content":[],"metadata":{{"pad":"{pad}"}}}}"#
+        ))
+        .unwrap();
         client
             .submit(move |tx| {
                 tx.put::<SessionTable>(&row)?;
@@ -1095,7 +1104,7 @@ async fn session_snapshot_stays_prompt_while_retention_deletes_a_large_family() 
                         seq,
                         time_created: updated,
                         time_updated: updated,
-                        data: parse_json(&format!(r#"{{"pad":"{pad}"}}"#)).unwrap(),
+                        data: data.clone(),
                     })?;
                 }
                 Ok(())
@@ -1156,6 +1165,20 @@ async fn session_snapshot_stays_prompt_while_retention_deletes_a_large_family() 
     }
     transcript(&client, "ses_kept", None, NOW, 4 * MESSAGES);
 
+    let sessions = ycoding_core::session::store::Service::new(client.clone());
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    let kept = ycoding_core::ycoding_schema::session::Id::new("ses_kept").unwrap();
+    assert_eq!(sessions.get_async(&kept).await.unwrap().unwrap().id, kept);
+    let mut reduced = sessions.snapshot(&kept, 100, None, &activity).unwrap();
+    assert_eq!(reduced.messages.len(), 100);
+    let watermark = reduced.watermark;
+    reduced.retain_newest(25);
+    let expected = sessions.snapshot(&kept, 25, None, &activity).unwrap();
+    assert_eq!(reduced.messages.len(), 25);
+    assert_eq!(reduced.messages, expected.messages);
+    assert_eq!(reduced.before, expected.before);
+    assert_eq!(reduced.watermark, watermark);
+
     let done = Arc::new(AtomicBool::new(false));
     let reader = {
         let client = client.clone();
@@ -1207,6 +1230,7 @@ async fn session_snapshot_stays_prompt_while_retention_deletes_a_large_family() 
 #[compio::test]
 #[ignore = "cqrs performance and storage benchmark"]
 async fn cqrs_read_event_and_storage_benchmark() {
+    let _shared = GLOBAL_POOL.read().await;
     use std::time::Instant;
     use ycoding_core::session::list::{Order, Query};
 
@@ -2239,6 +2263,7 @@ fn page_len(value: &JsonValue) -> usize {
 #[compio::test]
 #[ignore = "runtime wire benchmark: session.list, navigation and reconnect at 250, 1000, 10000 and 100000 sessions"]
 async fn runtime_wire_scale_benchmark() {
+    let _shared = GLOBAL_POOL.read().await;
     use std::time::Instant;
 
     let tiers = scale_tiers();
@@ -2626,7 +2651,7 @@ async fn core_pool_saturation_and_deferred_wake_benchmark() {
     .unwrap();
 }
 
-static GLOBAL_POOL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
+static GLOBAL_POOL: maitake_sync::RwLock<()> = maitake_sync::RwLock::new(());
 
 struct GlobalPoolGuard(Arc<ycoding_core::exec::CorePool>);
 
@@ -2650,7 +2675,7 @@ async fn reads_stay_prompt_with_blocked_cores(
     blocked: impl FnOnce(usize, usize) -> Vec<usize>,
     sessions: impl FnOnce(&remote_derived_support::Fixture) -> Vec<String>,
 ) {
-    let _serial = GLOBAL_POOL.lock().await;
+    let _serial = GLOBAL_POOL.write().await;
     timeout(Duration::from_secs(60), async {
         let guard = GlobalPoolGuard::install(cores);
         let pool = Arc::clone(&guard.0);
@@ -2780,7 +2805,7 @@ async fn simultaneous_reads_across_distinct_sessions_stay_prompt_while_a_core_is
 
 #[compio::test]
 async fn off_session_reads_settle_with_an_error_when_the_core_pool_has_stopped() {
-    let _serial = GLOBAL_POOL.lock().await;
+    let _serial = GLOBAL_POOL.write().await;
     timeout(Duration::from_secs(60), async {
         let guard = GlobalPoolGuard::install(2);
         let fixture = remote_derived_support::Fixture::new().await;

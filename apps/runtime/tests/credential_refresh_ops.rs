@@ -106,7 +106,7 @@ impl Fixture {
                         prompts: None,
                         remote: None,
                     },
-                    authorize: Arc::new(|_| {
+                    authorize: Arc::new(|_, _| {
                         Box::pin(async {
                             Ok(Authorization::code(
                                 "http://example.invalid/authorize".into(),

@@ -110,6 +110,8 @@ pub enum ClientError {
     Authentication,
     #[error("Could not reach the backend. Check that it is running.")]
     Unavailable,
+    #[error("The backend is temporarily unable to complete this read.")]
+    ReadUnavailable,
     #[error("Could not reach the backend: {0}. Check that it is running.")]
     Refused(&'static str),
     #[error("The backend returned HTTP {0}.")]
@@ -118,6 +120,8 @@ pub enum ClientError {
     Transport(&'static str),
     #[error("The backend event stream was interrupted.")]
     StreamInterrupted,
+    #[error("The backend refused the index event subscription.")]
+    IndexRefused,
     #[error(
         "The local managed backend did not become ready. Check the local configuration and data store before retrying in Settings."
     )]
@@ -142,6 +146,7 @@ pub enum ClientEvent {
     Resync,
     IndexResync,
     SessionResync(String),
+    SessionEnded(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -181,6 +186,10 @@ pub trait Client: Send + Sync {
     ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>>;
 
     fn set_live_sessions(&self, _sessions: Vec<String>) {}
+
+    fn session_coverage(&self, _id: &str) -> Option<u64> {
+        Some(0)
+    }
 
     fn close(&self) -> ClientFuture<'_, Result<(), ClientError>>;
 }
@@ -601,7 +610,14 @@ struct NativeClient {
     client: SharedClient,
     lifetime: Cancellation,
     desired_sessions: watch::Sender<BTreeSet<String>>,
+    coverage: std::sync::Mutex<SessionCoverage>,
     events: Mutex<Events>,
+}
+
+#[derive(Default)]
+struct SessionCoverage {
+    serial: u64,
+    sessions: BTreeMap<String, Option<u64>>,
 }
 
 impl NativeClient {
@@ -611,8 +627,28 @@ impl NativeClient {
             client,
             lifetime,
             desired_sessions,
+            coverage: std::sync::Mutex::default(),
             events: Mutex::new(Events::New),
         }
+    }
+
+    fn mark_coverage(&self, id: &str, covered: bool) -> bool {
+        let mut coverage = self
+            .coverage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(current) = coverage.sessions.get(id) else {
+            return false;
+        };
+        if current.is_some() == covered {
+            return false;
+        }
+        coverage.serial = coverage.serial.wrapping_add(1);
+        let serial = coverage.serial;
+        coverage
+            .sessions
+            .insert(id.to_owned(), covered.then_some(serial));
+        true
     }
 
     async fn read_event(&self) -> Result<Option<ClientEvent>, ClientError> {
@@ -770,6 +806,13 @@ impl NativeClient {
                                         })));
                                     }
                                     Ok(None) => break ActiveOutcome::End(Ok(None)),
+                                    Err(ClientError::StreamInterrupted) => {
+                                        *index = IndexState::Backoff {
+                                            until: Instant::now()
+                                                + resubscribe_backoff(next_attempt),
+                                            attempt: next_attempt,
+                                        };
+                                    }
                                     Err(error) => break ActiveOutcome::End(Err(error)),
                                 }
                             } else {
@@ -802,8 +845,17 @@ impl NativeClient {
                                     })));
                                 }
                                 Ok(None) => break ActiveOutcome::End(Ok(None)),
+                                Err(ClientError::StreamInterrupted) => {
+                                    *index = IndexState::Backoff {
+                                        until: Instant::now() + resubscribe_backoff(attempt),
+                                        attempt: attempt.saturating_add(1),
+                                    };
+                                }
                                 Err(error) => break ActiveOutcome::End(Err(error)),
                             }
+                        }
+                        Ready::Index(IndexPoll::Item(Err(error))) if error.track_terminal() => {
+                            break ActiveOutcome::End(Err(ClientError::IndexRefused));
                         }
                         Ready::Index(IndexPoll::Item(_)) => {
                             break ActiveOutcome::End(Err(ClientError::Unavailable));
@@ -829,12 +881,17 @@ impl NativeClient {
                         Ready::Session(session_id, SessionPoll::Item(item))
                             if is_track_terminal(&item) =>
                         {
+                            self.mark_coverage(&session_id, false);
                             sessions.remove(&session_id);
-                            stopped.insert(session_id);
+                            stopped.insert(session_id.clone());
+                            break ActiveOutcome::Event(Ok(Some(ClientEvent::SessionEnded(
+                                session_id,
+                            ))));
                         }
                         Ready::Session(session_id, SessionPoll::Item(item))
                             if is_track_resync(&item) =>
                         {
+                            self.mark_coverage(&session_id, false);
                             let consecutive = match sessions.remove(&session_id) {
                                 Some(SessionState::Live {
                                     consecutive_resyncs,
@@ -848,6 +905,7 @@ impl NativeClient {
                                 if consecutive == 0 {
                                     match self.client.subscribe_session(session_id.clone()).await {
                                         Ok(stream) => {
+                                            self.mark_coverage(&session_id, true);
                                             sessions.insert(
                                                 session_id.clone(),
                                                 SessionState::Live {
@@ -859,10 +917,11 @@ impl NativeClient {
                                                 ClientEvent::SessionResync(session_id),
                                             )));
                                         }
-                                        Err(error @ SharedError::ResyncRequired(_))
-                                            if error.track_terminal() =>
-                                        {
-                                            stopped.insert(session_id);
+                                        Err(error) if error.track_terminal() => {
+                                            stopped.insert(session_id.clone());
+                                            break ActiveOutcome::Event(Ok(Some(
+                                                ClientEvent::SessionEnded(session_id),
+                                            )));
                                         }
                                         Err(error) if session_subscribe_retryable(&error) => {
                                             sessions.insert(
@@ -873,9 +932,6 @@ impl NativeClient {
                                                     attempt: next_attempt,
                                                 },
                                             );
-                                            break ActiveOutcome::Event(Ok(Some(
-                                                ClientEvent::SessionResync(session_id),
-                                            )));
                                         }
                                         Err(_) => {
                                             break ActiveOutcome::End(Err(
@@ -903,6 +959,7 @@ impl NativeClient {
                             if desired.borrow().contains(&session_id) {
                                 match self.client.subscribe_session(session_id.clone()).await {
                                     Ok(stream) => {
+                                        self.mark_coverage(&session_id, true);
                                         sessions.insert(
                                             session_id.clone(),
                                             SessionState::Live {
@@ -914,10 +971,11 @@ impl NativeClient {
                                             ClientEvent::SessionResync(session_id),
                                         )));
                                     }
-                                    Err(error @ SharedError::ResyncRequired(_))
-                                        if error.track_terminal() =>
-                                    {
-                                        stopped.insert(session_id);
+                                    Err(error) if error.track_terminal() => {
+                                        stopped.insert(session_id.clone());
+                                        break ActiveOutcome::Event(Ok(Some(
+                                            ClientEvent::SessionEnded(session_id),
+                                        )));
                                     }
                                     Err(error) if session_subscribe_retryable(&error) => {
                                         let next_attempt = attempt.saturating_add(1);
@@ -947,6 +1005,11 @@ impl NativeClient {
         match outcome {
             ActiveOutcome::Event(result) => result,
             ActiveOutcome::End(result) => {
+                self.coverage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .sessions
+                    .clear();
                 *events = Events::Ended;
                 result
             }
@@ -957,7 +1020,11 @@ impl NativeClient {
         &self,
         failure: ClientError,
     ) -> Result<Option<(Subscription, ClientEvent)>, ClientError> {
-        let mut stream = self.client.subscribe_index().await.map_err(|_| failure)?;
+        let mut stream = self
+            .client
+            .subscribe_index()
+            .await
+            .map_err(|error| index_error(&error, failure))?;
         if self.client.supports_tracks() {
             return Ok(Some((
                 stream,
@@ -967,7 +1034,11 @@ impl NativeClient {
                 },
             )));
         }
-        let Some(first) = stream.next().await.map_err(|_| failure)? else {
+        let Some(first) = stream
+            .next()
+            .await
+            .map_err(|error| index_error(&error, failure))?
+        else {
             return Ok(None);
         };
         Ok(Some((stream, connected(&first)?)))
@@ -983,11 +1054,19 @@ impl NativeClient {
         sessions.retain(|id, _| wanted.contains(id));
         stopped.retain(|id| wanted.contains(id));
         for id in wanted {
+            if matches!(sessions.get(id), Some(SessionState::Live { .. }))
+                && self.mark_coverage(id, true)
+            {
+                pending.push_back(ClientEvent::SessionResync(id.clone()));
+            }
             if sessions.contains_key(id) || stopped.contains(id) {
                 continue;
             }
             match self.client.subscribe_session(id.clone()).await {
                 Ok(stream) => {
+                    if self.mark_coverage(id, true) {
+                        pending.push_back(ClientEvent::SessionResync(id.clone()));
+                    }
                     sessions.insert(
                         id.clone(),
                         SessionState::Live {
@@ -996,8 +1075,9 @@ impl NativeClient {
                         },
                     );
                 }
-                Err(error @ SharedError::ResyncRequired(_)) if error.track_terminal() => {
+                Err(error) if error.track_terminal() => {
                     stopped.insert(id.clone());
+                    pending.push_back(ClientEvent::SessionEnded(id.clone()));
                 }
                 Err(error) if session_subscribe_retryable(&error) => {
                     sessions.insert(
@@ -1007,12 +1087,26 @@ impl NativeClient {
                             attempt: 1,
                         },
                     );
-                    pending.push_back(ClientEvent::SessionResync(id.clone()));
                 }
                 Err(_) => return Err(ClientError::Unavailable),
             }
         }
         Ok(())
+    }
+}
+
+fn index_error(error: &SharedError, fallback: ClientError) -> ClientError {
+    if error.track_terminal() {
+        ClientError::IndexRefused
+    } else if session_subscribe_retryable(error) {
+        ClientError::StreamInterrupted
+    } else if matches!(
+        error,
+        SharedError::Unsent | SharedError::StreamInterrupted | SharedError::Unknown
+    ) {
+        ClientError::Unavailable
+    } else {
+        fallback
     }
 }
 
@@ -1048,7 +1142,7 @@ fn session_subscribe_retryable(error: &SharedError) -> bool {
 fn is_track_terminal(result: &Result<Option<Domain>, SharedError>) -> bool {
     match result {
         Ok(None) => true,
-        Err(error @ SharedError::ResyncRequired(_)) => error.track_terminal(),
+        Err(error) => error.track_terminal(),
         _ => false,
     }
 }
@@ -1231,6 +1325,16 @@ impl Client for NativeClient {
 
     fn set_live_sessions(&self, sessions: Vec<String>) {
         let desired: BTreeSet<String> = sessions.into_iter().filter(|id| !id.is_empty()).collect();
+        {
+            let mut coverage = self
+                .coverage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            coverage.sessions.retain(|id, _| desired.contains(id));
+            for id in &desired {
+                coverage.sessions.entry(id.clone()).or_insert(None);
+            }
+        }
         let _ = self.desired_sessions.send_if_modified(|current| {
             if *current == desired {
                 false
@@ -1239,6 +1343,19 @@ impl Client for NativeClient {
                 true
             }
         });
+    }
+
+    fn session_coverage(&self, id: &str) -> Option<u64> {
+        if !self.client.supports_tracks() {
+            return Some(0);
+        }
+        self.coverage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .get(id)
+            .copied()
+            .flatten()
     }
 
     fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
@@ -1285,6 +1402,12 @@ fn workspace_outcome(
                 type_name,
                 payload,
             }))
+        }
+        Err(error)
+            if operation.mutation == v5::MutationClass::Read as i32
+                && error.service_unavailable() =>
+        {
+            Err(ClientError::ReadUnavailable)
         }
         Err(_) => Err(ClientError::Protocol),
     }
@@ -1394,6 +1517,31 @@ mod native_events;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_read_reports_backend_unavailability_without_a_protocol_failure() {
+        let descriptor = OPERATIONS
+            .iter()
+            .find(|op| op.diagnostic_name == "session.get")
+            .unwrap();
+        let outcome = |kind: &str| {
+            workspace_outcome(
+                descriptor,
+                Err(SharedError::Server {
+                    type_name: "ycoding.v5.InvalidRequestError".into(),
+                    payload: Domain::Object(vec![(
+                        "kind".encode_utf16().collect(),
+                        Domain::Text(kind.encode_utf16().collect()),
+                    )]),
+                }),
+            )
+        };
+        assert!(matches!(
+            outcome("unavailable"),
+            Err(ClientError::ReadUnavailable)
+        ));
+        assert!(matches!(outcome("invalid"), Err(ClientError::Protocol)));
+    }
+
     #[test]
     fn attachment_response_preserves_bytes_and_checks_metadata() {
         use super::*;
@@ -1840,6 +1988,9 @@ mod tests {
 
     #[test]
     fn only_track_local_subscribe_failures_retry_a_single_session_track() {
+        let overbound = Err(SharedError::ResyncRequired("event exceeds transfer bound"));
+        assert!(is_track_resync(&overbound));
+        assert!(!is_track_terminal(&overbound));
         for retryable in [
             SharedError::ResyncRequired("event buffer is full"),
             SharedError::RequestRejected(ycoding_protocol::connection::ProtocolError::Limit),

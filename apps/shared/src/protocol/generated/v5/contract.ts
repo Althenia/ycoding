@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "830994bb9e2fa866d01122cf55f28c9c131909f8ea02824305e1b48c70d96f30"
+export const CONTRACT_DIGEST = "58d8c6e48377154d652ffeb9613126cd53ea7004494a24a442cce447694ad4e5"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -23311,6 +23311,35 @@ export const messages = {
           utf16Max: 256,
           domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
         },
+      },
+      {
+        tag: 7,
+        name: "prediction",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SessionProjection_prediction",
+      },
+    ],
+  },
+  "ycoding.v5.SessionProjection_prediction": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sourceMessageID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "text",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
       },
     ],
   },
@@ -47392,6 +47421,111 @@ export const messages = {
           integerMax: "9007199254740991",
           domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
         },
+      },
+    ],
+  },
+  "ycoding.v5.session_file_read_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "path",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_file_read_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_file_read_Request_params",
+      },
+    ],
+  },
+  "ycoding.v5.session_file_read_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 12,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          countMax: 4194304,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_file_open_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "path",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_file_open_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_file_open_Request_params",
+      },
+    ],
+  },
+  "ycoding.v5.session_file_open_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "started",
+        type: 8,
+        required: true,
+        repeated: false,
+        target: "",
       },
     ],
   },

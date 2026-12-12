@@ -151,6 +151,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     scrollEndThreshold: 48,
     layout: historyHeader,
     compensate: () => !following(),
+    retainWindow: () => !active() || props.position !== undefined,
     onChange: () => { if (mounted && following() && !jumping && !jumpingTop) pin() },
   })
   const restorePosition = () => {

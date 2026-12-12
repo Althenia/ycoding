@@ -1025,6 +1025,7 @@ impl ConversationProblem {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpstreamRejection {
     pub code: Option<f64>,
+    pub grpc_status_code: Option<i64>,
     pub error_code: Option<String>,
     pub error_type: Option<String>,
     pub message: Option<String>,

@@ -7,7 +7,7 @@ The helper-model judgment service behind the `decision` tool: it sends a bounded
 - `Service::evaluate` and `Service::evaluate_with_tools`: model selection, strict-schema attempts with repair and recovery, bounded read-only workspace inspection tools (`inspect_read`, `inspect_list`, `inspect_search`) for the `Approve for me` reviewer path, timeouts, cancellation, de-duplicated in-flight calls and usage attribution.
 - `judgment.rs`: the request and result types (predicate, choice, graded choice, score, text), byte and text limits, validation of model output.
 - `toon.rs`: the TOON encoding of validated results.
-- `Purpose`: advisory calls handled by the hidden `decision` agent.
+- Advisory calls use `decision`. Answers Auto uses the hidden, tool-less `auto` agent with `agents.auto.model` when set, otherwise the Session's selected model.
 
 Not here: the tool wrapper and its permission (`apps/core/src/tools/builtin/decision.rs`), the Manual and Auto policy (`apps/core/src/tools/policy`, `apps/core/src/process/guardrails`, `apps/core/src/session/autonomy`), and agent prompts (`../agent/agents/*.md`).
 

@@ -23,6 +23,7 @@ use crate::resources::provider_mcp::{Bridge, Proposal};
 #[cfg(unix)]
 type Prompt = Pin<Box<dyn Future<Output = agent_client_protocol::Result<PromptResponse>> + Send>>;
 const REPLAY_ANCHOR: &str = "ycodingReplayAnchor";
+pub(crate) const PROMPT_CONTEXT: &str = "ycodingPromptContext";
 #[cfg(unix)]
 #[derive(Default)]
 struct Permissions {
@@ -200,26 +201,28 @@ impl Protocol for AcpProtocol {
         let JsonValue::Object(fields) = &mut body else {
             return Err(ycoding_ai::Error::invalid("Invalid ACP request body"));
         };
-        if let Some(anchor) = &request.history_anchor_id
-            && let Some(index) = request
+        if let Some(JsonValue::Array(prompt)) = fields.get_mut(&"prompt".into()) {
+            let entries = prompt.iter_mut().filter_map(|value| match value {
+                JsonValue::Object(entry)
+                    if entry.get(&"role".into()) == Some(&JsonValue::String("user".into())) =>
+                {
+                    Some(entry)
+                }
+                _ => None,
+            });
+            for (message, entry) in request
                 .messages
                 .iter()
-                .filter(|message| message.role == llm::Role::User)
-                .position(|message| message.id.as_ref() == Some(anchor))
-            && let Some(JsonValue::Array(prompt)) = fields.get_mut(&"prompt".into())
-            && let Some(entry) = prompt
-                .iter_mut()
-                .filter_map(|value| match value {
-                    JsonValue::Object(entry)
-                        if entry.get(&"role".into()) == Some(&JsonValue::String("user".into())) =>
-                    {
-                        Some(entry)
-                    }
-                    _ => None,
-                })
-                .nth(index)
-        {
-            entry.insert(REPLAY_ANCHOR.into(), JsonValue::Bool(true));
+                .filter(|m| m.role == llm::Role::User)
+                .zip(entries)
+            {
+                if message.context_only {
+                    entry.insert(PROMPT_CONTEXT.into(), JsonValue::Bool(true));
+                }
+                if request.history_anchor_id.is_some() && message.id == request.history_anchor_id {
+                    entry.insert(REPLAY_ANCHOR.into(), JsonValue::Bool(true));
+                }
+            }
         }
         if let Some(JsonValue::Array(lowered_tools)) = fields.get_mut(&"tools".into()) {
             for ((definition, sanitized_input), lowered) in request
@@ -769,7 +772,7 @@ async fn run(
             .await
             .map_err(|_| failed("could not start the MCP relay"))?;
         let relay = bridge.relay();
-        let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
+        let mcp: schema::McpServer = serde_json::from_value(json!({"name":downstream::YCODING_MCP_SERVER_NAME,"command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
         let prepared_connection = match recycled {
             Some(connection) => Some(connection),
             None => match prepared.lock().await.take() {
@@ -999,7 +1002,7 @@ async fn run(
             answered: true,
             response: Ok(response),
             context,
-        }) if response.stop_reason != schema::StopReason::Cancelled => {
+        }) if response.stop_reason == schema::StopReason::EndTurn => {
             // The ACP session stays open for the next user turn; only the settled prompt ends.
             let context = context.or(live.context);
             live.context = context;
@@ -1018,12 +1021,10 @@ async fn run(
         Ok(PromptOutcome::Finished {
             text,
             reasoning,
-            answered: false,
             response: Ok(response),
             context,
+            ..
         }) if response.stop_reason != schema::StopReason::Cancelled => {
-            // Close an answerless session so text-only recovery opens a fresh ACP session
-            // while keeping the already-approved provider process parked for reuse.
             let context = context.or(live.context);
             live.prompt = None;
             if let Ok(provider) = live.close().await {
@@ -1289,12 +1290,15 @@ fn build_session_request(
         .collect::<Vec<_>>()
         .join("\n\n");
     request.meta = Some(
-        json!({"antigravity":{"systemPrompt":{"append":system_prompt}}})
-            .as_object()
-            .ok_or_else(|| {
-                ycoding_ai::Error::output("ACP provider session failed: invalid session metadata")
-            })?
-            .clone(),
+        json!({"antigravity":{
+            "eagerMcpServers": [downstream::YCODING_MCP_SERVER_NAME],
+            "systemPrompt": {"append": system_prompt}
+        }})
+        .as_object()
+        .ok_or_else(|| {
+            ycoding_ai::Error::output("ACP provider session failed: invalid session metadata")
+        })?
+        .clone(),
     );
     Ok(request)
 }
@@ -1424,7 +1428,11 @@ fn resume_state(
     if !tools_match {
         return Ok(Resume::Fresh("the tool catalog changed"));
     }
-    if !matches || new_system_updates || previous.deferred_context {
+    if !matches
+        || new_system_updates
+        || previous.deferred_context
+        || !awaits_reply(history, current_user_inputs)
+    {
         return Ok(Resume::Fresh("the conversation changed"));
     }
     let mut index = before;
@@ -1578,24 +1586,27 @@ fn decode_ai_sdk_tool_output(output: &Value) -> Option<downstream::ToolResultPay
     downstream::ToolResultPayload::from_ai_sdk_output(output)
 }
 
-fn awaits_reply(history: &[Value], current_user_inputs: &[usize]) -> bool {
-    let Some(last) = history.last() else {
-        return false;
-    };
-    if current_user_inputs.is_empty() {
-        return false;
-    }
-    match last["role"].as_str() {
-        Some("user" | "tool") => true,
-        Some("assistant") => {
-            let users = history
-                .iter()
-                .filter(|message| message["role"] == "user")
-                .count();
-            users > 0 && current_user_inputs.contains(&(users - 1)) && !answered(last)
+pub(crate) fn awaits_reply(history: &[Value], current_user_inputs: &[usize]) -> bool {
+    let mut user_index = 0;
+    let mut newest = None;
+    let mut last = None;
+    for message in history {
+        if message["role"] == "user" {
+            let selected = current_user_inputs.contains(&user_index);
+            user_index += 1;
+            if message[PROMPT_CONTEXT] == true && !selected {
+                continue;
+            }
+            newest = Some(selected);
         }
-        _ => false,
+        last = Some(message);
     }
+    newest == Some(true)
+        && last.is_some_and(|last| match last["role"].as_str() {
+            Some("user" | "tool") => true,
+            Some("assistant") => !answered(last),
+            _ => false,
+        })
 }
 
 fn answered(assistant: &Value) -> bool {
@@ -1633,6 +1644,7 @@ pub(crate) fn current_user_prompt(
             if message[REPLAY_ANCHOR] == true {
                 let mut entry = message.as_object()?.clone();
                 entry.remove(REPLAY_ANCHOR);
+                entry.remove(PROMPT_CONTEXT);
                 anchor = Some((previous.len(), serde_json::to_string(&entry).ok()?));
                 continue;
             }
@@ -1656,7 +1668,13 @@ pub(crate) fn current_user_prompt(
     }
     let mut retained = Vec::new();
     for message in previous.iter().rev() {
-        let encoded = serde_json::to_string(message).ok()?;
+        let encoded = if message[PROMPT_CONTEXT].is_boolean() {
+            let mut entry = message.as_object()?.clone();
+            entry.remove(PROMPT_CONTEXT);
+            serde_json::to_string(&entry).ok()?
+        } else {
+            serde_json::to_string(message).ok()?
+        };
         let size = encoded.len() + usize::from(anchor.is_some() || !retained.is_empty());
         if size > available {
             break;
@@ -1990,13 +2008,26 @@ impl ProviderTools {
 }
 
 #[cfg(unix)]
-const NOT_FOUND_NOTICE: &str = "⚠ NOT_FOUND (code 404):";
+const PROMPT_REJECTION_NOTICES: [(&str, u16, &str); 2] = [
+    (
+        "⚠ INVALID_ARGUMENT (code 400):",
+        400,
+        "ACP provider rejected the request as invalid (400)",
+    ),
+    (
+        "⚠ NOT_FOUND (code 404):",
+        404,
+        "ACP provider could not find the requested resource (404)",
+    ),
+];
 
 #[cfg(unix)]
-fn not_found() -> ycoding_ai::Error {
-    let mut failure =
-        ycoding_ai::Error::invalid("ACP provider could not find the requested resource (404)");
-    failure.status = Some(404);
+const VERIFICATION_NOTICE: &str = "⚠ Verification Required";
+
+#[cfg(unix)]
+fn prompt_rejected(status: u16, message: &str) -> ycoding_ai::Error {
+    let mut failure = ycoding_ai::Error::invalid(message);
+    failure.status = Some(status);
     failure
 }
 
@@ -2427,8 +2458,11 @@ async fn handle_session_update(
                     } else {
                         notice.push_str(&chunk.text);
                         let text = notice.trim_start().replace('\u{fe0f}', "");
-                        if !NOT_FOUND_NOTICE.starts_with(&text)
-                            && !text.starts_with(NOT_FOUND_NOTICE)
+                        if !VERIFICATION_NOTICE.starts_with(&text)
+                            && text.trim_end() != VERIFICATION_NOTICE
+                            && !PROMPT_REJECTION_NOTICES.iter().any(|(prefix, _, _)| {
+                                prefix.starts_with(&text) || text.starts_with(prefix)
+                            })
                         {
                             state.notice = None;
                         }
@@ -2649,14 +2683,25 @@ async fn finish_pump_response(
     }
     let response = response.and_then(|response| {
         if response.stop_reason == schema::StopReason::EndTurn
-            && state.notice.as_deref().is_some_and(|notice| {
-                let notice = notice.trim().replace('\u{fe0f}', "");
-                notice.strip_prefix(NOT_FOUND_NOTICE).is_some_and(|detail| {
-                    !detail.trim().is_empty() && !detail.contains(['\r', '\n'])
-                })
-            })
+            && let Some(notice) = state.notice.as_deref()
         {
-            return Err(not_found());
+            let notice = notice.trim().replace('\u{fe0f}', "");
+            if notice == VERIFICATION_NOTICE {
+                let mut error = ycoding_ai::Error::new(
+                    ycoding_ai::provider_error::Reason::Authentication,
+                    "ACP provider requires account verification. Complete it in the provider's official sign-in flow.",
+                );
+                error.code = Some("account_verification_required".into());
+                error.should_retry = Some(false);
+                return Err(error);
+            }
+            for (prefix, status, message) in PROMPT_REJECTION_NOTICES {
+                if notice.strip_prefix(prefix).is_some_and(|detail| {
+                    !detail.trim().is_empty() && !detail.contains(['\r', '\n'])
+                }) {
+                    return Err(prompt_rejected(status, message));
+                }
+            }
         }
         if response.stop_reason != schema::StopReason::Cancelled && permissions.has_pending() {
             return Err(failed(
@@ -2718,7 +2763,10 @@ fn classify_prompt_error(error: agent_client_protocol::Error) -> ycoding_ai::Err
         || status == Some(404)
         || error.message.starts_with("NOT_FOUND (code 404):")
     {
-        return not_found();
+        return prompt_rejected(
+            404,
+            "ACP provider could not find the requested resource (404)",
+        );
     }
     let mut code = error
         .data

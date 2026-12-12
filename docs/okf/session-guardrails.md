@@ -34,7 +34,7 @@ YCoding guardrail classification is deterministic and driven solely by `guardrai
 
 ## Guardrails Auto and Approve for me
 
-Guardrails Auto approves every guardrail `ask` review (default dangerous rules, custom rules, and invalid configuration) deterministically regardless of whether defer is enabled, while `deny` rules block in every mode and shell and subagent capacity caps remain enforced.[^guardrail-ops][^spec-v2] In Approve for me mode, the hidden `decision` reviewer model evaluates default dangerous and custom `ask` reviews using task context and bounded read-only workspace inspection tools, approving once only when confident (`>= 0.8`) and escalating fail-closed to the user on risk or uncertainty.[^spec-v2]
+Guardrails Auto approves every guardrail `ask` review (default dangerous rules, custom rules, and invalid configuration) deterministically regardless of whether defer is enabled, while `deny` rules block in every mode and shell and subagent capacity caps remain enforced.[^guardrail-ops][^spec-v2] In Approve for me mode, the hidden `decision` reviewer model evaluates default dangerous and custom `ask` reviews using task context and bounded read-only workspace inspection tools, approving once only when confident (`>= 0.6`) and escalating fail-closed to the user on risk or uncertainty.[^spec-v2]
 
 ## Mediation at the Tool Boundary
 

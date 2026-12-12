@@ -29,7 +29,7 @@ use ycoding_ai::{
         StreamParser, Transport,
     },
 };
-use ycoding_schema::{DomainEncode, JsonValue, model};
+use ycoding_schema::{DomainEncode, JsonValue, ObjectEncoder, model};
 
 pub(crate) const PACKAGE: &str = "@ycoding-ai/ai/providers/claude-agent";
 
@@ -622,6 +622,11 @@ impl AgentAttempt {
                         .current_user_inputs
                         .iter()
                         .any(|index| *index >= first_new_user);
+                    let new_prompt = || {
+                        crate::resources::acp::awaits_reply(&history, &input.current_user_inputs)
+                            .then(|| user_prompt(tail))
+                            .flatten()
+                    };
                     if previous.fingerprint == fingerprint {
                         let mut native = previous.native;
                         if self.credentials.current_account(&selected).is_err() {
@@ -656,7 +661,7 @@ impl AgentAttempt {
                                     }
                                 }
                             }
-                        } else if let Some(prompt) = user_prompt(tail) {
+                        } else if let Some(prompt) = new_prompt() {
                             native.begin(prompt).await?;
                             Some(native)
                         } else {
@@ -685,7 +690,7 @@ impl AgentAttempt {
                                 &fingerprint["request"],
                             );
                         if can_dynamic_update
-                            && let Some(prompt) = user_prompt(tail)
+                            && let Some(prompt) = new_prompt()
                             && let Ok((name_map, tools, definitions)) =
                                 build_bridged_tools(&envelope)
                             && !definitions.is_empty()
@@ -1483,10 +1488,15 @@ impl Protocol for AgentProtocol {
                 }
             }
             match message.role {
-                llm::Role::User => history.push(object(&[
-                    ("role", "user".encode()),
-                    ("text", content.encode()),
-                ])),
+                llm::Role::User => {
+                    let mut entry = ObjectEncoder::new()
+                        .field("role", &"user".encode())
+                        .field("text", &content.encode());
+                    if message.context_only {
+                        entry = entry.field(crate::resources::acp::PROMPT_CONTEXT, &true);
+                    }
+                    history.push(entry.finish());
+                }
                 llm::Role::Assistant => history.push(object(&[
                     ("role", "assistant".encode()),
                     ("text", content.encode()),

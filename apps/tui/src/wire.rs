@@ -67,11 +67,73 @@ pub(crate) async fn read(
     let result =
         compio::time::timeout(READ_TIMEOUT, client.call(operation, scope, encode(request)))
             .await
-            .map_err(|_| io::Error::other(format!("{operation} timed out")))?
-            .map_err(|error| io::Error::other(format!("{operation} failed: {error}")))?;
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{operation} timed out")))?
+            .map_err(|error| read_error(operation, error))?;
     decode(result)
+}
+
+fn read_error(operation: &str, error: ycoding_client::Error) -> io::Error {
+    use ycoding_client::Error;
+    use ycoding_protocol::connection::ProtocolError;
+
+    let kind = match &error {
+        _ if error.service_unavailable() => io::ErrorKind::WouldBlock,
+        Error::Transport(_)
+        | Error::StreamInterrupted
+        | Error::Unsent
+        | Error::Unknown
+        | Error::Protocol(ProtocolError::Closed | ProtocolError::Epoch)
+        | Error::RequestRejected(ProtocolError::Closed | ProtocolError::Epoch) => {
+            io::ErrorKind::ConnectionAborted
+        }
+        Error::Server { type_name, .. } if type_name == "ycoding.v5.SessionNotFoundError" => {
+            io::ErrorKind::NotFound
+        }
+        Error::Server { type_name, .. } if type_name == "ycoding.v5.UnauthorizedError" => {
+            io::ErrorKind::PermissionDenied
+        }
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, format!("{operation} failed: {error}"))
 }
 
 pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str().filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn session_read_distinguishes_unavailability_from_invalid_input_and_absence() {
+        let error = |name: &str, kind| {
+            read_error(
+                "session.get",
+                ycoding_client::Error::Server {
+                    type_name: format!("ycoding.v5.{name}"),
+                    payload: encode(json!({"kind":kind,"message":"runtime not ready"})),
+                },
+            )
+        };
+        let unavailable = error("InvalidRequestError", "unavailable");
+        assert_eq!(unavailable.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            unavailable.to_string(),
+            "session.get failed: runtime not ready"
+        );
+        assert_eq!(
+            error("ServiceUnavailableError", "").kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            error("InvalidRequestError", "invalid").kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(
+            error("SessionNotFoundError", "").kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }

@@ -1254,6 +1254,9 @@ pub(crate) fn landing_frame(
         model: model
             .as_ref()
             .and_then(|model| chrome::model_label(model, &app.models, &app.providers)),
+        model_speed_ink: model
+            .as_ref()
+            .and_then(|model| chrome::model_speed_ink(model, &app.models)),
         variant: model.as_ref().and_then(|model| field(model, "variant")),
         pending: Vec::new(),
         leader: app
@@ -2818,6 +2821,7 @@ pub(crate) fn session_identity<'a>(
         }),
         profile: field(model, "profile"),
         model: chrome::model_label(model, &app.models, &app.providers),
+        model_speed_ink: chrome::model_speed_ink(model, &app.models),
         variant: field(model, "variant"),
         pending: pending_agent(app).into_iter().collect(),
         leader: app

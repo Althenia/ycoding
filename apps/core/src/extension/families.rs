@@ -3,7 +3,7 @@ use crate::{
     process::guardrails::Reservation,
     resources::{
         agent,
-        auth::integration::{Authorization, OAuthImplementation, Registration},
+        auth::integration::{Authorization, OAuthImplementation, Profile, Registration},
         catalog, command,
         mcp::client::{Content, ToolResult},
         reference, skill,
@@ -944,8 +944,8 @@ pub(super) fn replace_integration_draft(
 }
 fn authorizer(
     flow: Flow,
-) -> Arc<dyn Fn(integration::Inputs) -> AuthFuture<Authorization> + Send + Sync> {
-    Arc::new(move |inputs| -> AuthFuture<Authorization> {
+) -> Arc<dyn Fn(integration::Inputs, Profile) -> AuthFuture<Authorization> + Send + Sync> {
+    Arc::new(move |inputs, _| -> AuthFuture<Authorization> {
         let flow = flow.clone();
         Box::pin(async move { flow.authorize(inputs).await })
     })

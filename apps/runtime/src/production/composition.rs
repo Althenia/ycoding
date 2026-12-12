@@ -697,7 +697,21 @@ fn maintain_presentations(
                 tracing::error!("Usage standard recipes unavailable ({error})");
             }
             if let Err(error) = handle.prepare_presentations() {
-                tracing::error!("Usage presentation worker unavailable ({error})");
+                if matches!(
+                    error,
+                    ycoding_core::ycoding_store::analytics::Error::Store(
+                        ycoding_core::ycoding_store::Error::Domain {
+                            kind: "Usage.PreparedUnavailable",
+                            ..
+                        }
+                    )
+                ) {
+                    tracing::debug!(
+                        "Usage presentation refresh deferred: prepared data unavailable"
+                    );
+                } else {
+                    tracing::error!("Usage presentation worker unavailable ({error})");
+                }
             }
         });
     }

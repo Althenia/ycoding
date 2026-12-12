@@ -64,6 +64,7 @@ pub enum Event {
     Resync,
     IndexResync,
     SessionResync(String),
+    SessionEnded(String),
 }
 
 pub enum Notice {
@@ -539,6 +540,8 @@ where
                 Ok(Some(ClientEvent::SessionResync(session_id))) => {
                     Event::SessionResync(session_id)
                 }
+                Ok(Some(ClientEvent::SessionEnded(session_id))) => Event::SessionEnded(session_id),
+                Err(error @ ClientError::IndexRefused) => return End::Failure(error.into()),
                 Err(error) if error != ClientError::Cancelled => {
                     return End::Interrupted(error.into());
                 }

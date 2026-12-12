@@ -203,6 +203,12 @@ pub struct FsPathParams {
     pub follow_symlinks: Option<bool>,
     pub sandbox: Option<PValue>,
 }
+#[derive(Clone, Debug)]
+pub struct FsGetMetadataBatchParams {
+    pub paths: Vec<String>,
+    pub follow_symlinks: Option<bool>,
+    pub sandbox: Option<PValue>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsMetadata {
     pub is_directory: bool,
@@ -231,6 +237,7 @@ pub struct EnvironmentCapabilities {
     pub credential_masking: Option<bool>,
     pub credential_masking_custom_providers: Option<bool>,
     pub capability_discovery_sandbox: Option<bool>,
+    pub fs_metadata_batch: Option<bool>,
     pub capability_discovery_v2: Option<bool>,
     pub environment_config_read: Option<bool>,
     pub http_header_env_vars: Option<bool>,
@@ -270,6 +277,7 @@ impl EnvironmentInfo {
                 "capabilityDiscoverySandbox",
                 self.capabilities.capability_discovery_sandbox,
             ),
+            ("fsMetadataBatch", self.capabilities.fs_metadata_batch),
             (
                 "capabilityDiscoveryV2",
                 self.capabilities.capability_discovery_v2,
@@ -3430,6 +3438,36 @@ impl Executor {
         run_with_grant(opened.grant, Self::path_metadata(&resolved)).await
     }
 
+    pub async fn get_metadata_batch(
+        &self,
+        params: FsGetMetadataBatchParams,
+        ctx: &HandlerContext,
+    ) -> Result<Vec<Result<FsMetadata, ExecutorError>>, ExecutorError> {
+        self.check_not_closed()?;
+        if params.paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::with_capacity(params.paths.len());
+        for path in params.paths {
+            self.check_not_closed()?;
+            if ctx.signal.is_cancelled() {
+                return Err(ExecutorError::new(-32603, "cancelled"));
+            }
+            let item = self
+                .get_metadata(
+                    FsPathParams {
+                        path,
+                        follow_symlinks: params.follow_symlinks,
+                        sandbox: params.sandbox.clone(),
+                    },
+                    ctx,
+                )
+                .await;
+            results.push(item);
+        }
+        Ok(results)
+    }
+
     pub async fn read_directory(
         &self,
         params: FsPathParams,
@@ -3769,6 +3807,7 @@ fn build_environment_info_inner(
                 && network.credential_masking_custom_providers)
                 .then_some(true),
             capability_discovery_sandbox: Some(true),
+            fs_metadata_batch: Some(true),
             capability_discovery_v2: Some(true),
             environment_config_read: Some(true),
             http_header_env_vars: Some(true),
@@ -3870,7 +3909,7 @@ fn prepared_environment(
     let canonical_overrides = EnvironmentOverrides {
         executor_version: Some(crate::dots::enrollment::registry::EXEC_SERVER_VERSION.into()),
         provider_id: Some(
-            "sha256:6c00ea8010dd56f75443a655293fd43e86b65f038786b1a257324d4a6028d4cf".into(),
+            "sha256:87d45b30744bcf63838e7f34c2c63131cbd6a8c27f776ed43f0d7f9935d80208".into(),
         ),
         prepend_path_dirs: vec![
             "/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-path".into(),
@@ -4270,9 +4309,10 @@ mod pre_enrollment_tests {
         );
         assert_eq!(
             info.provider_id.as_deref(),
-            Some("sha256:6c00ea8010dd56f75443a655293fd43e86b65f038786b1a257324d4a6028d4cf")
+            Some("sha256:87d45b30744bcf63838e7f34c2c63131cbd6a8c27f776ed43f0d7f9935d80208")
         );
         assert_eq!(info.capabilities.credential_masking, Some(true));
+        assert_eq!(info.capabilities.fs_metadata_batch, Some(true));
         clean_workspace(&base);
     }
 
@@ -4304,9 +4344,10 @@ mod pre_enrollment_tests {
                 );
                 assert_eq!(
                     environment_info.provider_id.as_deref(),
-                    Some("sha256:6c00ea8010dd56f75443a655293fd43e86b65f038786b1a257324d4a6028d4cf")
+                    Some("sha256:87d45b30744bcf63838e7f34c2c63131cbd6a8c27f776ed43f0d7f9935d80208")
                 );
                 assert_eq!(environment_info.capabilities.credential_masking, Some(true));
+                assert_eq!(environment_info.capabilities.fs_metadata_batch, Some(true));
             }
             Ok(_) => panic!("Unix platform without defaults should be Held"),
             Err(PrepareExecutorError::Failed(err)) => {

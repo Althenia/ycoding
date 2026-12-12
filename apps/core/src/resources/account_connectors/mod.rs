@@ -10,6 +10,7 @@ use crate::{
 use std::{sync::Arc, time::Duration};
 use ycoding_schema::{DomainEncode, connection, credential};
 
+pub mod chatgpt;
 mod library;
 mod library_reservations;
 pub mod skills_read;

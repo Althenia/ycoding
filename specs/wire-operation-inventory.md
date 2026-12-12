@@ -10,6 +10,10 @@ Keep changes within a revision additive. Preserve operation IDs, names and types
 
 Ignore well-formed unknown optional fields without relaxing validation of known fields or authorization. A field number a message declares `reserved` is never unknown: it names a retired field, such as the relay-supplied `remoteSource` context of `session_prompt_Request_payload`, that no peer may supply again. A Remote request for an unknown operation, with an unrecognized request variant, or with a reserved field number anywhere in its payload returns a `Result` for the original request ID and operation ID with `COMPLETED` and `Connector_Error` code `unknown_operation`. Do not dispatch the request or close the connection. The relay settles a Remote request it cannot deliver, or whose agent connection ended before the result, with `COMPLETED` and `Connector_Error` code `agent_unavailable`, or `outcome_unknown` when the agent may have received a mutation. A Remote client and the relay accept a `COMPLETED` `Connector_Error` with code `unknown_operation`, `agent_unavailable` or `outcome_unknown` as the result of any operation, whether or not the operation declares `Connector_Error`. Add variants only where older readers can reject the individual request or where the sender can establish support; an older peer cannot interpret a new mandatory control or result shape.
 
+For an existing read such as `session.get` that does not declare `ServiceUnavailableError` or `UnknownError`, the runtime encodes service unavailability as `InvalidRequestError` with `kind: "unavailable"`. Clients classify it from the discriminator rather than treating it as bad input. It indicates a service on the connected runtime could not answer, not that the relay lost the machine.
+
+For reads that declare `Connector_Error`, such as `workspace.list` and `session.status`, the runtime uses its existing `internal_error` code for backend service failures. It does not report a healthy connection as `agent_unavailable` when only the read failed.
+
 ### Early transfer settlement
 
 `Hello.capabilities` (tag 5) and `Ready.capabilities` (tag 7) carry the optional `PeerCapabilities`. A remote client offers `transfer_abort` in Hello; the relay acknowledges it in Ready only on that remote client's leg and only when it was offered. No agent, local client or server offers it, the relay never acknowledges it toward an agent, and no peer infers it from the contract digest or revision. A relay that predates the field skips it as a well-formed unknown Hello field, so it never acknowledges; an older browser never offers, so it never receives an acknowledgment. A browser that receives an acknowledgment it did not offer fails the handshake.
@@ -123,6 +127,8 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | `session.get`                    | 1     | RPC: canonical `session.get`.                         |
 | `session.messages`               | 1     | RPC: canonical `session.messages`.                    |
 | `session.capturedChanges.list`   | 1     | DERIVED: canonical `session.capturedChanges.list`.    |
+| `session.file.read`              | 1     | DERIVED: Session-scoped bounded file bytes. |
+| `session.file.open`              | 1     | DERIVED: explicit native HTML file handoff. |
 | `session.compaction.list`        | 1     | RPC: canonical `session.compaction.list`.             |
 | `session.compact`                | 1     | RPC: canonical `session.compact`.                     |
 | `session.snapshot`               | 1     | RPC: canonical `session.snapshot`.                    |
@@ -228,6 +234,10 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 
 `notice.{subscribe,list,read,readAll}`
 
+`session.file.read` resolves the Session on the selected runtime and returns at most 4 MiB of file bytes. It accepts paths only inside that Session's directory, rejects symlink components and non-regular files, and does not accept a caller-selected Location. The read is unavailable on non-Unix hosts.
+
+`session.file.open` resolves the Session on the selected runtime and starts its platform file opener for a regular HTML file, including files outside the Session directory. The caller explicitly selects the path; the request cannot select a Location and the result confirms only that the opener started, not that a viewer appeared. macOS and Linux are supported. HTML runs with the selected application's normal authority and companion files remain on the Session machine.
+
 ## Canonical connector allocations
 
 | Connector operation            | Descriptor diagnostic name      | ID   | Class      | Roles | Mutation |
@@ -250,6 +260,8 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | session.snapshot               | session.snapshot                | 4063 | B-reuse    | S     | READ     |
 | session.pending.list           | session.pending.list            | 4044 | B-reuse    | S     | READ     |
 | session.attachment.read        | session.attachment.read         | 4010 | B-reuse    | S     | READ     |
+| session.file.read              | session.file.read               | 5054 | C          | S     | READ     |
+| session.file.open              | session.file.open               | 5055 | C          | S     | MUTATION |
 | mcp.app.view                   | mcp.app.view                    | 2084 | A          | S     | READ     |
 | session.message.stream         | session.message                 | 4040 | B-reuse    | S     | READ     |
 | session.todo.list              | session.todo.list               | 4073 | A          | S     | READ     |

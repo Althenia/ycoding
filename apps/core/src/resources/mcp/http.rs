@@ -577,6 +577,7 @@ impl Http {
                 .ok_or(StreamableHttpError::UnexpectedEndOfStream)?;
             if streaming {
                 for frame in sse.push(&chunk) {
+                    let frame = frame.map_err(|error| StreamableHttpError::Sse(error.message))?;
                     let message = super::transport::server_message(frame.as_bytes())?;
                     if matches!(&message, ServerJsonRpcMessage::Response(result) if result.id == request.id)
                         || matches!(&message, ServerJsonRpcMessage::Error(result) if result.id.as_ref() == Some(&request.id))

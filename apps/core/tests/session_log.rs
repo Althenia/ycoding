@@ -16,6 +16,7 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<tables::EventTable>(),
         TableDeclaration::of::<tables::MessageTable>(),
         TableDeclaration::of::<tables::PendingTable>(),
+        TableDeclaration::of::<tables::AdmissionReceiptTable>(),
         TableDeclaration::of::<tables::RevisionTable>(),
         TableDeclaration::of::<tables::ContextStateTable>(),
         TableDeclaration::of::<tables::InstructionEntryTable>(),
@@ -39,13 +40,15 @@ const CATALOG: Catalog = Catalog::new(
 );
 
 fn store() -> ycoding_core::ycoding_store::Client {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "ycoding-session-log-{}-{}.redb",
+        "ycoding-session-log-{}-{}-{}.redb",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let store =
         Store::initialize(&path, Options::core(), CATALOG, Metadata::new([7; 16], 1)).unwrap();

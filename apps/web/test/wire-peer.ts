@@ -911,11 +911,11 @@ export function transportFixture(
         .sort((left, right) => left.at - right.at)[0]
       if (!task) break
       task.cancelled = true
-      clock.now = task.at
+      clock.now = Math.max(clock.now, task.at)
       task.callback()
       sockets.forEach((socket) => socket.flush())
     }
-    clock.now = end
+    clock.now = Math.max(clock.now, end)
     sockets.forEach((socket) => socket.flush())
   }
   const transport = createRemoteTransport({

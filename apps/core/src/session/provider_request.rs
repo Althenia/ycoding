@@ -241,7 +241,8 @@ pub(crate) fn recent_steps_in(
     let mut after = None;
     let mut records = Vec::new();
     let mut selected = selected.cloned();
-    loop {
+    const MAX_RECENT_STEP_SCAN_PAGES: usize = 8;
+    for _ in 0..MAX_RECENT_STEP_SCAN_PAGES {
         let page = snapshot.index_range::<RequestTable>(
             "session_provider_request_session_request_idx",
             IndexQuery {

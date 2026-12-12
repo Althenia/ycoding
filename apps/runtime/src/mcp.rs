@@ -40,7 +40,8 @@ pub async fn app_view(
     let core = invocation.core()?;
     let session = core
         .sessions
-        .get(&id)
+        .get_async(&id)
+        .await
         .map_err(|_| Failure::Unavailable("Session store is unavailable".into()))?
         .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
     if session.time.archived.is_some() {
@@ -62,9 +63,11 @@ pub async fn app_view(
             )
             .await?
     };
-    let stored = core
-        .sessions
-        .message(&message)
+    let sessions = core.sessions.clone();
+    let lookup = message.clone();
+    let stored = ycoding_core::exec::spawn_blocking(move || sessions.message(&lookup))
+        .await
+        .map_err(|_| Failure::Unavailable("Session store is unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session store is unavailable".into()))?;
     let Some((owner, session_message::Info::Assistant(assistant))) = stored else {
         return Ok(v5::McpAppViewResult { data: None });

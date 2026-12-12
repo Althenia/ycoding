@@ -68,7 +68,7 @@ pub fn register(draft: &mut Draft, environment: &BTreeMap<String, String>) -> Re
             prompts: None,
             remote: Some(false),
         },
-        authorize: Arc::new(move |_| {
+        authorize: Arc::new(move |_, _| {
             let client = login.clone();
             Box::pin(async move {
                 let attempt = Attempt::start(client).await?;

@@ -12,6 +12,13 @@ use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
+    static POOL: std::sync::OnceLock<std::sync::Arc<ycoding_core::exec::CorePool>> =
+        std::sync::OnceLock::new();
+    let _ = POOL.get_or_init(|| {
+        let pool = ycoding_core::exec::CorePool::new(2).unwrap();
+        ycoding_core::exec::CorePool::install_global(pool.clone());
+        pool
+    });
     timeout(Duration::from_secs(60), future)
         .await
         .expect("test exceeded its time bound")
@@ -340,16 +347,16 @@ async fn a_blank_intent_is_an_invalid_request_that_never_reaches_the_helper() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
-        let script = script("ses_prompt_text");
+        let script = script("ses_prompt_blank");
         script.reply(Some("Fix the build and verify it."));
         let before = script.requests().len();
         let payload = rejected(
             client
                 .call(
                     "session.promptGenerate",
-                    session_scope("ses_prompt_text"),
+                    session_scope("ses_prompt_blank"),
                     prompt_request(
-                        "ses_prompt_text",
+                        "ses_prompt_blank",
                         v5::SessionPromptGenerateRequestPayloadMode::SessionPromptgenerateRequestPayloadModeGoal,
                         "   ",
                     ),
@@ -358,6 +365,155 @@ async fn a_blank_intent_is_an_invalid_request_that_never_reaches_the_helper() {
         );
         assert_eq!(payload.type_name, v5::InvalidRequestError::full_name());
         assert_eq!(script.requests().len(), before);
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn auto_prediction_populates_session_snapshot_and_clears_on_invalidation() {
+    bounded(async {
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let session_id = "ses_predict_auto";
+        let events = watch(session_id);
+        let script = script(session_id);
+        script.reply(Some("Run the focused tests"));
+
+        let initial: v5::SessionSnapshotResult = success(
+            client
+                .call(
+                    "session.snapshot",
+                    session_scope(session_id),
+                    v5::SessionSnapshotRequest {
+                        params: v5::SessionSnapshotRequestParams {
+                            session_id: text(session_id),
+                        },
+                        query: v5::SessionSnapshotQuery {
+                            limit: Some(20),
+                            before: None,
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        assert!(initial.data.prediction.is_none());
+
+        let _ = world()
+            .core
+            .locations
+            .session_async(&session::Id::new(session_id).unwrap())
+            .await
+            .unwrap();
+
+        world()
+            .core
+            .sessions
+            .publish(ycoding_core::ycoding_store::session::NewEvent {
+                id: "evt_predict_auto_succeeded".into(),
+                aggregate_id: session_id.into(),
+                created: 100,
+                type_: "session.execution.succeeded.1".into(),
+                data: ycoding_core::ycoding_schema::parse_json(&format!(
+                    r#"{{"sessionID":"{session_id}"}}"#
+                ))
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let mut published = Vec::new();
+        for _ in 0..100 {
+            published.extend(published_predictions(&events));
+            if !published.is_empty() {
+                break;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(published.len(), 1);
+        assert!(
+            ycoding_core::ycoding_schema::stringify_json(&published[0])
+                .contains("Run the focused tests")
+        );
+
+        let hydrated: v5::SessionSnapshotResult = success(
+            client
+                .call(
+                    "session.snapshot",
+                    session_scope(session_id),
+                    v5::SessionSnapshotRequest {
+                        params: v5::SessionSnapshotRequestParams {
+                            session_id: text(session_id),
+                        },
+                        query: v5::SessionSnapshotQuery {
+                            limit: Some(20),
+                            before: None,
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        let snap_pred = hydrated
+            .data
+            .prediction
+            .expect("session.snapshot must carry cached backend prediction");
+        assert_eq!(units(&snap_pred.text), "Run the focused tests");
+        assert_eq!(
+            units(&snap_pred.source_message_id),
+            "msg_ses_predict_auto_assistant"
+        );
+
+        world()
+            .core
+            .sessions
+            .publish(ycoding_core::ycoding_store::session::NewEvent {
+                id: "evt_predict_auto_model_selected".into(),
+                aggregate_id: session_id.into(),
+                created: 101,
+                type_: "session.model.selected.1".into(),
+                data: ycoding_core::ycoding_schema::parse_json(&format!(
+                    r#"{{"sessionID":"{session_id}","model":{{"providerID":"openai","id":"other"}}}}"#
+                ))
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let mut cleared = Vec::new();
+        for _ in 0..100 {
+            cleared.extend(published_predictions(&events));
+            if !cleared.is_empty() {
+                break;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(cleared.len(), 1);
+        assert!(
+            ycoding_core::ycoding_schema::stringify_json(&cleared[0]).contains(r#""text":"""#)
+        );
+
+        let after_clear: v5::SessionSnapshotResult = success(
+            client
+                .call(
+                    "session.snapshot",
+                    session_scope(session_id),
+                    v5::SessionSnapshotRequest {
+                        params: v5::SessionSnapshotRequestParams {
+                            session_id: text(session_id),
+                        },
+                        query: v5::SessionSnapshotQuery {
+                            limit: Some(20),
+                            before: None,
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        assert!(after_clear.data.prediction.is_none());
+
         server.shutdown().await.unwrap();
     })
     .await;

@@ -17,7 +17,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -100,6 +100,7 @@ impl std::error::Error for Error {}
 pub struct Guard {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<Result<(), Error>>>,
+    closing: Option<Arc<OnceLock<Instant>>>,
     attached: bool,
 }
 
@@ -182,6 +183,7 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
         })
         .transpose()?;
     let attached = events.is_some();
+    let closing = file.as_ref().map(rotation::RotatingFile::closing);
     let worker_shared = shared.clone();
     let worker = thread::Builder::new()
         .name("ycoding-diagnostics".into())
@@ -266,6 +268,7 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
     let mut guard = Guard {
         shared: shared.clone(),
         worker: Some(worker),
+        closing,
         attached,
     };
     if tracing::subscriber::set_global_default(
@@ -301,6 +304,9 @@ impl Guard {
         Ok(())
     }
     pub fn close(&mut self) -> Result<(), Error> {
+        if let Some(closing) = self.closing.take() {
+            let _ = closing.set(Instant::now() + Duration::from_secs(1));
+        }
         let sender = lock(&self.shared.sender).take();
         if let Some(sender) = sender {
             let _ = sender.try_send(Command::Stop);
@@ -363,6 +369,7 @@ impl Worker {
         let text = format::record(&record, &self.run);
         if let Some(file) = &mut self.file
             && let Err(error) = file.write_record(text.as_bytes(), record.time)
+            && error.kind() != io::ErrorKind::Interrupted
             && self
                 .warned
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
@@ -523,6 +530,7 @@ mod tests {
         let mut guard = Guard {
             shared: shared.clone(),
             worker: None,
+            closing: None,
             attached: false,
         };
         let attach_feed = feed.clone();
@@ -567,6 +575,7 @@ mod tests {
         let mut guard = Guard {
             shared: shared.clone(),
             worker: None,
+            closing: None,
             attached: false,
         };
         let (done_tx, done_rx) = mpsc::channel();

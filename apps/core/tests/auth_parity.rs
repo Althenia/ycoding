@@ -116,9 +116,11 @@ fn managed_paths_nfc_identity_and_redacted_parser() {
     );
     for value in [
         "../other",
-        "file",
-        "00000000-0000-0000-0000-000000000000",
-        "11111111-1111-0111-8111-111111111111",
+        "Work",
+        ".hidden",
+        "bad name",
+        "",
+        &"a".repeat(65),
     ] {
         assert!(claude::profile_directory(&PathBuf::from("/fixture"), value).is_err());
     }
@@ -174,6 +176,7 @@ struct KeychainFixture {
     value: Option<String>,
     reads: Mutex<Vec<String>>,
     writes: Mutex<Vec<String>>,
+    deletes: Mutex<Vec<String>>,
 }
 impl claude::Keychain for KeychainFixture {
     fn read<'a>(
@@ -197,6 +200,15 @@ impl claude::Keychain for KeychainFixture {
             Ok(true)
         })
     }
+    fn delete<'a>(
+        &'a self,
+        service: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            self.deletes.lock().unwrap().push(service.into());
+            Ok(true)
+        })
+    }
 }
 #[compio::test]
 async fn exact_keychain_service_missing_only_file_fallback() {
@@ -206,6 +218,7 @@ async fn exact_keychain_service_missing_only_file_fallback() {
         value: None,
         reads: Mutex::new(Vec::new()),
         writes: Mutex::new(Vec::new()),
+        deletes: Mutex::new(Vec::new()),
     });
     let source = claude::Source::new(root.clone(), Some(keychain.clone())).unwrap();
     assert!(source.read(SOURCE).await.unwrap().is_some());
@@ -217,6 +230,7 @@ async fn exact_keychain_service_missing_only_file_fallback() {
         value: Some("invalid".into()),
         reads: Mutex::new(Vec::new()),
         writes: Mutex::new(Vec::new()),
+        deletes: Mutex::new(Vec::new()),
     });
     assert!(
         claude::Source::new(root.clone(), Some(keychain))
@@ -230,6 +244,7 @@ async fn exact_keychain_service_missing_only_file_fallback() {
         value: Some(std::fs::read_to_string(&file).unwrap()),
         reads: Mutex::new(Vec::new()),
         writes: Mutex::new(Vec::new()),
+        deletes: Mutex::new(Vec::new()),
     });
     assert!(
         claude::Source::new(root.clone(), Some(keychain.clone()))
@@ -272,6 +287,7 @@ assert sys.stdin.readline() == 'code#state\n'
     let source = claude::Source::new(root.clone(), None).unwrap();
     let mut attempt = claude::Enrollment::start(
         source,
+        "work",
         &["/usr/bin/python3".into(), "-c".into(), script.into()],
         &BTreeMap::from([
             ("AWS_PROFILE".into(), "poison".into()),
@@ -364,6 +380,7 @@ sys.exit({exit})
         );
         let result = claude::Enrollment::start(
             claude::Source::new(root.clone(), None).unwrap(),
+            "work",
             &["/usr/bin/python3".into(), "-c".into(), script],
             &BTreeMap::new(),
         )
@@ -505,7 +522,8 @@ if code == 'fixture#external\n':
         .into_iter()
         .filter(|entry| entry.path().is_dir())
         .collect::<Vec<_>>();
-    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].file_name(), "work");
     assert!(
         profiles
             .iter()
@@ -563,8 +581,7 @@ if code == 'fixture#external\n':
     let reconnected = service.list(&provider).unwrap().pop().unwrap();
     assert_eq!(reconnected.id(), selected.id());
     assert_eq!(reconnected.label(), selected.label());
-    assert_ne!(read_login(&reconnected), original_directory);
-    std::fs::write(original_directory.join("fixture-external"), "").unwrap();
+    assert_eq!(read_login(&reconnected), original_directory);
     assert!(
         source
             .probe_cli_profile(&reconnected, &executable)
@@ -610,6 +627,14 @@ if code == 'fixture#external\n':
         Some(Error::ClaudeCliNonSubscription.to_string().as_str())
     );
     assert_eq!(service.list(&provider).unwrap(), [reconnected]);
+    for _ in 0..100 {
+        if !root.join("personal").exists() {
+            break;
+        }
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!root.join("personal").exists());
+    assert!(root.join("work").is_dir());
     registration.dispose().unwrap();
     registry.shutdown().await.unwrap();
     managed.shutdown().await.unwrap();
@@ -732,5 +757,86 @@ async fn prepare_managed_profile_resolves_selected_source_before_synchronous_ai_
     managed.shutdown().await.unwrap();
     service.shutdown().await.unwrap();
     store.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn profile_names_are_label_slugs_with_free_suffixes() {
+    let taken = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(claude::profile_name(Some("lostq901"), &[]), "lostq901");
+    assert_eq!(
+        claude::profile_name(Some(" Muang Thai  Life! "), &[]),
+        "muang-thai-life"
+    );
+    assert_eq!(
+        claude::profile_name(Some("Work"), &taken(&["work"])),
+        "work-2"
+    );
+    assert_eq!(
+        claude::profile_name(Some("Work"), &taken(&["work", "work-2"])),
+        "work-3"
+    );
+    assert_eq!(claude::profile_name(Some("ทดสอบ"), &[]), "claude");
+    assert_eq!(claude::profile_name(None, &taken(&["claude"])), "claude-2");
+    assert!(claude::profile_name(Some(&"a".repeat(200)), &[]).len() <= 48);
+    for label in ["Work", "a b", "-x-", "x_y"] {
+        let name = claude::profile_name(Some(label), &[]);
+        assert!(claude::profile_directory(&PathBuf::from("/fixture"), &name).is_ok());
+    }
+}
+
+#[compio::test]
+async fn discard_removes_the_profile_directory_and_keychain_item() {
+    let root = root();
+    let file = profile(&root, 100);
+    let keychain = Arc::new(KeychainFixture {
+        value: None,
+        reads: Mutex::new(Vec::new()),
+        writes: Mutex::new(Vec::new()),
+        deletes: Mutex::new(Vec::new()),
+    });
+    let source = claude::Source::new(root.clone(), Some(keychain.clone())).unwrap();
+    let service =
+        claude::keychain_service(&std::fs::canonicalize(file.parent().unwrap()).unwrap()).unwrap();
+    source.discard(SOURCE).await.unwrap();
+    assert!(!file.parent().unwrap().exists());
+    assert_eq!(keychain.deletes.lock().unwrap().as_slice(), [service]);
+    source.discard(SOURCE).await.unwrap();
+    assert!(source.discard("../other").await.is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn failed_enrollment_removes_only_the_directory_it_created() {
+    let root = root();
+    std::fs::create_dir(root.join("kept")).unwrap();
+    for name in ["fresh", "kept"] {
+        let result = claude::Enrollment::start(
+            claude::Source::new(root.clone(), None).unwrap(),
+            name,
+            &[
+                "/usr/bin/python3".into(),
+                "-c".into(),
+                "import sys\nsys.exit(1)".into(),
+            ],
+            &BTreeMap::new(),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+    for _ in 0..100 {
+        if !root.join("fresh").exists() {
+            break;
+        }
+        compio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!root.join("fresh").exists());
+    assert!(root.join("kept").exists());
     std::fs::remove_dir_all(root).unwrap();
 }

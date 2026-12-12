@@ -231,10 +231,14 @@ esac
         ("CLAUDE_SECURESTORAGE_CONFIG_DIR".into(), String::new()),
         ("ANTHROPIC_API_KEY".into(), "fixture-not-an-api-key".into()),
     ]);
-    let mut attempt =
-        claude::Enrollment::start(source.clone(), &[executable.display().to_string()], &env)
-            .await
-            .unwrap();
+    let mut attempt = claude::Enrollment::start(
+        source.clone(),
+        "work",
+        &[executable.display().to_string()],
+        &env,
+    )
+    .await
+    .unwrap();
     assert_eq!(attempt.wait().await.unwrap().version(), (2, 1, 334));
     let store = support::store();
     let credentials = credential::Service::new(store.client());

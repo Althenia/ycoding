@@ -342,11 +342,13 @@ impl Fixture {
     }
 
     pub async fn publish(&self, kind: &str, data: &str) {
+        static NEXT_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let seq = NEXT_EVENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.sessions
             .publish(ycoding_store::session::NewEvent {
-                id: format!("evt_{}", kind.replace('.', "_")).into(),
+                id: format!("evt_{}_{seq}", kind.replace('.', "_")).into(),
                 aggregate_id: SESSION.into(),
-                created: 50,
+                created: 50 + seq as i64,
                 type_: kind.into(),
                 data: parse_json(data).unwrap(),
             })

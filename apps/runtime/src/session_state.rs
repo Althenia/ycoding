@@ -151,7 +151,8 @@ pub async fn todo_update(
         metadata: None,
         location: core
             .sessions
-            .get(&id)
+            .get_async(&id)
+            .await
             .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
             .map(|session| session.location),
         data: ycoding_core::event_feed::Data::TodoUpdated(Box::new(session_todo::UpdatedData {

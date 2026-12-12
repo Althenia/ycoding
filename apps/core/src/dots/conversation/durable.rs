@@ -770,15 +770,54 @@ async fn run(
                     let sender = signals.sender.clone();
                     let config = &configuration;
                     let sender = &sender;
+                    let (mut thread_active, thread_active_rx) = broadcast::broadcast(64);
+                    thread_active.set_overflow(true);
                     let readiness = super::readiness::follow(
                         signals.placement.clone(),
+                        thread_active_rx,
                         config,
                         |method, params| async move {
-                            let commands = sender.upgrade()?;
-                            Durable::enqueue(&commands, config, method, params, 30, None, false)
-                                .await
-                                .result()
-                                .ok()
+                            let Some(commands) = sender.upgrade() else {
+                                return super::readiness::ReadinessReply::Failed;
+                            };
+                            let thread_id = string(&params, "threadId").map(str::to_owned);
+                            let reply = Durable::enqueue(
+                                &commands, config, method, params, 30, None, false,
+                            )
+                            .await;
+                            let (class, code) = match reply {
+                                Reply::Result(value) => {
+                                    return super::readiness::ReadinessReply::Result(value);
+                                }
+                                Reply::Rejected(rejection) => {
+                                    if method == "thread/environmentReady"
+                                        && super::readiness::is_placement_not_found(
+                                            thread_id.as_deref(),
+                                            rejection.grpc_status_code,
+                                            rejection.message.as_deref(),
+                                        )
+                                    {
+                                        tracing::debug!(
+                                            method,
+                                            code = ?rejection.code,
+                                            grpc_status_code = ?rejection.grpc_status_code,
+                                            "Dot readiness skipped unplaced thread"
+                                        );
+                                        return super::readiness::ReadinessReply::PlacementNotFound;
+                                    }
+                                    ("rejected", rejection.code)
+                                }
+                                Reply::NotSent => ("not-sent", None),
+                                Reply::Unknown => ("unknown", None),
+                                Reply::Stale => ("stale", None),
+                            };
+                            tracing::warn!(
+                                method,
+                                reply = class,
+                                ?code,
+                                "Dot readiness RPC failed"
+                            );
+                            super::readiness::ReadinessReply::Failed
                         },
                     );
                     let connection = connected(
@@ -792,6 +831,7 @@ async fn run(
                         &shared,
                         &mut watched,
                         &mut signals,
+                        &thread_active,
                     );
                     futures_util::select_biased! {
                         _ = readiness.fuse() => {},
@@ -936,6 +976,7 @@ async fn connected(
     shared: &Mutex<Shared>,
     watched: &mut VecDeque<String>,
     signals: &mut Signals,
+    thread_active: &broadcast::Sender<String>,
 ) {
     let Signals {
         stopped,
@@ -1252,11 +1293,20 @@ async fn connected(
                         {
                             let _ = turn_idle.try_broadcast(thread.to_owned());
                         }
+                        if matches!(method, "thread/started" | "turn/started")
+                            && let Some(thread) = string(params, "threadId")
+                                .or_else(|| string(field(params, "thread"), "id"))
+                        {
+                            let _ = thread_active.try_broadcast(thread.to_owned());
+                        }
                         if method == "thread/status/changed"
-                            && string(field(params, "status"), "type") == Some("idle")
                             && let Some(thread) = string(params, "threadId")
                         {
-                            let _ = turn_idle.try_broadcast(thread.to_owned());
+                            if string(field(params, "status"), "type") == Some("idle") {
+                                let _ = turn_idle.try_broadcast(thread.to_owned());
+                            } else {
+                                let _ = thread_active.try_broadcast(thread.to_owned());
+                            }
                         }
                         continue;
                     }
@@ -1309,6 +1359,16 @@ async fn connected(
                     Reply::Rejected(UpstreamRejection {
                         code: match field(error, "code") {
                             JsonValue::Number(code) => Some(*code),
+                            _ => None,
+                        },
+                        grpc_status_code: match field(field(error, "data"), "grpcStatusCode") {
+                            JsonValue::Number(code)
+                                if code.fract() == 0.0
+                                    && *code >= i64::MIN as f64
+                                    && *code <= i64::MAX as f64 =>
+                            {
+                                Some(*code as i64)
+                            }
                             _ => None,
                         },
                         message: string(error, "message")

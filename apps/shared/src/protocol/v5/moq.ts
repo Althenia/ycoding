@@ -8,7 +8,7 @@ type Bytes = Uint8Array<ArrayBuffer>
 
 type OutSubgroupTuple = readonly [number, number, number, number, number, number]
 type OutTrackTuple = readonly [number, string, number, number, number, readonly OutSubgroupTuple[]]
-type InTrackTuple = readonly [number, string, number]
+type InTrackTuple = readonly [number, string, number, number]
 type InStreamTuple = readonly [number, number, number, number, number, number, number]
 
 export type MoqCarrierStateV1 = {
@@ -222,6 +222,7 @@ type OutTrack = {
   readonly alias: number
   readonly priority: number
   streamCount: number
+  ending?: string
   readonly subgroups: Map<number, OutSubgroupStream>
 }
 
@@ -230,6 +231,8 @@ type InTrack = {
   readonly track: string
   alias: number
   accepted: boolean
+  streamCount: number
+  ending?: Extract<MoqTrackEvent, { type: "publishDone" }>
 }
 
 type InUniStream = {
@@ -370,6 +373,10 @@ export class MoqCarrier {
     return this.#mode
   }
 
+  get ended() {
+    return this.#state.ended
+  }
+
   snapshot(): MoqCarrierState {
     const outTracks: OutTrackTuple[] = [...this.#outTracks.values()].map((track) => [
       track.requestID,
@@ -390,7 +397,7 @@ export class MoqCarrier {
     ])
     const inTracks: InTrackTuple[] = [...this.#inTracks.values()]
       .filter((track) => track.accepted)
-      .map((track) => [track.requestID, track.track, track.alias])
+      .map((track) => [track.requestID, track.track, track.alias, track.streamCount])
     const inStreams: InStreamTuple[] = [...this.#inUniStreams.values()]
       .filter((stream) => stream.kind === "dynamic" || stream.kind === "discarded")
       .map((stream) => [
@@ -494,7 +501,7 @@ export class MoqCarrier {
     if (this.#mode !== "tracks") throw new Error("MoQ carrier is not in tracks mode")
     if (this.#state.ended) throw new Error("MoQ carrier has ended")
     const requestID = this.#allocLocalRequest()
-    this.#inTracks.set(requestID, { requestID, track, alias: -1, accepted: false })
+    this.#inTracks.set(requestID, { requestID, track, alias: -1, accepted: false, streamCount: 0 })
     const encoded = message(
       0x03,
       join(
@@ -536,7 +543,7 @@ export class MoqCarrier {
       throw new RangeError("MoQ priority must be an integer between 0 and 255")
     if (this.#state.ended) return []
     const track = this.#pendingPeerSubscribes.get(requestID)
-    if (track === undefined) throw new Error("Unknown pending MoQ subscribe")
+    if (track === undefined) return []
     this.#pendingPeerSubscribes.delete(requestID)
     const alias = requestID
     this.#outTracks.set(requestID, {
@@ -555,7 +562,7 @@ export class MoqCarrier {
   rejectSubscribe(requestID: number, code: number, reason: string): readonly Bytes[] {
     if (!Number.isSafeInteger(code) || code < 0) throw new RangeError("Invalid MoQ request error code")
     if (this.#state.ended) return []
-    if (!this.#pendingPeerSubscribes.delete(requestID)) throw new Error("Unknown pending MoQ subscribe")
+    if (!this.#pendingPeerSubscribes.delete(requestID)) return []
     this.#controlOut.push(requestError(requestID, code, reason))
     this.#flush()
     return this.#records()
@@ -569,7 +576,7 @@ export class MoqCarrier {
     if (frame.length === 0) throw new TypeError("MoQ objects cannot be empty")
     if (this.#state.ended) return []
     const track = this.#outTracks.get(requestID)
-    if (!track) throw new Error("Unknown outgoing MoQ track")
+    if (!track || track.ending !== undefined) return []
     const subgroup = options?.subgroup ?? 0
     if (!Number.isSafeInteger(subgroup) || subgroup < 0) throw new RangeError("Invalid MoQ subgroup")
     const priority = options?.priority ?? track.priority
@@ -618,10 +625,15 @@ export class MoqCarrier {
     if (this.#state.ended) return []
     const track = this.#outTracks.get(requestID)
     if (!track) return []
+    if (code === MOQ_PUBLISH_DONE_TRACK_ENDED) {
+      track.ending = reason
+      for (const stream of track.subgroups.values()) stream.fin = true
+      this.#flush()
+      return this.#records()
+    }
     this.#outTracks.delete(requestID)
-    const closing: { readonly id: number; readonly sent: number; readonly cleanFin: boolean }[] = []
+    const closing: { readonly id: number; readonly sent: number }[] = []
     for (const stream of track.subgroups.values()) {
-      const hadUnsent = stream.out.length > 0
       stream.out.length = 0
       stream.queuedBytes = 0
       stream.closed = true
@@ -630,20 +642,15 @@ export class MoqCarrier {
         track.streamCount--
         continue
       }
-      closing.push({ id: stream.id, sent: stream.sent, cleanFin: !hadUnsent && code === MOQ_PUBLISH_DONE_TRACK_ENDED })
+      closing.push({ id: stream.id, sent: stream.sent })
     }
     track.subgroups.clear()
     this.#controlOut.push(
       message(0x0b, join(varint(requestID), varint(code), varint(track.streamCount), sized(utf8.encode(reason)))),
     )
     this.#flush()
-    for (const stream of closing) {
-      if (stream.cleanFin) {
-        this.#emit(join(varint(0x0f), varint(stream.id), varint(stream.sent), varint(0)))
-        continue
-      }
+    for (const stream of closing)
       this.#emit(join(varint(0x04), varint(stream.id), varint(MOQ_RESET_DELIVERY_TIMEOUT), varint(stream.sent)))
-    }
     return this.#records()
   }
 
@@ -686,7 +693,7 @@ export class MoqCarrier {
     const dynamicOutPending = [...this.#outUniById.values()].some(
       (stream) => stream.out.length > 0 || (stream.fin && !stream.closed),
     )
-    const unresolvedSubscribes = [...this.#inTracks.values()].some((track) => !track.accepted)
+    const unresolvedSubscribes = [...this.#inTracks.values()].some((track) => !track.accepted || track.ending !== undefined)
     return (
       this.#control.length > 0 ||
       this.#probeIn.length > 0 ||
@@ -701,6 +708,7 @@ export class MoqCarrier {
       this.#pendingPeerSubscribes.size > 0 ||
       unresolvedSubscribes ||
       dynamicOutPending ||
+      [...this.#outTracks.values()].some((track) => track.ending !== undefined) ||
       baseOrDynamicInPending
     )
   }
@@ -996,16 +1004,14 @@ export class MoqCarrier {
     this.#inUniStreams.delete(stream.id)
     const track = this.#inTrackByAlias.get(stream.alias)
     if (!track) return
-    if (stream.subgroup >= 1) {
+    if (stream.subgroup >= 1)
       this.#events.push({
         type: "subgroupEnded",
         requestID: track.requestID,
         track: track.track,
         subgroup: stream.subgroup,
       })
-      return
-    }
-    this.#events.push({ type: "trackFailed", requestID: track.requestID, track: track.track })
+    this.#completeIncomingTrack(track)
   }
 
   #objects(stream: InUniStream, data: Uint8Array) {
@@ -1112,6 +1118,7 @@ export class MoqCarrier {
     if (dynamic) {
       check(!this.#hasActiveSubgroup(stream.alias, stream.subgroup, stream.id))
       stream.kind = "dynamic"
+      dynamic.streamCount++
       return
     }
     const hasPendingSubscribe = !state.subscribed || [...this.#inTracks.values()].some((track) => !track.accepted)
@@ -1213,8 +1220,10 @@ export class MoqCarrier {
         subgroup: stream.subgroup,
         code,
       })
+      this.#completeIncomingTrack(track)
       return
     }
+    track.ending = undefined
     this.#events.push({ type: "trackFailed", requestID: track.requestID, track: track.track, code })
   }
 
@@ -1549,6 +1558,7 @@ export class MoqCarrier {
     for (const stream of matches) {
       check(!this.#hasActiveSubgroup(entry.alias, stream.subgroup, stream.id))
       stream.kind = "dynamic"
+      entry.streamCount++
       for (const frame of stream.pendingFrames.splice(0))
         this.#trackFrames.push({
           track: entry.track,
@@ -1567,8 +1577,6 @@ export class MoqCarrier {
             track: entry.track,
             subgroup: stream.subgroup,
           })
-        if (stream.subgroup === 0)
-          this.#events.push({ type: "trackFailed", requestID: entry.requestID, track: entry.track })
         continue
       }
       if (stream.subgroup >= 1) {
@@ -1581,8 +1589,10 @@ export class MoqCarrier {
         })
         continue
       }
+      entry.ending = undefined
       this.#events.push({ type: "trackFailed", requestID: entry.requestID, track: entry.track, code: ended.code })
     }
+    this.#completeIncomingTrack(entry)
   }
 
   #pruneOrphanPendingStreams() {
@@ -1670,12 +1680,30 @@ export class MoqCarrier {
     check(id !== this.#state.baseRequestId)
     const entry = this.#inTracks.get(id)
     if (!entry) return
-    this.#inTracks.delete(id)
+    const event = { type: "publishDone", requestID: id, track: entry.track, code, streamCount, reason } as const
+    if (code === MOQ_PUBLISH_DONE_TRACK_ENDED && entry.accepted) {
+      entry.ending = event
+      this.#completeIncomingTrack(entry)
+      return
+    }
+    this.#endIncomingTrack(entry, event)
+  }
+
+  #completeIncomingTrack(entry: InTrack) {
+    const done = entry.ending
+    if (!done || entry.streamCount < done.streamCount) return
+    for (const stream of this.#inUniStreams.values())
+      if (stream.kind === "dynamic" && stream.alias === entry.alias && stream.subgroup === 0) return
+    this.#endIncomingTrack(entry, done)
+  }
+
+  #endIncomingTrack(entry: InTrack, event: Extract<MoqTrackEvent, { type: "publishDone" }>) {
+    this.#inTracks.delete(entry.requestID)
     if (entry.alias >= 0) {
       this.#inTrackByAlias.delete(entry.alias)
       this.#discardIncomingAlias(entry.alias, false)
     }
-    this.#events.push({ type: "publishDone", requestID: id, track: entry.track, code, streamCount, reason })
+    this.#events.push(event)
     this.#pruneOrphanPendingStreams()
   }
 
@@ -1813,6 +1841,15 @@ export class MoqCarrier {
         this.#outTracks.get(stream.requestID)?.subgroups.delete(stream.subgroup)
       }
     }
+    for (const track of this.#outTracks.values()) {
+      if (track.ending === undefined || track.subgroups.size > 0) continue
+      this.#outTracks.delete(track.requestID)
+      this.#controlOut.push(
+        message(0x0b, join(varint(track.requestID), varint(MOQ_PUBLISH_DONE_TRACK_ENDED), varint(track.streamCount), sized(utf8.encode(track.ending)))),
+      )
+    }
+    if (state.controlSent > 0 && this.#controlOut.length > 0)
+      state.controlSent += this.#drain(this.#controlOut, 0, state.controlSent, state.controlLimit)
   }
 
   #drain(queue: Uint8Array[], id: number, offset: number, limit: number, fin = false) {
@@ -2006,16 +2043,17 @@ function restoredV2(state: MoqCarrierStateV2): RestoredCarrier {
   for (const tuple of state.inTracks ?? []) {
     if (
       !Array.isArray(tuple) ||
-      tuple.length !== 3 ||
+      tuple.length !== 4 ||
       !isNonNegInt(tuple[0]) ||
       typeof tuple[1] !== "string" ||
       tuple[1].length === 0 ||
       !isNonNegInt(tuple[2]) ||
+      !isNonNegInt(tuple[3]) ||
       inTracks.has(tuple[0]) ||
       inTrackByAlias.has(tuple[2])
     )
       throw new TypeError("Inconsistent MoQ carrier state")
-    const entry: InTrack = { requestID: tuple[0], track: tuple[1], alias: tuple[2], accepted: true }
+    const entry: InTrack = { requestID: tuple[0], track: tuple[1], alias: tuple[2], accepted: true, streamCount: tuple[3] }
     inTracks.set(tuple[0], entry)
     inTrackByAlias.set(tuple[2], entry)
   }

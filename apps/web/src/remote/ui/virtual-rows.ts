@@ -69,6 +69,7 @@ export type RowVirtualizerInput = {
   readonly scrollEndThreshold?: number
   readonly layout?: () => unknown
   readonly compensate?: () => boolean
+  readonly retainWindow?: () => boolean
   readonly onChange?: (instance: Virtualizer<HTMLElement, HTMLElement>) => void
 }
 
@@ -247,7 +248,7 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
   const rendered = createMemo<readonly string[]>((previous) => {
     thaws()
     const items = virtualizer.getVirtualItems()
-    const held = previous.length > 0 && frozen() || items.length === 0 && input.keys().length > 0
+    const held = previous.length > 0 && (frozen() || input.retainWindow?.() === true) || items.length === 0 && input.keys().length > 0
     const windowed = (held ? previous : items.map((item) => String(item.key))).filter((key) => indexByKey().has(key))
     const extra = revealed()
     if (extra === undefined || windowed.includes(extra) || !indexByKey().has(extra)) return windowed

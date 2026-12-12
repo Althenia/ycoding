@@ -1,11 +1,13 @@
 use super::{Driver, Error, protocol_error};
 use crate::{Core, convert};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    task::Poll,
     time::{Duration, Instant},
 };
 use ycoding_core::{
-    event_feed::{Item, Payload},
+    event_feed::{Item, Payload, SUBSCRIBER_CAPACITY},
+    exec::TaskHandle,
     session::{completion, list, outstanding},
     ycoding_schema::{LosslessString, session},
 };
@@ -58,11 +60,36 @@ pub(super) struct Notifications {
     last_status: Option<v5::Status>,
     due: Option<Instant>,
     requests: BTreeSet<session::Id>,
+    pending_requests: BTreeSet<session::Id>,
     failed: BTreeSet<LosslessString>,
     failures_dirty: bool,
+    status_read: Option<TaskHandle<Result<StatusRead, Error>>>,
+    initial_status: bool,
     baseline: bool,
     after: Option<session::Id>,
     completion_due: Instant,
+    completion_read: Option<TaskHandle<Result<CompletionRead, Error>>>,
+    restart_baseline: bool,
+    live: VecDeque<CompletionKey>,
+}
+
+type StatusRead = (v5::Status, BTreeSet<LosslessString>, BTreeSet<session::Id>);
+
+struct CompletionKey {
+    session: LosslessString,
+    event: LosslessString,
+    seq: i64,
+    created: i64,
+}
+
+pub(super) struct CompletionRead {
+    items: Vec<v5::Completion>,
+    next: Option<session::Id>,
+}
+
+pub(super) enum Finished {
+    Status(Result<StatusRead, Error>),
+    Completions(Result<CompletionRead, Error>),
 }
 
 impl Notifications {
@@ -71,18 +98,30 @@ impl Notifications {
             last_status: None,
             due: Some(Instant::now()),
             requests: BTreeSet::new(),
+            pending_requests: BTreeSet::new(),
             failed: BTreeSet::new(),
             failures_dirty: true,
+            status_read: None,
+            initial_status: true,
             baseline: true,
             after: None,
             completion_due: Instant::now(),
+            completion_read: None,
+            restart_baseline: false,
+            live: VecDeque::new(),
         }
     }
 
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         self.due
+            .filter(|_| self.status_read.is_none())
             .into_iter()
-            .chain(self.baseline.then_some(self.completion_due))
+            .chain(
+                (!self.initial_status
+                    && self.completion_read.is_none()
+                    && (self.baseline || !self.live.is_empty()))
+                .then_some(self.completion_due),
+            )
             .min()
     }
 
@@ -91,7 +130,7 @@ impl Notifications {
             .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
         match &item.payload {
             Payload::Ephemeral(event) => {
-                self.requests.extend(event.session.clone());
+                self.pending_requests.extend(event.session.clone());
             }
             Payload::Durable(event) => {
                 if matches!(
@@ -104,20 +143,69 @@ impl Notifications {
         }
     }
 
-    async fn status(&mut self, core: &Core) -> Result<v5::Status, Error> {
-        let core = core.clone();
-        let failures_dirty = self.failures_dirty;
-        let prior_failed = self.failed.clone();
-        let prior_requests = self.requests.clone();
-        let (result, failed, requests) = ycoding_core::exec::spawn_blocking(move || {
-            compute_status(&core, failures_dirty, prior_failed, &prior_requests)
+    fn replay(&mut self) {
+        self.baseline = true;
+        self.after = None;
+        self.completion_due = Instant::now();
+        self.live.clear();
+        self.restart_baseline = self.completion_read.is_some();
+    }
+
+    pub(super) fn start_reads(&mut self, core: &Core) {
+        let now = Instant::now();
+        if self.status_read.is_none() && self.due.is_some_and(|due| due <= now) {
+            self.due = None;
+            self.requests.append(&mut self.pending_requests);
+            let core = core.clone();
+            let failures_dirty = std::mem::take(&mut self.failures_dirty);
+            let failed = self.failed.clone();
+            let requests = self.requests.clone();
+            self.status_read = Some(ycoding_core::exec::spawn_blocking(move || {
+                compute_status(&core, failures_dirty, failed, &requests)
+            }));
+        }
+        if self.initial_status || self.completion_read.is_some() || self.completion_due > now {
+            return;
+        }
+        if self.baseline {
+            let core = core.clone();
+            let after = self.after.clone();
+            self.completion_read = Some(ycoding_core::exec::spawn_blocking(move || {
+                completion_page(&core, after)
+            }));
+        } else if !self.live.is_empty() {
+            let count = self
+                .live
+                .len()
+                .min(v5::CollectionLimit::CompletionsItemsMaxCount as usize);
+            let keys = self.live.drain(..count).collect::<Vec<_>>();
+            let core = core.clone();
+            self.completion_read = Some(ycoding_core::exec::spawn_blocking(move || {
+                live_completions(&core, keys)
+            }));
+        }
+    }
+
+    pub(super) async fn finished(&mut self) -> Finished {
+        std::future::poll_fn(|cx| {
+            if let Some(job) = &mut self.status_read
+                && let Poll::Ready(result) = std::pin::Pin::new(job).poll(cx)
+            {
+                self.status_read = None;
+                self.initial_status = false;
+                return Poll::Ready(Finished::Status(result.unwrap_or(Err(Error::Transport))));
+            }
+            if let Some(job) = &mut self.completion_read
+                && let Poll::Ready(result) = std::pin::Pin::new(job).poll(cx)
+            {
+                self.completion_read = None;
+                return Poll::Ready(Finished::Completions(
+                    result.unwrap_or(Err(Error::Transport)),
+                ));
+            }
+            Poll::Pending
         })
         .await
-        .map_err(|_| Error::Transport)??;
-        self.failed = failed;
-        self.requests = requests;
-        self.failures_dirty = false;
-        Ok(result)
     }
 }
 
@@ -126,7 +214,7 @@ fn compute_status(
     failures_dirty: bool,
     mut stored_failed: BTreeSet<LosslessString>,
     prior_requests: &BTreeSet<session::Id>,
-) -> Result<(v5::Status, BTreeSet<LosslessString>, BTreeSet<session::Id>), Error> {
+) -> Result<StatusRead, Error> {
     let sessions = core
         .sessions
         .list(&list::Query::default())
@@ -313,121 +401,89 @@ fn compute_status(
 }
 
 impl Driver {
-    pub(super) fn notification_event(&mut self, core: &Core, item: &Item) -> Result<(), Error> {
+    pub(super) fn notification_event(&mut self, item: &Item) {
         self.notifications.changed(item);
         if let Payload::Durable(event) = &item.payload
             && event.type_.as_str() == Some("session.work.completed.1")
         {
-            if self.notifications.baseline {
-                self.notifications.after = None;
-                self.notifications.completion_due = Instant::now();
-            } else if let Err(error) = self.live_completion(core, event) {
-                tracing::debug!(
-                    ?error,
-                    "live completion delivery failed; replaying the bounded baseline"
-                );
-                self.notifications.baseline = true;
-                self.notifications.after = None;
+            if self.notifications.live.len() >= SUBSCRIBER_CAPACITY {
+                self.notifications.replay();
+            } else {
+                self.notifications.live.push_back(CompletionKey {
+                    session: event.aggregate_id.clone(),
+                    event: event.id.clone(),
+                    seq: event.seq,
+                    created: event.created,
+                });
                 self.notifications.completion_due = Instant::now();
             }
         }
-        Ok(())
     }
 
-    fn live_completion(
-        &mut self,
-        core: &Core,
-        event: &ycoding_core::ycoding_store::session::Event,
-    ) -> Result<(), Error> {
-        let id = session::Id::new(event.aggregate_id.clone()).map_err(|_| Error::Transport)?;
-        if let Some(info) = core.sessions.get(&id).map_err(|_| Error::Transport)?
-            && info.parent_id.is_none()
-        {
-            self.notification(v5::control::Kind::Completions(v5::Completions {
-                items: vec![receipt(&event.id, event.seq, event.created, &info)?],
-                more: false,
-            }))?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn feed_notifications(&mut self, core: &Core) -> Result<(), Error> {
-        if !self.established {
-            return Ok(());
-        }
-        if self
-            .notifications
-            .due
-            .is_some_and(|due| Instant::now() >= due)
-        {
-            match self.notifications.status(core).await {
-                Ok(status) if self.notifications.last_status.as_ref() == Some(&status) => {
-                    self.notifications.due = None;
-                }
-                Ok(status) => match self.notification(v5::control::Kind::Status(status.clone())) {
-                    Ok(()) => {
-                        self.notifications.last_status = Some(status);
-                        self.notifications.due = None;
+    pub(super) fn notification_finished(&mut self, finished: Finished) {
+        match finished {
+            Finished::Status(result) => match result {
+                Ok((status, failed, requests)) => {
+                    self.notifications.failed = failed;
+                    self.notifications.requests = requests;
+                    if self.notifications.last_status.as_ref() == Some(&status) {
+                        return;
                     }
-                    Err(error) => {
+                    if let Err(error) = self.notification(v5::control::Kind::Status(status.clone()))
+                    {
                         tracing::debug!(?error, "remote status delivery deferred");
-                        self.notifications.due = Some(Instant::now() + Duration::from_secs(1));
+                        self.notifications
+                            .due
+                            .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+                    } else {
+                        self.notifications.last_status = Some(status);
                     }
-                },
+                }
                 Err(error) => {
                     tracing::debug!(?error, "remote status read deferred");
-                    self.notifications.due = Some(Instant::now() + Duration::from_secs(1));
+                    self.notifications.failures_dirty = true;
+                    self.notifications
+                        .due
+                        .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+                }
+            },
+            Finished::Completions(result) => {
+                if std::mem::take(&mut self.notifications.restart_baseline) {
+                    return;
+                }
+                let baseline = self.notifications.baseline;
+                let settled = result.and_then(|page| {
+                    if baseline || !page.items.is_empty() {
+                        if baseline {
+                            let seen: BTreeSet<_> =
+                                page.items.iter().map(|item| item.id.as_str()).collect();
+                            self.notifications.live.retain(|key| {
+                                key.event.as_str().is_none_or(|id| !seen.contains(id))
+                            });
+                        }
+                        self.notification(v5::control::Kind::Completions(v5::Completions {
+                            items: page.items,
+                            more: page.next.is_some(),
+                        }))?;
+                    }
+                    Ok(page.next)
+                });
+                match settled {
+                    Ok(next) => {
+                        self.notifications.baseline = next.is_some();
+                        self.notifications.after = next;
+                        self.notifications.completion_due = Instant::now();
+                    }
+                    Err(error) => {
+                        tracing::debug!(?error, "remote completion replay deferred");
+                        if !baseline {
+                            self.notifications.replay();
+                        }
+                        self.notifications.completion_due = Instant::now() + Duration::from_secs(1);
+                    }
                 }
             }
         }
-        if self.notifications.baseline && Instant::now() >= self.notifications.completion_due {
-            match self.completion_page(core).await {
-                Ok(next) => {
-                    self.notifications.baseline = next.is_some();
-                    self.notifications.after = next;
-                    self.notifications.completion_due = Instant::now();
-                }
-                Err(error) => {
-                    tracing::debug!(?error, "remote completion replay deferred");
-                    self.notifications.completion_due = Instant::now() + Duration::from_secs(1);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn completion_page(&mut self, core: &Core) -> Result<Option<session::Id>, Error> {
-        let reader =
-            completion::Completion::new(core.sessions.clone(), core.execution.jobs().clone());
-        let sessions = core.sessions.clone();
-        let after = self.notifications.after.clone();
-        let (items, next) = ycoding_core::exec::spawn_blocking(move || {
-            let page = reader
-                .latest(completion::Page {
-                    after,
-                    limit: v5::CollectionLimit::CompletionsItemsMaxCount as usize,
-                })
-                .map_err(|_| Error::Transport)?;
-            let items = page
-                .data
-                .iter()
-                .map(|item| {
-                    let info = sessions
-                        .get(&item.session_id)
-                        .map_err(|_| Error::Transport)?
-                        .ok_or(Error::Transport)?;
-                    receipt(item.id.as_lossless(), item.seq, item.created, &info)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok::<_, Error>((items, page.next))
-        })
-        .await
-        .map_err(|_| Error::Transport)??;
-        self.notification(v5::control::Kind::Completions(v5::Completions {
-            items,
-            more: next.is_some(),
-        }))?;
-        Ok(next)
     }
 
     fn notification(&mut self, kind: v5::control::Kind) -> Result<(), Error> {
@@ -440,6 +496,45 @@ impl Driver {
             )
             .map_err(protocol_error)
     }
+}
+
+fn completion_page(core: &Core, after: Option<session::Id>) -> Result<CompletionRead, Error> {
+    let reader = completion::Completion::new(core.sessions.clone(), core.execution.jobs().clone());
+    let page = reader
+        .latest(completion::Page {
+            after,
+            limit: v5::CollectionLimit::CompletionsItemsMaxCount as usize,
+        })
+        .map_err(|_| Error::Transport)?;
+    let items = page
+        .data
+        .iter()
+        .map(|item| {
+            let info = core
+                .sessions
+                .get(&item.session_id)
+                .map_err(|_| Error::Transport)?
+                .ok_or(Error::Transport)?;
+            receipt(item.id.as_lossless(), item.seq, item.created, &info)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CompletionRead {
+        items,
+        next: page.next,
+    })
+}
+
+fn live_completions(core: &Core, keys: Vec<CompletionKey>) -> Result<CompletionRead, Error> {
+    let mut items = Vec::new();
+    for key in keys {
+        let id = session::Id::new(key.session).map_err(|_| Error::Transport)?;
+        if let Some(info) = core.sessions.get(&id).map_err(|_| Error::Transport)?
+            && info.parent_id.is_none()
+        {
+            items.push(receipt(&key.event, key.seq, key.created, &info)?);
+        }
+    }
+    Ok(CompletionRead { items, next: None })
 }
 
 fn root(id: &LosslessString, sessions: &BTreeMap<String, session::Info>) -> Option<String> {

@@ -45,6 +45,51 @@ use ycoding_ai::{
 };
 use ycoding_schema::{parse_json, stringify_json};
 
+#[test]
+fn interactions_local_calls_require_action_completion() {
+    let route = ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
+        access_token: Credential::value("fixture"),
+        identity: ycoding_ai::google_interactions::Identity {
+            user_agent: "fixture".into(),
+            google_api_client: "fixture".into(),
+        },
+        defaults: Default::default(),
+    });
+    let request = Request::new(route.model("fixture"));
+    for status in [
+        None,
+        Some("incomplete"),
+        Some("completed"),
+        Some("requires_action"),
+    ] {
+        let mut parser = request.model.route.protocol.parser(&request);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call","name":"lookup"}}"#,
+            r#"{"event_type":"step.delta","index":0,"delta":{"arguments":"{}"}}"#,
+            r#"{"event_type":"step.stop","index":0}"#,
+        ] {
+            events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCall(_)))
+        );
+        if let Some(status) = status {
+            events.extend(parser.push(&parse_json(&format!(r#"{{"event_type":"interaction.completed","interaction":{{"status":"{status}"}}}}"#)).unwrap()).unwrap());
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::ToolCall(_))),
+                status == "requires_action"
+            );
+        } else {
+            assert!(parser.finish().is_err());
+        }
+    }
+}
+
 const ROUTES: &[(&str, &str, &str)] = &[
     ("openai-responses", "responses", "/v1/responses"),
     ("openai-compatible-responses", "responses", "/v1/responses"),

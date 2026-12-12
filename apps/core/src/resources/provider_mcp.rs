@@ -1897,6 +1897,7 @@ mod tests {
         );
         let instructions = result["instructions"].as_str().unwrap();
         assert!(instructions.contains("ycoding"));
+        assert!(instructions.contains("Do not use `call_mcp_tool`"));
         assert!(instructions.contains("skill://ycoding-tools/SKILL.md"));
 
         let missing_meta = rpc(
@@ -2216,7 +2217,7 @@ mod tests {
                 assert!(text.contains("mcp_ycoding_read"));
                 assert!(text.contains("mcp_ycoding_execute"));
                 assert!(text.contains("mcp_ycoding_subagent"));
-                assert!(text.contains("call_mcp_tool"));
+                assert!(text.contains("Do not use `call_mcp_tool`"));
                 assert!(text.contains("references/TOOLS.md"));
                 assert!(!text.contains("mcp_ycoding_browser"));
             } else {

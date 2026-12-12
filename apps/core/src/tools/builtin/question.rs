@@ -10,9 +10,7 @@ use crate::tools::{
 use futures_util::FutureExt;
 use std::sync::Arc;
 use ycoding_ai::llm::ToolDefinition;
-use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, form, question,
-};
+use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, ObjectEncoder, form, question};
 
 pub struct Question {
     pub forms: Forms,
@@ -140,8 +138,6 @@ impl Tool for Question {
                 }
                 _ => return Err(Failure::Defect("The question was dismissed.".into())),
             };
-            let settlement = settlement()?;
-            let automatic = settlement.automatic.is_some();
             let answers = questions
                 .iter()
                 .enumerate()
@@ -184,32 +180,7 @@ impl Tool for Question {
                 .collect::<Vec<_>>()
                 .join(", ");
             Ok(output(
-                ObjectEncoder::new()
-                    .field("answers", &answers)
-                    .optional("automatic", &automatic.then_some(true))
-                    .optional(
-                        "via",
-                        &settlement
-                            .automatic
-                            .as_ref()
-                            .map(|automatic| LosslessString::from(automatic.via)),
-                    )
-                    .optional(
-                        "confidence",
-                        &settlement
-                            .automatic
-                            .as_ref()
-                            .and_then(|automatic| automatic.confidence),
-                    )
-                    .optional(
-                        "assessment",
-                        &settlement.assessment.as_ref().map(DomainEncode::encode),
-                    )
-                    .optional(
-                        "source",
-                        &settlement.source.as_ref().map(DomainEncode::encode),
-                    )
-                    .finish(),
+                ObjectEncoder::new().field("answers", &answers).finish(),
                 format!("Questions answered: {formatted}. Continue with the recorded answers."),
             ))
         })

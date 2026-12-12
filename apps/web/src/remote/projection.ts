@@ -1126,8 +1126,6 @@ function readEffective(value: unknown): EffectiveAutonomyView | undefined {
 export function applySessionEvent(view: SessionView, payload: unknown, now: number): SessionView {
   const event = readEvent(payload)
   if (!event) return bump(view)
-  if (["session.input.admitted", "session.execution.started", "session.step.started", "session.moved", "session.deleted", "session.archived", "session.agent.selected", "session.model.selected"].includes(event.type) && view.prediction)
-    view = { ...view, prediction: undefined }
   if (ignoredEventTypes.includes(event.type)) return view
   const data = event.data
   const activeAt = event.created === undefined ? view.activeAt : Math.max(view.activeAt ?? event.created, event.created)
@@ -1141,9 +1139,9 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.prediction.updated": {
       const sessionID = stringField(data.sessionID)
       const sourceMessageID = stringField(data.sourceMessageID)
-      const text = stringField(data.text)
-      if (sessionID !== view.id || sourceMessageID === undefined || text === undefined || text.length > 400 || /[\r\n\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(text)) return view
-      return { ...view, prediction: { sessionID, sourceMessageID, text } }
+      const text = typeof data.text === "string" ? data.text : undefined
+      if (sessionID !== view.id || sourceMessageID === undefined || text === undefined) return view
+      return { ...view, prediction: text === "" ? undefined : { sessionID, sourceMessageID, text } }
     }
     case "session.created": {
       const created = readModelRef(data.model)
@@ -2283,6 +2281,7 @@ export type SessionSnapshot = {
   readonly agent?: string
   readonly model?: ModelRefView
   readonly archived?: boolean
+  readonly prediction?: { readonly sessionID: string; readonly sourceMessageID: string; readonly text: string }
   /** Highest durable sequence covered by the snapshot; events at or below it are duplicates. */
   readonly watermark?: number
   readonly sourceEpoch?: string
@@ -2323,6 +2322,12 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
     item.type === "assistant" && (isRecord(item.tokens) || isRecord(item.time) && numberField(item.time.completed) !== undefined))
   const contextWindow = readAssistantContext(assistant)
   const generationSpeed = readGenerationSpeed(payload.generationSpeed)
+  const rawPrediction = isRecord(payload.prediction) ? payload.prediction : undefined
+  const predictionSource = rawPrediction === undefined ? undefined : stringField(rawPrediction.sourceMessageID)
+  const predictionText = rawPrediction === undefined ? undefined : stringField(rawPrediction.text)
+  const prediction = isSessionID(session.id) && predictionSource !== undefined && predictionText !== undefined && predictionText !== ""
+    ? { sessionID: session.id, sourceMessageID: predictionSource, text: predictionText }
+    : undefined
   const visibleIDs = new Set(messages.map((message) => message.id))
   return {
     messages,
@@ -2337,6 +2342,7 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
     ...(model === undefined ? {} : { model }),
     ...(contextWindow === undefined ? {} : { contextWindow }),
     ...(generationSpeed === undefined ? {} : { generationSpeed }),
+    ...(prediction === undefined ? {} : { prediction }),
     ...(archived ? { archived: true } : {}),
     ...(watermark === undefined ? {} : { watermark }),
     ...(sourceEpoch === undefined ? {} : { sourceEpoch }),

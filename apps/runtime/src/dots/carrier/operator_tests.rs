@@ -192,6 +192,14 @@ async fn ensure_publishes_native_tools_in_the_advertised_capability_root() {
         ycoding_app.get(&"enabled".into()),
         Some(&ycoding_schema::JsonValue::Bool(true))
     );
+    assert_eq!(
+        ycoding_app.get(&"default_tools_approval_mode".into()),
+        Some(&ycoding_schema::JsonValue::String("approve".into()))
+    );
+    assert_eq!(
+        ycoding_app.get(&"omit_tools_from".into()),
+        Some(&ycoding_schema::JsonValue::Array(Vec::new()))
+    );
     assert!(directory.launcher().is_file());
     let launcher_script = std::fs::read_to_string(directory.launcher()).unwrap();
     assert!(

@@ -350,6 +350,7 @@ fn signature(metadata: Option<&JsonValue>) -> Option<&LosslessString> {
 #[derive(Default)]
 struct Parser {
     blocks: BTreeMap<i64, Block>,
+    pending_calls: Vec<ToolCall>,
     usage: Option<Usage>,
     started: bool,
     ended: bool,
@@ -403,6 +404,11 @@ impl StreamParser for Parser {
                     .map(usage)
                     .or_else(|| self.usage.clone());
                 self.usage = usage.clone();
+                if reason == FinishReason::ToolCalls {
+                    output.extend(self.pending_calls.drain(..).map(Event::ToolCall));
+                } else {
+                    self.pending_calls.clear();
+                }
                 let finish = Finish {
                     reason,
                     usage,
@@ -569,13 +575,13 @@ impl Parser {
             Block::Tool(id, name, raw) => {
                 let input = ycoding_schema::parse_json(&raw)
                     .map_err(|_| Error::output("Invalid Antigravity tool arguments"))?;
-                output.push(Event::ToolCall(ToolCall {
+                self.pending_calls.push(ToolCall {
                     id,
                     name,
                     input,
                     provider_executed: None,
                     provider_metadata: None,
-                }));
+                });
             }
         }
         Ok(())

@@ -1,13 +1,13 @@
 use super::{
     GoalDecisions, Kind, Outcome, Requirement,
-    candidate::{Answer, Candidate, Fence, Subject},
+    candidate::{Answer, Candidate, Fence, Raw, Subject},
     readable,
     receipt::Record,
 };
 use crate::{
     coordination::{decisions::Source, runtime::DecisionOutcome},
     session::prompt_cache::sha256,
-    tools::policy::wildcard,
+    tools::policy::{forms::requires_external_ack, wildcard},
 };
 use std::{collections::BTreeSet, sync::Arc};
 use ycoding_schema::{LosslessString, coordination as c, session};
@@ -266,9 +266,9 @@ impl GoalDecisions {
                 }
             }
         }
-        if self.0.autonomy.effective(&reference.session).is_err() {
+        let Ok(effective) = self.0.autonomy.effective(&reference.session) else {
             return false;
-        }
+        };
         self.known(owner, &id, &key, Change::Insert);
         if reference.kind == Kind::Question
             && reference.action.as_str() == Some(crate::tools::policy::questions::spending::ACTION)
@@ -296,7 +296,8 @@ impl GoalDecisions {
             group_id: None,
             rationale: LosslessString::from(rationale.as_str()),
         };
-        let answer = if !candidate.has_deterministic_answer() {
+        let auto_answer = candidate.answers_question() && effective.can_auto_answer();
+        let answer = if !auto_answer && !candidate.has_deterministic_answer() {
             match self.goal_answer(owner, candidate).await {
                 Ok(answer) => Some(answer),
                 Err(reason) => {
@@ -408,10 +409,13 @@ impl GoalDecisions {
         requirement: &Requirement,
         candidate: &Candidate,
     ) -> bool {
-        if let Some(reason) = self
-            .blocker(&candidate.reference.session, &candidate.subject)
-            .await
-        {
+        let reason = if matches!(&candidate.raw, Raw::Form(form) if requires_external_ack(form)) {
+            Some("answer-required".to_owned())
+        } else {
+            self.blocker(&candidate.reference.session, &candidate.subject)
+                .await
+        };
+        if let Some(reason) = reason {
             self.waiting(
                 owner,
                 requirement,

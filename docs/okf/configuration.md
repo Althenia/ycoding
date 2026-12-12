@@ -18,8 +18,8 @@ sources:
 - id: migration
   resource: repo:///docs/ycoding-migration.md
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:06:45Z'
+  by: agent:ycoding
+  at: '2026-12-10T13:52:17Z'
 verified: []
 ---
 
@@ -31,7 +31,7 @@ YCoding resolves global configuration, state, data and cache directories through
 
 ## Runtime Discovery and Precedence
 
-YCoding assembles runtime configuration from lowest to highest priority: global files, the file named by `YCODING_CONFIG`, project files discovered upward from the working directory, ancestor `.ycoding` directories, authenticated well-known integration configuration, and `YCODING_CONFIG_CONTENT`.[^config-doc]
+YCoding assembles runtime configuration from lowest to highest priority: global files, the file named by `YCODING_CONFIG`, project files discovered upward from the working directory, ancestor project `.ycoding` directories, excluding any directory containing global runtime roots, authenticated well-known integration configuration, and `YCODING_CONFIG_CONTENT`.[^config-doc]
 Within one directory, `ycoding.jsonc` loads after `ycoding.json` and wins for the fields it defines.[^config-doc]
 Both formats accept comments, trailing commas, `$schema` metadata, `{env:NAME}` substitution and `{file:path}` substitution, and a missing `{file:...}` reference fails configuration loading for that Location.[^config-doc]
 

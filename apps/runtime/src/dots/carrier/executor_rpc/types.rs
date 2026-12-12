@@ -33,6 +33,7 @@ pub struct EnvironmentCapabilities {
     pub credential_masking: Option<bool>,
     pub credential_masking_custom_providers: Option<bool>,
     pub capability_discovery_sandbox: Option<bool>,
+    pub fs_metadata_batch: Option<bool>,
     pub fs_watch_missing: Option<bool>,
     pub capability_discovery_v2: Option<bool>,
     pub environment_config_read: Option<bool>,
@@ -68,6 +69,7 @@ pub struct BackendFeatures {
     pub shell_snapshot: bool,
     pub environment_config_read: bool,
     pub capability_roots: bool,
+    pub fs_metadata_batch: bool,
     pub capability_discovery_v2: bool,
     pub file_streaming: bool,
     pub file_write_streaming: bool,
@@ -386,6 +388,24 @@ pub struct FsGetMetadataResult {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct FsGetMetadataBatchParams {
+    pub paths: Vec<Text>,
+    pub follow_symlinks: Option<bool>,
+    pub sandbox: Option<JsonObject>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FsGetMetadataBatchItem {
+    Ok(FsGetMetadataResult),
+    Err { code: i64, message: Text },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FsGetMetadataBatchResult {
+    pub results: Vec<FsGetMetadataBatchItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct FsReadDirectoryParams {
     pub path: Text,
     pub sandbox: Option<JsonObject>,
@@ -588,4 +608,5 @@ pub struct CapabilityRootsDiscoverParams {
 pub struct DiscoverV2Params {
     pub cwd: Text,
     pub sandbox: Option<JsonObject>,
+    pub force_reload: Option<bool>,
 }

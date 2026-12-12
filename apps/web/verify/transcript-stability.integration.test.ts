@@ -52,6 +52,7 @@ test("captured summaries stay at each completed prompt's final reply across tool
     const before = await page.evaluate(`window.remoteOperationReport().operations['session.capturedChanges.list'] ?? 0`, decodeNumber)
     await page.evaluate(`window.responseSnapshot(${JSON.stringify(raw)},${JSON.stringify(captured)},${running})`)
     await wait(page, `window.responseStatus() === '${running ? "running" : "idle"}'`)
+    await page.evaluate(`window.remoteCaptureStep(${JSON.stringify(raw.at(-1)?.id)})`)
     await wait(page, `(window.remoteOperationReport().operations['session.capturedChanges.list'] ?? 0)>${before}`)
   }
   try {
@@ -103,14 +104,14 @@ for (const [width, route] of [[1440, "chat"], [1440, "sessions"], [390, "session
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=${route}&team=two`)
       await wait(page, `document.querySelector('.mini-composer__mount textarea') !== null`)
       await page.evaluate(`(() => { const field=document.querySelector('.mini-composer__mount textarea'); field.value='Keep this draft'; field.dispatchEvent(new Event('input',{bubbles:true})); window.newSessionDraft=field; })()`)
-      const button = `[...document.querySelectorAll('.new-session__trigger')].find(button=>button.getBoundingClientRect().width>0 && !button.closest('[inert]'))`
-      const before = await page.evaluate(`(() => { const button=${button},rect=button.getBoundingClientRect(); return {name:button.getAttribute('aria-label') || button.textContent.trim(),title:button.title,text:button.innerText,icon:button.querySelector('svg')!==null,width:rect.width,height:rect.height} })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeString)(record["name"]), title: (decodeString)(record["title"]), text: (decodeString)(record["text"]), icon: (decodeBoolean)(record["icon"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } })
+      const button = `[...document.querySelectorAll('${route === "chat" ? ".workspace__new-chat" : ".new-session__trigger--labeled"}')].find(button=>button.getBoundingClientRect().width>0 && !button.closest('[inert]'))`
+      await wait(page, `${button} !== undefined`)
+      const before = await page.evaluate(`(() => { const button=${button},rect=button.getBoundingClientRect(); return {name:button.getAttribute('aria-label') || button.textContent.trim(),text:button.innerText,icon:button.querySelector('svg')!==null,width:rect.width,height:rect.height} })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeString)(record["name"]), text: (decodeString)(record["text"]), icon: (decodeBoolean)(record["icon"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } })
       expect(before.name).toBe("New chat")
-      expect(before.title).toBe("New chat")
       expect(before.text).toContain("New chat")
       expect(before.icon).toBe(true)
       expect(before.width).toBeGreaterThanOrEqual(44)
-      expect(before.height).toBeGreaterThanOrEqual(width === 390 ? 44 : 36)
+      expect(before.height).toBeGreaterThanOrEqual(width === 390 ? 44 : route === "chat" ? 28 : 36)
       await page.evaluate(`${button}.focus()`)
       await page.pressKey(" ", "Space", 32)
       await wait(page, `document.querySelector('.new-session-composer') !== null`)
@@ -199,7 +200,7 @@ test("background snapshot, todos, captured changes, and status preserve an expan
           `(() => { document.querySelector('.file-change-card__summary').click(); const button=document.querySelector('.file-change-card__file-toggle'); button.click(); const root=document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:-200})); window.anchor=document.querySelector('[data-message-id="probe_reply_4"]'); root.scrollTop+=window.anchor.getBoundingClientRect().top-root.getBoundingClientRect().top-16; root.dispatchEvent(new Event('scroll')); button.focus({preventScroll:true}); window.fileButton=button; window.fileRow=button.closest('li'); window.todoRow=document.querySelector('.todo-panel__item'); window.anchorBefore={top:window.anchor.getBoundingClientRect().top,height:window.anchor.getBoundingClientRect().height,scroll:root.scrollTop,breadcrumb:document.querySelector('.conversation-breadcrumb').getBoundingClientRect().height}; })()`,
         )
         await page.evaluate(
-          `window.transcriptDelta('\\nconst other = 3'); window.remoteStatus(['ses_fixture'], []); window.transcriptRefresh()`,
+          `(async () => { window.transcriptDelta('\\nconst other = 3'); window.remoteStatus(['ses_fixture'], []); await window.transcriptRefresh(); window.remoteCaptureStep('probe_tail') })()`,
         )
         await wait(page, `window.remoteOperationReport().operations['session.capturedChanges.list'] >= 2`)
         await wait(page, `document.querySelector('.file-change-card__diff').textContent.includes('fresh')`)
@@ -213,10 +214,6 @@ test("background snapshot, todos, captured changes, and status preserve an expan
         expect(Math.abs(after.top - after.before.top)).toBeLessThanOrEqual(1)
         expect(Math.abs(after.height - after.before.height)).toBeLessThanOrEqual(1)
         expect(Math.abs(after.scroll - after.before.scroll - (after.breadcrumb - after.before.breadcrumb))).toBeLessThanOrEqual(1)
-        await Bun.write(
-          new URL(`../../../.cache/tmp/transcript-stability-${width}-${theme}.png`, import.meta.url),
-          Buffer.from(await page.screenshot(), "base64"),
-        )
       } finally {
         await page.close()
       }

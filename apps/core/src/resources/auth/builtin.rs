@@ -36,7 +36,7 @@ impl Preparation {
                     prompts: None,
                     remote: remote.then_some(true),
                 },
-                authorize: Arc::new(move |_inputs| {
+                authorize: Arc::new(move |_inputs, _| {
                     let login = login.clone();
                     let method = method.clone();
                     Box::pin(async move {
@@ -82,6 +82,7 @@ impl Preparation {
                 .cloned()
                 .unwrap_or_else(|| "claude".into());
             draft.oauth(claude.implementation(vec![executable], environment.clone()));
+            draft.managed("anthropic".into(), claude.managed());
         }
         for (id, name) in [
             ("openrouter", "OPENROUTER_API_KEY"),

@@ -6,7 +6,7 @@ use ycoding_schema::{JsonValue, ObjectEncoder, parse_json, stringify_json};
 pub const URL: &str = "https://codex-cloud-environments.chatgpt.com/api";
 pub const DEADLINE_MS: u64 = 10_000;
 pub const VALIDATION_DEADLINE_MS: u64 = 10_000;
-pub const EXEC_SERVER_VERSION: &str = "0.165.0-alpha.1.2";
+pub const EXEC_SERVER_VERSION: &str = "0.176.0-alpha.10";
 pub const EXEC_SERVER_ORIGINATOR: &str = "codex_cli_rs";
 pub const SECURITY_PROFILE: &str = "noise_hybrid_ik_v1";
 pub const MAX_AUTHORIZATION_BYTES: usize = 4096;

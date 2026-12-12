@@ -600,7 +600,7 @@ describe("selection log confirmation", () => {
   const marker = (seq: number) => ({ type: "log.synced", aggregateID: sessionID, seq, sourceEpoch })
   const ended = { id: "evt_11", created: 11, type: "session.text.ended", sourceEpoch,
     durable: { aggregateID: sessionID, seq: 11, version: 1 }, data: { sessionID, assistantMessageID: "msg_reply", ordinal: 0, text: "Final reply", breaks: [] } }
-  const log = (data: readonly unknown[]): RelayHandlerOutcome => ({ ok: true, value: { data } })
+  const log = (data: readonly unknown[]) => ({ ok: true as const, value: { data } })
 
   test.each([
     { name: "keeps one snapshot for a marker at the applied watermark", response: log([marker(10)]), snapshots: 1, live: false },
@@ -642,10 +642,9 @@ describe("selection log confirmation", () => {
       await test.flush()
       const logRequests = test.relay.requests.filter((request) => request.operation === "session.log.read")
       const snapshotRequests = test.relay.requests.filter((request) => request.operation === "session.snapshot")
-      // A repairing snapshot reread also reads the full log once for recall receipts.
       expect(logRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual([
         { sessionID, input: { execution: true, after: 10 } },
-        ...(snapshots > 1 ? [{ sessionID, input: { recall: true, lifecycle: true } }] : []),
+        ...((response.ok || snapshots > 1) ? [{ sessionID, input: { recall: true, lifecycle: true } }] : []),
       ])
       expect(snapshotRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual(
         Array.from({ length: snapshots }, () => ({ sessionID, input: { limit: 100 } })),
@@ -661,6 +660,76 @@ describe("selection log confirmation", () => {
     }
   })
 })
+
+test("opening a saved Session loads paged Recall and lifecycle rows without replaying the full log", async () => {
+  const sessionID = "ses_a"
+  const receipt = {
+    id: "evt_recall_1", type: "session.recall.recorded", created: 2, sourceEpoch: "epoch_1",
+    durable: { aggregateID: sessionID, seq: 2, version: 1 },
+    data: { sessionID, key: "fixture", trigger: "prompt", methods: ["bm25"], outcome: "injected", elapsedMs: 3, injectedTokens: 40,
+      items: [{ kind: "memory", id: "workspace/sidebar", stage: "injected", method: "bm25", reason: "matched", source: { id: "memory:repository/workspace/sidebar", revision: "sha256:aa" } }] },
+  }
+  const lifecycle = {
+    id: "evt_lifecycle_2", type: "session.lifecycle.recorded", created: 3, sourceEpoch: "epoch_1",
+    durable: { aggregateID: sessionID, seq: 3, version: 1 },
+    data: { sessionID, step: 1, decision: "recover", basis: "silent", recovery: true, recalled: false },
+  }
+  const second = Promise.withResolvers<RelayHandlerOutcome>()
+  const test = await harness({
+    snapshot: () => ({ sourceEpoch: "epoch_1", session: { id: sessionID }, messages: [], watermark: { seq: 10 } }),
+    handler: ({ operation, input }) => {
+      if (operation !== "session.log.read" || input?.recall !== true) return "default"
+      if (input.after === undefined) return { ok: true, value: { data: { items: [receipt], next: 2, watermark: 10 } } }
+      expect(input).toEqual({ recall: true, lifecycle: true, after: 2 })
+      return second.promise
+    },
+  })
+  try {
+    await test.store.load()
+    await test.runUntil(() => test.store.state().sessions.length > 0)
+    await test.store.selectSession(sessionID)
+    await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log.read" && request.input?.after === 2))
+    expect(test.store.state().view?.messages).toEqual([])
+    second.resolve({ ok: true, value: { data: { items: [lifecycle], watermark: 10 } } })
+    await test.runUntil(() => test.store.state().view?.messages.length === 2)
+    expect(test.store.state().view?.messages.map(({ id }) => id)).toEqual([receipt.id, lifecycle.id])
+    expect(test.store.state().view?.watermark).toBe(10)
+    expect(test.relay.requests.filter(({ operation }) => operation === "session.log")).toEqual([])
+    expect(test.relay.requests.filter(({ operation }) => operation === "session.snapshot")).toHaveLength(1)
+  } finally {
+    second.resolve("default")
+    await test.stop()
+  }
+})
+
+test("selected history beyond the client bound keeps the transcript without partial replay", async () => {
+  const sessionID = "ses_a"
+  const watermark = 20_500
+  const test = await harness({
+    snapshot: () => ({ sourceEpoch: "epoch_1", session: { id: sessionID }, messages: [{ id: "msg_kept", type: "user", text: "kept", time: { created: 1 } }], watermark: { seq: watermark } }),
+    handler: ({ operation, input }) => {
+      if (operation !== "session.log.read" || input?.recall !== true) return "default"
+      const after = typeof input.after === "number" ? input.after : 0
+      const count = after === 20_000 ? 1 : 500
+      const items = Array.from({ length: count }, (_, index) => {
+        const seq = after + index + 1
+        return { id: `evt_lifecycle_${seq}`, type: "session.lifecycle.recorded", created: seq, sourceEpoch: "epoch_1",
+          durable: { aggregateID: sessionID, seq, version: 1 },
+          data: { sessionID, step: 1, decision: "recover", basis: "silent", recovery: true, recalled: false } }
+      })
+      return { ok: true, value: { data: { items, next: after + count, watermark } } }
+    },
+  })
+  try {
+    await test.store.load()
+    await test.runUntil(() => test.store.state().sessions.length > 0)
+    await test.store.selectSession(sessionID)
+    await test.runUntil(() => test.store.state().notice?.includes("exceeds the client limit") === true, 500)
+    expect(test.relay.requests.filter(({ operation, input }) => operation === "session.log.read" && input?.recall === true).at(-1)?.input?.after).toBe(20_000)
+    expect(test.store.state().view?.messages.map(({ id }) => id)).toEqual(["msg_kept"])
+    expect(test.store.state().view?.watermark).toBe(watermark)
+  } finally { await test.stop() }
+}, 30_000)
 
 describe("snapshot synchronization", () => {
   test("selected Session speed and context hydrate from the snapshot and are replaced by live diagnostics without another read", async () => {

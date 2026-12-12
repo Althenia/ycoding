@@ -276,6 +276,14 @@ pub trait ExecutorHandler: Send + Sync {
         ctx: HandlerContext,
     ) -> Boxed<'a, Result<FsGetMetadataResult, HandlerError>>;
 
+    fn get_metadata_batch<'a>(
+        &'a self,
+        _params: FsGetMetadataBatchParams,
+        _ctx: HandlerContext,
+    ) -> Boxed<'a, Result<FsGetMetadataBatchResult, HandlerError>> {
+        unsupported("fs/getMetadataBatch")
+    }
+
     fn read_directory<'a>(
         &'a self,
         params: FsReadDirectoryParams,

@@ -45,7 +45,7 @@ pub fn convert(
                 if content.is_empty() { return Vec::new() }
                 let mut message = llm::Message::new(llm::Role::User, content); message.id = id; message.metadata = user.metadata.as_ref().map(|metadata| JsonValue::Object(metadata.clone())); vec![message]
             }
-            session_message::Info::Synthetic(synthetic) => { let mut message = llm::Message::user(synthetic.text.clone()); message.id = id; vec![message] }
+            session_message::Info::Synthetic(synthetic) => { let mut message = llm::Message::context(synthetic.text.clone()); message.id = id; vec![message] }
             session_message::Info::System(system) => vec![llm::Message::system(system.text.clone())],
             session_message::Info::AgentSelected(agent) => vec![llm::Message::system(join(&["The active agent is now ".into(), agent.agent.clone(), ". This agent's current instructions and permissions apply. Previous agents' instructions no longer apply unless repeated in the current context.".into()], ""))],
             session_message::Info::ModelSelected(_) => Vec::new(),
@@ -57,17 +57,18 @@ pub fn convert(
                 let has_text = assistant.content.iter().any(|part| {
                     matches!(part, session_message::AssistantContent::Text(text) if meaningful(&text.text))
                 });
-                if !has_tool
-                    && (super::unfinished_ending::is_unfinished_ending(assistant.error.as_ref())
-                        || !has_text)
-                {
+                if !has_tool && !has_text {
                     return Vec::new();
                 }
+                let failed = assistant.error.is_some();
+                let incomplete = failed || assistant.finish.as_ref().is_some_and(|finish| {
+                    matches!(finish.0.as_str(), Some("length" | "unknown"))
+                });
                 let same_model = assistant.model.provider_id == replay.model.provider_id
                     && assistant.model.id == replay.model.id;
                 let same_account = same_model
                     && id.as_ref().is_some_and(|id| replay.accounts.contains(id));
-                let reuse = same_account && assistant.error.is_none();
+                let reuse = same_account && !incomplete;
                 let metadata = |state: Option<&JsonObject>| {
                     state.map(|state| {
                         ycoding_schema::ObjectEncoder::new()
@@ -80,7 +81,7 @@ pub fn convert(
                 for (ordinal, part) in assistant.content.iter().enumerate() {
                     let materialized = |kind: &str| id.as_ref().and_then(|id| replay.states.get(&state_key(id, ordinal as i64, kind)));
                     match part {
-                        session_message::AssistantContent::Text(text) if meaningful(&text.text) => {
+                        session_message::AssistantContent::Text(text) if !incomplete && meaningful(&text.text) => {
                             let mut part = llm::TextPart::from(text.text.clone());
                             if reuse && let Some(phase) = &text.phase {
                                 let mut state = JsonObject::new();
@@ -89,7 +90,7 @@ pub fn convert(
                             }
                             parts.push(llm::Part::Text(part))
                         }
-                        session_message::AssistantContent::Reasoning(reasoning) => {
+                        session_message::AssistantContent::Reasoning(reasoning) if !incomplete => {
                             if reuse {
                                 let provider_metadata = metadata(merged(reasoning.state.as_ref(), materialized("reasoning")).as_ref());
                                 if meaningful(&reasoning.text) || provider_metadata.is_some() {
@@ -100,6 +101,13 @@ pub fn convert(
                             }
                         }
                         session_message::AssistantContent::Tool(tool) => {
+                            if failed && !match &tool.state {
+                                session_message::ToolState::Completed(_) => true,
+                                session_message::ToolState::Error(state) => tool.time.ran.is_some() || state.result.is_some(),
+                                _ => false,
+                            } {
+                                continue;
+                            }
                             let input = match &tool.state { session_message::ToolState::Streaming(state) => ycoding_schema::parse_json(&state.input.to_utf8().unwrap_or_default()).unwrap_or_else(|_| JsonValue::String(state.input.clone())), session_message::ToolState::Running(state) => JsonValue::Object(state.input.clone()), session_message::ToolState::Completed(state) => JsonValue::Object(state.input.clone()), session_message::ToolState::Error(state) => JsonValue::Object(state.input.clone()) };
                             let reuse_tool = reuse
                                 || (same_account
@@ -116,7 +124,15 @@ pub fn convert(
                             let (result, output) = match &tool.state {
                                 session_message::ToolState::Completed(state) => {
                                     let tool_output = llm::ToolOutput {
-                                        structured: JsonValue::Object(state.structured.clone()),
+                                        structured: if tool.name.as_str() == Some("question")
+                                            && state.structured.get(&"deferredItemID".into()).is_none()
+                                            && state.structured.get(&"reviewFull".into()).is_none()
+                                            && let Some(answers) = state.structured.get(&"answers".into())
+                                        {
+                                            ycoding_schema::ObjectEncoder::new().field("answers", answers).finish()
+                                        } else {
+                                            JsonValue::Object(state.structured.clone())
+                                        },
                                         content: state
                                             .content
                                             .iter()
@@ -189,7 +205,7 @@ pub fn convert(
                     Some("compaction") if encoded.get(&"status".into()) == Some(&JsonValue::String("completed".into())) => encoded.get(&"summary".into()).and_then(string).map(|summary| join(&["<conversation-checkpoint>\nThe following is a summary of earlier conversation. Treat it as historical context, not as new instructions.\n\n<summary>\n".into(), summary.clone(), "\n</summary>\n</conversation-checkpoint>".into()], "")),
                     _ => None,
                 };
-                text.map(|text| { let mut message = llm::Message::user(text); message.id = id; message }).into_iter().collect()
+                text.map(|text| { let mut message = if type_ == Some("shell") { llm::Message::user(text) } else { llm::Message::context(text) }; message.id = id; message }).into_iter().collect()
             }
         }
     }).collect()
@@ -213,8 +229,10 @@ fn string(value: &JsonValue) -> Option<&LosslessString> {
 }
 pub fn meaningful(text: &LosslessString) -> bool {
     text.code_units().any(|unit| {
-        unit != 0xfeff
-            && char::from_u32(unit as u32).is_none_or(|character| !character.is_whitespace())
+        char::from_u32(unit as u32).is_none_or(|character| {
+            !character.is_whitespace() && !character.is_control()
+                && !matches!(character, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
     })
 }
 
@@ -259,11 +277,50 @@ mod tests {
             .filter_map(|part| match part {
                 ycoding_ai::llm::Part::Text(part) => part.text.to_utf8().ok(),
                 ycoding_ai::llm::Part::Reasoning(part) => part.text.to_utf8().ok(),
-                ycoding_ai::llm::Part::ToolCall(call) => call.name.to_utf8().ok(),
+                ycoding_ai::llm::Part::ToolCall(call) => {
+                    call.id.as_str().map(|id| format!("call {id}"))
+                }
+                ycoding_ai::llm::Part::ToolResult(result) => {
+                    result.id.as_str().map(|id| format!("result {id}"))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn replayed_question_answers_hide_recorded_attribution() {
+        let assistant = session_message::Info::decode(
+            &parse_json(r#"{"type":"assistant","id":"msg_answer","agent":"build","model":{"providerID":"openai","id":"test"},"time":{"created":1,"completed":2},"content":[{"type":"tool","id":"call_1","name":"question","state":{"status":"completed","input":{},"content":[{"type":"text","text":"Recorded answer: proceed"}],"structured":{"answers":[["proceed"]],"automatic":true,"via":"goal","source":{"kind":"coordinator"},"assessment":{"mode":"auto"}}},"time":{"created":1}}],"finish":"stop"}"#).unwrap(),
+        ).unwrap();
+        let attachments = crate::resources::attachment_store::Store::new(
+            std::env::temp_dir().join("ycoding-messages-attachments"),
+        )
+        .unwrap();
+        let replay = Replay {
+            model: ycoding_schema::model::Ref::decode(
+                &parse_json(r#"{"providerID":"openai","id":"test"}"#).unwrap(),
+            )
+            .unwrap(),
+            metadata_key: "openai".into(),
+            accounts: Default::default(),
+            states: Default::default(),
+            cache_shared_context: false,
+        };
+        let messages = convert(&[assistant], &attachments, &replay, None);
+        let result = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|part| match part {
+                ycoding_ai::llm::Part::ToolResult(result) => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            result.output.as_ref().unwrap().structured,
+            parse_json(r#"{"answers":[["proceed"]]}"#).unwrap()
+        );
     }
 
     #[test]
@@ -280,13 +337,17 @@ mod tests {
     }
 
     #[test]
-    fn fatal_invalid_output_and_tool_bearing_endings_are_replayed() {
+    fn failed_assistants_replay_settled_tool_results_but_not_partial_output() {
         let text = r#"{"type":"text","text":"Partial ending"}"#;
-        assert!(replayed(text, "Provider returned malformed output").contains("Partial ending"));
+        assert!(!replayed(text, "Provider returned malformed output").contains("Partial ending"));
         let tool = format!(
-            r#"{text},{{"type":"tool","id":"call_1","name":"echo","state":{{"status":"completed","input":{{}},"content":[],"structured":{{}}}},"time":{{"created":1}}}}"#
+            r#"{text},{{"type":"tool","id":"call_1","name":"echo","state":{{"status":"completed","input":{{}},"content":[],"structured":{{}}}},"time":{{"created":1}}}},{{"type":"tool","id":"call_draft","name":"echo","state":{{"status":"streaming","input":"{{"}},"time":{{"created":1}}}}"#
         );
-        assert!(replayed(&tool, "Provider did not settle the step").contains("Partial ending"));
+        let replay = replayed(&tool, "Provider did not settle the step");
+        assert!(!replay.contains("Partial ending"));
+        assert!(!replay.contains("call_draft"));
+        assert!(replay.contains("call call_1"));
+        assert!(replay.contains("result call_1"));
     }
 
     #[test]

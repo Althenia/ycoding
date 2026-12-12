@@ -186,6 +186,20 @@ fn apply_pairs(frame: &mut Frame, pairs: &[(Color, Color)], syntax: [Color; 19])
             readable_ink(resolved_ink, resolved_fill),
         )
     });
+    let chrome = crate::chrome::CHROME;
+    let resolved_chrome = swap(Some(chrome)).unwrap_or(chrome);
+    let speed_inks = [
+        (crate::chrome::FAST, color(0x1f61a6)),
+        (crate::chrome::ULTRAFAST, color(0x6d39b4)),
+    ]
+    .map(|(bright, deep)| {
+        let ink = if readable_ink(bright, resolved_chrome) == bright {
+            bright
+        } else {
+            readable_ink(deep, resolved_chrome)
+        };
+        ((Some(bright), Some(chrome)), ink)
+    });
     let width = frame.width;
     for line in &mut frame.lines {
         let mut spans: Vec<(ContentStyle, String)> = Vec::new();
@@ -195,6 +209,7 @@ fn apply_pairs(frame: &mut Frame, pairs: &[(Color, Color)], syntax: [Color; 19])
                 style.underline_color = None;
             } else if let Some((_, ink)) = action_inks
                 .iter()
+                .chain(&speed_inks)
                 .find(|(pair, _)| *pair == (style.foreground_color, style.background_color))
             {
                 style.foreground_color = Some(*ink);

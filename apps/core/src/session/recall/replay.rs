@@ -348,7 +348,7 @@ impl Block {
 pub(super) fn message(delegated: bool, sources: &[Value]) -> llm::Message {
     let prefix = if delegated { DELEGATED } else { REPOSITORY };
     let mut message =
-        llm::Message::user(format!("{prefix}{}", Value::Array(sources.to_vec())).as_str());
+        llm::Message::context(format!("{prefix}{}", Value::Array(sources.to_vec())).as_str());
     message.volatile = true;
     message
 }

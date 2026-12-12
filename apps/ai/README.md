@@ -52,7 +52,7 @@ Codex binds resolved subscription credentials and optional account identity to i
 
 ## Framing, cache and tools
 
-SSE retains byte and UTF-8 fragments, supports LF, CRLF and CR, joins multiline data, and ignores empty data, comments and retry directives. Chat stops reading at `[DONE]` but still requires a finish reason; Responses requires a terminal response event. WebSocket actors own connections and heartbeats; abnormal close or delayed heartbeat fails visibly.
+SSE retains fragments across byte boundaries, rejects invalid UTF-8, supports LF, CRLF and CR, joins multiline data, and ignores empty data, comments and retry directives. Chat stops reading at `[DONE]` but still requires a finish reason; Responses requires a terminal response object. The executor gates local tool calls on a successful terminal result across protocols. WebSocket actors own connections and heartbeats; abnormal close or delayed heartbeat fails visibly.
 
 Cache policy is independent of quota reads and diagnostics. Tool schemas are normalized before provider lowering; local tool dispatch preserves validation, cancellation and success/error results. A route never executes a Session tool loop or owns durable events.
 

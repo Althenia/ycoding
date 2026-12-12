@@ -7,6 +7,52 @@ use ycoding_ai::{
 use ycoding_schema::{parse_json, stringify_json};
 
 #[test]
+fn anthropic_local_calls_require_tool_use_stop() {
+    let request = Request::new(Route::anthropic().model("fixture"));
+    for stop in [None, Some("max_tokens"), Some("refusal"), Some("tool_use")] {
+        let mut parser = AnthropicMessages::parser(&request);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"lookup"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+        ] {
+            events.extend(parser.push(frame).unwrap());
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCall(_)))
+        );
+        if let Some(stop) = stop {
+            events.extend(
+                parser
+                    .push(&format!(
+                        r#"{{"type":"message_delta","delta":{{"stop_reason":"{stop}"}}}}"#
+                    ))
+                    .unwrap(),
+            );
+            events.extend(parser.push(r#"{"type":"message_stop"}"#).unwrap());
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::ToolCall(_))),
+                stop == "tool_use"
+            );
+        } else {
+            assert!(parser.finish().is_err());
+        }
+    }
+    let mut parser = AnthropicMessages::parser(&request);
+    parser
+        .push(
+            r#"{"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":1}}"#,
+        )
+        .unwrap();
+    assert!(parser.push(r#"{"type":"message_stop"}"#).is_err());
+}
+
+#[test]
 fn provider_recovery_anthropic_stop_confirms_the_output_limit() {
     let request = Request::new(Route::anthropic().model("fixture"));
     let frames = [

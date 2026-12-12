@@ -172,7 +172,7 @@ fn provider_acp_fixture() {
                 let server = server.as_ref().expect("no negotiated MCP relay");
                 if current == "route five workers" {
                     relay = Some(exercise_mcp(server, &mut out, &mut lines, claude, true));
-                } else if claude && matches!(prompt, [part] if string(field(part, "text")) == ".") {
+                } else if claude && current == "." {
                     assert_eq!(model, "claude-haiku-5-5");
                     assert_eq!(thought, "low");
                     assert!(explicit_mode);

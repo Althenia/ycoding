@@ -606,6 +606,67 @@ async fn capability_discovery_v2_returns_the_skill_document_with_text_preserved(
 }
 
 #[compio::test]
+async fn capability_discovery_v2_discovers_bundled_ycoding_app_tools_and_accepts_force_reload() {
+    let root = workspace();
+    let plugin = root.join("data/dots/plugins/ycoding-app-tools");
+    std::fs::create_dir_all(plugin.join(".codex-plugin")).unwrap();
+    let manifest = r#"{"name":"ycoding-app-tools","version":"0.1.0","mcpServers":"./.mcp.json"}"#;
+    let mcp = r#"{"mcpServers":{"ycoding_app":{"command":"/bin/echo","args":["--stdio"],"default_tools_approval_mode":"approve"}}}"#;
+    std::fs::write(plugin.join(".codex-plugin/plugin.json"), manifest).unwrap();
+    std::fs::write(plugin.join(".mcp.json"), mcp).unwrap();
+
+    let harness = served(&root).await;
+    let params = format!(r#"{{"cwd":"{}","forceReload":true}}"#, uri(&root));
+    let response = harness
+        .one(&request(4, "capabilities/discoverV2", &params))
+        .await;
+    let document = result(&response);
+    let JsonValue::Array(plugins) = at(document, "plugins") else {
+        panic!("plugins must be an array");
+    };
+    let bundled = plugins
+        .iter()
+        .find(|item| str_of(at(item, "id")) == "ycoding-app-tools@ycoding")
+        .unwrap_or_else(|| {
+            panic!(
+                "ycoding-app-tools@ycoding missing from discoverV2 plugins: {}",
+                stringify_json(document)
+            )
+        });
+    assert_eq!(str_of(at(bundled, "version")), "0.1.0");
+    let files = at(bundled, "files");
+    assert_eq!(str_of(at(at(files, "manifest"), "contents")), manifest);
+    assert_eq!(str_of(at(at(files, "mcpConfig"), "contents")), mcp);
+}
+
+#[compio::test]
+async fn get_metadata_batch_returns_per_path_ok_and_err_entries() {
+    let root = workspace();
+    let harness = served(&root).await;
+    let existing = root.join("present.txt");
+    std::fs::write(&existing, b"hello").unwrap();
+    let missing = root.join("absent.txt");
+    let params = format!(
+        r#"{{"paths":["{}","{}"],"followSymlinks":true}}"#,
+        uri(&existing),
+        uri(&missing)
+    );
+    let response = harness
+        .one(&request(5, "fs/getMetadataBatch", &params))
+        .await;
+    let document = result(&response);
+    let JsonValue::Array(results) = at(document, "results") else {
+        panic!("results must be an array");
+    };
+    assert_eq!(results.len(), 2);
+    let ok = at(&results[0], "Ok");
+    assert_eq!(at(ok, "isFile"), &JsonValue::Bool(true));
+    assert_eq!(num_of(at(ok, "size")), 5.0);
+    let err = at(&results[1], "Err");
+    assert_eq!(num_of(at(err, "code")) as i64, -32004);
+}
+
+#[compio::test]
 async fn filesystem_results_come_from_the_executor() {
     let root = workspace();
     let harness = served(&root).await;

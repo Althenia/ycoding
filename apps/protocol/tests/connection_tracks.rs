@@ -261,6 +261,95 @@ fn subscribe_session(
         .unwrap();
 }
 
+#[test]
+fn track_frames_omit_tiny_receipts_and_accept_older_peer_receipts_out_of_order() {
+    let (mut client, mut server) = establish_pair(Budgets::default(), true);
+    subscribe_index(&mut client, &mut server, "index-sub", 4);
+    drain_controls(&mut client, &mut server, 30);
+    server
+        .enqueue_event(
+            index_event("index-event", "session"),
+            EventMetadata {
+                subscription_id: "index-sub".into(),
+                scope: machine_scope(),
+                source_epoch: "source".into(),
+                message_id: None,
+                priority: v5::PriorityMode::Interactive,
+            },
+            30,
+        )
+        .unwrap();
+    let (mut event, track, _) = handoff_one(&mut server, 70).unwrap();
+    assert_eq!(track.as_deref(), Some("index"));
+    assert_eq!(event.tiny_consumed_through, None);
+
+    let (ping, _, _) = handoff_one(&mut client, 20_003).unwrap();
+    let sent = ping.delivery_ordinal;
+    assert!(deliver(&mut server, ping, 20_003).is_empty());
+    let (pong, _, _) = handoff_one(&mut server, 20_003).unwrap();
+    assert_eq!(pong.tiny_consumed_through, sent);
+    assert!(deliver(&mut client, pong, 20_003).is_empty());
+    assert_eq!(client.stats().handed_bytes[3], 0);
+
+    event.tiny_consumed_through = Some(1);
+    assert!(matches!(
+        deliver(&mut client, event, 20_003).as_slice(),
+        [Decision::Events(_)]
+    ));
+    assert_eq!(client.stats().handed_bytes[3], 0);
+}
+
+#[test]
+fn simultaneous_tiny_credit_bursts_leave_room_for_both_probe_replies() {
+    let (mut client, mut server) = establish_pair(
+        Budgets {
+            tiny_queue_count: 4,
+            ..Budgets::default()
+        },
+        true,
+    );
+    let mut from_client = Vec::new();
+    let mut from_server = Vec::new();
+    for (id, now) in [("first", 4), ("second", 30)] {
+        subscribe_index(&mut client, &mut server, id, now);
+        from_client.push(handoff_one(&mut client, now + 25).unwrap().0);
+        from_server.push(handoff_one(&mut server, now + 25).unwrap().0);
+    }
+    assert_eq!(client.next_deadline(), Some(55));
+    assert_eq!(server.next_deadline(), Some(55));
+    for (conn, frames) in [
+        (&mut client, &mut from_client),
+        (&mut server, &mut from_server),
+    ] {
+        let (probe, _, _) = handoff_one(conn, 55).unwrap();
+        assert!(matches!(
+            probe.body,
+            Some(v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Ping(_)),
+            }))
+        ));
+        frames.push(probe);
+    }
+    for (conn, frames) in [(&mut server, from_client), (&mut client, from_server)] {
+        for frame in frames {
+            assert!(deliver(conn, frame, 56).is_empty());
+        }
+    }
+    let (client_pong, _, _) = handoff_one(&mut client, 56).unwrap();
+    let (server_pong, _, _) = handoff_one(&mut server, 56).unwrap();
+    for (conn, pong) in [(&mut client, server_pong), (&mut server, client_pong)] {
+        assert!(matches!(
+            pong.body,
+            Some(v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Pong(_)),
+            }))
+        ));
+        assert!(deliver(conn, pong, 57).is_empty());
+        assert!(handoff_one(conn, 57).is_none());
+        assert_eq!(conn.next_deadline(), Some(20_055));
+    }
+}
+
 fn subscribe_log(
     client: &mut Connection,
     server: &mut Connection,

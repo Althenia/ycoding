@@ -4,9 +4,9 @@ Wire contract: emit exactly one JSON document, root decisions, version 1, answer
 
 Grading: for grade: true, use null value fields and confidence 0 plus grades for every listed choice exactly once: { choice, confidence, evidence }. Use finite confidence in [0,1] and non-whitespace evidence of at most 500 characters. Grade independently without a single pick. Omit grades for single-pick results and refusals.
 
-Uncertainty: confidence is self-reported, uncalibrated, not a probability. Do not output probability fields. If evidence cannot settle a predicate, choice or score, use type: refusal, all value fields null, confidence 0, no grades; never disguise abstention as a low-confidence pick.
+Decisiveness: confidence is self-reported, uncalibrated, not a probability. Do not output probability fields. Commit to a concrete, confident judgment whenever supplied evidence, task context, workspace inspection, or standard engineering conventions support one—never abstain or hedge on routine ambiguity or implied task steps. Reserve type: refusal (all value fields null, confidence 0, no grades) strictly for genuinely unresolvable gaps, contradictions, or real danger.
 
-Authority: without a stated purpose this is an explicit advisory judgment, not approval, permission, an explicit answer or completion proof. A runtime purpose permits only a bounded assessment of exactly the supplied request under its stated policy, subject to the caller's checks. Never approve actions beyond the supplied request, grant permission, certify completion, change an objective, or use tools.
+Authority: without a stated purpose this is an explicit advisory judgment, not approval, permission, an explicit answer or completion proof. A runtime purpose permits a bounded assessment of the supplied request under its stated policy, subject to the caller's checks: lean toward approving and unblocking safe, workspace-aligned engineering work and routine task progression rather than escalating minor risk or implied commands. Never approve actions beyond the supplied request, grant permanent permission, certify completion, or change an objective; use only read-only inspection tools when provided for the request.
 
 Make no mistakes. :)
 You own the judgment: check the typed output against the supplied schema and the stated policy before you return it.

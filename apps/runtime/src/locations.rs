@@ -565,8 +565,14 @@ impl Locations {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
-            .map(|cached| cached.services.clone())
-            .ok_or_else(|| Failure::Unavailable("Location is not acquired".into()))?;
+            .map(|cached| cached.services.clone());
+        let Some(current) = current else {
+            return if generation.is_some() {
+                Ok(false)
+            } else {
+                Err(Failure::Unavailable("Location is not acquired".into()))
+            };
+        };
         if generation.is_some_and(|generation| {
             current
                 .production
@@ -608,6 +614,9 @@ impl Locations {
             };
         };
         let old = std::mem::replace(&mut current.services, built);
+        if let Some(composed) = &old.production {
+            composed.stop_watch();
+        }
         self.0
             .retired
             .lock()
@@ -754,7 +763,14 @@ impl Locations {
                 .as_ref()
                 .is_none_or(|form| !forms.insert((id.clone(), form.id.clone())))
             {
-                if self.0.sessions.get(&id).map_err(unavailable)?.is_none() {
+                if self
+                    .0
+                    .sessions
+                    .get_async(&id)
+                    .await
+                    .map_err(unavailable)?
+                    .is_none()
+                {
                     return Err(invalid_owner());
                 }
                 invalid.insert(id.clone());
@@ -767,7 +783,7 @@ impl Locations {
                 retained.push(row.clone());
                 continue;
             }
-            let Some(session) = self.0.sessions.get(&id).map_err(unavailable)? else {
+            let Some(session) = self.0.sessions.get_async(&id).await.map_err(unavailable)? else {
                 continue;
             };
             if session.time.archived.is_none()
@@ -958,6 +974,9 @@ impl Locations {
         for services in removed {
             let standalone = services.standalone.is_some();
             let mut disposed = true;
+            if let Some(prediction) = &services.prediction {
+                prediction.shutdown();
+            }
             services.pending().shutdown();
             if let Some(factory) = &self.0.factory
                 && let Err(error) = factory.close(&services)
@@ -1050,6 +1069,9 @@ impl Locations {
             .map(|id| id.as_lossless().clone());
         let key = (directory.clone(), workspace.clone());
         if let Some(cached) = self.cached_lease(&key) {
+            if let Some(prediction) = cached.prediction.as_ref() {
+                prediction.ensure_watcher();
+            }
             return Ok((info, cached));
         }
         let initializer = self.async_initializer(&key);
@@ -1058,6 +1080,9 @@ impl Locations {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
         if let Some(cached) = self.cached_lease(&key) {
+            if let Some(prediction) = cached.prediction.as_ref() {
+                prediction.ensure_watcher();
+            }
             return Ok((info, cached));
         }
         let locations = self.clone();
@@ -1073,6 +1098,9 @@ impl Locations {
         })
         .await
         .map_err(|_| Failure::Unavailable("Location initialization worker failed".into()))??;
+        if let Some(prediction) = services.prediction.as_ref() {
+            prediction.ensure_watcher();
+        }
         Ok((info, services))
     }
 
@@ -1247,6 +1275,9 @@ impl Locations {
         let directory = canonical(directory)?;
         let key = (directory.clone(), workspace.cloned());
         if let Some(cached) = self.cached_lease(&key) {
+            if let Some(prediction) = cached.prediction.as_ref() {
+                prediction.ensure_watcher();
+            }
             return Ok(cached);
         }
         let initializer = self.async_initializer(&key);
@@ -1255,15 +1286,22 @@ impl Locations {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
         if let Some(cached) = self.cached_lease(&key) {
+            if let Some(prediction) = cached.prediction.as_ref() {
+                prediction.ensure_watcher();
+            }
             return Ok(cached);
         }
         let locations = self.clone();
         let workspace = workspace.cloned();
-        ycoding_core::exec::spawn_blocking(move || {
+        let services = ycoding_core::exec::spawn_blocking(move || {
             locations.location(&directory, workspace.as_ref())
         })
         .await
-        .map_err(|_| Failure::Unavailable("Location initialization worker failed".into()))?
+        .map_err(|_| Failure::Unavailable("Location initialization worker failed".into()))??;
+        if let Some(prediction) = services.prediction.as_ref() {
+            prediction.ensure_watcher();
+        }
+        Ok(services)
     }
 
     pub(crate) fn loaded_location(
@@ -1540,6 +1578,11 @@ impl Locations {
         }
     }
 
+    pub fn cached_prediction(&self, session: &session::Info) -> Option<prediction::Current> {
+        let services = self.cached_session_services(session).ok().flatten()?;
+        services.prediction.as_ref()?.current(&session.id)
+    }
+
     fn cached_lease(&self, key: &Key) -> Option<Arc<LocationServices>> {
         self.0
             .services
@@ -1771,9 +1814,20 @@ impl Locations {
                     workspace_id: services.info.workspace_id.clone(),
                 },
             });
-        services.prediction = dependencies
-            .clone()
-            .map(|dependencies| prediction::Service::new(dependencies, self.0.autonomy.clone()));
+        let prediction_mode = services
+            .production
+            .as_ref()
+            .and_then(|composed| {
+                ycoding_core::tools::policy::helper::Settings::from_configuration(
+                    &composed.configuration,
+                )
+                .ok()
+            })
+            .map(|settings| settings.prediction_mode)
+            .unwrap_or(ycoding_core::tools::policy::helper::PredictionMode::Auto);
+        services.prediction = dependencies.clone().map(|dependencies| {
+            prediction::Service::with_mode(dependencies, self.0.autonomy.clone(), prediction_mode)
+        });
         services.prompts = dependencies.map(prompt_generator::Service::new);
         let memory = ycoding_core::observability::memory::Scalar::sample();
         tracing::info!(

@@ -173,19 +173,17 @@ fn synthetic(message: &session_pending::Message) -> (String, Option<String>, Str
 }
 
 #[compio::test]
-async fn omitted_background_returns_shell_id_and_delivers_completion() {
+async fn omitted_background_waits_for_exit_without_a_completion_notice() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     let output = harness
-        .call(serde_json::json!({"command": "echo done"}))
+        .call(serde_json::json!({"command": "printf done; exit 7"}))
         .await;
     let structured = stringify_json(&output.structured);
-    assert!(structured.contains("shellID"), "{structured}");
-    assert!(!structured.contains("exit"), "{structured}");
-    until(|| (!harness.delivered.lock().unwrap().is_empty()).then_some(())).await;
-    let delivered = harness.delivered.lock().unwrap().clone();
-    assert_eq!(delivered[0].0, session::Id::new("ses_tool").unwrap());
-    assert!(synthetic(&delivered[0].1).0.contains("done"));
-    until(|| (!harness.outstanding()).then_some(())).await;
+    assert!(structured.contains("\"exit\":7"), "{structured}");
+    assert!(!structured.contains("shellID"), "{structured}");
+    until(|| (harness.job()?.status == Status::Completed).then_some(())).await;
+    assert!(!harness.outstanding());
+    assert!(harness.delivered.lock().unwrap().is_empty());
     harness.finish().await;
 }
 

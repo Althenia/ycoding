@@ -105,7 +105,7 @@ pub async fn prepare(
                             route_id = route_id,
                             "Session context hook failed"
                         );
-                        output.messages.push(llm::Message::user(
+                        output.messages.push(llm::Message::context(
                             "Session context hook failed; its changes may be incomplete.",
                         ));
                         continue;
@@ -139,7 +139,7 @@ pub async fn prepare(
                 let message_values = next
                     .field::<Vec<JsonValue>>("messages")
                     .map_err(|_| Error::Schema)?;
-                let messages = message_values
+                let mut messages = message_values
                     .iter()
                     .map(read_message)
                     .collect::<Result<Vec<_>, _>>()?;
@@ -158,7 +158,7 @@ pub async fn prepare(
                     );
                 }
                 let mut origins = BTreeSet::new();
-                for (message, value) in messages.iter().zip(&message_values) {
+                for (message, value) in messages.iter_mut().zip(&message_values) {
                     let origin = match decoder(value)?
                         .optional::<f64>("origin")
                         .map_err(|_| Error::Unauthorized)?
@@ -201,6 +201,7 @@ pub async fn prepare(
                     {
                         return Err(Error::Unauthorized);
                     }
+                    message.context_only = original.context_only;
                 }
                 let mut names = BTreeSet::new();
                 let tools = tools
@@ -370,6 +371,7 @@ fn read_message(value: &JsonValue) -> Result<llm::Message, Error> {
             .map(read_part)
             .collect::<Result<Vec<_>, _>>()?,
         volatile: value.field("volatile").map_err(|_| Error::Schema)?,
+        context_only: true,
         metadata: value.optional("metadata").map_err(|_| Error::Schema)?,
         native: value.optional("native").map_err(|_| Error::Schema)?,
     })

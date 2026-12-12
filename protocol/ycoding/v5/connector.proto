@@ -8,6 +8,32 @@ import "ycoding/v5/session.proto";
 
 option (ycoding.v5.operation_range) = { first: 5000 last: 5099 };
 
+message session_file_read_Request_params {
+  required LosslessString sessionID = 1;
+  required LosslessString path = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+}
+
+message session_file_read_Request {
+  required session_file_read_Request_params params = 1;
+}
+
+message session_file_read_Result {
+  required bytes data = 1 [(ycoding.v5.constraints) = { count_max: 4194304 }];
+}
+
+message session_file_open_Request_params {
+  required LosslessString sessionID = 1;
+  required LosslessString path = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+}
+
+message session_file_open_Request {
+  required session_file_open_Request_params params = 1;
+}
+
+message session_file_open_Result {
+  required bool started = 1;
+}
+
 enum Connector_AuthInfo_methodsItem_type {
   CONNECTOR_AUTHINFO_METHODSITEM_TYPE_KEY = 1 [(ycoding.v5.domain_label) = "key"];
   CONNECTOR_AUTHINFO_METHODSITEM_TYPE_OAUTH = 2 [(ycoding.v5.domain_label) = "oauth"];
@@ -793,6 +819,38 @@ message Connector_McpResponse {
 
 
 service connector {
+  rpc session_file_open(session_file_open_Request) returns (session_file_open_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5055
+      diagnostic_name: "session.file.open"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_file_read(session_file_read_Request) returns (session_file_read_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5054
+      diagnostic_name: "session.file.read"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
   rpc provider_auth_list(provider_auth_list_Request) returns (provider_auth_list_Result) {
     option (ycoding.v5.operation) = {
       operation_id: 5000

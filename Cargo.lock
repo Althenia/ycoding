@@ -11733,7 +11733,6 @@ dependencies = [
  "compio",
  "futures-channel",
  "futures-util",
- "icu_segmenter",
  "image 0.25.10",
  "insta",
  "iocraft",

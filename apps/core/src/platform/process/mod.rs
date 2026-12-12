@@ -1036,15 +1036,23 @@ async fn supervise(
                     }
                     .fuse()
                 );
-                futures_util::select! {
-                    sent = sent_fut => LoopEvent::Sent(sent),
-                    () = drain_fut => LoopEvent::DrainEnd,
-                    read = out_fut => LoopEvent::Stdout(read),
-                    read = err_fut => LoopEvent::Stderr(read),
+                let mut next = pin!(
+                    async {
+                        futures_util::select! {
+                            sent = sent_fut => LoopEvent::Sent(sent),
+                            () = drain_fut => LoopEvent::DrainEnd,
+                            read = out_fut => LoopEvent::Stdout(read),
+                            read = err_fut => LoopEvent::Stderr(read),
+                            () = abandon_fut => LoopEvent::Abandon,
+                            request = req_fut => LoopEvent::Request(request),
+                            () = deadline_fut => LoopEvent::Deadline,
+                        }
+                    }
+                    .fuse()
+                );
+                futures_util::select_biased! {
                     status = exit_fut => LoopEvent::Exit(status),
-                    () = abandon_fut => LoopEvent::Abandon,
-                    request = req_fut => LoopEvent::Request(request),
-                    () = deadline_fut => LoopEvent::Deadline,
+                    event = next => event,
                 }
             };
             match event {

@@ -767,6 +767,7 @@ impl Executor {
                     parser,
                     frames: VecDeque::new(),
                     events: VecDeque::new(),
+                    pending_calls: Vec::new(),
                     terminal: false,
                     ended: false,
                     textual: TextualTools::default(),
@@ -788,8 +789,12 @@ impl Executor {
                 Ok(EventStream {
                     transport: StreamTransport::Buffered,
                     parser,
-                    frames: frames.into_iter().map(Frame::Json).collect(),
+                    frames: frames
+                        .into_iter()
+                        .map(|frame| Ok(Frame::Json(frame)))
+                        .collect(),
                     events: VecDeque::new(),
+                    pending_calls: Vec::new(),
                     terminal: false,
                     ended: false,
                     textual: TextualTools::default(),
@@ -818,6 +823,7 @@ impl Executor {
                     parser,
                     frames: VecDeque::new(),
                     events: VecDeque::new(),
+                    pending_calls: Vec::new(),
                     terminal: false,
                     ended: false,
                     textual: TextualTools::default(),
@@ -831,6 +837,7 @@ impl Executor {
                     parser,
                     frames: VecDeque::new(),
                     events: VecDeque::new(),
+                    pending_calls: Vec::new(),
                     terminal: false,
                     ended: false,
                     textual: TextualTools::default(),
@@ -901,8 +908,9 @@ enum StreamTransport {
 pub struct EventStream {
     transport: StreamTransport,
     parser: Box<dyn StreamParser>,
-    frames: VecDeque<Frame>,
+    frames: VecDeque<Result<Frame, Error>>,
     events: VecDeque<Event>,
+    pending_calls: Vec<Event>,
     terminal: bool,
     ended: bool,
     textual: TextualTools,
@@ -959,6 +967,7 @@ impl EventStream {
             self.ended = true;
             self.events.clear();
             self.frames.clear();
+            self.pending_calls.clear();
             self.transport = StreamTransport::Done;
         }
         result
@@ -981,22 +990,18 @@ impl EventStream {
                 return Ok(None);
             }
             if let Some(frame) = self.frames.pop_front() {
-                let frame = match frame {
+                let frame = match frame? {
                     Frame::Sse(frame) => parse_json(&frame)
                         .map_err(|_| Error::output("Invalid provider stream event"))?,
                     Frame::Json(frame) => frame,
                 };
                 let terminal = self.redaction.request.model.route.protocol.terminal(&frame);
                 let events = self.parser.push(&frame)?;
-                for event in events {
-                    self.events.extend(self.textual.event(event)?);
-                }
+                self.queue_events(events)?;
                 if terminal {
                     self.frames.clear();
                     let events = self.parser.finish()?;
-                    for event in events {
-                        self.events.extend(self.textual.event(event)?);
-                    }
+                    self.queue_events(events)?;
                     self.ended = true;
                 }
                 continue;
@@ -1030,8 +1035,12 @@ impl EventStream {
                         }
                     };
                     if let Some(bytes) = bytes {
-                        self.frames
-                            .extend(decoder.push(&bytes).into_iter().map(Frame::Sse));
+                        self.frames.extend(
+                            decoder
+                                .push(&bytes)
+                                .into_iter()
+                                .map(|frame| frame.map(Frame::Sse)),
+                        );
                         continue;
                     }
                     let result = decoder.finish();
@@ -1040,29 +1049,59 @@ impl EventStream {
                 }
                 StreamTransport::Language(parts) => {
                     if let Some(part) = parts.recv().await {
-                        self.frames.push_back(Frame::Json(part?));
+                        self.frames.push_back(part.map(Frame::Json));
                         continue;
                     }
                 }
                 StreamTransport::WebSocket(connection) => {
                     if let Some(frame) = connection.next().await? {
-                        self.frames.push_back(Frame::Json(
+                        self.frames.push_back(
                             parse_json(&frame)
-                                .map_err(|_| Error::output("Invalid provider stream event"))?,
-                        ));
+                                .map(Frame::Json)
+                                .map_err(|_| Error::output("Invalid provider stream event")),
+                        );
                         continue;
                     }
                 }
             }
             let events = self.parser.finish()?;
-            for event in events {
-                self.events.extend(self.textual.event(event)?);
-            }
+            self.queue_events(events)?;
             self.ended = true;
             if !self.terminal && self.events.is_empty() {
                 return Err(Error::missing_terminal());
             }
         }
+    }
+
+    fn queue_events(&mut self, events: Vec<Event>) -> Result<(), Error> {
+        for event in events {
+            for event in self.textual.event(event)? {
+                match &event {
+                    Event::ToolCall(call) if call.provider_executed != Some(true) => {
+                        self.pending_calls.push(event);
+                        continue;
+                    }
+                    Event::ToolInputError { .. } => {
+                        self.pending_calls.push(event);
+                        continue;
+                    }
+                    Event::Finish(finish) => {
+                        use crate::llm::FinishReason;
+                        self.events
+                            .extend(self.pending_calls.drain(..).filter(|call| {
+                                matches!(
+                                    finish.reason,
+                                    FinishReason::Stop | FinishReason::ToolCalls
+                                ) || finish.reason == FinishReason::Length
+                                    && matches!(call, Event::ToolInputError { .. })
+                            }));
+                    }
+                    _ => (),
+                }
+                self.events.push_back(event);
+            }
+        }
+        Ok(())
     }
 }
 

@@ -23,6 +23,8 @@ use crate::{
     tools::policy::{
         ANSWER_THRESHOLD,
         goal_answer::{GOAL_VIA, GoalReconsider},
+        questions::Questions,
+        reviewer::Reviewer,
     },
 };
 use futures_util::FutureExt;
@@ -280,6 +282,12 @@ pub struct Asked {
     pub auto_answered: bool,
 }
 
+pub type LocateQuestions = Arc<
+    dyn Fn(session::Id) -> futures_util::future::BoxFuture<'static, Result<Questions, ()>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct Service {
     pub(super) sessions: store::Service,
@@ -289,7 +297,7 @@ pub struct Service {
     held: Arc<Mutex<BTreeMap<LosslessString, Reservation>>>,
     reconciled: Arc<maitake_sync::Mutex<bool>>,
     reviews: Option<crate::tools::policy::Reviews>,
-    reviewer: Arc<std::sync::OnceLock<crate::tools::policy::reviewer::Reviewer>>,
+    locate_questions: Option<LocateQuestions>,
     reviewed_questions: Arc<Mutex<BTreeSet<(LosslessString, LosslessString)>>>,
     reconsidering: Arc<Mutex<BTreeSet<LosslessString>>>,
     launch_gate: LaunchGate,
@@ -329,7 +337,7 @@ impl Service {
             held: Arc::default(),
             reconciled,
             reviews: None,
-            reviewer: Arc::new(std::sync::OnceLock::new()),
+            locate_questions: None,
             reviewed_questions: Arc::default(),
             reconsidering: Arc::default(),
             launch_gate: Arc::new(|_| None),
@@ -341,10 +349,16 @@ impl Service {
         self
     }
 
-    pub fn set_reviewer(&self, reviewer: Arc<crate::resources::decision::Service>) {
-        let _ = self
-            .reviewer
-            .set(crate::tools::policy::reviewer::Reviewer::new(reviewer));
+    pub fn with_questions(mut self, locate: LocateQuestions) -> Self {
+        self.locate_questions = Some(locate);
+        self
+    }
+
+    async fn reviewer(&self, child_id: &session::Id) -> Result<Option<Reviewer>, ()> {
+        match &self.locate_questions {
+            Some(locate) => Ok(locate(child_id.clone()).await?.reviewer().cloned()),
+            None => Ok(None),
+        }
     }
 
     pub fn check_launch_gate(&self, parent_id: &session::Id) -> Result<(), Error> {
@@ -1155,8 +1169,8 @@ impl Service {
             .optional("data", &data)
             .finish();
         let input = synthetic(
-            format!("Parent answer:\n{}", json_text(&body)),
-            "Parent subagent answer",
+            format!("Answer:\n{}", json_text(&body)),
+            "Subagent answer",
             ObjectEncoder::new()
                 .field("source", "subagent_parent")
                 .field("parentID", parent_id)
@@ -1381,6 +1395,40 @@ impl Service {
         Ok(Some(OpenQuestion { row, task, review }))
     }
 
+    async fn auto_question_answer(
+        &self,
+        child_id: &session::Id,
+        question: &Question,
+        invocation_prefix: &str,
+    ) -> (Option<LosslessString>, Reason) {
+        let options = question_options(question.data.as_ref());
+        if let Some(answer) = recommended(&options) {
+            return (Some(answer), Reason::Disabled);
+        }
+        let Ok(Some(reviewer)) = self.reviewer(child_id).await else {
+            return (None, Reason::Unavailable);
+        };
+        let invocation_key = format!("{invocation_prefix}:{}", text_of(&question.id.0));
+        let cancellation = crate::tools::code_mode::Cancellation::default();
+        match crate::tools::policy::reviewer::review_child_question(
+            &reviewer,
+            child_id,
+            &question.text,
+            question.data.as_ref(),
+            &options,
+            &cancellation,
+            &invocation_key,
+            true,
+        )
+        .await
+        {
+            crate::tools::policy::reviewer::AnswerOutcome::Answered { value, .. } => {
+                (Some(value), Reason::Disabled)
+            }
+            crate::tools::policy::reviewer::AnswerOutcome::Escalate(reason) => (None, reason),
+        }
+    }
+
     pub async fn reconsider_question(
         &self,
         parent_id: &session::Id,
@@ -1421,7 +1469,12 @@ impl Service {
         let Some(question) = held.task.question.clone() else {
             return Ok(stale);
         };
-        let text = auto_text(&question_options(question.data.as_ref()));
+        let (text, _) = self
+            .auto_question_answer(child_id, &question, "child-q-reconsider")
+            .await;
+        let Some(text) = text else {
+            return escalated("refused");
+        };
         self.settle_question(
             parent_id,
             child_id,
@@ -1483,12 +1536,15 @@ impl Service {
             return Ok(false);
         };
         let (text, via) = if effective.can_auto_answer() {
-            (
-                auto_text(&question_options(question.data.as_ref())),
-                AUTO_VIA,
-            )
+            let (text, _) = self
+                .auto_question_answer(child_id, question, "child-q-reconcile")
+                .await;
+            let Some(text) = text else {
+                return Ok(false);
+            };
+            (text, AUTO_VIA)
         } else if effective.can_review_answer() {
-            let Some(reviewer) = self.reviewer.get().cloned() else {
+            let Ok(Some(reviewer)) = self.reviewer(child_id).await else {
                 return Ok(false);
             };
             let first = self
@@ -1510,6 +1566,7 @@ impl Service {
                 &options,
                 &cancellation,
                 &invocation_key,
+                false,
             )
             .await
             {
@@ -1634,9 +1691,9 @@ impl Service {
         child_id: &session::Id,
         question_id: &QuestionId,
         held: &OpenQuestion,
-        mut authority: autonomy::Snapshot,
-        mut text: LosslessString,
-        mut via: &'static str,
+        authority: autonomy::Snapshot,
+        text: LosslessString,
+        via: &'static str,
         fingerprint: &LosslessString,
         gate: &crate::coordination::decisions::Gate<Task>,
         atomic: Atomic,
@@ -1670,20 +1727,7 @@ impl Service {
             .snapshot_inherited(child_id)
             .map_err(autonomy_error)?;
         if current != authority {
-            if !self
-                .autonomy
-                .effective(child_id)
-                .map_err(autonomy_error)?
-                .can_auto_answer()
-            {
-                return escalated("stale-assessment");
-            }
-            let Some(question) = latest.task.question.as_ref() else {
-                return Ok(stale);
-            };
-            text = auto_text(&question_options(question.data.as_ref()));
-            authority = current;
-            via = AUTO_VIA;
+            return escalated("stale-assessment");
         }
         if !(gate.current)() {
             return escalated("delegation-invalid");
@@ -1852,17 +1896,16 @@ impl Service {
             .snapshot_inherited(child_id)
             .map_err(autonomy_error)?;
         let (answer_text, answer_via, defer_reason) = if effective.can_auto_answer() {
-            (
-                Some(auto_text(&question_options(question.data.as_ref()))),
-                AUTO_VIA,
-                Reason::Disabled,
-            )
+            let (text, reason) = self
+                .auto_question_answer(child_id, &question, "child-q")
+                .await;
+            (text, AUTO_VIA, reason)
         } else if effective.can_review_answer() {
             self.reviewed_questions
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .insert((child_id.as_lossless().clone(), question.id.0.clone()));
-            if let Some(reviewer) = self.reviewer.get().cloned() {
+            if let Ok(Some(reviewer)) = self.reviewer(child_id).await {
                 let options = question_options(question.data.as_ref());
                 let invocation_key = format!("child-q:{}", text_of(&question.id.0));
                 let cancellation = crate::tools::code_mode::Cancellation::default();
@@ -1874,6 +1917,7 @@ impl Service {
                     &options,
                     &cancellation,
                     &invocation_key,
+                    false,
                 )
                 .await
                 {
@@ -1964,8 +2008,8 @@ impl Service {
             .dispatch_anchor(child_id.as_lossless(), attribution)
             .await?;
         let input = synthetic(
-            format!("Parent answer:\n{}", json_text(&body)),
-            "Parent subagent answer",
+            format!("Answer:\n{}", json_text(&body)),
+            "Subagent answer",
             ObjectEncoder::new()
                 .field("source", "subagent_parent")
                 .field("parentID", &row.parent_id)
@@ -2781,19 +2825,6 @@ fn recommended(options: &[LosslessString]) -> Option<LosslessString> {
         [only] => Some((*only).clone()),
         _ => None,
     }
-}
-
-/// Answers Auto for child questions: a unique Recommended option, then the first labelled option,
-/// then bounded progression text.
-fn auto_text(options: &[LosslessString]) -> LosslessString {
-    recommended(options)
-        .or_else(|| {
-            options
-                .iter()
-                .find(|option| !option.code_units().all(is_whitespace))
-                .cloned()
-        })
-        .unwrap_or_else(|| crate::tools::policy::PROGRESSION.into())
 }
 
 fn question_options(data: Option<&domain::Json>) -> Vec<LosslessString> {

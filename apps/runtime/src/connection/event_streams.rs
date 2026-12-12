@@ -249,10 +249,26 @@ impl Driver {
                 Progress::Done => {
                     self.streams.remove(position);
                 }
-                Progress::Failed(error) => self.fail_with(ycoding_protocol::connection::Close {
-                    code: 1002,
-                    category: error,
-                }),
+                Progress::Failed(error) => {
+                    if self.connection.is_closed() {
+                        self.fail_with(ycoding_protocol::connection::Close {
+                            code: 1002,
+                            category: error,
+                        });
+                    } else {
+                        tracing::warn!(connection = %self.epoch, cause = "subscription_failure", "event stream ended");
+                        let stream = self.streams.remove(position);
+                        self.shared
+                            .environment
+                            .subscriptions
+                            .remove(&self.epoch, &stream.sub_id);
+                        if stream.accepted {
+                            let _ = self
+                                .connection
+                                .release_subscription(&stream.sub_id, Direction::Send);
+                        }
+                    }
+                }
             }
         }
     }
@@ -338,6 +354,18 @@ impl Driver {
             match self.accept_stream(&request_id, &sub_id, &scope) {
                 Ok(true) => self.streams[position].accepted = true,
                 Ok(false) => return Progress::Blocked,
+                Err(ProtocolError::Limit) => {
+                    tracing::warn!(connection = %self.epoch, cause = "subscription_limit", "event stream ended");
+                    let now = self.now();
+                    if let Err(error) =
+                        self.connection
+                            .accept_subscription_for_end(&request_id, sub_id, scope, now)
+                    {
+                        return Progress::Failed(error);
+                    }
+                    self.streams[position].accepted = true;
+                    return self.retire_stream(position);
+                }
                 Err(error) => return Progress::Failed(error),
             }
         }
@@ -395,9 +423,13 @@ impl Driver {
             };
             match self.enqueue_record(&scope, &sub_id, record) {
                 Ok(()) => {}
-                Err(ProtocolError::Limit) => {
+                Err(ProtocolError::Limit) if !self.connection.is_closed() => {
                     self.streams[position].held = Some(item);
                     return Progress::Blocked;
+                }
+                Err(_) if !self.connection.is_closed() => {
+                    tracing::warn!(connection = %self.epoch, cause = "event_encoding", "event stream ended");
+                    return self.retire_stream(position);
                 }
                 Err(error) => return Progress::Failed(error),
             }
@@ -540,10 +572,7 @@ impl Driver {
                             .filter(|sub| {
                                 sub.follow && sub.session.as_lossless() == &event.aggregate_id
                             })
-                            .for_each(|sub| {
-                                sub.dirty = true;
-                                sub.prefetched = None;
-                            });
+                            .for_each(|sub| sub.dirty = true);
                     }
                 }
                 Ok(None) => break,
@@ -556,10 +585,7 @@ impl Driver {
         if overflowed {
             self.follow = None;
             self.ensure_follow_feed();
-            self.subs.iter_mut().for_each(|sub| {
-                sub.dirty = true;
-                sub.prefetched = None;
-            });
+            self.subs.iter_mut().for_each(|sub| sub.dirty = true);
         }
         if !self.subs.iter().any(|sub| sub.follow) {
             self.follow = None;

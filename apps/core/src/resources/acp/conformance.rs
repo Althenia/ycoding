@@ -463,7 +463,7 @@ async fn v1_prompt_supports_compacted_checkpoint_with_restored_skills_and_tool_r
     let (client, mut peer) = Peer::connect().await;
     let history = [
         json!({"role":"user","content":[{"type":"text","text":"<conversation-checkpoint>\nSummary of objective\n</conversation-checkpoint>"}]}),
-        json!({"role":"user","content":[{"type":"text","text":"<skill name=\"rust-developer\">Use targeted tests</skill>"}]}),
+        json!({"role":"user", "ycodingPromptContext":true, "content":[{"type":"text","text":"<skill name=\"rust-developer\">Use targeted tests</skill>"}]}),
         json!({"role":"assistant","content":[{"type":"tool-call","toolCallId":"call_1","toolName":"read","input":{"path":"a.rs"}}]}),
         json!({"role":"tool","content":[{"type":"tool-result","toolCallId":"call_1","toolName":"read","output":{"type":"text","value":"fn main() {}"}}]}),
     ];
@@ -473,6 +473,7 @@ async fn v1_prompt_supports_compacted_checkpoint_with_restored_skills_and_tool_r
         let text = prompt["params"]["prompt"][0]["text"].as_str().unwrap();
         assert!(text.contains("rust-developer"), "{text}");
         assert!(text.contains("fn main() {}"), "{text}");
+        assert!(!text.contains("ycodingPromptContext"), "{text}");
         assert!(
             text.contains("Current user request:\n<conversation-checkpoint>"),
             "{text}"
@@ -483,6 +484,27 @@ async fn v1_prompt_supports_compacted_checkpoint_with_restored_skills_and_tool_r
     let (response, ()) = futures_util::join!(prompt, agent);
     assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
     client.close().await.unwrap();
+}
+
+#[test]
+fn lowering_marks_history_context_without_marking_user_input() {
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.messages.extend([
+        llm::Message::user("Current question"),
+        llm::Message::context("Restored skill"),
+    ]);
+    let body = super::AcpProtocol.lower(&request).unwrap();
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(&body)).unwrap();
+    let history = body["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] == "user")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(history[0][super::PROMPT_CONTEXT], Value::Null);
+    assert_eq!(history[1][super::PROMPT_CONTEXT], true);
+    assert!(prompt_rejection(&history, &[0], true).is_none());
 }
 
 #[test]
@@ -1351,6 +1373,49 @@ fn unanswered_assistant_tail_keeps_the_current_input_promptable() {
     ];
     assert!(prompt_rejection(&superseded, &[0], true).is_some());
     assert!(prompt_rejection(&superseded, &[1], true).is_none());
+}
+
+#[test]
+fn superseded_input_cannot_start_a_fresh_or_reused_prompt() {
+    let user = |text: &str| json!({"role":"user","content":[{"type":"text","text":text}]});
+    let previous = vec![user("Previous turn")];
+    let selection = Selection::default();
+    let pending = PendingBatch::default();
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &[]).unwrap();
+    let context = ResumeContext {
+        client_closed: false,
+        system: "sys",
+        system_updates: &[],
+        tools: &json!([]),
+        selection: &selection.options,
+        history: &previous,
+        pending: &pending,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+    let mut history = vec![
+        previous[0].clone(),
+        user("Older request"),
+        user("Latest request"),
+    ];
+    assert!(matches!(
+        resume_state(&context, "sys", &[], &[], None, &selection, &history, &[1]).unwrap(),
+        Resume::Fresh(_)
+    ));
+    assert!(prompt_rejection(&history, &[1], true).is_some());
+    assert!(prompt_rejection(&history, &[2], true).is_none());
+
+    history.push(json!({"role":"tool","content":[]}));
+    assert!(prompt_rejection(&history, &[1], true).is_some());
+    assert!(prompt_rejection(&history, &[2], true).is_none());
+    let context = json!({"role":"user", "ycodingPromptContext":true, "content":[{"type":"text","text":"A restored note"}]});
+    history.push(context.clone());
+    assert!(prompt_rejection(&history, &[1], true).is_some());
+    assert!(prompt_rejection(&history, &[2], true).is_none());
+    history
+        .push(json!({"role":"assistant", "content":[{"type":"text","text":"Already answered"}]}));
+    history.push(context);
+    assert!(prompt_rejection(&history, &[2], true).is_some());
 }
 
 #[test]
@@ -2224,7 +2289,7 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
 }
 
 #[compio::test]
-async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt_append() {
+async fn v1_session_new_registers_typed_bridge_tools_and_appends_instructions() {
     let (client, mut peer) = Peer::connect().await;
     let cwd = std::env::temp_dir();
     let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
@@ -2271,6 +2336,15 @@ async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt
     let agent = async {
         let open = peer.read().await;
         assert_eq!(open["method"], "session/new");
+        assert_eq!(
+            open["params"].pointer("/_meta/antigravity/eagerMcpServers"),
+            Some(&json!([open["params"]["mcpServers"][0]["name"]]))
+        );
+        assert!(
+            open["params"]
+                .pointer("/_meta/antigravity/forceAllToolsEager")
+                .is_none()
+        );
         let append = open["params"]
             .pointer("/_meta/antigravity/systemPrompt/append")
             .and_then(Value::as_str)
@@ -2283,10 +2357,7 @@ async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt
             append.contains("skill://ycoding-tools/references/TOOLS.md"),
             "{append}"
         );
-        assert!(
-            append.contains("exact server name shown in `<mcp_servers>`"),
-            "{append}"
-        );
+        assert!(append.contains("Do not use `call_mcp_tool`"), "{append}");
         assert!(!append.contains("call `read_resource` on that"), "{append}");
         assert!(append.contains("Authoritative session update"), "{append}");
         peer.respond(&open, json!({"sessionId":"fixture-session"}))
@@ -3112,18 +3183,43 @@ fn restricted_text_only_spawn_denies_all_native_and_mcp_tools() {
 }
 
 #[compio::test]
-async fn v1_prompt_closes_text_and_reports_not_found_without_a_successful_finish() {
-    for (chunks, rpc_error, is_failure) in [
+async fn v1_prompt_closes_text_and_reports_provider_rejections_without_a_successful_finish() {
+    use ycoding_ai::provider_error::Reason;
+
+    for (chunks, rpc_error, failure) in [
         (
             vec!["⚠\u{fe0f} NOT_", "FOUND (code 404): Missing resource"],
             false,
-            true,
+            Some((Reason::InvalidRequest, Some(404))),
         ),
-        (vec!["Partial reply"], true, true),
+        (
+            vec!["Partial reply"],
+            true,
+            Some((Reason::InvalidRequest, Some(404))),
+        ),
+        (
+            vec![
+                "⚠\u{fe0f} INVALID_",
+                "ARGUMENT (code 400): Invalid request parameter",
+            ],
+            false,
+            Some((Reason::InvalidRequest, Some(400))),
+        ),
+        (
+            vec!["⚠\u{fe0f} Verification", " Required\n"],
+            false,
+            Some((Reason::Authentication, None)),
+        ),
+        (vec!["Example: ⚠ Verification Required"], false, None),
+        (
+            vec!["⚠ INVALID_ARGUMENT (code 400): An example\nHere is the explanation."],
+            false,
+            None,
+        ),
         (
             vec!["Example: ⚠ NOT_FOUND (code 404): Missing resource"],
             false,
-            false,
+            None,
         ),
     ] {
         let (mut client, mut peer) = Peer::connect().await;
@@ -3179,13 +3275,16 @@ async fn v1_prompt_closes_text_and_reports_not_found_without_a_successful_finish
             panic!("expected a finished prompt");
         };
         let settled = finish_prompt(&tx, text, reasoning, response, context).await;
-        if is_failure {
+        if let Some((reason, status)) = failure {
             let error = settled.unwrap_err();
-            assert_eq!(error.status, Some(404));
-            assert_eq!(
-                error.reason,
-                ycoding_ai::provider_error::Reason::InvalidRequest
-            );
+            assert_eq!(error.status, status);
+            assert_eq!(error.reason, reason);
+            if reason == Reason::Authentication {
+                assert_eq!(error.code.as_deref(), Some("account_verification_required"));
+                assert_eq!(error.should_retry, Some(false));
+                assert_eq!(error.authentication_kind, None);
+                assert!(error.message.contains("official sign-in flow"));
+            }
         } else {
             settled.unwrap();
         }
@@ -3201,7 +3300,7 @@ async fn v1_prompt_closes_text_and_reports_not_found_without_a_successful_finish
         assert_eq!(kinds.iter().filter(|kind| *kind == "text-end").count(), 1);
         assert_eq!(
             kinds.iter().filter(|kind| *kind == "finish").count(),
-            usize::from(!is_failure)
+            usize::from(failure.is_none())
         );
         client.close().await.unwrap();
     }

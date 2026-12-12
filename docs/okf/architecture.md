@@ -24,12 +24,13 @@ sources:
   resource: repo:///CONTRIBUTING.md
 - id: glossary
   resource: repo:///docs/glossary.md
+- id: runtime-doc
+  resource: repo:///docs/runtime.md#runtime-liveness
 generated:
-  by: ycoding/0.16.3
-  at: '2026-12-10T06:39:17Z'
+  by: agent:ycoding
+  at: '2026-12-10T10:43:05Z'
 verified: []
 ---
-
 
 ## Components
 
@@ -57,11 +58,15 @@ In the YCoding workspace `ycoding-schema`, `ycoding-protocol`, `ycoding-crash` a
 
 YCoding stacks three transport layers: v5 is the application protocol of protobuf Frames and operations, MoQ draft-16 is the carrier, and WebTransport over QUIC (`apps/moq/src/compio_webtransport.rs` using `compio-quic` with `feature = "sync"` and `web-transport-proto` synchronous HTTP/3 codecs, mapping close codes `c <-> c + 64`) or QMux over one WebSocket (`apps/moq/src/compio_qmux.rs` using `compio-ws` and `cyper-axum`, matching `apps/shared/src/protocol/v5/moq.ts`) is the byte transport.[^arch-doc] Outbound HTTP uses thread-local per-core `cyper` clients (`HttpClient` in `apps/core/src/exec.rs`, `Executor::default_http()` in `apps/ai/src/route.rs`), inbound HTTP/WebSocket routes serve `axum` routers through `cyper-axum`, TLS uses `compio-tls`, and MCP (`apps/core/src/resources/mcp/`) implements JSON-RPC, sessions, Streamable HTTP/SSE, stdio and OAuth directly in-repo.[^arch-doc] A local YCoding client reads an authenticated health reply, pins the certificate digest it reports, and dials WebTransport to the runtime.[^arch-doc] The YCoding runtime's connector dials the relay outbound, the relay admits only operations whose descriptor lists the `REMOTE_CLIENT` role, the relay and the runtime each refuse a request payload carrying a reserved field number (such as a forged relay context) with `unknown_operation` before forwarding or dispatch, and a remote request cannot name a Location.[^arch-doc] The YCoding relay Worker terminates MoQ on each leg and forwards decoded v5 Frames through its own connection state machines, and it never forwards MoQ objects opaquely.[^arch-doc] The YCoding runtime serves eight HTTP routes, and every other operation is a v5 operation.[^arch-doc]
 
+On an agent reconnect, the relay continues processing results while it admits parked requests to the replacement leg. Failed downstream sends retire only their socket, and an unexpected live source-epoch change resynchronizes only the affected Session.[^arch-doc]
+
 ## Events and Storage
 
 YCoding separates writes, live fan-out, durable downstream projection and prepared reads.[^arch-doc] Each write commits durable events, write-model rows and monotonic `usage_fact` entries in one `Durability::Immediate` redb transaction (`apps/store/src/engine.rs`, `apps/store/src/analytics/facts.rs`), updates the lock-free `SessionIndex` (`apps/core/src/session/index.rs`, `ArcSwapOption<SessionIndexSnapshot>`) synchronously post-commit before the write receipt settles for O(log N + limit) `session.list` and O(1) status/decision/root lookups, with a prepared activity partition that also republishes when process-local live sources (active drains, shell jobs, pending requests) change (a degraded index reports the typed `projection_recovering` error instead of its last snapshot until `ViewConsumers`, woken by the degradation, rebuilds it and re-applies commits made during the rebuild, and an index whose store is closed or fenced fails every read with that store error rather than reporting a Session absent), and publishes committed durable events and live-only items over per-subscriber item- and byte-bounded (32 MiB) queues in `apps/core/src/event_feed.rs` without blocking publishers.[^arch-doc] Downstream consumers (`usage_cells` and `workspace_view` under `ViewConsumers` in `apps/runtime/src/production/view_consumers.rs`, plus `mcp_events`, `GoalDecisions`, `coordination`, subagent `notifier` and the DuckDB analytics mirror) persist durable positions in `consumer_cursor` or durable outboxes woken by the feed or store commits (with periodic wakes every 64 `usage_fact` commits for type-filtered consumers so `facts::retire_batch` never stalls), and edge read endpoints (`usage_dashboard.rs`, `usage_view.rs`, `session/usage_read.rs`, `quota::Service::read_prepared`) return prepared staged rows with stale-while-revalidate `last_good` retention without scanning source requests, rebuilding projections, or refreshing providers on read. Own-Session usage summaries use incremental all-time cells instead of presentation cache slots.[^arch-doc] The YCoding core store is one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on `beta` and `ycoding-<channel>.redb` on any other channel, with a runtime lock file that follows the channel, every write transaction committing with immediate durability, later writes reusing pages freed by deletes, no compaction while the store is open (compaction would take the database exclusively and stall every Session read), and `Client::storage_metrics()` and `Client::active_snapshots()` measuring growth.[^arch-doc] YCoding memory bundles and Harness² versions are authoritative files, the recall index and the vector cache are rebuildable caches, and the embedding model is installed only on request.[^arch-doc] A `session.snapshot` read returns a window of projected messages with a watermark, and a client that detects a gap reads a fresh snapshot because `event.subscribe` replays nothing.[^arch-doc]
 
-Local off-Session reads prefer responsive CorePool workers with queue space, using the Session-affine core when necessary. A read can move before execution if its worker stalls, but a started read is never replayed.[^arch-doc]
+Local off-Session reads prefer responsive CorePool workers with queue space, using its Session-affine core when necessary. A read can move before execution if its worker stalls, but a started read is never replayed.[^arch-doc]
+
+Each local connection caps active handlers independently of its wire request slots. A canceled request retains handler capacity until the worker skips it or returns. Overload settles only the new request as unavailable.[^runtime-doc]
 
 ## Failure and Recovery
 
@@ -107,5 +112,6 @@ When YCoding sources disagree, executable behavior and targeted tests win, then 
 [^product-dir]: repo:///docs/product-direction.md
 [^readme]: repo:///README.md
 [^contrib]: repo:///CONTRIBUTING.md
+[^runtime-doc]: repo:///docs/runtime.md#runtime-liveness
 [^agents]: repo:///AGENTS.md
 [^glossary]: repo:///docs/glossary.md

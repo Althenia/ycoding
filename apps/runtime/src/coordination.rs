@@ -221,7 +221,7 @@ impl MemberCreator for Creator {
     }
     fn worktree_allowed(&self, caller: session::Id) -> Future<'_, bool> {
         Box::pin(async move {
-            let info = self.sessions.get(&caller)?.ok_or_else(|| {
+            let info = self.sessions.get_async(&caller).await?.ok_or_else(|| {
                 session_failure(
                     &caller,
                     Failure::SessionNotFound(convert::readable(caller.as_lossless())),

@@ -125,9 +125,9 @@ export function MiniComposer(props: {
   }
   const collapsed = () => dockCollapsed() && sessionTarget()
   const predictionView = () => props.target && "sessionID" in props.target && remote.state().view?.id === props.target.sessionID ? remote.state().view : undefined
-  const predictionSource = () => predictionView()?.messages.findLast(message => message.kind === "assistant")?.id
+  const predictionSource = () => predictionView()?.prediction?.sourceMessageID
   const dismissedSource = () => remote.state().dismissedPredictions.find((item) => item.scope === modelKey())?.source
-  const prediction = createMemo(() => !props.disabled && !props.running && !collapsed() && remote.state().transport.kind === "open" ? nextMessagePrediction(predictionView(), props.text, dismissedSource()) : undefined)
+  const prediction = createMemo(() => !props.disabled && !collapsed() && remote.state().transport.kind === "open" ? nextMessagePrediction(predictionView(), props.text, dismissedSource()) : undefined)
   const dismissPrediction = () => {
     const scope = modelKey()
     const source = predictionSource()
@@ -144,9 +144,7 @@ export function MiniComposer(props: {
     queueMicrotask(() => { input?.focus({ preventScroll: true }); input?.setSelectionRange(text.length, text.length) })
   }
   createEffect(() => { if (props.text !== "") dismissPrediction() })
-  createEffect(() => { if (remote.state().transport.kind !== "open") dismissPrediction() })
   const promptDraftFocus = remote.select((current) => current.promptDraftFocus, (left, right) => left?.sessionID === right?.sessionID && left?.revision === right?.revision)
-  createEffect(() => { if (predictionView()?.autonomy?.goal?.status === "active") dismissPrediction() })
   createEffect(() => {
     const focus = promptDraftFocus()
     const target = props.target

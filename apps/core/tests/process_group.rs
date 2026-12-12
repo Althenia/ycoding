@@ -24,6 +24,38 @@ const LEADERLESS: u32 = u32::MAX - 1;
 const REPLACEMENT_MEMBER: u32 = u32::MAX - 2;
 const PHANTOM: u32 = u32::MAX - 3;
 
+#[test]
+fn process_cleanup_and_reaping_do_not_wait_for_asyncify_workers() {
+    let mut proactor = compio::driver::ProactorBuilder::new();
+    proactor.thread_pool_limit(1);
+    let runtime = compio::runtime::Runtime::builder()
+        .with_proactor(proactor)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (started, ready) = async_channel::bounded(1);
+        let (release, blocked) = std::sync::mpsc::channel();
+        let worker = compio::runtime::spawn_blocking(move || {
+            started.send_blocking(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(4));
+        });
+        ready.recv().await.unwrap();
+        let start = Instant::now();
+        let result = process::run(
+            process::Command::new("/bin/sh", ["-c", "printf ready; exit 7"]),
+            process::RunOptions::default(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        worker.await.unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.stdout, b"ready");
+        assert_eq!(result.exit.code, Some(7));
+        assert!(elapsed < Duration::from_secs(3), "command took {elapsed:?}");
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum View {
     Native,

@@ -608,21 +608,39 @@ async fn manual_answers_wait_once_for_an_explicit_decision_question() {
 }
 
 #[compio::test]
-async fn explicit_decision_questions_and_missing_recommendations_stay_with_the_human() {
+async fn auto_answers_settle_recommended_choices_but_not_explicit_spending_decisions() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
-    let _first = harness.ask(&owner, "que_plain", PLAIN);
+    let Admission::Pending(first) = harness
+        .questions
+        .ask(question(&owner, "que_recommended", FAST))
+        .unwrap()
+    else {
+        panic!("expected a pending Question under Manual");
+    };
     harness.answers(&owner, DecisionMode::Auto).await;
     let goals = harness.goals(true);
     goals.inspect(&owner).await;
-    assert_eq!(harness.questions.list().len(), 1);
-    assert_eq!(harness.outcomes(&owner), vec!["waiting:refused"]);
+    let answers = ycoding_core::exec::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        answers,
+        vec![vec![ycoding_schema::LosslessString::from(
+            "Fast (Recommended)"
+        )]]
+    );
+    assert!(harness.questions.list().is_empty());
+    assert_eq!(harness.outcomes(&owner), vec!["settled:allowed"]);
+    assert_eq!(harness.synth.0.load(Ordering::SeqCst), 0);
 
     let other = harness.owner("ses_purchase", true, "manual");
     let (_, _wait) = harness.spending(&other, "per_buy");
     harness.answers(&other, DecisionMode::Auto).await;
     goals.inspect(&other).await;
-    assert_eq!(harness.questions.list().len(), 2);
+    assert_eq!(harness.questions.list().len(), 1);
     assert_eq!(
         harness.outcomes(&other),
         vec!["waiting:explicit-decision:purchase-spend"]
@@ -686,7 +704,6 @@ async fn a_waiting_receipt_survives_a_new_loop_instance_without_a_duplicate() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
     let _wait = harness.ask(&owner, "que_plain", PLAIN);
-    harness.answers(&owner, DecisionMode::Auto).await;
     harness.goals(true).inspect(&owner).await;
     harness.goals(true).inspect(&owner).await;
     assert_eq!(harness.questions.list().len(), 1);
@@ -856,12 +873,12 @@ async fn question_reconsider_settles_a_unique_recommendation_only_under_auto() {
 }
 
 #[compio::test]
-async fn question_reconsider_answers_free_text_and_unmarked_options_under_auto() {
+async fn question_reconsider_preserves_free_text_and_unmarked_options_without_a_helper() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
-    let free_wait = harness.ask(&owner, "que_free", "[]");
+    let _free_wait = harness.ask(&owner, "que_free", "[]");
     let other = harness.owner("ses_plain", false, "manual");
-    let plain_wait = harness.ask(&other, "que_plain", PLAIN);
+    let _plain_wait = harness.ask(&other, "que_plain", PLAIN);
     harness.answers(&owner, DecisionMode::Auto).await;
     harness.answers(&other, DecisionMode::Auto).await;
     for (id, session) in [("que_free", &owner), ("que_plain", &other)] {
@@ -870,12 +887,10 @@ async fn question_reconsider_answers_free_text_and_unmarked_options_under_auto()
             .reconsider(&que(id), input(&harness.questions, session, open_gate()))
             .await
             .unwrap();
-        assert!(result.settled, "{id}");
-        assert_eq!(result.via, Some("auto-answer"), "{id}");
+        assert!(!result.settled, "{id}");
+        assert_eq!(reason(&result).as_deref(), Some("refused"));
     }
-    free_wait.await;
-    plain_wait.await;
-    assert!(harness.questions.list().is_empty());
+    assert_eq!(harness.questions.list().len(), 2);
 }
 
 #[compio::test]

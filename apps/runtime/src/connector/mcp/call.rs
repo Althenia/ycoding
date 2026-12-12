@@ -822,7 +822,7 @@ async fn directory_with(
     let directory = admitted_direct_directory(direct, home, Path::new(&directory))?;
     let session_id = session::Id::decode(&JsonValue::String(id.as_str().into()))
         .map_err(|_| Problem::Invalid("input.id is not a Session ID".into()))?;
-    if let Some(recorded) = core.sessions.get(&session_id).map_err(|_| {
+    if let Some(recorded) = core.sessions.get_async(&session_id).await.map_err(|_| {
         Problem::Engine(
             "agent_unavailable",
             "The Session store is unavailable".into(),

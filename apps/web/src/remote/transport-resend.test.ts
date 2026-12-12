@@ -103,6 +103,20 @@ test("REQ-WIRE-009 resendUnsent never resends a cancelled request or a transmitt
   }
 })
 
+test("a socket close after a sent read's deadline does not turn it into an unknown outcome", async () => {
+  const { f, admitted } = resendFixture(true)
+  try {
+    const outcome = f.transport.request("session.get", { sessionID: "ses_a", timeoutMs: 40 })
+    expect(f.sockets[0]!.requests()).toEqual([expect.objectContaining({ operation: "session.get" })])
+    f.clock.now = 40
+    f.sockets[0]!.drop()
+    expect(await outcome).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    await reopen(f)
+    expect(f.sockets[1]!.requests()).toEqual([])
+    expect(admitted).toEqual([])
+  } finally { f.transport.close() }
+})
+
 test.each([
   ["read", "workspace.list", {}],
   ["mutation", "notice.read", { ids: ["notice_1"] }],
@@ -159,4 +173,53 @@ test.each([
   } finally {
     f.transport.close()
   }
+})
+
+test("a never-written read expires during reconnect without resending", async () => {
+  const { f, admitted } = resendFixture(true)
+  try {
+    await fillWindow(f, WireLimit.CLIENT_RATE - 4)
+    const result = f.transport.request("session.get", { sessionID: "ses_a", timeoutMs: 50 })
+    f.advance(20)
+    f.sockets[0]!.drop()
+    await Promise.resolve()
+    f.advance(30)
+    expect(await result).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    f.sockets[1]!.open()
+    await settle()
+    expect(f.sockets[1]!.requests()).toEqual([])
+    expect(admitted).toEqual([])
+  } finally { f.transport.close() }
+})
+
+test("a read resent after reconnect retains the remaining deadline", async () => {
+  const { f } = resendFixture(true)
+  try {
+    await fillWindow(f, WireLimit.CLIENT_RATE - 4)
+    const result = f.transport.request("session.get", { sessionID: "ses_a", timeoutMs: 50 })
+    f.advance(20)
+    f.sockets[0]!.drop()
+    await reopen(f)
+    const socket = f.sockets[1]!
+    expect(socket.requests()).toEqual([expect.objectContaining({ operation: "session.get" })])
+    f.advance(29)
+    expect(await result).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    expect(socket.cancelled.has(socket.dispatches[0]!.requestID)).toBe(true)
+  } finally { f.transport.close() }
+})
+
+test("aborting a read awaiting reconnect cancels the wait without resending", async () => {
+  const { f, admitted } = resendFixture(true)
+  try {
+    await fillWindow(f, WireLimit.CLIENT_RATE - 4)
+    const controller = new AbortController()
+    const result = f.transport.request("session.get", { sessionID: "ses_a", timeoutMs: 50, signal: controller.signal })
+    f.sockets[0]!.drop()
+    await Promise.resolve()
+    controller.abort()
+    expect(await result).toEqual({ status: "unavailable", reason: "cancelled" })
+    await reopen(f)
+    expect(f.sockets[1]!.requests()).toEqual([])
+    expect(admitted).toEqual([])
+  } finally { f.transport.close() }
 })
