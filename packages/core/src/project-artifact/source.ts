@@ -3,7 +3,7 @@ export * as ProjectArtifactStandardSourceRegistry from "./source-registry"
 export { StandardSourceRegistry, make, registryNode } from "./source-registry"
 
 import path from "path"
-import { and, eq, sql } from "drizzle-orm"
+import { and, eq, gte, inArray, sql } from "drizzle-orm"
 import { define } from "@ycoding-ai/plugin/effect/plugin"
 import { ProjectArtifact } from "@ycoding-ai/schema/project-artifact"
 import { Project } from "@ycoding-ai/schema/project"
@@ -11,6 +11,7 @@ import { Session } from "@ycoding-ai/schema/session"
 import { Context, DateTime, Effect, Exit, Layer, Option, Schema, Scope, Stream } from "effect"
 import { Agent } from "../agent"
 import { Command } from "../command"
+import { Config } from "../config"
 import { makeLocationNode } from "../effect/app-node"
 import { Global } from "../global"
 import { Location } from "../location"
@@ -21,6 +22,8 @@ import { EventTable } from "../event/sql"
 import { Database } from "../database/database"
 import { SessionEvent } from "../session/event"
 import { SessionStore } from "../session/store"
+import { SessionHistory } from "../session/history"
+import { SessionMessageTable } from "../session/sql"
 import { SessionAutonomy } from "../session/autonomy"
 import { State } from "../state"
 import { Hash } from "../util/hash"
@@ -74,6 +77,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const agents = yield* Agent.Service
+    const config = yield* Config.Service
     const accounting = yield* ProjectArtifactAccounting.Service
     const commands = yield* Command.Service
     const global = yield* Global.Service
@@ -96,7 +100,8 @@ const layer = Layer.effect(
     const refreshUnsafe = Effect.fn("ProjectArtifactSource.refresh")(function* () {
       const observed = yield* standardSources({ agents, commands, global, location, skills })
       const summaries =
-        location.project.id === Project.ID.global
+        location.project.id === Project.ID.global ||
+        Config.capabilities(yield* config.entries()).project_artifacts === false
           ? []
           : yield* Effect.all([
               store.list({ scope: { type: "project" }, projectID: location.project.id, stage: "trial" }),
@@ -254,8 +259,26 @@ const layer = Layer.effect(
               session.location.workspaceID !== location.workspaceID
             )
               return
-            const messages = yield* sessions.context(event.data.sessionID)
-            const assistant = messages.findLast((message) => message.type === "assistant")
+            const assistant = yield* SessionHistory.latest(db, event.data.sessionID, "assistant")
+            const compaction = yield* SessionHistory.latestCompaction(db, event.data.sessionID)
+            const markers = yield* db
+              .select({
+                type: SessionMessageTable.type,
+                artifact: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.artifact.kind')`,
+                projectArtifact: sql<string | null>`case
+                  when json_type(${SessionMessageTable.data}, '$.metadata.projectArtifact.kind') = 'text'
+                  then json_extract(${SessionMessageTable.data}, '$.metadata.projectArtifact.kind') end`,
+              })
+              .from(SessionMessageTable)
+              .where(
+                and(
+                  eq(SessionMessageTable.session_id, event.data.sessionID),
+                  inArray(SessionMessageTable.type, ["skill", "agent-switched", "user"]),
+                  compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+                ),
+              )
+              .all()
+              .pipe(Effect.orDie)
             const terminal = assistant
               ? `${event.data.sessionID}:${assistant.id}`
               : `${event.data.sessionID}:boundary:${event.durable?.seq ?? 0}`
@@ -272,15 +295,13 @@ const layer = Layer.effect(
               .get(event.data.sessionID)
               .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(SessionAutonomy.defaultState)))
             const activations = Array.from(managedActivations.get(event.data.sessionID)?.values() ?? [])
-            const managedKinds = [...messages.flatMap((message) => {
-              if (message.type === "skill" && message.artifact) return [message.artifact.kind]
-              if (message.type === "agent-switched" && message.artifact) return [message.artifact.kind]
-              if (message.type !== "user") return []
-              const artifact = message.metadata?.projectArtifact
-              return artifact && typeof artifact === "object" && artifact !== null && "kind" in artifact && typeof artifact.kind === "string"
-                ? [artifact.kind]
-                : []
-            }), ...activations.map((activation) => activation.artifact.kind)]
+            const managedKinds = [
+              ...markers.flatMap((marker) => {
+                const kind = marker.type === "user" ? marker.projectArtifact : marker.artifact
+                return kind === null ? [] : [kind]
+              }),
+              ...activations.map((activation) => activation.artifact.kind),
+            ]
             const managedTool = (tool: (typeof tools)[number]) =>
               activations.some(
                 (activation) =>
@@ -302,7 +323,7 @@ const layer = Layer.effect(
                 modelID: session.model ? `${session.model.providerID}/${session.model.id}` : "unknown",
                 goalMode: execution?.goalMode ?? false,
                 standardInvocationCount: ProjectArtifact.Revision.make(
-                  messages.filter((message) => message.type === "skill" && message.artifact === undefined).length +
+                  markers.filter((marker) => marker.type === "skill" && marker.artifact === null).length +
                     tools.filter(
                       (tool) =>
                         tool.state.status === "completed" &&
@@ -450,6 +471,7 @@ export const node = makeLocationNode({
   deps: [
     Agent.node,
     Command.node,
+    Config.node,
     Global.node,
     Location.node,
     ProjectArtifactStore.node,

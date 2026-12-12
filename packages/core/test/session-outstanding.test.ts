@@ -5,6 +5,9 @@ import { EventTable } from "@ycoding-ai/core/event/sql"
 import { adjust } from "effect/testing/TestClock"
 import { eq } from "drizzle-orm"
 import { Database } from "@ycoding-ai/core/database/database"
+import { DatabaseMigration } from "@ycoding-ai/core/database/migration"
+import { sqliteLayer } from "@ycoding-ai/core/database/sqlite.bun"
+import { EffectDrizzleSqlite } from "@ycoding-ai/effect-drizzle-sqlite"
 import { AppProcess } from "@ycoding-ai/core/process"
 import { ShellLedger } from "@ycoding-ai/core/shell/ledger"
 import { Shell as ShellSchema } from "@ycoding-ai/schema/shell"
@@ -36,6 +39,7 @@ const projects = Layer.succeed(Project.Service, Project.Service.of({
   commit: () => Effect.void,
 }))
 const executing = Session.ID.make("ses_executing")
+const location = { directory: AbsolutePath.make(process.env.YCODING_TEST_XDG_ROOT!) }
 const execution = Layer.succeed(SessionExecution.Service, SessionExecution.Service.of({
   active: Effect.succeed(new Set([executing])),
   resume: () => Effect.void,
@@ -44,9 +48,21 @@ const execution = Layer.succeed(SessionExecution.Service, SessionExecution.Servi
   awaitIdle: () => Effect.void,
   withTransition: (_sessionID, effect) => effect,
 }))
+const queries: { sql: string; params: unknown[] }[] = []
+const database = Layer.effect(Database.Service, Effect.gen(function* () {
+  const db = yield* EffectDrizzleSqlite.make().pipe(
+    Effect.provideService(EffectDrizzleSqlite.EffectLogger, {
+      logQuery: (sql, params) => Effect.sync(() => { queries.push({ sql, params }) }),
+    }),
+    Effect.provide(EffectDrizzleSqlite.DefaultServices),
+  )
+  yield* db.run("PRAGMA foreign_keys = ON")
+  yield* DatabaseMigration.apply(db)
+  return { db }
+})).pipe(Layer.provide(sqliteLayer({ filename: ":memory:" })))
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([
   AppProcess.node, Database.node, EventRuntime.node, SessionProjector.node, SessionStore.node, Session.node, LocationServiceMap.node, Job.node,
-]), [[Project.node, projects], [SessionExecution.node, execution]]))
+]), [[Project.node, projects], [SessionExecution.node, execution], [Database.node, database]]))
 
 it.effect("derives outstanding Sessions from pending input, active goal, tasks, notices, and shell jobs", () =>
   Effect.gen(function* () {
@@ -54,7 +70,6 @@ it.effect("derives outstanding Sessions from pending input, active goal, tasks, 
     const jobs = yield* Job.Service
     const events = yield* EventRuntime.Service
     const db = (yield* Database.Service).db
-    const location = { directory: AbsolutePath.make("/project") }
     const pending = Session.ID.make("ses_pending")
     const goal = Session.ID.make("ses_goal")
     const parent = Session.ID.make("ses_parent")
@@ -94,7 +109,7 @@ it.effect("derives outstanding Sessions from pending input, active goal, tasks, 
 it.effect("reports no lost shell notices for a fresh Session", () =>
   Effect.gen(function* () {
     const sessions = yield* Session.Service
-    yield* sessions.create({ id: Session.ID.make("ses_fresh_shell"), location: { directory: AbsolutePath.make("/project") } })
+    yield* sessions.create({ id: Session.ID.make("ses_fresh_shell"), location })
     expect([...(yield* sessions.outstanding()).lost]).toEqual([])
   }),
 )
@@ -106,7 +121,7 @@ it.effect("a lost notice is cleared by the next execution even in the same milli
     const appProcess = yield* AppProcess.Service
     const db = (yield* Database.Service).db
     const sessionID = Session.ID.make("ses_same_millisecond")
-    yield* sessions.create({ id: sessionID, location: { directory: AbsolutePath.make("/project") } })
+    yield* sessions.create({ id: sessionID, location })
     yield* events.publish(SessionEvent.Execution.Started, { sessionID })
     const id = ShellSchema.ID.create()
     yield* ShellLedger.record(db, { id, pid: 2_000_000_000,
@@ -127,7 +142,7 @@ for (const terminal of ["completed", "cancelled", "timeout"] as const) {
       const jobs = yield* Job.Service
       const parent = Session.ID.make("ses_shell_parent")
       const child = Session.ID.make("ses_shell_child")
-      yield* sessions.create({ id: parent, location: { directory: AbsolutePath.make("/project") } })
+      yield* sessions.create({ id: parent, location })
       yield* sessions.create({ id: child, parentID: parent })
       const release = yield* Deferred.make<void>()
       const run = Deferred.await(release).pipe(Effect.as("done"))
@@ -158,7 +173,7 @@ it.effect("does not count nonshell jobs or malformed shell owners as running", (
     const sessions = yield* Session.Service
     const jobs = yield* Job.Service
     const owner = Session.ID.make("ses_other_job")
-    yield* sessions.create({ id: owner, location: { directory: AbsolutePath.make("/project") } })
+    yield* sessions.create({ id: owner, location })
     const release = yield* Deferred.make<void>()
     for (const input of [
       { type: "verification", metadata: { sessionID: owner } },
@@ -181,10 +196,18 @@ it.effect("rehydrates a failed family until any member starts a later execution"
     const events = yield* EventRuntime.Service
     const parent = Session.ID.make("ses_failed_parent")
     const child = Session.ID.make("ses_failed_child")
-    yield* sessions.create({ id: parent, location: { directory: AbsolutePath.make("/project") } })
+    yield* sessions.create({ id: parent, location })
     yield* sessions.create({ id: child, parentID: parent })
     yield* events.publish(SessionEvent.Execution.Failed, { sessionID: child, error: { type: "unknown", message: "failed" } })
+    queries.length = 0
     expect([...(yield* sessions.outstanding(true)).failed]).toEqual([parent])
+    const query = queries.find((entry) => entry.params.includes("session.execution.failed.1"))
+    expect(query).toBeDefined()
+    const db = (yield* Database.Service).db
+    const plan = yield* db.$client.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query!.sql}`, query!.params)
+    expect(plan.filter((row) => /\bSCAN (event|latest)\b/.test(row.detail))).toEqual([])
+    expect(plan.filter((row) => /SEARCH latest USING COVERING INDEX event_aggregate_type_seq_idx \(aggregate_id=\? AND type=\?\)/.test(row.detail))).toHaveLength(2)
+    expect(plan.some((row) => /SEARCH event USING INDEX event_aggregate_seq_idx \(aggregate_id=\? AND seq=\?\)/.test(row.detail))).toBe(true)
     yield* events.publish(SessionEvent.Execution.Started, { sessionID: parent })
     expect([...(yield* sessions.outstanding(true)).failed]).toEqual([])
   }),
@@ -196,7 +219,6 @@ it.effect("settles an execution that never reached a terminal event as failed, o
     const events = yield* EventRuntime.Service
     const db = (yield* Database.Service).db
     const store = yield* SessionStore.Service
-    const location = { directory: AbsolutePath.make("/project") }
     const model = { id: CatalogModel.ID.make("model"), providerID: Provider.ID.make("provider") }
     const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
     const killedParent = Session.ID.make("ses_killed_parent")

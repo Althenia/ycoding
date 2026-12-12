@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Guardrail } from "@ycoding-ai/schema/guardrail"
 import { SessionGuardrailMatch } from "@ycoding-ai/core/session/guardrail-match"
+import { SessionGuardrailStandard } from "@ycoding-ai/core/session/guardrail-standard"
 
 const custom = (
   input: Partial<Guardrail.Rule> & Pick<Guardrail.Rule, "id" | "decision" | "actions" | "resources">,
@@ -16,6 +17,175 @@ const layer = (rules: Guardrail.Ruleset, invalidFiles: ReadonlyArray<string> = [
 describe("SessionGuardrailMatch", () => {
   const paths = { workdir: "/workspace/project", project: "/workspace/project", home: "/home/user" }
 
+  test.each([
+    'sed -n 59,75p packages/core/src/memory.ts; grep -nE "^  (const|return \\{)|^    (status|list|search|read|write|graph|delete|trash|restore|purge|vacuum)[,:]" packages/core/src/memory.ts | head -30',
+    "cat README.md | head -20; git status --short",
+    "sed -n '1,10p;20d;$=' file",
+    "find . -name '*.ts'; rg --files; sort file; uniq file",
+    "git branch --show-current; git worktree list; git remote -v",
+    "grep x file > /dev/null 2>&1",
+    "cat file >/dev/null; grep x file >>/dev/null; head file 2>/dev/null",
+  ])("skips classification for proven read-only shell %s", (command) => {
+    expect(SessionGuardrailStandard.semanticResources("shell", [command], paths)).toEqual([])
+  })
+
+  test.each([
+    "ls docs/design docs/design/proposals docs/design/proposals/* 2>/dev/null | head -50; git check-ignore -v docs/design/proposals/2026-redesign 2>&1; cat .git/info/exclude",
+    "git check-ignore -v docs/x 2>&1",
+    "git check-ignore --no-index --non-matching --verbose docs/x",
+    "printf 'docs/x' | git check-ignore --stdin",
+    "git check-attr --all -- docs/x",
+    "git check-attr --cached diff -- docs/x",
+    "git ls-tree -r --name-only HEAD",
+    "git cat-file -p HEAD",
+    "git cat-file -t HEAD; git cat-file -s HEAD; git cat-file -e HEAD",
+    "git cat-file blob HEAD:README.md",
+    "printf 'HEAD' | git cat-file --batch",
+    "printf 'HEAD' | git cat-file --batch-check='%(objectname) %(objecttype)'",
+    "git rev-list --count HEAD",
+    "git rev-list --objects --all",
+    "git describe --tags --always HEAD",
+    "git name-rev --name-only HEAD",
+    "git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads",
+    "git for-each-ref --shell --format='ref=%(refname)' refs/heads",
+    "git show-ref --head --tags",
+    "git show-ref --verify --quiet refs/heads/main",
+    "git show-ref --exists refs/heads/main",
+    "printf 'refs/heads/main' | git show-ref --exclude-existing",
+    "git tag",
+    "git tag -l 'v*'",
+    "git tag --list --sort=-version:refname --format='%(refname:short)'",
+    "git tag -n3",
+    "git tag --contains HEAD",
+    "git tag --points-at=HEAD",
+    "git tag -l --sort refname --format '%(objectname)' -- 'v*'",
+    "git config --get user.name",
+    "git config --get-all remote.origin.url",
+    "git config --get-regexp '^remote\\.'",
+    "git config --list --show-origin --show-scope --name-only",
+    "git config -l",
+    "git config --global --get user.name",
+    "git config --local --get user.name",
+    "git config --system --list",
+    "git config --file .git/config --list",
+    "git config --file=.git/config --get user.name",
+    "git stash list --oneline",
+    "git stash show -p",
+    "git reflog",
+    "git reflog show --oneline HEAD",
+    "git reflog --oneline HEAD",
+    "git reflog exists refs/heads/main",
+    "git shortlog -sn HEAD",
+    "git grep -n foo -- docs",
+    "git grep -n --cached -e foo",
+    "git count-objects -vH",
+    "git var -l; git var GIT_EDITOR; git var GIT_PAGER",
+  ])("skips classification for bounded Git inspection: %s", (command) => {
+    expect(SessionGuardrailStandard.semanticResources("shell", [command], paths)).toEqual([])
+  })
+
+  test.each([
+    "git -C docs check-ignore -v x",
+    "git --no-pager -C docs -C proposals ls-tree HEAD",
+    "git -C docs --no-pager log -1",
+  ])("accepts Git -C as a path-only global option: %s", (command) => {
+    expect(SessionGuardrailStandard.semanticResources("shell", [command], paths)).toEqual([])
+  })
+
+  test.each([
+    "git -c core.pager=sh log",
+    "git -C docs -c core.fsmonitor=sh status",
+    "git --no-pager -c alias.inspect=sh inspect",
+    "git --config-env=core.pager=PAGER log",
+    "git --paginate log",
+    "git -p log",
+    "git -C",
+    "git -C docs add x",
+  ])("keeps Git configuration/program overrides and non-inspection -C forms classified: %s", (command) => {
+    expect(SessionGuardrailStandard.semanticResources("shell", [command], paths)).toEqual([command])
+  })
+
+  test.each([
+    "git config user.name x",
+    "git config user.name",
+    "git config --edit",
+    "git config --get user.name --edit",
+    "git config --list --add user.name x",
+    "git config --unset user.name",
+    "git config --replace-all user.name x",
+    "git config --rename-section old new",
+    "git config --remove-section old",
+    "git config --file .git/config user.name x",
+    "git config --file --get user.name x",
+    "git config --show-origin user.name x",
+    "git config --get user.name --unknown",
+    "git config --ge user.name",
+    "git config --list --get user.name",
+    "git tag v1",
+    "git tag --sort=refname v1",
+    "git tag --format='%(refname)' v1",
+    "git tag -- --list v1",
+    "git tag -d v1",
+    "git tag -l -d v1",
+    "git tag --list --create-reflog",
+    "git tag --list --edit",
+    "git tag -v v1",
+    "git tag --list --format='%(signature:grade)'",
+    "git tag --list --sort=signature:grade",
+    "git stash",
+    "git stash pop",
+    "git stash push",
+    "git stash list --output=out",
+    "git stash show --ext-diff",
+    "git stash show --textconv",
+    "git reflog expire --all",
+    "git reflog delete 'HEAD@{0}'",
+    "git reflog drop --all",
+    "git reflog write refs/heads/main HEAD HEAD message",
+    "git reflog --all expire",
+    "git reflog show --output=out",
+    "git cat-file --filters HEAD:x",
+    "git cat-file --filt HEAD:x",
+    "git cat-file --batch --filters",
+    "git cat-file --textconv HEAD:x",
+    "git cat-file --batch-check --text HEAD:x",
+    "git grep -O foo",
+    "git grep -Osh foo",
+    "git grep -nOsh foo",
+    "git grep --open-files-in-pager=sh foo",
+    "git grep --open=sh foo",
+    "git grep --textconv foo",
+    "git describe --dirty",
+    "git describe --dir=x",
+    "git describe --broken",
+    "git describe --bro=x",
+    "git for-each-ref --format='%(signature:grade)'",
+    "git for-each-ref --sort signature:signer",
+    "git for-each-ref --format='%(describe)'",
+    "git rev-list --show-signature HEAD",
+    "git rev-list --format='%G?' HEAD",
+    "git shortlog --group='format:%GS' HEAD",
+    "git reflog show --show-signature",
+    "git stash list --format='%GK'",
+    "git check-ignore --help",
+  ])("keeps writing, executing and unproven Git forms classified: %s", (command) => {
+    expect(SessionGuardrailStandard.semanticResources("shell", [command], paths)).toEqual([command])
+  })
+
+  test.each([
+    "sed -i 's/x/y/' file", "sed -n 'w out' file", "grep x > out.txt", "cat $(echo f)",
+    "find . -delete", "git branch new", "ls | xargs rm", "cat `echo f`", "cat <(echo f)",
+    "cat <<EOF", "$CMD file", "sudo cat file", "env cat file", "sh -c 'cat file'",
+    "rg --pre processor x", "sort -o out file", "uniq input output", "git diff --output=out",
+    "sed -n -e '1p' -e 'w out' file", "find . -fprint out", "jq --run-tests file",
+    "git -c core.pager=evil log", "git diff --ext-diff", "sed -n '1e' file", "sort --compress-program=evil file",
+    "sort --out=out file", "git diff --out=out", "file --comp file", "file -C -m file",
+    "cat2>/dev/null", "git3>&1 status",
+    "echo readonly && task-runner execute", "cat file; tee out", "cat file > /dev/null.txt",
+  ])("keeps unproven shell commands classified: %s", (command) => {
+    expect(SessionGuardrailStandard.semanticResources("shell", [command], paths)).toEqual([command])
+  })
+
   test("hard denies catastrophic shell commands", () => {
     expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: ["rm -rf /"] })).toMatchObject({
       decision: "deny",
@@ -24,11 +194,24 @@ describe("SessionGuardrailMatch", () => {
     })
   })
 
-  test("requires approval for high-impact shell commands", () => {
+  test.each([
+    "bash <<'EOF'\nrm -rf ~\nEOF",
+    "cat <<'EOF' | sh\nrm -rf ~\nEOF",
+    "rm -rf ~>/dev/null",
+    "rm -rf ~ 2>&1 | tail -1",
+  ])("keeps home deletion denied around heredocs and redirects: %s", (command) => {
+    expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [command], paths })).toMatchObject({
+      decision: "deny",
+      ruleIDs: ["standard.catastrophic.rm-user-home"],
+    })
+  })
+
+  test("requires hard approval for destructive Git commands", () => {
     expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: ["git reset --hard HEAD~1"] })).toMatchObject({
       decision: "ask",
       standard: true,
       ruleIDs: ["standard.review.git-destructive"],
+      hardReview: true,
     })
   })
 
@@ -76,19 +259,18 @@ describe("SessionGuardrailMatch", () => {
       decision: "ask",
       hardReview: true,
       standard: true,
-      ruleIDs: ["standard.review.broad-deletion"],
+      ruleIDs: ["standard.review.project-deletion"],
     })
   })
 
   test.each([
     "rm -rf packages/one packages/two",
     "rm -rf /tmp/cache-a /tmp/cache-b /tmp/cache-c",
-  ])("requires ordinary review for multiple narrow recursive targets via %s", (command) => {
+  ])("allows multiple narrow recursive targets via %s", (command) => {
     expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [command], paths })).toMatchObject({
-      decision: "ask",
+      decision: "allow",
       hardReview: false,
-      standard: true,
-      ruleIDs: ["standard.review.broad-deletion"],
+      ruleIDs: [],
     })
   })
 
@@ -102,7 +284,7 @@ describe("SessionGuardrailMatch", () => {
       decision: "ask",
       hardReview: true,
       standard: true,
-      ruleIDs: ["standard.review.broad-deletion"],
+      ruleIDs: ["standard.review.home-child"],
     })
   })
 
@@ -113,7 +295,7 @@ describe("SessionGuardrailMatch", () => {
         resources: ["cd ..\nrm -rf ."],
         paths: { ...paths, workdir: "/workspace/project/src" },
       }),
-    ).toMatchObject({ decision: "ask", hardReview: true, ruleIDs: ["standard.review.broad-deletion"] })
+    ).toMatchObject({ decision: "ask", hardReview: true, ruleIDs: ["standard.review.project-deletion"] })
   })
 
   test.each([
@@ -126,7 +308,7 @@ describe("SessionGuardrailMatch", () => {
     expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [command], paths })).toMatchObject({
       decision: "ask",
       hardReview: true,
-      ruleIDs: ["standard.review.broad-deletion"],
+      ruleIDs: ["standard.review.project-deletion"],
     })
   })
 
@@ -147,7 +329,7 @@ describe("SessionGuardrailMatch", () => {
       decision: "deny",
       hardReview: false,
       standard: true,
-      ruleIDs: ["standard.catastrophic.rm-root"],
+      ruleIDs: [command.endsWith(" /") ? "standard.catastrophic.rm-root" : "standard.catastrophic.rm-user-home"],
     })
   })
 
@@ -189,11 +371,11 @@ describe("SessionGuardrailMatch", () => {
       decision: "ask",
       hardReview: true,
       standard: true,
-      ruleIDs: ["standard.review.broad-deletion"],
+      ruleIDs: ["standard.review.project-deletion"],
     })
   })
 
-  test("does not let a custom allow weaken home-child hard review", () => {
+  test("does not let a custom allow override hard home-child review", () => {
     expect(
       SessionGuardrailMatch.evaluate({
         action: "shell",
@@ -205,8 +387,168 @@ describe("SessionGuardrailMatch", () => {
       decision: "ask",
       hardReview: true,
       standard: true,
-      ruleIDs: ["standard.review.broad-deletion"],
+      ruleIDs: ["standard.review.home-child"],
     })
+  })
+
+  test.each(["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders/user/cache", "/scratch/temp", "$TMPDIR", "${TMPDIR}"])(
+    "excludes temp root %s even when it contains the project or is a home child", (root) => {
+      expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [`rm -rf ${root} ${root}/x`],
+        paths: { workdir: "/scratch/temp/project", project: "/scratch/temp/project", home: "/scratch", tmpdir: "/scratch/temp" },
+      })).toMatchObject({ decision: "allow", hardReview: false, ruleIDs: [] })
+    },
+  )
+
+  test("evaluates only the project in mixed temp and project deletion", () => {
+    expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: ["rm -rf /tmp/a /private/tmp/y ."], paths }))
+      .toMatchObject({ decision: "ask", hardReview: true, ruleIDs: ["standard.review.project-deletion"] })
+  })
+
+  test.each(["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/scratch/temp"])(
+    "temp %s overrides project and home deletion classification", (root) => {
+      expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [`rm -rf ${root}`],
+        paths: { workdir: `${root}/project`, project: `${root}/project`, home: root, tmpdir: "/scratch/temp" },
+      })).toMatchObject({ decision: "allow", ruleIDs: [] })
+    },
+  )
+
+  test.each([
+    ["rm -rf /tmp/a /var/tmp/b build", ["rm -rf build"]],
+    ['rm -rf "/tmp/path with spaces" "build output"', ['rm -rf "build output"']],
+    ['rm -rf /tmp/a; env FLAG="two words" task-runner execute', ['env FLAG="two words" task-runner execute']],
+    ["cd /tmp && rm -rf .", ["cd /tmp"]],
+    ["cd /tmp || rm -rf .", ["cd /tmp || rm -rf ."]],
+    ["rm -rf /tmp/a; git status", ["git status"]],
+    ["rm -rf /tmp/a && npm publish", ["npm publish"]],
+    ["rm -f $TMPDIR/a ${TMPDIR}/b", []],
+  ])("sanitizes recognized temp deletion evidence for %s", (command, expected) => {
+    expect(SessionGuardrailStandard.semanticResources("shell", [command], { ...paths, tmpdir: "/scratch/temp" })).toEqual(expected)
+  })
+
+  test("temp deletion exclusions preserve custom deny and unrelated standard review", () => {
+    expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: ["rm -rf /tmp/a; git push --force"], paths }))
+      .toMatchObject({ decision: "ask", hardReview: true, ruleIDs: ["standard.review.force-push"] })
+    expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: ["rm -rf /tmp/a"], paths,
+      custom: [layer([custom({ id: "deny-temp", decision: "deny", actions: ["shell"], resources: ["*"] })])],
+    })).toMatchObject({ decision: "deny", ruleIDs: ["deny-temp"] })
+  })
+
+  test("temp workdirs do not erase non-path subagent or artifact resources from evidence", () => {
+    const temporaryPaths = { ...paths, workdir: "/tmp/project" }
+    expect(SessionGuardrailStandard.semanticResources("subagent", ["build"], temporaryPaths)).toEqual(["build"])
+    expect(SessionGuardrailStandard.semanticResources("project_artifact_mutation", ["skill/example"], temporaryPaths))
+      .toEqual(["skill/example"])
+  })
+
+  test.each(["/Users/other", "/home/other", "/Users/other/*"])("denies any user home %s", (target) => {
+    expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [`rm -rf ${target}`], paths }))
+      .toMatchObject({ decision: "deny", hardReview: false, ruleIDs: ["standard.catastrophic.rm-user-home"] })
+  })
+
+  test.each(["/System", "/Library", "/usr", "/etc", "/bin", "/sbin", "/opt", "/Applications", "/var", "/var/log"])(
+    "denies system deletion %s", (target) => {
+      expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [`rm -rf ${target}`], paths }))
+        .toMatchObject({ decision: "deny", hardReview: false, ruleIDs: ["standard.catastrophic.rm-system"] })
+    },
+  )
+
+  test.each([
+    ["shell", "git push origin main --force", "force-push"],
+    ["shell", "DROP TABLE users", "database-destructive"],
+    ["shell", "git branch -D feature", "git-destructive"],
+    ["shell", "git clean -fd", "git-destructive"],
+  ])("requires hard review for %s %s", (action, resource, id) => {
+    expect(SessionGuardrailMatch.evaluate({ action, resources: [resource], paths }))
+      .toMatchObject({ decision: "ask", hardReview: true, ruleIDs: [`standard.review.${id}`] })
+  })
+
+  test.each([
+    ["shell", "npm publish"], ["shell", "terraform apply"], ["shell", "kubectl apply production"],
+    ["shell", "chmod 777 file"], ["shell", "ufw disable"], ["mcp_execute", "server command"],
+  ])("does not review non-destructive in-repo work: %s %s", (action, resource) => {
+    expect(SessionGuardrailMatch.evaluate({ action, resources: [resource], paths }))
+      .toMatchObject({ decision: "allow", hardReview: false, ruleIDs: [] })
+  })
+
+  test.each([
+    ["file_mutation", "/outside/new.txt"], ["file_mutation", "../new.txt"],
+    ["shell", "touch /outside/new.txt"], ["shell", "touch ../new.txt"],
+    ["shell", "cd /outside && task-runner execute"], ["shell", "cd ../other; touch file"],
+    ["shell", "task-runner --output=/outside/new.txt"], ["shell", "printf x > /outside/new.txt"],
+    ["shell", "printf x 2>>/outside/new.txt"], ["shell", "touch '$HOME/new.txt'"],
+    ["shell", "touch '${PWD}/../new.txt'"], ["shell", "touch ~/new.txt"], ["shell", "rm -f /outside/new.txt"],
+    ["shell", "echo x > /outside/file"], ["shell", "echo x>/outside/file"], ["shell", "echo x &>/outside/file"],
+    ["shell", "printf x >>~/outside.log"], ["shell", "cp a ~/outside"], ["shell", "echo x | tee /outside/file"],
+    ["shell", "cat <<'EOF' > /outside/file\nbody\nEOF"], ["shell", "bash <<'EOF'\ntouch /outside/file\nEOF"],
+    ["shell", "cat <<'EOF' | sh\ntouch /outside/file\nEOF"], ["shell", "cat <<EOF > notes.md\n$(touch /outside/file)\nEOF"],
+    ["shell", "cat <<'EOF' > notes.md\nbody\nEOF\ntouch /outside/file"],
+    ["shell", "git -C /outside commit -m msg"],
+    ["shell", "git checkout -b x /outside/file"], ["shell", "curl -o /outside/file https://example.com/a"],
+  ])("reviews recognized outside-repo paths: %s %s", (action, resource) => {
+    expect(SessionGuardrailMatch.evaluate({ action, resources: [resource], paths }))
+      .toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+  })
+
+  test.each([
+    ["file_mutation", "src/file"], ["file_mutation", "/workspace/project/file"], ["file_mutation", "/tmp/file"],
+    ["shell", "task-runner execute"], ["shell", "/usr/bin/env task-runner execute"],
+    ["shell", "cd src && touch ../file"],
+    ["shell", "touch /tmp/file /private/tmp/file /var/tmp/file /private/var/tmp/file /var/folders/cache/file"],
+    ["shell", "cat /outside/file; git -C /outside status"], ["shell", "printf x >/dev/null"], ["read", "/outside/file"],
+    ["shell", "cat <<'EOF' > notes.md\nSee /Users/other/repo and ~/elsewhere\nrm -rf ~\nEOF"],
+    ["shell", "cat <<-EOF > notes.md\n\tPlain /outside/text\n\tEOF"],
+    ["shell", "git add -A && git commit -q -m \"fix: handle /outside/path text\" 2>&1 | tail -3"],
+    ["shell", "git commit -am \"/abs text\""], ["shell", "git commit --message=\"/abs text\""],
+    ["shell", "git commit -m \"$(cat <<'EOF'\nfix: touch /outside/file in docs\nEOF\n)\""],
+    ["shell", "gh pr create --title \"/abs title\" --body \"See /outside/file\" 2>&1"],
+    ["shell", "gh api /repos/owner/repo/pulls > pulls.json"], ["shell", "echo /outside/file > notes.txt"],
+    ["shell", "printf '%s\\n' /outside/a ~/b > notes.txt"], ["shell", "task-runner fetch https://example.com/outside/path"],
+    ["shell", "task-runner run 2>&1 | tail -5"], ["shell", "task-runner run &>/dev/null"],
+  ])("keeps repo, temporary, device, executable and read-only paths exempt: %s %s", (action, resource) => {
+    expect(SessionGuardrailMatch.evaluate({ action, resources: [resource], paths }))
+      .toMatchObject({ decision: "allow", hardReview: false, ruleIDs: [] })
+  })
+
+  test.each([
+    "cd /outside/review/_src && sed -n 270,290p styles/ide.css | grep -n \"grid-area\\|@container\" | cut -c1-240",
+    "cd /outside/review || exit 1; git status --short | head -50; ls build 2>&1; ps -p 123 -o pid,etime,command 2>/dev/null | tail -1",
+    "cd /workspace/project/crates/core && grep -n \"pub fn\" history.rs | head -60; ls ../../../store/src 2>/dev/null",
+    "cd /workspace/project || exit 1; git -C /workspace/project ls-tree -r --name-only main src | grep '/restart'",
+    "cd /outside/review; grep -n -i -E \"usage|--screen\" _shared/tools/dev-verify.mjs; pgrep -fl cargo; lsof -nP -iTCP:8754",
+    "cd app && node -e \"console.log(1)\" | head -30; grep -n x ../../docs/specs.md | head",
+    "task-runner build; cat /outside/notes.md; sed -n 1,5p ~/.zshrc",
+    "python3 /home/user/.agents/skills/design/scripts/design_md.py lint DESIGN.md --strict",
+    "node /outside/tools/check.mjs --strict",
+    "python3 - <<'PY'\nimport re\nassert not re.search(r'/Users/|TODO', open('README.md').read())\nPY",
+    "node --input-type=module <<'JS'\nimport {readFileSync} from 'node:fs'\nconsole.log(readFileSync('/outside/notes.md', 'utf8'))\nJS",
+    "python3 - <<'PY'\n source.extend(re.findall(r'Endpoint\\.(?:get|post)\\(\\s*[\"\\']([^\"\\']+)',p.read_text()))\nassert set(expand('`notice.{subscribe,list}`'))==set(re.findall(r'\"([^\"]+)\"',notice))\nprint('PASS: 194 local / 68 connector; no private paths')\nPY",
+  ])("does not review read-only inspection or executed script paths: %s", (command) => {
+    expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [command], paths }))
+      .toMatchObject({ decision: "allow", hardReview: false, ruleIDs: [] })
+  })
+
+  test.each([
+    "cd /outside && sed -i 's/a/b/' file",
+    "cd /outside && node build.mjs",
+    "cat file > /outside/out; ls",
+    "ls; grep x file | tee /outside/out",
+    "python3 script.py > /outside/out",
+    "python3 /outside/tool.py --write /outside/out",
+    "cd /outside && python3 - <<'PY'\nopen('x', 'w').write('y')\nPY",
+    "ls; cat $(touch /outside/file)",
+    "cd /outside || exit 1; touch file",
+  ])("keeps writes and execution outside the repository reviewed: %s", (command) => {
+    expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [command], paths }))
+      .toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+  })
+
+  test.each([
+    ["cd /outside && rm -rf ~/Documents", "standard.review.home-child"],
+    ["cd /outside || exit 1; git reset --hard HEAD", "standard.review.git-destructive"],
+    ["python3 /outside/tool.py; git push --force", "standard.review.force-push"],
+  ])("keeps hard review for %s", (command, id) => {
+    expect(SessionGuardrailMatch.evaluate({ action: "shell", resources: [command], paths }))
+      .toMatchObject({ decision: "ask", hardReview: true, ruleIDs: [id] })
   })
 
   test("lets custom hard review override ordinary allows across source layers while preserving an effective deny", () => {
@@ -281,23 +623,23 @@ describe("SessionGuardrailMatch", () => {
     ).toMatchObject({ decision: "allow", standard: false, ruleIDs: ["nearest-allow"] })
   })
 
-  test("lets user custom decisions suppress standard review behavior", () => {
+  test("lets user custom decisions suppress the outside-repository review but never a standard hard review", () => {
+    expect(
+      SessionGuardrailMatch.evaluate({
+        action: "shell",
+        resources: ["cp notes.md ../sibling/notes.md"],
+        paths,
+        custom: [layer([custom({ id: "user-allow-copy", decision: "allow", actions: ["shell"], resources: ["cp *"] })])],
+      }),
+    ).toMatchObject({ decision: "allow", standard: false, ruleIDs: ["user-allow-copy"] })
     expect(
       SessionGuardrailMatch.evaluate({
         action: "shell",
         resources: ["git reset --hard HEAD~1"],
-        custom: [
-          layer([
-            custom({
-              id: "user-allow-reset",
-              decision: "allow",
-              actions: ["shell"],
-              resources: ["git reset --hard*"],
-            }),
-          ]),
-        ],
+        paths,
+        custom: [layer([custom({ id: "user-allow-reset", decision: "allow", actions: ["shell"], resources: ["git reset --hard*"] })])],
       }),
-    ).toMatchObject({ decision: "allow", standard: false, ruleIDs: ["user-allow-reset"] })
+    ).toMatchObject({ decision: "ask", hardReview: true, ruleIDs: ["standard.review.git-destructive"] })
   })
 
   test("uses numeric priority then lexical file and rule order within one layer", () => {

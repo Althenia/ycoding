@@ -35,6 +35,10 @@ The same directory structure is supported globally under the YCoding configurati
     └── company-dark.json
 ```
 
+The hidden primary `prediction` agent is an internal next-message helper with no tools. Its system prompt and model can be configured through `agents.prediction`; it resolves the explicit agent model before `efficiency.helper_models.prediction` and the Session/default model. Prediction runs only when requested with `/suggest [hint]`, whose dialog selects project and global memory scopes; each selected scope requires the calling selected agent's effective `memory_read` to be `allow` or `ask`. Snippets are sent only to the helper, never injected into Session prompts. See [prediction configuration](./configuration.md#next-message-prediction).
+
+The hidden primary `prompt` agent is an internal prompt-drafting helper with no tools. Its system prompt and model can be configured through `agents.prompt`; it resolves the explicit agent model before `efficiency.helper_models.prompt` and the Session/default model. Prompt generation runs only when requested with `/prompt <intent>`. The dialog selects a mode (`start`, `steer`, `queue`, or `goal`) and project and global memory scopes; each selected scope requires the calling selected agent's effective `memory_read` to be `allow` or `ask`. The helper returns one draft for the composer. Nothing is admitted or sent. Snippets are sent only to the helper, never injected into Session prompts.
+
 Supported project resource domains are:
 
 - runtime configuration;
@@ -53,6 +57,10 @@ There is no generic `.ycoding/tool` loader. Custom tools must be provided by a p
 
 The built-in `memory` tool stores explicit folder-scoped knowledge outside repository resource discovery. Configure it through the runtime `memory` object; it does not scan `.ycoding` for concepts or automatically load knowledge as instructions. Its actions are `status`, `list`, `search`, `read`, `write`, and offline `graph` export. See [Workspace knowledge memory](./memory.md) for storage, format, permissions, and update semantics.
 
+## Built-in Git worktrees
+
+The built-in `worktree` tool accepts `{ action: "list" }` or `{ action: "create", name }`. Names must match `^[a-z0-9][a-z0-9-]{0,62}$`. Listing returns each repository worktree's path, branch when known, and whether it contains the current Location. Creation uses the project-copy service and creates `<data>/worktrees/<repo-key>/<name>` on branch `<name>`; it does not switch the current Session Location. `repo-key` is `repo_` plus SHA-256 of the canonical Git common directory. Permission action `worktree` defaults to allow (ask for the read-only BTW advisor), and creation also uses the Session `file_mutation` guardrail. The tool has no remove action; deletion remains a human action in Manage workspaces.
+
 ## Built-in task completion signal
 
 The provider-visible `task_complete` tool records an explicit local completion signal after the agent verifies its work. It has no input, remote configuration, HTTP request, or external permission; its successful durable tool call can trigger the TUI completion alert after root settlement if no child task or root-owned background shell remains active. Do not call it for idle, partial results, or routine progress.
@@ -67,7 +75,9 @@ YCoding discovers:
 - every ancestor `.ycoding` directory;
 - every ancestor `.claude` and `.agents` directory for skill compatibility;
 - the global YCoding config directory;
-- global `~/.claude` and `~/.agents` skill directories when present.
+- global `~/.claude` and `~/.agents` skill directories when present, unless `capabilities.home_roots` is `false`.
+
+[Capability toggles](./configuration.md#capability-toggles) narrow what discovery exposes: `capabilities.home_roots: false` omits `~/.claude` and `~/.agents` (including when the project lies below the home directory), and `capabilities.skills`, `tools`, `mcp`, `plugins`, `project_artifacts`, and `instructions` filter the discovered resources by ID, name, or path.
 
 Runtime config document order is documented in [`configuration.md`](./configuration.md#runtime-configuration-discovery-and-precedence).
 
@@ -100,7 +110,7 @@ The detailed sections below are authoritative. This index makes scope, recursion
 | Commands             | `<global config>/command/**/*.md`, `<global config>/commands/**/*.md`; `.ycoding/command/**/*.md`, `.ycoding/commands/**/*.md`                                | Recursive. Name is the path below `command` or `commands` without `.md`.                                                                     | Markdown body is required `template`. Frontmatter: `description`, `agent`, `model`, `subtask`.                                                                                                       | Configured or Markdown command with the same name wins over an MCP prompt. Every frontmatter field is unset when omitted.                                                                |
 | Skills               | `<global config>/skill` and `skills`; ancestor `.ycoding/skill` and `skills`; compatible `.claude/skills`, `.agents/skills`; configured local/HTTP(S) sources | Direct root `*.md` or recursive `**/SKILL.md`. Root-file ID is filename; `SKILL.md` ID is its directory.                                     | Markdown is the skill content. Frontmatter: `name`, `description`, `slash`, `metadata`; recognized metadata includes `ycoding/slash`, `ycoding/autoinvoke`, and conflict lists.                      | `name` defaults to the ID. Other fields are unset when omitted. Compatibility roots contribute skills only and are re-read on demand.                                                    |
 | Plugins              | `<global config>/plugin/*.{ts,js}`, `<global config>/plugins/*.{ts,js}`; equivalent `.ycoding` paths                                                          | Direct children only; nested files are not auto-discovered. Plugin identity is supplied by its exported plugin definition.                   | TypeScript or JavaScript module; options come from JSON `{ package, options }`.                                                                                                                      | JSON directives run after auto-discovered files and can remove exact, `*`, or `<prefix>.*` IDs. There is no Markdown body or frontmatter format.                                         |
-| Themes               | `<global config>/themes/*.json`; `.ycoding/themes/*.json`                                                                                                     | Direct children only. ID is filename without `.json`.                                                                                        | Theme JSON shape is owned by the `ThemeFile` schema in `packages/tui/src/theme/schema.ts`.                                                                                                                              | Global, broad ancestor, then nearer project files load in order; later equal IDs replace earlier files.                                                                                  |
+| Themes               | `<global config>/themes/*.json`; `.ycoding/themes/*.json`                                                                                                     | Direct children only. ID is filename without `.json`.                                                                                        | Theme JSON shape is owned by the `ThemeFile` schema in `packages/tui/src/theme/schema.ts`.                                                                                                           | Global, broad ancestor, then nearer project files load in order; later equal IDs replace earlier files.                                                                                  |
 | Ambient instructions | `<global config>/AGENTS.md`; project-root-to-current-directory `AGENTS.md` files                                                                              | Direct `AGENTS.md` file at each discovered level; no recursive filename glob. There is no derived instruction ID exposed as a resource name. | Whole file is instruction content, truncated per `instruction_max_bytes`.                                                                                                                            | Broader context precedes narrower context. Top-level JSON `instructions` is Schema-accepted but is not a current discovery source.                                                       |
 | Guardrails           | `<global config>/guardrails/*.md`; each discovered repository `Config.Directory` `/guardrails/*.md`                                                           | Direct children only; one file is one rule and its `id` comes from frontmatter.                                                              | Body is operator-facing explanation. Frontmatter is `id`, `enabled`, `decision` (`allow` \| `ask` \| `deny`), `actions`, `resources`, `reason`, `priority`.                                          | `enabled` defaults to `true`; `priority` defaults to `0`. Nearest repository layer, then broader repository, then global. See the dedicated guardrail document for reply/reuse behavior. |
 
@@ -254,6 +264,8 @@ YCoding adds skill sources from:
 
 `.claude` and `.agents` are compatibility skill roots only. They do not define YCoding agents or commands.
 
+`capabilities.skills` filters skills by ID after discovery from every source above, managed project-artifact skills, MCP-served skills, and the built-in `ycoding` and `report` skills; a filtered skill is absent from the catalog and cannot be loaded by explicit ID. `capabilities.skills.enabled: false` also hides the `skill` tool.
+
 ### Supported layouts
 
 A skill source supports either:
@@ -325,6 +337,10 @@ HTTP(S) sources are pulled and their resolved directories are memoized for the c
 Skill availability is filtered through the selected agent's `skill` permission rules.
 
 ## Plugins
+
+The [meeting runtime](./meeting-intelligence.md) has separate runtime and TUI entrypoints. Native `/meeting` commands register through the TUI keymap and `/meeting start` prints the authenticated live page address for page-owned capture; the read-only `meeting_history` tool uses the runtime tool transform.
+
+Trusted Effect/Promise plugins have `context.mcp.servers()`, `tools()`, `readResource({server, uri})`, and `callTool({server, name, args?})`. These reuse the current Location's MCP services and errors, not a separate registry, authentication flow or annotation-based authorization.
 
 Plugins extend runtime domains and can register tools, hooks, agents, commands, skills, integrations, references, provider transforms, and Session behavior.
 
@@ -410,6 +426,10 @@ A remove selector can be an exact ID, `*`, or a prefix ending in `.*`.
 
 Explicit JSON plugin operations are applied after auto-discovered files, so configuration can disable an auto-discovered or built-in plugin.
 
+`capabilities.plugins` applies after these operations to external plugins only (configured packages and files and auto-discovered files): `enabled: false` loads none, and `allow`/`deny` match the exported plugin ID, so an excluded plugin is imported to read its ID but never activates. Built-in `ycoding.*` plugins are unaffected.
+
+Terminal-side plugins use global `cli.json`, separately from runtime plugin discovery. TUI startup first applies built-in enable/disable selectors in configuration order, then exposes the Home and Session shell before loading optional plugins. Disabled built-in UI is not mounted during startup. Optional directives retain their configuration order, including enable and remove operations on optional plugins; loading and failure states are available in Status.
+
 ## Hooks
 
 Hooks are a plugin API, not a standalone repository file format.
@@ -428,9 +448,13 @@ Do not create `.ycoding/hooks.json`, `.ycoding/hooks/`, or a top-level `hooks` c
 
 ## Tools
 
-The built-in `decision` tool accepts `{ provider, request }`. `openai` and `typesafe` use their native bodies and native JSON results; `agent` accepts JSON `state` and ordered named questions and exposes validated model-estimate results as TOON. Permission action `decision` uses resource `openai`, `typesafe`, or `agent`; an explicit denial blocks the call. Credentials stay outside agent arguments and results. Send only evidence authorized for disclosure to the selected provider or helper model route. OpenAI uses `input` and an ordered question array; TypeSafe uses `state` and named questions. Their predicate and `noul` bodies are distinct, not interchangeable. The hidden primary `decision` agent has no tools, is reserved for internal evaluation rather than foreground Session or command selection, and uses `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session/default model. Its confidence is self-reported and uncalibrated, not a native probability. See [native examples](../specs/decisions.md#native-tool-inputs), [agent input and TOON](../specs/decisions.md#decision-agent-inputs), and [configuration](./configuration.md#native-decisions).
+The built-in `decision` tool accepts `{ provider: "agent", request }`. Requests contain JSON `state` and ordered named questions and expose validated model-estimate results as TOON. Permission action `decision` uses resource `agent`; an explicit denial blocks the call. Credentials stay outside agent arguments and results. Send only evidence authorized for disclosure to the helper model route. The hidden primary `decision` agent has no tools, is reserved for internal evaluation rather than foreground Session or command selection, and uses `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session/default model. Its confidence is self-reported and uncalibrated. See [agent input and TOON](../specs/decisions.md#decision-agent-inputs) and [configuration](./configuration.md#decisions).
+
+Only explicit agent calls invoke decision judgments. Main, child, and side-chat Sessions share the tool and its `core/decision-use` guidance; effective permission denies and inherited ceilings remain enforced. Predicates, choices, and scores can abstain with `type: refusal`, null answer values, and confidence `0`. Refusal means insufficient evidence or inability to judge, not a selected option or approval; gather missing evidence or ask the user.
 
 YCoding does not auto-load `.ycoding/tool/*.ts` or `.ycoding/tools/*.ts`.
+
+`capabilities.tools` allows or denies tools by registered name, including MCP tools named `<server>_<tool>`, through the same catalog filter that permission rules use; see [capability toggles](./configuration.md#capability-toggles) for the built-in tool names.
 
 Local selective compaction is runtime-owned rather than a model tool. At configured `consider` pressure, the context hook durably admits and starts or joins one process-global background worker without waiting for settlement. It admits once more only if the same pressure cycle rises to `advised`, and rearms after returning to `normal`; failed admission remains retryable, while successful or deduplicated admission latches. `mandatory` never starts this soft path. Explicit `/compact` and the mandatory hard-limit gate remain synchronous settlement paths, and all three paths share one per-Session admission gate. Local compaction resolves the configured `efficiency.helper_models.compaction.main` or `.subagent` model and reuses a deterministic taskless child Session with that model and the hidden built-in `compaction` agent, which remains `mode: primary`. The worker validates a bounded canonical TOON checkpoint containing objective, requirements, acceptance criteria, progress, pending work, decisions, blockers, skills, and a bounded fact capsule for every covered source item. Helper timeout or failure uses the local canonical fallback. Required semantic evidence that cannot fit fails closed; arbitrary covered bytes are not guaranteed to survive lossy compression. Codex remote compaction uses the owner model without a helper and falls back to local compaction if the remote request fails. Activation creates a new immutable context revision without deleting canonical messages or transcript events.
 
@@ -487,6 +511,8 @@ The current working directory can therefore add narrower instructions than an an
 
 Each instruction source is rendered with its source path. `instruction_max_bytes` controls per-file truncation.
 
+After a successful `read` inside the Location, `AGENTS.md` files between the read target and the Location root (exclusive) are injected once per Session as durable synthetic instructions. `capabilities.instructions.global: false` skips the global file; `capabilities.instructions.project: false` skips both project discovery and this nested injection; `capabilities.instructions.exclude` skips matching absolute paths in both.
+
 The Location-scoped instruction discovery reads the global file when assembling Session context before each model step. The initial value becomes durable instruction state; later file changes are observed at a subsequent step boundary and rendered as an instruction update rather than silently rewriting earlier history.
 
 The JSON `instructions` array is currently accepted by Schema but is not read by runtime instruction discovery. Use `AGENTS.md`, skills, MCP instructions, or explicit session instruction injection.
@@ -533,6 +559,8 @@ See [`configuration.md`](./configuration.md#mcp) for local and remote server sha
 YCoding's project-artifact system manages agents, commands, skills, and plugin drafts with validation, preview, confirmation, deletion, restore, and rollback. Project artifacts are durable managed records; filesystem resources are their deployed or imported representation.
 
 Use the TUI project-artifact manager for lifecycle operations when provenance and rollback matter. Direct file edits remain valid for repository-owned resources and are reloaded by the watcher.
+
+`capabilities.project_artifacts: false` applies no managed project artifacts to the Location and hides the `project_artifact` tool and its guidance.
 
 ## Reload behavior
 

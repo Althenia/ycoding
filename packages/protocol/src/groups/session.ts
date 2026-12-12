@@ -18,6 +18,7 @@ import {
   ConflictError,
   CommandEvaluationError,
   CommandNotFoundError,
+  HistoryPrunedError,
   InvalidCursorError,
   InvalidRequestError,
   MessageNotFoundError,
@@ -390,7 +391,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
             identifier: "session.snapshot",
             summary: "Get a session synchronization snapshot",
             description:
-              "Atomically retrieve the canonical projected messages and exact durable event watermark for one server process epoch. Optional limit and before page backward through projected messages.",
+              "Atomically retrieve the canonical projected messages and exact durable event watermark for one server process epoch. Optional limit and before page backward through projected messages. When the session has a completed compaction checkpoint, paging stops at the checkpoint: the oldest page begins with the synthetic checkpoint message and no cursor addresses history before it.",
           }),
         ),
     )
@@ -625,7 +626,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
         params: { sessionID: Session.ID },
         payload: Schema.Struct({ messageID: SessionMessage.ID.pipe(Schema.optional) }),
         success: Schema.Struct({ data: Session.Info }),
-        error: [SessionNotFoundError, MessageNotFoundError],
+        error: [SessionNotFoundError, MessageNotFoundError, HistoryPrunedError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(
@@ -633,7 +634,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
             identifier: "session.fork",
             summary: "Fork session",
             description:
-              "Create a child session by copying projected history from the parent. When messageID is supplied, copy messages before that boundary.",
+              "Create a child session by copying retained history from the parent. When messageID is supplied, copy messages before that boundary. A parent with a completed compaction checkpoint contributes a copy of its checkpoint message followed by the retained messages after it; a messageID that is not in that retained history fails with HistoryPrunedError (410).",
           }),
         ),
     )
@@ -658,7 +659,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
         params: { sessionID: Session.ID },
         payload: Schema.Struct({ model: Model.Ref }),
         success: HttpApiSchema.NoContent,
-        error: [SessionNotFoundError, ModelSwitchBlockedError, UnknownError],
+        error: [SessionNotFoundError, ModelSwitchBlockedError, UnknownError, InvalidRequestError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(
@@ -912,6 +913,22 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
         ),
     )
     .add(
+      HttpApiEndpoint.get("session.compaction.list", "/api/session/:sessionID/compaction", {
+        params: { sessionID: Session.ID },
+        success: SessionCompaction.History,
+        error: SessionNotFoundError,
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.compaction.list",
+            summary: "List session compactions",
+            description:
+              "Return the newest 100 job-keyed compaction jobs of the Session ordered by creation time then job ID, with truncated, the completed jobs before that window, and the cumulative completed count and saved tokens across the full history.",
+          }),
+        ),
+    )
+    .add(
       HttpApiEndpoint.post("session.wait", "/api/session/:sessionID/wait", {
         params: { sessionID: Session.ID },
         success: HttpApiSchema.NoContent,
@@ -931,14 +948,15 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
         params: { sessionID: Session.ID },
         payload: Schema.Struct({ messageID: SessionMessage.ID, files: Schema.Boolean.pipe(Schema.optional) }),
         success: Schema.Struct({ data: Session.Revert }),
-        error: [MessageNotFoundError, SessionNotFoundError, SessionBusyError, UnknownError],
+        error: [MessageNotFoundError, HistoryPrunedError, SessionNotFoundError, SessionBusyError, UnknownError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(
           OpenApi.annotations({
             identifier: "session.revert.stage",
             summary: "Stage session revert",
-            description: "Stage or move a reversible session boundary and optionally apply its file changes.",
+            description:
+              "Stage or move a reversible session boundary and optionally apply its file changes. A messageID that is not in the retained history after the session's completed compaction checkpoint fails with HistoryPrunedError (410).",
           }),
         ),
     )
@@ -1071,6 +1089,57 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
             identifier: "session.generate",
             summary: "Generate text from session context",
             description: "Generate transient text from the current session context without mutating session history.",
+          }),
+        ),
+    )
+    .add(
+      HttpApiEndpoint.post("session.prediction", "/api/session/:sessionID/prediction", {
+        params: { sessionID: Session.ID },
+        payload: Schema.Struct({
+          memory: Schema.Array(Schema.Literals(["repository", "knowledge"])),
+          hint: Schema.String.check(Schema.isMaxLength(2000)).pipe(Schema.optional),
+        }),
+        success: Schema.Struct({
+          data: Schema.Union([
+            Schema.Struct({ status: Schema.Literal("suggested"), text: Schema.String }),
+            Schema.Struct({ status: Schema.Literal("unavailable") }),
+          ]),
+        }).annotate({ identifier: "SessionPredictionResponse" }),
+        error: SessionNotFoundError,
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.prediction",
+            summary: "Suggest the next user message",
+            description:
+              "Generate one next-message suggestion for an idle root Session's latest completed reply, optionally guided by a hint and selected memory scopes. A new request cancels an earlier one for the Session. Publishes session.prediction.updated with the accepted suggestion.",
+          }),
+        ),
+    )
+    .add(
+      HttpApiEndpoint.post("session.promptGenerate", "/api/session/:sessionID/prompt-generate", {
+        params: { sessionID: Session.ID },
+        payload: Schema.Struct({
+          mode: Schema.Literals(["start", "steer", "queue", "goal"]),
+          intent: Schema.String.check(Schema.isMaxLength(4000), Schema.isPattern(/\S/)),
+          memory: Schema.Array(Schema.Literals(["repository", "knowledge"])),
+        }),
+        success: Schema.Struct({
+          data: Schema.Union([
+            Schema.Struct({ status: Schema.Literal("generated"), text: Schema.String }),
+            Schema.Struct({ status: Schema.Literal("unavailable") }),
+          ]),
+        }).annotate({ identifier: "SessionPromptGenerateResponse" }),
+        error: SessionNotFoundError,
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.promptGenerate",
+            summary: "Draft a prompt from an intent",
+            description:
+              "Generates one draft prompt for the mode from the intent, bounded recent conversation and selected memory. Nothing is admitted or sent. A new request cancels an earlier in-flight one for the Session.",
           }),
         ),
     )

@@ -17,6 +17,7 @@ import { useClipboard } from "../../context/clipboard"
 import type { ClipboardReadOptions, ClipboardTemporary } from "../../clipboard"
 import { useClient } from "../../context/client"
 import { useRoute } from "../../context/route"
+import { usePromptRef } from "../../context/prompt"
 import { useEvent } from "../../context/event"
 import { editorSelectionKey, useEditorContext, type EditorSelection } from "../../context/editor"
 import { normalizePromptContent, openEditor } from "../../editor"
@@ -43,8 +44,9 @@ import { useToast } from "../../ui/toast"
 import { createFadeIn } from "../../util/signal"
 import { DialogSkill } from "../dialog-skill"
 import { DialogBtwExport } from "../dialog-btw-export"
+import { DialogSuggest } from "../dialog-suggest"
+import { DialogPromptGenerate } from "../dialog-prompt-generate"
 import { DialogSessionGoal } from "../dialog-session-goal"
-import { useArgs } from "../../context/args"
 import { useConfig } from "../../config"
 import { usePromptMove } from "./move"
 import { readLocalAttachment } from "./local-attachment"
@@ -54,6 +56,7 @@ import { useLocation } from "../../context/location"
 import { Keymap, type KeymapCommand } from "../../context/keymap"
 import {
   confirmSessionCreation,
+  createSessionID,
   goalToggleAction,
   parseGoalCommand,
   restoreSessionSubmission,
@@ -62,9 +65,11 @@ import {
   type YoloLevel,
   type SessionSubmissionRetry,
 } from "../../util/session-autonomy"
-import { daybreakPlan, daybreakSuccessLabel, daybreakTitle } from "../../util/session-daybreak"
+import { daybreakPlan, daybreakSuccessLabel, daybreakTitle, modelDaybreak } from "../../util/session-daybreak"
+import { modelVariantIDs } from "../../util/model"
 import { openBtwSession, steerBtwConclusion } from "../../util/session"
-import type { ModelDaybreak, SessionAutonomyState } from "@ycoding-ai/client"
+import { establishLandingSession } from "../../util/landing-session"
+import type { ModelDaybreak, ModelRef, SessionAutonomyState } from "@ycoding-ai/client"
 
 registerYCodingSpinner()
 
@@ -81,6 +86,7 @@ export type PromptProps = {
   onLandingDaybreakChange?: (next: ModelDaybreak | undefined) => void
   visible?: boolean
   disabled?: boolean
+  submitDisabled?: boolean
   onSubmit?: () => void
   ref?: (ref: PromptRef | undefined) => void
   hint?: JSX.Element
@@ -231,6 +237,13 @@ const stashed = new WeakMap<
   { prompt: PromptInfo; cursor: number; temporaryAttachments?: Map<string, ClipboardTemporary> }
 >()
 const activePrompts = new WeakMap<object, { clear: (sessionID: string | undefined, prompt: PromptInfo) => void }>()
+const fillEmptyPrompt = new WeakMap<PromptRef, (text: string, delivery?: "queue") => boolean>()
+
+function goalComposerText(text: string) {
+  const trimmed = text.trim()
+  if (trimmed === "/goal" || trimmed.startsWith("/goal ") || trimmed.startsWith("/goal\n")) return trimmed
+  return `/goal ${trimmed}`
+}
 
 function argumentSlash(input: string, commands: readonly KeymapCommand[]) {
   const head = parseSlashHead(input, /\s/)
@@ -251,13 +264,13 @@ export function Prompt(props: PromptProps) {
 
   const leader = Keymap.useLeaderActive()
   const local = useLocal()
-  const args = useArgs()
   const paths = useTuiPaths()
   const terminalEnvironment = useTuiTerminalEnvironment()
   const clipboard = useClipboard()
   const client = useClient()
   const editor = useEditorContext()
   const route = useRoute()
+  const promptRef = usePromptRef()
   const data = useData()
   const keymapCommands = Keymap.useCommands()
   const currentLocation = useLocation()
@@ -454,6 +467,32 @@ export function Prompt(props: PromptProps) {
     interrupt: 0,
   })
   const temporaryAttachments = new Map<string, ClipboardTemporary>()
+  const predictionShortcut = Keymap.useShortcut("prompt.prediction.accept")
+  const predictionEligible = createMemo(() => {
+    const sessionID = props.sessionID
+    return !!sessionID && store.prompt.text === "" && store.mode === "normal" && !props.disabled && !props.submitDisabled &&
+      client.connection.status() === "connected" && status() === "idle" && data.session.pending.list(sessionID).length === 0 &&
+      props.autonomy?.goal?.status !== "active" && !operation() && !auto()?.visible && dialog.stack.length === 0
+  })
+  const prediction = createMemo(() => {
+    const sessionID = props.sessionID
+    if (!sessionID || !predictionEligible()) return
+    const value = data.session.prediction.get(sessionID)
+    if (data.session.message.list(sessionID).findLast(message => message.type === "assistant")?.id !== value?.sourceMessageID) return
+    return value
+  })
+  const dismissPrediction = () => { if (props.sessionID) data.session.prediction.dismiss(props.sessionID) }
+  const acceptPrediction = () => {
+    const value = prediction()
+    if (!value || input.plainText !== "") return
+    dismissPrediction()
+    input.setText(value.text)
+    input.gotoBufferEnd()
+  }
+  createEffect(() => {
+    if (props.sessionID) data.session.prediction.get(props.sessionID)
+    if (store.prompt.text !== "" || props.autonomy?.goal?.status === "active") dismissPrediction()
+  })
   let addingAttachment = 0
 
   async function releaseTemporaryAttachment(uri: string) {
@@ -477,20 +516,6 @@ export function Prompt(props: PromptProps) {
       { defer: true },
     ),
   )
-
-  let syncedSessionID: string | undefined
-  createEffect(() => {
-    const sessionID = props.sessionID
-    if (!sessionID || sessionID === syncedSessionID || !local.model.ready) return
-    const session = data.session.get(sessionID)
-    if (!session) return
-    const agents = data.location.agent.list(session.location)
-    const models = data.location.model.list(session.location)
-    if (!agents || !models) return
-    const agent = session.agent && agents.find((agent) => agent.id === session.agent)
-    if (agent && session.agent !== "btw" && !args.agent) local.agent.set(agent.id)
-    syncedSessionID = sessionID
-  })
 
   const promptCommands = createMemo(() =>
     [
@@ -528,7 +553,7 @@ export function Prompt(props: PromptProps) {
         run: async (_input: string | undefined, event?: KeyEvent) => {
           event?.preventDefault()
           event?.stopPropagation()
-          if (!input.focused) return
+          if (event && !input.focused) return
           const handled = await submit({ steerNow: true })
           if (!handled) return
 
@@ -633,9 +658,15 @@ export function Prompt(props: PromptProps) {
         title: "Interrupt session",
         name: "session.interrupt",
         category: "Session",
-        palette: undefined,
         enabled: status() === "running" || yoloGoalActive(),
-        run: () => {
+        run: (_input: string | undefined, event?: KeyEvent) => {
+          if (!event && props.sessionID) {
+            void client.api.session
+              .interrupt({ sessionID: props.sessionID })
+              .catch((error) => toast.show({ title: "Failed to interrupt", message: errorMessage(error), variant: "error" }))
+            dialog.clear()
+            return
+          }
           if (auto()?.visible) return
           if (!input.focused) return
           // TODO: this should be its own command
@@ -664,11 +695,10 @@ export function Prompt(props: PromptProps) {
         title: "Background blocking tools",
         name: "session.background",
         category: "Session",
-        palette: undefined,
         enabled: status() === "running",
-        run: () => {
+        run: (_input: string | undefined, event?: KeyEvent) => {
           if (auto()?.visible) return
-          if (!input.focused) return
+          if (event && !input.focused) return
           if (!props.sessionID) return
 
           void client.api.session.background({
@@ -746,17 +776,18 @@ export function Prompt(props: PromptProps) {
                 if (result.type === "cancelled") return
                 const model = result.selection
                 clearPrompt()
-                void openBtwSession({
+                void client.api.session.snapshot({ sessionID: parentID, limit: 100 }).then((snapshot) => openBtwSession({
                   api: client.api.session,
                   parentID,
-                  messages: data.session.message.list(parentID),
+                  messages: snapshot.messages,
                   text,
                   model: {
                     providerID: model.providerID,
                     id: model.modelID,
                     variant: model.variant,
+                    ...(model.profile === undefined ? {} : { profile: model.profile }),
                   },
-                }).then(
+                })).then(
                   (session) => route.navigate({ type: "session", sessionID: session.id }),
                   (error) =>
                     toast.show({ title: "Failed to open BTW", message: errorMessage(error), variant: "error" }),
@@ -765,6 +796,38 @@ export function Prompt(props: PromptProps) {
             />
           ))
         },
+      },
+      {
+        title: "Suggest next message",
+        name: "session.suggest",
+        category: "Session",
+        palette: props.sessionID !== undefined,
+        slash: { name: "suggest", arguments: true as const },
+        run: async (text: string | undefined) => {
+          const sessionID = props.sessionID
+          if (!sessionID) return
+          clearPrompt()
+          const hint = text?.trim()
+          const memory = await DialogSuggest.show(dialog)
+          if (!memory) return
+          toast.show({ message: "Generating suggestion…", variant: "info" })
+          const result = await data.session.prediction
+            .request(sessionID, hint ? { memory, hint } : { memory })
+            .catch((error: unknown) => {
+              toast.error(error)
+            })
+          if (result?.status !== "unavailable") return
+          toast.show({ message: "No suggestion available for the latest reply", variant: "info" })
+        },
+      },
+      {
+        title: "Generate prompt",
+        description: "Draft a prompt from a rough intent",
+        name: "session.prompt.generate",
+        category: "Session",
+        palette: true,
+        slash: { name: "prompt", arguments: true as const },
+        run: (text: string | undefined) => generatePrompt(text),
       },
       {
         title: "Send to main chat",
@@ -859,11 +922,12 @@ export function Prompt(props: PromptProps) {
         run: async (input?: string) => {
           const sessionID = props.sessionID
           const selected = (sessionID ? local.model.pendingTarget(sessionID) : undefined) ?? local.model.current()
-          const advertised = selected
-            ? (data.location.model.list(currentLocation.current)?.find(
+          const info = selected
+            ? data.location.model.list(currentLocation.current)?.find(
                 (item) => item.providerID === selected.providerID && item.id === selected.modelID,
-              )?.daybreak ?? [])
-            : []
+              )
+            : undefined
+          const advertised = modelDaybreak({ model: info, selection: selected })
           const plan = daybreakPlan({
             current: sessionID ? data.session.get(sessionID)?.daybreak : props.landingDaybreak,
             advertised,
@@ -888,7 +952,7 @@ export function Prompt(props: PromptProps) {
       },
       {
         title: "Move session",
-        desc: "Move to another project dir",
+        description: "Move to another project dir",
         name: "session.move",
         category: "Session",
         slash: { name: "move" },
@@ -958,6 +1022,19 @@ export function Prompt(props: PromptProps) {
     },
   }
 
+  fillEmptyPrompt.set(ref, (text, delivery) => {
+    if (store.prompt.text !== "" || (!input.isDestroyed && input.plainText !== "")) return false
+    input.setText(text)
+    setStore("prompt", {
+      ...emptyPrompt(),
+      text,
+      ...(delivery === "queue" ? { delivery } : {}),
+    })
+    input.focus()
+    input.gotoBufferEnd()
+    return true
+  })
+
   onMount(() => {
     const saved = stashed.get(client)
     stashed.delete(client)
@@ -998,6 +1075,7 @@ export function Prompt(props: PromptProps) {
       void releaseTemporaryAttachments()
     }
     setInputTarget(undefined)
+    fillEmptyPrompt.delete(ref)
     props.ref?.(undefined)
   })
 
@@ -1380,6 +1458,18 @@ export function Prompt(props: PromptProps) {
   })
 
   Keymap.createLayer(() => ({
+    priority: 3,
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && predictionEligible() &&
+      data.session.message.list(props.sessionID!).some(message => message.type === "assistant"),
+    commands: [
+      { id: "prompt.prediction.accept", title: "Use suggestion", enabled: prediction() !== undefined, run: acceptPrediction },
+      { bind: "tab", title: "Use suggestion", enabled: prediction() !== undefined, run: acceptPrediction },
+      { bind: "escape", title: "Dismiss suggestion", run: dismissPrediction },
+    ],
+  }))
+
+  Keymap.createLayer(() => ({
     priority: 2,
     target: inputTarget,
     enabled: inputTarget() !== undefined && !props.disabled && Boolean(operation()) && !auto()?.visible,
@@ -1538,12 +1628,152 @@ export function Prompt(props: PromptProps) {
 
   let submitting = false
   let landingTransferred = false
+
+  function landingPromptTarget() {
+    const submissionLocation = currentLocation.current
+    const agents = data.location.agent.list(submissionLocation)
+    const models = data.location.model.list(submissionLocation)
+    if (!agents || !models) {
+      toast.show({
+        title: "Model selection needs attention",
+        message: "The agent and model catalog is not available yet. Refresh models and providers or retry; draft retained.",
+        variant: "warning",
+      })
+      return
+    }
+    const agentID = local.agent.current()?.id
+    if (!agentID) {
+      promptModelWarning()
+      return
+    }
+    const selectedModel = local.model.current()
+    const variant = local.model.variant.current()
+    const info =
+      selectedModel && models.find((item) => item.providerID === selectedModel.providerID && item.id === selectedModel.modelID)
+    const profileUnavailable =
+      selectedModel?.profile !== undefined && !info?.profiles?.some((item) => item.name === selectedModel.profile)
+    const modelUnavailable = selectedModel?.profile === undefined && info?.enabled === false
+    const variants = modelVariantIDs({ model: info, profile: selectedModel?.profile })
+    if (!selectedModel || !info || profileUnavailable || modelUnavailable || (variant !== undefined && !variants.includes(variant))) {
+      toast.show({
+        title: "Model selection needs attention",
+        message: profileUnavailable
+          ? `Profile ${selectedModel?.profile} is unavailable for ${info?.name ?? selectedModel?.modelID}. Choose another profile or Use provider default; draft retained.`
+          : modelUnavailable
+            ? `Model ${info?.name ?? selectedModel?.modelID} is unavailable for the provider default; choose an available profile or model; draft retained.`
+            : "The selected model or effort is unavailable in the current catalog. Refresh the catalog or choose an available model and effort; draft retained.",
+        variant: "warning",
+      })
+      return
+    }
+    return {
+      agentID,
+      model: {
+        providerID: selectedModel.providerID,
+        id: selectedModel.modelID,
+        variant,
+        ...(selectedModel.profile === undefined ? {} : { profile: selectedModel.profile }),
+      },
+      autonomy: {
+        yolo: yoloLevel(props.autonomy ?? { yolo: 0 }),
+        ...(props.autonomy?.goal?.status === "active" ? { goal: props.autonomy.goal.text } : {}),
+      },
+      daybreak: props.landingDaybreak,
+    }
+  }
+
+  async function openGeneratedSession() {
+    if (landingTransferred) return
+    const target = landingPromptTarget()
+    if (!target) return
+    const directory = await move.getDirectory()
+    const base = data.location.default()
+    const created = await establishLandingSession({
+      api: client.api,
+      id: createSessionID(),
+      location: directory ? { ...base, directory } : base,
+      agent: target.agentID,
+      model: target.model,
+      autonomy: target.autonomy,
+      daybreak: target.daybreak,
+    }).catch((error: unknown) => {
+      toast.error(error)
+    })
+    if (!created) return
+    await data.session.sync(created.id).catch((error: unknown) => {
+      toast.error(error)
+    })
+    if (!data.session.get(created.id)) return
+    const previous = promptRef.current
+    landingTransferred = true
+    route.navigate({ type: "session", sessionID: created.id })
+    return { id: created.id, previous }
+  }
+
+  async function generatedComposer(sessionID: string, previous?: PromptRef) {
+    if (props.sessionID === sessionID) return promptRef.current
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      const current = promptRef.current
+      if (route.data.type === "session" && route.data.sessionID === sessionID && current && current !== previous) return current
+      await new Promise((resolve) => setTimeout(resolve, 16))
+    }
+  }
+
+  async function generatePrompt(text: string | undefined) {
+    if (text === undefined) {
+      const draft = "/prompt "
+      input.setText(draft)
+      setStore("prompt", { ...emptyPrompt(), text: draft })
+      input.gotoBufferEnd()
+      return
+    }
+    const intent = text.trim()
+    if (!intent) {
+      toast.show({ message: "Add what you want after /prompt", variant: "info" })
+      return
+    }
+    const choice = await DialogPromptGenerate.show(dialog, { session: props.sessionID !== undefined })
+    if (!choice) return
+    const opened = props.sessionID ? undefined : await openGeneratedSession()
+    const sessionID = props.sessionID ?? opened?.id
+    if (!sessionID) return
+    const composer = await generatedComposer(sessionID, opened?.previous)
+    if (!composer) {
+      toast.show({ message: "Could not open the new Session", variant: "error" })
+      return
+    }
+    toast.show({ message: "Generating prompt…", variant: "info" })
+    const result = await data.session.promptGenerate
+      .request(sessionID, { mode: choice.mode, intent, memory: choice.memory })
+      .catch((error: unknown) => {
+        toast.error(error)
+      })
+    if (!result) return
+    if (result.status === "unavailable") {
+      toast.show({ message: "No prompt could be generated", variant: "info" })
+      return
+    }
+    const draft = choice.mode === "goal" ? goalComposerText(result.text) : result.text
+    const current = promptRef.current
+    const delivery = choice.mode === "queue" ? "queue" : undefined
+    if (
+      route.data.type === "session" &&
+      route.data.sessionID === sessionID &&
+      current &&
+      fillEmptyPrompt.get(current)?.(draft, delivery)
+    )
+      return
+    toast.show({ message: "Draft not empty; generated prompt discarded", variant: "info" })
+  }
+
   createEffect(() => {
     const sessionID = landingSubmissionSessionID()
     if (props.sessionID || !sessionID || !data.session.get(sessionID)) return
     route.navigate({ type: "session", sessionID })
   })
   async function submit(options?: { steerNow?: boolean }) {
+    if (props.disabled || props.submitDisabled || client.connection.status() !== "connected") return false
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
     // a second call slips past the empty-input check before the first call
@@ -1649,34 +1879,49 @@ export function Prompt(props: PromptProps) {
       await slash.command.run(slash.input)
       return true
     }
-    // Deadlock removal: never block prompt on missing agent/model — fallback to session or first available, warn but still send.
-    let agentID = btwSession()?.agent ?? local.agent.current()?.id
+    const resumedSession = props.sessionID ? data.session.get(props.sessionID) : undefined
+    if (props.sessionID && !resumedSession) return false
+    const submissionLocation = resumedSession?.location ?? currentLocation.current
+    const agents = data.location.agent.list(submissionLocation)
+    const models = data.location.model.list(submissionLocation)
+    if (!agents || !models) {
+      toast.show({
+        title: "Model selection needs attention",
+        message: "The agent and model catalog is not available yet. Refresh models and providers or retry; draft retained.",
+        variant: "warning",
+      })
+      return false
+    }
+    const agentID = btwSession()?.agent ?? local.agent.current()?.id
     if (!agentID) {
-      const sessionAgent = props.sessionID ? data.session.get(props.sessionID)?.agent : undefined
-      const fallbackAgent = sessionAgent
-        ? data.location.agent
-            .list(data.session.get(props.sessionID!)?.location ?? currentLocation.current)
-            ?.find((agent) => agent.id === sessionAgent)?.id
-        : undefined
-      agentID = fallbackAgent ?? data.location.agent.list(currentLocation.current)?.[0]?.id
-      if (!agentID) {
-        void promptModelWarning()
-        // still allow send with fallback; if truly no agent, let server error rather than deadlock
-        agentID = "default"
+      if (!resumedSession) {
+        promptModelWarning()
+        return false
       }
+      toast.show({
+        title: "Agent selection needs attention",
+        message: `Agent ${resumedSession.agent ?? "selection"} is unavailable in this Session's Location; choose an available agent; draft retained.`,
+        variant: "warning",
+      })
+      return false
     }
     const fixedModel = btwSession()?.model
     const selectedModel = fixedModel
-      ? { providerID: fixedModel.providerID, modelID: fixedModel.id }
+      ? { providerID: fixedModel.providerID, modelID: fixedModel.id, ...(fixedModel.profile === undefined ? {} : { profile: fixedModel.profile }) }
       : local.model.current()
     const variant = fixedModel ? fixedModel.variant : local.model.variant.current()
-    const info = selectedModel && data.location.model
-      .list(currentLocation.current)
-      ?.find((item) => item.providerID === selectedModel.providerID && item.id === selectedModel.modelID)
-    if (!info || variant !== undefined && !info.variants.some((item) => item.id === variant)) {
+    const info = selectedModel && models.find((item) => item.providerID === selectedModel.providerID && item.id === selectedModel.modelID)
+    const profileUnavailable = selectedModel?.profile !== undefined && !info?.profiles?.some((item) => item.name === selectedModel.profile)
+    const modelUnavailable = selectedModel?.profile === undefined && info?.enabled === false
+    const variants = modelVariantIDs({ model: info, profile: selectedModel?.profile })
+    if (!selectedModel || !info || profileUnavailable || modelUnavailable || variant !== undefined && !variants.includes(variant)) {
       toast.show({
         title: "Model selection needs attention",
-        message: "The selected model or effort is unavailable in the current catalog. Refresh the catalog or choose an available model and effort; draft retained.",
+        message: profileUnavailable
+          ? `Profile ${selectedModel?.profile} is unavailable for ${info?.name ?? selectedModel?.modelID}. Choose another profile or Use provider default; draft retained.`
+          : modelUnavailable
+            ? `Model ${info?.name ?? selectedModel?.modelID} is unavailable for the provider default; choose an available profile or model; draft retained.`
+            : "The selected model or effort is unavailable in the current catalog. Refresh the catalog or choose an available model and effort; draft retained.",
         variant: "warning",
       })
       return false
@@ -1715,7 +1960,8 @@ export function Prompt(props: PromptProps) {
         providerID: selectedModel.providerID,
         id: selectedModel.modelID,
         variant,
-      },
+        ...(selectedModel.profile === undefined ? {} : { profile: selectedModel.profile }),
+      } satisfies ModelRef,
       modelSelectionPending: !!local.model.pendingTarget(props.sessionID),
       editor: candidateEditorSelection
         ? {
@@ -1725,6 +1971,7 @@ export function Prompt(props: PromptProps) {
         : undefined,
       history: currentHistory,
       cursor: input.cursorOffset,
+      ...(store.prompt.delivery === "queue" ? { delivery: "queue" as const } : {}),
     }
     const targetSessionID = props.sessionID ?? landingSubmissionSessionID()
     const key = submissionKey(targetSessionID, payload)
@@ -2112,7 +2359,12 @@ export function Prompt(props: PromptProps) {
           toast.show({ message: "Connect a provider and select a model before setting a goal", variant: "warning", duration: 3000 })
           return false
         }
-        const modelRef = { id: currentModel.modelID, providerID: currentModel.providerID, variant: local.model.variant.current() || undefined }
+        const modelRef = {
+          id: currentModel.modelID,
+          providerID: currentModel.providerID,
+          variant: local.model.variant.current() || undefined,
+          ...(currentModel.profile === undefined ? {} : { profile: currentModel.profile }),
+        }
         const daybreak = props.landingDaybreak
         try {
           const created = await client.api.session.create({
@@ -2161,19 +2413,17 @@ export function Prompt(props: PromptProps) {
     if (action.type === "replace" || action.type === "resume") {
       const pending = local.model.pendingTarget(sessionID)
       if (pending) {
-        const model = { providerID: pending.providerID, id: pending.modelID, variant: pending.variant }
-        const current = data.session.get(sessionID)?.model
-        if (
-          current?.providerID !== model.providerID ||
-          current?.id !== model.id ||
-          current?.variant !== model.variant
-        ) {
-          try {
-            await client.api.session.switchModel({ sessionID, model })
-          } catch (error) {
-            toast.show({ title: "Model switch needs attention", message: errorMessage(error), variant: "warning" })
-            return false
-          }
+        const model = {
+          providerID: pending.providerID,
+          id: pending.modelID,
+          variant: pending.variant,
+          ...(pending.profile === undefined ? {} : { profile: pending.profile }),
+        }
+        try {
+          await client.api.session.switchModel({ sessionID, model })
+        } catch (error) {
+          toast.show({ title: "Model switch needs attention", message: errorMessage(error), variant: "warning" })
+          return false
         }
         local.model.commitPending(sessionID, model)
       }
@@ -2216,6 +2466,7 @@ export function Prompt(props: PromptProps) {
   const borderHighlight = createMemo(() => tint(theme.border.default, highlight(), agentMetaAlpha()))
 
   const placeholderText = createMemo(() => {
+    if (prediction()) return `${prediction()!.text}  · tab${predictionShortcut() && predictionShortcut() !== "tab" ? ` / ${formatShortcut(predictionShortcut()!)}` : ""} use suggestion`
     if (props.showPlaceholder === false) return undefined
     if (store.mode === "shell") {
       if (!shell().length) return undefined
@@ -2262,9 +2513,12 @@ export function Prompt(props: PromptProps) {
             flexGrow={1}
             width="100%"
           >
+            <box width="100%" minHeight={1}>
             <textarea
               width="100%"
-              placeholder={placeholderText()}
+              position={prediction() ? "absolute" : "relative"}
+              height={prediction() ? "100%" : "auto"}
+              placeholder={prediction() ? undefined : placeholderText()}
               placeholderColor={theme.text.subdued}
               textColor={leader() ? theme.text.subdued : theme.text.default}
               focusedTextColor={leader() ? theme.text.subdued : theme.text.default}
@@ -2272,8 +2526,10 @@ export function Prompt(props: PromptProps) {
               maxHeight={MAX_VISIBLE_INPUT_ROWS}
               onContentChange={() => {
                 const value = input.plainText
+                if (value !== "") dismissPrediction()
                 draftRevision += 1
                 setStore("prompt", "text", value)
+                if (value.trim() === "") setStore("prompt", "delivery", undefined)
                 auto()?.onInput(value)
                 void syncExtmarksWithPromptParts()
                 setCursorVersion((value) => value + 1)
@@ -2289,6 +2545,7 @@ export function Prompt(props: PromptProps) {
                 }
               }}
               onSubmit={() => {
+                if (props.disabled || props.submitDisabled || client.connection.status() !== "connected") return
                 if (submitting || operation()) return
                 // IME: double-defer so the last composed character (e.g. Korean
                 // hangul) is flushed to plainText before we read it for submission!.
@@ -2343,7 +2600,24 @@ export function Prompt(props: PromptProps) {
               cursorColor={props.disabled ? theme.background.surface.offset : theme.text.default}
               syntaxStyle={syntax()}
             />
+            <Show when={prediction()}>
+              <text width="100%" fg={theme.text.subdued} wrapMode="word" selectable={false} onMouseDown={() => input.focus()}>
+                {placeholderText()}
+              </text>
+            </Show>
+            </box>
           </box>
+          <Show when={store.prompt.delivery === "queue" && store.prompt.text.trim() !== ""}>
+            <box
+              paddingLeft={props.inset?.left ?? (props.landing ? 3 : 1)}
+              paddingRight={props.inset?.right ?? 2}
+              flexShrink={0}
+            >
+              <text fg={theme.text.subdued} wrapMode="none">
+                ⋯ will queue
+              </text>
+            </box>
+          </Show>
           <Show when={operationText()}>
             {(message) => (
               <box

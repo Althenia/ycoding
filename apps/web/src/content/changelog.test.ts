@@ -4,8 +4,170 @@ import { RELEASES, changeTagCounts } from "./changelog"
 const TAGS = ["Added", "Changed", "Fixed"] as const
 
 describe("release entries", () => {
-  test("lists v0.9.5 model decisions and remote recovery first", () => {
+  test("lists v0.10.9 Muse quota on the usage dashboard first", () => {
     expect(RELEASES[0]).toEqual({
+      version: "0.10.9",
+      date: "2026-10-14",
+      title: "Muse quota on the usage dashboard",
+      tags: ["Fixed"],
+      changes: [
+        { tag: "Fixed", text: "Muse (Meta) subscription quota now appears on the usage dashboard (the TUI Usage screen and the web Usage page) and survives quota refreshes, instead of disappearing after a quota was reported from a Muse response. Quota is still reported only after a Muse response and is retained in memory." },
+      ],
+    })
+  })
+
+  test("lists v0.10.8 smaller database and eval run controls first", () => {
+    expect(RELEASES[1]).toEqual({
+      version: "0.10.8",
+      date: "2026-10-14",
+      title: "Smaller database and eval run controls",
+      tags: ["Added", "Changed", "Fixed"],
+      changes: [
+        { tag: "Added", text: "A capabilities configuration object turns capabilities off for a run: global or project AGENTS.md files (or individual files by path pattern), including nested files the read tool injects, built-in instruction blocks by name, skills, tools, MCP servers, and external plugins by allow and deny lists, managed project artifacts, the ~/.agents and ~/.claude roots, and it can pin the websearch provider. It works in any configuration layer, including YCODING_CONFIG_CONTENT." },
+        { tag: "Added", text: "ycoding run --config <file> applies a JSON/JSONC configuration document as the highest-priority layer of a private server for that run." },
+        { tag: "Added", text: "ycoding run --isolated runs on a private server with a temporary data directory and database that are removed afterwards, so the run never touches your Sessions or database. Stored credentials are unavailable in an isolated run; provide provider keys through environment variables or configuration." },
+        { tag: "Added", text: "ycoding run --format json reports metrics for evaluation harnesses: step_start includes the agent and model, step_finish includes the context limit, context breakdown, and provider cache diagnostics when reported, and one final run_finish line gives the status, duration, steps, turns, tokens, cost, context size, and models, plus the usage, steps, and turns of the whole run including subagents and helper Sessions. Default text output is unchanged." },
+        { tag: "Changed", text: "History that a finished local compaction removed from model context is deleted by the startup and hourly retention sweep, shrinking the database. Sessions compacted by Codex remote compaction keep their full history. Copy and export start at the compaction checkpoint summary. Forking or reverting to a message in removed history reports an error and changes nothing. Failure events from the removed range are kept for 7 days." },
+        { tag: "Fixed", text: "Opening the shared database from another YCoding process, such as ycoding run --standalone or serve --stdio, no longer marks a running service's active child tasks as lost. Each active child task records its owning process, and only tasks whose owner process has exited are marked lost when a process starts." },
+        { tag: "Fixed", text: "Built-in guidance for a tool the agent cannot use, such as workspace memory while memory is disabled or decision while it is denied, is no longer included in the instructions." },
+      ],
+    })
+  })
+
+  test("lists v0.10.7 background Chrome and computer use first", () => {
+    expect(RELEASES[2]).toEqual({
+      version: "0.10.7",
+      date: "2026-10-13",
+      title: "Background Chrome and computer use",
+      tags: ["Changed"],
+      changes: [
+        { tag: "Changed", text: "Chrome control keeps working in the background with real input: clicks and scrolls on a background tab or in an unfocused or minimized window are trusted mouse input that carry user activation, so popups, clipboard access, and file pickers work without bringing the tab forward. While YCoding controls a tab, the page reports itself visible and is not background-throttled; detaching ends this." },
+        { tag: "Changed", text: "Browser action results no longer include the input field." },
+        { tag: "Changed", text: "macOS computer use runs one persistent YCoding Computer Use helper per YCoding process over a private local socket instead of launching the helper for every operation." },
+        { tag: "Changed", text: "When a background app brings itself to the front in response to a computer-use click or key press, YCoding puts your original app and window back in front within the same action." },
+      ],
+    })
+  })
+
+  test("lists v0.10.6 Muse (Meta) subscriptions, quota, and built-in agent updates first", () => {
+    expect(RELEASES[3]).toEqual({
+      version: "0.10.6",
+      date: "2026-10-13",
+      title: "Muse (Meta) subscriptions and quota",
+      tags: ["Added", "Changed", "Fixed"],
+      changes: [
+        { tag: "Added", text: "Muse (Meta) provider: connect a Meta Muse Code subscription through /connect with a device-code login, or use a Meta Model API key or META_API_KEY. YCoding lists the models your account can use, with their context limits and effort levels, and runs them with tools and reasoning." },
+        { tag: "Added", text: "Muse subscription quota appears in provider usage as live 5-hour window and weekly percentages with reset times, updated from each Muse response." },
+        { tag: "Changed", text: "Built-in agents use checkpoint-based testing guidance: plan required tests before building, then run focused tests at feature checkpoints and full checks at integration or merge checkpoints." },
+        { tag: "Changed", text: "Built-in agent display names are capitalized; their IDs remain unchanged." },
+        { tag: "Fixed", text: "Claude Sonnet 5.5 and Haiku 5.5 use their 512-token prompt-cache minimum and supported one-hour cache TTL in diagnostics and adaptive cache selection." },
+      ],
+    })
+  })
+
+  test("lists v0.10.5 MCP protocol 2026-07-28, lasting MCP sign-ins, and quieter guardrails first", () => {
+    expect(RELEASES[4]).toEqual({
+      version: "0.10.5",
+      date: "2026-10-13",
+      title: "MCP protocol 2026-07-28, lasting MCP sign-ins, and quieter guardrails",
+      tags: ["Changed", "Fixed"],
+      changes: [
+        { tag: "Changed", text: "Tabs controlled by YCoding through the Chrome extension show the Ⓨ mark before the page title instead of the [YCoding] text, and the in-page cursor label shows the YCoding mark." },
+        { tag: "Changed", text: "The worktree tool no longer asks for permission by default; the read-only BTW advisor still asks." },
+        { tag: "Changed", text: "Guardrails review fewer harmless commands: read-only commands (including after cd or || exit), read-only parts of mixed commands, interpreter script paths such as python3 ~/script.py, and program text in python3 heredocs no longer trigger an outside-repository review. Hard reviews and real outside writes are unchanged." },
+        { tag: "Changed", text: "A shell started while the session family already runs its maximum number of shells waits up to 60 seconds for a free slot, in arrival order, instead of failing at once. Change the wait with guardrails.shell_wait_seconds. When the wait ends without a slot, the error names the limit and the running shells." },
+        { tag: "Changed", text: "MCP servers connect with protocol revision 2026-07-28 over stdio and Streamable HTTP when the server supports it, and fall back to the 2025-11-25 handshake otherwise. MCP OAuth sign-in validates the authorization server's issuer, and a stored MCP credential is used only with the authorization server that issued it." },
+        { tag: "Fixed", text: "OAuth-authorized remote MCP servers stay signed in when their authorization server rotates refresh tokens, including when several connections or Locations share the same sign-in." },
+      ],
+    })
+  })
+
+  test("lists v0.10.4 Session retention, directory-wide guardrail approvals, and bounded reads first", () => {
+    expect(RELEASES[5]).toEqual({
+      version: "0.10.4",
+      date: "2026-10-12",
+      title: "Automatic Session retention and directory-wide guardrail approvals",
+      tags: ["Added", "Changed", "Fixed"],
+      changes: [
+        { tag: "Added", text: "Idle Sessions are deleted automatically. A root Session and all of its subagents are removed, with their history, once every member has been idle for more than 7 days. Pinned Sessions, Sessions with an active goal, suspended or running Sessions, Sessions with unsent input, and Sessions another Session was forked from are kept. Change the number of days with session_retention.days in your global configuration. Freed database space is returned to disk in small batches, and attachment files are not deleted." },
+        { tag: "Changed", text: "Choosing Allow for this session on an outside-repository guardrail review now approves that request's outside directory (and everything inside it) for the Session and its subagents, and is remembered after a restart. Hard reviews still always ask." },
+        { tag: "Changed", text: "Guardrails ask about work outside the repository less often: heredoc text, commit and PR message text, and URLs are no longer treated as paths, and the repository's main checkout and its other worktrees count as inside the repository." },
+        { tag: "Changed", text: "Long Sessions and large databases stay faster: starting each run, goal continuation, subagent completion, outstanding-failure status, and remote-compaction steps read only the messages they need, and SQLite keeps its query statistics up to date." },
+        { tag: "Fixed", text: "Shell redirections written without a space, such as cmd>/path/file, or next to 2>&1 are reviewed when they write outside the repository." },
+      ],
+    })
+  })
+
+  test("lists v0.10.3 bounded derived reads, output delivery, and parent-session question answers first", () => {
+    expect(RELEASES[6]).toEqual({
+      version: "0.10.3",
+      date: "2026-10-12",
+      title: "Bounded reads and parent-session subagent answers",
+      tags: ["Changed", "Fixed"],
+      changes: [
+        { tag: "Changed", text: "Answer a waiting subagent's full question from its parent Session's notice or the open Subagents list. Your literal answer is sent to the child question—not as a prompt or command—and resumes the child; your ordinary draft is kept and pending approvals still take precedence." },
+        { tag: "Changed", text: "Large Session skill, diagnostic, usage, and captured-change reads now use bounded batches while preserving their complete results and totals. This does not limit full model context or canonical transcript copy and export." },
+        { tag: "Fixed", text: "Captured shell output stays ordered and drains before command completion, even when output consumers fall behind." },
+        { tag: "Changed", text: "Live Session updates are admitted only for the matching event type and Location, so unrelated project events do not accumulate in the Session listener." },
+      ],
+    })
+  })
+
+  test("lists v0.10.2 prompt drafts, guardrail exemptions, and mobile fixes first", () => {
+    expect(RELEASES[7]).toEqual({
+      version: "0.10.2",
+      date: "2026-10-12",
+      title: "Prompt drafts, quieter guardrails, and mobile fixes",
+      tags: ["Added", "Changed", "Fixed"],
+      changes: [
+        { tag: "Added", text: "Turn a rough intent into a full prompt with /prompt <intent> in the TUI or web composer. A dialog lets you choose Start a task, Steer, Queue follow-up, or Goal objective (Steer and Queue follow-up appear inside a Session) and include Project memory (this repository) or Global memory (shared knowledge). The draft fills an empty composer for review and is never sent automatically: Goal objective fills /goal …, and Queue follow-up marks the draft so it is sent as queued. On the landing or new-session screen, Start a task and Goal objective create the Session first. Choose the helper model with efficiency.helper_models.prompt; its requests appear in usage as prompt." },
+        { tag: "Changed", text: "Guardrails no longer ask to review work outside the repository when it touches YCoding's own config, data, cache, state, temporary, bin, log, or repos directories, or a path your external_directory permission allows. Paths set to ask or deny are still reviewed, and hard reviews such as deleting the project or destructive Git still always ask." },
+        { tag: "Changed", text: "Session lists, today's spend, usage reports, and the start of each model request read faster on large histories. The first start after upgrading builds the new database indexes once." },
+        { tag: "Fixed", text: "Instructions updated notices stay where the instructions changed, just before the reply that first used them, instead of sticking to the bottom of the transcript. This holds live and after reopening a Session, and the remote web shows the same notices." },
+        { tag: "Fixed", text: "On phones and tablets, web sheets and dropdowns such as Agent and model, the model list, Select Color Scheme, and the command palette size to their content instead of filling the screen, and their options keep a normal row height." },
+        { tag: "Fixed", text: "With the on-screen keyboard open, the web composer sits directly above the keyboard, and the Sessions, Usage, and Settings bar no longer takes space between them." },
+        { tag: "Fixed", text: "The web Hide composer control has its own row and no longer covers the text you are typing." },
+        { tag: "Fixed", text: "Opening the web model list with hundreds of models no longer freezes the page." },
+        { tag: "Fixed", text: "The web Sessions screen no longer reserves empty space beneath the loading cards." },
+      ],
+    })
+  })
+
+  test("retains v0.10.1 on-demand suggestions and read receipts", () => {
+    expect(RELEASES[8]).toEqual({
+      version: "0.10.1",
+      date: "2026-10-11",
+      title: "On-demand suggestions and read receipts",
+      tags: ["Changed", "Fixed"],
+      changes: [
+        { tag: "Changed", text: "Ask for a suggested next message with /suggest in the TUI or web composer, optionally followed by text to steer it, for example /suggest focus on the failing tests. A dialog lets you include Project memory (this repository) and Global memory (shared knowledge); both start unselected, and a selected scope is read when the agent may read memory with or without asking. Suggestions appear only on request, never automatically after a reply, and you are told when no suggestion can be made for the latest reply. Running /suggest shows a fresh suggestion even after you dismissed one. The prediction.enabled and prediction.memory settings are removed; existing configurations that still set them keep working, and Status lists the ignored keys." },
+        { tag: "Changed", text: "The TUI receipt beneath your prompt animates a dot trail while sending, shows ✓ once the prompt is accepted (✓ Queued for queued input), and shows ✓✓ once the model has read it, both while the Session runs and after it finishes. The web keeps its static receipt labels." },
+        { tag: "Fixed", text: "After compaction, the TUI transcript restarts at the compaction divider, whether you watched the compaction finish or reopened the Session. Returning from a subagent no longer leaves an old divider below newer messages, and the divider numbers each compression and totals the saved tokens across the Session's full history." },
+      ],
+    })
+  })
+
+  test("retains v0.10.0 merged profiles, Meeting, prediction, and Focus workspace", () => {
+    expect(RELEASES[9]).toMatchObject({
+      version: "0.10.0",
+      date: "2026-10-11",
+      title: "Concurrent profiles, Meeting, prediction, and a Focus workspace",
+      tags: ["Added", "Changed", "Fixed"],
+    })
+    expect(RELEASES[9]?.changes).toContainEqual({
+      tag: "Fixed",
+      text: "Remote web requests no longer wait on each other in the relay: independent requests are authorized without holding one another back. Reads, including several reads of one Session, proceed independently; mutations keep arrival order per Session; a cancel waits only for its own request; and agent responses are not held behind status or event processing. Every request is still authorized.",
+    })
+    expect(RELEASES[9]?.changes).toContainEqual({
+      tag: "Changed",
+      text: "Prompts show a receipt beneath the bubble. The web shows a static receipt: Sending until the prompt is admitted, Processing while the Session is running, Queued for queued input, and Sent or Read when the Session is idle. The TUI animates a dot trail while sending, shows ✓ once the prompt is admitted (✓ Queued for queued input), and ✓✓ once the model has read it, both while running and after the Session settles.",
+    })
+    expect(RELEASES[9]?.changes.map((change) => change.text).join("\n")).not.toContain("Load earlier child changes")
+    expect(RELEASES[9]?.changes.map((change) => change.text).join("\n")).not.toContain("scope tool")
+  })
+
+  test("retains v0.9.5 model decisions and remote recovery", () => {
+    expect(RELEASES[10]).toEqual({
       version: "0.9.5",
       date: "2026-10-08",
       title: "Model-powered decisions and resilient remote access",
@@ -21,7 +183,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.9.4 independent Claude profiles and native decisions", () => {
-    expect(RELEASES[1]).toEqual({
+    expect(RELEASES[11]).toEqual({
       version: "0.9.4",
       date: "2026-10-07",
       title: "Independent Claude accounts and native decisions",
@@ -37,7 +199,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.9.3 remote navigation, attention refresh, transcript recovery, and terminal OAuth layout", () => {
-    expect(RELEASES[2]).toEqual({
+    expect(RELEASES[12]).toEqual({
       version: "0.9.3",
       date: "2026-10-07",
       title: "Session navigation and attachment fixes",
@@ -55,7 +217,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.9.2 submitted prompt visibility", () => {
-    expect(RELEASES[3]).toEqual({
+    expect(RELEASES[13]).toEqual({
       version: "0.9.2",
       date: "2026-10-06",
       title: "Keep submitted prompts visible",
@@ -67,7 +229,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.9.1 Cursor models and machine-local Web diagnostics", () => {
-    expect(RELEASES[4]).toEqual({
+    expect(RELEASES[14]).toEqual({
       version: "0.9.1",
       date: "2026-10-05",
       title: "Cursor models and machine-local Web diagnostics",
@@ -83,7 +245,7 @@ describe("release entries", () => {
   })
 
   test("retains the v0.9.0 runtime and remote cutover", () => {
-    expect(RELEASES[5]).toEqual({
+    expect(RELEASES[15]).toEqual({
       version: "0.9.0",
       date: "2026-10-04",
       title: "Reliable shell recovery and remote protocol v4",
@@ -104,7 +266,7 @@ describe("release entries", () => {
   })
 
   test("retains the previous TUI release after v0.9.0", () => {
-    expect(RELEASES[6]).toEqual({
+    expect(RELEASES[16]).toEqual({
       version: "0.8.12",
       date: "2026-10-03",
       title: "Large images and actionable input requests",
@@ -114,7 +276,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Improve agent guidance to request missing information, decisions, and required reviews through actionable questions, so pending requests use the existing attention alerts instead of ending with a text-only request. Permission and guardrail approvals keep their existing rules." },
       ],
     })
-    expect(RELEASES[7]).toEqual({
+    expect(RELEASES[17]).toEqual({
       version: "0.8.11",
       date: "2026-10-02",
       title: "Specific and reliable System alerts",
@@ -134,7 +296,7 @@ describe("release entries", () => {
         { tag: "Fixed", text: "Show \"YCoding — alerts paused\" when the browser drops push alerts for this device and they cannot be renewed." },
       ],
     })
-    expect(RELEASES[8]).toEqual({
+    expect(RELEASES[18]).toEqual({
       version: "0.8.10",
       date: "2026-10-02",
       title: "Keep working while background tasks run",
@@ -144,7 +306,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Always choose a model variant when starting a subagent if that model offers variants. Match the variant to the task, and use a stronger variant only when the task needs it." },
       ],
     })
-    expect(RELEASES[9]).toEqual({
+    expect(RELEASES[19]).toEqual({
       version: "0.8.9",
       date: "2026-10-02",
       title: "Skills follow the prompt that invokes them",
@@ -155,7 +317,7 @@ describe("release entries", () => {
         { tag: "Fixed", text: "Show an invoked skill's Loaded row in the terminal transcript as soon as the skill activates." },
       ],
     })
-    expect(RELEASES[10]).toEqual({
+    expect(RELEASES[20]).toEqual({
       version: "0.8.8",
       date: "2026-10-01",
       title: "Responsive prompts and reliable model selection",
@@ -170,7 +332,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Allow explicit shell timeouts up to one hour. The default remains ten minutes, and foreground commands still move to the background after five minutes." },
       ],
     })
-    expect(RELEASES[11]).toEqual({
+    expect(RELEASES[21]).toEqual({
       version: "0.8.7",
       date: "2026-10-01",
       title: "Cursor cache reporting",
@@ -182,7 +344,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[12]).toEqual({
+    expect(RELEASES[22]).toEqual({
       version: "0.8.6",
       date: "2026-10-01",
       title: "Quieter attention notifications",
@@ -194,7 +356,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[13]).toEqual({
+    expect(RELEASES[23]).toEqual({
       version: "0.8.5",
       date: "2026-10-01",
       title: "Machine memory and steadier Session status",
@@ -210,7 +372,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[14]).toEqual({
+    expect(RELEASES[24]).toEqual({
       version: "0.8.4",
       date: "2026-10-01",
       title: "Forced update restarts and steadier Session catalogs",
@@ -234,7 +396,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[15]).toEqual({
+    expect(RELEASES[25]).toEqual({
       version: "0.8.3",
       date: "2026-10-01",
       title: "Cursor models and quotas",
@@ -258,7 +420,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[16]).toEqual({
+    expect(RELEASES[26]).toEqual({
       version: "0.8.2",
       date: "2026-10-01",
       title: "Cursor provider",
@@ -278,7 +440,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[17]).toEqual({
+    expect(RELEASES[27]).toEqual({
       version: "0.8.1",
       date: "2026-10-01",
       title: "Instant remote view transitions",
@@ -306,7 +468,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[18]).toEqual({
+    expect(RELEASES[28]).toEqual({
       version: "0.8.0",
       date: "2026-10-01",
       title: "Multiplexed remote delivery and windowed transcripts",
@@ -1176,7 +1338,17 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 25)).toEqual([
+    expect(versions.slice(0, 30)).toEqual([
+      "0.10.9",
+      "0.10.8",
+      "0.10.7",
+      "0.10.6",
+      "0.10.5",
+      "0.10.4",
+      "0.10.3",
+      "0.10.2",
+      "0.10.1",
+      "0.10.0",
       "0.9.5",
       "0.9.4",
       "0.9.3",
@@ -1197,11 +1369,7 @@ describe("release entries", () => {
       "0.8.1",
       "0.8.0",
       "0.7.18",
-      "0.7.16",
-      "0.7.15",
-      "0.7.14",
-      "0.7.13",
-      "0.7.12",
+
     ])
     expect(new Set(versions).size).toBe(versions.length)
     const sorted = [...versions].sort((a, b) => compare(b, a))

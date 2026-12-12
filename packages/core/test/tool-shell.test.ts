@@ -1,7 +1,9 @@
 import fs from "fs/promises"
+import { createHash } from "crypto"
+import os from "os"
 import { realpathSync } from "node:fs"
 import path from "path"
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { DateTime, Deferred, Duration, Effect, Fiber, Layer, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { ChildProcess } from "effect/unstable/process"
@@ -11,6 +13,7 @@ import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { makeGlobalNode, makeLocationNode } from "@ycoding-ai/core/effect/app-node"
 import { filesystem } from "@ycoding-ai/core/effect/app-node-platform"
 import { Config } from "@ycoding-ai/core/config"
+import { ConfigGuardrail } from "@ycoding-ai/core/config/guardrail"
 import { Database } from "@ycoding-ai/core/database/database"
 import { EventRuntime } from "@ycoding-ai/core/event"
 import { FSUtil } from "@ycoding-ai/core/fs-util"
@@ -54,6 +57,7 @@ const configDocument = (shellSandbox?: "disabled" | "optional" | "required", she
     }),
   })
 const assertions: Permission.AssertInput[] = []
+const data = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-shell-worktree-data-"))
 let configEntries: Config.Entry[] = [configDocument()]
 let denyAction: string | undefined
 let afterPermission = (_input: Permission.AssertInput): Effect.Effect<void> => Effect.void
@@ -77,7 +81,7 @@ const fakeShellState: {
 
 const config = Layer.succeed(
   Config.Service,
-  Config.Service.of({ reload: () => Effect.void, entries: () => Effect.succeed(configEntries) }),
+  Config.Service.of({ diagnostics: () => Effect.succeed([]), reload: () => Effect.void, entries: () => Effect.succeed(configEntries) }),
 )
 
 const permission = Layer.succeed(
@@ -329,6 +333,7 @@ const layer = AppNodeBuilder.build(
     [Config.node, config],
     [Permission.node, permission],
     [ShellSandbox.node, sandboxNode],
+    [Global.node, Global.layerWith({ data })],
   ],
 )
 
@@ -425,6 +430,8 @@ const waitForJob = (jobs: Job.Interface, id: string): Effect.Effect<Job.Info> =>
     )
 
 describe("ShellTool", () => {
+  afterAll(async () => fs.rm(data, { recursive: true, force: true }))
+
   test("accepts process timeouts through one hour and rejects invalid values", () => {
     const decode = Schema.decodeUnknownSync(ShellTool.Input)
     expect(decode({ command: "true", timeout: 600_001 }).timeout).toBe(600_001)
@@ -593,6 +600,46 @@ describe("ShellTool", () => {
         )
       },
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
+  fakeIt.effect("waits for a family shell slot and then reports the shell limit instead of a guardrail rejection", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        configEntries = [
+          configDocument(),
+          new Config.Document({
+            type: "document",
+            info: new Config.Info({ guardrails: new ConfigGuardrail.Info({ max_concurrent_shells: 1, shell_wait_seconds: 2 }) }),
+          }),
+        ]
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const running = yield* settleTool(registry, call({ command: "fake running command" }, "call-running")).pipe(
+              Effect.forkChild,
+            )
+            while (!fakeShellState.complete) yield* Effect.yieldNow
+            const waiting = yield* executeTool(registry, call({ command: "pwd" }, "call-waiting")).pipe(
+              Effect.forkChild({ startImmediately: true }),
+            )
+            const adjustUntilDone = (limit: number): Effect.Effect<ToolRegistry.Settlement["result"], ToolOutputStore.Error> =>
+              waiting.pollUnsafe() === undefined && limit > 0
+                ? TestClock.adjust("500 millis").pipe(Effect.andThen(Effect.suspend(() => adjustUntilDone(limit - 1))))
+                : Fiber.join(waiting)
+            expect(yield* adjustUntilDone(40)).toEqual({
+              type: "error",
+              value:
+                "Shell limit reached: 1/1 shells running in this session family (call-running); waited 2s. Wait for or stop a running shell, or raise guardrails.max_concurrent_shells.",
+            })
+            expect(fakeShellState.creates).toBe(1)
+            yield* fakeShellState.complete!()
+            yield* Fiber.join(running)
+          }),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
     ),
   )
 
@@ -824,6 +871,37 @@ describe("ShellTool", () => {
         Effect.promise(() =>
           Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
         ),
+    ),
+  )
+
+  it.live("runs in a linked managed worktree without external-directory approval", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        const worktree = path.join(
+          data,
+          "worktrees",
+          `repo_${createHash("sha256").update(path.join(tmp.path, ".git")).digest("hex")}`,
+          "linked",
+        )
+        return Effect.promise(async () => {
+          await Bun.$`git init`.cwd(tmp.path).quiet()
+          await Bun.$`git config user.email test@ycoding.test`.cwd(tmp.path).quiet()
+          await Bun.$`git config user.name Test`.cwd(tmp.path).quiet()
+          await Bun.$`git commit --allow-empty -m root`.cwd(tmp.path).quiet()
+          await fs.mkdir(path.dirname(worktree), { recursive: true })
+          await Bun.$`git worktree add -b linked ${worktree} HEAD`.cwd(tmp.path).quiet()
+        }).pipe(
+          Effect.andThen(
+            withSession(tmp.path, (registry) =>
+              executeTool(registry, call({ command: cwdCommand, workdir: worktree })),
+            ),
+          ),
+          Effect.andThen(Effect.sync(() => expect(assertions.map((input) => input.action)).toEqual(["shell"]))),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
     ),
   )
 

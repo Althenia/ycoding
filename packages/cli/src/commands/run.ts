@@ -16,6 +16,18 @@ export const RunCommand = Spec.make("run", {
   description: "Run YCoding with a message",
   params: {
     ...ServerParams,
+    config: Flag.string("config").pipe(
+      Flag.withDescription(
+        "Apply a JSON/JSONC runtime config document as the highest-priority layer of a private server for this run",
+      ),
+      Flag.optional,
+    ),
+    isolated: Flag.boolean("isolated").pipe(
+      Flag.withDescription(
+        "Run on a private server with a temporary data directory and database removed afterwards; stored credentials are unavailable",
+      ),
+      Flag.withDefault(false),
+    ),
     message: Argument.string("message").pipe(
       Argument.withDescription("Message to send"),
       Argument.variadic({ min: 0 }),
@@ -36,7 +48,7 @@ export const RunCommand = Spec.make("run", {
     ),
     model: Flag.string("model").pipe(
       Flag.withAlias("m"),
-      Flag.withDescription("Model to use in the format provider/model#variant"),
+      Flag.withDescription("Model to use in the format [profile#]provider/model[#variant]"),
       Flag.optional,
     ),
     agent: Flag.string("agent").pipe(Flag.withDescription("Agent to use"), Flag.optional),
@@ -58,7 +70,7 @@ export const RunCommand = Spec.make("run", {
       ["3", 3],
     ]).pipe(
       Flag.withDescription(
-        "Set durable Session YOLO level; omitted preserves it (0: off, 1: questions/forms, 2: +permissions, 3: +ordinary guardrails; explicit denies and hard guardrails still apply)",
+        "Set durable Session YOLO level; omitted preserves it (0: off, 1: permissions and ordinary guardrails, 2: +questions/forms, 3: +scope dispatch; explicit denies and hard guardrails still apply)",
       ),
       Flag.optional,
     ),

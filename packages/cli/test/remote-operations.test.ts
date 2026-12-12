@@ -12,6 +12,7 @@ import { assertPrivateEndpoint, type LocalLocation, type LocalServer } from "../
 import { LocalFailure as LocalFailureClass } from "../src/remote-local"
 import {
   createSessionRegistry,
+  createOperationCache,
   createAttachmentUploads,
   createSubscriptions,
   executeRemoteOperation,
@@ -33,6 +34,70 @@ test("reads admitted pending prompts at their verified Session Location", async 
   expect(errorOf(await executeRemoteOperation({ request: { ...request("session.pending.list"), sessionID: "ses_other" },
     local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions })).code).toBe("session_not_allowed")
   expect(fixture.calls.filter((call) => call.method === "pendingList")).toHaveLength(1)
+})
+
+test("provider authentication projects safe methods and binds attempts to their initiating Location and integration", async () => {
+  const integrations = [{ id: "test", name: "Test", connections: [{ type: "credential", id: "cred_private", label: "Work", active: true }], methods: [
+    { type: "key" }, { type: "oauth", id: "device", label: "Device", remote: true }, { type: "oauth", id: "browser", label: "Local browser" }, { type: "command", id: "cli", label: "CLI", command: ["private-command"] },
+  ] }]
+  const fixture = await harness({ results: { integrationList: integrations, providerIntegrations: [{ providerID: "test", integrationID: "test" }],
+    integrationOAuthBegin: { attemptID: "con_auth", mode: "auto", url: "https://example.com/auth", instructions: "Enter device code: ABCD", time: { created: 1, expires: Date.now() + 10000 } },
+    integrationOAuthStatus: { status: "failed", message: "private-token", time: { created: 1, expires: 2 } },
+    integrationCommandBegin: { attemptID: "con_cli", time: { created: 1, expires: Date.now() + 10000 } },
+    integrationCommandStatus: { status: "pending", message: "private-token", time: { created: 1, expires: 2 } },
+  } })
+  const cache = createOperationCache()
+  const run = (operation: RemoteRequest["operation"], fields: Record<string, unknown>) => executeRemoteOperation({ request: request(operation, { target: { sessionID: "ses_1" }, ...fields }), local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions, cache })
+  const listed = JSON.stringify(valueOf(await run("provider.auth.list", {})))
+  expect(listed).toContain('"available":false')
+  expect(listed).toContain('"name":"Work"')
+  expect(listed).not.toMatch(/cred_private|private-command/)
+  expect(valueOf(await run("provider.auth.begin", { integrationID: "test", methodID: "device", label: "New", inputs: {} }))).toMatchObject({ data: { attemptID: "con_auth", type: "oauth" } })
+  expect(valueOf(await run("provider.auth.status", { integrationID: "test", attemptID: "con_auth" }))).toMatchObject({ data: { status: "failed", message: "Authentication failed. Try connecting again." } })
+  expect(errorOf(await run("provider.auth.complete", { integrationID: "other", attemptID: "con_auth", code: "secret-code" })).code).toBe("invalid_message")
+  expect(errorOf(await run("provider.auth.begin", { integrationID: "test", methodID: "browser", label: "New", inputs: {} })).code).toBe("invalid_message")
+  expect(fixture.calls.filter((call) => call.method === "integrationOAuthBegin")).toEqual([{ method: "integrationOAuthBegin", args: [{ directory: "/work" }, "test", "device", {}, "New"] }])
+  expect(valueOf(await run("provider.auth.begin", { integrationID: "test", methodID: "cli", label: "CLI", inputs: {} }))).toMatchObject({ data: { type: "command" } })
+  expect(JSON.stringify(valueOf(await run("provider.auth.status", { integrationID: "test", attemptID: "con_cli" })))).not.toContain("private-token")
+  expect(errorOf(await run("provider.auth.key", { target: { sessionID: "ses_missing" }, integrationID: "test", label: "New", key: "secret-key" })).code).toBe("session_not_allowed")
+  expect(fixture.calls.some((call) => call.method === "integrationKey")).toBe(false)
+})
+
+test("provider authentication reserves its bounded attempt slot before asynchronous authorization starts", async () => {
+  const began = Promise.withResolvers<void>()
+  const secondBegan = Promise.withResolvers<"started">()
+  const release = Promise.withResolvers<{ attemptID: string; mode: "auto"; url: string; instructions: string; time: { created: number; expires: number } }>()
+  let calls = 0
+  const fixture = await harness({ results: { integrationList: [{ id: "test", name: "Test", connections: [], methods: [{ type: "oauth", id: "device", label: "Device", remote: true }] }], providerIntegrations: [{ providerID: "test", integrationID: "test" }],
+    integrationOAuthBegin: () => { calls += 1; began.resolve(); if (calls === 2) secondBegan.resolve("started"); return release.promise },
+  } })
+  const cache = createOperationCache()
+  for (let index = 0; index < 31; index++) cache.providerAuth.set(`con_prior${index}`, { integrationID: "test", target: JSON.stringify({ sessionID: "ses_1" }), location: { directory: "/work" }, type: "oauth", expires: Date.now() + 10000 })
+  const run = () => executeRemoteOperation({ request: request("provider.auth.begin", { target: { sessionID: "ses_1" }, integrationID: "test", methodID: "device", label: "Work", inputs: {} }), local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions, cache })
+  const first = run()
+  await began.promise
+  const second = run()
+  const outcome = await Promise.race([second.then((frames) => frames[0].ok ? "accepted" : "rejected"), secondBegan.promise])
+  release.resolve({ attemptID: "con_new", mode: "auto", url: "https://example.com/auth", instructions: "Sign in", time: { created: 1, expires: Date.now() + 10000 } })
+  await Promise.all([first, second])
+  expect(outcome).toBe("rejected")
+  expect(calls).toBe(1)
+  expect(cache.providerAuth.size).toBe(32)
+})
+
+test("an unconfirmed provider authentication start retains only its bounded reservation until expiry", async () => {
+  let now = 1000
+  const cache = createOperationCache(() => now)
+  const fixture = await harness({ results: { integrationList: [{ id: "test", name: "Test", connections: [], methods: [{ type: "oauth", id: "device", label: "Device", remote: true }] }], providerIntegrations: [{ providerID: "test", integrationID: "test" }], integrationOAuthBegin: new LocalFailureClass("transport", "synthetic-private-diagnostic") } })
+  const run = (operation: RemoteRequest["operation"], fields: Record<string, unknown>) => executeRemoteOperation({ request: request(operation, { target: { sessionID: "ses_1" }, ...fields }), local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions, cache })
+  const frames = await run("provider.auth.begin", { integrationID: "test", methodID: "device", label: "Work", inputs: {} })
+  expect(errorOf(frames).code).toBe("outcome_unknown")
+  expect(JSON.stringify(frames)).not.toContain("synthetic-private-diagnostic")
+  expect(cache.providerAuth.size).toBe(1)
+  expect(fixture.calls.filter((call) => call.method === "integrationOAuthBegin")).toHaveLength(1)
+  now += 600001
+  await run("provider.auth.list", {})
+  expect(cache.providerAuth.size).toBe(0)
 })
 
 test("prompt skills are admitted as metadata without activating queued instructions in the connector", async () => {
@@ -82,6 +147,32 @@ test("machine keep-awake forwards global backend controls without a caller Locat
   expect(fixture.calls).toHaveLength(2)
 })
 
+test("machine telemetry consent forwards global reads and writes only the current notice version", async () => {
+  const consent = { enabled: true, noticeVersion: 1, decidedAt: 10 }
+  const fixture = await harness({ sessions: [], results: { telemetryConsentGet: { noticeVersion: 1, consent }, telemetryConsentSet: consent } })
+  const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>, sessionID?: string) => executeRemoteOperation({
+    request: { ...request(operation, input), ...(sessionID === undefined ? {} : { sessionID }) }, local: fixture.local,
+    sessions: fixture.registry, subscriptions: fixture.subscriptions,
+  })
+  expect(valueOf(await run("machine.telemetry.consent.get"))).toEqual({ data: { noticeVersion: 1, consent } })
+  expect(valueOf(await run("machine.telemetry.consent.set", { enabled: true, noticeVersion: 1 }))).toEqual({ data: consent })
+  expect(fixture.calls).toEqual([
+    { method: "telemetryConsentGet", args: [] },
+    { method: "telemetryConsentSet", args: [{ enabled: true, noticeVersion: 1 }] },
+  ])
+  expect(errorOf(await run("machine.telemetry.consent.set", { enabled: true, noticeVersion: 2 })).code).toBe("invalid_message")
+  expect(errorOf(await run("machine.telemetry.consent.get", undefined, "ses_1")).code).toBe("invalid_message")
+  expect(fixture.calls).toHaveLength(2)
+})
+
+test("disabled local telemetry append maps to a distinct non-replayable remote failure", async () => {
+  const fixture = await harness({ sessions: [], results: { latencyAppend: new LocalFailureClass("telemetry_disabled", "disabled") } })
+  const result = await executeRemoteOperation({ request: request("machine.latency.append", { samples: [{ kind: "long-task", at: "2026-10-04T12:00:00.000Z", durationMs: 60 }] }),
+    local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions })
+  expect(errorOf(result).code).toBe("telemetry_disabled")
+  expect(fixture.calls.filter((call) => call.method === "latencyAppend")).toHaveLength(1)
+})
+
 test("machine latency writes and reads only validated anonymous samples at the authenticated local backend", async () => {
   const sample = { kind: "request", at: "2026-10-04T12:00:00.000Z", operation: "session.list", outcome: "ok", queueMs: 4, settlementMs: 9, totalMs: 13 }
   const task = { kind: "long-task", at: sample.at, durationMs: 70 }
@@ -106,7 +197,7 @@ test("machine latency writes and reads only validated anonymous samples at the a
 test("local telemetry operation names cover the relay's current forwarded operations without self-upload", () => {
   const decode = Schema.decodeUnknownSync(Telemetry.Operation)
   for (const operation of remoteOperations) {
-    if (operation === "machine.latency.append" || operation === "machine.latency.list") continue
+    if (operation === "machine.latency.append" || operation === "machine.latency.list" || operation === "machine.telemetry.consent.get" || operation === "machine.telemetry.consent.set") continue
     expect(decode(operation)).toBe(operation)
   }
   expect(() => decode("machine.latency.append")).toThrow()
@@ -243,7 +334,7 @@ const capturedRun = (test: Awaited<ReturnType<typeof harness>>, cursor?: string,
   request: { ...request("session.capturedChanges.list", cursor ? { cursor } : undefined), sessionID }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
 
 test("captured changes groups each prompt segment's repeated edits once, tags them with their own reply, and reads no ledger", async () => {
-  const test = await harness({ results: { messages: async () => [
+  const test = await harness({ results: { capturedInputs: async () => [
     { id: "msg_user_1", type: "user" },
     capturedReply("msg_step_1", [capturedEdit("src/a.ts", capturedPatch("src/a.ts", "one")), capturedEdit("src/b.ts")]),
     capturedReply("msg_reply_1", [capturedEdit("src/a.ts", capturedPatch("src/a.ts", "two"))]),
@@ -256,13 +347,13 @@ test("captured changes groups each prompt segment's repeated edits once, tags th
     ["msg_reply_1", "src/a.ts", 2, 2], ["msg_reply_1", "src/b.ts", 1, 1], ["msg_reply_3", "src/a.ts", 1, 1],
   ])
   expect(page.cursor).toBeUndefined()
-  expect(test.calls.filter((call) => call.method === "messages" || call.method === "subagentPage" || call.method === "fileChangeList").map((call) => call.method)).toEqual(["messages"])
+  expect(test.calls.filter((call) => call.method === "messages" || call.method === "capturedInputs" || call.method === "subagentPage" || call.method === "fileChangeList").map((call) => call.method)).toEqual(["capturedInputs"])
 })
 
 test("captured changes attributes a reused child's work to the parent segment that dispatched it and skips unverified children", async () => {
   const send = SessionOrchestrationIdentity.send("ses_1", "msg_reply_2", "call_send")
   const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_child", { updated: 2, directory: "/child", parentID: "ses_1" }),
-    sessionInfo("ses_foreign", { updated: 3, parentID: "ses_other" })], results: { messages: async (id: string) => id === "ses_1" ? [
+    sessionInfo("ses_foreign", { updated: 3, parentID: "ses_other" })], results: { capturedInputs: async (id: string) => id === "ses_1" ? [
     { id: "msg_user_1", type: "user" }, capturedReply("msg_reply_1", [{ type: "tool", id: "call_launch", name: "subagent", state: { status: "completed", structured: { sessionID: "ses_child" } } }]),
     { id: "msg_user_2", type: "user" }, capturedReply("msg_reply_2", [
       { type: "tool", id: "call_send", name: "subagent_control", state: { status: "completed", structured: { action: "send", task: { sessionID: "ses_child" } } } },
@@ -273,14 +364,14 @@ test("captured changes attributes a reused child's work to the parent segment th
   ] } })
   const page = valueOf(await capturedRun(test)) as { data: { placementMessageID: string; path: string }[] }
   expect(page.data.map((group) => [group.placementMessageID, group.path])).toEqual([["msg_reply_1", "src/first.ts"], ["msg_reply_2", "src/later.ts"]])
-  expect(test.calls.filter((call) => call.method === "messages").map((call) => call.args)).toEqual([
+  expect(test.calls.filter((call) => call.method === "capturedInputs").map((call) => call.args)).toEqual([
     ["ses_1", { directory: "/work" }], ["ses_child", { directory: "/child" }],
   ])
 })
 
 test("captured changes pages complete groups across segments and labels a patch too large for one page", async () => {
   const files = (prefix: string) => Array.from({ length: 60 }, (_, index) => ({ file: `src/${prefix}-${index}.ts`, patch: capturedPatch(`src/${prefix}-${index}.ts`) }))
-  const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_2", { updated: 1 })], results: { messages: async () => [
+  const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_2", { updated: 1 })], results: { capturedInputs: async () => [
     { id: "msg_user_1", type: "user" }, capturedReply("msg_reply_1", [{ type: "tool", id: "call_a", name: "edit", state: { status: "completed", structured: { files: files("a") } } }]),
     { id: "msg_user_2", type: "user" }, capturedReply("msg_reply_2", [{ type: "tool", id: "call_b", name: "edit", state: { status: "completed", structured: { files: files("b") } } }]),
   ] } })
@@ -294,7 +385,7 @@ test("captured changes pages complete groups across segments and labels a patch 
   expect(errorOf(await capturedRun(test, "bad".repeat(100))).code).toBe("invalid_message")
 
   const largePatch = `@@ -1 +1 @@\n-old\n+${"x".repeat(600_000)}`
-  const large = await harness({ results: { messages: async () => [{ id: "msg_user", type: "user" },
+  const large = await harness({ results: { capturedInputs: async () => [{ id: "msg_user", type: "user" },
     capturedReply("msg_reply", [capturedEdit("src/large.ts", largePatch)])] } })
   const frames = await capturedRun(large)
   expect(frames.length).toBeLessThanOrEqual(RemoteLimits.maxChunksPerResponse)
@@ -302,7 +393,7 @@ test("captured changes pages complete groups across segments and labels a patch 
 })
 
 test("captured changes tags a running segment's completed edit with its last assistant and ends a child segment at a manual input", async () => {
-  const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_child", { updated: 2, directory: "/child", parentID: "ses_1" })], results: { messages: async (id: string) => id === "ses_1" ? [
+  const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_child", { updated: 2, directory: "/child", parentID: "ses_1" })], results: { capturedInputs: async (id: string) => id === "ses_1" ? [
     { id: "msg_user", type: "user" },
     capturedReply("msg_step_1", [capturedEdit("src/a.ts"), { type: "tool", id: "call_launch", name: "subagent", state: { status: "running", structured: { sessionID: "ses_child" } } }]),
     { id: "msg_step_2", type: "assistant", time: { created: 4 }, content: [] },
@@ -315,7 +406,7 @@ test("captured changes tags a running segment's completed edit with its last ass
 })
 
 test("captured changes returns nothing for a Session with no completed edit and rejects a cursor for it", async () => {
-  const test = await harness({ results: { messages: async () => [{ id: "msg_user", type: "user" },
+  const test = await harness({ results: { capturedInputs: async () => [{ id: "msg_user", type: "user" },
     capturedReply("msg_reply", [capturedEdit("src/a.ts", undefined, "error"), capturedEdit("src/b.ts", undefined, "running")])] } })
   expect(valueOf(await capturedRun(test))).toEqual({ data: [] })
   expect(errorOf(await capturedRun(test, "AAAA")).code).toBe("invalid_message")
@@ -420,6 +511,7 @@ type Call = { readonly method: string; readonly args: readonly unknown[] }
 
 function fakeLocal(results: Partial<Record<keyof LocalServer, unknown>> = {}) {
   results.outstandingSessions ??= { data: [], running: [], failed: [], lost: [] }
+  results.snapshot ??= (id: string) => ({ sourceEpoch: "epoch_1", watermark: { type: "log.synced", aggregateID: id, seq: 1 } })
   const calls: Call[] = []
   const local = new Proxy({} as LocalServer, {
     get(_target, property: PropertyKey) {
@@ -570,67 +662,24 @@ describe("backend Session authorization", () => {
     expect(calls.map((call) => call.method)).toEqual(["listPage"])
   })
 
-  test("lists bounded pre-boundary compactions with exact full-history totals at the verified Location", async () => {
-    const messages = [
-      { id: "msg_user", type: "user", text: "private", time: { created: 0 } },
-      ...Array.from({ length: 103 }, (_, index) => ({
-        id: `msg_${index}`, type: "compaction", jobID: `cmp_${index}`, trigger: "manual", status: "completed",
-        metrics: { excludedMessages: 3, excludedParts: 1, inputTokens: 100, retainedTokens: 40 },
-        time: { created: index + 1 },
-      })),
-    ]
+  test("relays the local compaction history read at the verified Location without reading the transcript", async () => {
+    const history = {
+      data: [
+        { jobID: "cmp_a", trigger: "auto", status: "running", created: 1 },
+        { jobID: "cmp_b", trigger: "manual", status: "failed", code: "cancelled", created: 2 },
+        { jobID: "cmp_c", trigger: "manual", status: "completed", metrics: { excludedMessages: 3, excludedParts: 1, inputTokens: 100, retainedTokens: 40 }, created: 3 },
+      ],
+      truncated: true, completedBefore: 3, completedCount: 4, totalSavedTokens: 240,
+    }
     const { local, registry, subscriptions, calls } = await harness({
       sessions: [sessionInfo("ses_1", { updated: 1, directory: "/bound" })],
-      results: { messages: async () => messages },
+      results: { compactionList: async () => history },
     })
     const run = (sessionID = "ses_1") => executeRemoteOperation({ request: { ...request("session.compaction.list"), sessionID }, sessions: registry, subscriptions, local })
     expect(errorOf(await run("ses_foreign")).code).toBe("session_not_allowed")
-    expect(calls.some((call) => call.method === "messages")).toBe(false)
-    const history = valueOf(await run()) as { data: Array<Record<string, unknown>>; truncated: boolean; completedBefore: number; completedCount: number; totalSavedTokens: number }
-    expect(history).toMatchObject({ truncated: true, completedBefore: 3, completedCount: 103, totalSavedTokens: 6_180 })
-    expect(history.data).toHaveLength(100)
-    expect(history.data[0]).toEqual({ jobID: "cmp_3", trigger: "manual", status: "completed", metrics: { excludedMessages: 3, excludedParts: 1, inputTokens: 100, retainedTokens: 40 }, created: 4 })
-    expect(history.data.at(-1)?.jobID).toBe("cmp_102")
-    expect(JSON.stringify(history)).not.toContain("private")
-    expect(calls.filter((call) => call.method === "messages")).toEqual([{ method: "messages", args: ["ses_1", { directory: "/bound" }] }])
-  })
-
-  test("includes running and failed compactions without treating their tokens as saved", async () => {
-    const { local, registry, subscriptions } = await harness({ results: { messages: async () => [
-      { id: "msg_a", type: "compaction", jobID: "cmp_a", trigger: "auto", status: "running", time: { created: 1 } },
-      { id: "msg_b", type: "compaction", jobID: "cmp_b", trigger: "manual", status: "failed", code: "cancelled", error: { message: "private" }, time: { created: 2 } },
-    ] } })
-    expect(valueOf(await executeRemoteOperation({ request: request("session.compaction.list"), sessions: registry, subscriptions, local }))).toEqual({
-      data: [{ jobID: "cmp_a", trigger: "auto", status: "running", created: 1 }, { jobID: "cmp_b", trigger: "manual", status: "failed", code: "cancelled", created: 2 }],
-      truncated: false, completedBefore: 0, completedCount: 0, totalSavedTokens: 0,
-    })
-  })
-
-  test("orders compaction history by creation time and job ID like the TUI", async () => {
-    const { local, registry, subscriptions } = await harness({ results: { messages: async () => [
-      { id: "msg_late", type: "compaction", jobID: "cmp_late", trigger: "manual", status: "running", time: { created: 9 } },
-      { id: "msg_b", type: "compaction", jobID: "cmp_b", trigger: "manual", status: "running", time: { created: 1 } },
-      { id: "msg_a", type: "compaction", jobID: "cmp_a", trigger: "manual", status: "running", time: { created: 1 } },
-    ] } })
-    const history = valueOf(await executeRemoteOperation({ request: request("session.compaction.list"), sessions: registry, subscriptions, local })) as { data: Array<{ jobID: string }> }
-    expect(history.data.map((entry) => entry.jobID)).toEqual(["cmp_a", "cmp_b", "cmp_late"])
-  })
-
-  test("measures connector projection of a 5000-message Session without relaying message content", async () => {
-    const messages = [...Array.from({ length: 5_000 }, (_, index) => ({ id: `msg_${index}`, type: "user", text: "synthetic content ".repeat(30), time: { created: index } })),
-      { id: "msg_compact", type: "compaction", time: { created: 5_001 }, jobID: "cmp_1", trigger: "manual", status: "completed", metrics: { excludedMessages: 4, excludedParts: 0, inputTokens: 1_000, retainedTokens: 400 } }]
-    const localResponse = JSON.stringify(messages)
-    const test = await harness({ results: { messages: async () => JSON.parse(localResponse) } })
-    const localBytes = Buffer.byteLength(localResponse)
-    const started = performance.now()
-    const frames = await executeRemoteOperation({ request: request("session.compaction.list"), sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
-    const projectionMs = performance.now() - started
-    const relayBytes = frames.reduce((total, frame) => total + Buffer.byteLength(JSON.stringify(frame)), 0)
-    expect(frames).toHaveLength(1)
-    expect(valueOf(frames)).toMatchObject({ data: [{ jobID: "cmp_1" }], completedCount: 1, totalSavedTokens: 600 })
-    expect(localBytes).toBeGreaterThan(2_000_000)
-    expect(relayBytes).toBeLessThan(RemoteLimits.maxAgentMessageChars)
-    console.info(JSON.stringify({ scenario: "connector compaction projection, synthetic local messages", messages: messages.length, localBytes, relayBytes, projectionMs: Number(projectionMs.toFixed(2)) }))
+    expect(calls.some((call) => call.method === "compactionList")).toBe(false)
+    expect(valueOf(await run())).toEqual(history)
+    expect(calls.filter((call) => call.method === "compactionList")).toEqual([{ method: "compactionList", args: ["ses_1", { directory: "/bound" }] }])
   })
 
   test("serves every backend session from the global list", async () => {
@@ -685,7 +734,7 @@ describe("workspace inventory and Session creation", () => {
     } })
     const workspaces = arrayOf(recordOf(valueOf(await executeRemoteOperation({ request: request("workspace.list"), local: test.local,
       sessions: test.registry, subscriptions: test.subscriptions }))).data)
-    const model = { providerID: "test", id: "model", variant: "high" }
+    const model = { providerID: "test", id: "model", variant: "high", profile: "work" }
     const outcome = await executeRemoteOperation({ request: request("session.create", { id: "ses_chosen", workspace: recordOf(workspaces[0]).id,
       agent: "build", model }), local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
     expect(valueOf(outcome)).toMatchObject({ data: { id: "ses_chosen" } })
@@ -964,8 +1013,11 @@ describe("operation mapping", () => {
       projectCurrent: { id: "prj_1", directory },
       agentList: [{ id: "build", name: "Builder", mode: "primary", hidden: false, description: "Build", model: { providerID: "test", id: "model" }, permissions: [], request: {} }],
       providerList: [{ id: "test", name: "Test", package: "test" }, { id: "off", name: "Off", disabled: true, package: "off" }],
-      modelList: [{ providerID: "test", id: "model", name: "Model", enabled: true, variants: [{ id: "high" }] }, { providerID: "off", id: "hidden", name: "Hidden", enabled: true, variants: [] }],
-      modelDefault: { providerID: "test", id: "model" },
+      modelList: [{ providerID: "test", id: "model", name: "Model", enabled: false, variants: [{ id: "high" }, { id: "low" }], profiles: [
+        { name: "work", active: true, variants: ["high"], credentialID: "private", daybreak: ["daybreak_blue"] },
+        { name: "personal", active: false, variants: ["low"], credentialID: "other-private" },
+      ] }, { providerID: "off", id: "hidden", name: "Hidden", enabled: true, variants: [] }],
+      modelDefault: { selection: { providerID: "test", id: "model", variant: "high", profile: "work" } },
       commandList: [{ name: "test", template: "example", description: "Test" }],
       skillList: [{ id: "skill", name: "Skill", description: "Help", slash: true, content: "secret" }],
       referenceList: [{ name: "Readme", path: join(directory, "README.md"), source: { type: "file" } }],
@@ -975,8 +1027,10 @@ describe("operation mapping", () => {
     const { local, registry, subscriptions, calls } = await harness({ sessions: [session], results })
     const catalog = valueOf(await executeRemoteOperation({ request: request("session.catalog"), local, sessions: registry, subscriptions }))
     expect(catalog).toEqual({ agents: [{ id: "build", name: "Builder", mode: "primary", hidden: false, description: "Build", model: { providerID: "test", id: "model" } }],
-      models: [{ providerID: "test", providerName: "Test", id: "model", name: "Model", variants: ["high"] }],
-      defaultModel: { providerID: "test", id: "model" }, commands: [{ name: "test", description: "Test" }],
+      models: [{ providerID: "test", providerName: "Test", id: "model", name: "Model", variants: ["high", "low"], enabled: false, profiles: [
+        { name: "work", active: true, variants: ["high"] }, { name: "personal", active: false, variants: ["low"] },
+      ] }],
+      defaultModel: { providerID: "test", id: "model", variant: "high", profile: "work" }, commands: [{ name: "test", description: "Test" }],
       skills: [{ id: "skill", name: "Skill", description: "Help", slash: true }],
       references: [{ name: "Readme", uri: pathToFileURL(join(directory, "README.md")).href }], resources: [{ name: "Docs", uri: "mcp://docs" }] })
     const workspace = recordOf(arrayOf(recordOf(valueOf(await executeRemoteOperation({ request: request("workspace.list"), local, sessions: registry, subscriptions }))).data)[0]).id
@@ -1021,11 +1075,13 @@ describe("operation mapping", () => {
     } })
     const invoke = (operation: RemoteRequest["operation"], payload: Record<string, unknown>) => executeRemoteOperation({ request: request(operation, payload), local, sessions: registry, subscriptions })
     expect(valueOf(await invoke("session.switchModel", { model: { providerID: "test", id: "model" } }))).toBeNull()
+    expect(valueOf(await invoke("session.switchModel", { model: { providerID: "test", id: "model", profile: "work" } }))).toBeNull()
     expect(valueOf(await invoke("session.switchAgent", { agent: "build" }))).toBeNull()
     expect(valueOf(await invoke("session.command", { command: "test", arguments: "--x" }))).toEqual({ data: { id: "msg_command" } })
     expect(valueOf(await invoke("session.skill", { skill: "skill" }))).toBeNull()
     expect(calls.filter((call) => ["switchModel", "switchAgent", "command", "skill"].includes(call.method))).toEqual([
       { method: "switchModel", args: ["ses_1", { directory: "/work" }, { providerID: "test", id: "model" }] },
+      { method: "switchModel", args: ["ses_1", { directory: "/work" }, { providerID: "test", id: "model", profile: "work" }] },
       { method: "switchAgent", args: ["ses_1", { directory: "/work" }, "build"] },
       { method: "command", args: ["ses_1", { directory: "/work" }, { command: "test", arguments: "--x" }] },
       { method: "skill", args: ["ses_1", { directory: "/work" }, { skill: "skill" }] },
@@ -1108,7 +1164,7 @@ describe("operation mapping", () => {
     expect(calls.some((call) => call.method === "subagentPage")).toBe(false)
   })
   test("Team cancel and answer authorize a direct managed child before local mutation", async () => {
-    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general" }),
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, directory: "/child", parentID: "ses_root", agent: "general" }),
       sessionInfo("ses_foreign", { updated: 3, parentID: "ses_other", agent: "general" }), sessionInfo("ses_btw", { updated: 4, parentID: "ses_root", agent: "btw" })]
     const test = await harness({ sessions, results: {
       subagentCancel: async () => ({ sessionID: "ses_child", state: "cancelling" }),
@@ -1127,6 +1183,24 @@ describe("operation mapping", () => {
     for (const childID of ["ses_foreign", "ses_btw", "ses_missing"])
       expect(errorOf(await run("session.subagent.cancel", { childID })).code).toBe("forbidden")
     expect(test.calls.some((call) => call.method === "subagentCancel")).toBe(false)
+  })
+
+  test("remote pin operations require a verified direct managed child and use its Location", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, directory: "/child", parentID: "ses_root", agent: "general" }),
+      sessionInfo("ses_foreign", { updated: 3, parentID: "ses_other", agent: "general" }), sessionInfo("ses_btw", { updated: 4, parentID: "ses_root", agent: "btw" })]
+    const test = await harness({ sessions })
+    const run = (sessionID: string, operation: "session.pin" | "session.unpin") => executeRemoteOperation({
+      request: { ...request(operation), sessionID }, sessions: test.registry, subscriptions: test.subscriptions, local: test.local,
+    })
+    expect(valueOf(await run("ses_child", "session.pin"))).toBeNull()
+    expect(valueOf(await run("ses_child", "session.unpin"))).toBeNull()
+    expect(test.calls.filter((call) => call.method === "pin" || call.method === "unpin")).toEqual([
+      { method: "pin", args: ["ses_child", { directory: "/child" }] },
+      { method: "unpin", args: ["ses_child", { directory: "/child" }] },
+    ])
+    for (const [sessionID, code] of [["ses_root", "forbidden"], ["ses_foreign", "session_not_allowed"], ["ses_btw", "forbidden"], ["ses_missing", "session_not_allowed"]] as const)
+      expect(errorOf(await run(sessionID, "session.pin")).code).toBe(code)
+    expect(test.calls.filter((call) => call.method === "pin" || call.method === "unpin")).toHaveLength(2)
   })
 
   test("Team shells expose only root-family owners and kill no foreign or ownerless shell", async () => {
@@ -1393,6 +1467,124 @@ describe("operation mapping", () => {
     expect(calls.at(-1)).toEqual({ method: "autonomySet", args: ["ses_1", { directory: "/work" }, { goal: null }] })
   })
 
+  test("forwards session.prediction at the verified Location and rejects invalid memory", async () => {
+    const moved = sessionInfo("ses_1", { updated: 1, directory: "/work/moved" })
+    const suggested = { status: "suggested", text: "Run the focused tests" }
+    const { local, registry, subscriptions, calls } = await harness({
+      sessions: [moved],
+      results: {
+        getSession: async () => moved,
+        listPage: async () => ({ data: [moved] }),
+        prediction: async () => suggested,
+      },
+    })
+    const forwarded = await executeRemoteOperation({
+      request: request("session.prediction", {
+        memory: ["knowledge", "repository"],
+        hint: "relay",
+      }),
+      sessions: registry,
+      subscriptions,
+      local,
+    })
+    expect(valueOf(forwarded)).toEqual(suggested)
+    expect(calls.at(-1)).toEqual({
+      method: "prediction",
+      args: ["ses_1", { directory: "/work/moved" }, { memory: ["knowledge", "repository"], hint: "relay" }],
+    })
+
+    const unavailable = await harness({
+      sessions: [moved],
+      results: { getSession: async () => moved, prediction: async () => ({ status: "unavailable" }) },
+    })
+    expect(valueOf(await executeRemoteOperation({
+      request: request("session.prediction", { memory: ["repository"] }),
+      sessions: unavailable.registry,
+      subscriptions: unavailable.subscriptions,
+      local: unavailable.local,
+    }))).toEqual({ status: "unavailable" })
+    expect(unavailable.calls.at(-1)).toEqual({
+      method: "prediction",
+      args: ["ses_1", { directory: "/work/moved" }, { memory: ["repository"] }],
+    })
+
+    calls.length = 0
+    for (const input of [
+      { memory: ["repository", "repository"] },
+      { memory: ["nope"] },
+      { memory: ["repository", "knowledge", "repository"] },
+      { memory: "repository" },
+      { hint: "only" },
+      { memory: ["repository"], hint: "x".repeat(2_001) },
+      { memory: ["repository"], directory: "/tmp" },
+    ]) {
+      expect(errorOf(await executeRemoteOperation({
+        request: request("session.prediction", input),
+        sessions: registry,
+        subscriptions,
+        local,
+      })).code).toBe("invalid_message")
+    }
+    expect(calls.filter((call) => call.method === "prediction")).toEqual([])
+  })
+
+  test("forwards session.promptGenerate at the verified Location and rejects invalid input", async () => {
+    const moved = sessionInfo("ses_1", { updated: 1, directory: "/work/moved" })
+    const generated = { status: "generated", text: "Fix the build and verify it." }
+    const { local, registry, subscriptions, calls } = await harness({
+      sessions: [moved],
+      results: {
+        getSession: async () => moved,
+        listPage: async () => ({ data: [moved] }),
+        promptGenerate: async () => generated,
+      },
+    })
+    const forwarded = await executeRemoteOperation({
+      request: request("session.promptGenerate", {
+        mode: "steer",
+        intent: "Cover the regression",
+        memory: ["knowledge", "repository"],
+      }),
+      sessions: registry,
+      subscriptions,
+      local,
+    })
+    expect(valueOf(forwarded)).toEqual(generated)
+    expect(calls.at(-1)).toEqual({
+      method: "promptGenerate",
+      args: ["ses_1", { directory: "/work/moved" }, { mode: "steer", intent: "Cover the regression", memory: ["knowledge", "repository"] }],
+    })
+
+    const unavailable = await harness({
+      sessions: [moved],
+      results: { getSession: async () => moved, promptGenerate: async () => ({ status: "unavailable" }) },
+    })
+    expect(valueOf(await executeRemoteOperation({
+      request: request("session.promptGenerate", { mode: "goal", intent: "Ship it", memory: [] }),
+      sessions: unavailable.registry,
+      subscriptions: unavailable.subscriptions,
+      local: unavailable.local,
+    }))).toEqual({ status: "unavailable" })
+
+    calls.length = 0
+    for (const input of [
+      { mode: "start", intent: "Open", memory: ["repository", "repository"] },
+      { mode: "later", intent: "Open", memory: [] },
+      { mode: "start", intent: "   ", memory: [] },
+      { mode: "start", intent: "x".repeat(4_001), memory: [] },
+      { mode: "start", intent: "Open", memory: [], directory: "/tmp" },
+      { intent: "Open", memory: [] },
+    ]) {
+      expect(errorOf(await executeRemoteOperation({
+        request: request("session.promptGenerate", input),
+        sessions: registry,
+        subscriptions,
+        local,
+      })).code).toBe("invalid_message")
+    }
+    expect(calls.filter((call) => call.method === "promptGenerate")).toEqual([])
+  })
+
   test("returns each read body verbatim and validates subscriptions without owning relay state", async () => {
     const snapshot = { sourceEpoch: "epoch_1", session: sessionInfo("ses_1", { updated: 1 }), messages: [], watermark: { seq: 4 } }
     const { local, registry, subscriptions, calls } = await harness({
@@ -1424,11 +1616,7 @@ describe("operation mapping", () => {
     expect(valueOf(await executeRemoteOperation({ request: request("session.subscribe"), sessions: registry, subscriptions, local }))).toBeNull()
     expect(valueOf(await executeRemoteOperation({ request: request("session.subscribe"), sessions: registry, subscriptions, local }))).toBeNull()
     expect(valueOf(await executeRemoteOperation({ request: request("session.unsubscribe"), sessions: registry, subscriptions, local }))).toBeNull()
-    expect(calls.filter((call) => call.method !== "getSession").slice(before).map((call) => call.method)).toEqual([
-      "listPage",
-      "listPage",
-      "listPage",
-    ])
+    expect(calls.filter((call) => call.method !== "getSession").slice(before)).toEqual([])
     expect(subscriptions.count("ses_1")).toBe(0)
     expect(subscriptions.has("ses_1")).toBe(false)
     expect(valueOf(await executeRemoteOperation({ request: request("session.unsubscribe"), sessions: registry, subscriptions, local }))).toBeNull()
@@ -1518,7 +1706,7 @@ function readMethod(operation: (typeof readOperations)[number]) {
   const method: Record<(typeof readOperations)[number], keyof LocalServer> = {
     "session.get": "getSession",
     "session.messages": "messages",
-    "session.compaction.list": "messages",
+    "session.compaction.list": "compactionList",
     "session.snapshot": "snapshot",
     "session.pending.list": "pendingList",
     "session.todo.list": "todoList",
@@ -1807,6 +1995,7 @@ describe("strict validation and error mapping", () => {
       [request("workspace.list", { directory: "/etc" }), "invalid_message"],
       [request("session.create", { id: "invalid", workspace: "wsp_1" }), "invalid_message"],
       [request("session.create", { id: "ses_new", workspace: "wsp_1", directory: "/etc" }), "invalid_message"],
+      [request("session.switchModel", { model: { providerID: "test", id: "model", profile: "" } }), "invalid_message"],
       [request("session.get", { directory: "/etc" }), "invalid_message"],
       [request("session.active", { limit: 1 }), "invalid_message"],
       // A frame outside the shared contract; the relay parser rejects it before this layer.

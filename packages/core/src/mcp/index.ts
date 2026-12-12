@@ -5,9 +5,11 @@ import { McpEvent } from "@ycoding-ai/schema/mcp-event"
 import { McpSkill } from "@ycoding-ai/schema/mcp-skill"
 import { Command } from "@ycoding-ai/schema/command"
 import { createHash } from "node:crypto"
+import path from "node:path"
 import { Cause, Context, Deferred, Effect, Exit, FiberSet, Layer, Schema, Scope, Stream } from "effect"
 import { makeLocationNode } from "../effect/app-node"
 import { Config } from "../config"
+import { ConfigCapabilities } from "../config/capabilities"
 import { ConfigMCP } from "../config/mcp"
 import { Credential } from "../credential"
 import { EventRuntime } from "../event"
@@ -229,7 +231,10 @@ export const layer = Layer.effect(
     const fork = yield* FiberSet.makeRuntime<never, void, never>()
     yield* Effect.addFinalizer((exit) => Scope.close(root, exit))
 
-    const documents = (yield* config.entries()).filter((entry): entry is Config.Document => entry.type === "document")
+    const configEntries = yield* config.entries()
+    const documents = configEntries.filter((entry): entry is Config.Document => entry.type === "document")
+    // Capability toggles are read with the server definitions when the Location boots.
+    const allowed = (name: string) => ConfigCapabilities.allows(Config.capabilities(configEntries).mcp, name)
     // Global MCP timeout defaults, later config files overriding earlier ones.
     const timeout = Object.assign(
       {},
@@ -243,6 +248,7 @@ export const layer = Layer.effect(
     const urlElicitations = new Map<string, Form.ID>()
     for (const entry of documents) {
       for (const [name, server] of Object.entries(entry.info.mcp?.servers ?? {})) {
+        if (!allowed(name)) continue
         runtime.set(ServerName.make(name), {
           config: { ...server, timeout: { ...timeout, ...server.timeout } },
           status: { status: "pending" },
@@ -304,10 +310,11 @@ export const layer = Layer.effect(
         connection,
       })
 
-    // Builds the connect-time auth provider for a remote OAuth-integration server. The SDK presents and
-    // refreshes stored tokens, persisting refreshes back to the same credential row. The provider never
-    // opens a browser, so an auth-gated connect ends in UnauthorizedError -> needs_auth rather than a redirect.
-    const connectProvider = Effect.fnUntraced(function* (entry: ServerEntry) {
+    // Builds the connect-time auth for a remote OAuth-integration server. The SDK presents and refreshes the
+    // active profile's tokens, reading the stored row on every use because other Locations and processes rotate
+    // the same credential. The provider never opens a browser, so an auth-gated connect ends in
+    // UnauthorizedError -> needs_auth rather than a redirect.
+    const connectAuth = Effect.fnUntraced(function* (entry: ServerEntry) {
       if (entry.config.type !== "remote" || !entry.integrationID) return undefined
       const remote = entry.config
       const oauth = remote.oauth || undefined
@@ -318,43 +325,66 @@ export const layer = Layer.effect(
         // No browser during connect: an auth-gated server surfaces needs_auth instead of opening a browser.
         onRedirect: () => {},
       }
-      const stored = yield* credentials.list(entry.integrationID)
-      const found = stored.find((credential) => credential.value.type === "oauth")
+      const active = yield* integration.connection.active(entry.integrationID)
+      const found = active?.type === "credential" ? yield* credentials.get(active.id) : undefined
       if (!found || found.value.type !== "oauth")
         // No stored credential yet: an empty in-memory store still lets the SDK run the auth handshake, which
         // ends in UnauthorizedError -> needs_auth. Returning no provider instead would let the transport throw
         // a raw HTTP error, hiding the auth requirement behind a generic failed status. Anonymous servers are
         // unaffected: tokens() returns undefined, so no auth header is sent and the SDK never calls auth().
-        return MCPOAuth.provider({ ...base, store: MCPOAuth.memoryStore() })
+        return { provider: MCPOAuth.provider({ ...base, store: MCPOAuth.memoryStore() }) }
       const credentialID = found.id
       const methodID = found.value.methodID
-      let current: Credential.OAuth | undefined = found.value
-      return MCPOAuth.provider({
-        ...base,
-        // Drop a credential the SDK rejected so the next connect cleanly reports needs_auth. Uses the raw
-        // credential service (no integration event) to avoid re-triggering the reconnect subscriber mid-connect.
-        invalidate: async (scope) => {
-          if (scope === "verifier" || scope === "discovery") return
-          current = undefined
-          await Effect.runPromise(credentials.remove(credentialID))
-        },
-        store: {
-          tokens: async () => (current ? MCPOAuth.toTokens(current) : undefined),
-          saveTokens: async (tokens) => {
-            current = MCPOAuth.toCredential({
-              methodID,
-              serverUrl: remote.url,
-              tokens,
-              client: current ? MCPOAuth.clientFromCredential(current) : undefined,
-            })
-            await Effect.runPromise(credentials.update(credentialID, { value: current }))
+      const latest = async () => {
+        const credential = await Effect.runPromise(credentials.get(credentialID))
+        return credential?.value.type === "oauth" ? credential.value : undefined
+      }
+      const rejected = new Set<string>()
+      return {
+        fetch: MCPOAuth.refreshFetch((refreshToken) => {
+          rejected.add(refreshToken)
+        }),
+        provider: MCPOAuth.provider({
+          ...base,
+          // Drop the credential only when the server rejected the refresh token it still stores; a rejection of a
+          // token another holder already rotated keeps the newer row, which the SDK's retry then presents. Uses the
+          // raw credential service (no integration event) to avoid re-triggering the reconnect subscriber mid-connect.
+          invalidate: async (scope) => {
+            if (scope === "verifier" || scope === "discovery") return
+            const stored = await latest()
+            if (stored && !rejected.has(stored.refresh)) return
+            await Effect.runPromise(credentials.remove(credentialID))
           },
-          clientInformation: async () => (current ? MCPOAuth.clientFromCredential(current) : undefined),
-          saveClientInformation: async () => {},
-          codeVerifier: async () => undefined,
-          saveCodeVerifier: async () => {},
-        },
-      })
+          store: {
+            tokens: async (ctx) => {
+              const stored = await latest()
+              return stored ? { issuer: ctx?.issuer, ...MCPOAuth.toTokens(stored) } : undefined
+            },
+            saveTokens: async (tokens) => {
+              const stored = await latest()
+              if (!stored) return
+              await Effect.runPromise(
+                credentials.update(credentialID, {
+                  value: MCPOAuth.toCredential({
+                    methodID,
+                    serverUrl: remote.url,
+                    tokens,
+                    client: MCPOAuth.clientFromCredential(stored),
+                  }),
+                }),
+              )
+            },
+            clientInformation: async (ctx) => {
+              const stored = await latest()
+              const client = stored ? MCPOAuth.clientFromCredential(stored) : undefined
+              return client ? { issuer: ctx?.issuer, ...client } : undefined
+            },
+            saveClientInformation: async () => {},
+            codeVerifier: async () => undefined,
+            saveCodeVerifier: async () => {},
+          },
+        }),
+      }
     })
 
     const elicitation = {
@@ -548,16 +578,21 @@ export const layer = Layer.effect(
 
     const startServer = (name: ServerName, entry: ServerEntry) =>
       Effect.gen(function* () {
+        if (!allowed(name)) {
+          entry.status = { status: "disabled" }
+          yield* events.publish(McpEvent.StatusChanged, { server: name }).pipe(Effect.ignore)
+          return
+        }
         // Announce the handshake so connect() and credential reconnects don't show a stale
         // disabled/failed status for the duration of the connection attempt.
         entry.status = { status: "pending" }
         yield* events.publish(McpEvent.StatusChanged, { server: name }).pipe(Effect.ignore)
         const scope = yield* Scope.fork(root)
         entry.scope = scope
-        const authProvider = yield* connectProvider(entry)
+        const auth = yield* connectAuth(entry)
         // List tools as part of connect so a failure here marks the server failed rather than
         // leaving it connected with a silently empty tool list and no path to recover.
-        const result = yield* MCPClient.connect(name, entry.config, location.directory, authProvider, elicitation).pipe(
+        const result = yield* MCPClient.connect(name, entry.config, location.directory, auth, elicitation).pipe(
           Effect.flatMap((connection) => connection.tools().pipe(Effect.map((tools) => ({ connection, tools })))),
           Scope.provide(scope),
           Effect.exit,
@@ -585,7 +620,14 @@ export const layer = Layer.effect(
           error instanceof MCPClient.NeedsAuthError
             ? { status: "needs_auth" }
             : { status: "failed", error: error instanceof Error ? error.message : String(error) }
-        yield* Effect.logWarning("mcp connect failed", { server: name, status: entry.status })
+        yield* Effect.logWarning("mcp connect failed", {
+          server: name,
+          directory: location.directory,
+          ...(entry.config.type === "local"
+            ? { cwd: entry.config.cwd ? path.resolve(location.directory, entry.config.cwd) : location.directory }
+            : {}),
+          status: entry.status,
+        })
         yield* events.publish(McpEvent.StatusChanged, { server: name }).pipe(Effect.ignore)
       }).pipe(Effect.ensuring(Deferred.succeed(entry.startup, undefined)))
 

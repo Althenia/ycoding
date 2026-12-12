@@ -13,12 +13,10 @@ import { OpenAIOptions } from "@ycoding-ai/ai/protocols/utils/openai-options"
 import { CACHE_POLICY_REVISION } from "@ycoding-ai/ai/cache-policy"
 import { SessionError } from "@ycoding-ai/schema/session-error"
 import { Context, Effect, Layer } from "effect"
-import type { Agent } from "../agent"
 import { Config } from "../config"
 import { ConfigEfficiency } from "../config/efficiency"
 import { Database } from "../database/database"
 import { makeLocationNode } from "../effect/app-node"
-import { Permission } from "../permission"
 import { PluginHooks } from "../plugin/hooks"
 import { OpenAICodex } from "../plugin/provider/openai-codex"
 import { ToolRegistry } from "../tool/registry"
@@ -92,21 +90,6 @@ export const baseSystem = (context: Pick<SessionContext.Loaded, "agent" | "initi
     .filter((part) => part.length > 0)
     .map(SystemPart.make)
 
-export function toolPermissions(agent: Pick<Agent.Info, "mode" | "permissions">, ceiling: Permission.Ruleset) {
-  return Permission.merge(
-    agent.permissions,
-    ceiling,
-    ...(agent.mode === "subagent"
-      ? [
-          [
-            { action: "subagent", resource: "*", effect: "deny" as const },
-            { action: "subagent_control", resource: "*", effect: "deny" as const },
-          ],
-        ]
-      : []),
-  )
-}
-
 /**
  * Builds an outbound model request and captures the tool-call capability that
  * must remain paired with it. It does not execute the request or mutate
@@ -133,7 +116,9 @@ export const layer = (options?: SessionModelHeaders.Options) =>
       const db = (yield* Database.Service).db
       const attachments = yield* AttachmentStore.Service
       const catalog = yield* Catalog.Service
-      const imageAnalyzer = yield* ImageAnalyzer.Service.pipe(Effect.orElseSucceed(() => undefined as unknown as ImageAnalyzer.Interface))
+      const imageAnalyzer = yield* ImageAnalyzer.Service.pipe(
+        Effect.orElseSucceed(() => undefined as unknown as ImageAnalyzer.Interface),
+      )
 
       const prepare = Effect.fn("SessionModelRequest.prepare")(function* (input: PrepareInput) {
         const session = input.context.session
@@ -141,13 +126,16 @@ export const layer = (options?: SessionModelHeaders.Options) =>
         const resolved = input.model ?? input.context.model
         const model = resolved.model
         const providerMetadataKey = model.route.providerMetadataKey ?? model.provider
-        const efficiencyInfo = Config.latest(yield* config.entries(), "efficiency")
+        const configEntries = yield* config.entries()
+        const efficiencyInfo = Config.latest(configEntries, "efficiency")
         const responsesState = ConfigEfficiency.openAIResponsesState(efficiencyInfo)
         const stepLimitReached = agent.info.steps !== undefined && input.step >= agent.info.steps
         const terminalResponseRecovery = input.terminalResponseRecovery === true
         const toolsDisabled = terminalResponseRecovery || stepLimitReached
-        const permissions = toolPermissions(agent.info, session.permissionCeiling ?? [])
-        const executableTools = toolsDisabled ? undefined : yield* registry.materialize(permissions)
+        const permissions = SessionContext.toolPermissions(agent.info, session.permissionCeiling ?? [])
+        const executableTools = toolsDisabled
+          ? undefined
+          : yield* registry.materialize(permissions, Config.capabilities(configEntries))
         const system = baseSystem(input.context)
         const directOpenAIResponses =
           model.provider === "openai" && SessionContinuation.isResponsesRoute(model.route.id)
@@ -156,46 +144,54 @@ export const layer = (options?: SessionModelHeaders.Options) =>
           model.defaults?.providerOptions,
           directOpenAIResponses ? { openai: { store: responsesState === "stored" } } : undefined,
         )
-        const effectiveStore = model.route.id === "ai-sdk:@ai-sdk/github-copilot"
-          ? effectiveProviderOptions?.copilot?.store
-          : OpenAIOptions.store(LLM.request({ model, providerOptions: effectiveProviderOptions }))
+        const effectiveStore =
+          model.route.id === "ai-sdk:@ai-sdk/github-copilot"
+            ? effectiveProviderOptions?.copilot?.store
+            : OpenAIOptions.store(LLM.request({ model, providerOptions: effectiveProviderOptions }))
         const materialized = yield* providerState.materialize({
           sessionID: session.id,
           provider: model.provider,
           modelID: resolved.ref.id,
           stateless: effectiveStore === false,
+          accountIdentityDigest: resolved.accountIdentityDigest,
         })
         const attachmentRead = yield* readAttachments(attachments, session.id, input.context.messages)
         const verifiedAttachments = attachmentRead.verified
         const toolImages = readToolImages(input.context.messages)
         const imageInputs = [
-          ...verifiedAttachments.filter(({ file }) => isProviderImage(file)).map(({ file, bytes }) => ({ file, bytes })),
+          ...verifiedAttachments
+            .filter(({ file }) => isProviderImage(file))
+            .map(({ file, bytes }) => ({ file, bytes })),
           ...toolImages.map(({ file, bytes }) => ({ file, bytes })),
         ]
         let fallbackDescriptions: ReadonlyMap<string, string> | undefined
         if (imageInputs.length > 0) {
-          const runningInfo = yield* catalog.model.get(resolved.ref.providerID, resolved.ref.id).pipe(
-            Effect.orElseSucceed(() => undefined as unknown as import("../model").CatalogModel.Info | undefined),
-          )
+          const runningInfo = yield* catalog.model
+            .get(resolved.ref.providerID, resolved.ref.id, resolved.ref.profile)
+            .pipe(Effect.orElseSucceed(() => undefined as unknown as import("../model").CatalogModel.Info | undefined))
           const multimodal = runningInfo ? ImageAnalyzer.isMultimodal(runningInfo.capabilities) : false
           if (!multimodal) {
             const entriesImg = yield* config.entries()
             const analyzerInfo = Config.latest(entriesImg, "image_analyzer")
             const analyzerEnabled = analyzerInfo ? ConfigImageAnalyzer.isEnabled(analyzerInfo) : false
             if (analyzerEnabled && imageAnalyzer) {
-              const analyzed = yield* imageAnalyzer.analyze(imageInputs).pipe(
-                Effect.orElseSucceed(() =>
-                  new Map(
-                    imageInputs.map(({ file }) => [
-                      file.content.digest,
-                      ImageAnalyzer.failureBlock(file, "vision analysis error"),
-                    ]),
+              const analyzed = yield* imageAnalyzer
+                .analyze(imageInputs, { session: { ...session, model: resolved.ref } })
+                .pipe(
+                  Effect.orElseSucceed(
+                    () =>
+                      new Map(
+                        imageInputs.map(({ file }) => [
+                          file.content.digest,
+                          ImageAnalyzer.failureBlock(file, "vision analysis error"),
+                        ]),
+                      ),
                   ),
-                ),
-              )
+                )
               fallbackDescriptions = analyzed
             } else {
-              const reason = analyzerInfo === undefined ? "image analyzer not configured" : "vision analyzer unavailable"
+              const reason =
+                analyzerInfo === undefined ? "image analyzer not configured" : "vision analyzer unavailable"
               fallbackDescriptions = new Map(
                 imageInputs.map(({ file }) => [file.content.digest, ImageAnalyzer.failureBlock(file, reason)] as const),
               )
@@ -218,7 +214,14 @@ export const layer = (options?: SessionModelHeaders.Options) =>
             : {}),
         }
         const loweredHistory = input.context.messages.map((message) =>
-          toLLMMessages([message], resolved.ref, providerMetadataKey, materialized, attachmentMaterialization),
+          toLLMMessages(
+            [message],
+            resolved.ref,
+            providerMetadataKey,
+            materialized,
+            attachmentMaterialization,
+            resolved.accountIdentityDigest,
+          ),
         )
         const history = loweredHistory.flat()
         const messages = [...history, ...(input.messages ?? [])]
@@ -254,6 +257,7 @@ export const layer = (options?: SessionModelHeaders.Options) =>
           providerID: resolved.ref.providerID,
           modelID: resolved.ref.id,
           variant: resolved.ref.variant,
+          accountIdentityDigest: resolved.accountIdentityDigest,
           policyRevision: CACHE_POLICY_REVISION,
           permissions,
           system: contextEvent.system,
@@ -277,24 +281,32 @@ export const layer = (options?: SessionModelHeaders.Options) =>
           baselineKey,
           now,
         })
-        const cache = SessionRunnerCache.providerOptions({
-          ...namespaceInput,
-          apiModelID: model.id,
-          sessionID: session.id,
-          routeID: resolved.model.route.id,
-          anthropicTtlSeconds: SessionRunnerCache.anthropicTtlSeconds({
-            modelID: model.id,
-            configured: efficiency.anthropicTtl,
-            interactive: session.parentID === undefined,
-          }),
-          openaiMode: efficiency.openaiMode,
-          openaiExtendedRetention: efficiency.openaiExtendedRetention,
-          generation,
-        }, now)
+        const cache = SessionRunnerCache.providerOptions(
+          {
+            ...namespaceInput,
+            apiModelID: model.id,
+            sessionID: session.id,
+            routeID: resolved.model.route.id,
+            anthropicTtlSeconds: SessionRunnerCache.anthropicTtlSeconds({
+              modelID: model.id,
+              configured: efficiency.anthropicTtl,
+              interactive: session.parentID === undefined,
+            }),
+            openaiMode: efficiency.openaiMode,
+            openaiExtendedRetention: efficiency.openaiExtendedRetention,
+            generation,
+          },
+          now,
+          { promptCacheKey: baselineKey, systemDigest, toolDigest },
+        )
         const baseRequest = LLM.request({
           model,
           http: {
-            headers: SessionModelHeaders.make(session, { ...options, providerID: resolved.ref.providerID }),
+            headers: SessionModelHeaders.make(session, {
+              ...options,
+              providerID: resolved.ref.providerID,
+              accountIdentityDigest: resolved.accountIdentityDigest,
+            }),
           },
           providerOptions: mergeProviderOptions(
             cache.providerOptions,
@@ -372,6 +384,7 @@ export const layer = (options?: SessionModelHeaders.Options) =>
         }
         const eligible =
           directOpenAIResponses &&
+          resolved.accountIdentityDigest !== undefined &&
           continuationMode !== "off" &&
           responsesState === "stored" &&
           OpenAIOptions.store(effectiveRequest) === true &&
@@ -391,21 +404,20 @@ export const layer = (options?: SessionModelHeaders.Options) =>
               .reduce((count, messages) => count + messages.length, 0) + 1
           : 0
         const continuedMessages = state ? stableMessages : contextEvent.messages
-        const transportRequest =
-          !OpenAICodex.isWebSocketRoute(model.route.id)
-            ? baseRequest
-            : LLMRequest.update(baseRequest, {
-                providerOptions: mergeProviderOptions(baseRequest.providerOptions, {
-                  openai: {
-                    responsesWebSocket: {
-                      sessionKey: cache.wirePromptCacheKey,
-                      fingerprint: SessionContinuation.transportFingerprint(continuationFingerprint),
-                      messageBoundary: baseRequest.messages.length - 1,
-                      fullReplay: input.disableContinuation === true,
-                    },
+        const transportRequest = !OpenAICodex.isWebSocketRoute(model.route.id)
+          ? baseRequest
+          : LLMRequest.update(baseRequest, {
+              providerOptions: mergeProviderOptions(baseRequest.providerOptions, {
+                openai: {
+                  responsesWebSocket: {
+                    sessionKey: cache.wirePromptCacheKey,
+                    fingerprint: SessionContinuation.transportFingerprint(continuationFingerprint),
+                    messageBoundary: baseRequest.messages.length - 1,
+                    fullReplay: input.disableContinuation === true,
                   },
-                }),
-              })
+                },
+              }),
+            })
         const request =
           state === undefined
             ? transportRequest

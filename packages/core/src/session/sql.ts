@@ -31,6 +31,7 @@ import type { ProviderRequest } from "@ycoding-ai/schema/provider-request"
 import type { TokenUsage } from "@ycoding-ai/schema/token-usage"
 import type { RelativePath } from "../schema"
 import type { SessionCompaction } from "@ycoding-ai/schema/session-compaction"
+import type { SessionEvent } from "@ycoding-ai/schema/session-event"
 
 type SessionMessageData = Omit<(typeof SessionMessage.Info)["Encoded"], "type" | "id">
 
@@ -70,11 +71,8 @@ export const SessionTable = sqliteTable(
     autonomy_revision: integer().notNull().default(0),
     orchestration_revision: integer().notNull().default(0),
     agent: text(),
-    model: text({ mode: "json" }).$type<{
-      id: string
-      providerID: string
-      variant?: string
-    }>(),
+    model: text({ mode: "json" }).$type<Model.Ref>(),
+    profile_binding: text({ mode: "json" }).$type<SessionEvent.ProfileBinding>(),
     daybreak: text().$type<Model.Daybreak>(),
     ...Timestamps,
     time_archived: integer(),
@@ -83,9 +81,14 @@ export const SessionTable = sqliteTable(
     time_suspended: integer(),
   },
   (table) => [
-    index("session_project_idx").on(table.project_id),
-    index("session_workspace_idx").on(table.workspace_id),
-    index("session_parent_idx").on(table.parent_id),
+    index("session_time_updated_id_idx").on(table.time_updated, table.id),
+    index("session_active_goal_idx")
+      .on(table.id)
+      .where(sql`json_extract(${table.autonomy}, '$.goal.status') = 'active'`),
+    index("session_project_time_updated_id_idx").on(table.project_id, table.time_updated, table.id),
+    index("session_workspace_time_updated_id_idx").on(table.workspace_id, table.time_updated, table.id),
+    index("session_parent_time_updated_id_idx").on(table.parent_id, table.time_updated, table.id),
+    index("session_directory_time_updated_id_idx").on(table.directory, table.time_updated, table.id),
     index("session_time_suspended_idx")
       .on(table.time_suspended)
       .where(sql`${table.time_suspended} is not null`),
@@ -101,6 +104,8 @@ export const SessionProviderRequestTable = sqliteTable(
       .notNull()
       .references(() => SessionTable.id, { onDelete: "cascade" }),
     input_id: text().$type<SessionMessage.ID>(),
+    assistant_message_id: text().$type<SessionMessage.ID>(),
+    connection_identity_digest: text(),
     source: text().$type<ProviderRequest.Source>().notNull(),
     agent: text().$type<ProviderRequest.Record["agent"]>().notNull(),
     model: text({ mode: "json" }).$type<Model.Ref>().notNull(),
@@ -121,6 +126,7 @@ export const SessionProviderRequestTable = sqliteTable(
   (table) => [
     uniqueIndex("session_provider_request_session_request_idx").on(table.session_id, table.request),
     index("session_provider_request_session_source_idx").on(table.session_id, table.source),
+    index("session_provider_request_time_created_idx").on(table.time_created),
   ],
 )
 
@@ -415,6 +421,9 @@ export const SessionCompactionJobTable = sqliteTable(
       .on(table.legacy_input_id)
       .where(sql`${table.legacy_input_id} IS NOT NULL`),
     index("session_compaction_job_recovery_idx").on(table.status, table.lease_expires_at, table.session_id),
+    index("session_compaction_job_session_ended_idx")
+      .on(table.session_id, table.time_ended)
+      .where(sql`${table.status} = 'ended'`),
     index("session_compaction_job_manifest_idx").on(table.manifest_digest),
     check("session_compaction_job_id_check", sql`length(${table.id}) > 4 AND substr(${table.id}, 1, 4) = 'cmp_'`),
     check("session_compaction_job_legacy_input_check", optionalNonempty(table.legacy_input_id)),
@@ -633,6 +642,8 @@ export const SessionTaskTable = sqliteTable(
     question_data: text({ mode: "json" }).$type<Schema.Json>(),
     question_time: integer(),
     attempt_started: integer({ mode: "boolean" }).notNull().default(false),
+    owner_pid: integer(),
+    owner_started: text(),
     revision: integer().notNull().default(0),
     ...Timestamps,
   },

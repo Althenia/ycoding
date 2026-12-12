@@ -4,6 +4,7 @@ import { makeLocationNode } from "./effect/app-node"
 import path from "path"
 import { Context, Effect, Layer, Schema } from "effect"
 import { FSUtil } from "./fs-util"
+import { Git } from "./git"
 import { Location } from "./location"
 import { Project } from "./project"
 import { AbsolutePath } from "./schema"
@@ -58,6 +59,7 @@ export interface Interface {
    * approval. This does not approve the mutation.
    */
   readonly resolve: (input: ResolveInput) => Effect.Effect<Target, PathError | FSUtil.Error>
+  readonly repositoryWorktree: (target: string) => Effect.Effect<boolean, FSUtil.Error>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@ycoding/LocationMutation") {}
@@ -83,7 +85,35 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const fs = yield* FSUtil.Service
     const location = yield* Location.Service
+    const git = yield* Git.Service
     const locationRoot = yield* fs.realPath(location.directory)
+
+    const repositoryWorktree = Effect.fnUntraced(function* (target: string) {
+      const resolved = yield* resolvePath(path.resolve(target)).pipe(
+        Effect.catchTag("LocationMutation.PathError", () => Effect.succeed(undefined)),
+      )
+      if (!resolved) return false
+      return yield* repositoryCheckout(resolved.canonical)
+    })
+
+    const repositoryCheckout = Effect.fnUntraced(function* (canonical: string) {
+      const repository = yield* git.repo.discover(location.directory)
+      if (!repository) return false
+      const commonDirectory = yield* fs.realPath(repository.commonDirectory)
+      const entries = yield* git.worktree
+        .list(repository)
+        .pipe(Effect.catchTag("Git.WorktreeError", () => Effect.succeed([])))
+      const trusted = yield* Effect.forEach(entries, (entry) =>
+        Effect.gen(function* () {
+          const checkout = yield* fs.realPath(entry.directory).pipe(Effect.catch(() => Effect.succeed(undefined)))
+          if (!checkout || !FSUtil.contains(checkout, canonical)) return false
+          const found = yield* git.repo.discover(AbsolutePath.make(checkout))
+          if (!found) return false
+          return (yield* fs.realPath(found.commonDirectory)) === commonDirectory
+        }),
+      )
+      return trusted.some(Boolean)
+    })
 
     function notFound<A>(effect: Effect.Effect<A, FSUtil.Error>) {
       return effect.pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(undefined)))
@@ -129,6 +159,7 @@ const layer = Layer.effect(
       }
 
       const external = !lexicallyInternal
+      const trustedCheckout = external && (yield* repositoryCheckout(resolved.canonical))
       const resource = external
         ? slash(resolved.canonical)
         : slash(path.relative(locationRoot, resolved.canonical) || ".")
@@ -138,25 +169,26 @@ const layer = Layer.effect(
       return {
         canonical: resolved.canonical,
         resource,
-        externalDirectory: external
-          ? {
-              action: "external_directory",
-              directory: externalDirectory,
-              resource: externalResource,
-              save: slash(
-                path.join((yield* Project.root(fs, AbsolutePath.make(externalDirectory))) ?? externalDirectory, "*"),
-              ),
-            }
-          : undefined,
+        externalDirectory:
+          external && !trustedCheckout
+            ? {
+                action: "external_directory",
+                directory: externalDirectory,
+                resource: externalResource,
+                save: slash(
+                  path.join((yield* Project.root(fs, AbsolutePath.make(externalDirectory))) ?? externalDirectory, "*"),
+                ),
+              }
+            : undefined,
       } satisfies Target
     })
 
-    return Service.of({ resolve })
+    return Service.of({ resolve, repositoryWorktree })
   }),
 )
 
 export const node = makeLocationNode({
   service: Service,
   layer: layer.pipe(Layer.orDie),
-  deps: [FSUtil.node, Location.node],
+  deps: [FSUtil.node, Location.node, Git.node],
 })

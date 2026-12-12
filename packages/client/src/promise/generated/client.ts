@@ -7,6 +7,9 @@ import type {
   ServerTelemetryAppendOutput,
   ServerTelemetryListInput,
   ServerTelemetryListOutput,
+  ServerTelemetryConsentGetOutput,
+  ServerTelemetryConsentSetInput,
+  ServerTelemetryConsentSetOutput,
   LocationGetInput,
   LocationGetOutput,
   AgentListInput,
@@ -92,6 +95,8 @@ import type {
   SessionShellOutput,
   SessionCompactInput,
   SessionCompactOutput,
+  SessionCompactionListInput,
+  SessionCompactionListOutput,
   SessionWaitInput,
   SessionWaitOutput,
   SessionRevertStageInput,
@@ -114,6 +119,10 @@ import type {
   SessionInstructionsEntryRemoveOutput,
   SessionGenerateInput,
   SessionGenerateOutput,
+  SessionPredictionInput,
+  SessionPredictionOutput,
+  SessionPromptGenerateInput,
+  SessionPromptGenerateOutput,
   SessionLogInput,
   SessionLogOutput,
   SessionInterruptInput,
@@ -130,12 +139,16 @@ import type {
   GuardrailRequestReplyOutput,
   MessageListInput,
   MessageListOutput,
+  MessageCapturedInputsInput,
+  MessageCapturedInputsOutput,
   ModelListInput,
   ModelListOutput,
   ModelDefaultInput,
   ModelDefaultOutput,
   GenerateTextInput,
   GenerateTextOutput,
+  ProviderIntegrationsInput,
+  ProviderIntegrationsOutput,
   ProviderListInput,
   ProviderListOutput,
   ProviderRefreshInput,
@@ -366,6 +379,8 @@ import type {
   KeepAwakeGetOutput,
   KeepAwakeSetInput,
   KeepAwakeSetOutput,
+  ConfigDiagnosticsInput,
+  ConfigDiagnosticsOutput,
 } from "./types"
 import { ClientError } from "./client-error"
 
@@ -538,7 +553,7 @@ export function make(options: ClientOptions) {
               path: `/api/server/web-latency`,
               body: { samples: input["samples"] },
               successStatus: 200,
-              declaredStatuses: [400, 401],
+              declaredStatuses: [400, 403, 401],
               empty: false,
             },
             requestOptions,
@@ -555,6 +570,31 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        consent: {
+          get: (requestOptions?: RequestOptions) =>
+            request<ServerTelemetryConsentGetOutput>(
+              {
+                method: "GET",
+                path: `/api/server/telemetry/consent`,
+                successStatus: 200,
+                declaredStatuses: [401, 400],
+                empty: false,
+              },
+              requestOptions,
+            ),
+          set: (input: ServerTelemetryConsentSetInput, requestOptions?: RequestOptions) =>
+            request<ServerTelemetryConsentSetOutput>(
+              {
+                method: "PUT",
+                path: `/api/server/telemetry/consent`,
+                body: { enabled: input["enabled"], noticeVersion: input["noticeVersion"] },
+                successStatus: 200,
+                declaredStatuses: [401, 400],
+                empty: false,
+              },
+              requestOptions,
+            ),
+        },
       },
     },
     location: {
@@ -914,7 +954,7 @@ export function make(options: ClientOptions) {
             path: `/api/session/${encodeURIComponent(input.sessionID)}/fork`,
             body: { messageID: input["messageID"] },
             successStatus: 200,
-            declaredStatuses: [404, 400, 401],
+            declaredStatuses: [404, 410, 400, 401],
             empty: false,
           },
           requestOptions,
@@ -1133,6 +1173,19 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+      compaction: {
+        list: (input: SessionCompactionListInput, requestOptions?: RequestOptions) =>
+          request<SessionCompactionListOutput>(
+            {
+              method: "GET",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/compaction`,
+              successStatus: 200,
+              declaredStatuses: [404, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ),
+      },
       wait: (input: SessionWaitInput, requestOptions?: RequestOptions) =>
         request<SessionWaitOutput>(
           {
@@ -1152,7 +1205,7 @@ export function make(options: ClientOptions) {
               path: `/api/session/${encodeURIComponent(input.sessionID)}/revert/stage`,
               body: { messageID: input["messageID"], files: input["files"] },
               successStatus: 200,
-              declaredStatuses: [404, 409, 500, 400, 401],
+              declaredStatuses: [404, 410, 409, 500, 400, 401],
               empty: false,
             },
             requestOptions,
@@ -1267,6 +1320,30 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+      prediction: (input: SessionPredictionInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionPredictionOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/prediction`,
+            body: { memory: input["memory"], hint: input["hint"] },
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      promptGenerate: (input: SessionPromptGenerateInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionPromptGenerateOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/prompt-generate`,
+            body: { mode: input["mode"], intent: input["intent"], memory: input["memory"] },
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
       log: (input: SessionLogInput, requestOptions?: RequestOptions): AsyncIterable<SessionLogOutput> =>
         sse<SessionLogOutput>(
           {
@@ -1363,6 +1440,18 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+      capturedInputs: (input: MessageCapturedInputsInput, requestOptions?: RequestOptions) =>
+        request<MessageCapturedInputsOutput>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/message/captured-inputs`,
+            query: { after: input["after"], limit: input["limit"] },
+            successStatus: 200,
+            declaredStatuses: [404, 500, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ),
     },
     model: {
       list: (input?: ModelListInput, requestOptions?: RequestOptions) =>
@@ -1406,6 +1495,18 @@ export function make(options: ClientOptions) {
         ).then((value) => value.data),
     },
     provider: {
+      integrations: (input?: ProviderIntegrationsInput, requestOptions?: RequestOptions) =>
+        request<ProviderIntegrationsOutput>(
+          {
+            method: "GET",
+            path: `/api/provider/integrations`,
+            query: { location: input?.["location"] },
+            successStatus: 200,
+            declaredStatuses: [503, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
       list: (input?: ProviderListInput, requestOptions?: RequestOptions) =>
         request<ProviderListOutput>(
           {
@@ -2980,6 +3081,20 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+    },
+    config: {
+      diagnostics: (input?: ConfigDiagnosticsInput, requestOptions?: RequestOptions) =>
+        request<ConfigDiagnosticsOutput>(
+          {
+            method: "GET",
+            path: `/api/config/diagnostics`,
+            query: { location: input?.["location"] },
+            successStatus: 200,
+            declaredStatuses: [401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
     },
   }
 }

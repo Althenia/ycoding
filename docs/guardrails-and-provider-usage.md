@@ -76,7 +76,7 @@ Permissions decide whether an agent may attempt an action. Guardrails apply inde
 
 Because a pending review blocks the family, the terminal surfaces the review prompt and transcript row in every Session view that the review can block, including a subagent chat and an autonomous Session. An autonomous Session cannot silently absorb its own review.
 
-Ordinary guardrail reviews are auto-approved only at effective YOLO 3. YOLO 0–2 and an active goal below effective YOLO 3 keep
+Ordinary guardrail reviews are auto-approved at effective YOLO 1-3. YOLO 0, including an active goal, keeps
 reviews enforced. The TUI has no separate permission auto-approve mode. The terminal shows a distinct **Session guardrail review** with:
 
 - `Allow once`
@@ -85,7 +85,7 @@ reviews enforced. The TUI has no separate permission auto-approve mode. The term
 
 **Hard reviews** offer only `Allow once` and `Deny` and require a fresh human decision. No YOLO level, active goal, agent automation, previous reusable approval, custom allow rule, or disabled optional guardrails can bypass a built-in hard review. An `always` reply to a hard review is rejected. `computer` and `browser` tool calls are the exception: they are never reviewed, including for hard review decisions (see Standard policy).
 
-The durable `always` reply, rendered as `Allow for this session`, is not a durable permission grant. It reuses approval only in the current Location-service/process lifetime for the exact root Session family, action, ordered matched rule IDs, ordered resources, and request metadata. Each action is freshly evaluated first; a deny, a changed match, or a non-review result cannot reuse it. `once` is never reusable, and descendants share the root-family key.
+The `always` reply, rendered as `Allow for this session`, approves the reviewed request's outside directories for the whole root Session family, including child Sessions: a directory target itself, otherwise its parent, including descendants. The approval is stored as a private durable `session.guardrail.approved` event on the root Session, so it survives restarts and applies in every process using the same database; it is not a tool-permission grant. Each action is freshly evaluated first; a later ordinary outside-repository review passes only when every outside target lies under an approved directory, and a deny or hard review is never settled by it. An `always` reply to a review with no outside directories, such as a custom ask rule, approves only that request. `once` is never reusable.
 
 ### Runtime configuration
 
@@ -94,13 +94,14 @@ The durable `always` reply, rendered as `Allow for this session`, is not a durab
   "guardrails": {
     "enabled": true,
     "max_concurrent_shells": 8,
+    "shell_wait_seconds": 60,
     "max_concurrent_subagents": 8,
     "max_pending_reviews": 16
   }
 }
 ```
 
-Defaults are 8 running shells, 8 running subagents, and 16 pending reviews per root Session family. Reservations release after success, failure, cancellation, or interruption.
+Defaults are 8 running shells, 8 running subagents, and 16 pending reviews per root Session family. Reservations release after success, failure, cancellation, or interruption. A shell admitted while the family's shells are all running, including background shells, waits for a slot; released slots go to waiting shells in arrival order. Interrupting a waiting shell removes it from the queue without taking a slot. After `shell_wait_seconds` (default 60) the shell fails with `Shell limit reached: <running>/<limit> shells running in this session family (<tool call IDs>); waited <n>s. Wait for or stop a running shell, or raise guardrails.max_concurrent_shells.`, and the tool failure carries `reason: "capacity-exceeded"`. Subagents and reviews over their caps fail at once with the same form of message naming their setting.
 
 `guardrails.enabled` configures optional guardrail-service behavior. Agent permissions and shell sandbox configuration remain independent. Standard catastrophic denies and built-in hard reviews remain enforced when optional guardrails are disabled.
 
@@ -108,11 +109,12 @@ Defaults are 8 running shells, 8 running subagents, and 16 pending reviews per r
 
 The code-owned standard profile:
 
-- hard-denies recognized catastrophic host-destruction commands before process creation, including recursive deletion of a filesystem root or the home directory;
-- requires hard human review for recognized recursive deletion of a complete current project, its ancestors, or a direct child of the home directory, unoverrideable by custom allow rules, while retaining stricter root/home catastrophic denials;
+- hard-denies recognized catastrophic host-destruction commands before process creation, including recursive deletion of a filesystem root, the configured home, any exact `/Users/<name>` or `/home/<name>`, or system directories under `/System`, `/Library`, `/usr`, `/etc`, `/bin`, `/sbin`, `/opt`, `/Applications`, or `/var`;
+- excludes targets at or under `/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `/var/folders`, and the process `TMPDIR` before every standard deletion rule; mixed commands evaluate only non-temporary targets;
+- requires hard human review, unoverrideable by custom allow rules, for destructive actions: recognized recursive deletion of a complete current project, its ancestors, or a direct home child; destructive Git (`git reset --hard`, `git clean -f`, `git checkout -- .`, `git restore --worktree`, `git branch -D`); force push; and destructive database statements;
 - never reviews `computer` and `browser` tool calls: their guardrail evaluations (desktop `computer`, iTerm text as `shell`, Finder moves as `file_mutation`, and Chrome `browser_owned_open`, `browser_mutation`, and `browser_profile_mutation`) admit ordinary and hard review decisions without a request, while catastrophic standard denies and custom `deny` rules still block them; their `computer` permission and Chrome site and control permissions still apply;
-- requires an ordinary human review for recognized recursive deletion of multiple narrow targets;
-- requires a human review for recognized destructive Git operations, bulk deletion, publishing and deployment, destructive database operations, access-control changes, likely secret transmission, and other high-impact mutation patterns;
+- requires ordinary review, which effective YOLO 1-3 auto-approves, only for work outside the repository: edits, writes, and patches outside it, and shell commands whose working directory, `cd` target, operand, or redirection resolves outside it; every checkout of this repository (the main checkout and every linked worktree sharing its Git common directory) and temporary roots count as inside, and recognized read-only shell commands and read tools are exempt. Paths under YCoding's global config, data, cache, state, temporary, bin, log, and repos directories, including descendants, are also inside. A path whose effective `external_directory` permission is `allow` for the calling Session is inside too, using the same directory-glob resource and `~` expansion as other path permissions from global and project `permissions` and from the agent; `ask` and `deny` do not exempt it. A shell command that also names a non-exempt outside path stays reviewed. Hard reviews and catastrophic denies are not exempted by these paths or by an `external_directory` allow;
+- has no standard rule for package publication, production deployment, security-policy changes, or MCP execution; tool permissions still govern them;
 - fails closed with a review for mutation actions when an enabled custom guardrail file is malformed;
 - evaluates shell, direct Session shell, edit, write, patch, subagent launch, mutation-capable MCP tools, and project-artifact mutation at their side-effect boundary.
 
@@ -283,7 +285,7 @@ GET  /api/session/:sessionID/guardrail/request
 POST /api/session/:sessionID/guardrail/request/:requestID/reply
 ```
 
-The reply body uses the public union `once | always | reject`; `always` is transient.
+The reply body uses the public union `once | always | reject`; `always` records the reviewed request's outside directories for the root Session family.
 
 Provider usage:
 

@@ -15,6 +15,7 @@ export type ModelRefView = {
   readonly id: string
   readonly providerID: string
   readonly variant?: string
+  readonly profile?: string
 }
 
 export function readModelRef(value: unknown): ModelRefView | undefined {
@@ -23,14 +24,16 @@ export function readModelRef(value: unknown): ModelRefView | undefined {
   const id = stringField(record.id)
   const providerID = stringField(record.providerID)
   if (id === undefined || providerID === undefined) return undefined
+  if ("profile" in record && (typeof record.profile !== "string" || record.profile.length === 0)) return undefined
   const variant = stringField(record.variant)
-  return { id, providerID, ...(variant === undefined ? {} : { variant }) }
+  const profile = typeof record.profile === "string" && record.profile.length > 0 ? record.profile : undefined
+  return { id, providerID, ...(variant === undefined ? {} : { variant }), ...(profile === undefined ? {} : { profile }) }
 }
 
 /** Display form of a model reference: `provider/model` plus an optional `#variant`. */
 export function modelLabel(model: ModelRefView | undefined): string | undefined {
   if (model === undefined) return undefined
-  return `${model.providerID}/${model.id}${model.variant === undefined ? "" : `#${model.variant}`}`
+  return `${model.providerID}/${model.id}${model.variant === undefined ? "" : `#${model.variant}`}${model.profile === undefined ? "" : ` · profile ${model.profile}`}`
 }
 
 type GenerationSpeedSampleView = {
@@ -87,7 +90,7 @@ function readAssistantContext(value: unknown): ContextWindowView | undefined {
 
 const sameModel = (left: ModelRefView | undefined, right: ModelRefView | undefined) =>
   left !== undefined && right !== undefined && left.providerID === right.providerID && left.id === right.id &&
-  left.variant === right.variant
+  left.variant === right.variant && left.profile === right.profile
 
 export function generationSpeedDisplay(view: SessionView | undefined, selected: ModelRefView | undefined) {
   const history = view?.generationSpeed
@@ -306,6 +309,7 @@ export type SessionAutonomyView = {
 }
 
 export type SessionView = {
+  readonly prediction?: { readonly sessionID: string; readonly sourceMessageID: string; readonly text: string }
   readonly id: string
   readonly title?: string
   readonly agent?: string
@@ -378,7 +382,6 @@ const ignoredEventTypes: readonly string[] = [
   "session.work.completed",
   "session.file-change.recorded",
   "guardrail.decided",
-  "session.instructions.updated",
   "session.task.updated",
   "session.project-artifacts-ended",
   "session.moved",
@@ -471,6 +474,7 @@ export function transcriptPartVisible(part: AssistantPart): boolean {
 
 export function transcriptMessageVisible(message: RemoteMessageView): boolean {
   if ((message.kind === "system" || message.kind === "synthetic") && (message.source === "session-state" || message.source === "team-view")) return false
+  if (isCheckpointSummary(message)) return false
   if (message.kind === "synthetic") return Boolean(message.description?.trim())
   if (message.kind === "compaction") return message.status === "running" || message.status === "completed" || message.status === "failed" && (message.failureCode === "cancelled" || message.failureCode === "superseded" || message.jobID === undefined && message.failureCode === "aborted")
   if (message.kind === "assistant") return message.parts.some(transcriptPartVisible) || message.completed !== undefined || message.error !== undefined || message.retry !== undefined
@@ -795,10 +799,19 @@ export function readAutonomy(payload: unknown): SessionAutonomyView | undefined 
 export function applySessionEvent(view: SessionView, payload: unknown, now: number): SessionView {
   const event = readEvent(payload)
   if (!event) return bump(view)
+  if (["session.input.admitted", "session.execution.started", "session.step.started", "session.moved", "session.deleted", "session.archived", "session.agent.selected", "session.model.selected"].includes(event.type) && view.prediction)
+    view = { ...view, prediction: undefined }
   if (ignoredEventTypes.includes(event.type)) return view
   const data = event.data
   const activeAt = event.created === undefined ? view.activeAt : Math.max(view.activeAt ?? event.created, event.created)
   switch (event.type) {
+    case "session.prediction.updated": {
+      const sessionID = stringField(data.sessionID)
+      const sourceMessageID = stringField(data.sourceMessageID)
+      const text = stringField(data.text)
+      if (sessionID !== view.id || sourceMessageID === undefined || text === undefined || text.length > 400 || /[\r\n\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(text)) return view
+      return { ...view, prediction: { sessionID, sourceMessageID, text } }
+    }
     case "session.created": {
       const created = readModelRef(data.model)
       return {
@@ -955,6 +968,16 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...(stringField(data.source) ? { source: stringField(data.source) } : {}),
         created: now,
       })
+    case "session.instructions.updated": {
+      const keys = Object.keys(recordField(data.delta) ?? {})
+      if (keys.length === 0 || recordField(event.metadata?.instructions)?.initial === true) return view
+      return pushMessage(view, {
+        kind: "system",
+        id: (event.id ?? `instructions_${view.messages.length}`).replace(/^evt_/, "msg_"),
+        text: `Instructions updated: ${keys.join(", ")}`,
+        created: event.created ?? now,
+      })
+    }
     case "session.compaction.admitted":
       return withCompaction(view, data, "pending", event.created ?? now)
     case "session.compaction.started":
@@ -1196,12 +1219,12 @@ function bump(view: SessionView): SessionView {
 
 function readEvent(
   payload: unknown,
-): { readonly type: string; readonly id?: string; readonly created?: number; readonly data: Record<string, unknown> } | undefined {
+): { readonly type: string; readonly id?: string; readonly created?: number; readonly metadata?: Record<string, unknown>; readonly data: Record<string, unknown> } | undefined {
   if (!isRecord(payload)) return undefined
   const type = stringField(payload.type)
   if (type === undefined) return undefined
   if (!isRecord(payload.data)) return undefined
-  return { type, id: stringField(payload.id), created: numberField(payload.created), data: payload.data }
+  return { type, id: stringField(payload.id), created: numberField(payload.created), metadata: recordField(payload.metadata), data: payload.data }
 }
 
 function applyAdmitted(view: SessionView, data: Record<string, unknown>, now: number): SessionView {
@@ -1471,7 +1494,11 @@ export function visibleTranscript(messages: readonly RemoteMessageView[]): reado
 }
 
 export function hasCompactionCheckpoint(messages: readonly RemoteMessageView[]): boolean {
-  return messages.some((message) => message.kind === "compaction" && message.status === "completed" && !!message.boundaryMessageID)
+  return messages.some((message) => message.kind === "compaction" && message.status === "completed" && !!message.boundaryMessageID || isCheckpointSummary(message))
+}
+
+function isCheckpointSummary(message: RemoteMessageView) {
+  return message.kind === "synthetic" && message.metadata?.compactionCheckpoint !== undefined
 }
 
 function pushMessage(view: SessionView, message: RemoteMessageView): SessionView {

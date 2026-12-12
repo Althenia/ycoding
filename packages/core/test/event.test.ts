@@ -93,14 +93,193 @@ const durableData = (sessionID: Session.ID, text: string) => ({ sessionID, title
 
 /** Followed log read without markers: the old `durable` stream shape. */
 const tail = (events: EventRuntime.Interface, input: { aggregateID: string; after?: number }) =>
-  events.log({ ...input, follow: true }).pipe(Stream.filter((item): item is EventRuntime.Payload => !EventRuntime.isSynced(item)))
+  events
+    .log({ ...input, follow: true })
+    .pipe(Stream.filter((item): item is EventRuntime.Payload => !EventRuntime.isSynced(item)))
 
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Database.node, EventRuntime.node, Location.node]), [[Location.node, locationLayer]]),
+  AppNodeBuilder.build(LayerNode.group([Database.node, EventRuntime.node, Location.node]), [
+    [Location.node, locationLayer],
+  ]),
 )
 const itWithoutLocation = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node, EventRuntime.node])))
+const queueSnapshots: ReadonlyArray<number>[] = []
+const itObserved = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Database.node, EventRuntime.node, Location.node]), [
+    [Location.node, locationLayer],
+    [EventRuntime.node, EventRuntime.layerWith({ onLiveQueueChange: (queued) => queueSnapshots.push(queued) })],
+  ]),
+)
 
 describe("EventRuntime", () => {
+  for (const subscription of ["typed", "multiple", "all"] as const) {
+    itObserved.live(
+      `does not retain other Locations${subscription === "multiple" ? " or unrelated types" : ""} behind a blocked ${subscription} subscriber`,
+      () =>
+        Effect.gen(function* () {
+          queueSnapshots.length = 0
+          const events = yield* EventRuntime.Service
+          const entered = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const received: string[] = []
+          const consumer = yield* (
+            subscription === "all"
+              ? events.subscribe()
+              : subscription === "typed"
+                ? events.subscribe(Message)
+                : events.subscribe([Message, CountMessage])
+          ).pipe(
+            Stream.take(2),
+            Stream.runForEach((event) =>
+              Effect.gen(function* () {
+                if (event.type !== Message.type) return
+                const data = Schema.decodeUnknownSync(Message.data)(event.data)
+                received.push(data.text)
+                if (data.text !== "first") return
+                yield* Deferred.succeed(entered, undefined)
+                yield* Deferred.await(release)
+              }),
+            ),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          yield* events.publish(Message, { text: "first" })
+          yield* Deferred.await(entered)
+          for (let index = 0; index < 16; index++) {
+            yield* events.publish(
+              Message,
+              { text: `other ${index}` },
+              {
+                location: Location.Ref.make({ directory: AbsolutePath.make("elsewhere") }),
+              },
+            )
+            if (subscription === "multiple") yield* events.publish(GlobalMessage, { text: `unrelated ${index}` })
+          }
+          expect(queueSnapshots.at(-1)).toEqual([0])
+          yield* events.publish(Message, { text: "second" })
+          expect(queueSnapshots.at(-1)).toEqual([1])
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(consumer)
+          expect(received).toEqual(["first", "second"])
+          expect(queueSnapshots.at(-1)).toEqual([])
+        }),
+    )
+  }
+
+  itObserved.live("releases matching queued payloads when a blocked subscriber is interrupted", () =>
+    Effect.gen(function* () {
+      queueSnapshots.length = 0
+      const events = yield* EventRuntime.Service
+      const entered = yield* Deferred.make<void>()
+      const consumer = yield* events.subscribe([Message, CountMessage]).pipe(
+        Stream.runForEach(() => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* events.publish(Message, { text: "blocked" })
+      yield* Deferred.await(entered)
+      yield* events.publish(Message, { text: "queued" })
+      expect(queueSnapshots.at(-1)).toEqual([1])
+      yield* Fiber.interrupt(consumer)
+      expect(queueSnapshots.at(-1)).toEqual([])
+      const next = yield* events
+        .subscribe(Message)
+        .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
+      yield* events.publish(Message, { text: "new subscription" })
+      expect((yield* Fiber.join(next)).map((event) => event.data.text)).toEqual(["new subscription"])
+      expect(queueSnapshots.at(-1)).toEqual([])
+    }),
+  )
+
+  itObserved.live("delivers every matching live and durable event in order after a subscriber stalls", () =>
+    Effect.gen(function* () {
+      queueSnapshots.length = 0
+      const events = yield* EventRuntime.Service
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const sessionID = Session.ID.create()
+      const received: string[] = []
+      const expected = ["count:0"]
+      const consumer = yield* events.subscribe([CountMessage, DurableMessage]).pipe(
+        Stream.take(129),
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            received.push(event.type === CountMessage.type ? `count:${event.data.count}` : event.data.title)
+            if (received.length !== 1) return
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* events.publish(CountMessage, { count: 0 })
+      yield* Deferred.await(entered)
+      for (let index = 1; index <= 128; index++) {
+        expected.push(index % 2 === 0 ? `count:${index}` : `durable:${index}`)
+        if (index % 2 === 0) {
+          yield* events.publish(CountMessage, { count: index })
+          continue
+        }
+        yield* events.publish(DurableMessage, durableData(sessionID, `durable:${index}`))
+      }
+      expect(queueSnapshots.at(-1)).toEqual([128])
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(consumer)
+      expect(received).toEqual(expected)
+      expect(queueSnapshots.at(-1)).toEqual([])
+      const durable = yield* events.log({ aggregateID: sessionID }).pipe(Stream.runCollect)
+      expect(
+        durable.flatMap((event) =>
+          EventRuntime.isSynced(event) ? [] : [Schema.decodeUnknownSync(DurableMessage.data)(event.data).title],
+        ),
+      ).toEqual(expected.filter((value) => value.startsWith("durable:")))
+    }),
+  )
+
+  it.effect("publishes a durable batch with consecutive sequences and rolls back without notifications", () =>
+    Effect.gen(function* () {
+      const events = yield* EventRuntime.Service
+      const db = (yield* Database.Service).db
+      const observed: EventRuntime.Payload[] = []
+      yield* events.listen((event) =>
+        Effect.sync(() => {
+          observed.push(event)
+        }),
+      )
+      const sessionID = Session.ID.create()
+      const committed = yield* events.publishBatch([
+        { definition: DurableMessage, data: durableData(sessionID, "first") },
+        { definition: DurableMessage, data: durableData(sessionID, "second") },
+      ])
+      expect(committed.map((event) => Number(event.durable?.seq))).toEqual([0, 1])
+      expect(observed.map((event) => event.data)).toEqual([
+        durableData(sessionID, "first"),
+        durableData(sessionID, "second"),
+      ])
+      const before = yield* db.select().from(EventTable).all()
+      const failed = yield* events
+        .publishBatch([
+          { definition: DurableMessage, data: durableData(sessionID, "rolled back") },
+          {
+            definition: DurableMessage,
+            data: durableData(sessionID, "fails"),
+            options: { commit: () => Effect.die(new Error("batch failed")) },
+          },
+        ])
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(failed)).toBe(true)
+      expect(yield* db.select().from(EventTable).all()).toEqual(before)
+      expect(observed).toHaveLength(2)
+      expect(Number((yield* events.sequences([sessionID])).get(sessionID))).toBe(1)
+      expect(
+        yield* events.publishBatch(
+          [{ definition: DurableMessage, data: durableData(sessionID, "condition refused") }],
+          { when: Effect.succeed(false) },
+        ),
+      ).toEqual([])
+      expect(yield* db.select().from(EventTable).all()).toEqual(before)
+      expect(observed).toHaveLength(2)
+    }),
+  )
+
   it.effect("subscribes to multiple event definitions with a discriminated payload union", () =>
     Effect.gen(function* () {
       const events = yield* EventRuntime.Service
@@ -1231,7 +1410,9 @@ describe("EventRuntime", () => {
 
   it.effect("log replays across configured read pages", () =>
     Effect.gen(function* () {
-      const eventLayer = EventRuntime.layerWith({ logReadPageSize: 2 }).pipe(Layer.provide(LayerNode.compile(Database.node)))
+      const eventLayer = EventRuntime.layerWith({ logReadPageSize: 2 }).pipe(
+        Layer.provide(LayerNode.compile(Database.node)),
+      )
 
       yield* Effect.gen(function* () {
         const events = yield* EventRuntime.Service

@@ -57,15 +57,21 @@ const projects = Layer.succeed(
   }),
 )
 const catalog = Layer.mock(Catalog.Service, {
-  provider: { get: () => Effect.succeed(undefined), all: () => Effect.succeed([]), available: () => Effect.succeed([]) },
+  provider: {
+    get: () => Effect.succeed(undefined),
+    all: () => Effect.succeed([]),
+    available: () => Effect.succeed([]),
+  },
   model: {
+    defaultSelection: () => Effect.succeed(undefined),
+    forConnection: (model) => Effect.succeed(model),
     get: (providerID, modelID) => {
       const cost =
-        providerID === Provider.ID.make("openai") && modelID === CatalogModel.ID.make("provider-priced")
+        providerID === Provider.ID.make("openai") &&
+        (modelID === CatalogModel.ID.make("provider-priced") || modelID.startsWith("tier-priced"))
           ? 2
-          :
-              providerID === Provider.ID.openrouter &&
-                ["anthropic/fallback-priced", "openai/provider-priced"].includes(modelID)
+          : providerID === Provider.ID.openrouter &&
+              ["anthropic/fallback-priced", "openai/provider-priced"].includes(modelID)
             ? 20
             : undefined
       return Effect.succeed(
@@ -79,6 +85,16 @@ const catalog = Layer.mock(Catalog.Service, {
                   output: Money.USDPerMillionTokens.make(cost * 4),
                   cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
                 },
+                ...(modelID.startsWith("tier-priced")
+                  ? [
+                      {
+                        tier: { type: "context" as const, size: 2_000 },
+                        input: Money.USDPerMillionTokens.make(4),
+                        output: Money.USDPerMillionTokens.make(0),
+                        cache: { read: Money.USDPerMillionTokens.make(0), write: Money.USDPerMillionTokens.make(0) },
+                      },
+                    ]
+                  : []),
               ],
             },
       )
@@ -91,7 +107,15 @@ const catalog = Layer.mock(Catalog.Service, {
 })
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([Database.node, EventRuntime.node, SessionProjector.node, SessionStore.node, SessionProviderRequest.node, Catalog.node, Session.node]),
+    LayerNode.group([
+      Database.node,
+      EventRuntime.node,
+      SessionProjector.node,
+      SessionStore.node,
+      SessionProviderRequest.node,
+      Catalog.node,
+      Session.node,
+    ]),
     [
       [Project.node, projects],
       [SessionExecution.node, SessionExecution.noopLayer],
@@ -102,6 +126,247 @@ const it = testEffect(
 const location = Location.Ref.make({ directory: AbsolutePath.make(process.cwd()) })
 
 describe("Session.log", () => {
+  it.effect("returns encoded empty and helper-only usage reports with zero counters and absent unknown costs", () =>
+    Effect.gen(function* () {
+      const session = yield* Session.Service
+      const events = yield* EventRuntime.Service
+      const empty = yield* session.usageReportAll({ group: "model" })
+      expect(empty.rows).toEqual([])
+      expect(empty.total).toEqual({
+        logical: 0,
+        physical: 0,
+        helpers: 0,
+        continued: 0,
+        fallback: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+      expect(Schema.encodeSync(ProviderRequest.Report)(empty)).toBeDefined()
+      const created = yield* session.create({ location })
+      yield* events.publish(SessionEvent.ProviderRequestRecorded, {
+        id: ProviderRequest.ID.make("prq_helper_only"),
+        sessionID: created.id,
+        source: "title",
+        agent: Agent.defaultID,
+        model: CatalogModel.Ref.make({ providerID: Provider.ID.make("custom"), id: CatalogModel.ID.make("unpriced") }),
+        routeID: "test",
+        promptCacheKey: "key",
+        systemDigest: "system",
+        toolDigest: "tools",
+        request: 1,
+        attempts: 1,
+        invalidation: "first-request",
+        continuation: "full",
+        tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: DateTime.makeUnsafe(0),
+      })
+      const helper = yield* session.usageReportAll({ group: "model" })
+      expect(helper.total).toMatchObject({
+        logical: 1,
+        physical: 1,
+        helpers: 1,
+        continued: 0,
+        fallback: 0,
+        cacheReadReported: false,
+      })
+      expect(helper.rows[0]).toMatchObject({
+        logical: 1,
+        physical: 1,
+        helpers: 1,
+        continued: 0,
+        fallback: 0,
+        cacheReadReported: false,
+      })
+      expect(helper.total.cost).toBeUndefined()
+      expect(helper.rows[0]?.cost).toBeUndefined()
+      expect(Schema.encodeSync(ProviderRequest.Report)(helper)).toBeDefined()
+    }),
+  )
+  it.effect("preserves the first scoped model label when variant and profile share an encoded group key", () =>
+    Effect.gen(function* () {
+      const session = yield* Session.Service
+      const events = yield* EventRuntime.Service
+      const db = (yield* Database.Service).db
+      const variant = yield* session.create({ location })
+      const profile = yield* session.create({ location })
+      for (const [index, item] of [variant, profile].entries()) {
+        yield* events.publish(SessionEvent.ProviderRequestRecorded, {
+          id: ProviderRequest.ID.make(`prq_collision_${index}`),
+          sessionID: item.id,
+          source: "step",
+          agent: Agent.defaultID,
+          model: CatalogModel.Ref.make({
+            providerID: Provider.ID.make("openai"),
+            id: CatalogModel.ID.make("model"),
+            ...(index === 0 ? { variant: CatalogModel.VariantID.make("high") } : { profile: "high" }),
+          }),
+          routeID: "test",
+          promptCacheKey: "key",
+          systemDigest: "system",
+          toolDigest: "tools",
+          request: 1,
+          attempts: 1,
+          invalidation: "first-request",
+          continuation: "full",
+          cost: Money.USD.make(0),
+          tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          timing: { firstOutputMs: index === 0 ? 10 : 20 },
+          time: DateTime.makeUnsafe(0),
+        })
+        yield* db
+          .update(SessionTable)
+          .set({ time_updated: index === 0 ? 20 : 10 })
+          .where(eq(SessionTable.id, item.id))
+          .run()
+          .pipe(Effect.orDie)
+      }
+      const report = yield* session.usageReportAll({ group: "model" })
+      expect(report.rows).toMatchObject([
+        {
+          key: "openai/model/high",
+          label: "openai/model · high",
+          logical: 2,
+          speed: { samples: 2, firstOutputP50Ms: 10, firstOutputP95Ms: 20 },
+        },
+      ])
+      expect(report.rowCount).toBe(1)
+    }),
+  )
+  it.effect("keeps breadth-first family latest-request tie order and child-only scope", () =>
+    Effect.gen(function* () {
+      const session = yield* Session.Service
+      const events = yield* EventRuntime.Service
+      const db = (yield* Database.Service).db
+      const root = yield* session.create({ id: Session.ID.make("ses_order_root"), location })
+      const first = yield* session.create({ id: Session.ID.make("ses_order_a"), parentID: root.id })
+      const second = yield* session.create({ id: Session.ID.make("ses_order_b"), parentID: root.id })
+      const firstChild = yield* session.create({ id: Session.ID.make("ses_order_a_child"), parentID: first.id })
+      const secondChild = yield* session.create({ id: Session.ID.make("ses_order_b_child"), parentID: second.id })
+      for (const item of [root, first, second, firstChild, secondChild]) {
+        yield* events.publish(SessionEvent.ProviderRequestRecorded, {
+          id: ProviderRequest.ID.make(`prq_${item.id}`),
+          sessionID: item.id,
+          source: "step",
+          agent: Agent.defaultID,
+          model: CatalogModel.Ref.make({ providerID: Provider.ID.make("openai"), id: CatalogModel.ID.make("model") }),
+          routeID: "test",
+          promptCacheKey: item.id.replace("ses_order_", ""),
+          systemDigest: "system",
+          toolDigest: "tools",
+          request: 1,
+          attempts: 1,
+          invalidation: "first-request",
+          continuation: "full",
+          cost: Money.USD.make(0),
+          tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: DateTime.makeUnsafe(0),
+        })
+        yield* db
+          .update(SessionTable)
+          .set({ time_updated: 10 })
+          .where(eq(SessionTable.id, item.id))
+          .run()
+          .pipe(Effect.orDie)
+      }
+      const rootUsage = yield* session.usage(root.id)
+      expect(rootUsage.logical).toBe(5)
+      expect(rootUsage.latestNamespace).toBe("a_child")
+      const childUsage = yield* session.usage(first.id)
+      expect(childUsage.logical).toBe(1)
+      expect(childUsage.latestNamespace).toBe("a")
+    }),
+  )
+  it.effect("prices bounded historical pages per token tier and safely orders corrected groups", () =>
+    Effect.gen(function* () {
+      const session = yield* Session.Service
+      const events = yield* EventRuntime.Service
+      const created = yield* session.create({ location })
+      for (let index = 0; index < 201; index += 1)
+        yield* events.publish(SessionEvent.ProviderRequestRecorded, {
+          id: ProviderRequest.ID.make(`prq_tier_${index}`),
+          sessionID: created.id,
+          source: "step",
+          agent: Agent.defaultID,
+          model: CatalogModel.Ref.make({
+            providerID: Provider.ID.make("openai"),
+            id: CatalogModel.ID.make("tier-priced'quoted"),
+          }),
+          routeID: "test",
+          promptCacheKey: "key",
+          systemDigest: "system",
+          toolDigest: "tools",
+          request: index + 1,
+          attempts: 1,
+          invalidation: "first-request",
+          continuation: "full",
+          tokens: { input: index % 2 === 0 ? 1_000 : 3_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: DateTime.makeUnsafe(index),
+        })
+      const report = yield* session.usageReportAll({ group: "model", sort: "cost", order: "desc", limit: 1 })
+      expect(report.rows).toHaveLength(1)
+      expect(report.rows[0]?.key).toBe("openai/tier-priced'quoted")
+      expect(report.rows[0]?.logical).toBe(201)
+      expect(report.rows[0]?.cost).toBeCloseTo(1.402, 12)
+      expect(report.total.cost).toBeCloseTo(1.402, 12)
+      expect(report.rows[0]?.costProvenance).toBe("current_catalog")
+      expect((yield* session.usageAll()).cost).toBeCloseTo(1.402, 12)
+    }),
+  )
+  it.effect("reports speed from field-specific populations in both Session and global reports", () =>
+    Effect.gen(function* () {
+      const session = yield* Session.Service
+      const events = yield* EventRuntime.Service
+      const created = yield* session.create({ location })
+      const timings = [
+        { firstOutputMs: 10, totalMs: 100, generatedTokens: 20, generationDurationNs: 1_000_000_000 },
+        {
+          firstOutputMs: 20,
+          totalMs: 300,
+          generatedTokens: 30,
+          observedGenerationDurationNs: 2_000_000_000,
+          generationDurationNs: 9_000_000_000,
+        },
+        { firstOutputMs: 100 },
+        { totalMs: 200, generatedTokens: 999 },
+        undefined,
+        { generatedTokens: 2_355, observedGenerationDurationNs: 71_223_792 },
+      ]
+      for (const [index, timing] of timings.entries())
+        yield* events.publish(SessionEvent.ProviderRequestRecorded, {
+          id: ProviderRequest.ID.make(`prq_report_speed_${index}`),
+          sessionID: created.id,
+          source: "step",
+          agent: Agent.ID.make("build"),
+          model: CatalogModel.Ref.make({ providerID: Provider.ID.make("custom"), id: CatalogModel.ID.make("speed") }),
+          routeID: "test",
+          promptCacheKey: "cache",
+          systemDigest: "system",
+          toolDigest: "tool",
+          request: index + 1,
+          attempts: 1,
+          invalidation: "first-request",
+          continuation: "full",
+          tokens: { input: 0, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+          ...(timing === undefined ? {} : { timing }),
+          time: DateTime.makeUnsafe(0),
+        })
+      const local = yield* session.usageReport({ sessionID: created.id, group: "model" })
+      const global = yield* session.usageReportAll({ group: "model" })
+      expect(local.rows[0]?.speed).toEqual({
+        firstOutputP50Ms: 20,
+        firstOutputP95Ms: 100,
+        totalP50Ms: 200,
+        totalP95Ms: 300,
+        outputTokensPerSecond: 5,
+        samples: 3,
+      })
+      expect(global.rows).toEqual(local.rows)
+      expect(SessionProviderRequest.reportSpeed([])).toBeUndefined()
+      const ledger = yield* SessionProviderRequest.Service
+      const absent = (yield* ledger.list(created.id)).slice(3)
+      expect(SessionProviderRequest.reportSpeed(absent)).toEqual({ totalP50Ms: 200, totalP95Ms: 200, samples: 0 })
+      expect(SessionProviderRequest.reportSpeed(absent.slice(1))).toBeUndefined()
+    }),
+  )
   it.effect("reads durable provider usage through the Session service", () =>
     Effect.gen(function* () {
       const session = yield* Session.Service
@@ -147,7 +412,12 @@ describe("Session.log", () => {
       const root = yield* session.create({ location })
       const child = yield* session.create({ parentID: root.id })
       const grandchild = yield* session.create({ parentID: child.id })
-      const record = Effect.fnUntraced(function* (sessionID: Session.ID, id: string, providerID: string, model: string) {
+      const record = Effect.fnUntraced(function* (
+        sessionID: Session.ID,
+        id: string,
+        providerID: string,
+        model: string,
+      ) {
         yield* events.publish(SessionEvent.ProviderRequestRecorded, {
           id: ProviderRequest.ID.make(`prq_${id}`),
           sessionID,
@@ -201,11 +471,24 @@ describe("Session.log", () => {
       const events = yield* EventRuntime.Service
       const created = yield* session.create({ location })
       yield* events.publish(SessionEvent.ProviderRequestRecorded, {
-        id: ProviderRequest.ID.make("prq_decision_unpriced"), sessionID: created.id, source: "decision",
-        agent: Agent.ID.make("build"), model: CatalogModel.Ref.make({ providerID: Provider.ID.make("openai"), id: CatalogModel.ID.make("provider-priced") }),
-        routeID: "openai-decisions", promptCacheKey: "decision", systemDigest: "system", toolDigest: "tools",
-        request: 1, attempts: 1, invalidation: "cache-disabled", continuation: "full",
-        tokens: { input: 1000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } }, time: yield* DateTime.now,
+        id: ProviderRequest.ID.make("prq_decision_unpriced"),
+        sessionID: created.id,
+        source: "decision",
+        agent: Agent.ID.make("build"),
+        model: CatalogModel.Ref.make({
+          providerID: Provider.ID.make("openai"),
+          id: CatalogModel.ID.make("provider-priced"),
+        }),
+        routeID: "openai-chat",
+        promptCacheKey: "decision",
+        systemDigest: "system",
+        toolDigest: "tools",
+        request: 1,
+        attempts: 1,
+        invalidation: "cache-disabled",
+        continuation: "full",
+        tokens: { input: 1000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: yield* DateTime.now,
       })
       const usage = yield* session.usage(created.id)
       expect(usage.logical).toBe(1)
@@ -350,10 +633,14 @@ describe("Session.log", () => {
       expect(byModel.rows.find((row) => row.label.includes("missing"))).not.toHaveProperty("cost")
       for (const sort of ["steps", "input", "output", "reasoning", "cacheRead", "cacheWrite"] as const) {
         expect(
-          (yield* session.usageReport({ sessionID: root.id, group: "agent", sort, order: "asc" })).rows.map((row) => row.key),
+          (yield* session.usageReport({ sessionID: root.id, group: "agent", sort, order: "asc" })).rows.map(
+            (row) => row.key,
+          ),
         ).toEqual(["review", "build"])
         expect(
-          (yield* session.usageReport({ sessionID: root.id, group: "agent", sort, order: "desc" })).rows.map((row) => row.key),
+          (yield* session.usageReport({ sessionID: root.id, group: "agent", sort, order: "desc" })).rows.map(
+            (row) => row.key,
+          ),
         ).toEqual(["build", "review"])
       }
       expect(
@@ -428,10 +715,16 @@ describe("Session.log", () => {
       )
 
       expect(yield* session.usageReport({ sessionID: created.id, group: "day" })).toMatchObject({
-        rows: [{ key: "2026-01-31", logical: 1 }, { key: "2026-02-01", logical: 3 }],
+        rows: [
+          { key: "2026-01-31", logical: 1 },
+          { key: "2026-02-01", logical: 3 },
+        ],
       })
       expect(yield* session.usageReport({ sessionID: created.id, group: "month" })).toMatchObject({
-        rows: [{ key: "2026-01", logical: 1 }, { key: "2026-02", logical: 3 }],
+        rows: [
+          { key: "2026-01", logical: 1 },
+          { key: "2026-02", logical: 3 },
+        ],
       })
       const page = yield* session.usageReport({ sessionID: created.id, group: "hour", offset: 1, limit: 1 })
       expect(page).toMatchObject({
@@ -442,13 +735,13 @@ describe("Session.log", () => {
       })
       expect(page.total).not.toHaveProperty("cost")
       expect(
-        (yield* session.usageReport({
+        yield* session.usageReport({
           sessionID: created.id,
           group: "hour",
           sort: "tokens",
           order: "desc",
           limit: 2,
-        })),
+        }),
       ).toMatchObject({
         rowCount: 3,
         nextOffset: 2,
@@ -464,12 +757,14 @@ describe("Session.log", () => {
           limit: 2,
         })).rows.map((row) => row.key),
       ).toEqual(["2026-01-31T23:00:00.000Z", "2026-02-01T01:00:00.000Z"])
-      expect(yield* session.usageReport({
-        sessionID: created.id,
-        group: "hour",
-        from: Date.UTC(2026, 1, 1),
-        to: Date.UTC(2026, 1, 1, 1),
-      })).toMatchObject({
+      expect(
+        yield* session.usageReport({
+          sessionID: created.id,
+          group: "hour",
+          from: Date.UTC(2026, 1, 1),
+          to: Date.UTC(2026, 1, 1, 1),
+        }),
+      ).toMatchObject({
         rowCount: 1,
         rows: [{ key: "2026-02-01T00:00:00.000Z", logical: 2 }],
         total: { logical: 2 },
@@ -547,7 +842,9 @@ describe("Session.log", () => {
       yield* session.archive(child.id)
 
       const requests = yield* SessionProviderRequest.Service
-      expect((yield* requests.listAll({ from: times[1], to: times[2] })).map((record) => record.id)).toEqual([ProviderRequest.ID.make("prq_global_child")])
+      expect((yield* requests.listAll({ from: times[1], to: times[2] })).map((record) => record.id)).toEqual([
+        ProviderRequest.ID.make("prq_global_child"),
+      ])
 
       expect(yield* session.usageAll()).toMatchObject({ logical: 3, physical: 3 })
       expect(yield* session.usageReportAll({ group: "project" })).toMatchObject({
@@ -558,19 +855,23 @@ describe("Session.log", () => {
         ],
         total: { logical: 3 },
       })
-      expect(yield* session.usageReportAll({ group: "session", sort: "tokens", order: "desc", limit: 2 })).toMatchObject({
+      expect(
+        yield* session.usageReportAll({ group: "session", sort: "tokens", order: "desc", limit: 2 }),
+      ).toMatchObject({
         rowCount: 3,
         nextOffset: 2,
         rows: [{ key: child.id }, { key: secondRoot.id }],
         total: { logical: 3, tokens: { input: 60 } },
       })
-      expect(yield* session.usageReportAll({
-        group: "day",
-        from: times[1],
-        to: times[2] + 1,
-        offset: 1,
-        limit: 1,
-      })).toMatchObject({
+      expect(
+        yield* session.usageReportAll({
+          group: "day",
+          from: times[1],
+          to: times[2] + 1,
+          offset: 1,
+          limit: 1,
+        }),
+      ).toMatchObject({
         rowCount: 2,
         rows: [{ key: "2026-03-03" }],
         total: { logical: 2, tokens: { input: 50 } },
@@ -584,41 +885,75 @@ describe("Session.log", () => {
       const events = yield* EventRuntime.Service
       const created = yield* session.create({ location })
       const times = [
-        Date.UTC(2026, 2, 8, 4, 30), Date.UTC(2026, 2, 8, 5, 30),
-        Date.UTC(2026, 2, 9, 3, 30), Date.UTC(2026, 2, 9, 4, 30),
-        Date.UTC(2027, 2, 8, 18, 14), Date.UTC(2027, 2, 8, 18, 15),
-        Date.UTC(2027, 3, 30, 18, 14), Date.UTC(2027, 3, 30, 18, 15),
-        Date.UTC(2026, 9, 25, 0, 30), Date.UTC(2026, 9, 25, 1, 30),
+        Date.UTC(2026, 2, 8, 4, 30),
+        Date.UTC(2026, 2, 8, 5, 30),
+        Date.UTC(2026, 2, 9, 3, 30),
+        Date.UTC(2026, 2, 9, 4, 30),
+        Date.UTC(2027, 2, 8, 18, 14),
+        Date.UTC(2027, 2, 8, 18, 15),
+        Date.UTC(2027, 3, 30, 18, 14),
+        Date.UTC(2027, 3, 30, 18, 15),
+        Date.UTC(2026, 9, 25, 0, 30),
+        Date.UTC(2026, 9, 25, 1, 30),
       ]
-      yield* Effect.forEach(times, (time, index) => events.publish(SessionEvent.ProviderRequestRecorded, {
-        id: ProviderRequest.ID.make(`prq_zoned_${index}`),
-        sessionID: created.id,
-        source: "step",
-        agent: Agent.ID.make("build"),
-        model: CatalogModel.Ref.make({ providerID: Provider.ID.make("openai"), id: CatalogModel.ID.make("provider-priced") }),
-        routeID: "test-route",
-        promptCacheKey: "test-cache",
-        systemDigest: "test-system",
-        toolDigest: "test-tools",
-        request: index + 1,
-        attempts: 1,
-        invalidation: "first-request",
-        continuation: "full",
-        tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-        time: DateTime.makeUnsafe(time),
-      }))
+      yield* Effect.forEach(times, (time, index) =>
+        events.publish(SessionEvent.ProviderRequestRecorded, {
+          id: ProviderRequest.ID.make(`prq_zoned_${index}`),
+          sessionID: created.id,
+          source: "step",
+          agent: Agent.ID.make("build"),
+          model: CatalogModel.Ref.make({
+            providerID: Provider.ID.make("openai"),
+            id: CatalogModel.ID.make("provider-priced"),
+          }),
+          routeID: "test-route",
+          promptCacheKey: "test-cache",
+          systemDigest: "test-system",
+          toolDigest: "test-tools",
+          request: index + 1,
+          attempts: 1,
+          invalidation: "first-request",
+          continuation: "full",
+          tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: DateTime.makeUnsafe(time),
+        }),
+      )
 
       const spring = { group: "day" as const, from: Date.UTC(2026, 2, 8, 5), to: Date.UTC(2026, 2, 9, 4) }
       expect(yield* session.usageAll()).toEqual(yield* session.usage(created.id))
-      expect(yield* session.usageReportAll(spring)).toEqual(yield* session.usageReport({ sessionID: created.id, ...spring }))
+      expect(yield* session.usageReportAll(spring)).toEqual(
+        yield* session.usageReport({ sessionID: created.id, ...spring }),
+      )
       const berlin = { group: "hour" as const, timeZone: "Europe/Berlin", from: times[8], to: times[9]! + 1 }
-      expect(yield* session.usageReportAll(berlin)).toEqual(yield* session.usageReport({ sessionID: created.id, ...berlin }))
-      expect((yield* session.usageReportAll({ ...spring, timeZone: "America/New_York" })).rows.map((row) => [row.key, row.logical])).toEqual([["2026-03-08", 2]])
+      expect(yield* session.usageReportAll(berlin)).toEqual(
+        yield* session.usageReport({ sessionID: created.id, ...berlin }),
+      )
+      expect(
+        (yield* session.usageReportAll({ ...spring, timeZone: "America/New_York" })).rows.map((row) => [
+          row.key,
+          row.logical,
+        ]),
+      ).toEqual([["2026-03-08", 2]])
       expect((yield* session.usageReportAll(spring)).rows.map((row) => row.key)).toEqual(["2026-03-08", "2026-03-09"])
-      expect((yield* session.usageReportAll({ group: "day", timeZone: "Asia/Kathmandu", from: times[4], to: times[5]! + 1 })).rows.map((row) => row.key)).toEqual(["2027-03-08", "2027-03-09"])
-      expect((yield* session.usageReportAll({ group: "month", timeZone: "Asia/Kathmandu", from: times[6], to: times[7]! + 1 })).rows.map((row) => row.key)).toEqual(["2027-04", "2027-05"])
+      expect(
+        (yield* session.usageReportAll({
+          group: "day",
+          timeZone: "Asia/Kathmandu",
+          from: times[4],
+          to: times[5]! + 1,
+        })).rows.map((row) => row.key),
+      ).toEqual(["2027-03-08", "2027-03-09"])
+      expect(
+        (yield* session.usageReportAll({
+          group: "month",
+          timeZone: "Asia/Kathmandu",
+          from: times[6],
+          to: times[7]! + 1,
+        })).rows.map((row) => row.key),
+      ).toEqual(["2027-04", "2027-05"])
       expect((yield* session.usageReportAll(berlin)).rows.map((row) => row.key)).toEqual([
-        "2026-10-25T02:00:00+02:00", "2026-10-25T02:00:00+01:00",
+        "2026-10-25T02:00:00+02:00",
+        "2026-10-25T02:00:00+01:00",
       ])
     }),
   )

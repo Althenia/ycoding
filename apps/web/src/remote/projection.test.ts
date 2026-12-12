@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import {
   isGoalSteerAdmission,
+  modelLabel,
+  readModelRef,
   readTeamCue,
   noticeSummary,
   formatPartDuration,
@@ -39,6 +41,13 @@ import {
   type ShellOutputView,
   type SessionView,
 } from "./projection"
+
+test("model metadata preserves profile identity through remote projection", () => {
+  const model = readModelRef({ providerID: "openai", id: "gpt", profile: "work" })
+  expect(model).toEqual({ providerID: "openai", id: "gpt", profile: "work" })
+  expect(modelLabel(model)).toBe("openai/gpt · profile work")
+  expect(readModelRef({ providerID: "openai", id: "gpt", profile: "" })).toBeUndefined()
+})
 
 test("projects managed user files without exposing their storage path", () => {
   const digest = "a".repeat(64)
@@ -595,6 +604,14 @@ describe("unknown and ignored events", () => {
     let view = createSessionView("ses_a")
     view = apply(view, "session.context.observed", { source: "session-state", text: "…" })
     view = apply(view, "session.instructions.updated", { delta: {} })
+    expect(view.unhandledEvents).toBe(0)
+  })
+
+  test("projects chronological instruction updates as the same system notice the snapshot carries", () => {
+    let view = applySessionEvent(createSessionView("ses_a"), { id: "evt_baseline", created: 1, type: "session.instructions.updated", metadata: { instructions: { initial: true } }, data: { sessionID: "ses_a", delta: { "core/date": "0".repeat(64) } } }, 1)
+    expect(view.messages).toHaveLength(0)
+    view = applySessionEvent(view, { id: "evt_update", created: 2, type: "session.instructions.updated", data: { sessionID: "ses_a", delta: { "core/date": "1".repeat(64), "core/instructions": "2".repeat(64) } } }, 2)
+    expect(view.messages).toEqual([{ kind: "system", id: "msg_update", text: "Instructions updated: core/date, core/instructions", created: 2 }])
     expect(view.unhandledEvents).toBe(0)
   })
 

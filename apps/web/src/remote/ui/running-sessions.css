@@ -6,6 +6,11 @@
   min-block-size: 196px;
 }
 
+.running-sessions--loading {
+  grid-template-rows: auto auto;
+  min-block-size: 0;
+}
+
 .running-sessions--ready .running-sessions__list { animation: running-sessions-reveal var(--yc-dur-base) var(--yc-ease-entrance) both; }
 @keyframes running-sessions-reveal { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 
@@ -65,9 +70,17 @@
   background: var(--yc-surface-sunken);
 }
 
-.running-sessions__item:focus {
+/* Keyboard location only: a pointer click must not leave a ring on the card it opened. */
+.running-sessions__item:focus-visible {
   outline: 2px solid var(--yc-focus);
   outline-offset: 2px;
+}
+
+/* While a mouse drags the rail, snapping and text selection stay off; base.css owns the
+   pan/panning cursors through the list's data-cursor role. */
+.running-sessions__list[data-cursor="panning"] {
+  scroll-snap-type: none;
+  user-select: none;
 }
 
 .running-sessions__title,

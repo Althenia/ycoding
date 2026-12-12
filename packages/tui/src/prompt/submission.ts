@@ -1,6 +1,7 @@
 import type {
   LocationRef,
   ModelDaybreak,
+  ModelRef,
   SessionInfo,
   SessionMessageInfo,
   SessionMessageUser,
@@ -14,6 +15,7 @@ import type { PromptInfo } from "./history"
 import type { promptSkillMetadata } from "./skill"
 import { projectedPromptInput } from "./codec"
 import type { SessionSubmissionRetry, YoloLevel } from "../util/session-autonomy"
+import { createLandingSession, landingAutonomyPayload, persistLandingAutonomy, persistLandingDaybreak } from "../util/landing-session"
 import { submitPrompt } from "../component/prompt/prompt-admission"
 import { errorMessage } from "../util/error"
 import { isConflictError, isInvalidRequestError } from "@ycoding-ai/client"
@@ -27,11 +29,12 @@ export type PromptSubmissionPayload = {
   agentID: string
   daybreak?: ModelDaybreak
   autonomy?: { yolo: YoloLevel; goal?: string }
-  model: { providerID: string; id: string; variant?: string }
+  model: ModelRef
   modelSelectionPending: boolean
   editor?: { key: string; text: string }
   history: PromptInfo
   cursor: number
+  delivery?: "queue"
 }
 
 type Submission = {
@@ -59,6 +62,7 @@ export function createPromptSubmissions(input: {
   api: () => YCodingClient
   admitted: (pending: SessionPendingInfo) => void
   created?: (session: SessionInfo) => void
+  promptAdmitted?: (durationMs: number) => void
 }) {
   const [entries, setEntries] = createSignal<Submission[]>([])
   const running = new Set<string>()
@@ -127,28 +131,22 @@ export function createPromptSubmissions(input: {
     if (!submission.creationConfirmed) {
       update(entry, { phase: "Creating session" })
       const session = await request(entry, "create", (signal) =>
-        input
-          .api()
-          .session.create(
-            { id: sessionID, location: entry.location, agent: payload.agentID, model: payload.model },
-            { signal },
-          ),
+        createLandingSession(input.api(), {
+          id: sessionID,
+          location: entry.location,
+          agent: payload.agentID,
+          model: payload.model,
+          signal,
+        }),
       )
       submission.creationConfirmed = true
       input.created?.(session)
     }
-    if (
-      payload.autonomy &&
-      (payload.autonomy.yolo > 0 || payload.autonomy.goal !== undefined) &&
-      !entry.completed.has("autonomy")
-    ) {
+    const autonomy = landingAutonomyPayload(payload.autonomy)
+    if (autonomy && !entry.completed.has("autonomy")) {
       update(entry, { phase: "Setting autonomy" })
-      const autonomy =
-        payload.autonomy.goal === undefined
-          ? { yolo: payload.autonomy.yolo }
-          : { yolo: payload.autonomy.yolo, goal: payload.autonomy.goal }
       await request(entry, "autonomy", (signal) =>
-        input.api().session.autonomy.set({ sessionID, payload: autonomy }, { signal }),
+        persistLandingAutonomy(input.api(), { sessionID, payload: autonomy, signal }),
       )
       entry.completed.add("autonomy")
     }
@@ -156,7 +154,7 @@ export function createPromptSubmissions(input: {
       update(entry, { phase: "Selecting Daybreak" })
       const daybreak = payload.daybreak
       await request(entry, "daybreak", (signal) =>
-        input.api().session.daybreak.set({ sessionID, daybreak }, { signal }),
+        persistLandingDaybreak(input.api(), { sessionID, daybreak, signal }),
       )
       entry.completed.add("daybreak")
     }
@@ -181,16 +179,19 @@ export function createPromptSubmissions(input: {
         await request(entry, "revert", (signal) => input.api().session.revert.commit({ sessionID }, { signal }))
         entry.completed.add("revert")
       }
-      if (
-        payload.modelSelectionPending &&
-        (session.model?.providerID !== payload.model.providerID ||
-          session.model?.id !== payload.model.id ||
-          session.model?.variant !== payload.model.variant)
-      ) {
+      const modelMatches =
+        session.model?.providerID === payload.model.providerID &&
+        session.model.id === payload.model.id &&
+        session.model.variant === payload.model.variant &&
+        session.model.profile === payload.model.profile
+      if (entry.completed.has("model") && payload.model.profile !== undefined && !modelMatches)
+        throw new Error("The Session model changed while this prompt was pending; select the model again before retrying")
+      if (payload.modelSelectionPending && (!entry.completed.has("model") || (payload.model.profile === undefined && !modelMatches))) {
         update(entry, { phase: "Switching model" })
         await request(entry, "model", (signal) =>
           input.api().session.switchModel({ sessionID, model: payload.model }, { signal }),
         )
+        entry.completed.add("model")
       }
       if (payload.editor && !entry.command && !entry.completed.has("editor")) {
         update(entry, { phase: "Sending editor context" })
@@ -229,12 +230,14 @@ export function createPromptSubmissions(input: {
                   agents: payload.agents,
                   resume: false,
                   ...(payload.modelSelectionPending ? { model: payload.model } : {}),
+                  ...(payload.delivery ? { delivery: payload.delivery } : {}),
                 },
                 { signal },
               ),
             (pending) => pending!,
           )
-        return request(
+        const started = performance.now()
+        const admitted = await request(
           entry,
           resume ? "wake" : submission.promptID,
           (signal) =>
@@ -247,11 +250,14 @@ export function createPromptSubmissions(input: {
                 agents: payload.agents,
                 metadata: resume && entry.command ? entry.admitted!.data.metadata : payload.metadata,
                 resume,
+                ...(payload.delivery ? { delivery: payload.delivery } : {}),
               },
               { signal },
             ),
           (pending) => pending ?? entry.admitted!,
         )
+        if (!resume) input.promptAdmitted?.(performance.now() - started)
+        return admitted
       },
       onPhase: (phase) =>
         update(entry, {

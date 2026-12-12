@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
+import { sql } from "drizzle-orm"
 import { DateTime, Effect, Layer, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { Agent } from "@ycoding-ai/core/agent"
 import { Command } from "@ycoding-ai/core/command"
+import { Config } from "@ycoding-ai/core/config"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { Database } from "@ycoding-ai/core/database/database"
 import { EventRuntime } from "@ycoding-ai/core/event"
@@ -109,7 +111,7 @@ const locationLayer = Layer.succeed(
 )
 const sourceIt = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([ProjectArtifactSource.node, Skill.node, Command.node, Agent.node]),
+    LayerNode.group([ProjectArtifactSource.node, Skill.node, Command.node, Agent.node, Config.node]),
     [
     [ProjectArtifactStore.node, store],
     [ProjectArtifactAccounting.node, accounting],
@@ -282,6 +284,50 @@ describe("ProjectArtifactSource", () => {
           expect((yield* skills.list()).filter((skill) => skill.id === "review")).toMatchObject([
             { id: "review", content: "Updated guidance" },
           ])
+        }),
+      () => Effect.promise(() => fs.rm(dataRoot, { recursive: true, force: true })),
+    ),
+  )
+
+  sourceIt.effect("applies no managed artifacts while project artifacts are turned off", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(async () => {
+        await fs.rm(dataRoot, { recursive: true, force: true })
+        await fs.mkdir(path.join(dataRoot, "config"), { recursive: true })
+      }),
+      () =>
+        Effect.gen(function* () {
+          details.clear()
+          listFailure = false
+          yield* writeSkill("pav_source-off", "Managed guidance", 1)
+          yield* writeDefinition(
+            "review-agent",
+            "pav_source-agent-off",
+            {
+              kind: "agent",
+              name: "Review agent",
+              description: "Reusable agent",
+              system: "Review without editing.",
+              mode: "subagent",
+              permissions: [],
+            },
+            1,
+          )
+          yield* Effect.promise(() =>
+            fs.writeFile(
+              path.join(dataRoot, "config", "ycoding.json"),
+              JSON.stringify({ capabilities: { project_artifacts: false } }),
+            ),
+          )
+          const config = yield* Config.Service
+          yield* config.reload()
+          const source = yield* ProjectArtifactSource.Service
+          const skills = yield* Skill.Service
+          const agents = yield* Agent.Service
+          yield* source.refresh()
+          expect((yield* skills.list()).some((skill) => skill.id === "review")).toBe(false)
+          expect(yield* agents.get(Agent.ID.make("review-agent"))).toBeUndefined()
+          expect(yield* source.provenance("skill", "review")).toBeUndefined()
         }),
       () => Effect.promise(() => fs.rm(dataRoot, { recursive: true, force: true })),
     ),
@@ -576,6 +622,100 @@ describe("ProjectArtifactSource", () => {
       () => Effect.promise(() => fs.rm(dataRoot, { recursive: true, force: true })),
     ),
   )
+
+  terminalIt.effect("observes terminal markers after the completed compaction floor without decoding unrelated rows", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(async () => {
+        await fs.rm(dataRoot, { recursive: true, force: true })
+        await fs.mkdir(dataRoot, { recursive: true })
+      }),
+      () =>
+        Effect.gen(function* () {
+          details.clear()
+          observed.length = 0
+          listFailure = false
+          observeResult = []
+          const source = yield* ProjectArtifactSource.Service
+          yield* source.refresh()
+          const db = (yield* Database.Service).db
+          const events = yield* EventRuntime.Service
+          const sessionID = Session.ID.make("ses_terminal_floor")
+          yield* seedTerminalSession(db, sessionID, 40, undefined, [])
+          const time = DateTime.makeUnsafe(41)
+          const artifact = (kind: ProjectArtifact.Kind) => ({
+            scopeID,
+            versionID: ProjectArtifact.VersionID.make("pav_terminal"),
+            kind,
+            id: ProjectArtifact.ID.make("review"),
+            sourceScope: "project" as const,
+          })
+          const standardSkill = (id: string) =>
+            SessionMessage.Skill.make({
+              id: SessionMessage.ID.make(id),
+              type: "skill",
+              skill: Skill.ID.make("standard"),
+              name: Skill.Name.make("Standard"),
+              text: "standard prompt text",
+              time: { created: time },
+            })
+          const rows = [
+            encodeMessage(standardSkill("msg_floor_standard_before")),
+            { reason: "auto", status: "completed", summary: "V1 summary", recent: "", time: { created: 41 } },
+            encodeMessage(
+              SessionMessage.AgentSelected.make({
+                id: SessionMessage.ID.make("msg_floor_agent"),
+                type: "agent-switched",
+                agent: Agent.ID.make("build"),
+                artifact: artifact("agent"),
+                time: { created: time },
+              }),
+            ),
+            encodeMessage(
+              SessionMessage.User.make({
+                id: SessionMessage.ID.make("msg_floor_command"),
+                type: "user",
+                text: "private command input",
+                metadata: { projectArtifact: artifact("command") },
+                time: { created: time },
+              }),
+            ),
+            encodeMessage(standardSkill("msg_floor_standard_after")),
+            { bogus: true },
+            encodeMessage(
+              SessionMessage.Assistant.make({
+                id: SessionMessage.ID.make("msg_floor_latest"),
+                type: "assistant",
+                agent: Agent.ID.make("build"),
+                model: modelRef,
+                content: [terminalTool("call-floor-skill", "skill", "completed", time)],
+                time: { created: time, completed: time },
+              }),
+            ),
+          ]
+          const types = ["skill", "compaction", "agent-switched", "user", "skill", "synthetic", "assistant"] as const
+          yield* Effect.forEach(
+            rows,
+            (data, index) =>
+              db.run(
+                sql`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                  VALUES (${`msg_floor_row_${index}`}, ${sessionID}, ${types[index]}, ${3 + index}, 41, 41,
+                    ${JSON.stringify(data)})`,
+              ),
+            { discard: true },
+          )
+          yield* events.publish(SessionEvent.Execution.Succeeded, { sessionID })
+          yield* waitFor(() => observed.length === 1)
+          expect(observed[0]).toMatchObject({
+            terminalMessageID: "msg_floor_row_6",
+            kind: "agent",
+            externalConfounded: true,
+            standardInvocationCount: 2,
+            completedToolCount: 1,
+          })
+        }),
+      () => Effect.promise(() => fs.rm(dataRoot, { recursive: true, force: true })),
+    ),
+  )
 })
 
 function writeSkill(version: string, content: string, revision: number) {
@@ -812,5 +952,5 @@ function observation(
 function waitFor(predicate: () => boolean, remaining = 100): Effect.Effect<void> {
   if (predicate()) return Effect.void
   if (remaining === 0) return Effect.die(new Error("Timed out waiting for source terminal observer"))
-  return Effect.promise(() => Bun.sleep(1)).pipe(Effect.andThen(waitFor(predicate, remaining - 1)))
+  return Effect.promise(() => Bun.sleep(1)).pipe(Effect.andThen(Effect.suspend(() => waitFor(predicate, remaining - 1))))
 }

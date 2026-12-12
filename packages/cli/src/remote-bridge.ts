@@ -14,21 +14,25 @@ import {
   serializeCompletions,
 } from "@ycoding-ai/remote"
 import { DeviceAuthorizationError } from "./remote-credentials"
-import { RemoteSetupError } from "./remote-error"
+import { RemoteSetupError, type RemoteDiagnostic } from "./remote-error"
 import { agentURL } from "./remote-config"
 import {
   createSessionRegistry,
+  createOperationCache,
   createAttachmentUploads,
   attentionDetails,
   createSubscriptions,
   executeRemoteOperation,
   sessionStatus,
+  type OperationCache,
   type SessionRegistry,
   type SubscriptionRegistry,
 } from "./remote-operations"
 import type { LocalEventStream, LocalServer } from "./remote-local"
 import { RemoteScheduler } from "./remote-scheduler"
 import { CloudflareRemoteTransport } from "./remote-transport"
+import { SessionWorkCompletion } from "@ycoding-ai/schema/session-work-completion"
+import { Schema } from "effect"
 
 // The local relay agent. It dials out to the relay over WSS and never listens,
 // never proxies a caller-supplied URL or method, and never follows a remote
@@ -72,7 +76,7 @@ export type RemoteBridgeOptions = {
   readonly authRetryWindowMs?: number
   readonly conflictRetryMs?: number
   readonly now?: () => number
-  readonly onDiagnostic?: (message: string) => void
+  readonly onDiagnostic?: RemoteDiagnostic
   readonly onTerminal?: (message: string, retryable?: boolean) => void
 }
 
@@ -89,6 +93,7 @@ export type BridgeState = "idle" | "live" | "terminal" | "closed"
 
 const terminalCloseCodes: readonly number[] = [RemoteCloseCode.unauthorized, RemoteCloseCode.forbidden]
 const maxPendingEvents = 4_096
+const slowRequestMs = 1_000
 const agentFrameIntervalMs = 25
 const interactiveCoalesceMs = 40
 const backgroundCoalesceMs = 750
@@ -97,6 +102,7 @@ export class RemoteAgent {
   private readonly registry: SessionRegistry
   private readonly subscriptions: SubscriptionRegistry
   private uploads = createAttachmentUploads()
+  private readonly cache: OperationCache
   private readonly now: () => number
   private readonly refreshIntervalMs: number
   private readonly eventRetryInitialMs: number
@@ -121,6 +127,7 @@ export class RemoteAgent {
   private completionTimer?: ReturnType<typeof setTimeout>
   private conflictTimer?: ReturnType<typeof setTimeout>
   private completionReading?: object
+  private completionBaselineOwner?: object
   private completionDirty = false
   private completionRetryAttempt = 0
   private lastStatus?: string
@@ -140,6 +147,7 @@ export class RemoteAgent {
 
   constructor(private readonly options: RemoteBridgeOptions) {
     this.now = options.now ?? Date.now
+    this.cache = createOperationCache(this.now)
     this.refreshIntervalMs = options.refreshIntervalMs ?? defaults.refreshIntervalMs
     this.eventRetryInitialMs = options.eventRetryInitialMs ?? defaults.eventRetryInitialMs
     this.eventRetryMaxMs = options.eventRetryMaxMs ?? defaults.eventRetryMaxMs
@@ -300,6 +308,7 @@ export class RemoteAgent {
   private async handleRequest(request: RemoteRequest, controller: AbortController) {
     const owner = this.connection
     try {
+      const started = this.now()
       const frames = await executeRemoteOperation({
         request,
         signal: controller.signal,
@@ -307,7 +316,10 @@ export class RemoteAgent {
         sessions: this.registry,
         subscriptions: this.subscriptions,
         local: this.options.local,
+        cache: this.cache,
       })
+      const elapsed = this.now() - started
+      if (elapsed >= slowRequestMs) this.diagnostic(`slow remote request ${request.operation} took ${elapsed}ms on this device`)
       if (this.connection !== owner || controller.signal.aborted) return
       const live = this.live(owner)
       if (live === undefined) return
@@ -483,6 +495,7 @@ export class RemoteAgent {
         if (page.next === undefined) break
         after = page.next
       }
+      this.completionBaselineOwner = owner
       this.completionRetryAttempt = 0
     } catch (error) {
       if (this.connection !== connection || this.statusOwner !== owner || this.state !== "live") return
@@ -503,6 +516,42 @@ export class RemoteAgent {
           this.scheduleCompletions()
         }
       }
+    }
+  }
+
+  private async sendCompletion(event: object, streamGeneration: number) {
+    const connection = this.connection
+    const owner = this.statusOwner
+    if (connection === undefined || owner === undefined || this.state !== "live" || this.eventStreamGeneration !== streamGeneration) return
+    if (this.completionBaselineOwner !== owner) {
+      this.scheduleCompletions()
+      return
+    }
+    const data = Reflect.get(event, "data")
+    const durable = Reflect.get(event, "durable")
+    const receipt = Schema.decodeUnknownOption(SessionWorkCompletion.Receipt)({
+      id: Reflect.get(event, "id"),
+      created: Reflect.get(event, "created"),
+      seq: typeof durable === "object" && durable !== null ? Reflect.get(durable, "seq") : undefined,
+      sessionID: typeof data === "object" && data !== null ? Reflect.get(data, "sessionID") : undefined,
+      inputID: typeof data === "object" && data !== null ? Reflect.get(data, "inputID") : undefined,
+      assistantMessageID: typeof data === "object" && data !== null ? Reflect.get(data, "assistantMessageID") : undefined,
+    })
+    if (receipt._tag === "None" || typeof durable !== "object" || durable === null || Reflect.get(durable, "aggregateID") !== receipt.value.sessionID) {
+      this.scheduleCompletions()
+      return
+    }
+    try {
+      const session = await this.registry.verify(receipt.value.sessionID)
+      if (this.connection !== connection || this.statusOwner !== owner || this.state !== "live" || this.eventStreamGeneration !== streamGeneration) return
+      if (session === undefined || session.parentID !== undefined) return
+      const title = alertTitle(session.title)
+      if (!await this.send(serializeCompletions({ type: "completions", data: [{ ...receipt.value, ...(title === undefined ? {} : { title }) }], more: false }), connection))
+        throw new Error("Completion receipt delivery interrupted")
+    } catch (error) {
+      if (this.connection !== connection || this.statusOwner !== owner || this.state !== "live" || this.eventStreamGeneration !== streamGeneration) return
+      this.diagnostic(`could not deliver work completion: ${describe(error)}`)
+      this.scheduleCompletions()
     }
   }
 
@@ -569,7 +618,7 @@ export class RemoteAgent {
     if (connection === undefined || this.state !== "live") return
     if (typeof event === "object" && event !== null) {
       const type = Reflect.get(event, "type")
-      if (type === "session.work.completed") this.scheduleCompletions()
+      if (type === "session.work.completed") void this.sendCompletion(event, streamGeneration)
       if (typeof type === "string" && (type.startsWith("session.step.") || type.startsWith("session.execution.") ||
         type.startsWith("session.task.") || type.startsWith("session.shell.") || type.startsWith("shell.") ||
         type.startsWith("session.input.") || type.startsWith("permission.") || type.startsWith("form.") || type.startsWith("guardrail."))) {
@@ -781,6 +830,10 @@ export class RemoteAgent {
   }
 
   private stopForTerminal(error: unknown) {
+    this.options.onDiagnostic?.("remote connector recovery failed", {
+      cause: error instanceof DeviceAuthorizationError ? "authorization_rejected" : error instanceof RemoteSetupError ? "setup_failed" : "recovery_failed",
+      ...(error instanceof DeviceAuthorizationError ? { status: error.status, ...(error.operation === undefined ? {} : { operation: error.operation }) } : {}),
+    })
     if (error instanceof DeviceAuthorizationError || error instanceof RemoteSetupError) this.terminal(error.message)
     else {
       this.diagnostic(`could not rotate the device credential: ${describe(error)}`)

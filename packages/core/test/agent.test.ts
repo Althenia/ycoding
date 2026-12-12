@@ -171,6 +171,8 @@ describe("Agent", () => {
         "god",
         "occam",
         "omoikane",
+        "prediction",
+        "prompt",
         "summary",
         "title",
         "wittgenstein",
@@ -185,6 +187,18 @@ describe("Agent", () => {
       expect(yield* agent.get(Agent.ID.make("general"))).toBeUndefined()
       expect(yield* agent.get(Agent.ID.make("analyze"))).toBeUndefined()
       expect(yield* agent.get(Agent.ID.make("brainstorm"))).toBeUndefined()
+      const prompt = agents.find((item) => String(item.id) === "prompt")
+      expect(prompt).toMatchObject({ id: Agent.ID.make("prompt"), mode: "primary", hidden: true })
+      if (!prompt) throw new Error("expected prompt agent")
+      expect(Agent.isSelectable(prompt)).toBe(false)
+      expect(prompt.system).toContain("Output only the prompt text")
+      expect(prompt.system).toContain("same language as the intent")
+      expect(prompt.system).toContain("comprehensive task opening")
+      expect(prompt.system).toContain("mid-run correction")
+      expect(prompt.system).toContain("follow-up task")
+      expect(prompt.system).toContain("verifiable completion criteria")
+      expect(prompt.system).toContain("Never invent repository facts")
+      expect(Permission.evaluate("shell", "*", prompt.permissions).effect).toBe("deny")
       for (const id of ["GSD", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein", "zeus"]) {
         const item = agents.find((agent) => String(agent.id) === id)
         if (!item) throw new Error(`expected built-in agent ${id}`)
@@ -217,23 +231,23 @@ describe("Agent", () => {
       )
 
       const catalog = [
-        ["GSD", "primary", 0.6, "#e67e22"],
-        ["architech", "primary", 0.5, "#3498db"],
-        ["god", "primary", 0.6, "#f1c40f"],
-        ["yangi", "primary", 0.5, "#2ecc71"],
-        ["occam", "subagent", 0.4, "#2ecc71"],
-        ["omoikane", "subagent", 0.5, "#3498db"],
-        ["wittgenstein", "subagent", 0.4, "#95a5a6"],
-        ["zeus", "subagent", 0.6, "#f1c40f"],
+        ["GSD", "GSD", "primary", 0.6, "#e67e22"],
+        ["architech", "Architech", "primary", 0.5, "#3498db"],
+        ["god", "God", "primary", 0.6, "#f1c40f"],
+        ["yangi", "Yangi", "primary", 0.5, "#2ecc71"],
+        ["occam", "Occam", "subagent", 0.4, "#2ecc71"],
+        ["omoikane", "Omoikane", "subagent", 0.5, "#3498db"],
+        ["wittgenstein", "Wittgenstein", "subagent", 0.4, "#95a5a6"],
+        ["zeus", "Zeus", "subagent", 0.6, "#f1c40f"],
       ] as const
-      for (const [id, mode, temperature, color] of catalog) {
+      for (const [id, name, mode, temperature, color] of catalog) {
         const item = yield* agent.get(Agent.ID.make(id))
         if (!item?.system) throw new Error(`expected ${id} with a system prompt`)
         const source = yield* Effect.promise(() =>
           Bun.file(new URL(`../src/plugin/agent/${id}.md`, import.meta.url)).text(),
         )
         const markdown = matter(source)
-        expect(item).toMatchObject({ id, mode, color, request: { body: { temperature } } })
+        expect(item).toMatchObject({ id, name, mode, color, request: { body: { temperature } } })
         expect(item.description).toBe(markdown.data.description)
         expect(item.system.startsWith("YCoding is the terminal-first runtime")).toBe(true)
         expect(item.system.split(markdown.content.trim())).toHaveLength(2)
@@ -259,11 +273,12 @@ describe("Agent", () => {
         "Keep the todo list up to date.",
         "Use the supplied tool schema or discovered signature, not capability prose, to construct a call. After invalid input, inspect the returned field or path and correct the request only when the previous call is known not to have mutated state. Treat denial, unavailability, and invalid input as distinct outcomes; never replay an uncertain mutation automatically.",
         "Bound repository searches by scope and output; reuse settled results, pivot a missing broad search to a likely file, symbol, caller, or directory, and repeat reads only for changed inputs or new evidence.",
-        "Never make atomic commits. Commit only when the task, one of its phases, or a complete piece of functionality is finished.",
+        "Never make atomic commits. Commit only when the task, one of its phases, or a complete piece of functionality is finished and its checks pass, as one commit that includes its tests, docs, and release-note entries. Never commit partial steps, follow-up fixes, or notes-only changes separately.",
         "For requests to change, build, or fix, make the requested in-scope local changes and run relevant non-destructive checks without asking first.",
         "For requests to answer, explain, review, diagnose, or plan, inspect the relevant material and report. Do not make changes unless the request also asks for them.",
         "Require confirmation before external writes, purchases, destructive or irreversible actions, dependency changes, data or schema migrations, CI/CD changes, public-contract breaks, or material scope expansion.",
         "If your permission ceiling prevents asking for confirmation, do not act; report the blocker.",
+        "Before building, design comprehensive test cases from the accepted requirements and contracts, and reproduce a reported failure at its boundary. Build the complete working feature or milestone together with those tests; do not alternate test and code for each small step, and add no mutation probes unless requested. At each feature checkpoint, run the focused tests once, fix failures, and rerun only the failing scope; run full suites and every affected required check at the integration or merge checkpoint.",
       ]
       for (const id of ["zeus", "GSD", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein"]) {
         const item = yield* agent.get(Agent.ID.make(id))
@@ -281,7 +296,9 @@ describe("Agent", () => {
       const goal = yield* agent.get(Agent.ID.make("goal"))
       const summary = yield* agent.get(Agent.ID.make("summary"))
       const btw = yield* agent.get(Agent.ID.make("btw"))
+      const gsd = yield* agent.get(Agent.ID.make("GSD"))
       if (
+        !gsd?.system ||
         !god?.system ||
         !zeus?.system ||
         !title?.system ||
@@ -293,7 +310,22 @@ describe("Agent", () => {
         throw new Error("expected maintained built-in prompts")
       }
       expect(god.system).toContain("Explicit permission denies remain denied.")
-      expect(god.system).toContain("Only effective YOLO 3 auto-approves guardrail reviews.")
+      expect(god.system).toContain("1 auto-approves ask permissions and ordinary guardrail reviews")
+      expect(god.system).toContain("Hard reviews always require a human decision.")
+      expect(god.system).toContain("Orchestrate; do not implement.")
+      expect(god.system).toContain("launch every ready independent task in parallel")
+      expect(god.system).toContain("score size, difficulty, complexity, and risk against a rubric")
+      expect(god.system).toContain("never leave the variant blank")
+      expect(god.system).toContain("Use the decision tool")
+      expect(god.system).toContain("Default to parallel execution to maximize development speed.")
+      expect(god.system).toContain(
+        "merge them through one dedicated integration lane that resolves conflicts and runs the full checks",
+      )
+      expect(gsd.system).not.toContain("prove RED")
+      expect(zeus.system).toContain("Issue independent tool calls together in one step")
+      expect(god.system).toContain("After a worktree's branch is merged into main, remove that worktree with `git worktree remove <path>`")
+      expect(god.system).not.toContain("Use durable subagents only for isolated work.")
+      expect(zeus.system).not.toContain("Orchestrate; do not implement.")
       expect(zeus.system).toContain("You are a durable child Session")
       expect(zeus.system).toContain("Do not spawn child agents")
       expect(title.system).toContain("Output exactly one natural thread title")
@@ -393,6 +425,7 @@ describe("Agent", () => {
       expect(Permission.evaluate("read", "README.md", btw.permissions).effect).toBe("allow")
       expect(Permission.evaluate("edit", "README.md", btw.permissions).effect).toBe("ask")
       expect(Permission.evaluate("shell", "git status", btw.permissions).effect).toBe("ask")
+      expect(Permission.evaluate("worktree", "/data/worktrees/repo_abc/feature", btw.permissions).effect).toBe("ask")
     }),
   )
 })

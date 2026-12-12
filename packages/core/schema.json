@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "66fad4f6-a3e3-4491-8aca-0140abba7612",
+  "id": "86355c0d-1d15-4f05-8f58-3db81780dec5",
   "prevIds": [
-    "16e8ba31-f648-4084-959c-b3d561432a6f"
+    "83e2f476-3cef-4caf-8ef7-6e9f883324a1"
   ],
   "ddl": [
     {
@@ -187,6 +187,10 @@
       "entityType": "tables"
     },
     {
+      "name": "telemetry_consent",
+      "entityType": "tables"
+    },
+    {
       "name": "web_latency",
       "entityType": "tables"
     },
@@ -367,6 +371,16 @@
       "default": "0",
       "generated": null,
       "name": "generation",
+      "entityType": "columns",
+      "table": "credential"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "account_generation",
       "entityType": "columns",
       "table": "credential"
     },
@@ -3348,6 +3362,26 @@
     },
     {
       "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "assistant_message_id",
+      "entityType": "columns",
+      "table": "session_provider_request"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "connection_identity_digest",
+      "entityType": "columns",
+      "table": "session_provider_request"
+    },
+    {
+      "type": "text",
       "notNull": true,
       "autoincrement": false,
       "default": null,
@@ -3892,6 +3926,16 @@
       "autoincrement": false,
       "default": null,
       "generated": null,
+      "name": "profile_binding",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
       "name": "daybreak",
       "entityType": "columns",
       "table": "session"
@@ -4233,6 +4277,26 @@
       "default": "false",
       "generated": null,
       "name": "attempt_started",
+      "entityType": "columns",
+      "table": "session_task"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "owner_pid",
+      "entityType": "columns",
+      "table": "session_task"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "owner_started",
       "entityType": "columns",
       "table": "session_task"
     },
@@ -4615,6 +4679,46 @@
       "name": "start_seq",
       "entityType": "columns",
       "table": "shell"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "telemetry_consent"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "enabled",
+      "entityType": "columns",
+      "table": "telemetry_consent"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "notice_version",
+      "entityType": "columns",
+      "table": "telemetry_consent"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "decided_at",
+      "entityType": "columns",
+      "table": "telemetry_consent"
     },
     {
       "type": "integer",
@@ -6058,6 +6162,15 @@
         "id"
       ],
       "nameExplicit": false,
+      "name": "telemetry_consent_pk",
+      "table": "telemetry_consent",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
       "name": "web_latency_pk",
       "table": "web_latency",
       "entityType": "pks"
@@ -6683,6 +6796,24 @@
     {
       "columns": [
         {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "time_ended",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"session_compaction_job\".\"status\" = 'ended'",
+      "origin": "manual",
+      "name": "session_compaction_job_session_ended_idx",
+      "entityType": "indexes",
+      "table": "session_compaction_job"
+    },
+    {
+      "columns": [
+        {
           "value": "manifest_digest",
           "isExpression": false
         }
@@ -6899,6 +7030,20 @@
     {
       "columns": [
         {
+          "value": "time_created",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_provider_request_time_created_idx",
+      "entityType": "indexes",
+      "table": "session_provider_request"
+    },
+    {
+      "columns": [
+        {
           "value": "blob_digest",
           "isExpression": false
         }
@@ -6931,14 +7076,54 @@
     {
       "columns": [
         {
-          "value": "project_id",
+          "value": "time_updated",
+          "isExpression": false
+        },
+        {
+          "value": "id",
           "isExpression": false
         }
       ],
       "isUnique": false,
       "where": null,
       "origin": "manual",
-      "name": "session_project_idx",
+      "name": "session_time_updated_id_idx",
+      "entityType": "indexes",
+      "table": "session"
+    },
+    {
+      "columns": [
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "json_extract(\"session\".\"autonomy\", '$.goal.status') = 'active'",
+      "origin": "manual",
+      "name": "session_active_goal_idx",
+      "entityType": "indexes",
+      "table": "session"
+    },
+    {
+      "columns": [
+        {
+          "value": "project_id",
+          "isExpression": false
+        },
+        {
+          "value": "time_updated",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_project_time_updated_id_idx",
       "entityType": "indexes",
       "table": "session"
     },
@@ -6947,12 +7132,20 @@
         {
           "value": "workspace_id",
           "isExpression": false
+        },
+        {
+          "value": "time_updated",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
         }
       ],
       "isUnique": false,
       "where": null,
       "origin": "manual",
-      "name": "session_workspace_idx",
+      "name": "session_workspace_time_updated_id_idx",
       "entityType": "indexes",
       "table": "session"
     },
@@ -6961,12 +7154,42 @@
         {
           "value": "parent_id",
           "isExpression": false
+        },
+        {
+          "value": "time_updated",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
         }
       ],
       "isUnique": false,
       "where": null,
       "origin": "manual",
-      "name": "session_parent_idx",
+      "name": "session_parent_time_updated_id_idx",
+      "entityType": "indexes",
+      "table": "session"
+    },
+    {
+      "columns": [
+        {
+          "value": "directory",
+          "isExpression": false
+        },
+        {
+          "value": "time_updated",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_directory_time_updated_id_idx",
       "entityType": "indexes",
       "table": "session"
     },
@@ -7158,6 +7381,12 @@
     {
       "value": "typeof(\"generation\") = 'integer' AND \"generation\" >= 0",
       "name": "credential_generation_check",
+      "entityType": "checks",
+      "table": "credential"
+    },
+    {
+      "value": "typeof(\"account_generation\") = 'integer' AND \"account_generation\" >= 0",
+      "name": "credential_account_generation_check",
       "entityType": "checks",
       "table": "credential"
     },
@@ -7946,6 +8175,12 @@
       "name": "session_todo_state_time_check",
       "entityType": "checks",
       "table": "session_todo_state"
+    },
+    {
+      "value": "\"id\" = 1",
+      "name": "telemetry_consent_single_row",
+      "entityType": "checks",
+      "table": "telemetry_consent"
     }
   ],
   "renames": []

@@ -36,11 +36,28 @@ export type Endpoint1_2Input = {
 export type Endpoint1_2Output = EffectValue<ReturnType<RawClient["server.server"]["telemetry.list"]>>
 export type ServerTelemetryListOperation<E = never> = (input?: Endpoint1_2Input) => Effect.Effect<Endpoint1_2Output, E>
 
+export type Endpoint1_3Output = EffectValue<ReturnType<RawClient["server.server"]["telemetry.consent.get"]>>
+export type ServerTelemetryConsentGetOperation<E = never> = () => Effect.Effect<Endpoint1_3Output, E>
+
+type Endpoint1_4Request = Parameters<RawClient["server.server"]["telemetry.consent.set"]>[0]
+export type Endpoint1_4Input = {
+  readonly enabled: Endpoint1_4Request["payload"]["enabled"]
+  readonly noticeVersion: Endpoint1_4Request["payload"]["noticeVersion"]
+}
+export type Endpoint1_4Output = EffectValue<ReturnType<RawClient["server.server"]["telemetry.consent.set"]>>
+export type ServerTelemetryConsentSetOperation<E = never> = (
+  input: Endpoint1_4Input,
+) => Effect.Effect<Endpoint1_4Output, E>
+
 export interface ServerApi<E = never> {
   readonly get: ServerGetOperation<E>
   readonly telemetry: {
     readonly append: ServerTelemetryAppendOperation<E>
     readonly list: ServerTelemetryListOperation<E>
+    readonly consent: {
+      readonly get: ServerTelemetryConsentGetOperation<E>
+      readonly set: ServerTelemetryConsentSetOperation<E>
+    }
   }
 }
 
@@ -419,113 +436,141 @@ export type Endpoint5_39Input = {
 export type Endpoint5_39Output = EffectValue<ReturnType<RawClient["server.session"]["session.compact"]>>["data"]
 export type SessionCompactOperation<E = never> = (input: Endpoint5_39Input) => Effect.Effect<Endpoint5_39Output, E>
 
-type Endpoint5_40Request = Parameters<RawClient["server.session"]["session.wait"]>[0]
+type Endpoint5_40Request = Parameters<RawClient["server.session"]["session.compaction.list"]>[0]
 export type Endpoint5_40Input = { readonly sessionID: Endpoint5_40Request["params"]["sessionID"] }
-export type Endpoint5_40Output = EffectValue<ReturnType<RawClient["server.session"]["session.wait"]>>
-export type SessionWaitOperation<E = never> = (input: Endpoint5_40Input) => Effect.Effect<Endpoint5_40Output, E>
+export type Endpoint5_40Output = EffectValue<ReturnType<RawClient["server.session"]["session.compaction.list"]>>
+export type SessionCompactionListOperation<E = never> = (
+  input: Endpoint5_40Input,
+) => Effect.Effect<Endpoint5_40Output, E>
 
-type Endpoint5_41Request = Parameters<RawClient["server.session"]["session.revert.stage"]>[0]
-export type Endpoint5_41Input = {
-  readonly sessionID: Endpoint5_41Request["params"]["sessionID"]
-  readonly messageID: Endpoint5_41Request["payload"]["messageID"]
-  readonly files?: Endpoint5_41Request["payload"]["files"]
+type Endpoint5_41Request = Parameters<RawClient["server.session"]["session.wait"]>[0]
+export type Endpoint5_41Input = { readonly sessionID: Endpoint5_41Request["params"]["sessionID"] }
+export type Endpoint5_41Output = EffectValue<ReturnType<RawClient["server.session"]["session.wait"]>>
+export type SessionWaitOperation<E = never> = (input: Endpoint5_41Input) => Effect.Effect<Endpoint5_41Output, E>
+
+type Endpoint5_42Request = Parameters<RawClient["server.session"]["session.revert.stage"]>[0]
+export type Endpoint5_42Input = {
+  readonly sessionID: Endpoint5_42Request["params"]["sessionID"]
+  readonly messageID: Endpoint5_42Request["payload"]["messageID"]
+  readonly files?: Endpoint5_42Request["payload"]["files"]
 }
-export type Endpoint5_41Output = EffectValue<ReturnType<RawClient["server.session"]["session.revert.stage"]>>["data"]
-export type SessionRevertStageOperation<E = never> = (input: Endpoint5_41Input) => Effect.Effect<Endpoint5_41Output, E>
+export type Endpoint5_42Output = EffectValue<ReturnType<RawClient["server.session"]["session.revert.stage"]>>["data"]
+export type SessionRevertStageOperation<E = never> = (input: Endpoint5_42Input) => Effect.Effect<Endpoint5_42Output, E>
 
-type Endpoint5_42Request = Parameters<RawClient["server.session"]["session.revert.clear"]>[0]
-export type Endpoint5_42Input = { readonly sessionID: Endpoint5_42Request["params"]["sessionID"] }
-export type Endpoint5_42Output = EffectValue<ReturnType<RawClient["server.session"]["session.revert.clear"]>>
-export type SessionRevertClearOperation<E = never> = (input: Endpoint5_42Input) => Effect.Effect<Endpoint5_42Output, E>
-
-type Endpoint5_43Request = Parameters<RawClient["server.session"]["session.revert.commit"]>[0]
+type Endpoint5_43Request = Parameters<RawClient["server.session"]["session.revert.clear"]>[0]
 export type Endpoint5_43Input = { readonly sessionID: Endpoint5_43Request["params"]["sessionID"] }
-export type Endpoint5_43Output = EffectValue<ReturnType<RawClient["server.session"]["session.revert.commit"]>>
-export type SessionRevertCommitOperation<E = never> = (input: Endpoint5_43Input) => Effect.Effect<Endpoint5_43Output, E>
+export type Endpoint5_43Output = EffectValue<ReturnType<RawClient["server.session"]["session.revert.clear"]>>
+export type SessionRevertClearOperation<E = never> = (input: Endpoint5_43Input) => Effect.Effect<Endpoint5_43Output, E>
 
-type Endpoint5_44Request = Parameters<RawClient["server.session"]["session.context"]>[0]
+type Endpoint5_44Request = Parameters<RawClient["server.session"]["session.revert.commit"]>[0]
 export type Endpoint5_44Input = { readonly sessionID: Endpoint5_44Request["params"]["sessionID"] }
-export type Endpoint5_44Output = EffectValue<ReturnType<RawClient["server.session"]["session.context"]>>["data"]
-export type SessionContextOperation<E = never> = (input: Endpoint5_44Input) => Effect.Effect<Endpoint5_44Output, E>
+export type Endpoint5_44Output = EffectValue<ReturnType<RawClient["server.session"]["session.revert.commit"]>>
+export type SessionRevertCommitOperation<E = never> = (input: Endpoint5_44Input) => Effect.Effect<Endpoint5_44Output, E>
 
-type Endpoint5_45Request = Parameters<RawClient["server.session"]["session.fileChange.list"]>[0]
+type Endpoint5_45Request = Parameters<RawClient["server.session"]["session.context"]>[0]
 export type Endpoint5_45Input = { readonly sessionID: Endpoint5_45Request["params"]["sessionID"] }
-export type Endpoint5_45Output = EffectValue<ReturnType<RawClient["server.session"]["session.fileChange.list"]>>["data"]
-export type SessionFileChangeListOperation<E = never> = (
-  input: Endpoint5_45Input,
-) => Effect.Effect<Endpoint5_45Output, E>
+export type Endpoint5_45Output = EffectValue<ReturnType<RawClient["server.session"]["session.context"]>>["data"]
+export type SessionContextOperation<E = never> = (input: Endpoint5_45Input) => Effect.Effect<Endpoint5_45Output, E>
 
-type Endpoint5_46Request = Parameters<RawClient["server.session"]["session.pending.list"]>[0]
+type Endpoint5_46Request = Parameters<RawClient["server.session"]["session.fileChange.list"]>[0]
 export type Endpoint5_46Input = { readonly sessionID: Endpoint5_46Request["params"]["sessionID"] }
-export type Endpoint5_46Output = EffectValue<ReturnType<RawClient["server.session"]["session.pending.list"]>>["data"]
-export type SessionPendingListOperation<E = never> = (input: Endpoint5_46Input) => Effect.Effect<Endpoint5_46Output, E>
+export type Endpoint5_46Output = EffectValue<ReturnType<RawClient["server.session"]["session.fileChange.list"]>>["data"]
+export type SessionFileChangeListOperation<E = never> = (
+  input: Endpoint5_46Input,
+) => Effect.Effect<Endpoint5_46Output, E>
 
-type Endpoint5_47Request = Parameters<RawClient["server.session"]["session.instructions.entry.list"]>[0]
+type Endpoint5_47Request = Parameters<RawClient["server.session"]["session.pending.list"]>[0]
 export type Endpoint5_47Input = { readonly sessionID: Endpoint5_47Request["params"]["sessionID"] }
-export type Endpoint5_47Output = EffectValue<
+export type Endpoint5_47Output = EffectValue<ReturnType<RawClient["server.session"]["session.pending.list"]>>["data"]
+export type SessionPendingListOperation<E = never> = (input: Endpoint5_47Input) => Effect.Effect<Endpoint5_47Output, E>
+
+type Endpoint5_48Request = Parameters<RawClient["server.session"]["session.instructions.entry.list"]>[0]
+export type Endpoint5_48Input = { readonly sessionID: Endpoint5_48Request["params"]["sessionID"] }
+export type Endpoint5_48Output = EffectValue<
   ReturnType<RawClient["server.session"]["session.instructions.entry.list"]>
 >["data"]
 export type SessionInstructionsEntryListOperation<E = never> = (
-  input: Endpoint5_47Input,
-) => Effect.Effect<Endpoint5_47Output, E>
-
-type Endpoint5_48Request = Parameters<RawClient["server.session"]["session.instructions.entry.put"]>[0]
-export type Endpoint5_48Input = {
-  readonly sessionID: Endpoint5_48Request["params"]["sessionID"]
-  readonly key: Endpoint5_48Request["params"]["key"]
-  readonly value: Endpoint5_48Request["payload"]["value"]
-}
-export type Endpoint5_48Output = EffectValue<ReturnType<RawClient["server.session"]["session.instructions.entry.put"]>>
-export type SessionInstructionsEntryPutOperation<E = never> = (
   input: Endpoint5_48Input,
 ) => Effect.Effect<Endpoint5_48Output, E>
 
-type Endpoint5_49Request = Parameters<RawClient["server.session"]["session.instructions.entry.remove"]>[0]
+type Endpoint5_49Request = Parameters<RawClient["server.session"]["session.instructions.entry.put"]>[0]
 export type Endpoint5_49Input = {
   readonly sessionID: Endpoint5_49Request["params"]["sessionID"]
   readonly key: Endpoint5_49Request["params"]["key"]
+  readonly value: Endpoint5_49Request["payload"]["value"]
 }
-export type Endpoint5_49Output = EffectValue<
-  ReturnType<RawClient["server.session"]["session.instructions.entry.remove"]>
->
-export type SessionInstructionsEntryRemoveOperation<E = never> = (
+export type Endpoint5_49Output = EffectValue<ReturnType<RawClient["server.session"]["session.instructions.entry.put"]>>
+export type SessionInstructionsEntryPutOperation<E = never> = (
   input: Endpoint5_49Input,
 ) => Effect.Effect<Endpoint5_49Output, E>
 
-type Endpoint5_50Request = Parameters<RawClient["server.session"]["session.generate"]>[0]
+type Endpoint5_50Request = Parameters<RawClient["server.session"]["session.instructions.entry.remove"]>[0]
 export type Endpoint5_50Input = {
   readonly sessionID: Endpoint5_50Request["params"]["sessionID"]
-  readonly prompt: Endpoint5_50Request["payload"]["prompt"]
+  readonly key: Endpoint5_50Request["params"]["key"]
 }
-export type Endpoint5_50Output = EffectValue<ReturnType<RawClient["server.session"]["session.generate"]>>["data"]
-export type SessionGenerateOperation<E = never> = (input: Endpoint5_50Input) => Effect.Effect<Endpoint5_50Output, E>
+export type Endpoint5_50Output = EffectValue<
+  ReturnType<RawClient["server.session"]["session.instructions.entry.remove"]>
+>
+export type SessionInstructionsEntryRemoveOperation<E = never> = (
+  input: Endpoint5_50Input,
+) => Effect.Effect<Endpoint5_50Output, E>
 
-type Endpoint5_51Request = Parameters<RawClient["server.session"]["session.log"]>[0]
+type Endpoint5_51Request = Parameters<RawClient["server.session"]["session.generate"]>[0]
 export type Endpoint5_51Input = {
   readonly sessionID: Endpoint5_51Request["params"]["sessionID"]
-  readonly after?: Endpoint5_51Request["query"]["after"]
-  readonly follow?: Endpoint5_51Request["query"]["follow"]
+  readonly prompt: Endpoint5_51Request["payload"]["prompt"]
 }
-export type Endpoint5_51Output = StreamValue<EffectValue<ReturnType<RawClient["server.session"]["session.log"]>>>
-export type SessionLogOperation<E = never> = (input: Endpoint5_51Input) => Stream.Stream<Endpoint5_51Output, E>
+export type Endpoint5_51Output = EffectValue<ReturnType<RawClient["server.session"]["session.generate"]>>["data"]
+export type SessionGenerateOperation<E = never> = (input: Endpoint5_51Input) => Effect.Effect<Endpoint5_51Output, E>
 
-type Endpoint5_52Request = Parameters<RawClient["server.session"]["session.interrupt"]>[0]
-export type Endpoint5_52Input = { readonly sessionID: Endpoint5_52Request["params"]["sessionID"] }
-export type Endpoint5_52Output = EffectValue<ReturnType<RawClient["server.session"]["session.interrupt"]>>
-export type SessionInterruptOperation<E = never> = (input: Endpoint5_52Input) => Effect.Effect<Endpoint5_52Output, E>
+type Endpoint5_52Request = Parameters<RawClient["server.session"]["session.prediction"]>[0]
+export type Endpoint5_52Input = {
+  readonly sessionID: Endpoint5_52Request["params"]["sessionID"]
+  readonly memory: Endpoint5_52Request["payload"]["memory"]
+  readonly hint?: Endpoint5_52Request["payload"]["hint"]
+}
+export type Endpoint5_52Output = EffectValue<ReturnType<RawClient["server.session"]["session.prediction"]>>["data"]
+export type SessionPredictionOperation<E = never> = (input: Endpoint5_52Input) => Effect.Effect<Endpoint5_52Output, E>
 
-type Endpoint5_53Request = Parameters<RawClient["server.session"]["session.background"]>[0]
-export type Endpoint5_53Input = { readonly sessionID: Endpoint5_53Request["params"]["sessionID"] }
-export type Endpoint5_53Output = EffectValue<ReturnType<RawClient["server.session"]["session.background"]>>
-export type SessionBackgroundOperation<E = never> = (input: Endpoint5_53Input) => Effect.Effect<Endpoint5_53Output, E>
+type Endpoint5_53Request = Parameters<RawClient["server.session"]["session.promptGenerate"]>[0]
+export type Endpoint5_53Input = {
+  readonly sessionID: Endpoint5_53Request["params"]["sessionID"]
+  readonly mode: Endpoint5_53Request["payload"]["mode"]
+  readonly intent: Endpoint5_53Request["payload"]["intent"]
+  readonly memory: Endpoint5_53Request["payload"]["memory"]
+}
+export type Endpoint5_53Output = EffectValue<ReturnType<RawClient["server.session"]["session.promptGenerate"]>>["data"]
+export type SessionPromptGenerateOperation<E = never> = (
+  input: Endpoint5_53Input,
+) => Effect.Effect<Endpoint5_53Output, E>
 
-type Endpoint5_54Request = Parameters<RawClient["server.session"]["session.message"]>[0]
+type Endpoint5_54Request = Parameters<RawClient["server.session"]["session.log"]>[0]
 export type Endpoint5_54Input = {
   readonly sessionID: Endpoint5_54Request["params"]["sessionID"]
-  readonly messageID: Endpoint5_54Request["params"]["messageID"]
+  readonly after?: Endpoint5_54Request["query"]["after"]
+  readonly follow?: Endpoint5_54Request["query"]["follow"]
 }
-export type Endpoint5_54Output = EffectValue<ReturnType<RawClient["server.session"]["session.message"]>>["data"]
-export type SessionMessageOperation<E = never> = (input: Endpoint5_54Input) => Effect.Effect<Endpoint5_54Output, E>
+export type Endpoint5_54Output = StreamValue<EffectValue<ReturnType<RawClient["server.session"]["session.log"]>>>
+export type SessionLogOperation<E = never> = (input: Endpoint5_54Input) => Stream.Stream<Endpoint5_54Output, E>
+
+type Endpoint5_55Request = Parameters<RawClient["server.session"]["session.interrupt"]>[0]
+export type Endpoint5_55Input = { readonly sessionID: Endpoint5_55Request["params"]["sessionID"] }
+export type Endpoint5_55Output = EffectValue<ReturnType<RawClient["server.session"]["session.interrupt"]>>
+export type SessionInterruptOperation<E = never> = (input: Endpoint5_55Input) => Effect.Effect<Endpoint5_55Output, E>
+
+type Endpoint5_56Request = Parameters<RawClient["server.session"]["session.background"]>[0]
+export type Endpoint5_56Input = { readonly sessionID: Endpoint5_56Request["params"]["sessionID"] }
+export type Endpoint5_56Output = EffectValue<ReturnType<RawClient["server.session"]["session.background"]>>
+export type SessionBackgroundOperation<E = never> = (input: Endpoint5_56Input) => Effect.Effect<Endpoint5_56Output, E>
+
+type Endpoint5_57Request = Parameters<RawClient["server.session"]["session.message"]>[0]
+export type Endpoint5_57Input = {
+  readonly sessionID: Endpoint5_57Request["params"]["sessionID"]
+  readonly messageID: Endpoint5_57Request["params"]["messageID"]
+}
+export type Endpoint5_57Output = EffectValue<ReturnType<RawClient["server.session"]["session.message"]>>["data"]
+export type SessionMessageOperation<E = never> = (input: Endpoint5_57Input) => Effect.Effect<Endpoint5_57Output, E>
 
 export interface SessionApi<E = never> {
   readonly list: SessionListOperation<E>
@@ -568,6 +613,7 @@ export interface SessionApi<E = never> {
   readonly synthetic: SessionSyntheticOperation<E>
   readonly shell: SessionShellOperation<E>
   readonly compact: SessionCompactOperation<E>
+  readonly compaction: { readonly list: SessionCompactionListOperation<E> }
   readonly wait: SessionWaitOperation<E>
   readonly revert: {
     readonly stage: SessionRevertStageOperation<E>
@@ -585,6 +631,8 @@ export interface SessionApi<E = never> {
     }
   }
   readonly generate: SessionGenerateOperation<E>
+  readonly prediction: SessionPredictionOperation<E>
+  readonly promptGenerate: SessionPromptGenerateOperation<E>
   readonly log: SessionLogOperation<E>
   readonly interrupt: SessionInterruptOperation<E>
   readonly background: SessionBackgroundOperation<E>
@@ -629,8 +677,18 @@ export type Endpoint7_0Input = { readonly sessionID: Endpoint7_0Request["params"
 export type Endpoint7_0Output = EffectValue<ReturnType<RawClient["server.message"]["session.messages"]>>["data"]
 export type MessageListOperation<E = never> = (input: Endpoint7_0Input) => Effect.Effect<Endpoint7_0Output, E>
 
+type Endpoint7_1Request = Parameters<RawClient["server.message"]["session.capturedInputs"]>[0]
+export type Endpoint7_1Input = {
+  readonly sessionID: Endpoint7_1Request["params"]["sessionID"]
+  readonly after?: Endpoint7_1Request["query"]["after"]
+  readonly limit?: Endpoint7_1Request["query"]["limit"]
+}
+export type Endpoint7_1Output = EffectValue<ReturnType<RawClient["server.message"]["session.capturedInputs"]>>
+export type MessageCapturedInputsOperation<E = never> = (input: Endpoint7_1Input) => Effect.Effect<Endpoint7_1Output, E>
+
 export interface MessageApi<E = never> {
   readonly list: MessageListOperation<E>
+  readonly capturedInputs: MessageCapturedInputsOperation<E>
 }
 
 type Endpoint8_0Request = Parameters<RawClient["server.model"]["model.list"]>[0]
@@ -661,25 +719,33 @@ export interface GenerateApi<E = never> {
   readonly text: GenerateTextOperation<E>
 }
 
-type Endpoint10_0Request = Parameters<RawClient["server.provider"]["provider.list"]>[0]
+type Endpoint10_0Request = Parameters<RawClient["server.provider"]["provider.integrations"]>[0]
 export type Endpoint10_0Input = { readonly location?: Endpoint10_0Request["query"]["location"] }
-export type Endpoint10_0Output = EffectValue<ReturnType<RawClient["server.provider"]["provider.list"]>>
-export type ProviderListOperation<E = never> = (input?: Endpoint10_0Input) => Effect.Effect<Endpoint10_0Output, E>
+export type Endpoint10_0Output = EffectValue<ReturnType<RawClient["server.provider"]["provider.integrations"]>>
+export type ProviderIntegrationsOperation<E = never> = (
+  input?: Endpoint10_0Input,
+) => Effect.Effect<Endpoint10_0Output, E>
 
-type Endpoint10_1Request = Parameters<RawClient["server.provider"]["provider.refresh"]>[0]
+type Endpoint10_1Request = Parameters<RawClient["server.provider"]["provider.list"]>[0]
 export type Endpoint10_1Input = { readonly location?: Endpoint10_1Request["query"]["location"] }
-export type Endpoint10_1Output = EffectValue<ReturnType<RawClient["server.provider"]["provider.refresh"]>>
-export type ProviderRefreshOperation<E = never> = (input?: Endpoint10_1Input) => Effect.Effect<Endpoint10_1Output, E>
+export type Endpoint10_1Output = EffectValue<ReturnType<RawClient["server.provider"]["provider.list"]>>
+export type ProviderListOperation<E = never> = (input?: Endpoint10_1Input) => Effect.Effect<Endpoint10_1Output, E>
 
-type Endpoint10_2Request = Parameters<RawClient["server.provider"]["provider.get"]>[0]
-export type Endpoint10_2Input = {
-  readonly providerID: Endpoint10_2Request["params"]["providerID"]
-  readonly location?: Endpoint10_2Request["query"]["location"]
+type Endpoint10_2Request = Parameters<RawClient["server.provider"]["provider.refresh"]>[0]
+export type Endpoint10_2Input = { readonly location?: Endpoint10_2Request["query"]["location"] }
+export type Endpoint10_2Output = EffectValue<ReturnType<RawClient["server.provider"]["provider.refresh"]>>
+export type ProviderRefreshOperation<E = never> = (input?: Endpoint10_2Input) => Effect.Effect<Endpoint10_2Output, E>
+
+type Endpoint10_3Request = Parameters<RawClient["server.provider"]["provider.get"]>[0]
+export type Endpoint10_3Input = {
+  readonly providerID: Endpoint10_3Request["params"]["providerID"]
+  readonly location?: Endpoint10_3Request["query"]["location"]
 }
-export type Endpoint10_2Output = EffectValue<ReturnType<RawClient["server.provider"]["provider.get"]>>
-export type ProviderGetOperation<E = never> = (input: Endpoint10_2Input) => Effect.Effect<Endpoint10_2Output, E>
+export type Endpoint10_3Output = EffectValue<ReturnType<RawClient["server.provider"]["provider.get"]>>
+export type ProviderGetOperation<E = never> = (input: Endpoint10_3Input) => Effect.Effect<Endpoint10_3Output, E>
 
 export interface ProviderApi<E = never> {
+  readonly integrations: ProviderIntegrationsOperation<E>
   readonly list: ProviderListOperation<E>
   readonly refresh: ProviderRefreshOperation<E>
   readonly get: ProviderGetOperation<E>
@@ -1932,6 +1998,15 @@ export interface KeepAwakeApi<E = never> {
   readonly set: KeepAwakeSetOperation<E>
 }
 
+type Endpoint35_0Request = Parameters<RawClient["server.config"]["config.diagnostics"]>[0]
+export type Endpoint35_0Input = { readonly location?: Endpoint35_0Request["query"]["location"] }
+export type Endpoint35_0Output = EffectValue<ReturnType<RawClient["server.config"]["config.diagnostics"]>>
+export type ConfigDiagnosticsOperation<E = never> = (input?: Endpoint35_0Input) => Effect.Effect<Endpoint35_0Output, E>
+
+export interface ConfigApi<E = never> {
+  readonly diagnostics: ConfigDiagnosticsOperation<E>
+}
+
 export interface AppApi<E = never> {
   readonly health: HealthApi<E>
   readonly server: ServerApi<E>
@@ -1968,4 +2043,5 @@ export interface AppApi<E = never> {
   readonly usage: UsageApi<E>
   readonly remote: RemoteApi<E>
   readonly keepAwake: KeepAwakeApi<E>
+  readonly config: ConfigApi<E>
 }

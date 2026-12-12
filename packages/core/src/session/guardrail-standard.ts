@@ -13,14 +13,11 @@ export interface Paths {
   readonly workdir: string
   readonly project: string
   readonly home: string
+  readonly tmpdir?: string
+  readonly trustedPaths?: ReadonlyArray<string>
 }
 
 const catastrophic: ReadonlyArray<{ readonly id: string; readonly pattern: RegExp; readonly reason: string }> = [
-  {
-    id: "standard.catastrophic.rm-root",
-    pattern: /^\s*(?:sudo\s+)?rm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:--\s+)?(?:\/|~|\$HOME)(?:\s|$)/i,
-    reason: "Recursive deletion of a filesystem root or home directory",
-  },
   {
     id: "standard.catastrophic.format-disk",
     pattern: /(?:^|\s)(?:mkfs(?:\.[a-z0-9]+)?|diskutil\s+eraseDisk|format\s+[a-z]:)(?:\s|$)/i,
@@ -41,7 +38,7 @@ const catastrophic: ReadonlyArray<{ readonly id: string; readonly pattern: RegEx
 const reviews: ReadonlyArray<{ readonly id: string; readonly pattern: RegExp; readonly reason: string }> = [
   {
     id: "standard.review.git-destructive",
-    pattern: /(?:^|\s)git\s+(?:reset\s+--hard|clean\s+-[^\s]*f|checkout\s+--\s+\.|restore\s+[^\n]*--worktree)/i,
+    pattern: /(?:^|\s)git\s+(?:reset\s+--hard|clean\s+-[^\s]*f|checkout\s+--\s+\.|restore\s+[^\n]*--worktree|branch\s+-[^\s]*D)/,
     reason: "Destructive Git operation",
   },
   {
@@ -50,38 +47,17 @@ const reviews: ReadonlyArray<{ readonly id: string; readonly pattern: RegExp; re
     reason: "Force push",
   },
   {
-    id: "standard.review.publish",
-    pattern: /(?:^|\s)(?:npm|pnpm|yarn|bun)\s+(?:publish|release)(?:\s|$)|(?:^|\s)docker\s+push(?:\s|$)/i,
-    reason: "Package, release, or image publication",
-  },
-  {
-    id: "standard.review.production",
-    pattern:
-      /(?:^|\s)(?:kubectl\s+[^\n]*(?:production|prod)|terraform\s+apply|helm\s+(?:install|upgrade)\s+[^\n]*(?:production|prod))/i,
-    reason: "Production infrastructure mutation",
-  },
-  {
     id: "standard.review.database-destructive",
     pattern: /\b(?:drop\s+(?:database|schema|table)|truncate\s+table|delete\s+from\s+[^\s;]+\s*;?\s*$)/i,
     reason: "Destructive database operation",
   },
-  {
-    id: "standard.review.security-mutation",
-    pattern:
-      /(?:^|\s)(?:security\s+(?:add|delete)-generic-password|chmod\s+[^\n]*(?:777|a\+w)|ufw\s+(?:disable|reset)|iptables\s+-F)(?:\s|$)/i,
-    reason: "Credential, access-control, or security-policy mutation",
-  },
 ]
 
 export function match(action: string, resource: string, paths?: Paths): Match | undefined {
-  if (action === "mcp_execute")
-    return {
-      id: "standard.review.mcp-execute",
-      decision: "ask",
-      reason: `MCP process execution: ${resource}`,
-      hardReview: false,
-    }
-  if (action !== "shell") return undefined
+  const outside = paths && outsidePaths(action, resource, paths).length > 0
+    ? { id: "standard.review.outside-repo", decision: "ask" as const,
+        reason: "Work outside the repository requires ordinary guardrail review.", hardReview: false } : undefined
+  if (action !== "shell") return outside
   const command = resource.replace(/\s+/g, " ").trim()
   const denied = catastrophic.find((rule) => rule.pattern.test(command))
   const deletion = deletionMatch(resource, paths)
@@ -89,47 +65,368 @@ export function match(action: string, resource: string, paths?: Paths): Match | 
   if (deletion?.decision === "deny") return deletion
   if (deletion) return deletion
   const review = reviews.find((rule) => rule.pattern.test(command))
-  return review ? { ...review, decision: "ask", hardReview: false } : undefined
+  return review ? { ...review, decision: "ask", hardReview: true } : outside
 }
 
 function deletionMatch(command: string, paths?: Paths): Match | undefined {
   const matches = rmOperations(command, paths).flatMap((operation): ReadonlyArray<Match> => {
     if (!operation.recursive) return []
-    const targets = operation.targets.map((target) => classifyTarget(target, operation.workdir, paths))
-    if (targets.some((target) => target === "root" || target === "home"))
+    const operands = operation.targets.filter((target) => !isTemporary(target, operation.workdir, paths))
+    const targets = operands.map((target) => classifyTarget(target, operation.workdir, paths))
+    if (targets.includes("root"))
       return [
         {
           id: "standard.catastrophic.rm-root",
           decision: "deny",
-          reason: "Recursive deletion of a filesystem root or home directory",
+          reason: "Recursive deletion of a filesystem root",
           hardReview: false,
         },
       ]
-    if (
-      targets.some((target) => target === "project") ||
-      operation.targets.some((target) => isHomeChild(target, operation.workdir, paths))
-    )
+    if (targets.includes("home"))
       return [
         {
-          id: "standard.review.broad-deletion",
+          id: "standard.catastrophic.rm-user-home",
+          decision: "deny",
+          reason: "Recursive deletion of a user home directory",
+          hardReview: false,
+        },
+      ]
+    if (targets.includes("system"))
+      return [
+        {
+          id: "standard.catastrophic.rm-system",
+          decision: "deny",
+          reason: "Recursive deletion of system directories",
+          hardReview: false,
+        },
+      ]
+    if (targets.includes("project"))
+      return [
+        {
+          id: "standard.review.project-deletion",
           decision: "ask",
-          reason:
-            "Recursive deletion includes the current project, one of its ancestors, a direct child of the home directory, or multiple targets",
+          reason: "Recursive deletion of the current project or one of its ancestors",
           hardReview: true,
         },
       ]
-    if (operation.targets.length > 1)
+    if (operands.some((target) => isHomeChild(target, operation.workdir, paths)))
       return [
         {
-          id: "standard.review.broad-deletion",
+          id: "standard.review.home-child",
           decision: "ask",
-          reason: "Recursive deletion includes the current project, one of its ancestors, or multiple targets",
-          hardReview: false,
+          reason: "Recursive deletion of a direct child of the home directory",
+          hardReview: true,
         },
       ]
     return []
   })
-  return matches.find((match) => match.decision === "deny") ?? matches[0]
+  return matches.find((match) => match.decision === "deny") ?? matches.find((match) => match.hardReview) ?? matches[0]
+}
+
+const temporaryRoots = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders"]
+const systemRoots = ["/System", "/Library", "/usr", "/etc", "/bin", "/sbin", "/opt", "/Applications", "/var"]
+
+export interface OutsideTarget {
+  readonly path: string
+  readonly directory: boolean
+}
+
+export function outsidePaths(action: string, resource: string, paths: Paths): ReadonlyArray<string> {
+  return outsideTargets(action, resource, paths).map((target) => target.path)
+}
+
+export function outsideTargets(action: string, resource: string, paths: Paths): ReadonlyArray<OutsideTarget> {
+  const targets = action === "file_mutation"
+    ? [{ path: resolveTarget(resource, paths.workdir, paths), directory: false }]
+    : action === "shell" && !readOnlyShell(resource)
+      ? shellWorkdirs(resource, paths).flatMap(({ segment, workdir }) => {
+          if (readOnlyShell(segment.rawTokens.join(" "))) return []
+          const invocation = executable(segment.tokens)
+          const operands = shellOperands(segment.tokens)
+          const separator = invocation?.name === "cd" ? invocation.args.indexOf("--") : -1
+          const cdOperand = invocation?.name === "cd"
+            ? separator >= 0 ? invocation.args[separator + 1] : invocation.args.find((token) => !token.startsWith("-"))
+            : undefined
+          const cdPath = cdOperand === undefined ? undefined : resolveTarget(cdOperand, workdir, paths)
+          return [
+            { path: workdir, directory: true },
+            ...(invocation?.name === "cd" && invocation.args.length === 0 ? [{ path: paths.home, directory: true }] : []),
+            ...operands.map((target) => {
+              const resolved = resolveTarget(target, workdir, paths)
+              return { path: resolved, directory: cdPath !== undefined && resolved === cdPath }
+            }),
+          ]
+        })
+      : []
+  const merged = targets.reduce((result, target) => {
+    result.set(target.path, result.get(target.path) === true || target.directory)
+    return result
+  }, new Map<string, boolean>())
+  return [...merged].flatMap(([target, directory]) => isOutside(target, paths) ? [{ path: target, directory }] : [])
+}
+
+function isOutside(target: string, paths: Paths) {
+  const relative = path.relative(paths.project, target)
+  if (relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))) return false
+  if (target === "/dev" || target.startsWith("/dev/")) return false
+  return !isTemporary(target, paths.workdir, paths) && !paths.trustedPaths?.includes(target)
+}
+
+const redirection = /^(?:\d*|&)(<<<|<<-?|<>|>>|>\||>&|<&|>|<)(.*)$/s
+const heredocConsumers = new Set(["cat", "tee", "git", "gh", "node", "bun", "deno", "python", "python3", "ruby", "perl"])
+const interpreters = new Set(["sh", "bash", "zsh", "node", "bun", "deno", "python", "python3", "ruby", "perl"])
+const gitMessageCommands = new Set(["commit", "tag", "merge", "stash", "notes"])
+const gitValueOptions = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace"])
+const ghTextOptions = new Set(["--title", "-t", "--body", "-b", "--notes", "--subject"])
+const ghApiValueOptions = new Set([
+  "-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field", "-q", "--jq", "-t", "--template",
+  "-p", "--preview", "--input", "--hostname", "--cache",
+])
+
+function shellOperands(tokens: ReadonlyArray<string>) {
+  const redirects: string[] = []
+  const words: string[] = []
+  for (let index = 0; index < tokens.length; index++) {
+    const operator = tokens[index].match(redirection)
+    if (!operator) {
+      words.push(tokens[index])
+      continue
+    }
+    const target = operator[2] || tokens[++index]
+    if (target === undefined || operator[1].startsWith("<<")) continue
+    if ((operator[1] === ">&" || operator[1] === "<&") && /^(?:\d+|-)$/.test(target)) continue
+    redirects.push(target)
+  }
+  const commandIndex = words.findIndex((token) => !["sudo", "command", "env", "nohup"].includes(path.basename(token)) &&
+    !token.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token))
+  const args = commandArguments(path.basename(words[commandIndex] ?? ""), words.slice(commandIndex + 1)).flatMap((token) => {
+    const value = token.replace(/^[^=]+=/, "")
+    return !value || value.startsWith("-") || /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? [] : [value]
+  })
+  return [...redirects, ...args]
+}
+
+function commandArguments(name: string, args: ReadonlyArray<string>) {
+  if (name === "echo" || name === "printf") return []
+  if (interpreters.has(name)) {
+    const script = args.findIndex((arg) => !arg.startsWith("-"))
+    return args.filter((_, index) => index !== script)
+  }
+  if (name === "git") {
+    const subcommand = args.findIndex((arg, index) => !arg.startsWith("-") && !gitValueOptions.has(args[index - 1]))
+    if (!gitMessageCommands.has(args[subcommand])) return args
+    return args.filter((arg, index) => index <= subcommand ||
+      !(/^-[A-Za-z]*m$|^--message$/.test(args[index - 1]) || arg.startsWith("--message=")))
+  }
+  if (name !== "gh") return args
+  const endpoint = args[0] === "api"
+    ? args.findIndex((arg, index) => index > 0 && !arg.startsWith("-") && !ghApiValueOptions.has(args[index - 1]))
+    : -1
+  return args.filter((arg, index) => index !== endpoint && !ghTextOptions.has(args[index - 1]) &&
+    !/^--(?:title|body|notes|subject)=/.test(arg))
+}
+
+function isTemporary(target: string, workdir: string, paths?: Paths) {
+  const resolved = resolveTarget(wholeTarget(target), workdir, paths)
+  return [...temporaryRoots, ...(paths?.tmpdir ? [path.resolve(paths.tmpdir)] : [])].some(
+    (root) => resolved === root || resolved.startsWith(`${root}${path.sep}`),
+  )
+}
+
+export function semanticResources(action: string, resources: ReadonlyArray<string>, paths: Paths) {
+  return resources.flatMap((resource) => {
+    if (action !== "shell")
+      return (action === "file_mutation" || path.isAbsolute(resource)) && isTemporary(resource, paths.workdir, paths)
+        ? [] : [resource]
+    if (readOnlyShell(resource)) return []
+    const operations = rmOperations(resource, paths)
+    const removals = operations.flatMap((operation) =>
+      operation.targets.flatMap((target, index) => {
+        const reachable = operations.filter((other) => other.segment === operation.segment)
+        return reachable.every((other) => isTemporary(target, other.workdir, paths)) ? [operation.ranges[index]] : []
+      }),
+    )
+    if (removals.length === 0) return [resource]
+    const sanitized = shellSegments(resource).flatMap((segment, index) => {
+      const operation = operations.find((operation) => operation.segment === index)
+      if (operation && operation.ranges.every((range) => removals.includes(range))) return []
+      const tokens = segment.rawTokens.filter((_, index) => !removals.includes(segment.ranges[index]))
+      if (tokens.length === 0) return []
+      return [{ separator: segment.separator, text: tokens.join(" ") }]
+    })
+    return sanitized.length === 0
+      ? []
+      : [sanitized.map((segment, index) => `${index === 0 ? "" : segment.separator}${segment.text}`).join("")]
+  })
+}
+
+const shellReaders = new Set([
+  "cat", "head", "tail", "wc", "ls", "grep", "egrep", "fgrep", "rg", "cut", "tr", "nl",
+  "basename", "dirname", "realpath", "readlink", "stat", "file", "du", "df", "pwd", "echo", "printf",
+  "which", "type", "true", "false", "test", "diff", "cmp", "comm", "jq", "sed", "find", "sort", "uniq", "git",
+  "cd", "exit", "ps", "pgrep", "lsof",
+])
+
+function readOnlyShell(command: string) {
+  const text: string[] = []
+  let quote: "'" | '"' | undefined
+  for (let index = 0; index < command.length; index++) {
+    const character = command[index]
+    if (quote === "'") {
+      text.push(character)
+      if (character === quote) quote = undefined
+      continue
+    }
+    if (character === "`" || character === "$" || (!quote && /[(){}#]/.test(character))) return false
+    if (character === "\\") {
+      if (!command[index + 1] || command[index + 1] === "\n") return false
+      text.push(character, command[++index])
+      continue
+    }
+    if (quote) {
+      text.push(character)
+      if (character === quote) quote = undefined
+      continue
+    }
+    if (character === "'" || character === '"') {
+      quote = character
+      text.push(character)
+      continue
+    }
+    if (character === "<") return false
+    if (character === ">" || (/\d/.test(character) && command[index + 1] === ">" &&
+      (index === 0 || /[\s;|&]/.test(command[index - 1])))) {
+      const redirect = command.slice(index).match(/^(?:[012])?>(?:>\s*\/dev\/null|\s*\/dev\/null|&[012])(?=\s|[;|&]|$)/)?.[0]
+      if (!redirect) return false
+      text.push(" ")
+      index += redirect.length - 1
+      continue
+    }
+    text.push(character)
+  }
+  if (quote) return false
+  const segments = shellSegments(text.join(""))
+  return segments.length > 0 && segments.every((segment) => readOnlyInvocation(segment.tokens))
+}
+
+function readOnlyInvocation(tokens: ReadonlyArray<string>) {
+  const name = path.basename(tokens[0])
+  if (!shellReaders.has(name) || (tokens[0] !== name && !["/bin", "/usr/bin"].includes(path.dirname(tokens[0])))) return false
+  const args = tokens.slice(1)
+  if (name === "sed") {
+    const scripts: string[] = []
+    for (let index = 0; index < args.length; index++) {
+      const argument = args[index]
+      if (argument === "-n" || argument === "--quiet" || argument === "--silent") continue
+      if (argument === "-e" || argument === "--expression") {
+        if (!args[index + 1]) return false
+        scripts.push(args[++index])
+        continue
+      }
+      if (argument.startsWith("-e") || argument.startsWith("--expression=")) {
+        scripts.push(argument.slice(argument.startsWith("-e") ? 2 : 13))
+        continue
+      }
+      if (argument.startsWith("-")) return false
+      if (scripts.length === 0) scripts.push(argument)
+    }
+    return scripts.length > 0 && scripts.every((script) => script.split(";").every((instruction) =>
+      /^\s*(?:\d+|\$)?\s*(?:,\s*(?:\d+|\$)\s*)?[pd=]\s*$/.test(instruction)))
+  }
+  if (name === "find") return !args.some((arg) => /^-(?:exec|execdir|ok|okdir|delete|fprint\w*|fls)$/.test(arg))
+  if (name === "rg") return !args.some((arg) => /^--pre(?:=|$)/.test(arg))
+  if (name === "sort") return !args.some((arg) => /^-[^-]*o/.test(arg) ||
+    (arg.startsWith("--") && ["--output", "--compress-program"].some((option) => option.startsWith(arg.split("=")[0]))))
+  if (name === "uniq") {
+    const operands: string[] = []
+    for (let index = 0; index < args.length; index++) {
+      const argument = args[index]
+      if (["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(argument)) { index++; continue }
+      if (argument === "--") { operands.push(...args.slice(index + 1)); break }
+      if (!argument.startsWith("-") || argument === "-") operands.push(argument)
+    }
+    return operands.length <= 1
+  }
+  if (name === "file") return !args.some((arg) => /^-[^-]*C/.test(arg) || (arg.startsWith("--") && "--compile".startsWith(arg)))
+  if (name === "jq") return !args.includes("--run-tests")
+  if (name !== "git") return true
+  if (args.some((arg) => arg.length > 2 && arg.startsWith("--") &&
+    ["--output", "--ext-diff", "--textconv", "--filters", "--open-files-in-pager", "--show-signature", "--help"]
+      .some((option) => option.startsWith(arg.split("=")[0])))) return false
+  if (args.some((arg) => /%G|%\(\*?(?:signature|describe)(?=[:)])|(?:^|=)-?\*?signature(?=[:]|$)/.test(arg))) return false
+  let commandIndex = 0
+  while (args[commandIndex]?.startsWith("-")) {
+    if (args[commandIndex] === "--no-pager") { commandIndex++; continue }
+    if (args[commandIndex] !== "-C" || !args[commandIndex + 1] || args[commandIndex + 1].startsWith("-")) return false
+    commandIndex += 2
+  }
+  const gitArgs = args.slice(commandIndex)
+  if ([
+    "status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "merge-base",
+    "check-ignore", "check-attr", "ls-tree", "cat-file", "rev-list", "name-rev", "for-each-ref", "show-ref",
+    "shortlog", "count-objects", "var",
+  ].includes(gitArgs[0])) return true
+  if (gitArgs[0] === "describe") return !gitArgs.slice(1).some((arg) => arg.length > 2 && arg.startsWith("--") &&
+    ["--dirty", "--broken"].some((option) => option.startsWith(arg.split("=")[0])))
+  if (gitArgs[0] === "grep") return !gitArgs.slice(1).some((arg) => /^-[^-]*O/.test(arg))
+  if (gitArgs[0] === "config") return readOnlyGitConfig(gitArgs.slice(1))
+  if (gitArgs[0] === "tag") return readOnlyGitTag(gitArgs.slice(1))
+  if (gitArgs[0] === "stash") return ["list", "show"].includes(gitArgs[1])
+  if (gitArgs[0] === "reflog") return !gitArgs.slice(1).some((arg) =>
+    ["expire", "delete", "drop", "write"].includes(arg))
+  if (gitArgs[0] === "branch") return gitArgs.length > 1 && gitArgs.slice(1).every((arg) =>
+    ["--show-current", "--list", "-a", "-r", "-v"].includes(arg))
+  if (gitArgs[0] === "worktree") return gitArgs[1] === "list" && gitArgs.slice(2).every((arg) => ["--porcelain", "-z", "-v"].includes(arg))
+  return gitArgs[0] === "remote" && gitArgs.length === 2 && gitArgs[1] === "-v"
+}
+
+function readOnlyGitConfig(args: ReadonlyArray<string>) {
+  const operands: string[] = []
+  let mode: string | undefined
+  for (let index = 0; index < args.length; index++) {
+    const argument = args[index]
+    if (["--get", "--get-all", "--get-regexp", "--list", "-l"].includes(argument)) {
+      if (mode) return false
+      mode = argument
+      continue
+    }
+    if (["--show-origin", "--show-scope", "--name-only", "--global", "--local", "--system"].includes(argument)) continue
+    if (argument === "--file") {
+      if (!args[index + 1] || args[index + 1].startsWith("-")) return false
+      index++
+      continue
+    }
+    if (/^--file=.+/.test(argument)) continue
+    if (argument === "--") { operands.push(...args.slice(index + 1)); break }
+    if (argument.startsWith("-")) return false
+    operands.push(argument)
+  }
+  if (mode === "--list" || mode === "-l") return operands.length === 0
+  return mode !== undefined && operands.length >= 1 && operands.length <= 2
+}
+
+function readOnlyGitTag(args: ReadonlyArray<string>) {
+  const operands: string[] = []
+  let list = args.length === 0
+  for (let index = 0; index < args.length; index++) {
+    const argument = args[index]
+    if (["-l", "--list"].includes(argument) || /^-n\d*$/.test(argument)) { list = true; continue }
+    if (/^--(?:contains|points-at)(?:=|$)/.test(argument)) {
+      list = true
+      if (!argument.includes("=") && args[index + 1] && !args[index + 1].startsWith("-")) index++
+      continue
+    }
+    if (argument === "--sort" || argument === "--format") {
+      if (!args[index + 1] || args[index + 1].startsWith("-")) return false
+      index++
+      continue
+    }
+    if (/^--(?:sort|format)=/.test(argument)) continue
+    if (argument === "--") { operands.push(...args.slice(index + 1)); break }
+    if (argument.startsWith("-")) return false
+    operands.push(argument)
+  }
+  return list
 }
 
 function isHomeChild(target: string, workdir: string, paths?: Paths) {
@@ -141,6 +438,8 @@ interface RmOperation {
   readonly recursive: boolean
   readonly targets: ReadonlyArray<string>
   readonly workdir: string
+  readonly segment: number
+  readonly ranges: ReadonlyArray<string>
 }
 
 interface ShellState {
@@ -152,12 +451,33 @@ type Connector = "always" | "and" | "or"
 
 interface ShellSegment {
   readonly tokens: ReadonlyArray<string>
+  readonly rawTokens: ReadonlyArray<string>
   readonly connector: Connector
+  readonly separator: string
+  readonly ranges: ReadonlyArray<string>
 }
 
 function rmOperations(command: string, paths?: Paths): ReadonlyArray<RmOperation> {
+  return shellWorkdirs(command, paths).flatMap(({ segment, workdir, segmentIndex }) => {
+    const invocation = executable(segment.tokens)
+    if (invocation?.name !== "rm") return []
+    const separator = invocation.args.indexOf("--")
+    const options = separator < 0 ? invocation.args : invocation.args.slice(0, separator)
+    const recursive = options.some((token) => token === "--recursive" || (/^-[^-]/.test(token) && /[rR]/.test(token.slice(1))))
+    const targetIndexes = invocation.args.flatMap((token, index) => {
+      if (separator >= 0 && index > separator) return [index]
+      return token !== "--" && !token.startsWith("-") && !/^[<>]/.test(token) ? [index] : []
+    })
+    return [{ recursive, workdir, segment: segmentIndex,
+      targets: targetIndexes.map((index) => invocation.args[index]),
+      ranges: targetIndexes.map((index) => segment.ranges[segment.tokens.length - invocation.args.length + index]),
+    }]
+  })
+}
+
+function shellWorkdirs(command: string, paths?: Paths) {
   return shellSegments(command).reduce(
-    (state, segment) => {
+    (state, segment, segmentIndex) => {
       const executing =
         segment.connector === "and"
           ? state.states.filter((item) => item.succeeded)
@@ -185,30 +505,21 @@ function rmOperations(command: string, paths?: Paths): ReadonlyArray<RmOperation
               ],
             )
           : uncertain(executing)
-        return { states: uniqueStates([...skipped, ...outcomes]), operations: state.operations }
+        return { states: uniqueStates([...skipped, ...outcomes]), operations: [
+          ...state.operations, ...executing.map((item) => ({ segment, workdir: item.workdir, segmentIndex })),
+        ] }
       }
-      if (invocation?.name !== "rm")
-        return { states: uniqueStates([...skipped, ...uncertain(executing)]), operations: state.operations }
-      const separator = invocation.args.indexOf("--")
-      const options = separator < 0 ? invocation.args : invocation.args.slice(0, separator)
-      const recursive = options.some(
-        (token) => token === "--recursive" || (/^-[^-]/.test(token) && /[rR]/.test(token.slice(1))),
-      )
-      const targets = invocation.args.filter((token, index) => {
-        if (separator >= 0 && index > separator) return true
-        return token !== "--" && !token.startsWith("-") && !/^[<>]/.test(token)
-      })
       return {
         states: uniqueStates([...skipped, ...uncertain(executing)]),
         operations: [
           ...state.operations,
-          ...Array.from(new Set(executing.map((item) => item.workdir)), (workdir) => ({ recursive, targets, workdir })),
+          ...Array.from(new Set(executing.map((item) => item.workdir)), (workdir) => ({ segment, workdir, segmentIndex })),
         ],
       }
     },
     {
       states: [{ workdir: paths?.workdir ?? process.cwd(), succeeded: true }] as ReadonlyArray<ShellState>,
-      operations: [] as ReadonlyArray<RmOperation>,
+      operations: [] as ReadonlyArray<{ segment: ShellSegment; workdir: string; segmentIndex: number }>,
     },
   ).operations
 }
@@ -247,22 +558,55 @@ function executable(tokens: ReadonlyArray<string>) {
 function shellSegments(command: string): ReadonlyArray<ShellSegment> {
   const segments: ShellSegment[] = []
   let tokens: string[] = []
+  let rawTokens: string[] = []
   let connector: Connector = "always"
+  let separator = ""
+  let ranges: string[] = []
   let token = ""
+  let tokenStart = 0
   let quote: "'" | '"' | undefined
   let escaped = false
-  const pushToken = () => {
+  let tokenQuoted = false
+  let heredocs: Array<{ readonly delimiter: string; readonly strip: boolean; readonly quoted: boolean; readonly command: string }> = []
+  let linePiped = false
+  const pushToken = (end: number) => {
     if (!token) return
+    const operator = tokens.at(-1)?.match(/^\d*<<(-?)$/)
+    const attached = token.match(/^\d*<<(-?)([^<].*)$/s)
     tokens.push(token)
+    rawTokens.push(command.slice(tokenStart, end))
+    ranges.push(`${segments.length}:${tokens.length - 1}`)
+    const heredoc = /^\d*<<-?$/.test(token) ? undefined : operator ? { strip: operator[1] === "-", delimiter: token }
+      : attached ? { strip: attached[1] === "-", delimiter: attached[2] } : undefined
+    if (heredoc) heredocs.push({ ...heredoc, quoted: tokenQuoted, command: path.basename(tokens[0]) })
     token = ""
+    tokenQuoted = false
   }
-  const pushSegment = (next: Connector) => {
-    pushToken()
+  const skipHeredocs = (newline: number) => {
+    const pending = heredocs
+    const piped = linePiped
+    heredocs = []
+    linePiped = false
+    if (pending.length === 0) return newline
+    const end = pending.reduce<number | undefined>((cursor, heredoc) => {
+      if (cursor === undefined || !heredocConsumers.has(heredoc.command)) return undefined
+      const lines = command.slice(cursor).split("\n")
+      const closing = lines.findIndex((line) => (heredoc.strip ? line.replace(/^\t+/, "") : line) === heredoc.delimiter)
+      if (closing < 0 || (!heredoc.quoted && lines.slice(0, closing).some((line) => /\$\(|`/.test(line)))) return undefined
+      return cursor + lines.slice(0, closing + 1).join("\n").length + 1
+    }, newline + 1)
+    return piped || end === undefined ? newline : end - 2
+  }
+  const pushSegment = (next: Connector, nextSeparator: string, end: number) => {
+    pushToken(end)
     if (tokens.length > 0) {
-      segments.push({ tokens, connector })
+      segments.push({ tokens, rawTokens, connector, separator, ranges })
       tokens = []
+      rawTokens = []
+      ranges = []
     }
     connector = next
+    separator = nextSeparator
   }
   for (let index = 0; index < command.length; index++) {
     const character = command[index]
@@ -272,7 +616,9 @@ function shellSegments(command: string): ReadonlyArray<ShellSegment> {
       continue
     }
     if (character === "\\" && quote !== "'") {
+      if (!token) tokenStart = index
       escaped = true
+      tokenQuoted = true
       continue
     }
     if (quote) {
@@ -281,26 +627,47 @@ function shellSegments(command: string): ReadonlyArray<ShellSegment> {
       continue
     }
     if (character === "'" || character === '"') {
+      if (!token) tokenStart = index
       quote = character
+      tokenQuoted = true
       continue
     }
     if (character === ";" || character === "\n") {
-      pushSegment("always")
+      pushSegment("always", `${character} `, index)
+      if (character === "\n") index = skipHeredocs(index)
+      continue
+    }
+    if (character === "<" || character === ">") {
+      if (token && !/^(?:\d+|&|(?:\d*|&)[<>][<>&|]*)$/.test(token)) pushToken(index)
+      if (!token) tokenStart = index
+      token += character
+      continue
+    }
+    if (character === "&" && /^(?:\d*|&)[<>]+$/.test(token)) {
+      token += character
+      continue
+    }
+    if (character === "&" && command[index + 1] === ">") {
+      pushToken(index)
+      tokenStart = index
+      token = character
       continue
     }
     if (character === "|" || character === "&") {
       const repeated = command[index + 1] === character
-      pushSegment(repeated ? (character === "|" ? "or" : "and") : "always")
+      if (character === "|" && !repeated) linePiped = true
+      pushSegment(repeated ? (character === "|" ? "or" : "and") : "always", ` ${character}${repeated ? character : ""} `, index)
       if (repeated) index++
       continue
     }
     if (/\s/.test(character)) {
-      pushToken()
+      pushToken(index)
       continue
     }
+    if (!token) tokenStart = index
     token += character
   }
-  pushSegment("always")
+  pushSegment("always", "", command.length)
   return segments
 }
 
@@ -308,10 +675,11 @@ function classifyTarget(target: string, workdir: string, paths?: Paths) {
   const literal = wholeTarget(target)
   if (literal === "/" || literal === "~" || literal === "$HOME" || literal === "${HOME}")
     return literal === "/" ? "root" : "home"
-  if (!paths) return "narrow"
   const resolved = resolveTarget(literal, workdir, paths)
   if (resolved === path.parse(resolved).root) return "root"
-  if (resolved === path.resolve(paths.home)) return "home"
+  if ((paths && resolved === path.resolve(paths.home)) || /^\/(?:Users|home)\/[^/]+$/.test(resolved)) return "home"
+  if (systemRoots.some((root) => resolved === root || resolved.startsWith(`${root}${path.sep}`))) return "system"
+  if (!paths) return "narrow"
   const relative = path.relative(resolved, path.resolve(paths.project))
   if (relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)))
     return "project"
@@ -323,6 +691,8 @@ function wholeTarget(target: string) {
 }
 
 function resolveTarget(target: string, workdir: string, paths?: Paths) {
+  if (paths?.tmpdir && /^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(target))
+    return path.resolve(paths.tmpdir, target.replace(/^(?:\$TMPDIR|\$\{TMPDIR\})\/?/, ""))
   const expanded =
     target === "~" || target === "$HOME" || target === "${HOME}"
       ? (paths?.home ?? target)

@@ -27,7 +27,8 @@ export type ProviderFixture = {
    */
   readonly holdAfter?: number
   readonly settleDelayMs?: number
-  readonly reply?: (request: unknown) => readonly ReturnType<typeof deltaChunk>[]
+  /** Chat-completion frames for one request; may wait to order concurrent Sessions deterministically. */
+  readonly reply?: (request: unknown) => readonly object[] | Promise<readonly object[]>
 }
 
 type ProviderStandIn = {
@@ -41,6 +42,9 @@ type ProviderStandIn = {
 }
 
 export type IsolatedServerOptions = {
+  readonly plugins?: readonly string[]
+  /** Extra runtime configuration merged over the provider declaration, for example agents. */
+  readonly config?: Record<string, unknown>
   readonly provider?: ProviderFixture
   readonly remote?: RemoteConnection.Interface
 }
@@ -59,7 +63,7 @@ export async function startServer(directory: string, options: IsolatedServerOpti
     config: {
       directory,
       project: false,
-      content: standIn === undefined ? "{}" : providerConfig(standIn),
+      content: JSON.stringify({ ...(standIn === undefined ? {} : JSON.parse(providerConfig(standIn))), ...(options.plugins === undefined ? {} : { plugins: options.plugins }), ...options.config }),
     },
     models: { fetch: false },
     fs: { filewatcher: false, fff: false },
@@ -106,7 +110,7 @@ const providerID = "isolated-stand-in"
 const modelID = "isolated-model"
 
 /** Declares the loopback provider in the isolated config document, never in user config. */
-function providerConfig(standIn: { readonly url: string }) {
+export function providerConfig(standIn: { readonly url: string }) {
   return JSON.stringify({
     providers: {
       [providerID]: {
@@ -119,7 +123,7 @@ function providerConfig(standIn: { readonly url: string }) {
   })
 }
 
-async function startProviderStandIn(fixture: ProviderFixture) {
+export async function startProviderStandIn(fixture: ProviderFixture) {
   const requests: unknown[] = []
   const held: Array<() => void> = []
   const server = Bun.serve({
@@ -132,7 +136,7 @@ async function startProviderStandIn(fixture: ProviderFixture) {
       requests.push(body)
       const heldRequest = fixture.holdAfter !== undefined && requests.length > fixture.holdAfter
       const encoder = new TextEncoder()
-      const frames = fixture.reply?.(body) ?? [deltaChunk({ role: "assistant" }), deltaChunk({ content: fixture.text }), finishChunk("stop")]
+      const frames = (await fixture.reply?.(body)) ?? [deltaChunk({ role: "assistant" }), deltaChunk({ content: fixture.text }), finishChunk("stop")]
       const stream = new ReadableStream({
         async start(controller) {
           for (const frame of frames) controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`))

@@ -5,7 +5,6 @@ import { Guardrail } from "@ycoding-ai/schema/guardrail"
 import { Agent } from "@ycoding-ai/core/agent"
 import { Config } from "@ycoding-ai/core/config"
 import { ConfigGuardrail } from "@ycoding-ai/core/config/guardrail"
-import { ConfigDecisions } from "@ycoding-ai/core/config/decisions"
 import { Decision } from "@ycoding-ai/core/decision"
 import { Database } from "@ycoding-ai/core/database/database"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
@@ -14,6 +13,7 @@ import { EventRuntime } from "@ycoding-ai/core/event"
 import { FSUtil } from "@ycoding-ai/core/fs-util"
 import { Global } from "@ycoding-ai/core/global"
 import { Location } from "@ycoding-ai/core/location"
+import { LocationMutation } from "@ycoding-ai/core/location-mutation"
 import { Permission } from "@ycoding-ai/core/permission"
 import { PermissionSaved } from "@ycoding-ai/core/permission/saved"
 import { Project } from "@ycoding-ai/core/project"
@@ -24,15 +24,26 @@ import { SessionAutonomy } from "@ycoding-ai/core/session/autonomy"
 import { SessionGuardrail } from "@ycoding-ai/core/session/guardrail"
 import { SessionTable } from "@ycoding-ai/core/session/sql"
 import { SessionStore } from "@ycoding-ai/core/session/store"
-import { Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
+import { ConfigAgentPlugin } from "@ycoding-ai/core/config/plugin/agent"
+import { Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Scope } from "effect"
+import { TestClock } from "effect/testing"
 import { location } from "./fixture/location"
-import { testEffect } from "./lib/effect"
+import { tmpdir } from "./fixture/tmpdir"
+import { agentHost, host } from "./plugin/host"
+import { it, testEffect } from "./lib/effect"
+
+const home = "/home/user"
+const configDir = "/global"
+const dataDir = "/ycoding/data"
+const cacheDir = "/ycoding/cache"
+const stateDir = "/ycoding/state"
+const buildAgent = Agent.ID.make("build")
 
 const parentID = Session.ID.descending("ses_guardrail_service_parent")
 const childID = Session.ID.descending("ses_guardrail_service_child")
 
-function session(id: Session.ID, parentID?: Session.ID) {
-  return { id, ...(parentID ? { parentID } : {}) } as Session.Info
+function session(id: Session.ID, parentID?: Session.ID, agent?: Agent.ID) {
+  return { id, ...(parentID ? { parentID } : {}), ...(agent ? { agent } : {}) } as Session.Info
 }
 
 function markdown(input: {
@@ -56,8 +67,9 @@ function harness(input?: {
   readonly entries?: ReadonlyArray<Config.Entry>
   readonly documents?: ReadonlyMap<string, string>
   readonly autoGuardrail?: boolean
-  readonly decisions?: ConfigDecisions.Info
-  readonly choose?: Decision.Service["Service"]["choose"]
+  readonly repositoryWorktrees?: ReadonlyArray<string>
+  readonly rules?: Permission.Ruleset
+  readonly saved?: ReadonlyArray<PermissionSaved.Info>
   readonly replyGate?: {
     readonly entered: PromiseWithResolvers<void>
     readonly release: PromiseWithResolvers<void>
@@ -65,8 +77,10 @@ function harness(input?: {
 }) {
   const documents = new Map(input?.documents)
   const scans: Array<{ readonly pattern: string; readonly cwd: string | undefined }> = []
-  const choices: Array<Parameters<Decision.Service["Service"]["choose"]>[0]> = []
+  const choices: Decision.Input[] = []
   let replyGated = false
+  const agent = input?.rules === undefined ? undefined : buildAgent
+  const permissionRules = input?.rules
   const filesystem = Layer.effect(
     FSUtil.Service,
     Effect.gen(function* () {
@@ -82,185 +96,376 @@ function harness(input?: {
       })
     }),
   ).pipe(Layer.provide(FSUtil.layer), Layer.provide(NodeFileSystem.layer))
-  const dependencies = Layer.mergeAll(
-    Layer.mock(Decision.Service, {
-      settings: () => Effect.succeed(input?.decisions),
-      choose: (request) => {
-        choices.push(request)
-        return input?.choose?.(request) ?? Effect.succeed({ choice: "allow", probability: 1, refused: false })
-      },
+  const storage = Layer.provideMerge(EventRuntime.layer, Database.layer({ path: ":memory:" }))
+  const events = Layer.effect(
+    EventRuntime.Service,
+    Effect.gen(function* () {
+      const runtime = yield* EventRuntime.Service
+      return EventRuntime.Service.of({
+        ...runtime,
+        publish: (definition, data, options) => {
+          const gated = definition.type === Guardrail.Event.Replied.type && input?.replyGate && !replyGated
+          if (gated) replyGated = true
+          return (
+            gated
+              ? Effect.promise(async () => {
+                  input.replyGate!.entered.resolve()
+                  await input.replyGate!.release.promise
+                })
+              : Effect.void
+          ).pipe(Effect.andThen(runtime.publish(definition, data, options)))
+        },
+      })
     }),
-    Layer.mock(Config.Service, { entries: () => Effect.succeed([...(input?.entries ?? [])]) }),
-    filesystem,
-    Global.layerWith({ home: "/home/user", data: "/data", config: "/global" }),
-    Layer.succeed(
-      Location.Service,
-      Location.Service.of(
-        location(
-          { directory: AbsolutePath.make("/workspace/project") },
-          { projectDirectory: AbsolutePath.make("/workspace/project") },
-        ),
+  ).pipe(Layer.provide(storage))
+  const sessions = Layer.mock(SessionStore.Service, {
+    get: (sessionID) =>
+      Effect.succeed(
+        new Map<Session.ID, Session.Info>([
+          [parentID, session(parentID, undefined, agent)],
+          [childID, session(childID, parentID, agent)],
+        ]).get(sessionID),
+      ),
+  })
+  const autonomy = Layer.mock(SessionAutonomy.Service, {
+    canAutoGuardrail: () => Effect.succeed(input?.autoGuardrail ?? false),
+  } as unknown as SessionAutonomy.Interface)
+  const locationLayer = Layer.succeed(
+    Location.Service,
+    Location.Service.of(
+      location(
+        { directory: AbsolutePath.make("/workspace/project") },
+        { projectDirectory: AbsolutePath.make("/workspace/project") },
       ),
     ),
-    Layer.mock(EventRuntime.Service, {
-      publish: (definition, data) => {
-        const gated = definition.type === Guardrail.Event.Replied.type && input?.replyGate && !replyGated
-        if (gated) replyGated = true
-        return (
-          gated
-            ? Effect.promise(async () => {
-                input.replyGate!.entered.resolve()
-                await input.replyGate!.release.promise
-              })
-            : Effect.void
-        ).pipe(
-          Effect.as({
-            id: EventRuntime.ID.create(),
-            type: definition.type,
-            data,
-          } as EventRuntime.Payload<typeof definition>),
-        )
+  )
+  const global = Global.layerWith({ home, data: dataDir, config: configDir, cache: cacheDir, state: stateDir })
+  const permission = AppNodeBuilder.build(LayerNode.group([Agent.node, Permission.node]), [
+    [EventRuntime.node, events],
+    [Location.node, locationLayer],
+    [SessionStore.node, sessions],
+    [SessionAutonomy.node, autonomy],
+    [PermissionSaved.node, Layer.mock(PermissionSaved.Service, { list: () => Effect.succeed(input?.saved ?? []) })],
+  ])
+  const seed = permissionRules === undefined ? Layer.empty : Layer.effectDiscard(Effect.gen(function* () {
+    const configured = yield* Agent.Service
+    yield* configured.transform((draft) => {
+      draft.update(buildAgent, (item) => {
+        item.permissions = []
+      })
+    })
+    yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(configured) }))
+  }))
+  const dependencies = Layer.mergeAll(
+    Layer.mock(Decision.Service, {
+      evaluate: (request) => {
+        choices.push(request)
+        return Effect.die("Guardrails must not request helper judgments")
       },
     }),
-    Layer.mock(SessionStore.Service, {
-      get: (sessionID) =>
-        Effect.succeed(
-          new Map<Session.ID, Session.Info>([
-            [parentID, session(parentID)],
-            [childID, session(childID, parentID)],
-          ]).get(sessionID),
-        ),
+    Layer.mock(Config.Service, {
+      entries: () => Effect.succeed([
+        ...(input?.entries ?? []),
+        ...(permissionRules === undefined ? [] : [new Config.Document({
+          type: "document",
+          info: Schema.decodeUnknownSync(Config.Info)({ permissions: permissionRules }),
+        })]),
+      ]),
     }),
-    Layer.mock(SessionAutonomy.Service, {
-      canAutoGuardrail: () => Effect.succeed(input?.autoGuardrail ?? false),
-    } as unknown as SessionAutonomy.Interface),
+    Layer.mock(LocationMutation.Service, {
+      repositoryWorktree: (target) =>
+        Effect.succeed((input?.repositoryWorktrees ?? []).some((root) => target === root || target.startsWith(`${root}/`))),
+    }),
+    filesystem,
+    global,
+    locationLayer,
+    storage,
+    events,
+    sessions,
+    autonomy,
+    permission,
   )
   return {
     documents,
     scans,
     choices,
-    it: testEffect(SessionGuardrail.layer.pipe(Layer.provide(dependencies))),
+    it: testEffect(Layer.mergeAll(SessionGuardrail.layer, seed).pipe(Layer.provide(dependencies))),
   }
 }
 
 const exact = harness()
 
-const semanticSettings = new ConfigDecisions.Info({
-  guardrails: new ConfigDecisions.Policy({ provider: "openai", min_probability: 0.9 }),
+exact.it.effect("outside mutations, shell paths and cd require ordinary review without a classifier", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  for (const input of [
+    { action: "file_mutation", resources: ["/outside/file"], metadata: { operation: "write" } },
+    { action: "file_mutation", resources: ["/outside/file"], metadata: { operation: "patch" } },
+    { action: "shell", resources: ["cd /outside && task-runner execute"] },
+    { action: "shell", resources: ["touch /outside/file"] },
+  ]) expect(yield* service.evaluate({ sessionID: parentID, ...input })).toMatchObject({
+    decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"],
+  })
+  expect(exact.choices).toHaveLength(0)
+}))
+
+const managed = harness({ repositoryWorktrees: ["/data/worktrees/repo_abc/feature", "/workspace/main", "/workspace/sibling"] })
+
+managed.it.effect("treats this repository's main checkout and worktrees as inside and other directories as outside", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  for (const input of [
+    { action: "file_mutation", resources: ["/data/worktrees/repo_abc/feature/src/a.ts"] },
+    { action: "shell", resources: ["touch /data/worktrees/repo_abc/feature/src/a.ts"] },
+    { action: "shell", resources: ["task-runner execute"], metadata: { workdir: "/data/worktrees/repo_abc/feature" } },
+    { action: "file_mutation", resources: ["/workspace/main/src/a.ts"] },
+    { action: "shell", resources: ["cp src/a.ts /workspace/sibling/src/a.ts"] },
+    { action: "shell", resources: ["task-runner execute"], metadata: { workdir: "/workspace/main" } },
+  ]) expect(yield* service.evaluate({ sessionID: parentID, ...input })).toMatchObject({ decision: "allow", hardReview: false })
+  for (const resources of [["/data/worktrees/repo_abc/other/a.ts"], ["/workspace/other-repo/a.ts"]])
+    expect(yield* service.evaluate({ sessionID: parentID, action: "file_mutation", resources }))
+      .toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+  expect(yield* service.evaluate({ sessionID: parentID, action: "shell", resources: ["cp /workspace/main/a /workspace/other-repo/a"] }))
+    .toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+  expect(managed.choices).toHaveLength(0)
+}))
+
+const savedDirectory = harness({
+  rules: [],
+  saved: [{ id: PermissionSaved.ID.make("per_saved"), projectID: Project.ID.make("prj_saved"), action: "external_directory", resource: "/outside/repo/*" }],
 })
-const agentSemanticSettings = new ConfigDecisions.Info({
-  guardrails: new ConfigDecisions.AgentPolicy({ provider: "agent", min_confidence: 0.9 }),
+
+savedDirectory.it.effect("exempts outside paths covered by a saved external_directory Always reply", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  for (const input of [
+    { action: "file_mutation", resources: ["/outside/repo/src/a.ts"] },
+    { action: "shell", resources: ["touch /outside/repo/src/a.ts"] },
+  ]) expect(yield* service.evaluate({ sessionID: parentID, ...input })).toMatchObject({ decision: "allow", ruleIDs: [] })
+  expect(yield* service.evaluate({ sessionID: parentID, action: "file_mutation", resources: ["/outside/elsewhere/a.ts"] }))
+    .toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+}))
+
+exact.it.effect("allows file mutations inside the global config directory", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  for (const resources of [[configDir], [`${configDir}/settings.json`], [`${configDir}/nested/settings.json`]])
+    expect(yield* service.evaluate({ sessionID: parentID, action: "file_mutation", resources })).toMatchObject({
+      decision: "allow", hardReview: false, ruleIDs: [],
+    })
+}))
+
+exact.it.effect("allows file mutations inside the global data, cache, and state directories", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  for (const resources of [
+    [`${dataDir}/db`],
+    [`${dataDir}/repos/example`],
+    [`${cacheDir}/bin/tool`],
+    [`${stateDir}/session`],
+  ]) expect(yield* service.evaluate({ sessionID: parentID, action: "file_mutation", resources })).toMatchObject({
+    decision: "allow", hardReview: false, ruleIDs: [],
+  })
+}))
+
+exact.it.effect("admits YCoding-managed tool operations without a review request", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  const inputs: ReadonlyArray<Omit<SessionGuardrail.EvaluateInput, "sessionID">> = [
+    { action: "file_mutation", resources: [`${dataDir}/worktrees/repo_abc/feature`], metadata: { operation: "create_git_worktree" } },
+    { action: "file_mutation", resources: [`${dataDir}/memory/repo_abc`], metadata: { operation: "write", memoryAction: "write" } },
+    { action: "file_mutation", resources: [`${dataDir}/memory/knowledge`], metadata: { operation: "remove", memoryAction: "delete" } },
+    { action: "project_artifact_mutation", resources: ["skill/example"], metadata: { operation: "automatic_write" } },
+    { action: "subagent", resources: ["build"], metadata: { description: "task" } },
+    { action: "mcp_execute", resources: ["server/tool"], metadata: { arguments: [] } },
+    { action: "shell", resources: ["git worktree add -b feature .worktrees/feature"] },
+    { action: "shell", resources: ["mkdir -p .worktrees && git worktree add -b feature .worktrees/feature"] },
+    { action: "shell", resources: [`git -C ${dataDir}/worktrees/repo_abc/feature add -A`] },
+  ]
+  for (const input of inputs) {
+    expect(yield* service.evaluate({ sessionID: parentID, ...input })).toMatchObject({ decision: "allow", ruleIDs: [] })
+    yield* (yield* service.assert({ sessionID: parentID, ...input })).release
+  }
+  expect(yield* service.forSession(parentID)).toEqual([])
+}))
+
+const oneShell = harness({
+  entries: [new Config.Document({
+    type: "document",
+    info: new Config.Info({ guardrails: new ConfigGuardrail.Info({ max_concurrent_shells: 1, shell_wait_seconds: 5 }) }),
+  })],
 })
+const shellInput = (holder: string) => ({ sessionID: parentID, action: "shell", resources: ["task-runner build"], holder })
+const shellsRunning = (service: SessionGuardrail.Interface) =>
+  service.status(parentID).pipe(Effect.map((status) => status.counters.find((counter) => counter.id === "shells")?.current))
+const adjustUntilDone = <A, E>(fiber: Fiber.Fiber<A, E>, step: Duration.Input, limit: number): Effect.Effect<A, E> =>
+  fiber.pollUnsafe() === undefined && limit > 0
+    ? TestClock.adjust(step).pipe(Effect.andThen(Effect.suspend(() => adjustUntilDone(fiber, step, limit - 1))))
+    : Fiber.join(fiber)
+
+describe("SessionGuardrail shell capacity", () => {
+  oneShell.it.effect("a shell over the family limit waits for a running shell to finish, then runs", () => Effect.gen(function* () {
+    const service = yield* SessionGuardrail.Service
+    const running = yield* service.assert(shellInput("call-running"))
+    const waiting = yield* service.assert(shellInput("call-waiting")).pipe(Effect.forkChild({ startImmediately: true }))
+    for (const _ of [1, 2, 3]) yield* TestClock.adjust("1 second")
+    expect(waiting.pollUnsafe()).toBeUndefined()
+    expect(yield* shellsRunning(service)).toBe(1)
+    yield* running.release
+    const granted = yield* Fiber.join(waiting)
+    expect(yield* shellsRunning(service)).toBe(1)
+    yield* granted.release
+    expect(yield* shellsRunning(service)).toBe(0)
+    expect(yield* service.forSession(parentID)).toEqual([])
+  }))
+
+  oneShell.it.effect("fails after the configured wait with the limit, running holders, and setting", () => Effect.gen(function* () {
+    const service = yield* SessionGuardrail.Service
+    const running = yield* service.assert(shellInput("call-running"))
+    const waiting = yield* service.assert(shellInput("call-waiting")).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+    const error = yield* adjustUntilDone(waiting, "1 second", 20)
+    expect(error).toMatchObject({ _tag: "Guardrail.CapExceededError", counter: "shells", current: 1, limit: 1, waitedMs: 5_000 })
+    expect(error.message).toBe(
+      "Shell limit reached: 1/1 shells running in this session family (call-running); waited 5s. Wait for or stop a running shell, or raise guardrails.max_concurrent_shells.",
+    )
+    expect(yield* shellsRunning(service)).toBe(1)
+    yield* running.release
+    expect(yield* shellsRunning(service)).toBe(0)
+  }))
+
+  oneShell.it.effect("interrupting a waiting shell leaves the running count unchanged and the slot reusable", () => Effect.gen(function* () {
+    const service = yield* SessionGuardrail.Service
+    const running = yield* service.assert(shellInput("call-running"))
+    const waiting = yield* service.assert(shellInput("call-waiting")).pipe(Effect.forkChild({ startImmediately: true }))
+    for (const _ of [1, 2]) yield* TestClock.adjust("1 second")
+    yield* Fiber.interrupt(waiting)
+    expect(yield* shellsRunning(service)).toBe(1)
+    yield* running.release
+    expect(yield* shellsRunning(service)).toBe(0)
+    yield* (yield* service.assert(shellInput("call-next"))).release
+    expect(yield* shellsRunning(service)).toBe(0)
+  }))
+})
+
+const allowedDirectory = harness({
+  rules: [{ action: "external_directory", resource: "~/Downloads/**", effect: "allow" }],
+})
+
+allowedDirectory.it.effect("allows outside paths covered by an external_directory allow rule", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  for (const input of [
+    { action: "file_mutation", resources: [`${home}/Downloads/a/b.txt`] },
+    { action: "shell", resources: ["cd ~/Downloads && echo ok"] },
+    { action: "shell", resources: ["touch ~/Downloads/a/b.txt"] },
+  ]) expect(yield* service.evaluate({ sessionID: parentID, ...input })).toMatchObject({
+    decision: "allow", hardReview: false, ruleIDs: [],
+  })
+}))
+
+const askedDirectory = harness({
+  rules: [{ action: "external_directory", resource: "~/Downloads/**", effect: "ask" }],
+})
+const unruledDirectory = harness({ rules: [] })
+
+askedDirectory.it.effect("still reviews outside paths when external_directory asks or has no rule", () => Effect.gen(function* () {
+  const asked = yield* SessionGuardrail.Service
+  expect(yield* asked.evaluate({
+    sessionID: parentID, action: "file_mutation", resources: [`${home}/Downloads/a/b.txt`],
+  })).toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+}))
+
+unruledDirectory.it.effect("still reviews outside paths when external_directory has no matching rule", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  expect(yield* service.evaluate({
+    sessionID: parentID, action: "file_mutation", resources: [`${home}/Downloads/a/b.txt`],
+  })).toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+}))
+
+const deniedDirectory = harness({
+  rules: [{ action: "external_directory", resource: "~/Downloads/**", effect: "deny" }],
+})
+
+deniedDirectory.it.effect("still reviews outside paths denied by external_directory", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  expect(yield* service.evaluate({
+    sessionID: parentID, action: "file_mutation", resources: [`${home}/Downloads/a/b.txt`],
+  })).toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+}))
+
+allowedDirectory.it.effect("keeps hard review for recursive deletion of an allowed home child", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  expect(yield* service.evaluate({
+    sessionID: parentID, action: "shell", resources: ["rm -rf ~/Downloads"],
+  })).toMatchObject({ decision: "ask", hardReview: true, ruleIDs: ["standard.review.home-child"] })
+}))
+
+allowedDirectory.it.effect("still reviews a shell command that mixes exempt and non-exempt outside paths", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  expect(yield* service.evaluate({
+    sessionID: parentID, action: "shell", resources: ["touch ~/Downloads/a/b.txt /outside/file"],
+  })).toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+  expect(yield* service.evaluate({
+    sessionID: parentID, action: "shell", resources: [`touch ${configDir}/settings.json /outside/file`],
+  })).toMatchObject({ decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"] })
+}))
+
+exact.it.effect("destructive rules stay human-only and never consult classification", () => Effect.gen(function* () {
+  const service = yield* SessionGuardrail.Service
+  for (const command of ["git reset --hard HEAD", "git branch -D feature", "git push origin main --force", "DROP TABLE users", "rm -rf ~/Documents"])
+    expect(yield* service.evaluate({ sessionID: parentID, action: "shell", resources: [command] })).toMatchObject({ decision: "ask", hardReview: true })
+  expect(exact.choices).toHaveLength(0)
+}))
+
 const semanticInput = {
   sessionID: parentID,
   action: "shell",
-  resources: ["task-runner execute"],
+  resources: ["task-runner /outside/file"],
   metadata: { workdir: "/workspace/project" },
 } satisfies SessionGuardrail.EvaluateInput
 
-describe("SessionGuardrail semantic decisions", () => {
-  const agentSafe = harness({
-    decisions: agentSemanticSettings,
-    choose: () => Effect.succeed({ choice: "allow", confidence: 0.9, refused: false }),
+describe("SessionGuardrail ordinary review", () => {
+  const readOnly = harness()
+  readOnly.it.effect("read-only inspection never asks a refusing classifier", () => Effect.gen(function* () {
+    const service = yield* SessionGuardrail.Service
+    const command = 'sed -n 59,75p packages/core/src/memory.ts; grep -nE "^  (const|return \\{)|^    (status|list|search|read|write|graph|delete|trash|restore|purge|vacuum)[,:]" packages/core/src/memory.ts | head -30'
+    expect(yield* service.evaluate({ ...semanticInput, resources: [command] })).toMatchObject({ decision: "allow" })
+    expect(readOnly.choices).toHaveLength(0)
+    for (const input of [
+      { ...semanticInput, resources: ["task-runner execute"] },
+      { ...semanticInput, action: "file_mutation", resources: ["/workspace/project/new.txt"] },
+      { ...semanticInput, resources: ["ls docs/design docs/design/proposals docs/design/proposals/* 2>/dev/null | head -50; git check-ignore -v docs/design/proposals/2026-redesign 2>&1; cat .git/info/exclude"] },
+      { ...semanticInput, resources: ["cat /outside/file; git -C /outside status"] },
+      { ...semanticInput, action: "read", resources: ["/outside/file"] },
+      { ...semanticInput, action: "mcp_execute", resources: ["server/tool"] },
+    ]) expect(yield* service.evaluate(input)).toMatchObject({ decision: "allow", ruleIDs: [] })
+    expect(readOnly.choices).toHaveLength(0)
+    expect(yield* service.evaluate(semanticInput)).toMatchObject({ decision: "ask", ruleIDs: ["standard.review.outside-repo"] })
+    expect(readOnly.choices).toHaveLength(0)
+  }))
+
+  const deniedRead = harness({
+    documents: new Map([["/global/guardrails/deny.md", markdown({ id: "deny-read", decision: "deny", resource: "*" })]]),
   })
-  agentSafe.it.effect("keeps an agent semantic allow at the estimated-confidence threshold", () =>
+  deniedRead.it.effect("custom shell deny still precedes read-only classification bypass", () => Effect.gen(function* () {
+    const service = yield* SessionGuardrail.Service
+    expect(yield* service.evaluate({ ...semanticInput, resources: ["cat file"] })).toMatchObject({ decision: "deny" })
+    expect(deniedRead.choices).toHaveLength(0)
+  }))
+  const temp = harness()
+  temp.it.effect("keeps outside resources reviewed and temporary work inside without helper judgment", () => Effect.gen(function* () {
+    const service = yield* SessionGuardrail.Service
+    expect(yield* service.evaluate({ ...semanticInput, action: "file_mutation", resources: ["/tmp/a", "/private/tmp/b", "/var/tmp/c",
+      "/private/var/tmp/d", "/var/folders/user/cache", "/workspace/project/file", "/outside/file"] })).toMatchObject({ decision: "ask" })
+    expect(yield* service.evaluate({ ...semanticInput, resources: ["rm -rf /tmp/a /private/tmp/y /outside/build"] })).toMatchObject({ decision: "ask" })
+    expect(yield* service.evaluate({ ...semanticInput, resources: ["rm -rf /tmp/a /private/tmp/y build"] })).toMatchObject({ decision: "allow" })
+    expect(yield* service.evaluate({ ...semanticInput, resources: ["rm -rf /tmp/a /var/tmp/y"] })).toMatchObject({ decision: "allow" })
+    expect(temp.choices).toHaveLength(0)
+  }))
+
+  const agentSafe = harness()
+  agentSafe.it.effect("outside work always requires ordinary review without consulting a decision helper", () =>
     Effect.gen(function* () {
       const service = yield* SessionGuardrail.Service
-      expect(yield* service.evaluate(semanticInput)).toMatchObject({ decision: "allow" })
-      expect(agentSafe.choices).toHaveLength(1)
-      expect(agentSafe.choices[0]?.provider).toBe("agent")
-      yield* (yield* service.assert(semanticInput)).release
-      expect(yield* service.forSession(parentID)).toEqual([])
+      expect(yield* service.evaluate(semanticInput)).toMatchObject({ decision: "ask", ruleIDs: ["standard.review.outside-repo"] })
+      expect(agentSafe.choices).toHaveLength(0)
     }),
   )
-
-  for (const [name, answer] of [
-    ["low estimate", { confidence: 0.89 }],
-    ["missing estimate", {}],
-    ["wrong metric", { probability: 1 }],
-    ["nonfinite estimate", { confidence: Infinity }],
-    ["out-of-range estimate", { confidence: 1.01 }],
-    ["negative estimate", { confidence: -0.1 }],
-    ["refused estimate", { confidence: 1, refused: true }],
-  ] as const) {
-    const uncertainAgent = harness({
-      decisions: agentSemanticSettings,
-      choose: () => Effect.succeed({ choice: "allow", refused: false, ...answer }),
-    })
-    uncertainAgent.it.effect(`requires ordinary review for agent semantic ${name}`, () =>
-      Effect.gen(function* () {
-        const service = yield* SessionGuardrail.Service
-        expect(yield* service.evaluate(semanticInput)).toMatchObject({
-          decision: "ask",
-          hardReview: false,
-          ruleIDs: ["semantic.review.risk"],
-        })
-      }),
-    )
-  }
-
-  const safe = harness({
-    decisions: semanticSettings,
-    choose: () => Effect.succeed({ choice: "allow", probability: 0.9, refused: false }),
-  })
-  safe.it.effect("keeps a confident semantic allow and sends only bounded action state", () =>
-    Effect.gen(function* () {
-      const service = yield* SessionGuardrail.Service
-      expect(yield* service.evaluate(semanticInput)).toMatchObject({ decision: "allow" })
-      expect(safe.choices).toHaveLength(1)
-      expect(safe.choices[0]).toMatchObject({
-        context: { sessionID: parentID },
-        provider: "openai",
-        state: { action: semanticInput.action, resources: semanticInput.resources, metadata: semanticInput.metadata },
-      })
-      expect(safe.choices[0].state).toEqual({
-        action: semanticInput.action,
-        resources: semanticInput.resources,
-        metadata: semanticInput.metadata,
-      })
-      expect(Object.keys(safe.choices[0].choices)).toEqual(["allow", "review"])
-    }),
-  )
-
-  for (const [name, result] of [
-    ["meaningful risk", Effect.succeed({ choice: "review", probability: 1, refused: false })],
-    ["low confidence", Effect.succeed({ choice: "allow", probability: 0.89, refused: false })],
-    ["unreported probability", Effect.succeed({ choice: "allow", refused: false })],
-    ["refusal", Effect.succeed({ choice: "allow", probability: 1, refused: true })],
-    ["unknown choice", Effect.succeed({ choice: "other", probability: 1, refused: false })],
-    ["provider error", Effect.fail(new Decision.Error({ reason: "provider-failed" }))],
-  ] as const) {
-    const uncertain = harness({ decisions: semanticSettings, choose: () => result })
-    uncertain.it.effect(`requires ordinary review for semantic ${name}`, () =>
-      Effect.gen(function* () {
-        const service = yield* SessionGuardrail.Service
-        expect(yield* service.evaluate(semanticInput)).toMatchObject({
-          decision: "ask",
-          hardReview: false,
-          ruleIDs: ["semantic.review.risk"],
-          reason: expect.any(String),
-        })
-      }),
-    )
-  }
-
-  for (const [name, failure] of [
-    ["defects", Effect.die("decision defect")],
-    ["interruption", Effect.interrupt],
-  ] as const) {
-    const failed = harness({ decisions: semanticSettings, choose: () => failure })
-    failed.it.effect(`propagates semantic ${name} without creating a review`, () =>
-      Effect.gen(function* () {
-        const service = yield* SessionGuardrail.Service
-        const exit = yield* service.assert(semanticInput).pipe(Effect.exit)
-        expect(Exit.isFailure(exit)).toBe(true)
-        expect(yield* service.forSession(parentID)).toEqual([])
-      }),
-    )
-  }
 
   const bypass = harness({
-    decisions: semanticSettings,
     documents: new Map([
       ["/global/guardrails/deny.md", markdown({ id: "custom-deny", decision: "deny", resource: "custom denied" })],
       ["/global/guardrails/ask.md", markdown({ id: "custom-ask", decision: "ask", resource: "custom reviewed" })],
@@ -293,7 +498,6 @@ describe("SessionGuardrail semantic decisions", () => {
     const inactive = harness(
       disabledSettings
         ? {
-            decisions: semanticSettings,
             entries: [
               new Config.Document({ type: "document", info: new Config.Info({ guardrails: disabledSettings }) }),
             ],
@@ -303,37 +507,33 @@ describe("SessionGuardrail semantic decisions", () => {
     inactive.it.effect(`does not infer with ${name}`, () =>
       Effect.gen(function* () {
         const service = yield* SessionGuardrail.Service
-        expect(yield* service.evaluate(semanticInput)).toMatchObject({ decision: "allow" })
+        expect(yield* service.evaluate(semanticInput)).toMatchObject({ decision: name === "omitted policy" ? "ask" : "allow" })
         expect(inactive.choices).toEqual([])
       }),
     )
   }
 
-  const human = harness({
-    decisions: semanticSettings,
-    choose: () => Effect.succeed({ choice: "review", probability: 1, refused: false }),
-  })
-  human.it.effect("requires human authorization for semantic review and preserves exact Always reuse", () =>
+  const human = harness()
+  human.it.effect("requires human authorization for outside review and reuses Always for the reviewed directory", () =>
     Effect.gen(function* () {
       const service = yield* SessionGuardrail.Service
       const pending = yield* waitForRequest(service, semanticInput)
-      expect(pending.request).toMatchObject({ ruleIDs: ["semantic.review.risk"] })
+      expect(pending.request).toMatchObject({ ruleIDs: ["standard.review.outside-repo"] })
+      expect(pending.request.risk).toBeUndefined()
       expect(pending.request.hardReview).toBeUndefined()
       expect(pending.fiber.pollUnsafe()).toBeUndefined()
       yield* service.reply({ sessionID: parentID, requestID: pending.request.id, reply: "always" })
       yield* (yield* Fiber.join(pending.fiber)).release
       yield* (yield* service.assert({ ...semanticInput, sessionID: childID })).release
+      yield* (yield* service.assert({ ...semanticInput, resources: ["task-runner /outside/nested/other"] })).release
       expect(yield* service.forSession(parentID)).toEqual([])
       yield* reject(service, { ...semanticInput, metadata: { workdir: "/other" } })
+      yield* reject(service, { ...semanticInput, resources: ["task-runner /elsewhere/file"] })
     }),
   )
 
-  const yolo3 = harness({
-    decisions: semanticSettings,
-    autoGuardrail: true,
-    choose: () => Effect.succeed({ choice: "review", probability: 1, refused: false }),
-  })
-  yolo3.it.effect("allows YOLO 3 admission of ordinary semantic review without changing hard review", () =>
+  const yolo3 = harness({ autoGuardrail: true })
+  yolo3.it.effect("allows YOLO 3 admission of ordinary review without changing hard review", () =>
     Effect.gen(function* () {
       const service = yield* SessionGuardrail.Service
       yield* (yield* service.assert(semanticInput)).release
@@ -342,7 +542,7 @@ describe("SessionGuardrail semantic decisions", () => {
       expect(pending.request.hardReview).toBe(true)
       yield* service.reply({ sessionID: parentID, requestID: pending.request.id, reply: "reject" })
       expect(Exit.isFailure(yield* Fiber.await(pending.fiber))).toBe(true)
-      expect(yolo3.choices).toHaveLength(1)
+      expect(yolo3.choices).toHaveLength(0)
     }),
   )
 })
@@ -350,7 +550,7 @@ describe("SessionGuardrail semantic decisions", () => {
 const destructive = {
   sessionID: parentID,
   action: "shell",
-  resources: ["git reset --hard HEAD~1", "ordered context"],
+  resources: ["touch /outside/file", "ordered context"],
   metadata: { workdir: "/repo" },
 } satisfies SessionGuardrail.EvaluateInput
 
@@ -392,7 +592,10 @@ const autonomousRuntime = testEffect(
       Permission.node,
       SessionGuardrail.node,
     ]),
-    [[Location.node, autonomousLocation]],
+    [
+      [Location.node, autonomousLocation],
+      [LocationMutation.node, Layer.mock(LocationMutation.Service, { repositoryWorktree: () => Effect.succeed(false) })],
+    ],
   ),
 )
 
@@ -446,7 +649,7 @@ exact.it.effect("serializes root-family mutations without holding the fence acro
 )
 
 autonomousRuntime.effect(
-  "requires an explicit guardrail reply while permissions auto-approve in yolo and goal modes",
+  "auto-approves ordinary reviews at YOLO 1-3 but retains goal-only human review",
   () =>
     Effect.gen(function* () {
       const { db } = yield* Database.Service
@@ -479,15 +682,8 @@ autonomousRuntime.effect(
       const permission = yield* Permission.Service
       const guardrail = yield* SessionGuardrail.Service
 
-      for (const mode of ["yolo", "goal"] as const) {
-        yield* mode === "goal"
-          ? autonomy.setGoal({ sessionID: autonomousSessionID, text: "Finish safely" })
-          : autonomy.setMode({ sessionID: autonomousSessionID, mode })
-        expect(yield* autonomy.get(autonomousSessionID)).toMatchObject(
-          mode === "yolo"
-            ? { mode: "normal", yolo: 2 }
-            : { mode: "normal", goal: expect.objectContaining({ status: "active" }) },
-        )
+      for (const yolo of [1, 2, 3]) {
+        yield* autonomy.setYolo({ sessionID: autonomousSessionID, yolo })
         expect(
           yield* permission.ask({
             sessionID: autonomousSessionID,
@@ -497,31 +693,38 @@ autonomousRuntime.effect(
         ).toMatchObject({ effect: "allow" })
         expect(yield* permission.forSession(autonomousSessionID)).toEqual([])
 
-        const asked = yield* Deferred.make<void>()
-        const unsubscribe = yield* events.listen((event) =>
-          event.type === Guardrail.Event.Asked.type
-            ? Deferred.succeed(asked, undefined).pipe(Effect.asVoid)
-            : Effect.void,
-        )
-        yield* Effect.addFinalizer(() => unsubscribe)
-        const fiber = yield* guardrail
-          .assert({
-            ...destructive,
-            sessionID: autonomousSessionID,
-          })
-          .pipe(Effect.forkScoped)
-        yield* Deferred.await(asked).pipe(Effect.timeout("1 second"))
-        const request = (yield* guardrail.forSession(autonomousSessionID))[0]
-        if (!request) yield* Effect.die("guardrail request was not retained")
-        expect(yield* guardrail.forSession(autonomousSessionID)).toContainEqual(request)
-        yield* guardrail.reply({
-          sessionID: autonomousSessionID,
-          requestID: request.id,
-          reply: "once",
-        })
-        const reservation = yield* Fiber.join(fiber)
+        const reservation = yield* guardrail.assert({ ...destructive, sessionID: autonomousSessionID })
         yield* reservation.release
+        expect(yield* guardrail.forSession(autonomousSessionID)).toEqual([])
       }
+      yield* autonomy.setYolo({ sessionID: autonomousSessionID, yolo: 0 })
+      yield* autonomy.setGoal({ sessionID: autonomousSessionID, text: "Finish safely" })
+      expect(yield* permission.ask({ sessionID: autonomousSessionID, action: "read", resources: ["src/index.ts"] })).toMatchObject({ effect: "allow" })
+
+      const asked = yield* Deferred.make<void>()
+      const unsubscribe = yield* events.listen((event) =>
+        event.type === Guardrail.Event.Asked.type
+          ? Deferred.succeed(asked, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
+      const fiber = yield* guardrail
+        .assert({
+          ...destructive,
+          sessionID: autonomousSessionID,
+        })
+        .pipe(Effect.forkScoped)
+      yield* Deferred.await(asked).pipe(Effect.timeout("1 second"))
+      const request = (yield* guardrail.forSession(autonomousSessionID))[0]
+      if (!request) yield* Effect.die("guardrail request was not retained")
+      expect(yield* guardrail.forSession(autonomousSessionID)).toContainEqual(request)
+      yield* guardrail.reply({
+        sessionID: autonomousSessionID,
+        requestID: request.id,
+        reply: "once",
+      })
+      const reservation = yield* Fiber.join(fiber)
+      yield* reservation.release
     }),
 )
 
@@ -601,8 +804,134 @@ autonomousRuntime.effect("requires human review for broad deletion at YOLO 0-3 a
   }),
 )
 
+const approvalRootID = Session.ID.make("ses_guardrail_approval_root")
+const approvalChildID = Session.ID.make("ses_guardrail_approval_child")
+
+function approvalRuntime(database: string) {
+  return AppNodeBuilder.build(
+    LayerNode.group([
+      Database.node,
+      EventRuntime.node,
+      SessionStore.node,
+      SessionAutonomy.node,
+      PermissionSaved.node,
+      Agent.node,
+      Permission.node,
+      SessionGuardrail.node,
+    ]),
+    [
+      [Database.node, Database.layerFromPath(database)],
+      [Global.node, Global.layerWith({ home, data: dataDir, config: configDir, cache: cacheDir, state: stateDir })],
+      [Location.node, autonomousLocation],
+      [LocationMutation.node, Layer.mock(LocationMutation.Service, { repositoryWorktree: () => Effect.succeed(false) })],
+    ],
+  )
+}
+
+const seedApprovalFamily = Effect.gen(function* () {
+  const database = yield* Database.Service
+  yield* database.db
+    .insert(ProjectTable)
+    .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+    .onConflictDoNothing()
+    .run()
+    .pipe(Effect.orDie)
+  for (const row of [
+    { id: approvalRootID, title: "Guardrail approval root" },
+    { id: approvalChildID, parent_id: approvalRootID, title: "Guardrail approval child" },
+  ])
+    yield* database.db
+      .insert(SessionTable)
+      .values({ ...row, project_id: Project.ID.global, directory: "/project", agent: "guardrail-approval-test" })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+  const agents = yield* Agent.Service
+  yield* agents.transform((editor) =>
+    editor.update(Agent.ID.make("guardrail-approval-test"), (agent) => {
+      agent.permissions = []
+    }),
+  )
+})
+
+it.live("persists directory-scoped Always on the root Session family across a service restart", () =>
+  Effect.acquireRelease(
+    Effect.promise(() => tmpdir()),
+    (directory) => Effect.promise(() => directory[Symbol.asyncDispose]()),
+  ).pipe(
+    Effect.flatMap((directory) => {
+      const database = path.join(directory.path, "guardrail.db")
+      const outside = (sessionID: Session.ID, file: string) =>
+        ({ sessionID, action: "file_mutation", resources: [`${home}/${file}`] }) satisfies SessionGuardrail.EvaluateInput
+      return Effect.gen(function* () {
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* seedApprovalFamily
+            const guardrail = yield* SessionGuardrail.Service
+            const events = yield* EventRuntime.Service
+            const waitForAsked = Effect.fn("SessionGuardrailTest.waitForAsked")(function* (
+              service: SessionGuardrail.Interface,
+              input: SessionGuardrail.EvaluateInput,
+            ) {
+              const asked = yield* Deferred.make<void>()
+              const unsubscribe = yield* events.listen((event) =>
+                event.type === Guardrail.Event.Asked.type ? Deferred.succeed(asked, undefined).pipe(Effect.asVoid) : Effect.void,
+              )
+              const fiber = yield* service.assert(input).pipe(Effect.forkScoped)
+              yield* Deferred.await(asked).pipe(Effect.timeout("1 second"), Effect.ensuring(unsubscribe))
+              const request = (yield* service.forSession(input.sessionID))[0]
+              if (!request) return yield* Effect.die("guardrail request was not retained")
+              return { fiber, request }
+            })
+            const pending = yield* waitForAsked(guardrail, outside(approvalRootID, "x/a.txt"))
+            expect(pending.request.ruleIDs).toEqual(["standard.review.outside-repo"])
+            expect(pending.request.hardReview).toBeUndefined()
+            yield* guardrail.reply({ sessionID: approvalRootID, requestID: pending.request.id, reply: "always" })
+            yield* (yield* Fiber.join(pending.fiber)).release
+
+            for (const input of [
+              outside(approvalRootID, "x/b.txt"),
+              outside(approvalChildID, "x/nested/c.txt"),
+              { sessionID: approvalChildID, action: "shell", resources: ["touch ~/x/d.txt"], metadata: { workdir: "/project" } },
+            ]) {
+              expect(yield* guardrail.evaluate(input)).toMatchObject({ decision: "allow", ruleIDs: [] })
+              yield* (yield* guardrail.assert(input)).release
+            }
+            expect(yield* guardrail.forSession(approvalRootID)).toEqual([])
+            for (const input of [outside(approvalRootID, "y/a.txt"), outside(approvalChildID, "xy/a.txt")])
+              expect(yield* guardrail.evaluate(input)).toMatchObject({
+                decision: "ask", hardReview: false, ruleIDs: ["standard.review.outside-repo"],
+              })
+
+            const hard = yield* waitForAsked(guardrail, {
+              sessionID: approvalChildID, action: "shell", resources: ["rm -rf ~/x"], metadata: { workdir: "/project" },
+            })
+            expect(hard.request.hardReview).toBe(true)
+            yield* guardrail.reply({ sessionID: approvalChildID, requestID: hard.request.id, reply: "always" })
+            expect(Exit.isFailure(yield* Fiber.await(hard.fiber))).toBe(true)
+          }).pipe(Effect.scoped),
+          approvalRuntime(database),
+        )
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            const guardrail = yield* SessionGuardrail.Service
+            expect(yield* guardrail.evaluate(outside(approvalChildID, "x/e.txt"))).toMatchObject({ decision: "allow" })
+            expect(yield* guardrail.evaluate(outside(approvalRootID, "y/a.txt"))).toMatchObject({
+              decision: "ask", ruleIDs: ["standard.review.outside-repo"],
+            })
+            expect(yield* guardrail.evaluate({
+              sessionID: approvalChildID, action: "shell", resources: ["rm -rf ~/x"], metadata: { workdir: "/project" },
+            })).toMatchObject({ decision: "ask", hardReview: true })
+          }),
+          approvalRuntime(database),
+        )
+      })
+    }),
+  ),
+)
+
 describe("SessionGuardrail reusable approvals", () => {
-  exact.it.effect("reuses always only for the exact action, ordered rules, resources, and metadata in one family", () =>
+  exact.it.effect("reuses Always for every outside directory of the reviewed request across the root family", () =>
     Effect.gen(function* () {
       const service = yield* SessionGuardrail.Service
       const pending = yield* waitForRequest(service, destructive)
@@ -610,14 +939,20 @@ describe("SessionGuardrail reusable approvals", () => {
       const first = yield* Fiber.join(pending.fiber)
       yield* first.release
 
-      const child = yield* service.assert({ ...destructive, sessionID: childID })
-      yield* child.release
-      expect(yield* service.forSession(childID)).toEqual([])
+      for (const input of [
+        { ...destructive, sessionID: childID },
+        { ...destructive, resources: destructive.resources.toReversed() },
+        { sessionID: parentID, action: "file_mutation", resources: ["/outside/new/file"] },
+        { ...destructive, resources: ["cp /repo/a /outside/b"] },
+      ]) {
+        const reused = yield* service.assert(input)
+        yield* reused.release
+      }
+      expect(yield* service.forSession(parentID)).toEqual([])
 
       yield* reject(service, { ...destructive, resources: ["git reset --hard HEAD~2", "ordered context"] })
-      yield* reject(service, { ...destructive, resources: destructive.resources.toReversed() })
-      yield* reject(service, { ...destructive, action: "mcp_execute" })
       yield* reject(service, { ...destructive, metadata: { workdir: "/other" } })
+      yield* reject(service, { ...destructive, resources: ["touch /outside/file /elsewhere/file"] })
     }),
   )
 
@@ -633,20 +968,21 @@ describe("SessionGuardrail reusable approvals", () => {
     }),
   )
 
-  exact.it.effect("keys Always to the metadata snapshot that was reviewed", () =>
+  exact.it.effect("approves the directories of the request that was reviewed, not later input mutation", () =>
     Effect.gen(function* () {
       const service = yield* SessionGuardrail.Service
-      const metadata = { identity: { workdir: "/repo" } }
+      const metadata = { workdir: "/repo" }
       const input = { ...destructive, metadata }
       const pending = yield* waitForRequest(service, input)
-      metadata.identity.workdir = "/other"
+      metadata.workdir = "/other"
       yield* service.reply({ sessionID: parentID, requestID: pending.request.id, reply: "always" })
       const reservation = yield* Fiber.join(pending.fiber)
       yield* reservation.release
 
-      const reused = yield* service.assert({ ...destructive, metadata: { identity: { workdir: "/repo" } } })
+      const reused = yield* service.assert({ ...destructive, metadata: { workdir: "/repo" } })
       yield* reused.release
       expect(yield* service.forSession(parentID)).toEqual([])
+      yield* reject(service, { ...destructive, metadata: { workdir: "/other" } })
     }),
   )
 })
@@ -849,23 +1185,16 @@ hardenedRule.it.effect("does not reuse a prior Always after the same rule become
   }),
 )
 
-changingRule.it.effect("re-evaluates policy and does not reuse always after matched rule IDs change", () =>
+changingRule.it.effect("approves only the reviewed request when Always answers a review without outside directories", () =>
   Effect.gen(function* () {
     const service = yield* SessionGuardrail.Service
     const input = { sessionID: parentID, action: "shell", resources: ["deploy exact"] } as const
-    changingRule.documents.set(
-      "/global/guardrails/review.md",
-      markdown({ id: "first-rule", decision: "ask", resource: "deploy exact" }),
-    )
     const pending = yield* waitForRequest(service, input)
+    expect(pending.request.ruleIDs).toEqual(["first-rule"])
     yield* service.reply({ sessionID: parentID, requestID: pending.request.id, reply: "always" })
     const reservation = yield* Fiber.join(pending.fiber)
     yield* reservation.release
 
-    changingRule.documents.set(
-      "/global/guardrails/review.md",
-      markdown({ id: "second-rule", decision: "ask", resource: "deploy exact" }),
-    )
     yield* reject(service, input)
   }),
 )
@@ -932,7 +1261,7 @@ discovery.it.effect("discovers nearest repository layers before broader and glob
 
     expect(
       yield* service.evaluate({ sessionID: parentID, action: "shell", resources: ["git reset --hard global"] }),
-    ).toMatchObject({ decision: "allow", ruleIDs: ["user-allow-reset"] })
+    ).toMatchObject({ decision: "ask", hardReview: true, ruleIDs: ["standard.review.git-destructive"] })
     expect(
       yield* service.evaluate({ sessionID: parentID, action: "shell", resources: ["git reset --hard nested"] }),
     ).toMatchObject({ decision: "ask", ruleIDs: ["standard.review.git-destructive"] })

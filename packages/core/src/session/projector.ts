@@ -10,6 +10,8 @@ import { SessionEvent } from "./event"
 import { WorkspaceTable } from "../control-plane/workspace.sql"
 import { SessionMessage } from "./message"
 import { SessionSchema } from "./schema"
+import { AppProcess } from "../process"
+import { ShellLedger } from "../shell/ledger"
 import { SessionMessageUpdater } from "./message-updater"
 import { SessionPending } from "./pending"
 import { SessionPermissionCeiling } from "./permission-ceiling"
@@ -31,6 +33,8 @@ import { EventTable } from "../event/sql"
 import { Money } from "@ycoding-ai/schema/money"
 import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
 import { SessionContextState } from "./context-state"
+import { HistoryPrunedError } from "./error"
+import { SessionHistory } from "./history"
 
 type DatabaseService = Database.Interface["db"]
 type CurrentDurableEvent = Extract<SessionEvent.Event, { readonly durable: object }>
@@ -153,6 +157,9 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
         .get()
         .pipe(Effect.orDie)
     : undefined
+  const checkpoint = yield* SessionContextState.checkpoint(db, event.data.parentID)
+  if (event.data.from && checkpoint && (!boundary || boundary.seq <= checkpoint.coveredThrough.seq))
+    return yield* Effect.die(new HistoryPrunedError({ sessionID: event.data.parentID, messageID: event.data.from }))
   if (event.data.from && !boundary)
     return yield* Effect.die(new Error(`Fork boundary message not found: ${event.data.from}`))
   const copied = yield* db
@@ -201,7 +208,24 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
     .pipe(Effect.orDie)
   if (!stored) return yield* Effect.die(new SessionAlreadyProjected())
 
-  let cursor = -1
+  if (checkpoint) {
+    const { id: _, type, ...data } = encodeMessage(SessionHistory.checkpointMessage(checkpoint).message)
+    yield* db
+      .insert(SessionMessageTable)
+      .values({
+        id: SessionMessage.ID.create(),
+        session_id: event.data.sessionID,
+        type,
+        seq: checkpoint.coveredThrough.seq,
+        time_created: checkpoint.timeActivated,
+        time_updated: checkpoint.timeActivated,
+        data,
+      })
+      .run()
+      .pipe(Effect.orDie)
+  }
+
+  let cursor = checkpoint?.coveredThrough.seq ?? -1
   while (copiedSeq !== undefined) {
     const rows = yield* db
       .select()
@@ -446,11 +470,22 @@ function run(db: DatabaseService, event: MessageEvent) {
       appendMessage,
     }
     yield* SessionMessageUpdater.update(adapter, event)
-    if (event.type === SessionEvent.Step.Ended.type || event.type === SessionEvent.Step.Failed.type ||
-      event.type === SessionEvent.Execution.Succeeded.type || event.type === SessionEvent.Execution.Failed.type ||
-      event.type === SessionEvent.Execution.Interrupted.type)
-      yield* db.update(SessionTable).set({ time_active: sql`coalesce(max(${SessionTable.time_active}, ${DateTime.toEpochMillis(event.created)}), ${DateTime.toEpochMillis(event.created)})`, time_updated: sql`${SessionTable.time_updated}` })
-        .where(eq(SessionTable.id, event.data.sessionID)).run().pipe(Effect.orDie)
+    if (
+      event.type === SessionEvent.Step.Ended.type ||
+      event.type === SessionEvent.Step.Failed.type ||
+      event.type === SessionEvent.Execution.Succeeded.type ||
+      event.type === SessionEvent.Execution.Failed.type ||
+      event.type === SessionEvent.Execution.Interrupted.type
+    )
+      yield* db
+        .update(SessionTable)
+        .set({
+          time_active: sql`coalesce(max(${SessionTable.time_active}, ${DateTime.toEpochMillis(event.created)}), ${DateTime.toEpochMillis(event.created)})`,
+          time_updated: sql`${SessionTable.time_updated}`,
+        })
+        .where(eq(SessionTable.id, event.data.sessionID))
+        .run()
+        .pipe(Effect.orDie)
   })
 }
 
@@ -566,9 +601,11 @@ const incrementOrchestrationRevision = (db: DatabaseService, parentID: SessionSc
 const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
   db: DatabaseService,
   event: typeof SessionEvent.Task.Updated.Type,
+  owner: ShellLedger.Process | undefined,
 ) {
   const change = event.data.change
   const time = DateTime.toEpochMillis(event.created)
+  const claim = { owner_pid: owner?.pid ?? null, owner_started: owner?.started ?? null }
   if (change.type === "launched") {
     const stored = yield* db
       .insert(SessionTaskTable)
@@ -586,6 +623,7 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
         delivery: change.delivery,
         state: "starting",
         attempt_started: false,
+        ...claim,
         revision: 0,
         time_created: time,
         time_updated: time,
@@ -655,7 +693,7 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
 
   if (change.type === "started") {
     if (task.state === "starting") {
-      yield* update({ state: "running" })
+      yield* update({ state: "running", ...claim })
       return
     }
     if (!["cancelled", "completed", "failed", "lost"].includes(task.state)) return yield* conflict()
@@ -668,6 +706,7 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
       question_data: null,
       question_time: null,
       attempt_started: false,
+      ...claim,
     })
     return
   }
@@ -701,6 +740,7 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
       question: null,
       question_data: null,
       question_time: null,
+      ...claim,
     })
     return
   }
@@ -728,7 +768,7 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
       yield* notify("failed", change.excerpt ?? SessionOrchestration.truncateUtf8(change.error, 16 * 1024))
     return
   }
-  if (task.state !== "running") return yield* conflict()
+  if (!["starting", "running", "waiting", "cancelling"].includes(task.state)) return yield* conflict()
   yield* update({ state: "lost" })
   yield* notify("lost", change.excerpt)
 })
@@ -745,6 +785,8 @@ const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const events = yield* EventRuntime.Service
     const db = (yield* Database.Service).db
+    const appProcess = yield* AppProcess.Service
+    const owner = yield* ShellLedger.identify(appProcess, process.pid)
     yield* events.project(SessionEvent.Created, (event) =>
       Effect.gen(function* () {
         const parentDaybreak = event.data.parentID
@@ -877,6 +919,14 @@ const layer = Layer.effectDiscard(
           .pipe(Effect.orDie)
       }),
     )
+    yield* events.project(SessionEvent.ProfileBound, (event) =>
+      db
+        .update(SessionTable)
+        .set({ profile_binding: event.data.binding ?? null })
+        .where(eq(SessionTable.id, event.data.sessionID))
+        .run()
+        .pipe(Effect.orDie),
+    )
     yield* events.project(SessionEvent.DaybreakSet, (event) =>
       Effect.gen(function* () {
         yield* run(db, event)
@@ -905,6 +955,8 @@ const layer = Layer.effectDiscard(
             id: event.data.id,
             session_id: event.data.sessionID,
             input_id: event.data.inputID,
+            assistant_message_id: event.data.assistantMessageID,
+            connection_identity_digest: event.data.connectionIdentityDigest,
             source: event.data.source,
             agent: event.data.agent,
             model: event.data.model,
@@ -931,7 +983,12 @@ const layer = Layer.effectDiscard(
           .insert(SessionUsageTable)
           .values({
             session_id: event.data.sessionID,
-            model_key: JSON.stringify([event.data.model.providerID, event.data.model.id, event.data.model.variant]),
+            model_key: JSON.stringify([
+              event.data.model.providerID,
+              event.data.model.id,
+              event.data.model.variant,
+              event.data.model.profile,
+            ]),
             model: event.data.model,
             logical: 1,
             physical: event.data.attempts,
@@ -1034,7 +1091,7 @@ const layer = Layer.effectDiscard(
       InstructionState.apply(db, event.data.sessionID, event.durable.seq, event.data.delta),
     )
     yield* events.project(SessionEvent.ContextObserved, (event) => run(db, event))
-    yield* events.project(SessionEvent.Task.Updated, (event) => projectTask(db, event))
+    yield* events.project(SessionEvent.Task.Updated, (event) => projectTask(db, event, owner))
     yield* events.project(SessionEvent.Synthetic, (event) => run(db, event))
     yield* events.project(SessionEvent.Skill.Activated, (event) => run(db, event))
     yield* events.project(SessionEvent.Skill.Deactivated, (event) => run(db, event))
@@ -1314,4 +1371,4 @@ export const selectTranscriptForSession = (sessionID: SessionSchema.ID) =>
     return yield* selectTranscript(db, sessionID)
   })
 
-export const node = makeGlobalNode({ name: "session-projector", layer, deps: [EventRuntime.node, Database.node] })
+export const node = makeGlobalNode({ name: "session-projector", layer, deps: [EventRuntime.node, Database.node, AppProcess.node] })

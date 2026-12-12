@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { SessionCompletionsOutput, SessionInfo } from "@ycoding-ai/client/promise"
+import type { SessionCompletionsOutput, SessionInfo, SessionPredictionUpdated } from "@ycoding-ai/client/promise"
 import { RemoteCloseCode, RemoteLimits, parseAgentMessage, parseChunkedValue } from "@ycoding-ai/remote"
 import { RemoteAgent, type BridgeCredentials, type ConnectionInput, type RelayConnection } from "../src/remote-bridge"
 import type { AllowlistSession } from "../src/remote-config"
@@ -8,6 +8,13 @@ import { LocalFailure, type LocalEventStream, type LocalServer } from "../src/re
 
 const entry: AllowlistSession = { sessionID: "ses_1", directory: "/work", workspaceID: undefined, title: "One" }
 const second: AllowlistSession = { sessionID: "ses_2", directory: "/work", workspaceID: undefined, title: "Two" }
+const prediction: SessionPredictionUpdated = {
+  id: "evt_prediction_synthetic",
+  created: 1_000,
+  sourceEpoch: "source_synthetic",
+  type: "session.prediction.updated",
+  data: { sessionID: "ses_1", sourceMessageID: "msg_assistant_synthetic", text: "Show the focused tests" },
+}
 
 function sessionInfo(id: string, table: { updated?: number; directory?: string; title?: string } = {}): SessionInfo {
   return {
@@ -202,9 +209,11 @@ test("pages explicit completion receipts without a browser subscription and refr
     expect(test.calls.filter((call) => call.method === "completions").slice(0, 2).map((call) => call.args)).toEqual([
       [{ limit: 200 }], [{ limit: 200, after: "ses_1" }],
     ])
+    const reads = test.calls.filter((call) => call.method === "completions").length
     seq = 20
-    test.streams[0].stream.onEvent({ type: "session.work.completed", data: { sessionID: "ses_1", inputID: "msg_input", assistantMessageID: "msg_final" } })
+    test.streams[0].stream.onEvent({ id: "evt_ses_1_20", created: 1_000, type: "session.work.completed", durable: { aggregateID: "ses_1", seq: 20, version: 1 }, data: { sessionID: "ses_1", inputID: "msg_input", assistantMessageID: "msg_final" } })
     await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "completions" && frame.data.some((item) => item.seq === 20)))
+    expect(test.calls.filter((call) => call.method === "completions")).toHaveLength(reads)
     expect(sentEvents(test.records[0])).toHaveLength(0)
   } finally { await test.bridge.close() }
 })
@@ -245,6 +254,34 @@ test("discards a pending completion page from a prior opening of the same connec
     expect(sentFrames(test.records[0]).filter((frame) => frame.type === "completions").flatMap((frame) => frame.data).every((item) => item.sessionID === "ses_current")).toBe(true)
     expect(test.calls.filter((call) => call.method === "completions").some((call) => (call.args[0] as { after?: string }).after === "ses_stale")).toBe(false)
   } finally { resolve({ data: [] }); await test.bridge.close() }
+})
+
+test("live completion receipts wait for a complete baseline and reject stale or child ownership", async () => {
+  const first = Promise.withResolvers<SessionCompletionsOutput>()
+  let reads = 0
+  const test = harness({ sessions: [entry, { sessionID: "ses_child", directory: "/work", workspaceID: undefined, title: "Child" }], results: {
+    completions: () => ++reads === 1 ? first.promise : { data: [completion("ses_1", 20)] },
+    getSession: (id: string) => id === "ses_child" ? { ...sessionInfo(id), parentID: "ses_1" } : sessionInfo(id),
+  } })
+  const receipt = (sessionID: string, seq: number) => ({ id: `evt_${sessionID}_${seq}`, created: 1_000, type: "session.work.completed", durable: { aggregateID: sessionID, seq, version: 1 }, data: { sessionID, inputID: "msg_input", assistantMessageID: "msg_final" } })
+  try {
+    await test.bridge.connect()
+    await waitFor(() => reads === 1 && test.streams[0] !== undefined ? true : undefined)
+    test.streams[0]!.stream.onEvent(receipt("ses_1", 20))
+    expect(sentFrames(test.records[0]!).filter((frame) => frame.type === "completions")).toEqual([])
+    first.resolve({ data: [completion("ses_1", 12)] })
+    await waitFor(() => sentFrames(test.records[0]!).find((frame) => frame.type === "completions" && frame.data.some((item) => item.seq === 20)))
+    const before = test.calls.filter((call) => call.method === "getSession").length
+    test.streams[0]!.stream.onEvent(receipt("ses_child", 30))
+    await waitFor(() => test.calls.filter((call) => call.method === "getSession").length > before ? true : undefined)
+    expect(sentFrames(test.records[0]!).filter((frame) => frame.type === "completions").flatMap((frame) => frame.data).some((item) => item.sessionID === "ses_child")).toBe(false)
+    test.streams[0]!.stream.onEnd()
+    await waitFor(() => test.streams.length === 2 ? true : undefined)
+    const current = test.calls.filter((call) => call.method === "getSession").length
+    test.streams[0]!.stream.onEvent(receipt("ses_stale", 30))
+    expect(test.calls.filter((call) => call.method === "getSession")).toHaveLength(current)
+    expect(sentFrames(test.records[0]!).filter((frame) => frame.type === "completions").flatMap((frame) => frame.data).some((item) => item.sessionID === "ses_stale")).toBe(false)
+  } finally { first.resolve({ data: [] }); await test.bridge.close() }
 })
 
 function sessionsFrame(record: ConnectionRecord) {
@@ -892,6 +929,53 @@ describe("remote bridge", () => {
     await bridge.close()
   })
 
+  test("forwards subscribed prediction text and source message IDs unchanged in arrival order", async () => {
+    const test = harness({ sessions: [entry, second] })
+    try {
+      await test.bridge.connect()
+      const connection = test.records[0]
+      connection.deliver({ type: "subscriptions", clientID: "client-1", sessionIDs: [entry.sessionID] })
+      const next: SessionPredictionUpdated = {
+        ...prediction,
+        id: "evt_prediction_next_synthetic",
+        created: 1_001,
+        data: { sessionID: entry.sessionID, sourceMessageID: "msg_assistant_next_synthetic", text: "Show the next command" },
+      }
+      test.streams[0].stream.onEvent(prediction)
+      test.streams[0].stream.onEvent(next)
+      await waitFor(() => sentEvents(connection).length >= 2 ? true : undefined)
+      expect(sentEvents(connection)).toEqual([
+        { sessionID: entry.sessionID, event: prediction },
+        { sessionID: entry.sessionID, event: next },
+      ])
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("suppresses prediction events for never-subscribed and unsubscribed Sessions", async () => {
+    const test = harness({ sessions: [entry, second] })
+    try {
+      await test.bridge.connect()
+      const connection = test.records[0]
+      const stream = test.streams[0].stream
+      stream.onEvent(prediction)
+      connection.deliver({ type: "subscriptions", clientID: "client-1", sessionIDs: [entry.sessionID] })
+      connection.deliver({ type: "subscriptions", clientID: "client-1", sessionIDs: [second.sessionID] })
+      stream.onEvent(prediction)
+      const subscribed: SessionPredictionUpdated = {
+        ...prediction,
+        id: "evt_prediction_subscribed_synthetic",
+        data: { sessionID: second.sessionID, sourceMessageID: "msg_assistant_subscribed_synthetic", text: "Explain the test results" },
+      }
+      stream.onEvent(subscribed)
+      await waitFor(() => sentEvents(connection).length > 0 ? true : undefined)
+      expect(sentEvents(connection)).toEqual([{ sessionID: second.sessionID, event: subscribed }])
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
   test("clears derived subscription interest on relay reconnect until fresh snapshots arrive", async () => {
     const { bridge, records, streams } = harness({})
     await bridge.connect()
@@ -1388,4 +1472,22 @@ describe("remote bridge multiplexed delivery", () => {
       expect(sentEvents(test.connection).map((item) => Reflect.get(Reflect.get(item.event as object, "data") as object, "index"))).toEqual([100])
     } finally { await test.bridge.close() }
   })
+})
+
+test("records agent-side execution time for a slow request and stays silent for a fast one", async () => {
+  let elapsed = 1_500
+  let advance = (_ms: number) => {}
+  const test = harness({ results: { autonomyGet: () => { advance(elapsed); return { mode: "normal" } } } })
+  advance = test.advance
+  try {
+    await test.bridge.connect()
+    test.records[0].deliver(requestFrame("session.autonomy.get", "ses_1"))
+    await waitFor(() => sentFrames(test.records[0]).filter((frame) => frame.type === "response").length >= 1 ? true : undefined)
+    elapsed = 10
+    test.records[0].deliver(requestFrame("session.autonomy.get", "ses_1"))
+    await waitFor(() => sentFrames(test.records[0]).filter((frame) => frame.type === "response").length >= 2 ? true : undefined)
+    expect(test.diagnostics.filter((message) => message.startsWith("slow remote request"))).toEqual([
+      "slow remote request session.autonomy.get took 1500ms on this device",
+    ])
+  } finally { await test.bridge.close() }
 })
