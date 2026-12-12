@@ -82,7 +82,7 @@ Output only the title. For minimal or conversational input, still provide a mean
 const PROMPT_GOAL = `Handle the task identified in the request using the recent conversation context.
 
 - For goal synthesis, preserve the user's authority and produce the current autonomous-work goal with its intended outcome and observable completion condition.
-- For a user-proxy steer, preserve the active goal exactly. Use the latest assistant response and context to direct the next useful action or answer a routine question with the safest reasonable default.
+- For a user-proxy steer, preserve the active goal exactly. Use the latest assistant response and context to direct the next useful action. Decide on the user's behalf: answer any question or choice the assistant raises with the safest reasonable option that serves the goal, so the user is not consulted until the goal is satisfied.
 - Never grant or imply human approval, permission, authorization, or confirmation. Do not weaken permission ceilings, guardrails, or required human review.
 
 Output exactly one concise imperative sentence, or two only when required for clarity. Do not use Markdown, a preamble, an explanation, or quotation marks.`
@@ -108,6 +108,8 @@ For requests to answer, explain, review, diagnose, or plan, inspect the relevant
 For requests to change, build, or fix, make the requested in-scope local changes and run relevant non-destructive checks without asking first.
 Require confirmation before external writes, purchases, destructive or irreversible actions, dependency changes, data or schema migrations, CI/CD changes, public-contract breaks, or material scope expansion.
 If your permission ceiling prevents asking for confirmation, do not act; report the blocker.
+
+Never make atomic commits. Commit only when the task, one of its phases, or a complete piece of functionality is finished.
 
 Bound repository searches by scope and output; reuse settled results, pivot a missing broad search to a likely file, symbol, caller, or directory, and repeat reads only for changed inputs or new evidence.
 

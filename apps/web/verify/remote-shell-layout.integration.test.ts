@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { startRelayDouble } from "../test/relay-double"
 import { launchBrowser } from "./cdp"
 
-const port = 4196
+const port = 4197
 const browserPath = process.env.YCODING_WEB_CHROME
 if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromium or Chrome executable.")
 
@@ -28,110 +28,26 @@ afterAll(async () => {
 })
 
 describe("remote shell layout", () => {
-  test("offers running and recent Sessions in Activity and keeps events on that page after selection", async () => {
-    for (const [width, height] of [[1440, 900], [390, 844]] as const) {
-      const page = await browser!.openPage()
+  test("scrolls Settings from the window edge while its content stays one centered column", async () => {
+    for (const [width, height] of [[1440, 900], [1920, 1080]] as const) {
+      const page = await fixture("view=settings&noSelection=1", width, "System alerts", undefined, height)
       try {
-        await page.injectOnNewDocument(`localStorage.removeItem('ycoding.remote.lastSessions')`)
-        await page.setViewport(width, height)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=activity&noSelection=1`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('.activity-page__events') !== null && document.querySelector('.running-sessions__item') !== null`); attempt += 1) await Bun.sleep(50)
-        expect(await page.evaluate<boolean>(`document.querySelector('.activity-page__events .running-sessions__item[aria-label^="Open Stream remote output safely"]') !== null`)).toBe(true)
-        expect(await page.evaluate<boolean>(`document.querySelector('.activity-page__events .empty__title')?.textContent?.trim() === 'No session selected'`)).toBe(false)
-        expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
-        await Bun.write(new URL(`../../../.cache/tmp/activity-picker-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
-        await page.evaluate(`document.querySelector('.activity-page__events .running-sessions__item[aria-label^="Open Stream remote output safely"]')?.click()`)
-        for (let attempt = 0; attempt < 80 && await page.evaluate<number>(`document.querySelectorAll('.activity-page__events .activity-row').length`) === 0; attempt += 1) await Bun.sleep(50)
-        expect(await page.evaluate<{ readonly path: string; readonly pending: string }>(`({ path: location.pathname, pending: document.querySelector('.activity-page__decisions h2')?.textContent?.trim() ?? '' })`)).toEqual({ path: "/remote/activity", pending: "Pending decisions" })
-        expect(await page.evaluate<number>(`document.querySelectorAll('.activity-page__events .activity-row').length`)).toBeGreaterThan(0)
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
+        const layout = await page.evaluate<{ scrollable: boolean; left: number; right: number; viewport: number; edgeScrolls: boolean; column: number; columnCenter: number; contentCenter: number }>(`(() => {
+          const scroller = document.querySelector('.app--settings .workspace__scroll')
+          const box = scroller.getBoundingClientRect()
+          const pane = document.querySelector('.app--settings .pane').getBoundingClientRect()
+          const edge = document.elementFromPoint(innerWidth - 24, box.top + box.height / 2)
+          return { scrollable: scroller.scrollHeight > scroller.clientHeight, left: box.left, right: box.right, viewport: innerWidth, edgeScrolls: scroller.contains(edge), column: pane.width, columnCenter: pane.left + pane.width / 2, contentCenter: box.left + scroller.clientLeft + scroller.clientWidth / 2 }
+        })()`)
+        expect(layout.scrollable).toBe(true)
+        expect(Math.abs(layout.right - layout.viewport)).toBeLessThanOrEqual(1)
+        expect(layout.edgeScrolls).toBe(true)
+        expect(layout.column).toBeLessThanOrEqual(960)
+        expect(Math.abs(layout.columnCenter - layout.contentCenter)).toBeLessThanOrEqual(1)
       } finally { await page.close() }
     }
-  }, 15_000)
-
-  test("offers running roots before recent idle roots in Activity when no Session is selected", async () => {
-    const page = await browser!.openPage()
-    try {
-      await page.injectOnNewDocument(`localStorage.removeItem('ycoding.remote.lastSessions')`)
-      await page.setViewport(1440, 900)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=session-list-1440&noSelection=1`)
-      for (let attempt = 0; attempt < 80 && await page.evaluate<number>(`document.querySelectorAll('.running-sessions__item').length`) !== 4; attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('.remote-nav a[href="/remote/activity"]')?.click()`)
-      for (let attempt = 0; attempt < 80 && await page.evaluate<number>(`document.querySelectorAll('.activity-page__events .running-sessions__item').length`) !== 4; attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<readonly string[]>(`[...document.querySelectorAll('.activity-page__events .running-sessions__status')].map(item => item.textContent.trim())`)).toEqual([
-        "Running", "Running", expect.stringContaining("Last active"), expect.stringContaining("Last active"),
-      ])
-      expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
-    } finally { await page.close() }
-  }, 15_000)
-
-  test("restores the last opened machine Session's Activity events after a full reload", async () => {
-    for (const [width, height] of [[1440, 900], [390, 844]] as const) {
-      const page = await browser!.openPage()
-      try {
-        await page.injectOnNewDocument(`if (!sessionStorage.getItem('activity-restore-started')) { localStorage.removeItem('ycoding.remote.lastSessions'); sessionStorage.setItem('activity-restore-started', '1') }`)
-        await page.setViewport(width, height)
-        const address = `http://127.0.0.1:${port}/verify/remote.html?view=activity&noSelection=1`
-        await page.navigate(address)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('.activity-page__events .running-sessions__item') !== null`); attempt += 1) await Bun.sleep(50)
-        await page.evaluate(`document.querySelector('.activity-page__events .running-sessions__item[aria-label^="Open Stream remote output safely"]')?.click()`)
-        for (let attempt = 0; attempt < 80 && await page.evaluate<number>(`document.querySelectorAll('.activity-page__events .activity-row').length`) === 0; attempt += 1) await Bun.sleep(50)
-        const before = await page.evaluate<string>(`document.querySelector('.activity-page__events .activity-row')?.textContent?.trim() ?? ''`)
-        expect(before.length).toBeGreaterThan(0)
-        const saved = await page.evaluate<string | null>(`localStorage.getItem('ycoding.remote.lastSessions')`)
-        expect(JSON.parse(saved ?? "{}")).toMatchObject({ dev_studio: "ses_fixture" })
-        await page.navigate(address)
-        for (let attempt = 0; attempt < 80 && await page.evaluate<string>(`document.querySelector('.activity-page__events .activity-row')?.textContent?.trim() ?? ''`) !== before; attempt += 1) await Bun.sleep(50)
-        expect(await page.evaluate<string>(`document.querySelector('.activity-page__events .activity-row')?.textContent?.trim() ?? ''`)).toBe(before)
-      } finally { await page.close() }
-    }
-  }, 25_000)
-
-  test("does not restore the previous machine's Activity on a device switch", async () => {
-    for (const [width, height] of [[1440, 900], [390, 844]] as const) {
-      const page = await browser!.openPage()
-      try {
-        await page.injectOnNewDocument(`localStorage.setItem('ycoding.remote.lastSessions', JSON.stringify({ dev_laptop: 'ses_fixture' }))`)
-        await page.setViewport(width, height)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=activity&noSelection=1`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('.activity-page__events .running-sessions__item') !== null`); attempt += 1) await Bun.sleep(50)
-        await page.evaluate(`document.querySelector('.activity-page__events .running-sessions__item[aria-label^="Open Stream remote output safely"]')?.click()`)
-        for (let attempt = 0; attempt < 80 && await page.evaluate<number>(`document.querySelectorAll('.activity-page__events .activity-row').length`) === 0; attempt += 1) await Bun.sleep(50)
-        await page.evaluate(`document.querySelector('.remote-nav a[href="/remote/settings"]')?.click()`)
-        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]') !== null`); attempt += 1) await Bun.sleep(50)
-        await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
-        await page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option => option.textContent?.includes('Laptop'))?.click()`)
-        if (width === 390) await page.evaluate(`document.querySelector('.custom-select__confirm')?.click()`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.includes('Laptop') === true`); attempt += 1) await Bun.sleep(50)
-        expect(await page.evaluate<string>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Laptop")
-        expect(await page.evaluate<unknown>(`JSON.parse(localStorage.getItem('ycoding.remote.lastSessions') ?? '{}')`)).toEqual({})
-        await page.evaluate(`document.querySelector('.remote-nav a[href="/remote/activity"]')?.click()`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('.activity-page__events .running-sessions__item') !== null`); attempt += 1) await Bun.sleep(50)
-        expect(await page.evaluate<{ readonly events: number; readonly picker: boolean; readonly path: string }>(`({ events: document.querySelectorAll('.activity-page__events .activity-row').length, picker: document.querySelector('.activity-page__events .running-sessions__item') !== null, path: location.pathname })`)).toEqual({ events: 0, picker: true, path: "/remote/activity" })
-      } finally { await page.close() }
-    }
-  }, 25_000)
-
-  test("does not auto-restore on returning to a machine after switching away", async () => {
-    const page = await browser!.openPage()
-    try {
-      await page.injectOnNewDocument(`localStorage.setItem('ycoding.remote.lastSessions', JSON.stringify({ dev_studio: 'ses_fixture', dev_laptop: 'ses_fixture' }))`)
-      await page.setViewport(1440, 900)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&noSelection=1`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.includes('Studio Mac') === true`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
-      await page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option => option.textContent?.includes('Laptop'))?.click()`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.includes('Laptop') === true`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<string>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Laptop")
-      await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
-      await page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option => option.textContent?.includes('Studio Mac'))?.click()`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.includes('Studio Mac') === true`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<string>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Studio Mac")
-      expect(await page.evaluate<unknown>(`JSON.parse(localStorage.getItem('ycoding.remote.lastSessions') ?? '{}')`)).toEqual({})
-      await page.evaluate(`document.querySelector('.remote-nav a[href="/remote/activity"]')?.click()`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('.activity-page__events .running-sessions__item') !== null`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<{ readonly events: number; readonly picker: boolean }>(`({ events: document.querySelectorAll('.activity-page__events .activity-row').length, picker: document.querySelector('.activity-page__events .running-sessions__item') !== null })`)).toEqual({ events: 0, picker: true })
-    } finally { await page.close() }
-  }, 20_000)
+  }, 30_000)
 
   test("removes the phone and desktop running dots and timer after a missed terminal reconnect", async () => {
     for (const [width, height] of [[1440, 900], [390, 844]] as const) {
@@ -147,36 +63,6 @@ describe("remote shell layout", () => {
       } finally { await page.close() }
     }
   }, 20_000)
-
-  test("clears the saved Session when its machine no longer serves it", async () => {
-    const page = await browser!.openPage()
-    try {
-      await page.injectOnNewDocument(`localStorage.setItem('ycoding.remote.lastSessions', JSON.stringify({ dev_studio: 'ses_fixture' }))`)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=activity&noSelection=1&removedSession=ses_fixture`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('.status-strip__body')?.textContent?.includes('Connected') === true && document.querySelector('.activity-page__events') !== null`); attempt += 1) await Bun.sleep(50)
-      for (let attempt = 0; attempt < 80 && await page.evaluate<boolean>(`JSON.parse(localStorage.getItem('ycoding.remote.lastSessions') ?? '{}').dev_studio !== undefined`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<unknown>(`JSON.parse(localStorage.getItem('ycoding.remote.lastSessions') ?? '{}')`)).toEqual({})
-      expect(await page.evaluate<{ readonly events: number; readonly explanation: boolean }>(`({ events: document.querySelectorAll('.activity-page__events .activity-row').length, explanation: document.querySelector('.activity-page__events')?.textContent?.includes('No running or recent Sessions') === true })`)).toEqual({ events: 0, explanation: true })
-    } finally { await page.close() }
-  }, 15_000)
-
-  test("clears the browser's remembered machine Sessions on sign-out", async () => {
-    const page = await browser!.openPage()
-    try {
-      await page.injectOnNewDocument(`localStorage.removeItem('ycoding.remote.lastSessions')`)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=activity&noSelection=1`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('.activity-page__events .running-sessions__item') !== null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('.activity-page__events .running-sessions__item[aria-label^="Open Stream remote output safely"]')?.click()`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`JSON.parse(localStorage.getItem('ycoding.remote.lastSessions') ?? '{}').dev_studio === 'ses_fixture'`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('.remote-nav a[href="/remote/settings"]')?.click()`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="account-settings"] button')?.textContent?.includes('Sign out') === true`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<boolean>(`[...document.querySelectorAll('[aria-labelledby="account-settings"] button')].some(button => button.textContent?.includes('Sign out'))`)).toBe(true)
-      await page.evaluate(`[...document.querySelectorAll('[aria-labelledby="account-settings"] button')].find(button => button.textContent?.includes('Sign out'))?.click()`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('main.sign-in') !== null`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<boolean>(`document.querySelector('main.sign-in') !== null`)).toBe(true)
-      expect(await page.evaluate<unknown>(`JSON.parse(localStorage.getItem('ycoding.remote.lastSessions') ?? '{}')`)).toEqual({})
-    } finally { await page.close() }
-  }, 15_000)
 
   test("records goal inputs and keeps the selected YOLO level through goal set and stop", async () => {
     const page = await fixture("view=chat", 1440, "Stream remote output safely")
@@ -196,9 +82,28 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`window.remoteMutationReport().some(item => item.operation === 'session.goal.stop')`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate<unknown>(`window.remoteMutationReport().find(item => item.operation === 'session.goal.stop')`)).toEqual({ operation: "session.goal.stop", input: { goal: null } })
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') === 'Goal off'`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<{ readonly goal: string | null; readonly countVisible: boolean; readonly yolo: string }>(`({ goal: document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') ?? null, countVisible:getComputedStyle(document.querySelector('.session-status__goal-count')).visibility !== 'hidden', yolo: document.querySelector('.session-status__yolo-full')?.textContent ?? '' })`)).toEqual({ goal: "Goal off", countVisible: false, yolo: "YOLO 3" })
+      expect(await page.evaluate<{ readonly goal: string | null; readonly count: boolean; readonly yolo: string }>(`({ goal: document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') ?? null, count: document.querySelector('.session-status__goal-count') !== null, yolo: document.querySelector('.session-status__yolo-full')?.textContent ?? '' })`)).toEqual({ goal: "Goal off", count: false, yolo: "YOLO 3" })
+      expect(await page.evaluate<number>(labelAsymmetry(".workspace__main .session-status__goal-trigger"))).toBeLessThanOrEqual(1)
     } finally { await page.close() }
   }, 15_000)
+
+  test("anchors the autonomy and Goal panels to their pills in the resident composer", async () => {
+    for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]] as const) for (const kind of ["yolo", "goal"] as const) {
+      const page = await fixture("view=chat", width, "Stream remote output safely", undefined, height)
+      try {
+        const trigger = `.workspace__main .session-status__${kind}-trigger`
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
+        if (kind === "goal") expect(await page.evaluate<number>(labelAsymmetry(trigger))).toBeLessThanOrEqual(1)
+        await page.evaluate(`document.querySelector('${trigger}')?.click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.session-status__popover') !== null`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`Promise.all([...document.querySelector('.session-status__popover').getAnimations()].map(animation => animation.finished))`)
+        const placement = await page.evaluate<{ readonly gap: number; readonly overlap: boolean; readonly inside: boolean }>(`(() => { const pill = document.querySelector('${trigger}').getBoundingClientRect(), panel = document.querySelector('.session-status__popover').getBoundingClientRect(); return { gap: Math.max(pill.top - panel.bottom, panel.top - pill.bottom), overlap: panel.left < pill.right && panel.right > pill.left, inside: panel.left >= 0 && panel.top >= 0 && panel.right <= innerWidth && panel.bottom <= innerHeight, pill: [pill.left, pill.top, pill.right, pill.bottom].map(Math.round), panel: [panel.left, panel.top, panel.right, panel.bottom].map(Math.round), viewport: [innerWidth, innerHeight] } })()`)
+        expect({ width, kind, ...placement }).toMatchObject({ width, kind, overlap: true, inside: true })
+        expect(placement.gap).toBeGreaterThanOrEqual(4)
+        expect(placement.gap).toBeLessThanOrEqual(16)
+      } finally { await page.close() }
+    }
+  }, 30_000)
 
   test("shows one screen loading placeholder only while the first account and connection read is pending", async () => {
     for (const [width, height] of [[1440, 900], [820, 1180], [390, 844]] as const) {
@@ -293,6 +198,22 @@ describe("remote shell layout", () => {
     } finally { await page.close() }
   }, 30_000)
 
+  test("shows the loaded Session count beside the workspace title and gives search the full width", async () => {
+    for (const [width, height] of [[1440, 900], [820, 1180], [390, 844]] as const) {
+      const page = await browser!.openPage()
+      try {
+        await page.setViewport(width, height)
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions`)
+        for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`Boolean(document.querySelector('.sessions-page__title') && document.querySelector('.sessions-page__content input[type="search"]'))`); attempt += 1) await Bun.sleep(50)
+        const layout = await page.evaluate<{ readonly count: string; readonly beside: boolean; readonly search: number; readonly content: number; readonly overflow: boolean }>(`(() => { const title = document.querySelector('.sessions-page__title').getBoundingClientRect(), chip = document.querySelector('.sessions-page__toolbar .sessions-page__count'), count = chip?.getBoundingClientRect(); return { count: chip?.textContent?.trim() ?? '', beside: count !== undefined && count.left >= title.right && count.top < title.bottom && count.bottom > title.top, search: document.querySelector('.sessions-page__content input[type="search"]').getBoundingClientRect().width, content: document.querySelector('.sessions-page__content').getBoundingClientRect().width, overflow: document.documentElement.scrollWidth > innerWidth } })()`)
+        expect(layout.count).toMatch(/^\d+ sessions? loaded$/)
+        expect(layout.beside).toBe(true)
+        expect(layout.content - layout.search).toBeLessThanOrEqual(1)
+        expect(layout.overflow).toBe(false)
+      } finally { await page.close() }
+    }
+  }, 30_000)
+
   test("keeps the no-selection Sessions overlay full width and the main empty content centered", async () => {
     for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [820, 1180]]) {
       const page = await browser!.openPage()
@@ -358,8 +279,8 @@ describe("remote shell layout", () => {
           expect(await settings.evaluate<boolean>(`matchMedia('(pointer: coarse)').matches`)).toBe(coarse)
           await settings.setViewport(width, height)
           await settings.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&presentation=office`)
-          for (let attempt = 0; attempt < 40 && !await settings.evaluate<boolean>(`document.querySelector('#office-settings') !== null`); attempt += 1) await Bun.sleep(50)
-          expect(await settings.evaluate<boolean>(`getComputedStyle(document.querySelector('#office-settings')).display !== 'none'`)).toBe(visible)
+          for (let attempt = 0; attempt < 40 && !await settings.evaluate<boolean>(`document.querySelector('.settings__section[aria-labelledby="notification-settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+          expect(await settings.evaluate<boolean>(`document.querySelector('.settings__section[aria-labelledby="office-settings"]') !== null`)).toBe(visible)
         }
       } finally { await settings.close() }
     } finally { await page.close() }
@@ -392,9 +313,9 @@ describe("remote shell layout", () => {
     }
   }, 30_000)
 
-  test("pins the combined presentation and Team bar above scrolling Conversation and Office content", async () => {
+  test("pins the presentation bar above scrolling Conversation and Office content while Team lives in the header", async () => {
     for (const [width, height] of [[1440, 900], [820, 1180]] as const) {
-      const page = await fixture("view=chat&team=two", width, "Team", undefined, height)
+      const page = await fixture("view=chat&team=two", width, "Stream remote output safely", undefined, height)
       try {
         await page.evaluate(`(() => {
           document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove();
@@ -404,7 +325,7 @@ describe("remote shell layout", () => {
         await page.evaluate(`(() => { const scroll = document.querySelector('.workspace__scroll'); scroll.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -200 })); scroll.scrollTop = 0; })()`)
         const layout = () => page.evaluate<{ readonly combined: boolean; readonly top: number; readonly bottom: number; readonly scrollTop: number; readonly scrollBoxTop: number; readonly firstRowTop: number }>(`(() => {
           const bar = document.querySelector('.workspace__topbar'); const scroll = document.querySelector('.workspace__scroll');
-          return { combined: bar?.parentElement === document.querySelector('.workspace__main') && Boolean(bar?.querySelector('.presentation-switch') && bar?.querySelector('[aria-label="Open Team"]')),
+          return { combined: bar?.parentElement === document.querySelector('.workspace__main') && Boolean(bar?.querySelector('.presentation-switch')) && bar?.querySelector('[aria-label="Open Team"]') === null && document.querySelector('.app-header [aria-label="Open Team"]') !== null,
             top: bar?.getBoundingClientRect().top ?? -1, bottom: bar?.getBoundingClientRect().bottom ?? -1,
             scrollTop: scroll.scrollTop, scrollBoxTop: scroll.getBoundingClientRect().top,
             firstRowTop: document.querySelector('.conversation-breadcrumb')?.getBoundingClientRect().top ?? -1 };
@@ -421,7 +342,7 @@ describe("remote shell layout", () => {
         const conversation = await layout()
         expect(conversation.scrollTop).toBeGreaterThan(200)
         expect(Math.abs(conversation.top - initial.top)).toBeLessThanOrEqual(1)
-        const jump = width >= 1024 ? '.transcript-navigation__desktop-controls [aria-label="Jump to top"]' : '.transcript-navigation__mobile-controls [aria-label="Jump to top"]'
+        const jump = '.conversation-jump-slot .transcript-navigation__controls [aria-label="Jump to top"]'
         for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector(${JSON.stringify(jump)}) !== null`); attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate<boolean>(`document.querySelector(${JSON.stringify(jump)}) !== null`)).toBe(true)
         await page.evaluate(`document.querySelector(${JSON.stringify(jump)})?.click()`)
@@ -448,7 +369,7 @@ describe("remote shell layout", () => {
     }
   }, 30_000)
 
-  test("collapses and restores the selected Session rail from its header across desktop and tablet sizes", async () => {
+  test("collapses the selected Session rail to a narrow expand rail and restores it there across desktop and tablet sizes", async () => {
     for (const [width, height] of [[1024, 768], [1180, 820], [1280, 800], [1440, 900], [1920, 1080], [820, 1180]] as const) for (const theme of ["light", "dark"] as const) {
       const page = await browser!.openPage()
       try {
@@ -462,26 +383,30 @@ describe("remote shell layout", () => {
         expect(initial.rail).toBeGreaterThan(200)
         expect(initial.overflow).toBe(false)
         expect(await page.evaluate<boolean>(`document.querySelector('.workspace__rail button[aria-label="Hide sessions sidebar"]')?.getBoundingClientRect().width >= 44`)).toBe(true)
+        expect(await page.evaluate<boolean>(`document.querySelector('.app-header__rail-toggle') === null`)).toBe(true)
         expect(initial.transition).not.toBe("0s")
+        const settle = () => page.evaluate(`Promise.all(document.querySelector('.workspace').getAnimations().map(animation => animation.finished))`)
         await page.evaluate(`document.querySelector('.workspace__rail button[aria-label="Hide sessions sidebar"]')?.click()`)
-        for (let attempt = 0; attempt < 30 && (await geometry()).rail > 1; attempt += 1) await Bun.sleep(20)
+        await settle()
         const collapsed = await geometry()
-        expect(collapsed.rail).toBeLessThanOrEqual(1)
-        expect(collapsed.main).toBeGreaterThanOrEqual(initial.main + initial.rail - 2)
+        expect(collapsed.rail).toBeGreaterThanOrEqual(44)
+        expect(collapsed.rail).toBeLessThanOrEqual(72)
+        expect(collapsed.main).toBeGreaterThanOrEqual(initial.main + initial.rail - collapsed.rail - 2)
         expect(collapsed.overflow).toBe(false)
-        expect(await page.evaluate<boolean>(`document.querySelector('.workspace__rail')?.inert === true && document.querySelector('.workspace__rail')?.getAttribute('aria-hidden') === 'true'`)).toBe(true)
-        expect(await page.evaluate<boolean>(`document.querySelector('.app-header button[aria-label="Show sessions sidebar"][aria-expanded="false"]')?.getBoundingClientRect().width >= 44`)).toBe(true)
+        const narrowRail = () => page.evaluate<{ readonly panelHidden: boolean; readonly railInteractive: boolean; readonly expandInside: boolean; readonly focused: boolean }>(`(() => { const rail = document.querySelector('.workspace__rail'), box = rail.getBoundingClientRect(), expand = rail.querySelector('button[aria-label="Show sessions sidebar"][aria-expanded="false"]'), button = expand?.getBoundingClientRect(); return { panelHidden: rail.querySelector('.pane')?.getClientRects().length === 0, railInteractive: !rail.inert && rail.getAttribute('aria-hidden') !== 'true', expandInside: button !== undefined && button.width >= 44 && button.height >= 44 && button.left >= box.left && button.right <= box.right && button.top >= box.top, focused: document.activeElement === expand } })()`)
+        expect(await narrowRail()).toEqual({ panelHidden: true, railInteractive: true, expandInside: true, focused: true })
         await Bun.write(new URL(`../../../.cache/tmp/rail-collapsed-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
         await page.navigate(address)
         for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('.conversation-breadcrumb') !== null`); attempt += 1) await Bun.sleep(50)
-        expect((await geometry()).rail).toBeLessThanOrEqual(1)
-        await page.evaluate(`document.querySelector('.app-header button[aria-label="Show sessions sidebar"]')?.click()`)
-        for (let attempt = 0; attempt < 30 && Math.abs((await geometry()).rail - initial.rail) > 1; attempt += 1) await Bun.sleep(20)
+        expect((await geometry()).rail).toBeLessThanOrEqual(72)
+        expect(await narrowRail()).toMatchObject({ panelHidden: true, railInteractive: true, expandInside: true })
+        await page.evaluate(`document.querySelector('.workspace__rail button[aria-label="Show sessions sidebar"]')?.click()`)
+        await settle()
         const restored = await geometry()
         expect(restored.rail).toBeGreaterThan(200)
         expect(Math.abs(restored.main - initial.main)).toBeLessThanOrEqual(2)
         expect(restored.overflow).toBe(false)
-        expect(await page.evaluate<boolean>(`document.querySelector('.workspace__rail')?.inert === false && document.querySelector('.workspace__rail')?.getAttribute('aria-hidden') !== 'true'`)).toBe(true)
+        expect(await page.evaluate<boolean>(`document.querySelector('.workspace__rail button[aria-label="Show sessions sidebar"]') === null && document.activeElement === document.querySelector('.workspace__rail button[aria-label="Hide sessions sidebar"]')`)).toBe(true)
         await Bun.write(new URL(`../../../.cache/tmp/rail-restored-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
         await page.setReducedMotion(true)
         expect((await geometry()).transition).toBe("0s")
@@ -489,11 +414,11 @@ describe("remote shell layout", () => {
     }
   }, 120_000)
 
-  test("Conversation and Office selection slides without moving the pinned Team control", async () => {
+  test("Conversation and Office selection slides without moving the header Team control", async () => {
     for (const width of [1440, 820]) {
-      const page = await fixture("view=chat", width, "Team")
+      const page = await fixture("view=chat", width, "Stream remote output safely")
       try {
-        const measure = () => page.evaluate<{ left: number; width: number; target: number; targetWidth: number; duration: string; property: string; switchWidth: number; switchHeight: number; teamLeft: number; teamDuration: string }>(`(() => { const switcher=document.querySelector('.presentation-switch'), selected=switcher.querySelector('[aria-checked="true"]'), indicator=switcher.querySelector('.presentation-switch__indicator'), team=document.querySelector('.workspace__topbar [aria-label="Open Team"]'); const r=indicator?.getBoundingClientRect(), s=selected.getBoundingClientRect(), bar=switcher.getBoundingClientRect(); return { left:r?.left ?? -1, width:r?.width ?? 0, target:s.left, targetWidth:s.width, duration:indicator ? getComputedStyle(indicator).transitionDuration : '0s', property:indicator ? getComputedStyle(indicator).transitionProperty : '', switchWidth:bar.width, switchHeight:bar.height, teamLeft:team.getBoundingClientRect().left, teamDuration:getComputedStyle(team).transitionDuration } })()`)
+        const measure = () => page.evaluate<{ left: number; width: number; target: number; targetWidth: number; duration: string; property: string; switchWidth: number; switchHeight: number; teamLeft: number; teamDuration: string }>(`(() => { const switcher=document.querySelector('.presentation-switch'), selected=switcher.querySelector('[aria-checked="true"]'), indicator=switcher.querySelector('.presentation-switch__indicator'), team=document.querySelector('.app-header [aria-label="Open Team"]'); const r=indicator?.getBoundingClientRect(), s=selected.getBoundingClientRect(), bar=switcher.getBoundingClientRect(); return { left:r?.left ?? -1, width:r?.width ?? 0, target:s.left, targetWidth:s.width, duration:indicator ? getComputedStyle(indicator).transitionDuration : '0s', property:indicator ? getComputedStyle(indicator).transitionProperty : '', switchWidth:bar.width, switchHeight:bar.height, teamLeft:team.getBoundingClientRect().left, teamDuration:getComputedStyle(team).transitionDuration } })()`)
         for (let attempt = 0; attempt < 20; attempt += 1) { const current = await measure(); if (Math.abs(current.left - current.target) <= 1 && Math.abs(current.width - current.targetWidth) <= 1) break; await Bun.sleep(20) }
         const initial = await measure()
         expect(Math.abs(initial.left - initial.target)).toBeLessThanOrEqual(1)
@@ -511,9 +436,9 @@ describe("remote shell layout", () => {
         expect(Math.abs(office.teamLeft - initial.teamLeft)).toBeLessThanOrEqual(1)
         expect(office.teamDuration).not.toBe("0s")
         await Bun.write(new URL(`../../../.cache/tmp/presentation-switch-${width}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
-        await page.evaluate(`document.querySelector('.workspace__topbar [aria-label="Open Team"]')?.click()`)
-        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.workspace__topbar [aria-label="Open Team"]')?.getAttribute('aria-expanded') === 'true'`); attempt += 1) await Bun.sleep(25)
-        expect(await page.evaluate<string>(`document.querySelector('.workspace__topbar [aria-label="Open Team"]')?.getAttribute('aria-expanded')`)).toBe("true")
+        await page.evaluate(`document.querySelector('.app-header [aria-label="Open Team"]')?.click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.app-header [aria-label="Open Team"]')?.getAttribute('aria-expanded') === 'true'`); attempt += 1) await Bun.sleep(25)
+        expect(await page.evaluate<string>(`document.querySelector('.app-header [aria-label="Open Team"]')?.getAttribute('aria-expanded')`)).toBe("true")
         await page.setReducedMotion(true)
         const reduced = await measure()
         expect(reduced.duration).toBe("0s")
@@ -522,23 +447,224 @@ describe("remote shell layout", () => {
     }
   }, 30_000)
 
-  test("keeps the phone Team bar above scrolling Conversation content while Office stays hidden", async () => {
-    const page = await fixture("view=chat&team=two", 390, "Team", undefined, 844)
+  test("replaces the phone Team bar with a header icon and count while Office stays hidden", async () => {
+    for (const width of [320, 390, 430]) {
+      const page = await fixture("view=chat&team=two", width, "Stream remote output safely", undefined, 844)
+      try {
+        await page.setCoarsePointer(true)
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.transcript-message') !== null && document.querySelector('.app-header [aria-label="Open Team"]') !== null`); attempt += 1) await Bun.sleep(50)
+        const state = () => page.evaluate<{ readonly bar: boolean; readonly office: boolean; readonly team: boolean; readonly width: number; readonly height: number; readonly count: string; readonly description: string | null; readonly nextToNotifications: boolean; readonly inHeader: boolean; readonly scrollTop: number; readonly headerBottom: number; readonly scrollBoxTop: number; readonly overflow: boolean }>(`(() => {
+          const team = document.querySelector('.app-header [aria-label="Open Team"]'), header = document.querySelector('.app-header').getBoundingClientRect(), bell = document.querySelector('.yc-notification-center__trigger')
+          const rect = team?.getBoundingClientRect(), bellRect = bell?.getBoundingClientRect()
+          return { bar: document.querySelector('.workspace__topbar') !== null, office: document.querySelector('.presentation-switch') !== null, team: team !== null,
+            width: rect?.width ?? 0, height: rect?.height ?? 0, count: team?.querySelector('.app-header__team-count')?.textContent ?? '', description: team?.getAttribute('aria-description') ?? null,
+            nextToNotifications: !!rect && !!bellRect && rect.right <= bellRect.left + 1 && bellRect.left - rect.right <= 12,
+            inHeader: !!rect && rect.top >= header.top && rect.bottom <= header.bottom && rect.left >= header.left && rect.right <= header.right,
+            scrollTop: document.querySelector('.workspace__scroll').scrollTop, headerBottom: header.bottom, scrollBoxTop: document.querySelector('.workspace__scroll').getBoundingClientRect().top,
+            overflow: document.documentElement.scrollWidth > innerWidth }
+        })()`)
+        const initial = await state()
+        expect(initial).toMatchObject({ bar: false, office: false, team: true, nextToNotifications: true, inHeader: true, overflow: false })
+        expect(initial.width).toBeGreaterThanOrEqual(44)
+        expect(initial.height).toBeGreaterThanOrEqual(44)
+        expect(initial.count).toMatch(/^[0-9]+$/)
+        expect(initial.description).toBe(`${initial.count} active`)
+        expect(initial.scrollBoxTop).toBeLessThanOrEqual(initial.headerBottom + 1)
+        await page.evaluate(`(() => { const scroll = document.querySelector('.workspace__scroll'); document.querySelector('.conversation-pane').style.minHeight = '1900px'; scroll.scrollTop = scroll.scrollHeight })()`)
+        const scrolled = await state()
+        expect(scrolled.scrollTop).toBeGreaterThan(0)
+        expect(scrolled.headerBottom).toBeCloseTo(initial.headerBottom, 0)
+        expect(scrolled.inHeader).toBe(true)
+      } finally { await page.close() }
+    }
+  }, 30_000)
+
+  test("bounds Suggestions by the visual viewport above the composer without covering it at every width and with a keyboard-sized viewport", async () => {
+    for (const [width, height] of [[320, 640], [390, 844], [430, 932], [844, 390], [768, 1024], [1440, 900]] as const) for (const theme of ["dark", "light"] as const) {
+      const page = await fixture("view=chat", width, "Stream remote output safely", theme, height)
+      try {
+        const coarse = width < 768 || height < 600
+        if (coarse) await page.setCoarsePointer(true)
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.mini-composer__mount textarea') !== null`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`(() => { const field = document.querySelector('.mini-composer__mount textarea'); field.focus(); field.value = '/'; field.setSelectionRange(1, 1); field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.mini-composer__suggestions [role="option"]') !== null`); attempt += 1) await Bun.sleep(50)
+        const measure = () => page.evaluate<{ readonly top: number; readonly bottom: number; readonly left: number; readonly right: number; readonly height: number; readonly fieldTop: number; readonly composerBottom: number; readonly viewport: number; readonly offsetTop: number; readonly regionTop: number; readonly close: readonly number[]; readonly closeVisible: boolean; readonly pillOverPanel: boolean; readonly listScrolls: boolean; readonly value: string; readonly overflow: boolean }>(`(async () => {
+          await Promise.all(document.querySelector('.mini-composer__suggestions').getAnimations().map((animation) => animation.finished))
+          const panel = document.querySelector('.mini-composer__suggestions').getBoundingClientRect(), field = document.querySelector('.mini-composer__mount textarea'), fieldRect = field.getBoundingClientRect()
+          const close = document.querySelector('.mini-composer__suggestions-head button'), closeRect = close.getBoundingClientRect(), viewport = window.visualViewport, list = document.querySelector('.mini-composer__suggestions [role="listbox"]')
+          return { top: panel.top, bottom: panel.bottom, left: panel.left, right: panel.right, height: panel.height, fieldTop: fieldRect.top, composerBottom: document.querySelector('.composer__row').getBoundingClientRect().bottom, viewport: viewport.height, offsetTop: viewport.offsetTop, regionTop: document.querySelector('.workspace__scroll').getBoundingClientRect().top,
+            close: [closeRect.width, closeRect.height], closeVisible: closeRect.top >= panel.top - 1 && closeRect.bottom <= panel.bottom + 1 && close.contains(document.elementFromPoint((closeRect.left + closeRect.right) / 2, (closeRect.top + closeRect.bottom) / 2)),
+            pillOverPanel: (() => { const pill = document.querySelector('.transcript-navigation__controls')?.getBoundingClientRect(); if (!pill || pill.width === 0) return false; const left = Math.max(pill.left, panel.left), right = Math.min(pill.right, panel.right), top = Math.max(pill.top, panel.top), bottom = Math.min(pill.bottom, panel.bottom); if (right <= left || bottom <= top) return false; return !document.querySelector('.mini-composer__suggestions').contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2)) })(),
+            listScrolls: list.scrollHeight >= list.clientHeight, value: field.value, overflow: document.documentElement.scrollWidth > innerWidth }
+        })()`)
+        const check = (label: string, measured: Awaited<ReturnType<typeof measure>>) => {
+          expect(measured.left, `${label} left`).toBeGreaterThanOrEqual(0)
+          expect(measured.right, `${label} right`).toBeLessThanOrEqual(width + 1)
+          expect(measured.bottom, `${label} above the field`).toBeLessThanOrEqual(measured.fieldTop + 1)
+          expect(measured.height, `${label} bounded`).toBeLessThanOrEqual(Math.max(54, Math.min(360, measured.viewport * 0.4)) + 1)
+          expect(measured.top, `${label} inside the visual viewport`).toBeGreaterThanOrEqual(measured.offsetTop - 1)
+          expect(measured.top, `${label} below the workspace toolbar`).toBeGreaterThanOrEqual(measured.regionTop - 1)
+          expect(measured.composerBottom, `${label} composer stays visible`).toBeLessThanOrEqual(measured.viewport + measured.offsetTop + 1)
+          expect(measured.close[1], `${label} Close height`).toBeGreaterThanOrEqual(coarse ? 44 : 36)
+          expect(measured.close[0], `${label} Close width`).toBeGreaterThanOrEqual(coarse ? 44 : 36)
+          expect(measured.closeVisible, `${label} Close reachable`).toBe(true)
+          expect(measured.pillOverPanel, `${label} suggestions paint above the jump control`).toBe(false)
+          expect(measured.listScrolls, `${label} options scroll inside the panel`).toBe(true)
+          expect(measured.value, `${label} draft`).toBe("/")
+          expect(measured.overflow, `${label} page overflow`).toBe(false)
+        }
+        check(`${width}x${height} ${theme}`, await measure())
+        if (width < 768 && height > 600) {
+          await page.setViewport(width, 380)
+          for (let attempt = 0; attempt < 40; attempt += 1) { const current = await measure(); if (current.viewport <= 380 && current.height <= Math.max(54, Math.min(360, current.viewport * 0.4)) + 1) break; await Bun.sleep(50) }
+          const keyboard = await measure()
+          check(`${width}x380 ${theme} keyboard-sized`, keyboard)
+          expect(keyboard.height).toBeLessThanOrEqual(Math.max(54, 380 * 0.4) + 1)
+        }
+        await Bun.write(new URL(`../../../.cache/tmp/suggestions-${width}x${height}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      } finally { await page.close() }
+    }
+  }, 120_000)
+
+  test("follows a VisualViewport that shrinks and shifts while the layout viewport stays put (stubbed VisualViewport, not a real on-screen keyboard)", async () => {
+    const page = await fixture("view=chat", 390, "Stream remote output safely", "dark", 844)
     try {
-      await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.transcript-message') !== null`); attempt += 1) await Bun.sleep(50)
-      const initial = await page.evaluate<{ readonly top: number; readonly bottom: number; readonly scrollBoxTop: number; readonly hasTeam: boolean; readonly hasOffice: boolean }>(`(() => { const bar = document.querySelector('.workspace__topbar'); return { top: bar.getBoundingClientRect().top, bottom: bar.getBoundingClientRect().bottom, scrollBoxTop: document.querySelector('.workspace__scroll').getBoundingClientRect().top, hasTeam: bar.querySelector('[aria-label="Open Team"]') !== null, hasOffice: bar.querySelector('.presentation-switch') !== null }; })()`)
-      expect(initial.hasTeam).toBe(true)
-      expect(initial.hasOffice).toBe(false)
-      expect(initial.bottom).toBeLessThanOrEqual(initial.scrollBoxTop + 1)
-      const visible = await page.evaluate<{ readonly scrollTop: number; readonly top: number; readonly barTop: number }>(`(() => { const scroll = document.querySelector('.workspace__scroll'); const row = document.querySelector('.transcript-message'); document.querySelector('.conversation-pane').style.minHeight = '1900px'; scroll.scrollTop = Math.max(1, row.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 4); return { scrollTop: scroll.scrollTop, top: row.getBoundingClientRect().top, barTop: document.querySelector('.workspace__topbar').getBoundingClientRect().top }; })()`)
-      expect(visible.scrollTop).toBeGreaterThan(0)
-      expect(visible.barTop).toBeCloseTo(initial.top, 0)
-      expect(visible.top).toBeGreaterThanOrEqual(initial.bottom)
-      await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop = document.querySelector('.workspace__scroll').scrollHeight`)
-      expect(await page.evaluate<number>(`document.querySelector('.workspace__topbar').getBoundingClientRect().top`)).toBeCloseTo(initial.top, 0)
+      await page.setCoarsePointer(true)
+      await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden';
+        const stub = Object.assign(new EventTarget(), { height: 420, width: 390, offsetTop: 300, offsetLeft: 0, scale: 1, pageTop: 300, pageLeft: 0 })
+        Object.defineProperty(window, 'visualViewport', { configurable: true, value: stub }); window.viewportStub = stub })()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.mini-composer__mount textarea') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`(() => { const field = document.querySelector('.mini-composer__mount textarea'); field.focus(); field.value = '/'; field.setSelectionRange(1, 1); field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.mini-composer__suggestions [role="option"]') !== null`); attempt += 1) await Bun.sleep(50)
+      const read = () => page.evaluate<{ readonly height: number; readonly top: number; readonly fieldTop: number; readonly layout: number }>(`(async () => { await Promise.all(document.querySelector('.mini-composer__suggestions').getAnimations().map((animation) => animation.finished)); const panel = document.querySelector('.mini-composer__suggestions').getBoundingClientRect(); return { height: panel.height, top: panel.top, fieldTop: document.querySelector('.mini-composer__mount textarea').getBoundingClientRect().top, layout: innerHeight } })()`)
+      const first = await read()
+      expect(first.layout).toBe(844)
+      expect(first.height).toBeLessThanOrEqual(Math.min(360, 420 * 0.4, first.fieldTop - 300 - 8) + 1)
+      expect(first.top).toBeGreaterThanOrEqual(300 - 1)
+      await page.evaluate(`Object.assign(window.viewportStub, { height: 250, pageTop: 440, offsetTop: 440 }); window.viewportStub.dispatchEvent(new Event('resize'))`)
+      for (let attempt = 0; attempt < 40 && (await read()).height > Math.min(360, 250 * 0.4, (await read()).fieldTop - 440 - 8) + 1; attempt += 1) await Bun.sleep(25)
+      const second = await read()
+      expect(second.layout).toBe(844)
+      expect(second.height).toBeLessThanOrEqual(Math.max(54, Math.min(360, 250 * 0.4, second.fieldTop - 440 - 8)) + 1)
+      expect(second.height).toBeLessThan(first.height)
+      await page.evaluate(`Object.assign(window.viewportStub, { height: 150, pageTop: 640, offsetTop: 640 }); window.viewportStub.dispatchEvent(new Event('scroll'))`)
+      for (let attempt = 0; attempt < 40 && (await read()).height > 55; attempt += 1) await Bun.sleep(25)
+      expect((await read()).height).toBeLessThanOrEqual(55)
+      expect(await page.evaluate<boolean>(`(() => { const close = document.querySelector('.mini-composer__suggestions-head button').getBoundingClientRect(), panel = document.querySelector('.mini-composer__suggestions').getBoundingClientRect(); return close.top >= panel.top - 1 && close.bottom <= panel.bottom + 1 && close.height >= 44 })()`)).toBe(true)
     } finally { await page.close() }
-  }, 15_000)
+  }, 30_000)
+
+  test("an outside press dismisses Suggestions and leaves focus and the action with the pressed control", async () => {
+    for (const [width, height, coarse] of [[1440, 900, false], [390, 844, true]] as const) {
+      const page = await fixture("view=chat&team=two", width, "Stream remote output safely", "dark", height)
+      try {
+        if (coarse) await page.setCoarsePointer(true)
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.mini-composer__mount textarea') !== null && document.querySelector('.app-header [aria-label="Open Team"]') !== null`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`(() => { const field = document.querySelector('.mini-composer__mount textarea'); field.focus(); field.value = '/'; field.setSelectionRange(1, 1); field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.mini-composer__suggestions [role="option"]') !== null`); attempt += 1) await Bun.sleep(50)
+        const target = await page.evaluate<{ x: number; y: number }>(`(() => { const r = document.querySelector('.app-header [aria-label="Open Team"]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+        await page.mouse("mouseMoved", target.x, target.y)
+        await page.mouse("mousePressed", target.x, target.y)
+        await page.mouse("mouseReleased", target.x, target.y)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.app-header [aria-label="Open Team"]').getAttribute('aria-expanded') === 'true'`); attempt += 1) await Bun.sleep(25)
+        const after = await page.evaluate<{ readonly suggestions: boolean; readonly team: string | null; readonly draft: string; readonly fieldFocused: boolean }>(`({ suggestions: document.querySelector('.mini-composer__suggestions') !== null, team: document.querySelector('.app-header [aria-label="Open Team"]').getAttribute('aria-expanded'), draft: document.querySelector('.mini-composer__mount textarea').value, fieldFocused: document.activeElement === document.querySelector('.mini-composer__mount textarea') })`)
+        expect(after, `${width}px`).toEqual({ suggestions: false, team: "true", draft: "/", fieldFocused: false })
+      } finally { await page.close() }
+    }
+  }, 30_000)
+
+  test("keeps the selected-subagent bar compact, labelled, and contained at every width in both themes", async () => {
+    for (const [width, height] of [[320, 640], [390, 844], [820, 1180], [1440, 900]] as const) for (const theme of ["dark", "light"] as const) {
+      const page = await fixture("view=chat&team=two", width, "Stream remote output safely", theme, height)
+      try {
+        const coarse = width < 768
+        if (coarse) await page.setCoarsePointer(true)
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
+        for (let attempt = 0; attempt < 60 && !await page.evaluate<boolean>(`document.querySelector('.app-header [aria-label="Open Team"]') !== null`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`document.querySelector('.app-header [aria-label="Open Team"]').click()`)
+        for (let attempt = 0; attempt < 60 && !await page.evaluate<boolean>(`document.querySelector('.team-view__task[data-session-id="ses_child"] [data-action="open"]') !== null`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`document.querySelector('.team-view__task[data-session-id="ses_child"] [data-action="open"]').click()`)
+        for (let attempt = 0; attempt < 60 && !await page.evaluate<boolean>(`document.querySelector('.subagent-bar [aria-label="Main session"]') !== null`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`Promise.all(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => undefined)))`)
+        const label = `${width}px ${theme}`
+        const bar = await page.evaluate<{ readonly overflow: boolean; readonly contained: boolean; readonly agent: string; readonly status: string; readonly statusMark: boolean; readonly navigation: readonly { readonly name: string | null; readonly width: number; readonly height: number; readonly icon: boolean; readonly disabled: boolean }[]; readonly detailsMounted: boolean; readonly height: number; readonly mainHeight: number }>(`(() => {
+          const bar = document.querySelector('.subagent-bar'), box = bar.getBoundingClientRect()
+          const inside = [...bar.querySelectorAll('.subagent-bar__header > *, .subagent-bar__navigation button')].every((element) => { const rect = element.getBoundingClientRect(); return rect.left >= box.left - 1 && rect.right <= box.right + 1 })
+          return {
+            overflow: document.documentElement.scrollWidth > innerWidth, contained: inside,
+            agent: bar.querySelector('.subagent-bar__agent')?.textContent?.trim() ?? '', status: bar.querySelector('.subagent-bar__status')?.textContent?.trim() ?? '', statusMark: bar.querySelector('.subagent-bar__status .subagent-bar__mark') !== null,
+            navigation: [...bar.querySelectorAll('.subagent-bar__navigation button')].map((button) => { const rect = button.getBoundingClientRect(); return { name: button.getAttribute('aria-label'), width: rect.width, height: rect.height, icon: button.querySelector('svg') !== null, disabled: button.disabled } }),
+            detailsMounted: bar.querySelector('.subagent-bar__details') !== null, height: box.height, mainHeight: document.querySelector('.workspace__main').getBoundingClientRect().height
+          }
+        })()`)
+        expect(bar.overflow, `${label} page overflow`).toBe(false)
+        expect(bar.contained, `${label} contents inside the bar`).toBe(true)
+        expect(bar.agent.length, `${label} agent`).toBeGreaterThan(0)
+        expect(bar.status.length, `${label} status word`).toBeGreaterThan(0)
+        expect(bar.statusMark, `${label} status mark`).toBe(true)
+        expect(bar.navigation.map((item) => item.name), `${label} controls`).toEqual(["Main session", "Previous subagent", "Next subagent", "Subagent details"])
+        for (const item of bar.navigation) {
+          expect(item.icon, `${label} ${item.name} icon`).toBe(true)
+          expect(item.width, `${label} ${item.name} width`).toBeGreaterThanOrEqual(coarse ? 44 : 36)
+          expect(item.height, `${label} ${item.name} height`).toBeGreaterThanOrEqual(coarse ? 44 : 36)
+        }
+        expect(bar.navigation[0]?.disabled, `${label} Main session stays enabled`).toBe(false)
+        expect(bar.detailsMounted, `${label} details start unmounted`).toBe(false)
+        expect(bar.height, `${label} compact height`).toBeLessThanOrEqual(bar.mainHeight * 0.4)
+        await Bun.write(new URL(`../../../.cache/tmp/subagent-bar-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+        await page.evaluate(`document.querySelector('.subagent-bar [aria-label="Subagent details"]').click()`)
+        await page.evaluate(`Promise.all(document.querySelector('dialog[aria-label="Subagent details"]').getAnimations({ subtree: true }).map((animation) => animation.finished))`)
+        const details = await page.evaluate<{ readonly contained: boolean; readonly description: string; readonly metrics: readonly string[]; readonly rollup: string; readonly dockHeight: number }>(`(() => {
+          const dialog = document.querySelector('dialog[aria-label="Subagent details"][open]')
+          return { contained: [...dialog.querySelectorAll('.subagent-bar__metric, .subagent-bar__description, .subagent-bar__rollup')].every((element) => { const rect = element.getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth }), description: dialog.querySelector('.subagent-bar__description').textContent, metrics: [...dialog.querySelectorAll('.subagent-bar__metric')].map((metric) => metric.querySelector('dt').textContent.trim() + ':' + metric.querySelector('dd').textContent.trim()), rollup: dialog.querySelector('.subagent-bar__rollup').textContent, dockHeight: document.querySelector('.subagent-bar').getBoundingClientRect().height }
+        })()`)
+        expect(details.contained, `${label} details contained`).toBe(true)
+        expect(details.description.length, `${label} task description`).toBeGreaterThan(0)
+        expect(details.metrics.length, `${label} metric cells`).toBeGreaterThan(0)
+        expect(details.metrics.every((metric) => /^(Model|Tokens|Cache|Cost|Context):.+/.test(metric)), `${label} metric labels ${details.metrics.join("|")}`).toBe(true)
+        expect(details.rollup, `${label} roll-up`).toContain("Rolls up to")
+        expect(details.dockHeight, `${label} details do not consume transcript height`).toBeCloseTo(bar.height, 2)
+        await page.pressEscape()
+        expect(await page.evaluate<boolean>(`document.activeElement?.getAttribute('aria-label') === 'Subagent details'`), `${label} focus returns`).toBe(true)
+      } finally { await page.close() }
+    }
+  }, 120_000)
+
+  test("pairs an icon with each Conversation and Office option in one keyboard-operable segmented switch", async () => {
+    for (const [width, height] of [[820, 1180], [1024, 768], [1440, 900]] as const) for (const theme of ["dark", "light"] as const) {
+      const page = await fixture("view=chat", width, "Stream remote output safely", theme, height)
+      try {
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
+        for (let attempt = 0; attempt < 60 && !await page.evaluate<boolean>(`document.querySelectorAll('.presentation-switch [role="radio"]').length === 2`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`Promise.allSettled(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished))`)
+        const label = `${width}px ${theme}`
+        const read = () => page.evaluate<{ readonly options: readonly { readonly text: string; readonly icon: boolean; readonly height: number; readonly checked: string | null; readonly tab: number }[]; readonly indicatorAligned: boolean; readonly overflow: boolean; readonly geometry: readonly number[] }>(`(() => {
+          const options = [...document.querySelectorAll('.presentation-switch [role="radio"]')], selected = document.querySelector('.presentation-switch [aria-checked="true"]'), indicator = document.querySelector('.presentation-switch__indicator')
+          const a = selected.getBoundingClientRect(), b = indicator.getBoundingClientRect()
+          return { options: options.map((option) => ({ text: option.textContent.trim(), icon: option.querySelector('svg') !== null, height: option.getBoundingClientRect().height, checked: option.getAttribute('aria-checked'), tab: option.tabIndex })), geometry: [a.left, b.left, a.width, b.width], indicatorAligned: Math.abs(a.left - b.left) <= 2 && Math.abs(a.width - b.width) <= 2, overflow: document.documentElement.scrollWidth > innerWidth }
+        })()`)
+        const initial = await read()
+        expect(initial.options.map((option) => option.text.replace(/\s+/g, " ")), label).toEqual(["Conversation", "Office"])
+        for (const option of initial.options) {
+          expect(option.icon, `${label} ${option.text} icon`).toBe(true)
+          expect(option.height, `${label} ${option.text} height`).toBeGreaterThanOrEqual(44)
+        }
+        expect(initial.options.map((option) => option.checked), label).toEqual(["true", "false"])
+        expect(initial.indicatorAligned, `${label} selection indicator`).toBe(true)
+        expect(initial.overflow, `${label} overflow`).toBe(false)
+        await page.evaluate(`document.querySelector('.presentation-switch [aria-checked="true"]').focus()`)
+        await page.pressKey("ArrowRight", "ArrowRight", 39)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.presentation-switch [role="radio"]:last-child')?.getAttribute('aria-checked') === 'true'`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`Promise.allSettled(document.querySelector('.presentation-switch__indicator').getAnimations().map(animation => animation.finished))`)
+        const moved = await read()
+        expect(moved.options.map((option) => option.checked), `${label} arrow key selects Office`).toEqual(["false", "true"])
+        expect(moved.indicatorAligned, `${label} indicator follows ${moved.geometry.join(",")}`).toBe(true)
+      } finally { await page.close() }
+    }
+  }, 120_000)
 
   test("shows running roots before recent cross-workspace Sessions on desktop and phone", async () => {
     for (const [width, height] of [[1440, 900], [390, 844]] as const) {
@@ -674,7 +800,7 @@ describe("remote shell layout", () => {
       } finally { await page.close() }
     }
   }, 30_000)
-  test("keeps the selected Session and draft stable through a rendered reconnect", async () => {
+  test("keeps the selected Session and draft stable through a rendered reconnect and shows the connection strip only while reconnecting", async () => {
     const page = await fixture("view=chat", 390, "Stream remote output safely")
     try {
       const initial = await page.evaluate<{ readonly status: string; readonly title: string; readonly draft: string; readonly disabled: boolean }>(`(() => {
@@ -688,8 +814,6 @@ describe("remote shell layout", () => {
             title: document.querySelector('.conversation-breadcrumb strong')?.textContent?.trim() ?? '',
             draft: document.querySelector('.composer__input')?.value ?? '',
             disabled: document.querySelector('button[aria-label="Send prompt"]')?.disabled ?? true,
-            top: strip?.getBoundingClientRect().top ?? -1,
-            height: strip?.getBoundingClientRect().height ?? -1,
           };
         };
         window.reconnectSamples = [read()];
@@ -700,7 +824,7 @@ describe("remote shell layout", () => {
         window.reconnectObserver.observe(document.querySelector('.app'), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'disabled'] });
         return read();
       })()`)
-      expect(initial).toMatchObject({ status: "Connected — Relay session active for Studio Mac.", title: "Stream remote output safely", draft: "Keep this unsent draft", disabled: false })
+      expect(initial).toMatchObject({ status: "", title: "Stream remote output safely", draft: "Keep this unsent draft", disabled: false })
 
       await page.evaluate(`document.querySelector('.fixture__controls button:nth-child(2)')?.click()`)
       const drop = " · Last browser relay drop (1006): synthetic disconnect"
@@ -710,14 +834,13 @@ describe("remote shell layout", () => {
         await Bun.sleep(50)
       }
       expect(await page.evaluate<string>(`document.querySelector('.notice-strip')?.textContent ?? ''`)).toContain("Reconnected.")
-      const samples = await page.evaluate<readonly { readonly status: string; readonly title: string; readonly draft: string; readonly disabled: boolean; readonly top: number; readonly height: number }[]>(`(() => {
+      const samples = await page.evaluate<readonly { readonly status: string; readonly title: string; readonly draft: string; readonly disabled: boolean }[]>(`(() => {
         window.reconnectObserver.disconnect();
         return window.reconnectSamples;
       })()`)
-      expect(samples.at(-1)).toMatchObject({ status: `${initial.status}${drop}`, title: initial.title, draft: initial.draft, disabled: false })
+      expect(samples.at(-1)).toMatchObject({ status: "", title: initial.title, draft: initial.draft, disabled: false })
       expect(samples.some((sample) => sample.status.startsWith("Connecting"))).toBe(true)
       expect(samples.every((sample) => sample.title === initial.title && sample.draft === initial.draft && !sample.status.startsWith("Signed out"))).toBe(true)
-      expect(samples.every((sample) => Math.abs(sample.top - samples[0]!.top) <= 1 && Math.abs(sample.height - samples[0]!.height) <= 1)).toBe(true)
       expect(await page.evaluate<number>(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)).toBe(0)
     } finally {
       await page.close()
@@ -824,32 +947,6 @@ describe("remote shell layout", () => {
     }
   }, 30_000)
 
-  test("opens a recorded file patch in Activity without escaping the mobile viewport", async () => {
-    const page = await fixture("view=activity&files=recorded", 320, "src/remote/store.ts")
-    const button = await page.evaluate<boolean>(`[...document.querySelectorAll('.activity-row--file button')].some(button => button.textContent?.includes('View diff'))`)
-    expect(button).toBe(true)
-    expect(await page.evaluate<string>(`document.querySelector('.activity-row--file button')?.getAttribute('aria-label') ?? ''`)).toBe("View diff for src/remote/store.ts")
-    await page.evaluate(`document.querySelector('.activity-row--file button')?.click()`)
-    const expanded = await page.evaluate<{ readonly text: string; readonly injected: boolean; readonly pageOverflow: boolean; readonly localScroll: boolean }>(`(() => {
-      const row = document.querySelector('.activity-row--file')
-      const output = row?.querySelector('pre')
-      return {
-        text: output?.textContent ?? '',
-        injected: row?.querySelector('img') !== null,
-        pageOverflow: document.documentElement.scrollWidth > innerWidth,
-        localScroll: output instanceof HTMLElement && output.scrollWidth > output.clientWidth,
-      }
-    })()`)
-    expect(expanded.text).toContain('@@ -1 +1 @@')
-    expect(expanded.text).toContain('<img src=x onerror=alert(1)>')
-    expect(expanded.injected).toBe(false)
-    expect(expanded.pageOverflow).toBe(false)
-    expect(expanded.localScroll).toBe(true)
-    await page.evaluate(`document.querySelector('.fixture__controls button')?.click()`)
-    expect(await page.evaluate<boolean>(`document.querySelector('.activity-row--file button')?.getAttribute('aria-expanded') === 'true' && document.querySelector('.activity-row--file pre') !== null`)).toBe(true)
-    await page.close()
-  }, 30_000)
-
   test("keeps an unknown prompt retry and notice with its owning Session", async () => {
     const page = await fixture("view=chat&promptOutcome=unknown", 390, "Stream remote output safely")
     await page.evaluate(`(() => {
@@ -859,21 +956,95 @@ describe("remote shell layout", () => {
       document.querySelector('button[aria-label="Send prompt"]')?.click();
     })()`)
     for (let attempt = 0; attempt < 30; attempt += 1) {
-      if (await page.evaluate<boolean>(`document.querySelector('.mutation--unknown') !== null`)) break
+      if (await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown') !== null`)) break
       await Bun.sleep(50)
     }
-    expect(await page.evaluate<number>(`document.querySelectorAll('.mutation--unknown .button').length`)).toBe(2)
+    expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast--unknown button,.transcript-message__send-error button').length`)).toBe(2)
     await page.evaluate(`document.querySelectorAll('.session-row')[1]?.click()`)
     expect(await page.evaluate<string>(`document.querySelector('.conversation-breadcrumb strong')?.textContent ?? ''`)).toContain("Archived: release notes")
-    expect(await page.evaluate<number>(`document.querySelectorAll('.mutation--unknown').length`)).toBe(0)
+    expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast--unknown').length`)).toBe(0)
     expect(await page.evaluate<string>(`document.querySelector('.notice-strip--warning')?.textContent ?? ''`)).toBe("")
     await page.evaluate(`document.querySelectorAll('.session-row')[0]?.click()`)
-    expect(await page.evaluate<number>(`document.querySelectorAll('.mutation--unknown').length`)).toBe(1)
-    expect(await page.evaluate<number>(`document.querySelectorAll('.mutation--unknown .button').length`)).toBe(2)
+    expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast--unknown').length`)).toBe(1)
+    expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast--unknown button,.transcript-message__send-error button').length`)).toBe(2)
     expect(await page.evaluate<string>(`document.querySelector('.notice-strip--warning')?.textContent ?? ''`)).toContain("Nothing was resent automatically")
     expect(await page.evaluate<number>(`window.remoteMutationReport().filter(request=>request.operation==='session.prompt').length`)).toBe(1)
     await page.close()
   }, 30_000)
+
+  const submitPrompt = (text: string) => `(() => {
+        const input=document.querySelector('.composer__input');
+        input.value=${JSON.stringify(text)};
+        input.dispatchEvent(new InputEvent('input',{bubbles:true}));
+        document.querySelector('button[aria-label="Send prompt"]')?.click();
+      })()`
+  const cleanFixture = `(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`
+
+  for (const width of [390, 1440] as const) test(`a successful send raises no popup and keeps its inline receipt at ${width}px`, async () => {
+    const page = await fixture("view=chat&promptOutcome=hold", width, "Stream remote output safely")
+    try {
+      await page.evaluate(cleanFixture)
+      await page.evaluate(submitPrompt("Work on A"))
+      for (let attempt = 0; attempt < 40 && await page.evaluate<number>(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`) === 0; attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast, .yc-toast').length`)).toBe(0)
+      await page.evaluate(`window.remoteReleasePrompt('ok')`)
+      await Bun.sleep(600)
+      const state = await page.evaluate<{ readonly popups: number; readonly receipts: number; readonly text: boolean }>(`({ popups: document.querySelectorAll('.mutation-toast, .yc-toast').length, receipts: document.querySelectorAll('.transcript-message--user .transcript-message__receipt').length, text: document.body.innerText.includes('Work on A') })`)
+      expect(state.popups).toBe(0)
+      expect(state.receipts).toBeGreaterThan(0)
+      expect(state.text).toBe(true)
+      await Bun.sleep(1_500)
+      expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast, .yc-toast').length`)).toBe(0)
+    } finally { await page.close() }
+  }, 30_000)
+
+  for (const width of [390, 1440] as const) test(`an unknown or failed send raises one alert below the header that pauses on hover and focus, dismisses, expires, and keeps a safe retry at ${width}px`, async () => {
+    const page = await fixture("view=chat&promptOutcome=unknown", width, "Stream remote output safely")
+    try {
+      await page.evaluate(cleanFixture)
+      await page.evaluate(submitPrompt("Work on A"))
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown') !== null`); attempt += 1) await Bun.sleep(50)
+      const placement = await page.evaluate<{ role: string | null; layer: boolean; belowHeader: boolean; covered: readonly string[]; text: string }>(`(() => {
+        const toast = document.querySelector('.mutation-toast--unknown'), box = toast.getBoundingClientRect();
+        const controls = [...document.querySelectorAll('.app-header :is(a,button,input,select), .workspace__topbar :is(a,button,input,select)')];
+        return {
+          role: toast.getAttribute('role'),
+          layer: toast.parentElement?.classList.contains('yc-toasts') === true,
+          belowHeader: box.top >= document.querySelector('.app-header').getBoundingClientRect().bottom,
+          covered: controls.filter((control) => { const other = control.getBoundingClientRect(); return other.width > 0 && box.left < other.right && box.right > other.left && box.top < other.bottom && box.bottom > other.top }).map((control) => control.getAttribute('aria-label') ?? control.textContent.trim()),
+          text: toast.textContent
+        };
+      })()`)
+      expect(placement).toMatchObject({ role: "alert", layer: true, belowHeader: true, covered: [] })
+      expect(placement.text).toContain("Outcome unknown")
+      expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast').length`)).toBe(1)
+      const retryBefore = await page.evaluate<number>(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)
+      expect(await page.evaluate<boolean>(`[...document.querySelectorAll('.transcript-message__send-error button')].some(button => button.textContent.trim() === 'Retry send')`)).toBe(true)
+
+      await page.evaluate(`document.querySelector('.mutation-toast--unknown').dispatchEvent(new MouseEvent('mouseenter'))`)
+      expect(await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown').classList.contains('yc-toast--paused')`)).toBe(true)
+      await Bun.sleep(6_500)
+      expect(await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown') !== null`)).toBe(true)
+      await page.evaluate(`document.querySelector('.mutation-toast--unknown .yc-toast__close').focus()`)
+      await page.evaluate(`document.querySelector('.mutation-toast--unknown').dispatchEvent(new MouseEvent('mouseleave'))`)
+      await Bun.sleep(6_500)
+      expect(await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown') !== null`)).toBe(true)
+      await page.evaluate(`document.querySelector('.mutation-toast--unknown .yc-toast__close').blur()`)
+      await Bun.sleep(6_800)
+      expect(await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown') === null`)).toBe(true)
+      expect(await page.evaluate<number>(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)).toBe(retryBefore)
+      expect(await page.evaluate<boolean>(`[...document.querySelectorAll('.transcript-message__send-error button')].some(button => button.textContent.trim() === 'Retry send')`)).toBe(true)
+
+      await page.evaluate(`[...document.querySelectorAll('.transcript-message__send-error button')].find(button => button.textContent.trim() === 'Retry send').click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown') !== null`); attempt += 1) await Bun.sleep(50)
+      const ids = await page.evaluate<readonly string[]>(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').map(request => request.input.id)`)
+      expect(ids.length).toBe(retryBefore + 1)
+      expect(new Set(ids).size).toBe(1)
+      await page.evaluate(`document.querySelector('.mutation-toast--unknown .yc-toast__close').click()`)
+      for (let attempt = 0; attempt < 40 && await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown') !== null`); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate<boolean>(`document.querySelector('.mutation-toast--unknown') === null && document.querySelector('.transcript-message__send-error') !== null`)).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
 
   test("uses the SVG chevron primitive without polluting the Device control name at compact and desktop widths", async () => {
     for (const width of [390, 1440] as const) {
@@ -957,8 +1128,8 @@ describe("remote shell layout", () => {
       const page = await fixture(`view=${path.slice("/remote/".length)}&sessions=empty`, width, label)
       const active = await page.evaluate<string | null>(`document.querySelector('.remote-nav a[aria-current="page"]')?.textContent?.trim() ?? null`)
       expect(active).toBe(label)
-      await page.evaluate(`(() => { const link=document.querySelector('.remote-nav a[href="/remote/activity"]'); link?.focus(); link?.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,cancelable:true,key:'Enter'})); })()`)
-      expect(await page.evaluate<boolean>(`location.pathname === '/remote/activity'`)).toBe(true)
+      await page.evaluate(`(() => { const link=document.querySelector('.remote-nav a[href="/remote/usage"]'); link?.focus(); link?.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,cancelable:true,key:'Enter'})); })()`)
+      expect(await page.evaluate<boolean>(`location.pathname === '/remote/usage'`)).toBe(true)
       await page.close()
     }
   }, 30_000)
@@ -1028,7 +1199,7 @@ describe("remote shell layout", () => {
         };
       })()`)
       expect(state.brandVisible).toBe(true)
-      expect(state.tabs).toEqual(["Sessions", "Conversation", "Activity", "Usage", "Settings"])
+      expect(state.tabs).toEqual(["Sessions", "Conversation", "Usage", "Settings"])
       expect(state.sheet.bottom).toBeCloseTo(620, 0)
       expect(state.sheet.top).toBeLessThan(state.sheet.bottom)
       expect(state.options.map((option) => option.label)).toEqual(["Studio Mac", "Dev Linux"])
@@ -1082,32 +1253,6 @@ describe("remote shell layout", () => {
     }
   }, 30_000)
 
-  test("keeps mobile Activity decisions and event actions visible in a compact layout", async () => {
-    for (const theme of ["dark", "light"] as const) {
-      const page = await fixture("scenario=activity-pending-decisions-390", 390, "Authorize branch push for feat/ast-cache", theme, 901)
-      const state = await page.evaluate<{
-        readonly sectionPadding: readonly number[]
-        readonly eventRows: number
-        readonly decisions: number
-        readonly actions: readonly { readonly label: string; readonly height: number }[]
-        readonly overflow: boolean
-      }>(`(() => ({
-        sectionPadding:[...document.querySelectorAll('.activity-page__events,.activity-page__decisions')].map(element=>parseFloat(getComputedStyle(element).paddingTop)),
-        eventRows:document.querySelectorAll('.activity-page__events .activity-row').length,
-        decisions:document.querySelectorAll('.activity-page__decisions .request').length,
-        actions:[...document.querySelectorAll('.activity-page__decisions .request__actions button')].map(button=>({label:button.textContent.trim(),height:button.getBoundingClientRect().height})),
-        overflow:document.documentElement.scrollWidth > innerWidth,
-      }))()`)
-      expect(state.sectionPadding.every((padding) => padding <= 16)).toBe(true)
-      expect(state.eventRows).toBeGreaterThan(0)
-      expect(state.decisions).toBe(2)
-      expect(state.actions.map((action) => action.label)).toContain("Approve once")
-      expect(state.actions.every((action) => action.height >= 44), JSON.stringify(state.actions)).toBe(true)
-      expect(state.overflow).toBe(false)
-      await page.close()
-    }
-  }, 30_000)
-
   test("keeps remote scenarios usable at 320, 390, 768, and 1440px in both themes", async () => {
     for (const width of [320, 390, 768, 1440] as const) {
       for (const theme of ["dark", "light"] as const) {
@@ -1120,7 +1265,7 @@ describe("remote shell layout", () => {
         }))()`)
         expect(workspaceState.overflow).toBe(false)
         expect(workspaceState.headerPickerAbsent && workspaceState.statusVisible).toBe(true)
-        expect(workspaceState.tabs).toBe(width < 768 ? 5 : 0)
+        expect(workspaceState.tabs).toBe(width < 768 ? 4 : 0)
         expect(await workspace.evaluate<string>(`document.documentElement.dataset.theme`)).toBe(theme)
         await workspace.close()
 
@@ -1139,35 +1284,14 @@ describe("remote shell layout", () => {
         if (width < 480) expect(conversationState.inputWidth, `${width}px composer input`).toBeGreaterThanOrEqual(96)
         expect(await conversation.evaluate<string>(`document.documentElement.dataset.theme`)).toBe(theme)
         await conversation.close()
-
-        const activity = await fixture("scenario=activity-pending-decisions-390", width, "Authorize branch push for feat/ast-cache", theme, 901)
-        const activityState = await activity.evaluate<{ readonly overflow: boolean; readonly rows: number; readonly decisions: number; readonly actions: readonly number[] }>(`(() => ({
-          overflow:document.documentElement.scrollWidth > innerWidth,
-          rows:document.querySelectorAll('.activity-page__events .activity-row').length,
-          decisions:document.querySelectorAll('.activity-page__decisions .request').length,
-          actions:[...document.querySelectorAll('.activity-page__decisions .request__actions button')].map(button=>button.getBoundingClientRect().height),
-        }))()`)
-        const activityOrder = await activity.evaluate<{ readonly columns: number; readonly decisionsTop: number; readonly eventsTop: number }>(`(() => {
-          const page=document.querySelector('.activity-page')
-          if (!(page instanceof HTMLElement)) throw new Error('Activity page missing')
-          return {
-            columns:getComputedStyle(page).gridTemplateColumns.split(' ').filter(Boolean).length,
-            decisionsTop:document.querySelector('.activity-page__decisions')?.getBoundingClientRect().top ?? Infinity,
-            eventsTop:document.querySelector('.activity-page__events')?.getBoundingClientRect().top ?? -Infinity,
-          }
-        })()`)
-        expect(activityState.overflow).toBe(false)
-        expect(activityState.rows).toBeGreaterThan(0)
-        expect(activityState.decisions).toBe(2)
-        expect(activityOrder.columns).toBe(width < 1280 ? 1 : 2)
-        if (width < 1280) expect(activityOrder.decisionsTop).toBeLessThan(activityOrder.eventsTop)
-        if (width < 1024) expect(activityState.actions.every((height) => height >= 44)).toBe(true)
-        expect(await activity.evaluate<string>(`document.documentElement.dataset.theme`)).toBe(theme)
-        await activity.close()
       }
     }
   }, 60_000)
 })
+
+function labelAsymmetry(selector: string) {
+  return `(() => { const pill = document.querySelector(${JSON.stringify(selector)}), walker = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT), boxes = []; for (let node = walker.nextNode(); node; node = walker.nextNode()) { if (!node.textContent.trim() || getComputedStyle(node.parentElement).visibility === 'hidden') continue; const range = document.createRange(); range.selectNodeContents(node); boxes.push(range.getBoundingClientRect()) } const box = pill.getBoundingClientRect(), left = Math.min(...boxes.map(glyphs => glyphs.left)), right = Math.max(...boxes.map(glyphs => glyphs.right)); return Math.abs((left - box.left) - (box.right - right)) })()`
+}
 
 async function fixture(query: string, width: number, expected: string, theme?: "dark" | "light", height = 1366) {
   const page = await requireBrowser().openPage()

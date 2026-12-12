@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
+  isGoalSteerAdmission,
   readTeamCue,
   noticeSummary,
   formatPartDuration,
@@ -17,13 +18,11 @@ import {
   generationSpeedDisplay,
   boundedText,
   createSessionView,
-  mergeFileChanges,
   mergeShellOutputSnapshot,
   previewText,
   readAutonomy,
   readCompactionHistory,
-  readFileChangeEvent,
-  readFileChangeList,
+  readCapturedChangesPage,
   readMessageList,
   readSnapshot,
   readForms,
@@ -55,6 +54,20 @@ test("projects managed user files without exposing their storage path", () => {
       { name: "notes.pdf", mime: "application/pdf", bytes: 42, digest: "b".repeat(64) },
     ],
   }])
+})
+
+test("accepts only a complete captured summary whose grouped counts match its patch entries", () => {
+  const patch = { path: "src/a.ts", diff: "@@ -1 +1 @@\n-old\n+new", additions: 1, deletions: 1, status: "modified" } as const
+  const group = { placementMessageID: "msg_reply", path: "src/a.ts", additions: 2, deletions: 2, status: "modified", files: [patch, patch] } as const
+  const page = { data: [group, { ...group, placementMessageID: "msg_reply_2", additions: 1, deletions: 1, files: [patch] }], cursor: { next: "page_2" } } as const
+  expect(readCapturedChangesPage(page)).toEqual(page)
+  expect(readCapturedChangesPage({ data: [] })).toEqual({ data: [] })
+  expect(readCapturedChangesPage({ ...page, data: [{ ...group, additions: 65 }] })).toBeUndefined()
+  expect(readCapturedChangesPage({ ...page, data: [{ ...group, additions: 3, files: [{ ...patch, additions: 2 }, patch] }] })).toBeUndefined()
+  expect(readCapturedChangesPage({ ...page, data: [{ ...group, files: [{ ...patch, path: "src/foreign.ts" }] }] })).toBeUndefined()
+  expect(readCapturedChangesPage({ data: [{ ...group, placementMessageID: undefined }] })).toBeUndefined()
+  expect(readCapturedChangesPage({ data: [{ ...group, placementMessageID: "" }] })).toBeUndefined()
+  expect(readCapturedChangesPage({ data: [{ placementMessageID: "msg_reply", path: "src/large.ts", additions: 0, deletions: 0, status: "modified", files: [{ path: "src/large.ts", diff: "", additions: 0, deletions: 0, status: "modified", unavailable: true }] }] })).toBeDefined()
 })
 
 test("keeps attached images on an admitted live prompt until its snapshot arrives", () => {
@@ -103,6 +116,18 @@ test("extracts only durable live subagent delegation and terminal notification i
   expect(readTeamCue({ id: "evt_4", type: "session.synthetic", durable: { aggregateID: "ses_root", seq: 4 }, data: { sessionID: "ses_root", metadata: { source: "other", childID: "ses_child", type: "completed", revision: 4 } } })).toBeUndefined()
 })
 
+test("recognizes only the admitted synthetic goal steer as the durable fact that a goal is active", () => {
+  const admitted = (input: unknown) => ({ type: "session.input.admitted", data: { sessionID: "ses_a", inputID: "msg_1", input } })
+  const steer = { type: "synthetic", data: { text: "Continue", description: "Goal · steer", metadata: { autonomy: { yolo: 0, goal: true, iteration: 0 } } }, delivery: "steer" }
+  expect(isGoalSteerAdmission(admitted(steer))).toBe(true)
+  expect(isGoalSteerAdmission(admitted({ type: "user", data: { text: "Continue", metadata: { autonomy: { goal: true } } }, delivery: "steer" }))).toBe(false)
+  expect(isGoalSteerAdmission(admitted({ ...steer, data: { ...steer.data, metadata: { autonomy: { yolo: 2, goal: false } } } }))).toBe(false)
+  expect(isGoalSteerAdmission(admitted({ ...steer, data: { ...steer.data, metadata: { source: "subagent_notification" } } }))).toBe(false)
+  expect(isGoalSteerAdmission(admitted("not a record"))).toBe(false)
+  expect(isGoalSteerAdmission({ type: "session.synthetic", data: { metadata: { autonomy: { goal: true } } } })).toBe(false)
+  expect(isGoalSteerAdmission(undefined)).toBe(false)
+})
+
 const event = (type: string, data: Record<string, unknown>) => ({ id: `evt_${type}`, type, data })
 
 function apply(view: SessionView, type: string, data: Record<string, unknown>, now = 1) {
@@ -124,6 +149,18 @@ test("tracks live execution and part timings for the transcript and status bar",
   ] })
   view = apply(view, "session.execution.succeeded", {}, 4_000)
   expect(view.executionStarted).toBeUndefined()
+})
+
+test("terminal step and run events use durable creation time for activity, not local receipt time", () => {
+  let view = createSessionView("ses_a")
+  for (const type of ["session.step.ended", "session.step.failed", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]) {
+    const created = (view.activeAt ?? 0) + 100
+    view = applySessionEvent(view, { type, created, data: { sessionID: "ses_a", assistantMessageID: "msg_a" } }, created + 900)
+    expect(view.activeAt).toBe(created)
+  }
+  view = apply(view, "session.renamed", { title: "New title" }, 9_000)
+  expect(view.activeAt).toBe(500)
+  expect(applySessionEvent(view, { type: "session.execution.succeeded", created: 400, data: { sessionID: "ses_a" } }, 10_000).activeAt).toBe(500)
 })
 
 test("live diagnostics replace selected-Session speed and context, then clear on compaction or unreported values", () => {
@@ -162,11 +199,11 @@ test("live diagnostics replace selected-Session speed and context, then clear on
 
 test("ends the elapsed clock on an idle status before the next execution starts", () => {
   const started = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
-  const retry = apply(started, "session.retry.scheduled", { attempt: 2, at: 6_000, code: "rate_limit" }, 2_000)
+  const retry = apply(apply(started, "session.step.started", { assistantMessageID: "msg_a" }, 1_100), "session.retry.scheduled", { assistantMessageID: "msg_a", attempt: 2, at: 6_000, error: { code: "rate_limit", message: "Slow down" } }, 2_000)
   const idle = apply(retry, "session.status", { status: { type: "idle" } }, 4_000)
   expect(idle).toMatchObject({ status: "idle" })
   expect(idle.executionStarted).toBeUndefined()
-  expect(idle.retry).toBeUndefined()
+  expect(idle.messages.find((message) => message.kind === "assistant")?.retry).toBeUndefined()
   const next = apply(idle, "session.execution.started", {}, 10_000)
   expect(next.executionStarted).toBe(10_000)
   expect(sessionStatusLabel(next, 11_000)).toBe("cooking · 1.0s")
@@ -177,6 +214,61 @@ test("starts a fresh elapsed clock when the previous terminal event was missed",
   const next = apply(started, "session.execution.started", {}, 10_000)
   expect(next.executionStarted).toBe(10_000)
   expect(sessionStatusLabel(next, 11_000)).toBe("cooking · 1.0s")
+})
+
+test("retry belongs to the latest unfinished assistant step and yields to progress", () => {
+  let view = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
+  view = apply(view, "session.step.started", { assistantMessageID: "msg_first" }, 1_100)
+  view = apply(view, "session.retry.scheduled", { assistantMessageID: "msg_first", attempt: 2, at: 6_000, error: { code: "rate_limit", message: "Slow down" } }, 2_000)
+  expect(sessionStatusLabel(view, 4_000)).toBe("1 failed · retry 2 · in 2s")
+  expect(sessionStatusLabel(view, 6_000)).toBe("retrying · attempt 2")
+  const failedStep = apply(view, "session.step.failed", { assistantMessageID: "msg_first", error: { code: "rate_limit", message: "Stopped" } }, 6_020)
+  expect(sessionStatusLabel(failedStep, 6_030)).toBe("cooking · 5.0s")
+  expect(failedStep.messages.find((message) => message.id === "msg_first")).toMatchObject({ kind: "assistant", retry: undefined })
+  view = apply(view, "session.text.started", { assistantMessageID: "msg_first", ordinal: 0 }, 6_050)
+  expect(sessionStatusLabel(view, 6_050)).toBe("retrying · attempt 2")
+  view = apply(view, "session.text.delta", { assistantMessageID: "msg_first", ordinal: 0, delta: "Recovered" }, 6_100)
+  expect(sessionStatusLabel(view, 6_200)).toBe("cooking · 5.2s")
+  view = apply(view, "session.step.ended", { assistantMessageID: "msg_first" }, 6_300)
+  view = apply(view, "session.step.started", { assistantMessageID: "msg_next" }, 6_400)
+  expect(sessionStatusLabel(view, 6_500)).toBe("cooking · 5.5s")
+  for (const [part, label] of [
+    [{ kind: "reasoning" as const, ordinal: 0, text: "", started: 6_000 }, "thinking · 5.5s"],
+    [{ kind: "tool" as const, callID: "call_a", name: "shell", status: "running" as const, content: [], started: 6_000 }, "tool running · 5.5s"],
+  ] as const) {
+    const active = { ...view, messages: [...view.messages.slice(0, -1), { kind: "assistant" as const, id: "msg_next", created: 6_400, parts: [part], retry: { attempt: 2, at: 6_000, code: "rate_limit" } }] }
+    expect(sessionStatusLabel(active, 6_500)).toBe(label)
+  }
+})
+
+test("retry from a status frame does not survive idle or an execution failure", () => {
+  let view = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
+  view = apply(view, "session.step.started", { assistantMessageID: "msg_a" }, 1_100)
+  view = apply(view, "session.status", { status: { type: "retry", attempt: 2, next: 5_000, message: "Slow down" } }, 2_000)
+  expect(sessionStatusLabel(view, 3_000)).toBe("1 failed · retry 2 · in 2s")
+  const idle = apply(view, "session.status", { status: { type: "idle" } }, 4_000)
+  expect(sessionStatusLabel(idle, 6_000)).toBe("ready")
+  expect(idle.messages.find((message) => message.id === "msg_a")).toMatchObject({ kind: "assistant", retry: undefined })
+  const failed = apply(view, "session.execution.failed", { error: { code: "provider_error", message: "Stopped" } }, 4_000)
+  expect(sessionStatusLabel(failed, 6_000)).toBe("provider error")
+  expect(failed.messages.find((message) => message.id === "msg_a")).toMatchObject({ kind: "assistant", retry: undefined })
+})
+
+test("a projected assistant retry is scoped to its unfinished step after reconnect", () => {
+  const snapshot = readSnapshot({ session: { id: "ses_a" }, watermark: { seq: 5 }, messages: [{
+    id: "msg_a", type: "assistant", agent: "gsd", model: { providerID: "openai", id: "gpt-5" }, content: [],
+    retry: { attempt: 2, at: 6_000, error: { code: "rate_limit", message: "Slow down" } }, time: { created: 2_000 },
+  }] })
+  expect(snapshot?.messages[0]).toMatchObject({ kind: "assistant", retry: { attempt: 2, at: 6_000, code: "rate_limit" } })
+  const active = { ...createSessionView("ses_a"), status: "running" as const, messages: snapshot?.messages ?? [] }
+  expect(sessionStatusLabel(active, 4_000)).toBe("1 failed · retry 2 · in 2s")
+  expect(sessionStatusLabel({ ...active, status: "idle" }, 6_000)).toBe("ready")
+})
+
+test("a durable retry establishes running status when the start event was missed", () => {
+  const view = apply(createSessionView("ses_a"), "session.retry.scheduled", { assistantMessageID: "msg_a", attempt: 2, at: 5_000, error: { code: "rate_limit", message: "Slow down" } }, 2_000)
+  expect(view.status).toBe("running")
+  expect(sessionStatusLabel(view, 3_000)).toBe("1 failed · retry 2 · in 2s")
 })
 
 test("keeps short row durations precise without changing live one-decimal elapsed", () => {
@@ -191,7 +283,7 @@ test("derives operational status and elapsed from active work and retry state", 
   expect(sessionStatusLabel({ ...base, autonomy: { mode: "yolo", yolo: 3 } }, 47_700)).toBe("YOLO 3 · auto-approve · cooking · 46.7s")
   expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "a", created: 2_000, parts: [{ kind: "reasoning", ordinal: 0, text: "…", started: 3_000 }] }] }, 49_700)).toBe("thinking · 48.7s")
   expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "a", created: 2_000, parts: [{ kind: "tool", callID: "c", name: "shell", status: "running", content: [], started: 3_000 }] }] }, 135_000)).toBe("tool running · 2m14s")
-  expect(sessionStatusLabel({ ...base, retry: { attempt: 2, at: 6_000, code: "rate_limit" } }, 4_000)).toBe("1 failed · retry 2 · in 2s")
+  expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "msg_retry", created: 2_000, parts: [], retry: { attempt: 2, at: 6_000, code: "rate_limit" } }] }, 4_000)).toBe("1 failed · retry 2 · in 2s")
   expect(sessionStatusLabel({ ...base, requests: [{ kind: "permission", id: "p", action: "read", resources: [], askedAt: 2_000 }] }, 3_000)).toBe("? awaiting input · 2.0s")
   expect(sessionStatusLabel(base, 3_000, 2)).toBe("waiting · 2 subagents")
   expect(sessionStatusTimed(base, 2)).toBe(false)
@@ -223,6 +315,11 @@ test("keeps synthetic notification identity and metadata across admission and sn
   const hydrated = readMessageList({ data: [{ id: "msg_notify", type: "synthetic", text, description: "Subagent notification", metadata, time: { created: 1 } }] })
   expect(classifySyntheticNotice(hydrated[0]!)).toEqual({ kind: "subagent", label: "ses_child", status: "completed", excerpt: "Verified the repair" })
   expect(apply(createSessionView("ses_a"), "session.input.admitted", { inputID: "msg_user", input: { type: "user", data: { text: "Ordinary prompt" } } }).messages[0]).toMatchObject({ kind: "user", text: "Ordinary prompt" })
+})
+
+test("recognizes a work completion receipt without a transcript row, status transition or unhandled warning", () => {
+  const view = { ...createSessionView("ses_a"), status: "running" as const }
+  expect(apply(view, "session.work.completed", { sessionID: "ses_a", inputID: "msg_input", assistantMessageID: "msg_reply" })).toBe(view)
 })
 
 test("classifies terminal synthetic statuses without inventing raw-text user messages", () => {
@@ -414,6 +511,7 @@ describe("requests", () => {
       resources: ["build"],
       reason: "Deletion needs review",
       hardReview: true,
+      metadata: { workdir: "/fixture/project" },
     })
     view = apply(view, "form.created", {
       form: {
@@ -426,13 +524,12 @@ describe("requests", () => {
     })
     expect(view.requests.map((request) => request.kind)).toEqual(["permission", "guardrail", "form"])
     const guardrail = view.requests.find((request) => request.kind === "guardrail")
-    expect(guardrail).toMatchObject({ hardReview: true, reason: "Deletion needs review" })
+    expect(guardrail).toMatchObject({ hardReview: true, reason: "Deletion needs review", metadata: { workdir: "/fixture/project" } })
 
     view = apply(view, "permission.v2.replied", { requestID: "per_1", reply: "once" })
     view = apply(view, "guardrail.replied", { requestID: "grq_1", reply: "reject" })
     view = apply(view, "form.replied", { id: "frm_1", sessionID: "ses_a", answer: { q0: "core" } })
     expect(view.requests).toHaveLength(0)
-    expect(view.activity.some((item) => item.kind === "approval")).toBe(true)
   })
 
   test("ignores a reply for an unknown request instead of inventing one", () => {
@@ -447,28 +544,29 @@ describe("session state", () => {
     view = apply(view, "session.execution.started", {})
     expect(view.status).toBe("running")
     view = apply(view, "session.retry.scheduled", { assistantMessageID: "msg_1", attempt: 2, at: 10, error: { code: "rate_limited", message: "slow down" } })
-    expect(view.retry).toEqual({ attempt: 2, at: 10, code: "rate_limited" })
+    expect(view.messages.find((message) => message.kind === "assistant")?.retry).toEqual({ attempt: 2, at: 10, code: "rate_limited" })
     view = apply(view, "session.execution.failed", { error: { code: "provider_error", message: "boom" } })
     expect(view.status).toBe("failed")
     expect(view.lastError).toEqual({ code: "provider_error", message: "boom" })
   })
 
-  test("records tool calls in the activity stream with their lifecycle status", () => {
+  test("tracks a tool call's lifecycle status on its assistant part", () => {
     let view = createSessionView("ses_a")
+    view = apply(view, "session.step.started", { assistantMessageID: "msg_1" })
     view = apply(view, "session.tool.input.started", { assistantMessageID: "msg_1", callID: "call_1", name: "shell" })
     view = apply(view, "session.tool.success", {
       assistantMessageID: "msg_1",
       callID: "call_1",
       content: [{ type: "text", text: "ok" }],
     })
-    const tool = view.activity.find((item) => item.id === "tool-call_1")
-    expect(tool).toMatchObject({ kind: "tool", title: "shell", status: "completed" })
+    const tools = () => view.messages.flatMap((message) => message.kind === "assistant" ? message.parts : []).filter((part) => part.kind === "tool")
+    expect(tools().find((part) => part.callID === "call_1")).toMatchObject({ name: "shell", status: "completed" })
 
     view = apply(view, "session.tool.failed", { assistantMessageID: "msg_1", callID: "call_2", error: { message: "no" } })
-    expect(view.activity.find((item) => item.id === "tool-call_2")).toMatchObject({ status: "failed" })
+    expect(tools().find((part) => part.callID === "call_2")).toMatchObject({ status: "failed" })
   })
 
-  test("records shell output bounded and file changes as activity", () => {
+  test("records shell output bounded", () => {
     let view = createSessionView("ses_a")
     view = apply(view, "session.shell.started", {
       shell: { id: "sh_1", status: "running", command: "bun test", cwd: "/repo" },
@@ -484,8 +582,6 @@ describe("session state", () => {
       exit: 0,
       output: { text: "ok", cursor: 2, size: 2, truncated: false },
     })
-    view = apply(view, "session.file-change.recorded", { change: { path: "src/a.ts", patch: "@@", additions: 3, deletions: 1 } })
-    expect(view.activity.find((item) => item.kind === "file")).toMatchObject({ title: "src/a.ts", detail: "+3 −1" })
   })
 })
 
@@ -971,63 +1067,9 @@ describe("tool structured metadata", () => {
 })
 
 describe("recorded file changes", () => {
-  test("keeps a patch per path and replaces the same path on a later record", () => {
-    let view = createSessionView("ses_a")
-    view = apply(view, "session.file-change.recorded", {
-      change: { path: "src/a.ts", patch: "@@ one", additions: 3, deletions: 1 },
-    })
-    view = apply(view, "session.file-change.recorded", {
-      change: { path: "src/a.ts", patch: "@@ two", additions: 5, deletions: 2 },
-    })
-    view = apply(view, "session.file-change.recorded", {
-      change: { path: "src/b.ts", patch: "@@ b", additions: 1, deletions: 0 },
-    })
-    expect(view.fileChanges).toEqual([
-      { path: "src/a.ts", patch: "@@ two", additions: 5, deletions: 2 },
-      { path: "src/b.ts", patch: "@@ b", additions: 1, deletions: 0 },
-    ])
-    expect(view.activity.filter((item) => item.kind === "file").map((item) => item.id)).toEqual(["file-src/a.ts", "file-src/b.ts"])
-  })
-
-  test("reads the ledger envelope and drops entries without a path", () => {
-    expect(
-      readFileChangeList({
-        data: [
-          { path: "src/a.ts", patch: "@@", additions: 1, deletions: 1 },
-          { patch: "no path", additions: 0, deletions: 0 },
-        ],
-      }),
-    ).toEqual([{ path: "src/a.ts", patch: "@@", additions: 1, deletions: 1 }])
-    expect(readFileChangeList(null)).toHaveLength(0)
-  })
-
-  test("merges latest per path with the live record winning", () => {
-    expect(
-      mergeFileChanges(
-        [
-          { path: "src/a.ts", patch: "ledger", additions: 1, deletions: 0 },
-          { path: "src/b.ts", patch: "b", additions: 2, deletions: 0 },
-        ],
-        [{ path: "src/a.ts", patch: "live", additions: 3, deletions: 1 }],
-      ),
-    ).toEqual([
-      { path: "src/a.ts", patch: "live", additions: 3, deletions: 1 },
-      { path: "src/b.ts", patch: "b", additions: 2, deletions: 0 },
-    ])
-  })
-
-  test("reads a live record from its event envelope only", () => {
-    expect(
-      readFileChangeEvent({ type: "session.file-change.recorded", data: { change: { path: "src/a.ts", patch: "@@" } } }),
-    ).toEqual({ path: "src/a.ts", patch: "@@", additions: 0, deletions: 0 })
-    expect(readFileChangeEvent({ type: "session.tool.success", data: { change: { path: "src/a.ts" } } })).toBeUndefined()
-    expect(readFileChangeEvent({ type: "session.file-change.recorded", data: {} })).toBeUndefined()
-  })
-
-  test("counts a record without a path instead of inventing one", () => {
-    const view = apply(createSessionView("ses_a"), "session.file-change.recorded", { change: { patch: "@@" } })
-    expect(view.unhandledEvents).toBe(1)
-    expect(view.fileChanges).toHaveLength(0)
-    expect(view.activity).toHaveLength(0)
+  test("leave the session view untouched and uncounted because the transcript card owns file changes", () => {
+    const before = createSessionView("ses_a")
+    const view = apply(before, "session.file-change.recorded", { change: { path: "src/a.ts", patch: "@@", additions: 3, deletions: 1 } })
+    expect(view).toEqual(before)
   })
 })

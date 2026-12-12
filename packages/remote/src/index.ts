@@ -40,8 +40,11 @@ export const remoteOperations = [
   "session.active",
   "session.get",
   "session.messages",
+  "session.capturedChanges.list",
   "session.compaction.list",
+  "session.compact",
   "session.snapshot",
+  "session.pending.list",
   "session.attachment.read",
   "session.message.stream",
   "session.todo.list",
@@ -68,7 +71,6 @@ export const remoteOperations = [
   "session.form.list",
   "session.form.reply",
   "session.form.cancel",
-  "session.fileChange.list",
   "session.shell.output",
   "session.autonomy.get",
   "session.autonomy.set",
@@ -87,14 +89,19 @@ export const remoteOperations = [
   "usage.providers",
   "usage.summary",
   "usage.report",
+  "machine.keepAwake.get",
+  "machine.keepAwake.set",
 ] as const
 
 /** Operations that address one session and therefore require `sessionID`. */
 export const remoteSessionOperations = [
   "session.get",
   "session.messages",
+  "session.capturedChanges.list",
   "session.compaction.list",
+  "session.compact",
   "session.snapshot",
+  "session.pending.list",
   "session.attachment.read",
   "session.message.stream",
   "session.todo.list",
@@ -121,7 +128,6 @@ export const remoteSessionOperations = [
   "session.form.list",
   "session.form.reply",
   "session.form.cancel",
-  "session.fileChange.list",
   "session.shell.output",
   "session.autonomy.get",
   "session.autonomy.set",
@@ -136,6 +142,18 @@ export const remoteSessionOperations = [
 ] as const
 
 export type RemoteOperation = (typeof remoteOperations)[number]
+
+export type RemoteCapturedChangesPage = {
+  readonly data: readonly {
+    readonly placementMessageID: string
+    readonly path: string
+    readonly additions: number
+    readonly deletions: number
+    readonly status: "created" | "deleted" | "modified"
+    readonly files: readonly { readonly diff: string; readonly path: string; readonly additions: number; readonly deletions: number; readonly status: "created" | "deleted" | "modified"; readonly unavailable?: boolean }[]
+  }[]
+  readonly cursor?: { readonly next?: string }
+}
 
 export type RemoteCompactionHistory = {
   readonly data: readonly {
@@ -172,6 +190,8 @@ export type RemoteWorkspaceInfo = {
 
 /** Shared bounds. Both sides enforce the same numbers so neither can drift. */
 export const RemoteLimits = {
+  goalSetTimeoutMs: 5 * 60_000,
+  compactionTimeoutMs: 5 * 60_000,
   maxClientMessageChars: 32_768,
   maxAttachmentChunkChars: 28_000,
   maxAttachmentChunks: 1_024,
@@ -182,10 +202,13 @@ export const RemoteLimits = {
   maxAgentMessageChars: 262_144,
   maxPendingRequestsPerClient: 32,
   maxSessionListPage: 200,
+  maxCompletionBatch: 200,
   maxStatusSessions: 500,
   maxFamilyMembers: 16,
   maxCompactionHistory: 100,
   maxSubscriptionsPerClient: 64,
+  maxNoticeBatch: 100,
+  noticePageSize: 50,
   maxRequestIDChars: 64,
   maxSessionIDChars: 128,
   maxErrorCodeChars: 64,
@@ -198,6 +221,9 @@ export const RemoteLimits = {
   maxChunksPerResponse: 64,
   /** Consecutive out-of-policy agent frames tolerated before the agent is closed. */
   maxAgentViolations: 8,
+  agentHeartbeatIntervalMs: 20_000,
+  agentOfflineConfirmMs: 2 * 20_000,
+  pushTestIntervalMs: 60_000,
 } as const
 
 export function isWellFormedBase64(value: string): boolean {
@@ -285,7 +311,9 @@ export type RemoteResponse = RemoteSucceededResponse | RemoteFailedResponse
 export type RemoteEvent = { readonly type: "event"; readonly sessionID: string; readonly event: unknown }
 /** Bounded invalidation: clients page the authoritative backend list after receipt. */
 export type RemoteSessions = { readonly type: "sessions" }
-export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[] }
+export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[] }
+export type RemoteWorkCompletion = { readonly id: string; readonly seq: number; readonly created: number; readonly sessionID: string }
+export type RemoteCompletions = { readonly type: "completions"; readonly data: readonly RemoteWorkCompletion[]; readonly more: boolean }
 export type RemoteSubscriptions = {
   readonly type: "subscriptions"
   readonly clientID: string
@@ -294,12 +322,43 @@ export type RemoteSubscriptions = {
 export type RemoteHeartbeat = { readonly type: "ping" } | { readonly type: "pong" }
 export type RemoteCancel = { readonly type: "cancel"; readonly id: string }
 
+export const remoteNoticeOperations = ["notice.subscribe", "notice.list", "notice.read", "notice.readAll"] as const
+export type RemoteNoticeOperation = (typeof remoteNoticeOperations)[number]
+export type RemoteNoticeCategory = "approval-requested" | "agent-completed"
+export type RemoteNotice = {
+  readonly id: string
+  readonly category: RemoteNoticeCategory
+  readonly sessionID: string
+  readonly createdAt: number
+}
+export type RemoteNoticeRequest = {
+  readonly type: "request"
+  readonly id: string
+  readonly operation: RemoteNoticeOperation
+  readonly input?: { readonly ids: readonly string[] } | { readonly before: string }
+}
+export type RemoteNoticePage = {
+  readonly notices: readonly RemoteNotice[]
+  readonly next?: string
+  readonly total: number
+  readonly unavailable: boolean
+}
+export type RemoteNoticeFrame =
+  | { readonly type: "notice.added"; readonly notices: readonly RemoteNotice[]; readonly total: number }
+  | { readonly type: "notice.removed"; readonly ids: readonly string[]; readonly total: number }
+  | { readonly type: "notice.cleared" }
+  | { readonly type: "notice.unavailable" }
+  | { readonly type: "notice.offline"; readonly at: number }
+  | { readonly type: "notice.present"; readonly items: readonly RemoteNoticePresentation[] }
+
+export type RemoteNoticePresentation = { readonly kind: "notice"; readonly notice: RemoteNotice } | { readonly kind: "offline"; readonly at: number }
+
 /** Frames accepted from a browser connection. */
-export type RemoteClientMessage = RemoteRequest | RemoteHeartbeat
+export type RemoteClientMessage = RemoteRequest | RemoteNoticeRequest | RemoteHeartbeat
 /** Frames accepted from a local agent connection. */
-export type RemoteAgentMessage = RemoteResponse | RemoteEvent | RemoteSessions | RemoteStatus | RemoteHeartbeat
+export type RemoteAgentMessage = RemoteResponse | RemoteEvent | RemoteSessions | RemoteStatus | RemoteCompletions | RemoteHeartbeat
 /** Frames the relay sends to a browser connection. */
-export type RemoteRelayToClient = RemoteResponse | RemoteEvent | RemoteSessions | RemoteStatus | RemoteHeartbeat
+export type RemoteRelayToClient = RemoteResponse | RemoteEvent | RemoteSessions | RemoteStatus | RemoteHeartbeat | RemoteNoticeFrame
 /** Frames the relay sends to a local agent connection. */
 export type RemoteRelayToAgent = RemoteRequest | RemoteSubscriptions | RemoteHeartbeat | RemoteCancel
 
@@ -344,8 +403,42 @@ export function serializeStatus(status: RemoteStatus): string {
   return JSON.stringify(status)
 }
 
+export function serializeCompletions(frame: RemoteCompletions): string {
+  return JSON.stringify({
+    type: frame.type,
+    data: frame.data.map((item) => ({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID })),
+    more: frame.more,
+  })
+}
+
 export function serializeSubscriptions(subscriptions: RemoteSubscriptions): string {
   return JSON.stringify({ ...subscriptions, sessionIDs: [...subscriptions.sessionIDs] })
+}
+
+export function serializeNoticeFrame(frame: RemoteNoticeFrame): string {
+  if (frame.type === "notice.removed") return JSON.stringify({ type: frame.type, ids: [...frame.ids], total: frame.total })
+  if (frame.type === "notice.added") return JSON.stringify({ type: frame.type, notices: frame.notices.map(noticeWire), total: frame.total })
+  if (frame.type === "notice.offline") return JSON.stringify({ type: frame.type, at: frame.at })
+  if (frame.type === "notice.present")
+    return JSON.stringify({ type: frame.type, items: frame.items.map((item) => item.kind === "notice" ? { kind: item.kind, notice: noticeWire(item.notice) } : { kind: item.kind, at: item.at }) })
+  return JSON.stringify({ type: frame.type })
+}
+
+export function noticePageValue(page: RemoteNoticePage) {
+  return { notices: page.notices.map(noticeWire), ...(page.next === undefined ? {} : { next: page.next }), total: page.total, unavailable: page.unavailable }
+}
+
+export function noticeSequence(id: string): number | undefined {
+  return noticeIDPattern.test(id) ? Number(id.slice(4)) : undefined
+}
+
+export function parseNoticePage(value: unknown): ParseResult<RemoteNoticePage> {
+  if (!isRecord(value) || Object.keys(value).some((key) => key !== "notices" && key !== "next" && key !== "total" && key !== "unavailable")) return invalid()
+  if (!Array.isArray(value.notices) || value.notices.length > RemoteLimits.noticePageSize || !isCount(value.total) || typeof value.unavailable !== "boolean") return invalid()
+  const notices = parseNotices(value.notices)
+  if (!notices.ok) return notices
+  if (value.next !== undefined && (typeof value.next !== "string" || noticeSequence(value.next) === undefined)) return invalid()
+  return { ok: true, value: { notices: notices.value, ...(value.next === undefined ? {} : { next: value.next }), total: value.total, unavailable: value.unavailable } }
 }
 
 export function serializeError(id: string, code: RemoteErrorCode, message: string): string {
@@ -366,6 +459,22 @@ export function parseAgentMessage(raw: string): ParseResult<RemoteAgentMessage> 
   const frame = decodeJson(raw)
   if (!frame.ok) return frame
   return parseAgentFrame(frame.value)
+}
+
+export function parseRelayToClientMessage(raw: string): ParseResult<RemoteRelayToClient> {
+  if (raw.length > RemoteLimits.maxAgentMessageChars)
+    return fail("message_too_large", "Message exceeds the agent frame bound")
+  const frame = decodeJson(raw)
+  if (!frame.ok) return frame
+  if (isRecord(frame.value) && typeof frame.value.type === "string" && frame.value.type.startsWith("notice.")) return parseNoticeFrame(frame.value)
+  const parsed = parseAgentFrame(frame.value)
+  if (!parsed.ok) return parsed
+  if (parsed.value.type === "completions") return invalid()
+  return { ok: true, value: parsed.value }
+}
+
+export function isNoticeRequest(message: RemoteClientMessage): message is RemoteNoticeRequest {
+  return message.type === "request" && (remoteNoticeOperations as readonly string[]).includes(message.operation)
 }
 
 /** Strict parser for the relay control surface received by the local agent. */
@@ -392,6 +501,7 @@ function parseClientFrame(frame: unknown): ParseResult<RemoteClientMessage> {
   if (!isRecord(frame)) return invalid()
   if (frame.type === "ping" || frame.type === "pong") return withOnlyKeys(frame, ["type"], { type: frame.type })
   if (frame.type !== "request") return invalid()
+  if (typeof frame.operation === "string" && (remoteNoticeOperations as readonly string[]).includes(frame.operation)) return parseNoticeRequest(frame)
   return parseRequest(frame)
 }
 
@@ -402,7 +512,25 @@ function parseAgentFrame(frame: unknown): ParseResult<RemoteAgentMessage> {
   if (frame.type === "event") return parseEvent(frame)
   if (frame.type === "sessions") return parseSessions(frame)
   if (frame.type === "status") return parseStatus(frame)
+  if (frame.type === "completions") return parseCompletions(frame)
   return invalid()
+}
+
+function parseCompletions(frame: Record<string, unknown>): ParseResult<RemoteCompletions> {
+  const keys = withOnlyKeys(frame, ["type", "data", "more"], frame.type)
+  if (!keys.ok) return keys
+  if (!Array.isArray(frame.data) || frame.data.length > RemoteLimits.maxCompletionBatch || typeof frame.more !== "boolean") return invalid()
+  const data: RemoteWorkCompletion[] = []
+  for (const item of frame.data) {
+    if (!isRecord(item) || Object.keys(item).some((key) => !["id", "seq", "created", "sessionID"].includes(key)) ||
+      typeof item.id !== "string" || !/^evt_[A-Za-z0-9_-]+$/.test(item.id) || item.id.length > 128 ||
+      typeof item.seq !== "number" || !Number.isSafeInteger(item.seq) || item.seq < 1 ||
+      typeof item.created !== "number" || !Number.isSafeInteger(item.created) || item.created < 0 ||
+      !isSessionID(item.sessionID) || item.sessionID.length > RemoteLimits.maxSessionIDChars) return invalid()
+    data.push({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID })
+  }
+  if (new Set(data.map((item) => item.sessionID)).size !== data.length) return invalid()
+  return { ok: true, value: { type: "completions", data, more: frame.more } }
 }
 
 function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest> {
@@ -419,7 +547,8 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
   if (requireSession(operation) && frame.sessionID === undefined)
     return failRequest("session_required", "Operation requires a session")
   if ((operation === "session.status" || operation === "workspace.catalog" || operation === "workspace.file.find" ||
-    operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report") && frame.sessionID !== undefined)
+    operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report" ||
+    operation === "machine.keepAwake.get" || operation === "machine.keepAwake.set") && frame.sessionID !== undefined)
     return failRequest("invalid_message", "Global operation does not accept a session")
   if (frame.input !== undefined && !isRecord(frame.input)) return invalid()
   if (!validOperationInput(operation, frame.input)) return failRequest("invalid_message", "Input does not match the remote operation")
@@ -441,7 +570,12 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
 }
 
 function validOperationInput(operation: RemoteOperation, input: unknown): boolean {
+  if (operation === "machine.keepAwake.get") return input === undefined
+  if (operation === "machine.keepAwake.set") return isRecord(input) && typeof input.enabled === "boolean" && Object.keys(input).length === 1
+  if (operation === "session.capturedChanges.list") return input === undefined || isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 256 && Object.keys(input).length === 1
   if (operation === "session.compaction.list") return input === undefined
+  if (operation === "session.compact") return isRecord(input) && typeof input.id === "string" &&
+    /^cmp_[A-Za-z0-9_-]+$/.test(input.id) && input.id.length <= 128 && Object.keys(input).length === 1
   if (operation === "session.snapshot") return input === undefined || (isRecord(input) &&
     typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= 200 &&
     (input.before === undefined || (typeof input.before === "string" && input.before.length > 0 && input.before.length <= 256)) &&
@@ -586,13 +720,124 @@ function parseSessions(frame: Record<string, unknown>): ParseResult<RemoteSessio
 }
 
 function parseStatus(frame: Record<string, unknown>): ParseResult<RemoteStatus> {
-  const keys = withOnlyKeys(frame, ["type", "running", "attention"], frame.type)
+  const keys = withOnlyKeys(frame, ["type", "running", "attention", "outstanding", "failed"], frame.type)
   if (!keys.ok) return keys
   if (!Array.isArray(frame.running) || !Array.isArray(frame.attention) ||
     frame.running.length > RemoteLimits.maxStatusSessions || frame.attention.length > RemoteLimits.maxStatusSessions ||
     !frame.running.every(isSessionID) || !frame.attention.every(isSessionID) ||
-    new Set(frame.running).size !== frame.running.length || new Set(frame.attention).size !== frame.attention.length) return invalid()
-  return { ok: true, value: { type: "status", running: frame.running, attention: frame.attention } }
+    new Set(frame.running).size !== frame.running.length || new Set(frame.attention).size !== frame.attention.length ||
+    (frame.outstanding !== undefined && (!Array.isArray(frame.outstanding) || frame.outstanding.length > RemoteLimits.maxStatusSessions ||
+      !frame.outstanding.every(isSessionID) || new Set(frame.outstanding).size !== frame.outstanding.length))) return invalid()
+  const attention = frame.attention
+  if (frame.failed !== undefined && (!Array.isArray(frame.failed) || frame.failed.length > RemoteLimits.maxStatusSessions ||
+    !frame.failed.every(isSessionID) || new Set(frame.failed).size !== frame.failed.length ||
+    !frame.failed.every((id) => attention.includes(id)))) return invalid()
+  return { ok: true, value: { type: "status", running: frame.running, attention: frame.attention,
+    ...(frame.outstanding === undefined ? {} : { outstanding: frame.outstanding }),
+    ...(frame.failed === undefined ? {} : { failed: frame.failed }) } }
+}
+
+const noticeIDPattern = /^ntc_[1-9][0-9]{0,14}$/
+
+function noticeWire(notice: RemoteNotice) {
+  return { id: notice.id, category: notice.category, sessionID: notice.sessionID, createdAt: notice.createdAt }
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
+
+function parseNoticeRequest(frame: Record<string, unknown>): ParseResult<RemoteNoticeRequest> {
+  const id = requireID(frame.id)
+  if (!id.ok) return id
+  const failRequest = { ok: false, error: { code: "invalid_message", message: "Input does not match the remote operation" }, id: id.value } as const
+  const keys = withOnlyKeys(frame, ["type", "id", "operation", "input"], frame.type)
+  if (!keys.ok) return keys
+  const operation = frame.operation as RemoteNoticeOperation
+  if (operation === "notice.subscribe" || operation === "notice.readAll")
+    return frame.input === undefined ? { ok: true, value: { type: "request", id: id.value, operation } } : failRequest
+  if (!isRecord(frame.input)) return failRequest
+  if (operation === "notice.list") {
+    if (Object.keys(frame.input).some((key) => key !== "before") || typeof frame.input.before !== "string" || noticeSequence(frame.input.before) === undefined) return failRequest
+    return { ok: true, value: { type: "request", id: id.value, operation, input: { before: frame.input.before } } }
+  }
+  if (Object.keys(frame.input).some((key) => key !== "ids")) return failRequest
+  const ids = parseNoticeIDs(frame.input.ids)
+  return ids.ok ? { ok: true, value: { type: "request", id: id.value, operation, input: { ids: ids.value } } } : failRequest
+}
+
+function parseNoticeFrame(frame: Record<string, unknown>): ParseResult<RemoteNoticeFrame> {
+  if (frame.type === "notice.cleared" || frame.type === "notice.unavailable") {
+    const keys = withOnlyKeys(frame, ["type"], frame.type)
+    return keys.ok ? { ok: true, value: { type: frame.type } } : keys
+  }
+  if (frame.type === "notice.offline") {
+    const keys = withOnlyKeys(frame, ["type", "at"], frame.type)
+    return keys.ok && isCount(frame.at) && frame.at > 0 ? { ok: true, value: { type: "notice.offline", at: frame.at } } : invalid()
+  }
+  if (frame.type === "notice.present") {
+    const keys = withOnlyKeys(frame, ["type", "items"], frame.type)
+    if (!keys.ok) return keys
+    return parsePresentations(frame.items)
+  }
+  if (frame.type === "notice.removed") {
+    const keys = withOnlyKeys(frame, ["type", "ids", "total"], frame.type)
+    if (!keys.ok) return keys
+    const ids = parseNoticeIDs(frame.ids)
+    return ids.ok && isCount(frame.total) ? { ok: true, value: { type: "notice.removed", ids: ids.value, total: frame.total } } : invalid()
+  }
+  if (frame.type !== "notice.added") return invalid()
+  const keys = withOnlyKeys(frame, ["type", "notices", "total"], frame.type)
+  if (!keys.ok) return keys
+  if (!Array.isArray(frame.notices) || frame.notices.length === 0 || frame.notices.length > RemoteLimits.maxNoticeBatch || !isCount(frame.total)) return invalid()
+  const notices = parseNotices(frame.notices)
+  return notices.ok ? { ok: true, value: { type: "notice.added", notices: notices.value, total: frame.total } } : notices
+}
+
+function parsePresentations(values: unknown): ParseResult<RemoteNoticeFrame> {
+  if (!Array.isArray(values) || values.length === 0 || values.length > RemoteLimits.maxNoticeBatch) return invalid()
+  const items: RemoteNoticePresentation[] = []
+  for (const value of values) {
+    if (!isRecord(value)) return invalid()
+    if (value.kind === "offline") {
+      const at = value.at
+      if (!withOnlyKeys(value, ["kind", "at"], value).ok || !isCount(at) || at <= 0 || items.some((item) => item.kind === "offline" && item.at === at)) return invalid()
+      items.push({ kind: "offline", at })
+      continue
+    }
+    if (value.kind !== "notice" || !withOnlyKeys(value, ["kind", "notice"], value).ok) return invalid()
+    const notice = parseNotice(value.notice)
+    if (!notice.ok || items.some((item) => item.kind === "notice" && item.notice.id === notice.value.id)) return invalid()
+    items.push({ kind: "notice", notice: notice.value })
+  }
+  return { ok: true, value: { type: "notice.present", items } }
+}
+
+function parseNotices(values: readonly unknown[]): ParseResult<readonly RemoteNotice[]> {
+  const notices: RemoteNotice[] = []
+  for (const value of values) {
+    const notice = parseNotice(value)
+    if (!notice.ok || notices.some((entry) => entry.id === notice.value.id)) return invalid()
+    notices.push(notice.value)
+  }
+  return { ok: true, value: notices }
+}
+
+function parseNotice(value: unknown): ParseResult<RemoteNotice> {
+  if (!isRecord(value) || Object.keys(value).some((key) => key !== "id" && key !== "category" && key !== "sessionID" && key !== "createdAt")) return invalid()
+  if (typeof value.id !== "string" || noticeSequence(value.id) === undefined) return invalid()
+  if ((value.category !== "approval-requested" && value.category !== "agent-completed") || !isSessionID(value.sessionID) || !isCount(value.createdAt)) return invalid()
+  return { ok: true, value: { id: value.id, category: value.category, sessionID: value.sessionID, createdAt: value.createdAt } }
+}
+
+function parseNoticeIDs(value: unknown): ParseResult<readonly string[]> {
+  if (!Array.isArray(value) || value.length === 0 || value.length > RemoteLimits.maxNoticeBatch) return invalid()
+  const ids: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== "string" || noticeSequence(entry) === undefined || ids.includes(entry)) return invalid()
+    ids.push(entry)
+  }
+  return { ok: true, value: ids }
 }
 
 function parseSubscriptions(frame: Record<string, unknown>): ParseResult<RemoteSubscriptions> {
@@ -753,14 +998,20 @@ export type DeviceTokenResponse = {
 
 export type ApiErrorResponse = { readonly error: RemoteError }
 
-export type PushSubscriptionInput = {
-  readonly endpoint: string
-  readonly keys: { readonly p256dh: string; readonly auth: string }
-}
+export const pushCategories = ["agent-completed", "approval-requested", "machine-offline"] as const
+export type PushCategory = (typeof pushCategories)[number]
+export type PushCategories = { readonly [Category in PushCategory]: boolean }
+export type PushKeys = { readonly p256dh: string; readonly auth: string }
+export type PushRegistration = { readonly endpoint: string; readonly keys: PushKeys; readonly categories: PushCategories }
+export type PushRenewal = { readonly endpoint: string; readonly keys: PushKeys; readonly replaces: string }
+export type PushSubscriptionInput = PushRegistration | PushRenewal
 
-export type PushRemovalInput = { readonly endpoint: string }
+export type PushEndpointInput = { readonly endpoint: string }
 
 export type PushKeyResponse = { readonly publicKey: string }
+
+export type PushTestOutcome = "accepted" | "rejected" | "expired" | "unreachable"
+export type PushTestResponse = { readonly outcome: PushTestOutcome; readonly status?: number }
 
 export type RemoteUsageTokens = { readonly input: number; readonly output: number; readonly reasoning: number;
   readonly cache: { readonly read: number; readonly write: number } }
@@ -792,15 +1043,33 @@ export type RemoteUsageReportValue = { readonly data: { readonly group: RemoteUs
 
 export function parsePushSubscription(value: unknown): ParseResult<PushSubscriptionInput> {
   if (!isRecord(value) || !isRecord(value.keys)) return invalidBody()
-  if (!withOnlyKeys(value, ["endpoint", "keys"], value).ok ||
+  const renewal = "replaces" in value
+  if (!withOnlyKeys(value, ["endpoint", "keys", renewal ? "replaces" : "categories"], value).ok ||
     !withOnlyKeys(value.keys, ["p256dh", "auth"], value.keys).ok) return invalidBody()
   if (!isPushEndpoint(value.endpoint) || !isPushKey(value.keys.p256dh, 65, 87, 4) || !isPushKey(value.keys.auth, 16, 22)) return invalidBody()
-  return { ok: true, value: { endpoint: value.endpoint, keys: { p256dh: value.keys.p256dh, auth: value.keys.auth } } }
+  const keys = { p256dh: value.keys.p256dh, auth: value.keys.auth }
+  if (renewal) return isPushEndpoint(value.replaces) ? { ok: true, value: { endpoint: value.endpoint, keys, replaces: value.replaces } } : invalidBody()
+  const categories = value.categories
+  if (!isRecord(categories) || Object.keys(categories).length !== pushCategories.length ||
+    !pushCategories.every((category) => typeof categories[category] === "boolean")) return invalidBody()
+  return { ok: true, value: { endpoint: value.endpoint, keys, categories: {
+    "agent-completed": categories["agent-completed"] === true,
+    "approval-requested": categories["approval-requested"] === true,
+    "machine-offline": categories["machine-offline"] === true,
+  } } }
 }
 
-export function parsePushRemoval(value: unknown): ParseResult<PushRemovalInput> {
+export function parsePushEndpoint(value: unknown): ParseResult<PushEndpointInput> {
   if (!isRecord(value) || !withOnlyKeys(value, ["endpoint"], value).ok || !isPushEndpoint(value.endpoint)) return invalidBody()
   return { ok: true, value: { endpoint: value.endpoint } }
+}
+
+export function parsePushTestResponse(value: unknown): ParseResult<PushTestResponse> {
+  if (!isRecord(value) || !withOnlyKeys(value, ["outcome", "status"], value).ok) return invalid()
+  if (value.outcome === "unreachable") return value.status === undefined ? { ok: true, value: { outcome: "unreachable" } } : invalid()
+  if ((value.outcome !== "accepted" && value.outcome !== "rejected" && value.outcome !== "expired") ||
+    typeof value.status !== "number" || !Number.isInteger(value.status) || value.status < 100 || value.status > 599) return invalid()
+  return { ok: true, value: { outcome: value.outcome, status: value.status } }
 }
 
 function isPushEndpoint(value: unknown): value is string {

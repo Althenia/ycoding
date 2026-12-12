@@ -531,7 +531,23 @@ it.effect("projects Anthropic tool unions by route or Claude model identity", ()
       expect(tool.inputSchema).toEqual({
         type: "object",
         $ref: "#/$defs/__ycoding_root",
-        $defs: { __ycoding_root: { type: "object", anyOf } },
+        $defs: {
+          __ycoding_root: {
+            type: "object",
+            anyOf,
+            properties: {
+              action: {
+                type: "string",
+                anyOf: [
+                  { type: "string", enum: ["list"] },
+                  { type: "string", enum: ["send"] },
+                ],
+              },
+              text: { type: "string" },
+            },
+            required: ["action"],
+          },
+        },
       })
     }
   }),

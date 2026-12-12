@@ -3,15 +3,15 @@ import { createRemoteHttp } from "../src/remote/http"
 import { RemoteProvider } from "../src/remote/context"
 import { createRemoteStore, type RemoteStore, type RemoteStoreState } from "../src/remote/store"
 import type { RemoteNotificationView } from "../src/remote/notifications"
-import { NotificationCenter, NotificationToasts } from "../src/remote/ui/notifications"
+import { NotificationCenter, ToastLayer } from "../src/remote/ui/notifications"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 
 const parameters = new URLSearchParams(location.search)
 document.documentElement.dataset.theme = parameters.get("theme") === "dark" ? "dark" : "light"
 
-const baseline = (id: string, category: RemoteNotificationView["category"], at: number, sessionID: string, titled = true): RemoteNotificationView => ({
-  id, category, at, sessionID, ...(titled ? { sessionTitle: sessionID === "ses_alpha" ? "Alpha Session" : "Beta Session" } : {}), read: false,
+const baseline = (id: string, category: RemoteNotificationView["category"], at: number, sessionID: string, titled = true, live = false, synced = true): RemoteNotificationView => ({
+  id, category, at, sessionID, ...(titled ? { sessionTitle: sessionID === "ses_alpha" ? "Alpha Session" : "Beta Session" } : {}), synced, live,
   title: "YCoding notice", body: "An action needs attention.",
 })
 const initial = parameters.get("initial") === "empty" ? [] : [
@@ -19,12 +19,15 @@ const initial = parameters.get("initial") === "empty" ? [] : [
   baseline("notice_initial_1", "agent-completed", Date.now() - 120_000, "ses_alpha"),
 ]
 const base = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Fixture does not connect") } })
-let state: RemoteStoreState = { ...base.state(), notifications: initial }
+const syncState = (notifications: readonly RemoteNotificationView[]): RemoteStoreState["noticeSync"] =>
+  ({ status: parameters.get("sync") === "error" ? "error" : "ready", total: notifications.length, loaded: notifications.length, hidden: 0, loadingMore: false,
+    message: parameters.get("sync") === "error" ? "Some notifications could not be saved. Stored unread notifications remain available." : undefined })
+let state: RemoteStoreState = { ...base.state(), notifications: initial, noticeSync: syncState(initial) }
 let serial = 0
 const opened: string[] = []
 const subscribers = new Set<() => void>()
 const publish = (notifications: readonly RemoteNotificationView[]) => {
-  state = { ...state, notifications }
+  state = { ...state, notifications, noticeSync: syncState(notifications) }
   for (const subscriber of subscribers) subscriber()
 }
 const store: RemoteStore = {
@@ -32,13 +35,14 @@ const store: RemoteStore = {
   state: () => state,
   subscribe: (listener) => { subscribers.add(listener); return () => subscribers.delete(listener) },
   load: async () => {},
-  markNotificationsRead: () => publish(state.notifications.map((entry) => ({ ...entry, read: true }))),
-  clearNotifications: () => publish([]),
-  dismissNotification: (id) => publish(state.notifications.filter((entry) => entry.id !== id)),
+  readNotification: async (id) => { publish(state.notifications.filter((entry) => entry.id !== id)) },
+  readAllNotifications: async () => { publish([]) },
+  loadMoreNotifications: async () => {},
+  reloadNotifications: async () => {},
 }
 Object.assign(window, {
-  remoteNotify: (category: RemoteNotificationView["category"] = "approval-requested", sessionID = "ses_alpha", titled = true) => {
-    const entry = baseline(`notice_live_${++serial}`, category, Date.now(), sessionID, titled)
+  remoteNotify: (category: RemoteNotificationView["category"] = "approval-requested", sessionID = "ses_alpha", titled = true, synced = category !== "approval-requested") => {
+    const entry = baseline(`notice_live_${++serial}`, category, Date.now(), sessionID, titled, true, synced)
     publish([entry, ...state.notifications].slice(0, 50))
   },
   remoteResolveTitle: (sessionID: string, title: string) => publish(state.notifications.map((entry) => entry.sessionID === sessionID ? { ...entry, sessionTitle: title } : entry)),
@@ -48,11 +52,11 @@ const root = document.getElementById("app")
 if (!root) throw new Error("Missing notifications fixture root")
 render(() => <RemoteProvider createStore={() => store}>
   <main style={{ "min-height": "100dvh", background: "var(--yc-bg)", color: "var(--yc-text)" }}>
-    <header style={{ display: "flex", "align-items": "center", "justify-content": "space-between", height: "var(--yc-header-h)", padding: "0 var(--yc-gutter)", "border-bottom": "1px solid var(--yc-border)", background: "var(--yc-surface-raised)" }}>
+    <header data-toast-clearance style={{ display: "flex", "align-items": "center", "justify-content": "space-between", height: "var(--yc-header-h)", padding: "0 var(--yc-gutter)", "border-bottom": "1px solid var(--yc-border)", background: "var(--yc-surface-raised)" }}>
       <strong>YCoding</strong>
       <NotificationCenter onOpenSession={(id) => opened.push(id)} />
     </header>
     <p style={{ padding: "var(--yc-space-6) var(--yc-gutter)" }}>Conversation workspace</p>
-    <NotificationToasts onOpenSession={(id) => opened.push(id)} />
+    <ToastLayer sessionID={undefined} onOpenSession={(id) => opened.push(id)} />
   </main>
 </RemoteProvider>, root)

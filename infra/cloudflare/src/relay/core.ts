@@ -15,20 +15,29 @@
 import {
   RemoteCloseCode,
   RemoteLimits,
+  isNoticeRequest,
   isSessionID,
+  noticePageValue,
+  noticeSequence,
   parseAgentMessage,
   parseClientMessage,
   serializeError,
+  serializeNoticeFrame,
   serializeRequest,
+  serializeResponse,
   serializeCancel,
   serializeSessions,
   serializeSubscriptions,
   type RemoteErrorCode,
+  type RemoteNotice,
+  type RemoteNoticePresentation,
+  type RemoteNoticeRequest,
   type RemoteOperation,
   type RemoteResponse,
   type RemoteStatus,
 } from "../../../../packages/remote/src/index"
-import type { PushEvent } from "../push/send"
+import type { NoticeStore } from "./notice-store"
+import type { PushEvent, PushOutcome } from "../push/send"
 export type RelayConnection = {
   readonly connectionID: string
   readonly role: "agent" | "client"
@@ -37,8 +46,11 @@ export type RelayConnection = {
   readonly browserSessionID: string
   readonly credentialExpiresAt: number
   readonly subscriptions: readonly string[]
+  readonly noticesSubscribed: boolean
   readonly pending: readonly { readonly relayID: string; readonly clientID: string }[]
 }
+
+export type OfflineCheck = { readonly ownerID: string; readonly deviceID: string; readonly closedAt: number }
 
 export type RelayAuthority = { readonly ok: true } | { readonly ok: false; readonly reason: string }
 
@@ -51,6 +63,10 @@ export type RelayDeps = {
   readonly savePending: (connectionID: string, pending: readonly { relayID: string; clientID: string }[]) => void
   readonly loadStatus: () => Promise<RemoteStatus | undefined>
   readonly saveStatus: (status: RemoteStatus) => Promise<void>
+  readonly loadOfflineCheck: () => Promise<OfflineCheck | undefined>
+  readonly saveOfflineCheck: (check: OfflineCheck | undefined) => Promise<void>
+  readonly notices: NoticeStore
+  readonly saveNoticeSubscription: (connectionID: string, subscribed: boolean) => void
   readonly authorizeClientCommand: (sessionID: string, deviceID: string) => Promise<RelayAuthority>
   readonly authorizeAgentCommand: (deviceID: string) => Promise<RelayAuthority>
   /**
@@ -59,7 +75,7 @@ export type RelayDeps = {
    * expiry during event delivery.
    */
   readonly authorityTtlMs: number
-  readonly notifyPush?: (accountID: string, event: PushEvent) => void
+  readonly notifyPush?: (accountID: string, event: PushEvent) => Promise<readonly PushOutcome[]>
 }
 
 export type Relay = ReturnType<typeof createRelay>
@@ -70,6 +86,7 @@ type ClientState = {
   readonly browserSessionID: string
   readonly credentialExpiresAt: number
   subscriptions: string[]
+  noticesSubscribed: boolean
   windowStart: number
   windowCount: number
   authorityCheckedAt: number
@@ -109,6 +126,7 @@ function closeReasonFor(reason: string): string {
 const sessionUnauthorizedMessage = "Session is no longer authorized"
 const deviceUnauthorizedMessage = "Device is no longer authorized"
 const forbiddenMessage = "Connection is not permitted"
+const noticeStorageMessage = "Notification storage is unavailable"
 const invalidFrameMessage = "Frame is not valid for this connection"
 const sizeMessage = "Frame exceeds the size bound"
 const policyMessage = "Agent violated the relay policy"
@@ -119,6 +137,9 @@ export function createRelay(deps: RelayDeps) {
   let previousStatus: RemoteStatus | undefined
   let pushWindowStart = deps.now()
   let pushWindowCount = 0
+  let noticeFault = deps.notices.unavailable()
+  let offlineCheck: OfflineCheck | undefined
+  let offlineLoaded = false
   const pending = new Map<string, PendingRequest>()
   let agent: AgentState | undefined
 
@@ -145,6 +166,85 @@ export function createRelay(deps: RelayDeps) {
       if (frameQueues.get(connectionID) === drained) frameQueues.delete(connectionID)
     })
     return current
+  }
+
+  const sendToClients = async (frame: string, noticesOnly = false) => {
+    await Promise.all(Array.from(clients.values()).filter((client) => !noticesOnly || client.noticesSubscribed).map(async (client) => {
+      if (await authorizeRecipient(client)) deps.send(client.connectionID, frame)
+    }))
+  }
+
+  const recordNotices = async (operation: () => { readonly notices: readonly RemoteNotice[]; readonly total: number }): Promise<readonly RemoteNotice[]> => {
+    try {
+      const recorded = operation()
+      for (let start = 0; start < recorded.notices.length; start += RemoteLimits.maxNoticeBatch)
+        await sendToClients(serializeNoticeFrame({ type: "notice.added", notices: recorded.notices.slice(start, start + RemoteLimits.maxNoticeBatch), total: recorded.total }), true)
+      return recorded.notices
+    } catch {
+      if (noticeFault) return []
+      noticeFault = true
+      try { deps.notices.markUnavailable() } catch { console.warn("Notification sync failure marker could not be stored") }
+      await sendToClients(serializeNoticeFrame({ type: "notice.unavailable" }), true)
+      return []
+    }
+  }
+
+  const presenters = () => {
+    const chosen = new Map<string, ClientState>()
+    for (const client of clients.values()) if (client.noticesSubscribed && !chosen.has(client.browserSessionID)) chosen.set(client.browserSessionID, client)
+    return chosen
+  }
+
+  const present = async (browserSessionID: string, items: readonly RemoteNoticePresentation[]) => {
+    for (;;) {
+      const client = presenters().get(browserSessionID)
+      if (client === undefined) return
+      if (!await authorizeRecipient(client)) continue
+      for (let start = 0; start < items.length; start += RemoteLimits.maxNoticeBatch)
+        deps.send(client.connectionID, serializeNoticeFrame({ type: "notice.present", items: items.slice(start, start + RemoteLimits.maxNoticeBatch) }))
+      return
+    }
+  }
+
+  const deliveries = new Set<Promise<void>>()
+
+  const deliverAlerts = async (ownerID: string, alerts: readonly { readonly event: PushEvent; readonly item?: RemoteNoticePresentation }[]) => {
+    if (deps.now() - pushWindowStart >= 60_000) { pushWindowStart = deps.now(); pushWindowCount = 0 }
+    const admitted = Math.max(0, 20 - pushWindowCount)
+    const notify = deps.notifyPush
+    const immediate = new Map<string, RemoteNoticePresentation[]>()
+    alerts.forEach((alert, index) => {
+      const item = alert.item
+      if (notify === undefined || index >= admitted) {
+        if (item !== undefined) for (const browserSessionID of presenters().keys()) immediate.set(browserSessionID, [...immediate.get(browserSessionID) ?? [], item])
+        return
+      }
+      pushWindowCount += 1
+      const browsers = Array.from(presenters().keys())
+      const settle = async (outcomes: readonly PushOutcome[]) => {
+        if (item === undefined) return
+        await Promise.all(browsers.filter((browserSessionID) => !outcomes.some((entry) => entry.owner === browserSessionID &&
+          (entry.outcome === "accepted" || entry.outcome === "unreachable"))).map((browserSessionID) => present(browserSessionID, [item])))
+      }
+      const delivery: Promise<void> = Promise.resolve().then(() => notify(ownerID, alert.event)).then(settle, () => settle([]))
+        .finally(() => { deliveries.delete(delivery) })
+      deliveries.add(delivery)
+    })
+    await Promise.all(Array.from(immediate, ([browserSessionID, items]) => present(browserSessionID, items)))
+  }
+
+  const readOfflineCheck = async () => {
+    if (!offlineLoaded) {
+      offlineCheck = await deps.loadOfflineCheck()
+      offlineLoaded = true
+    }
+    return offlineCheck
+  }
+
+  const writeOfflineCheck = async (check: OfflineCheck | undefined) => {
+    offlineCheck = check
+    offlineLoaded = true
+    await deps.saveOfflineCheck(check)
   }
 
   const dropPendingForConnection = (connectionID: string) => {
@@ -252,6 +352,7 @@ export function createRelay(deps: RelayDeps) {
     agentConnected: () => agent !== undefined,
 
     async restore(connections: readonly RelayConnection[]) {
+      await readOfflineCheck()
       for (const connection of connections.toSorted((a, b) => Number(b.role === "agent") - Number(a.role === "agent")))
         await relay.attach(connection)
     },
@@ -259,6 +360,7 @@ export function createRelay(deps: RelayDeps) {
     nextDeadline: () => {
       const deadlines = Array.from(clients.values()).map((client) => client.credentialExpiresAt)
       if (agent) deadlines.push(agent.credentialExpiresAt)
+      if (offlineCheck) deadlines.push(offlineCheck.closedAt + RemoteLimits.agentOfflineConfirmMs)
       return deadlines.length === 0 ? undefined : Math.min(...deadlines)
     },
 
@@ -289,6 +391,7 @@ export function createRelay(deps: RelayDeps) {
           windowCount: 0,
         }
         latestStatus = undefined
+        if (await readOfflineCheck() !== undefined && agent?.connectionID === connection.connectionID) await writeOfflineCheck(undefined)
         const storedStatus = await deps.loadStatus()
         if (agent?.connectionID !== connection.connectionID) return
         previousStatus = storedStatus
@@ -336,6 +439,7 @@ export function createRelay(deps: RelayDeps) {
         browserSessionID: connection.browserSessionID,
         credentialExpiresAt: connection.credentialExpiresAt,
         subscriptions,
+        noticesSubscribed: connection.noticesSubscribed,
         windowStart: deps.now(),
         windowCount: 0,
         authorityCheckedAt: deps.now(),
@@ -351,12 +455,32 @@ export function createRelay(deps: RelayDeps) {
       }
     },
 
-    detach(connectionID: string) {
-      if (agent?.connectionID === connectionID) {
+    async agentClosed(connection: RelayConnection) {
+      const current = agent?.connectionID === connection.connectionID
+      if (current) {
         agent = undefined
         failAllPending("outcome_unknown", outcomeUnknownMessage)
+      }
+      if (agent !== undefined || await readOfflineCheck() !== undefined) return
+      await writeOfflineCheck({ ownerID: connection.ownerID, deviceID: connection.deviceID, closedAt: deps.now() })
+    },
+
+    async confirmOffline() {
+      const check = await readOfflineCheck()
+      if (check === undefined || deps.now() < check.closedAt + RemoteLimits.agentOfflineConfirmMs) return
+      if (agent !== undefined) {
+        await writeOfflineCheck(undefined)
         return
       }
+      const authority = await deps.authorizeAgentCommand(check.deviceID)
+      if (offlineCheck !== check || relay.agentConnected()) return
+      await writeOfflineCheck(undefined)
+      if (!authority.ok) return
+      await sendToClients(serializeNoticeFrame({ type: "notice.offline", at: check.closedAt }), true)
+      await deliverAlerts(check.ownerID, [{ event: { category: "machine-offline", deviceID: check.deviceID, offlineAt: check.closedAt }, item: { kind: "offline", at: check.closedAt } }])
+    },
+
+    detach(connectionID: string) {
       if (clients.has(connectionID)) {
         sendSubscriptionSnapshot(connectionID, [])
         clients.delete(connectionID)
@@ -395,6 +519,10 @@ export function createRelay(deps: RelayDeps) {
         return
       }
       if (message.type === "pong") return
+      if (isNoticeRequest(message)) {
+        await admitNoticeRequest(client, message)
+        return
+      }
       await admitRequest(client, message)
     },
 
@@ -429,25 +557,28 @@ export function createRelay(deps: RelayDeps) {
           deps.send(client.connectionID, serializeSessions({ type: "sessions" }))
         return
       }
+      if (message.type === "completions") {
+        const recorded = await recordNotices(() => deps.notices.complete(message.data, message.more))
+        await deliverAlerts(current.ownerID, recorded.map((notice) => ({ event: { category: "agent-completed", sessionID: notice.sessionID,
+          deviceID: current.deviceID, noticeID: notice.id }, item: { kind: "notice", notice } })))
+        return
+      }
       if (message.type === "status") {
         const before = previousStatus
         await deps.saveStatus(message)
         latestStatus = raw
-        for (const client of clients.values()) deps.send(client.connectionID, raw)
+        await sendToClients(raw)
         previousStatus = message
-        if (before !== undefined && deps.notifyPush !== undefined) {
+        if (before !== undefined) {
           const oldAttention = new Set(before.attention)
-          const running = new Set(message.running)
-          const events: PushEvent[] = [
-            ...message.attention.filter((sessionID) => !oldAttention.has(sessionID)).map((sessionID) => ({ category: "approval-requested" as const, sessionID, deviceID: current.deviceID })),
-            ...before.running.filter((sessionID) => !running.has(sessionID)).map((sessionID) => ({ category: "agent-completed" as const, sessionID, deviceID: current.deviceID })),
-          ]
-          if (deps.now() - pushWindowStart >= 60_000) { pushWindowStart = deps.now(); pushWindowCount = 0 }
-          for (const event of events) {
-            if (pushWindowCount >= 20) break
-            pushWindowCount++
-            try { deps.notifyPush(current.ownerID, event) } catch {}
-          }
+          const events = message.attention.filter((sessionID) => !oldAttention.has(sessionID)).map((sessionID) => ({ category: "approval-requested" as const, sessionID }))
+          const recorded = events.length === 0 ? [] : await recordNotices(() => deps.notices.append(events.map((event) => ({ ...event, createdAt: deps.now() }))))
+          await deliverAlerts(current.ownerID, events.map((event, index) => {
+            const notice = recorded[index]
+            return notice === undefined
+              ? { event: { ...event, deviceID: current.deviceID } }
+              : { event: { ...event, deviceID: current.deviceID, noticeID: notice.id }, item: { kind: "notice", notice } }
+          }))
         }
         return
       }
@@ -479,6 +610,7 @@ export function createRelay(deps: RelayDeps) {
     },
 
     closeDevice() {
+      noticeFault = false
       detachAgent(RemoteCloseCode.unauthorized, deviceUnauthorizedMessage)
       for (const client of Array.from(clients.values()))
         removeClient(client.connectionID, RemoteCloseCode.unauthorized, deviceUnauthorizedMessage)
@@ -494,6 +626,7 @@ export function createRelay(deps: RelayDeps) {
 
   return {
     ...relay,
+    settleDeliveries: async () => { while (deliveries.size > 0) await Promise.all(deliveries) },
     handleClientMessage: (connectionID: string, raw: string) =>
       inArrivalOrder(connectionID, () => relay.handleClientMessage(connectionID, raw)),
     handleAgentMessage: (connectionID: string, raw: string) =>
@@ -514,13 +647,7 @@ export function createRelay(deps: RelayDeps) {
 
     const authority = await checkClientAuthority(client)
     if (!authority.ok) {
-      const unauthorized = authority.reason === "revoked_session" || authority.reason === "expired_session"
-      respond(client.connectionID, request.id, unauthorized ? "unauthorized" : "forbidden", unauthorized ? sessionUnauthorizedMessage : forbiddenMessage)
-      removeClient(
-        client.connectionID,
-        unauthorized ? RemoteCloseCode.unauthorized : RemoteCloseCode.forbidden,
-        unauthorized ? sessionUnauthorizedMessage : forbiddenMessage,
-      )
+      rejectClient(client, request.id, authority.reason)
       return
     }
 
@@ -542,10 +669,80 @@ export function createRelay(deps: RelayDeps) {
     forwardsRequest(client.connectionID, request)
   }
 
-  /** Re-validates a client at most once per `authorityTtlMs`. Callers decide the close. */
-  async function checkClientAuthority(client: ClientState): Promise<RelayAuthority> {
+  async function admitNoticeRequest(client: ClientState, request: RemoteNoticeRequest) {
+    const authority = await checkClientAuthority(client)
+    if (!authority.ok) {
+      rejectClient(client, request.id, authority.reason)
+      return
+    }
+    if (clients.get(client.connectionID) !== client) return
+    try {
+      const value = await answerNotice(client, request)
+      if (clients.get(client.connectionID) !== client) return
+      deps.send(client.connectionID, serializeResponse({ type: "response", id: request.id, ok: true, value }))
+    } catch {
+      respond(client.connectionID, request.id, "internal_error", noticeStorageMessage)
+    }
+  }
+
+  async function answerNotice(client: ClientState, request: RemoteNoticeRequest) {
+    if (request.operation === "notice.subscribe") {
+      const page = deps.notices.page()
+      client.noticesSubscribed = true
+      deps.saveNoticeSubscription(client.connectionID, true)
+      return noticePageValue({ ...page, unavailable: noticeFault })
+    }
+    if (request.operation === "notice.list") {
+      const before = request.input !== undefined && "before" in request.input ? noticeSequence(request.input.before) : undefined
+      return noticePageValue({ ...deps.notices.page(before), unavailable: noticeFault })
+    }
+    if (request.operation === "notice.readAll") {
+      deps.notices.clear()
+      noticeFault = false
+      await sendToClients(serializeNoticeFrame({ type: "notice.cleared" }), true)
+      return null
+    }
+    const sequences = request.input !== undefined && "ids" in request.input ? request.input.ids.flatMap((id) => noticeSequence(id) ?? []) : []
+    const removed = deps.notices.remove(sequences)
+    if (removed.ids.length > 0) await sendToClients(serializeNoticeFrame({ type: "notice.removed", ids: removed.ids, total: removed.total }), true)
+    return null
+  }
+
+  function rejectClient(client: ClientState, requestID: string, reason: string) {
+    const unauthorized = reason === "revoked_session" || reason === "expired_session"
+    respond(client.connectionID, requestID, unauthorized ? "unauthorized" : "forbidden", unauthorized ? sessionUnauthorizedMessage : forbiddenMessage)
+    removeClient(
+      client.connectionID,
+      unauthorized ? RemoteCloseCode.unauthorized : RemoteCloseCode.forbidden,
+      unauthorized ? sessionUnauthorizedMessage : forbiddenMessage,
+    )
+  }
+
+  async function authorizeRecipient(client: ClientState): Promise<boolean> {
+    if (deps.now() >= client.credentialExpiresAt) {
+      removeClient(client.connectionID, RemoteCloseCode.unauthorized, sessionUnauthorizedMessage)
+      return false
+    }
+    const authority = await checkClientAuthority(client, true).catch(() => undefined)
+    if (clients.get(client.connectionID) !== client) return false
+    if (authority === undefined) {
+      removeClient(client.connectionID, 1011, "Session authorization is unavailable")
+      return false
+    }
+    if (deps.now() >= client.credentialExpiresAt) {
+      removeClient(client.connectionID, RemoteCloseCode.unauthorized, sessionUnauthorizedMessage)
+      return false
+    }
+    if (!authority.ok) {
+      removeClient(client.connectionID, closeCodeFor(authority.reason), closeReasonFor(authority.reason))
+      return false
+    }
+    return true
+  }
+
+  async function checkClientAuthority(client: ClientState, fresh = false): Promise<RelayAuthority> {
     const current = deps.now()
-    if (current - client.authorityCheckedAt < deps.authorityTtlMs) return { ok: true }
+    if (!fresh && current - client.authorityCheckedAt < deps.authorityTtlMs) return { ok: true }
     const authority = await deps.authorizeClientCommand(client.browserSessionID, client.deviceID)
     if (authority.ok) client.authorityCheckedAt = current
     return authority

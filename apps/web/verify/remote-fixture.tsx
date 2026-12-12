@@ -12,6 +12,7 @@ import { onMount } from "solid-js"
 import { RouterProvider } from "../src/router/router"
 import { ThemeProvider } from "../src/theme/theme-store"
 import { App } from "../src/app"
+import { pwaInstall } from "../src/pwa/install"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
 import { OFFICE_PREFERENCES_KEY, WORKSPACE_PRESENTATION_KEY } from "../src/remote/office/storage"
@@ -22,7 +23,7 @@ import type {
   RemoteTransportHandlers,
   RemoteTransportStatus,
 } from "../src/remote/transport"
-import type { RemoteDeviceInfo, RemoteOperation } from "@ycoding-ai/remote"
+import { RemoteLimits, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteNotice, type RemoteNoticeOperation, type RemoteOperation } from "@ycoding-ai/remote"
 import { remoteScenario } from "./remote-scenarios"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
@@ -63,9 +64,15 @@ const connectionMode = remoteScenarioData?.connection ?? accountParams.get("conn
 const formMode = accountParams.get("form") ?? "question"
 /** Delays native Form settlement so the browser can observe disabled duplicate controls. */
 const formDelayMs = Number(accountParams.get("formDelay") ?? 0)
+const pushDelivered = accountParams.get("push") === "delivered"
 /** `?formOutcome=unknown` leaves the native Form mutation unresolved without replay. */
 const formOutcome = accountParams.get("formOutcome")
 const promptOutcome = accountParams.get("promptOutcome")
+const goalGate = accountParams.get("goalGate") === "1"
+let releaseGoal: ((result: "ok" | "failed" | "unknown") => void) | undefined
+;(window as typeof window & { remoteReleaseGoal?: (result: "ok" | "failed" | "unknown") => void }).remoteReleaseGoal = (result) => releaseGoal?.(result)
+const heldPrompts: ((result: "ok" | "failed" | "unknown") => void)[] = []
+;(window as typeof window & { remoteReleasePrompt?: (result?: "ok" | "failed" | "unknown") => void }).remoteReleasePrompt = (result = "ok") => heldPrompts.shift()?.(result)
 const deviceMode = accountParams.get("devices")
 const emptyBackend = remoteScenarioData?.emptyBackend ?? accountParams.get("sessions") === "empty"
 const fixtureTheme = accountParams.get("theme") ?? remoteScenarioData?.theme
@@ -132,7 +139,6 @@ const sessions = [...(remoteScenarioData?.sessions ?? defaultSessions), ...(acco
   id: "ses_postgres_child", title: "Inspect Postgres indexes", parentID: "ses_postgres", projectID: "project-auth",
   location: { directory: "/workspace/db-pruner" }, time: { created: ago(15), updated: ago(2) }, running: true,
 }] : [])]
-const removedSessionID = accountParams.get("removedSession")
 const inventoryCount = Math.min(15_000, Math.max(0, Number(accountParams.get("inventoryCount") ?? 0) || 0))
 const sessionListDelayMs = Number(accountParams.get("sessionListDelay") ?? 0)
 let statusRunning = new Set(inventoryCount > 0 ? ["ses_inventory_14000"] : sessions.filter((session) => session.running).map((session) =>
@@ -337,7 +343,17 @@ const defaultMessages = [
     time: { created: ago(2), completed: ago(2) },
   },
 ]
-const messages = remoteScenarioData?.messages ?? defaultMessages
+const transcriptProbe = accountParams.get("transcriptProbe") === "1"
+const responseProbe = accountParams.get("responseProbe") === "1"
+let probeText = "## Stable heading\n\nParagraph before streaming.\n\n```ts\nconst pending = 1"
+let messages: readonly unknown[] = transcriptProbe ? [...Array.from({ length: 12 }, (_, index) => [
+    { id: `probe_prompt_${index}`, type: "user", text: `Investigate part ${index}`, time: { created: index * 2 + 1, consumed: index * 2 + 2 } },
+    { id: `probe_reply_${index}`, type: "assistant", agent: "god", model, content: [{ type: "text", text: `## Part ${index}\n\n${"Verified content remains in place. ".repeat(8)}` }], time: { created: index * 2 + 2, completed: index * 2 + 3 } },
+  ]).flat(),
+    { id: "probe_tool_only", type: "assistant", agent: "god", model, content: [{ type: "tool", id: "call_heading", name: "read", state: { status: "completed", content: [] } }], time: { created: 25, completed: 26 } },
+    { id: "probe_thought_only", type: "assistant", agent: "god", model, content: [{ type: "reasoning", text: "A private planning note" }], time: { created: 27, completed: 28 } },
+    { id: "probe_mixed_reply", type: "assistant", agent: "god", model, content: [{ type: "reasoning", text: "Planning" }, { type: "text", text: "A real assistant reply" }], time: { created: 29, completed: 30 } },
+  ] : responseProbe ? [] : remoteScenarioData?.messages ?? defaultMessages
 
 const permission = { id: "per_fixture", sessionID, action: "shell", resources: ["bun test *"], metadata: {} }
 const guardrail = {
@@ -417,9 +433,10 @@ const catalog = {
     { id: "compaction", name: "compaction", mode: "primary", hidden: true },
   ],
   models: [
-    { providerID: "anthropic", providerName: "Anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", variants: ["high", "max"], defaultVariant: "high" },
-    { providerID: "openai", providerName: "OpenAI", id: "gpt-6-sol", name: "GPT-6 Sol", variants: ["low", "medium", "high", "xhigh"], defaultVariant: "medium" },
-    { providerID: "openai", providerName: "OpenAI", id: "gpt-6-luna", name: "GPT-6 Luna", variants: ["none", "low", "medium", "high"], defaultVariant: "medium" },
+    { providerID: "openai", providerName: "OpenAI", id: model.id, name: "Gpt 6", variants: ["low", "medium", "high"] },
+    { providerID: "anthropic", providerName: "Anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", variants: ["high", "max"] },
+    { providerID: "openai", providerName: "OpenAI", id: "gpt-6-sol", name: "GPT-6 Sol", variants: ["low", "medium", "high", "xhigh"] },
+    { providerID: "openai", providerName: "OpenAI", id: "gpt-6-luna", name: "GPT-6 Luna", variants: ["none", "low", "medium", "high"] },
     { providerID: "openrouter", providerName: "OpenRouter", id: "perceptron/perceptron-mk1.5", name: "Perceptron Mk1.5", variants: [] },
   ],
   defaultModel: { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" },
@@ -499,7 +516,7 @@ type Fixture = {
   readonly teamCancelled: () => void
   readonly teamPrompt: (id: string) => Promise<string>
   readonly createdSideChatID: () => string | undefined
-  readonly status: (running: readonly string[], attention: readonly string[]) => void
+  readonly status: (running: readonly string[], attention: readonly string[], failed?: readonly string[]) => void
   readonly invalidateSessions: () => void
   readonly missTerminal: () => void
   readonly formRequests: () => readonly { readonly operation: string; readonly input: Readonly<Record<string, unknown>> | undefined }[]
@@ -507,6 +524,9 @@ type Fixture = {
   readonly inventoryRequests: () => number
   readonly inventoryInputs: () => readonly Readonly<Record<string, unknown>>[]
   readonly operationReport: () => { readonly transports: number; readonly operations: Readonly<Record<string, number>> }
+  readonly transcriptDelta: (delta: string) => void
+  readonly transcriptRefresh: () => Promise<void>
+  readonly responseSnapshot: (messages: readonly unknown[], captured: RemoteCapturedChangesPage["data"], running: boolean) => Promise<void>
 }
 
 function createFixtureStore(): Fixture {
@@ -515,6 +535,10 @@ function createFixtureStore(): Fixture {
   let streamed = false
   let nextSeq = 43
   let snapshotWatermark = 42
+  let probeStarted = false
+  let probeClock = 0
+  let probeCaptured = "after"
+  let responseCaptured: RemoteCapturedChangesPage["data"] = []
   let teamReported = false
   let teamCancelState: "running" | "cancelling" | "cancelled" = "running"
   let teamShellKilled = false
@@ -590,12 +614,34 @@ function createFixtureStore(): Fixture {
     return { status: "failed", error: { code: "unknown_operation", message: "unsupported operation" } }
   }
 
+  let fixtureNotices: readonly RemoteNotice[] = []
+  let previousStatus = { running: new Set(statusRunning), attention: new Set<string>() }
+  let noticeSerial = 0
+
   const outcome = (
-    operation: RemoteOperation,
+    operation: RemoteOperation | RemoteNoticeOperation,
     input?: Readonly<Record<string, unknown>>,
     targetSessionID = sessionID,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (operation === "notice.subscribe" || operation === "notice.list") {
+      const before = operation === "notice.list" && typeof input?.before === "string" ? noticeSequence(input.before) ?? Infinity : Infinity
+      const older = [...fixtureNotices].reverse().filter((notice) => (noticeSequence(notice.id) ?? 0) < before)
+      const notices = older.slice(0, RemoteLimits.noticePageSize)
+      const last = notices.at(-1)
+      return { status: "ok", value: noticePageValue({ notices, ...(older.length > notices.length && last !== undefined ? { next: last.id } : {}), total: fixtureNotices.length, unavailable: false }) }
+    }
+    if (operation === "notice.read" || operation === "notice.readAll") {
+      const ids = operation === "notice.readAll" ? fixtureNotices.map((notice) => notice.id) : Array.isArray(input?.ids) ? input.ids.filter((id): id is string => typeof id === "string") : []
+      const removed = fixtureNotices.filter((notice) => ids.includes(notice.id)).map((notice) => notice.id)
+      fixtureNotices = fixtureNotices.filter((notice) => !ids.includes(notice.id))
+      if (operation === "notice.readAll") handlers?.onNotices?.({ type: "notice.cleared" })
+      else if (removed.length > 0) handlers?.onNotices?.({ type: "notice.removed", ids: removed, total: fixtureNotices.length })
+      return { status: "ok", value: null }
+    }
     operationCounts.set(operation, (operationCounts.get(operation) ?? 0) + 1)
+    if (responseProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: structuredClone(responseCaptured) } }
+    if (transcriptProbe && operation === "session.todo.list") return { status: "ok", value: { data: [{ content: "Verify stable transcript", status: "in_progress", priority: "high" }] } }
+    if (transcriptProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "probe_reply_4", path: "src/probe.ts", additions: 1, deletions: 1, status: "modified", files: [{ path: "src/probe.ts", diff: `@@ -1 +1 @@\n-before\n+${probeCaptured}`, additions: 1, deletions: 1, status: "modified" }] }] } }
     if (connectionMode === "offline") return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
     if (accountParams.get("teamControls") === "unsupported" && ["session.team.economics", "session.team.shell.list", "session.team.shell.kill", "session.side-chat.list", "session.side-chat.create", "session.subagent.cancel", "session.subagent.answer"].includes(operation))
       return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
@@ -622,6 +668,10 @@ function createFixtureStore(): Fixture {
     if (operation === "session.command") return { status: "ok", value: { data: { ...input, admittedSeq: 44 } } }
     if (operation === "session.skill" || operation === "session.switchModel" || operation === "session.switchAgent") return { status: "ok", value: null }
     if (operation === "workspace.list") {
+      if (accountParams.get("workspaces") === "overflow") return { status: "ok", value: { data: [
+        ...workspaces,
+        ...Array.from({ length: 20 }, (_, index) => ({ id: `workspace_more_${index}`, projectID: `project_more_${index}`, directory: `/workspace/example-${index}`, name: `Example ${index + 1}` })),
+      ] } }
       if (accountParams.get("workspaces") === "many") return { status: "ok", value: { data: [
         { id: "workspace_fixture", projectID: "prj_remote", directory: "/workspace/ycoding", name: "ycoding" },
         { id: "workspace_agents", projectID: "12fd42415fd3fa9c65332dd8ad2128cc83499df6", directory: "/Users/me/.agents", name: ".agents" },
@@ -652,7 +702,7 @@ function createFixtureStore(): Fixture {
       return delay > 0 ? new Promise((resolve) => setTimeout(() => resolve(result), delay)) : result
     }
     if (operation === "session.get") {
-      if (targetSessionID === removedSessionID || emptyBackend && !createdSessions.has(targetSessionID))
+      if (emptyBackend && !createdSessions.has(targetSessionID))
         return { status: "failed", error: { code: "session_not_allowed", message: "Session not found" } }
       const info = createdSessions.get(targetSessionID) ?? sessions.find((item) => item.id === targetSessionID)
       return info ? { status: "ok", value: { data: info } } : { status: "failed", error: { code: "session_not_allowed", message: "Session not found" } }
@@ -681,7 +731,6 @@ function createFixtureStore(): Fixture {
           ? new Promise<RemoteRequestOutcome>((resolve) => setTimeout(() => resolve(result), sessionListDelayMs)) : result
       }
       return { status: "ok", value: { data: [...createdSessions.values(), ...(emptyBackend ? [] : sessions)]
-        .filter((session) => session.id !== removedSessionID)
         .filter((session) => input?.workspace === undefined || groupOf(session).id === input.workspace)
         .filter((session) => input?.parentID !== null || (session as { readonly parentID?: string }).parentID === undefined)
         .filter((session) => input?.status === "running" ? statusRunning.has(session.id)
@@ -735,7 +784,7 @@ function createFixtureStore(): Fixture {
         value: {
           sourceEpoch: "epoch_fixture",
           session: createdSessions.get(targetSessionID) ?? sessions.find((item) => item.id === targetSessionID),
-          messages: targetSessionID === sessionID ? messages : [],
+          messages: targetSessionID === sessionID ? structuredClone(messages) : targetSessionID === "ses_child" && accountParams.has("childTranscript") ? structuredClone(defaultMessages) : [],
           watermark: { type: "log.synced", aggregateID: targetSessionID, seq: targetSessionID === sessionID ? snapshotWatermark : 0 },
         },
       }
@@ -748,7 +797,7 @@ function createFixtureStore(): Fixture {
           data: remoteScenarioData?.autonomy ?? {
             mode: "normal",
             yolo: 2,
-            goal: { text: "Ship the remote workspace", status: "active", iteration: 3, noProgress: 0, maxNoProgress: 5 },
+            ...(accountParams.get("goal") === "none" ? {} : { goal: { text: "Ship the remote workspace", status: "active", iteration: 3, noProgress: 0, maxNoProgress: 5 } }),
           },
         },
       }
@@ -760,10 +809,6 @@ function createFixtureStore(): Fixture {
       value: targetSessionID !== sessionID || accountParams.get("team") === "two" ? [] : remoteScenarioData === undefined
         ? formMode === "constraints" ? unreplied([constraintsForm]) : unreplied(formMode === "all" ? [form, allForm] : [form])
         : unreplied(remoteScenarioData.forms),
-    }
-    if (operation === "session.fileChange.list" && accountParams.get("files") === "recorded") return {
-      status: "ok",
-      value: { data: [{ path: "src/remote/store.ts", patch: `@@ -1 +1 @@\n-old\n+${"updated".repeat(80)}<img src=x onerror=alert(1)>`, additions: 1, deletions: 1 }] },
     }
     if (
       operation === "session.permission.reply" ||
@@ -783,6 +828,13 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: null }
     }
     if (operation === "session.prompt" && targetSessionID === "ses_child") return { status: "failed", error: { code: "subagent_read_only", message: "Managed subagents accept input only from their parent Session" } }
+    if (operation === "session.prompt" && promptOutcome === "hold") {
+      return new Promise((resolve) => {
+        heldPrompts.push((result) => resolve(result === "ok" ? { status: "ok", value: { data: { ...input, admittedSeq: 43 } } } : result === "failed"
+          ? { status: "failed", error: { code: "internal_error", message: "Synthetic failed prompt" } }
+          : { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown prompt outcome" } }))
+      })
+    }
     if (operation === "session.prompt") return promptOutcome === "unknown"
       ? { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown prompt outcome" } }
       : { status: "ok", value: { data: { ...input, admittedSeq: 43 } } }
@@ -793,8 +845,14 @@ function createFixtureStore(): Fixture {
     }
     if (operation === "session.goal.set") {
       if (typeof input?.goal !== "string") return { status: "failed", error: { code: "invalid_message", message: "Goal text is required" } }
-      return { status: "ok", value: { data: { mode: "goal", yolo: currentYolo,
+      const active: RemoteRequestOutcome = { status: "ok", value: { data: { mode: "goal", yolo: currentYolo,
         goal: { text: input.goal, status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } } } }
+      if (!goalGate) return active
+      return new Promise((resolve) => {
+        releaseGoal = (result) => resolve(result === "ok" ? active : result === "failed"
+          ? { status: "failed", error: { code: "internal_error", message: "Goal calculation failed" } }
+          : { status: "unknown", error: { code: "outcome_unknown", message: "Request timed out" } })
+      })
     }
     if (operation === "session.goal.stop") return { status: "ok", value: { data: { mode: "normal", yolo: currentYolo } } }
     return { status: "ok", value: null }
@@ -815,6 +873,10 @@ function createFixtureStore(): Fixture {
 
   const store = createRemoteStore({
     http: syntheticHttp,
+    ...(transcriptProbe || responseProbe ? { now: () => Date.now() + probeClock, schedule: (callback: () => void, ms: number) => {
+      const timer = setTimeout(callback, ms >= 1_000 ? 1 : ms)
+      return () => clearTimeout(timer)
+    } } : {}),
     createTransport: (_deviceID, transportHandlers) => {
       transportsCreated += 1
       handlers = transportHandlers
@@ -895,9 +957,19 @@ function createFixtureStore(): Fixture {
     }, 400)
   }
 
-  const status = (running: readonly string[], attention: readonly string[]) => {
+  const status = (running: readonly string[], attention: readonly string[], failed?: readonly string[]) => {
     statusRunning = new Set(running)
-    handlers?.onSessionStatus?.({ running, attention })
+    const next = { running: new Set(running), attention: new Set(attention) }
+    const added = [
+      ...attention.filter((id) => !previousStatus.attention.has(id)).map((sessionID) => ({ category: "approval-requested" as const, sessionID })),
+      ...[...previousStatus.running].filter((id) => !next.running.has(id) && !next.attention.has(id)).map((sessionID) => ({ category: "agent-completed" as const, sessionID })),
+    ].map((notice) => ({ ...notice, id: `ntc_${++noticeSerial}`, createdAt: Date.now() }))
+    previousStatus = next
+    handlers?.onSessionStatus?.({ running, attention, ...(failed === undefined ? {} : { failed }) })
+    if (added.length === 0) return
+    fixtureNotices = [...fixtureNotices, ...added]
+    handlers?.onNotices?.({ type: "notice.added", notices: added, total: fixtureNotices.length })
+    if (!pushDelivered) handlers?.onNotices?.({ type: "notice.present", items: added.map((notice) => ({ kind: "notice", notice })) })
   }
 
   return {
@@ -914,11 +986,42 @@ function createFixtureStore(): Fixture {
       return result.status === "failed" || result.status === "unknown" ? result.error.code : result.status
     }, createdSideChatID: () => createdSideChatID,
     status, formRequests: () => formRequests, mutationRequests: () => mutationRequests, inventoryRequests: () => inventoryInputs.length, inventoryInputs: () => inventoryInputs,
+    transcriptDelta: (delta) => {
+      if (!probeStarted) {
+        probeStarted = true
+        handlers?.onEvent?.(sessionID, { type: "session.step.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", agent: "god", model } })
+        handlers?.onEvent?.(sessionID, { type: "session.text.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", ordinal: 0 } })
+        handlers?.onEvent?.(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta: probeText } })
+        messages = [...messages, { id: "probe_tail", type: "assistant", agent: "god", model, content: [{ type: "text", text: probeText }], time: { created: 30 } }]
+        snapshotWatermark = nextSeq - 1
+      }
+      probeText += delta
+      messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === "probe_tail"
+        ? { ...message, content: [{ type: "text", text: probeText }] } : message)
+      handlers?.onEvent?.(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta } })
+    },
+    transcriptRefresh: async () => {
+      probeClock += 11_000
+      probeCaptured = "fresh"
+      handlers?.onSessions?.()
+      await store.reloadMessages()
+    },
+    responseSnapshot: async (projected, captured, running) => {
+      messages = projected
+      responseCaptured = captured
+      snapshotWatermark = nextSeq++
+      probeClock += 11_000
+      handlers?.onEvent?.(sessionID, { type: running ? "session.execution.started" : "session.execution.succeeded", data: { sessionID } })
+      status(running ? [sessionID] : [], [])
+      handlers?.onSessions?.()
+      await store.reloadMessages()
+    },
     operationReport: () => ({ transports: transportsCreated, operations: Object.fromEntries(operationCounts) }),
   }
 }
 
 const fixture = createFixtureStore()
+Object.assign(window, { transcriptDelta: fixture.transcriptDelta, transcriptRefresh: fixture.transcriptRefresh, responseSnapshot: fixture.responseSnapshot, responseStatus: () => fixture.store.state().view?.status })
 Object.assign(window, { remoteInventoryReport: () => ({ requests: fixture.inventoryRequests(), rows: fixture.store.state().sessions.length,
   groups: fixture.store.state().sessionGroups.length, next: fixture.store.state().sessionHasNext,
   first: fixture.store.state().sessions[0]?.id, last: fixture.store.state().sessions.at(-1)?.id, inputs: fixture.inventoryInputs(),
@@ -934,6 +1037,7 @@ async function openFixtureWorkspace(store: RemoteStore) {
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
   if (!accountParams.has("noSelection") && store.state().activeSessionID === undefined) await store.selectSession(sessionID)
+  if (transcriptProbe) fixture.transcriptDelta("")
 }
 
 /** Selects the fixture device and lets the real store settle its rejected list read. */
@@ -1120,6 +1224,7 @@ if (accountParams.has("inspectOffice")) {
     Object.assign(window, { __officeGame: this, __officeMounts: (typeof mounts === "number" ? mounts : 0) + 1 })
   })
 }
+pwaInstall.start()
 render(
   () => (
     <RouterProvider>

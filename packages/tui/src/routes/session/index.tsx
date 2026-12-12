@@ -33,7 +33,6 @@ import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, 
 import { Prompt, type PromptRef } from "../../component/prompt"
 import type {
   ModelInfo,
-  SessionEventFileChangeInfo,
   SessionMessageInfo,
   SessionMessageAssistant,
   SessionMessageAssistantReasoning,
@@ -43,6 +42,8 @@ import type {
   SessionInfo,
   SessionAutonomyState,
 } from "@ycoding-ai/client"
+import { capturedChildSessionIDs, capturedPartPatches, capturedPatch, groupCapturedPatches, summarizeCapturedChanges } from "@ycoding-ai/client/file-change-summary"
+import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
 import { contextCompositionBar } from "../../util/provider-usage"
@@ -80,7 +81,8 @@ import {
 } from "./subagent-footer"
 import { SubagentSiblingSwitcher } from "./subagent-sibling-switcher"
 import { SubagentEconomicsSurface } from "./subagent-economics"
-import { SubagentAnswerComposer, SubagentBlockedSurface } from "./subagent-blocked"
+import { SubagentAnswerComposer, SubagentBlockedSurface, SubagentQuestionNotice } from "./subagent-blocked"
+import { createCapturedChildHydration } from "./captured-child-hydration"
 import { BtwContext, BtwFooter } from "./btw"
 import { SubagentTodos } from "./subagent-todos"
 import { filetype } from "../../util/filetype"
@@ -115,6 +117,7 @@ import {
   messageBoundaryIDs,
   resolveMessageJump,
   resolvePart,
+  sessionRowMessageID,
   type PartRef,
   type SessionRow,
 } from "./rows"
@@ -135,7 +138,8 @@ import { promptSkillsFromMetadata, segmentPromptSkills } from "../../prompt/skil
 import { sessionSkillContent } from "../../util/session-skills"
 import { Header, headerModelRef, pendingVariantSelection, sessionRetryHeaderState, type SessionHeaderOperationalState, type SessionHeaderState } from "./header"
 import { railPlacement, railWidth } from "./rail"
-import { InlineDiff, inlineDiffGroups, parseInlineDiff, type InlineDiffFile, type InlineDiffGroup } from "./inline-diff"
+import { InlineDiff, parseInlineDiff, type InlineDiffFile, type InlineDiffGroup } from "./inline-diff"
+import { diffViewForWidth } from "../../util/diff-view"
 import { parseInlineCommandResult, type InlineCommandResult } from "./inline-command"
 import {
   SessionActivityRow,
@@ -220,19 +224,49 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const promptRef = usePromptRef()
   const session = createMemo(() => data.session.get(route.sessionID))
   const messages = () => data.session.message.list(route.sessionID)
-  const [capturedChildIDs, setCapturedChildIDs] = createSignal<string[]>([])
-  let capturedChangesGeneration = 0
-  const capturedChanges = createMemo(() =>
-    capturedChangeFiles([
-      ...messages(),
-      ...capturedChildIDs().flatMap((sessionID) => data.session.message.list(sessionID)),
-    ]),
+  const dispatchedChildKey = createMemo(() => (session()?.parentID ? "" : capturedChildSessionIDs(messages()).join(",")))
+  const capturedChildren = createCapturedChildHydration({
+    sessionID: () => route.sessionID,
+    parentID: () => session()?.parentID,
+    dispatched: dispatchedChildKey,
+  })
+  const capturedUnits = createMemo(() =>
+    summarizeCapturedChanges(
+      messages(),
+      new Map(capturedChildren.ids().map((sessionID) => [sessionID, data.session.message.list(sessionID)])),
+      (assistantMessageID, callID) => SessionOrchestrationIdentity.send(route.sessionID, assistantMessageID, callID),
+    ),
   )
-  const durableCapturedChanges = createMemo(() => {
-    const compacted = messages().some((message) => message.type === "compaction" && message.status === "completed")
-    const completedAssistant = messages().some((message) => message.type === "assistant" && message.time.completed)
-    if (!compacted || completedAssistant) return []
-    return durableCapturedChangeFiles(data.session.fileChange.list(route.sessionID))
+  const capturedAnchors = createMemo(() => {
+    const anchors = new Map<
+      SessionRow,
+      { files: InlineDiffFile[]; hydration: ReturnType<typeof capturedChildren.status>; children: string[] }
+    >()
+    const units = new Map(capturedUnits().map((unit) => [unit.placementMessageID, unit]))
+    const groups = messages().reduce<SessionMessageInfo[][]>((groups, message) => {
+      if (message.type === "user" || groups.length === 0) {
+        groups.push([message])
+        return groups
+      }
+      groups.at(-1)!.push(message)
+      return groups
+    }, [])
+    groups.forEach((group) => {
+      const assistants = group.filter((message) => message.type === "assistant")
+      const placement = assistants.at(-1)?.id
+      if (!placement || !data.session.message.get(route.sessionID, placement)) return
+      const children = capturedChildSessionIDs(group)
+      const hydration = capturedChildren.status(children)
+      const unit = units.get(placement)
+      if (!unit && !hydration) return
+      const anchor = rows.findLast(
+        (row) =>
+          (row.type === "part" || row.type === "group" || row.type === "assistant-footer") &&
+          assistants.some((assistant) => assistant.id === sessionRowMessageID(row)),
+      )
+      if (anchor) anchors.set(anchor, { files: unit?.files.flatMap((file) => file.files) ?? [], hydration, children })
+    })
+    return anchors
   })
   const location = createMemo(() => session()?.location)
   const currentLocation = useLocation()
@@ -274,7 +308,6 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   })
   const forms = createMemo(() => {
     const global = data.session.form.list("global", location()) ?? []
-    if (session()?.parentID) return global
     return [route.sessionID, ...descendantSessionIDs()]
       .flatMap((sessionID) => data.session.form.list(sessionID) ?? [])
       .concat(global)
@@ -605,6 +638,15 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const blockedQuestion = createMemo(() =>
     currentTask()?.state === "waiting" ? currentTask()?.question?.text : undefined,
   )
+  const waitingChild = createMemo(() =>
+    data.session.subagent.page(route.sessionID)?.data.find((task) => task.state === "waiting" && task.question),
+  )
+  createEffect(
+    on([() => route.sessionID, () => client.connection.status()], ([sessionID, status]) => {
+      if (status !== "connected") return
+      void data.session.subagent.sync(sessionID).catch(toast.error)
+    }),
+  )
   const blockedBody = createMemo(() => {
     const message = messages().findLast((item) => item.type === "assistant")
     if (message?.type !== "assistant") return undefined
@@ -613,37 +655,6 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const blockedActivity = createMemo(() => currentTask()?.description)
   const editor = useEditorContext()
   const rows = createSessionRows(() => route.sessionID)
-  createEffect(
-    on(
-      [() => route.sessionID, () => session()?.parentID, () => client.connection.status()],
-      ([sessionID, parentID, status]) => {
-        const generation = ++capturedChangesGeneration
-        if (parentID || status !== "connected") {
-          setCapturedChildIDs([])
-          return
-        }
-        void (async () => {
-          await data.session.subagent.sync(sessionID)
-          const children = await data.session.subagent.completed(sessionID)
-          await Promise.all(children.map((child) => data.session.message.sync(child.sessionID)))
-          if (generation === capturedChangesGeneration) setCapturedChildIDs(children.map((child) => child.sessionID))
-        })().catch(() => undefined)
-      },
-    ),
-  )
-  createEffect(
-    on(
-      [
-        () => route.sessionID,
-        () => messages().some((message) => message.type === "compaction" && message.status === "completed"),
-        () => messages().some((message) => message.type === "assistant" && message.time.completed),
-      ],
-      ([sessionID, compacted, completedAssistant]) => {
-        if (!compacted || completedAssistant) return
-        void data.session.fileChange.sync(sessionID).catch(() => undefined)
-      },
-    ),
-  )
   const boundaries = createMemo(() => messageBoundaryIDs(rows, messages()))
   const MAX_MOUNTED_ROWS = 400
   const mountedRows = createMemo(() =>
@@ -836,6 +847,16 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   }
 
   const globalCommands = [
+    {
+      id: "session.captured-changes.retry",
+      title: "Retry captured changes",
+      group: "Session",
+      enabled: () => Boolean(capturedChildren.status(dispatchedChildKey().split(","))?.error),
+      run: () => {
+        capturedChildren.retry()
+        dialog.clear()
+      },
+    },
     {
       id: "session.page.up",
       title: "Page up",
@@ -1544,32 +1565,57 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                 </Show>
                 <For each={mountedRows()}>
                   {(row, index) => (
-                    <SessionRowView
-                      row={row}
-                      message={(messageID) => data.session.message.get(route.sessionID, messageID)}
-                      compaction={(jobID) => data.session.compaction.get(route.sessionID, jobID)}
-                      compactions={() => data.session.compaction.list(route.sessionID)}
-                      assistantIdentity={assistantIdentity()}
-                      boundaryID={mountedBoundaries()[index()]}
-                      width={contentWidth()}
-                      hidden={!!blockedQuestion()}
-                      running={data.session.status(route.sessionID) === "running"}
-                      guardrail={(requestID) => setGuardrailReview(requestID)}
-                      subagent={(sessionID) => navigate({ type: "session", sessionID })}
-                      capturedChanges={
-                        row.type === "assistant-footer" &&
-                        row.messageID ===
-                          messages().findLast((message) => message.type === "assistant" && message.time.completed)?.id
-                          ? capturedChanges()
-                          : undefined
-                      }
-                      durableCapturedChanges={
-                        row.type === "compaction" ||
-                        (row.type === "message" && data.session.message.get(route.sessionID, row.messageID)?.type === "compaction")
-                          ? durableCapturedChanges()
-                          : undefined
-                      }
-                    />
+                    <>
+                      <SessionRowView
+                        row={row}
+                        message={(messageID) => data.session.message.get(route.sessionID, messageID)}
+                        compaction={(jobID) => data.session.compaction.get(route.sessionID, jobID)}
+                        compactions={() => data.session.compaction.list(route.sessionID)}
+                        assistantIdentity={assistantIdentity()}
+                        boundaryID={mountedBoundaries()[index()]}
+                        width={contentWidth()}
+                        hidden={!!blockedQuestion()}
+                        running={data.session.status(route.sessionID) === "running"}
+                        guardrail={(requestID) => setGuardrailReview(requestID)}
+                        subagent={(sessionID) => navigate({ type: "session", sessionID })}
+                      />
+                      <Show when={capturedAnchors().get(row)}>
+                        {(capture) => (
+                          <box width="100%" marginTop={1} flexShrink={0} visible={!blockedQuestion()}>
+                            <FileChangeBlock
+                              files={capture().files}
+                              label="Captured changes"
+                              collapsed
+                              incomplete={!!capture().hydration}
+                            />
+                            <Show when={capture().hydration}>
+                              {(hydration) => (
+                                <box paddingLeft={8} flexDirection="column">
+                                  <text
+                                    fg={hydration().loading ? themeV2.text.subdued : themeV2.text.feedback.warning.default}
+                                  >
+                                    {hydration().loading
+                                      ? "Child changes loading…"
+                                      : hydration().failed > 0
+                                        ? `${hydration().failed} ${hydration().failed === 1 ? "child" : "children"} unavailable`
+                                        : "Child membership unavailable"}
+                                  </text>
+                                  <Show when={hydration().error}>
+                                    <text fg={themeV2.text.subdued}>{hydration().error}</text>
+                                    <text
+                                      fg={themeV2.text.action.primary.default}
+                                      onMouseUp={() => capturedChildren.retry(capture().children)}
+                                    >
+                                      Retry child changes
+                                    </text>
+                                  </Show>
+                                </box>
+                              )}
+                            </Show>
+                          </box>
+                        )}
+                      </Show>
+                    </>
                   )}
                 </For>
                 <BackgroundToolHint messages={messages()} />
@@ -1600,6 +1646,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
               }
             >
               <PluginSlot name="session.composer.top" input={{ sessionID: route.sessionID }} />
+              <Show when={waitingChild()}>{(task) => <SubagentQuestionNotice task={task()} />}</Show>
               <Show when={blockedReason()}>
                 {(reason) => (
                   <box paddingLeft={1} flexShrink={0}>
@@ -1622,9 +1669,6 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                 prompt={composer.open && !disabled() ? sessionPrompt() : undefined}
               /></Show>
               <Switch>
-                <Match when={blockedQuestion()}>
-                  <SubagentAnswerComposer sessionID={route.sessionID} branch={branch()} />
-                </Match>
                 <Match when={activeGuardrailRequest()}>{(request) => <GuardrailPrompt request={request()} />}</Match>
                 <Match when={permissions().length > 0}>
                   <Show when={permissions()[0]?.id} keyed>
@@ -1642,6 +1686,11 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                       const form = forms()[0]
                       return form ? <FormPrompt form={form} /> : null
                     }}
+                  </Show>
+                </Match>
+                <Match when={blockedQuestion()}>
+                  <Show when={currentTask()?.question?.id} keyed>
+                    {(_) => <SubagentAnswerComposer task={currentTask()!} />}
                   </Show>
                 </Match>
                 <Match when={session()?.parentID && !btw()}>{null}</Match>
@@ -1678,7 +1727,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         <Match when={btw() && parentID()}>
           {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} />}
         </Match>
-        <Match when={subagent()}><SubagentFooter /></Match>
+        <Match when={subagent()}><SubagentFooter reviewing={disabled()} /></Match>
         <Match when={true}><Footer branch={branch()} sessionID={route.sessionID} autonomy={autonomy()} /></Match>
       </Switch>
       </context.Provider>
@@ -1784,8 +1833,6 @@ export function SessionRowView(props: {
   running?: boolean
   guardrail?: (requestID: string) => void
   subagent?: (sessionID: string) => void
-  capturedChanges?: InlineDiffFile[]
-  durableCapturedChanges?: InlineDiffFile[]
 }) {
   // Rows can outlive a session eviction for one reactive frame. Resolve every message-backed row
   // before mounting its component so stale refs consume no space.
@@ -1829,28 +1876,14 @@ export function SessionRowView(props: {
           <Match when={props.row.type === "message" ? props.row : undefined}>
             {(row) => (
               <Show when={props.message(row().messageID)}>
-                {(message) => (
-                  <>
-                    <SessionMessageView message={message()} />
-                    <Show when={message().type === "compaction" && props.durableCapturedChanges?.length}>
-                      <FileChangeBlock files={props.durableCapturedChanges!} label="Captured changes" collapsed />
-                    </Show>
-                  </>
-                )}
+                {(message) => <SessionMessageView message={message()} />}
               </Show>
             )}
           </Match>
           <Match when={props.row.type === "compaction" ? props.row : undefined}>
             {(row) => (
               <Show when={props.compaction?.(row().jobID)}>
-                {(item) => (
-                  <>
-                    <CompactionLifecycleMessage lifecycle={item()} compactions={props.compactions?.()} />
-                    <Show when={props.durableCapturedChanges?.length}>
-                      <FileChangeBlock files={props.durableCapturedChanges!} label="Captured changes" collapsed />
-                    </Show>
-                  </>
-                )}
+                {(item) => <CompactionLifecycleMessage lifecycle={item()} compactions={props.compactions?.()} />}
               </Show>
             )}
           </Match>
@@ -1906,9 +1939,6 @@ export function SessionRowView(props: {
                 {(message) => (
                   <Show when={message().type === "assistant"}>
                     <AssistantFooter message={message() as SessionMessageAssistant} />
-                    <Show when={props.capturedChanges?.length}>
-                      <FileChangeBlock files={props.capturedChanges!} label="Captured changes" collapsed />
-                    </Show>
                   </Show>
                 )}
               </Show>
@@ -3090,6 +3120,7 @@ function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean }
         }),
   )
   const diffPresentation = createMemo(() => {
+    if (props.part.state.status !== "completed") return undefined
     const item = presentation()
     if (item?.type === "diff") return { files: [item] }
     if (item?.type === "diffs") return item
@@ -3248,12 +3279,16 @@ function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean }
  * reader can scan — one header plus one row per file — and only opens into the full diff on the
  * transcript's usual expand interaction.
  */
-function FileChangeBlock(props: { files: InlineDiffFile[]; label?: string; collapsed?: boolean }) {
+function FileChangeBlock(props: { files: InlineDiffFile[]; label?: string; collapsed?: boolean; incomplete?: boolean }) {
   const { themeV2 } = useTheme()
   const renderer = useRenderer()
-  const files = createMemo(() => inlineDiffGroups(props.files))
+  const files = createMemo(() => groupCapturedPatches(props.files.flatMap((file) => {
+    const parsed = capturedPatch(file.diff, file.path, file.status)
+    return parsed ? [parsed] : []
+  })))
   const summary = createMemo(
-    () => `${props.label ?? "Edited"} ${files().length} ${files().length === 1 ? "file" : "files"}`,
+    () =>
+      `${props.label ?? "Edited"} ${files().length}${props.incomplete ? " known" : ""} ${files().length === 1 ? "file" : "files"}${props.incomplete ? " · incomplete" : ""}`,
   )
   const [expanded, setExpanded] = createSignal(!props.collapsed)
   const counts = createMemo(() => {
@@ -3353,6 +3388,7 @@ function FileChangeRow(props: { file: InlineDiffGroup }) {
           files={props.file.files}
           heading={false}
           wrapMode={ctx.diffWrapMode()}
+          view={diffViewForWidth(ctx.config.diffs?.view, ctx.width - 17)}
         />
       </Show>
     </>
@@ -3444,31 +3480,6 @@ export function transcriptToolPresentation(input: {
   const result = input.output ? parseInlineCommandResult(input.output) : undefined
   if (!command || !result) return undefined
   return { type: "command", command, result }
-}
-
-function capturedChangeFiles(messages: SessionMessageInfo[]): InlineDiffFile[] {
-  return messages.flatMap((message) => {
-    if (message.type !== "assistant") return []
-    return message.content.flatMap((part) => {
-      if (part.type !== "tool" || part.state.status !== "completed") return []
-      if (!["edit", "patch"].includes(toolDisplay(part.name))) return []
-      const presentation = transcriptToolPresentation({
-        tool: part.name,
-        input: part.state.input,
-        structured: part.state.structured,
-      })
-      if (presentation?.type === "diff") return [presentation]
-      if (presentation?.type === "diffs") return presentation.files
-      return []
-    })
-  })
-}
-
-function durableCapturedChangeFiles(files: SessionEventFileChangeInfo[]): InlineDiffFile[] {
-  return files.flatMap((file) => {
-    if (!parseInlineDiff(file.patch)) return []
-    return [{ diff: file.patch, path: file.path, additions: file.additions, deletions: file.deletions }]
-  })
 }
 
 function commandStatus(result: InlineCommandResult) {
@@ -4612,7 +4623,7 @@ function recordValue(value: unknown): Record<string, unknown> | undefined {
 }
 
 function transcriptToolPartVisible(part: SessionMessageAssistantTool) {
-  if (part.name === "goal") return false
+  if (part.name === "goal" || capturedPartPatches(part).length > 0) return false
   return (
     part.name !== "skill" ||
     part.state.status !== "completed" ||

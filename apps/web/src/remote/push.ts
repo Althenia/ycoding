@@ -1,4 +1,5 @@
-import type { PushSubscriptionInput } from "@ycoding-ai/remote"
+import type { PushCategories, PushKeys } from "@ycoding-ai/remote"
+import { isInstalledApp } from "../pwa/installed"
 import { createPushHttp } from "./http"
 
 export type PushStatus = "unsupported" | "unavailable" | "blocked" | "off" | "needs-setup" | "on" | "error"
@@ -8,10 +9,10 @@ export function pushStatusView(status: PushStatus) {
     case "unsupported": return { label: "Unsupported", detail: "Use a secure browser with Push support. On iPhone or iPad, install YCoding to your Home Screen.", disabled: true, pressed: false }
     case "unavailable": return { label: "Unavailable", detail: "This server has not enabled Web Push.", disabled: true, pressed: false }
     case "blocked": return { label: "Blocked", detail: "Allow notifications for this site in your browser settings.", disabled: true, pressed: false }
-    case "on": return { label: "Turn off", detail: "Push is registered on this device for approval and stopped-work alerts.", disabled: false, pressed: true }
+    case "on": return { label: "Turn off", detail: "Push is registered on this device for the System alerts chosen above.", disabled: false, pressed: true }
     case "needs-setup": return { label: "Re-enable", detail: "Push is off because this device has no active subscription. Re-enable alerts to this device.", disabled: false, pressed: false }
     case "error": return { label: "Retry setup", detail: "Push setup did not complete. Try again.", disabled: false, pressed: false }
-    case "off": return { label: "Turn on", detail: "Enable alerts when the installed app is closed.", disabled: false, pressed: false }
+    case "off": return { label: "Turn on", detail: "Turn on to receive the System alerts chosen above on this device when YCoding is closed.", disabled: false, pressed: false }
   }
   throw new Error("Unknown push state")
 }
@@ -20,6 +21,8 @@ type Subscription = { readonly endpoint: string; getKey: (name: "p256dh" | "auth
   readonly options?: { readonly applicationServerKey: ArrayBuffer | null } }
 type Registration = { readonly pushManager: { getSubscription: () => Promise<Subscription | null>;
   subscribe: (options: { readonly userVisibleOnly: true; readonly applicationServerKey: Uint8Array<ArrayBuffer> }) => Promise<Subscription> } }
+
+type PushHttp = Pick<ReturnType<typeof createPushHttp>, "key" | "subscribe" | "remove">
 
 export type PushPlatform = {
   readonly secure: boolean
@@ -32,9 +35,8 @@ export type PushPlatform = {
 
 export function browserPushPlatform(): PushPlatform {
   const iOS = /iPhone|iPad|iPod/.test(navigator.userAgent)
-  const standalone = window.matchMedia("(display-mode: standalone)").matches || Reflect.get(navigator, "standalone") === true
   return { secure: window.isSecureContext, supported: "serviceWorker" in navigator && "PushManager" in window && "Notification" in window,
-    installed: !iOS || standalone,
+    installed: !iOS || isInstalledApp(),
     permission: () => Notification.permission,
     requestPermission: () => Notification.requestPermission(),
     registration: () => navigator.serviceWorker.ready,
@@ -47,7 +49,7 @@ export function pushSupport(platform: PushPlatform): PushStatus {
   return "off"
 }
 
-export async function syncPushState(platform: PushPlatform, http: ReturnType<typeof createPushHttp>): Promise<PushStatus> {
+export async function syncPushState(platform: PushPlatform, http: PushHttp, categories: () => PushCategories): Promise<PushStatus> {
   const support = pushSupport(platform)
   if (support !== "off") return support
   const key = await http.key()
@@ -64,27 +66,39 @@ export async function syncPushState(platform: PushPlatform, http: ReturnType<typ
     const current = stale ? await manager.subscribe({ userVisibleOnly: true, applicationServerKey }) : existing
     const input = subscriptionInput(current)
     if (!input) return "error"
-    const registered = await http.subscribe(input)
+    const registered = await register(http, input, categories)
     if (!registered.ok) return "error"
-    if (stale) await http.remove(existing.endpoint)
+    if (stale) await serialized(() => http.remove(existing.endpoint))
     return "on"
   } catch {
     return "error"
   }
 }
 
-function subscriptionInput(subscription: Subscription): PushSubscriptionInput | undefined {
+function subscriptionInput(subscription: Subscription): { readonly endpoint: string; readonly keys: PushKeys } | undefined {
   const p256dh = subscription.getKey("p256dh")
   const auth = subscription.getKey("auth")
   if (!p256dh || !auth) return undefined
   return { endpoint: subscription.endpoint, keys: { p256dh: encodeKey(new Uint8Array(p256dh)), auth: encodeKey(new Uint8Array(auth)) } }
 }
 
+let relayWrites: Promise<unknown> = Promise.resolve()
+
+function serialized<Value>(write: () => Promise<Value>): Promise<Value> {
+  const next = relayWrites.then(write, write)
+  relayWrites = next.catch(() => undefined)
+  return next
+}
+
+function register(http: PushHttp, input: { readonly endpoint: string; readonly keys: PushKeys }, categories: () => PushCategories) {
+  return serialized(() => http.subscribe({ ...input, categories: categories() }))
+}
+
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
-export async function enablePush(platform: PushPlatform, http: ReturnType<typeof createPushHttp>): Promise<{ status: PushStatus; message?: string }> {
+export async function enablePush(platform: PushPlatform, http: PushHttp, categories: () => PushCategories): Promise<{ status: PushStatus; message?: string }> {
   const support = pushSupport(platform)
   if (support !== "off") return { status: support }
   const permission = await platform.requestPermission()
@@ -102,7 +116,7 @@ export async function enablePush(platform: PushPlatform, http: ReturnType<typeof
       if (!existing) await subscription.unsubscribe()
       return { status: "error", message: "The browser did not provide push keys." }
     }
-    const registered = await http.subscribe(input)
+    const registered = await register(http, input, categories)
     if (!registered.ok) {
       if (!existing) await subscription.unsubscribe()
       return { status: "error", message: registered.message }
@@ -113,11 +127,25 @@ export async function enablePush(platform: PushPlatform, http: ReturnType<typeof
   }
 }
 
-export async function disablePush(platform: PushPlatform, http: ReturnType<typeof createPushHttp>): Promise<{ status: PushStatus; message?: string }> {
+export async function savePushCategories(platform: PushPlatform, http: PushHttp, categories: () => PushCategories): Promise<{ status: PushStatus; message?: string }> {
+  try {
+    const subscription = pushSupport(platform) === "off" ? await (await platform.registration()).pushManager.getSubscription() : null
+    if (!subscription) return { status: "off" }
+    const input = subscriptionInput(subscription)
+    if (!input) return { status: "error", message: "Saved on this device only. The browser did not provide push keys." }
+    const registered = await register(http, input, categories)
+    if (!registered.ok) return { status: "error", message: `Saved on this device only. Closed-app alerts still use the previous choice: ${registered.message}` }
+    return { status: "on" }
+  } catch (cause) {
+    return { status: "error", message: `Saved on this device only. Closed-app alerts still use the previous choice: ${cause instanceof Error ? cause.message : "the browser push state is unavailable"}` }
+  }
+}
+
+export async function disablePush(platform: PushPlatform, http: PushHttp): Promise<{ status: PushStatus; message?: string }> {
   try {
     const subscription = await (await platform.registration()).pushManager.getSubscription()
     if (!subscription) return { status: "off" }
-    const removed = await http.remove(subscription.endpoint)
+    const removed = await serialized(() => http.remove(subscription.endpoint))
     if (!removed.ok) return { status: "error", message: removed.message }
     if (!await subscription.unsubscribe()) return { status: "error", message: "The browser could not unsubscribe." }
     return { status: "off" }

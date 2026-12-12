@@ -27,6 +27,51 @@ afterAll(async () => {
 })
 
 describe("remote responsive state behavior", () => {
+  test("Office settings follow Office availability, not heading-only CSS", async () => {
+    const reports: { readonly width: number; readonly section: boolean; readonly controls: number; readonly text: string }[] = []
+    for (const width of [390, 768, 1440] as const) {
+      const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}`, width, "Settings")
+      try {
+        const state = await page.evaluate<{ readonly section: boolean; readonly controls: number; readonly text: string }>(`(() => { const section = document.querySelector('.settings__section[aria-labelledby="office-settings"]'); return {
+          section: section !== null, controls: [...(section?.querySelectorAll('button') ?? [])].filter(button => button.getClientRects().length && getComputedStyle(button).visibility !== 'hidden').length,
+          text: section?.innerText ?? '' }; })()`)
+        await Bun.write(new URL(`../../../.cache/tmp/phone-settings-${process.env.PHONE_CAPTURE_PHASE ?? "after"}-office-${width}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+        reports.push({ width, ...state })
+      } finally { await page.close() }
+    }
+    expect(reports[0]).toEqual({ width: 390, section: false, controls: 0, text: "" })
+    for (const state of reports.slice(1)) {
+      expect(state.section).toBe(true)
+      expect(state.controls).toBeGreaterThan(0)
+      expect(state.text).toContain("Workspace view")
+    }
+  }, 30_000)
+
+  test("notification headers stay on one line with toggles centered below both channel labels", async () => {
+    for (const width of [390, 1440] as const) {
+      const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}`, width, "Notifications")
+      try {
+        await page.evaluate(`document.querySelector('.notification-table')?.scrollIntoView({ block: 'center' })`)
+        const layout = await page.evaluate<{ readonly names: readonly string[]; readonly categories: readonly string[]; readonly details: readonly string[]; readonly lines: readonly number[]; readonly offsets: readonly number[]; readonly overflow: boolean }>(`(() => {
+          const table = document.querySelector('.notification-table'), heads = [...table.querySelectorAll('thead th')], row = table.querySelector('tbody tr');
+          return { names: heads.map(head => head.textContent.trim()), categories: [...table.querySelectorAll('tbody th > span:first-child')].map(cell => cell.textContent.trim()), details: [...table.querySelectorAll('tbody th .field__hint')].map(cell => cell.textContent.trim()),
+            lines: heads.map(head => { const range = document.createRange(); range.selectNodeContents(head); return range.getClientRects().length }),
+            offsets: [...row.querySelectorAll('td')].map((cell, index) => Math.abs((cell.querySelector('.switch').getBoundingClientRect().left + cell.querySelector('.switch').getBoundingClientRect().right) / 2 - (heads[index + 1].getBoundingClientRect().left + heads[index + 1].getBoundingClientRect().right) / 2)),
+            overflow: document.documentElement.scrollWidth > innerWidth }; })()`)
+        expect(layout.names).toEqual(["Event", "In app", "System"])
+        expect(layout.categories).toEqual(["Work finished", "Needs your attention", "Machine offline"])
+        expect(layout.details).toEqual([
+          "Get notified when a Session and everything it started, including subagents, shells and goals, has finished. Useful for long-running work.",
+          "Get notified when a Session needs your decision, a guardrail blocks an action, or a run fails.",
+          "Get notified when a paired machine stops reporting.",
+        ])
+        expect(layout.lines, JSON.stringify(layout)).toEqual([1, 1, 1])
+        expect(layout.offsets.every((offset) => offset <= 1), JSON.stringify(layout)).toBe(true)
+        expect(layout.overflow).toBe(false)
+      } finally { await page.close() }
+    }
+  }, 20_000)
+
   test("keeps YOLO and goal controls out of Settings at desktop and phone widths", async () => {
     for (const width of [1440, 390] as const) {
       const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}`, width, "Appearance")
@@ -37,7 +82,7 @@ describe("remote responsive state behavior", () => {
     }
   }, 30_000)
 
-  test("offers Desktop alert permission only while undecided and shows the settled browser state", async () => {
+  test("offers System alert permission only while undecided and shows the settled browser state", async () => {
     for (const permission of ["default", "granted", "denied"] as const) {
       const page = await browser!.openPage()
       try {
@@ -47,17 +92,17 @@ describe("remote responsive state behavior", () => {
         } })`)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=autonomy-goal-notification-settings-390`)
         for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('#notification-settings') !== null`); attempt += 1) await Bun.sleep(50)
-        const row = `(() => { const row = [...(document.querySelector('#notification-settings')?.closest('section')?.querySelectorAll('.defs__row') ?? [])].find(item => item.querySelector('.defs__key')?.textContent === 'Desktop alerts');
+        const row = `(() => { const row = [...(document.querySelector('#notification-settings')?.closest('section')?.querySelectorAll('.defs__row') ?? [])].find(item => item.querySelector('.defs__key')?.textContent === 'System alerts');
           return { button: row?.querySelector('button') !== null, status: row?.querySelector('.field__hint')?.textContent?.trim() ?? '' }; })()`
         expect(await page.evaluate<{ readonly button: boolean; readonly status: string }>(row)).toEqual({
           button: permission === "default",
-          status: permission === "granted" ? "Desktop alerts are allowed in this browser." : permission === "denied"
-            ? "Desktop alerts are blocked in this browser's site settings." : "Desktop alerts are not requested yet.",
+          status: permission === "granted" ? "System alerts are allowed in this browser." : permission === "denied"
+            ? "System alerts are blocked in this browser's site settings." : "System alerts are not requested yet.",
         })
         if (permission === "default") {
-          await page.evaluate(`[...(document.querySelector('#notification-settings')?.closest('section')?.querySelectorAll('.defs__row') ?? [])].find(item => item.querySelector('.defs__key')?.textContent === 'Desktop alerts')?.querySelector('button')?.click()`)
+          await page.evaluate(`[...(document.querySelector('#notification-settings')?.closest('section')?.querySelectorAll('.defs__row') ?? [])].find(item => item.querySelector('.defs__key')?.textContent === 'System alerts')?.querySelector('button')?.click()`)
           for (let attempt = 0; attempt < 40 && (await page.evaluate<{ readonly button: boolean; readonly status: string }>(row)).button; attempt += 1) await Bun.sleep(50)
-          expect(await page.evaluate<{ readonly button: boolean; readonly status: string }>(row)).toEqual({ button: false, status: "Desktop alerts are allowed in this browser." })
+          expect(await page.evaluate<{ readonly button: boolean; readonly status: string }>(row)).toEqual({ button: false, status: "System alerts are allowed in this browser." })
         }
       } finally { await page.close() }
     }
@@ -123,6 +168,38 @@ describe("remote responsive state behavior", () => {
     } finally { await page.close() }
   }, 30_000)
 
+  test("returns device-removal focus to the clicked control without a focused click", async () => {
+    const page = await fixture("scenario=devices-enrollment-390&deviceCleanup=two", 390, "Legacy-MacBook")
+    try {
+      for (const label of ["Remove Legacy-MacBook", "Remove all revoked devices"] as const) {
+        await page.evaluate(`(() => {
+          const trigger = document.querySelector('button[aria-label="${label}"]');
+          document.querySelector('.skip-link').focus();
+          const focus = trigger.focus;
+          trigger.focus = () => {};
+          trigger.click();
+          trigger.focus = focus;
+        })()`)
+        expect(await page.evaluate<boolean>(`document.querySelector('dialog[open]')?.getAttribute('aria-label') === ${JSON.stringify(label === "Remove Legacy-MacBook" ? "Remove revoked device" : "Remove all revoked devices")}`)).toBe(true)
+        await page.pressEscape()
+        expect(await page.evaluate<boolean>(`document.activeElement?.getAttribute('aria-label') === ${JSON.stringify(label)}`)).toBe(true)
+      }
+    } finally { await page.close() }
+  }, 15_000)
+
+  test("returns focus to the remote Sessions opener after an unfocused click", async () => {
+    for (const [width, trigger, label] of [[390, ".app-header__menu", "Sessions"]] as const) {
+      const page = await scenario("conversation-workspace", width, "Studio Mac")
+      try {
+        await page.evaluate(`document.querySelector('.skip-link')?.focus(); document.querySelector(${JSON.stringify(trigger)})?.click()`)
+        expect(await page.evaluate<boolean>(`document.querySelector('dialog[aria-label="${label}"][open]') !== null`)).toBe(true)
+        await page.pressEscape()
+        const state = await page.evaluate<{ readonly open: boolean; readonly focused: boolean; readonly active: string }>(`({ open: document.querySelector('dialog[aria-label="${label}"][open]') !== null, focused: document.activeElement === document.querySelector(${JSON.stringify(trigger)}), active: document.activeElement?.outerHTML.slice(0, 120) ?? '' })`)
+        expect(state, `${label}: ${JSON.stringify(state)}`).toMatchObject({ open: false, focused: true })
+      } finally { await page.close() }
+    }
+  }, 15_000)
+
   test("exposes one remote main landmark and the active narrow navigation destination", async () => {
     const page = await scenario("conversation-workspace", 390, "Token expiry refactor")
     try {
@@ -164,16 +241,15 @@ describe("remote responsive state behavior", () => {
     }
   }, 30_000)
 
-  test("matches conversation workspace behavior across desktop, tablet, and mobile while keeping Activity accessible", async () => {
+  test("matches conversation workspace behavior across desktop, tablet, and mobile without an Activity screen or opener", async () => {
     for (const width of [1440, 768, 390] as const) {
       for (const theme of ["dark", "light"] as const) {
         const page = await scenario("conversation-workspace", width, "Studio Mac", theme)
         const state = await page.evaluate<{
           readonly columns: number
           readonly railVisible: boolean
-          readonly persistentActivity: number
-          readonly activityControlVisible: boolean
-          readonly activityNavigationVisible: boolean
+          readonly activityControl: number
+          readonly activityNavigation: number
           readonly bottomNavigationVisible: boolean
         }>(`(() => {
           const visible = (element) => element instanceof HTMLElement && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0 && getComputedStyle(element).display !== 'none';
@@ -181,29 +257,24 @@ describe("remote responsive state behavior", () => {
           return {
             columns: workspace instanceof HTMLElement ? getComputedStyle(workspace).gridTemplateColumns.split(' ').filter(Boolean).length : 0,
             railVisible: visible(document.querySelector('.workspace__rail')),
-            persistentActivity: document.querySelectorAll('.workspace__activity').length,
-            activityControlVisible: visible(document.querySelector('button[aria-label="Open activity"]')),
-            activityNavigationVisible: [...document.querySelectorAll('a[href="/remote/activity"]')].some(visible),
+            activityControl: document.querySelectorAll('button[aria-label="Open activity"]').length,
+            activityNavigation: document.querySelectorAll('a[href="/remote/activity"]').length,
             bottomNavigationVisible: visible(document.querySelector('.bottom-nav')),
           };
         })()`)
         expect(state.columns).toBe(width >= 768 ? 2 : 1)
         expect(state.railVisible).toBe(width >= 768)
-        expect(state.persistentActivity).toBe(0)
-        expect(state.activityControlVisible || state.activityNavigationVisible).toBe(true)
+        expect(state.activityControl).toBe(0)
+        expect(state.activityNavigation).toBe(0)
         expect(state.bottomNavigationVisible).toBe(width < 768)
-
-        await page.evaluate(`document.querySelector('button[aria-label="Open activity"]')?.click()`)
-        expect(await page.evaluate<boolean>(`document.querySelector('dialog[aria-label="Activity"]')?.hasAttribute('open') === true`)).toBe(true)
         await page.close()
       }
     }
   }, 30_000)
 
-  test("does not apply the centered conversation-empty composition to Sessions, Activity, or Settings", async () => {
+  test("does not apply the centered conversation-empty composition to Sessions or Settings", async () => {
     for (const [view, expected] of [
       ["sessions", "No sessions"],
-      ["activity", "Choose a Session to view its reported events."],
       ["settings", "Account"],
     ] as const) {
       const page = await fixture(`view=${view}&sessions=empty`, 768, expected)
@@ -253,6 +324,7 @@ describe("remote responsive state behavior", () => {
       const state = await page.evaluate<{
         readonly width: number
         readonly center: number
+        readonly contentCenter: number
         readonly viewport: number
         readonly rows: number
         readonly columns: number
@@ -269,6 +341,7 @@ describe("remote responsive state behavior", () => {
         return {
           width: layout.width,
           center: layout.left + layout.width / 2,
+          contentCenter: (() => { const scroller = document.querySelector('.workspace__scroll'); return scroller.getBoundingClientRect().left + scroller.clientLeft + scroller.clientWidth / 2 })(),
           tableWidth: table.getBoundingClientRect().width,
           contentWidth: document.querySelector('.sessions-page__content').getBoundingClientRect().width,
           viewport: innerWidth,
@@ -279,7 +352,7 @@ describe("remote responsive state behavior", () => {
         }
       })()`)
       expect(state.width).toBeGreaterThanOrEqual(width - 128)
-      expect(Math.abs(state.center - state.viewport / 2)).toBeLessThanOrEqual(2)
+      expect(Math.abs(state.center - state.contentCenter)).toBeLessThanOrEqual(2)
       expect(state.tableWidth).toBeGreaterThanOrEqual(state.contentWidth - 2)
       expect(state.rows).toBe(1)
       expect(state.columns).toBe(3)
@@ -370,45 +443,6 @@ describe("remote responsive state behavior", () => {
     }
   }, 30_000)
 
-  test("aligns Activity events and pending decisions within the desktop columns", async () => {
-    for (const theme of ["light", "dark"] as const) {
-      const page = await scenario("activity-pending-decisions", 1440, "Pending decisions", theme)
-      const state = await page.evaluate<{
-        readonly eventLeft: number
-        readonly decisionLeft: number
-        readonly decisionRightInset: number
-        readonly events: number
-        readonly decisions: number
-        readonly actions: number
-        readonly overflowing: boolean
-      }>(`(() => {
-        const event = document.querySelector('.activity-page__events .activity-row')
-        const decision = document.querySelector('.activity-page__decisions .request')
-        if (!(event instanceof HTMLElement) || !(decision instanceof HTMLElement)) throw new Error('activity pending decisions Activity cards missing')
-        return {
-          eventLeft: event.getBoundingClientRect().left,
-          decisionLeft: decision.getBoundingClientRect().left,
-          decisionRightInset: innerWidth - decision.getBoundingClientRect().right,
-          events: document.querySelectorAll('.activity-page__events .activity-row').length,
-          decisions: document.querySelectorAll('.activity-page__decisions .request').length,
-          actions: document.querySelectorAll('.activity-page__decisions .request button').length,
-          overflowing: document.documentElement.scrollWidth > innerWidth,
-        }
-      })()`)
-      expect(state.eventLeft).toBeGreaterThanOrEqual(10)
-      expect(state.eventLeft).toBeLessThanOrEqual(15)
-      expect(state.decisionLeft).toBeGreaterThanOrEqual(973)
-      expect(state.decisionLeft).toBeLessThanOrEqual(981)
-      expect(state.decisionRightInset).toBeGreaterThanOrEqual(10)
-      expect(state.decisionRightInset).toBeLessThanOrEqual(15)
-      expect(state.events).toBe(3)
-      expect(state.decisions).toBe(2)
-      expect(state.actions).toBeGreaterThanOrEqual(6)
-      expect(state.overflowing).toBe(false)
-      await page.close()
-    }
-  }, 30_000)
-
   test("aligns conversation decision cards with the transcript in one centered column", async () => {
     const page = await scenario("permission-guardrail-hard-review-form-requests", 1440, "Clarify Disambiguation Query")
     const layout = await page.evaluate<{ readonly transcript: { readonly left: number; readonly right: number }; readonly cards: readonly { readonly left: number; readonly right: number }[]; readonly requestsFollowTranscript: boolean }>(`(() => {
@@ -487,8 +521,8 @@ describe("remote responsive state behavior", () => {
     await mobile.close()
   }, 30_000)
 
-  test("replaces every remote route with one centered OAuth sign-in panel for a signed-out browser", async () => {
-    for (const view of ["chat", "sessions", "activity", "settings"] as const) {
+  test("replaces every remote route with one centered sign-in panel for a signed-out browser", async () => {
+    for (const view of ["chat", "sessions", "settings"] as const) {
       const page = await fixture(`view=${view}&account=signedout`, 390, "Continue with Google")
       for (const width of [320, 390, 768, 1440] as const) {
         await page.setViewport(width, 844)
@@ -515,7 +549,7 @@ describe("remote responsive state behavior", () => {
         })()`)
         expect(state.workspace).toBe(false)
         expect(state.heading).toBe("Sign in to your workspace")
-        expect(state.providers.map((provider) => provider.label)).toEqual(["Continue with Google"])
+        expect(state.providers.map((provider) => provider.label)).toEqual(["Continue with Google", "Sign in"])
         expect(state.providers.every((provider) => provider.height >= 44 && Math.abs(provider.width - state.panelWidth) <= 1)).toBe(true)
         expect(state.centered).toBe(true)
         expect(state.overflowing).toBe(false)
@@ -587,10 +621,6 @@ describe("remote responsive state behavior", () => {
     expect(await offline.evaluate<string>(`document.querySelector('.status-strip')?.innerText ?? ''`)).toContain("Studio Mac is not reachable")
     await offline.close()
 
-    const decisions = await scenario("activity-pending-decisions", 1440, "Authorize branch push for feat/ast-cache")
-    expect(await decisions.evaluate<number>(`document.querySelectorAll('.activity-page__decisions .request').length`)).toBe(2)
-    await decisions.close()
-
     const devices = await scenario("devices-enrollment", 1440, "Enrollment code (shown once)")
     const deviceState = await devices.evaluate<{ readonly account: string; readonly revokedActions: number; readonly selected: boolean }>(`(() => {
       const rows=[...document.querySelectorAll('.device-table .device')];
@@ -643,14 +673,15 @@ describe("remote responsive state behavior", () => {
       expect((await read()).status).toContain("Checking account")
       for (let attempt = 0; attempt < 40 && !(await read()).account.includes("user_fixture"); attempt++) await Bun.sleep(50)
       const settled = await read()
-      expect(settled.status).toContain("Connected")
+      expect(settled.status).toBe("")
+      expect(await page.evaluate<string>(`document.querySelector('.remote-connection-label')?.textContent?.trim() ?? ''`)).toBe("Connected")
       expect(settled.account).toContain("user_fixture")
       expect(settled.screen).toBe(0)
       expect(settled.signIn).toBe(false)
       expect(settled.overflow).toBe(false)
       const samples = await page.evaluate<readonly { readonly status: string; readonly account: string; readonly signIn: boolean }[]>(`window.accountSamples`)
       expect(samples.some((sample) => sample.status.includes("Checking account"))).toBe(true)
-      expect(samples.some((sample) => sample.status.includes("Connected") && sample.account.includes("user_fixture"))).toBe(true)
+      expect(samples.some((sample) => sample.status === "" && sample.account.includes("user_fixture"))).toBe(true)
       expect(samples.every((sample) => !sample.status.includes("Signed out") && !sample.account.includes("not signed in") && !sample.signIn)).toBe(true)
       expect(await page.evaluate<number>(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)).toBe(0)
     } finally {
@@ -773,10 +804,6 @@ describe("remote responsive state behavior", () => {
     await workspace.pressKey(" ", "Space", 32)
     expect(await workspace.evaluate<{ readonly pressed: string | null; readonly label: string | null }>(`(() => { const toggle = document.querySelector('.composer__delivery-toggle'); return { pressed: toggle?.getAttribute('aria-pressed') ?? null, label: toggle?.getAttribute('aria-label') ?? null } })()`)).toEqual({ pressed: "true", label: "Queue mode; switch to Steer" })
 
-    await workspace.evaluate(`document.querySelector('button[aria-label="Open activity"]')?.focus()`)
-    await workspace.pressKey(" ", "Space", 32)
-    expect(await workspace.evaluate<boolean>(`document.querySelector('dialog[aria-label="Activity"]')?.hasAttribute('open') === true`)).toBe(true)
-    await workspace.pressEscape()
     await workspace.close()
 
     const settings = await scenario("autonomy-goal-notification-settings", 390, "Appearance")
@@ -795,7 +822,7 @@ describe("remote responsive state behavior", () => {
   }, 30_000)
 
   test("keeps Settings controls in product order and density", async () => {
-    const mobile = await scenario("autonomy-goal-notification-settings", 390, "Device disconnected")
+    const mobile = await scenario("autonomy-goal-notification-settings", 390, "Machine offline")
     const state = await mobile.evaluate<{ readonly categoriesHidden: boolean; readonly themes: readonly string[]; readonly headingSizes: readonly number[] }>(`(() => ({
       categoriesHidden:[...document.querySelectorAll('#appearance-settings,#notification-settings')].every(heading=>{const section=heading.closest('section');const category=section?.querySelector('.settings__category');return category instanceof HTMLElement&&getComputedStyle(category).display==='none'}),
       themes:[...document.querySelectorAll('.appearance-segments [role="radio"]')].map(button=>button.textContent.trim()).slice(0,3),

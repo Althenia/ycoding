@@ -14,7 +14,7 @@ Work on repositories from your terminal, with durable sessions and explicit cont
 
 YCoding is terminal-first—the TUI is the primary surface. The [remote web client](https://ycoding.althenia.app/remote/) lets the signed-in owner of a connected machine control its existing and future local Sessions from desktop, tablet, or mobile.
 
-The remote workspace starts Sessions with a chosen agent and model in previously opened repositories, reopens existing conversations, streams output, sends prompts with command, file, agent, and skill autocomplete and with pasted, picked, or dropped file attachments, shows the Session's todo list above the composer, and answers permissions, guardrails, questions, and native forms. Form controls preserve typed answers, defaults, conditional fields, and explicit cancellation. The phone machine picker lets you review and confirm a machine change before switching connections. Opt-in push alerts reach a closed browser or installed app when a Session needs your decision or stops running. An optional Office view shows the selected Session and its reported subagent tasks as characters in a pixel office. The Usage page shows each provider's reported quota windows, such as the OpenRouter credit balance and GitHub Copilot AI credits, next to 30 days of spend and this month's spend by provider. A notification center collects Session alerts, and new alerts also appear briefly as toasts.
+The remote workspace starts Sessions with a chosen agent and model in previously opened repositories, reopens existing conversations, streams output, sends prompts with command, file, agent, and skill autocomplete and with pasted, picked, or dropped file attachments, shows the Session's todo list above the composer, and answers permissions, guardrails, questions, and native forms. Form controls preserve typed answers, defaults, conditional fields, and explicit cancellation. The phone machine picker lets you review and confirm a machine change before switching connections. Opt-in push alerts can reach a closed browser or installed app when a Session needs your decision, finishes all its work, or its machine goes offline, following each category's System switch on that device. An optional Office view shows the selected Session and its reported subagent tasks as characters in a pixel office. The Usage page shows each provider's reported quota windows, such as the OpenRouter credit balance and GitHub Copilot AI credits, next to 30 days of spend and this month's spend by provider. The notification center shares unread work and attention notices across signed-in browsers on the same machine, retaining them until read; new live notices also appear briefly as toasts.
 
 The agent, repository, filesystem, shell, tools, and model execution remain in the local `ycoding` process. The remote relay authenticates users and enrolled devices and checks device ownership and Session access; it is not a hosted agent runtime. The [public site](https://ycoding.althenia.app/) contains user documentation and the changelog.
 
@@ -26,7 +26,7 @@ The agent, repository, filesystem, shell, tools, and model execution remain in t
 curl -fsSL https://ycoding.althenia.app/install.sh | sh
 ```
 
-The installer downloads the latest release, verifies its SHA-256 checksum, and installs `ycoding` in `~/.local/bin`. macOS releases from v0.7.1 also install an ad-hoc signed computer helper app; window control requires Accessibility and Screen Recording grants to that installed app, granted again after each update. If you download a release archive with a browser instead, clear the quarantine attribute after extracting it: `xattr -dr com.apple.quarantine <extracted-folder>`. Follow the PATH instructions, then open a new terminal and run:
+The installer downloads the latest release, verifies its SHA-256 checksum, and installs `ycoding` in `~/.local/bin`. Each release attaches `LICENSE` and `NOTICE` as separate files listed in its checksum file; the archives contain only the executable and its companion folders. macOS releases from v0.7.1 also install a computer helper app; window control requires Accessibility and Screen Recording grants to that installed app. Releases signed with the release identity keep the same code requirement, while earlier ad-hoc signed releases have a different one, so macOS may ask for authorization again after an update that changes the signing identity. If you download a release archive with a browser instead, clear the quarantine attribute after extracting it: `xattr -dr com.apple.quarantine <extracted-folder>`. Follow the PATH instructions, then open a new terminal and run:
 
 ```sh
 ycoding
@@ -36,7 +36,7 @@ ycoding
 
 **Windows (x64):** download the ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases/latest), extract `ycoding.exe`, and run it in your terminal.
 
-Update installer-supported binaries with `ycoding update`; replace development builds and Windows binaries manually.
+Update installer-supported binaries with `ycoding update`, which also restarts an idle background server onto the new version; if Sessions have running work, run `ycoding service restart` once they finish. Replace development builds and Windows binaries manually.
 
 Upgrading an existing installation? Back up session data and review the [SQLite upgrade notes](./docs/configuration.md#automatic-sqlite-space-reclamation): the first startup may rebuild the database and require extra disk space.
 
@@ -96,8 +96,8 @@ The web build writes `apps/web/dist` and includes the maintained installer, gene
 
 TUI and web ship together under one version. Write a single nonempty release note at `docs/releases/v<version>.md` (for example, `docs/releases/v0.6.5.md`).
 
-The release workflow (`release.yml`) triggers on `push` to `v<version>` tags. It verifies TUI artifacts and the web application, deploys the web build to Cloudflare after the required checks, then creates one TUI GitHub Release with native archives, checksums, and the shared note. Deployment requires the `CLOUDFLARE_API_TOKEN` GitHub Actions secret; if deployment fails, no GitHub Release is published. Manual workflow runs prepare artifacts without publishing or deploying.
+The release workflow (`release.yml`) triggers on `push` to `v<version>` tags. It verifies TUI artifacts and the web application, deploys the web build to Cloudflare after the required checks, then creates one TUI GitHub Release with native archives, the `LICENSE` and `NOTICE` files, checksums, and the shared note. Deployment requires the `CLOUDFLARE_API_TOKEN` GitHub Actions secret; if deployment fails, no GitHub Release is published. Manual workflow runs prepare artifacts without publishing or deploying.
 
 ## License
 
-MIT. See [LICENSE](./LICENSE).
+YCoding is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only). See [LICENSE](./LICENSE) for the full text and [NOTICE](./NOTICE) for the upstream MIT notice it retains.

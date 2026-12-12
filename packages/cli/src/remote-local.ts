@@ -16,9 +16,11 @@ import {
   type ProviderUsageListOutput,
   type UsageGetOutput,
   type UsageReportOutput,
+  type KeepAwakeStatus,
   type Project,
   type ProjectDirectory,
   type SessionInfo,
+  type SessionCompletionsOutput,
   type SessionMessageInfo,
   type YCodingClient,
 } from "@ycoding-ai/client/promise"
@@ -67,6 +69,8 @@ export type LocalEventStream = {
 }
 
 export type LocalServer = {
+  readonly keepAwakeGet: () => Promise<KeepAwakeStatus>
+  readonly keepAwakeSet: (enabled: boolean) => Promise<KeepAwakeStatus>
   readonly listPage: (input: { limit: number; cursor?: string }) => Promise<{
     readonly data: readonly SessionInfo[]
     readonly next?: string
@@ -78,6 +82,8 @@ export type LocalServer = {
   readonly getSession: (sessionID: string, location: LocalLocation) => Promise<SessionInfo>
   /** Process-wide running status; the caller filters it to the current inventory. */
   readonly activeSessions: () => Promise<unknown>
+  readonly outstandingSessions: (failures?: boolean) => Promise<{ readonly data: readonly string[]; readonly running: readonly string[]; readonly failed: readonly string[] }>
+  readonly completions: (input: { readonly after?: string; readonly limit: number }) => Promise<SessionCompletionsOutput>
   readonly providerUsageList: (refresh?: boolean) => Promise<ProviderUsageListOutput>
   readonly usageSummary: () => Promise<UsageGetOutput>
   readonly usageReport: (input: RemoteUsageReportInput) => Promise<UsageReportOutput>
@@ -91,6 +97,7 @@ export type LocalServer = {
   readonly resourceCatalog: (location: LocalLocation) => Promise<McpResourceCatalog>
   readonly fileFind: (location: LocalLocation, query: string, limit: number) => Promise<readonly FileSystemEntry[]>
   readonly snapshot: (sessionID: string, location: LocalLocation, options?: { readonly limit?: number; readonly before?: string }) => Promise<unknown>
+  readonly pendingList: (sessionID: string, location: LocalLocation) => Promise<unknown>
   readonly attachmentRead: (sessionID: string, location: LocalLocation, digest: string) => Promise<{ readonly mime: string; readonly bytes: number; readonly data: string }>
   readonly messageRead: (sessionID: string, location: LocalLocation, messageID: string, signal?: AbortSignal) => Promise<SessionMessageInfo>
   readonly todoList: (sessionID: string, location: LocalLocation) => Promise<unknown>
@@ -111,7 +118,6 @@ export type LocalServer = {
   readonly guardrailStatus: (sessionID: string, location: LocalLocation) => Promise<unknown>
   readonly guardrailRequestList: (sessionID: string, location: LocalLocation) => Promise<unknown>
   readonly formList: (sessionID: string, location: LocalLocation) => Promise<readonly FormInfo[]>
-  readonly fileChangeList: (sessionID: string, location: LocalLocation) => Promise<unknown>
   /** Reads one shell's info at the bound Location; the caller proves Session ownership from its metadata. */
   readonly shellGet: (shellID: string, location: LocalLocation) => Promise<unknown>
   /** Reads one bounded page of a shell's captured output at the bound Location. */
@@ -126,6 +132,7 @@ export type LocalServer = {
   readonly command: (sessionID: string, location: LocalLocation, input: { readonly id?: string; readonly command: string; readonly arguments?: string; readonly files?: LocalPrompt["files"]; readonly agents?: LocalPrompt["agents"]; readonly delivery?: LocalPrompt["delivery"] }) => Promise<unknown>
   readonly skill: (sessionID: string, location: LocalLocation, input: { readonly id?: string; readonly skill: string; readonly resume?: boolean }) => Promise<void>
   readonly interrupt: (sessionID: string, location: LocalLocation) => Promise<void>
+  readonly compact: (sessionID: string, location: LocalLocation, id: string) => Promise<unknown>
   readonly permissionReply: (
     sessionID: string,
     location: LocalLocation,
@@ -164,11 +171,11 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
   const timeoutMs = options.timeoutMs ?? defaultTimeoutMs
   const maxLogItems = options.maxLogItems ?? defaultMaxLogItems
 
-  const call = async <A>(operation: () => Promise<A>): Promise<A> => {
+  const call = async <A>(operation: () => Promise<A>, deadline = timeoutMs): Promise<A> => {
     try {
       return await operation()
     } catch (cause) {
-      throw classify(cause, timeoutMs)
+      throw classify(cause, deadline)
     }
   }
 
@@ -203,6 +210,9 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     messages: (sessionID, location) =>
       call(() => client.message.list({ sessionID }, request(location, timeoutMs))),
     activeSessions: () => call(() => client.session.active({ signal: AbortSignal.timeout(timeoutMs) })),
+    outstandingSessions: (failures) => call(() => client.session.outstanding(failures ? { failures: true } : undefined,
+      { signal: AbortSignal.timeout(timeoutMs) })),
+    completions: (input) => call(() => client.session.completions(input, { signal: AbortSignal.timeout(timeoutMs) })),
     providerUsageList: (refresh) => call(() => client.providerUsage.list({ ...(refresh === undefined ? {} : { refresh }) }, { signal: AbortSignal.timeout(timeoutMs) })),
     usageSummary: () => call(() => client.usage.get({ signal: AbortSignal.timeout(timeoutMs) })),
     usageReport: (input) => call(() => client.usage.report(input, { signal: AbortSignal.timeout(timeoutMs) })),
@@ -217,6 +227,8 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     fileFind: (location, query, limit) => call(async () => (await client.file.find({ query, limit }, request(location, timeoutMs))).data),
     snapshot: (sessionID, location, options) =>
       call(() => client.session.snapshot({ sessionID, ...options }, request(location, timeoutMs))),
+    pendingList: (sessionID, location) =>
+      call(() => client.session.pending.list({ sessionID }, request(location, timeoutMs))),
     attachmentRead: (sessionID, location, digest) =>
       call(() => client.session.attachment.read({ sessionID, digest }, request(location, timeoutMs))),
     messageRead: (sessionID, location, messageID, signal) =>
@@ -258,8 +270,6 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     guardrailRequestList: (sessionID, location) =>
       call(() => client.guardrail.request.list({ sessionID }, request(location, timeoutMs))),
     formList: (sessionID, location) => call(() => client.form.list({ sessionID }, request(location, timeoutMs))),
-    fileChangeList: (sessionID, location) =>
-      call(() => client.session["file-change"].list({ sessionID }, request(location, timeoutMs))),
     shellGet: (shellID, location) =>
       call(async () => (await client.shell.get({ id: shellID }, request(location, timeoutMs))).data),
     shellOutput: (shellID, location, input) =>
@@ -318,6 +328,11 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
       call(async () => {
         await client.session.interrupt({ sessionID }, request(location, timeoutMs))
       }),
+    compact: (sessionID, location, id) => call(async () => {
+      const result = await client.session.compact({ sessionID, id }, request(location, RemoteLimits.compactionTimeoutMs))
+      if (result.status === "failed") throw new LocalFailure("server", `Compaction failed: ${result.failure ?? "unknown failure"}`)
+      return result
+    }, RemoteLimits.compactionTimeoutMs),
     permissionReply: (sessionID, location, requestID, reply, message) =>
       call(async () => {
         await client.permission.reply(
@@ -342,13 +357,17 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
       call(async () => {
         await client.form.cancel({ sessionID, formID }, request(location, timeoutMs))
       }),
-    autonomySet: (sessionID, location, payload) =>
-      call(() =>
+    keepAwakeGet: () => call(() => client.keepAwake.get({ signal: AbortSignal.timeout(timeoutMs) })),
+    keepAwakeSet: (enabled) => call(() => client.keepAwake.set({ enabled }, { signal: AbortSignal.timeout(timeoutMs) })),
+    autonomySet: (sessionID, location, payload) => {
+      const deadline = "goal" in payload && typeof payload.goal === "string" ? RemoteLimits.goalSetTimeoutMs : timeoutMs
+      return call(() =>
         client.session.autonomy.set(
           { sessionID, payload } as Parameters<YCodingClient["session"]["autonomy"]["set"]>[0],
-          request(location, timeoutMs),
+          request(location, deadline),
         ),
-      ),
+      deadline)
+    },
     events: async (stream) => {
       const controller = new AbortController()
       let stopped = false

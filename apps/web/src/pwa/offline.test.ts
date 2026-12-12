@@ -12,8 +12,8 @@ import {
 const origin = "https://ycoding.althenia.app"
 
 describe("precache list", () => {
-  test("replaces the cached shell when publishing the redesigned offline page", () => {
-    expect(CACHE_NAME).toBe("ycoding-web-shell-v2")
+  test("refreshes cached manifest and app icons for installation", () => {
+    expect(CACHE_NAME).toBe("ycoding-web-shell-v3")
   })
   test("contains only same-origin static shell paths", () => {
     expect(PRECACHE_URLS.length).toBeGreaterThan(0)
@@ -29,6 +29,7 @@ describe("precache list", () => {
     expect(PRECACHE_URLS).toContain("/")
     expect(PRECACHE_URLS).toContain(OFFLINE_FALLBACK_URL)
     expect(PRECACHE_URLS).toContain("/manifest.webmanifest")
+    expect(PRECACHE_URLS).toContain("/icons/icon-192.png")
   })
 })
 
@@ -151,7 +152,8 @@ describe("service worker source", () => {
     const changeHandler = source.split('scope.addEventListener("pushsubscriptionchange"')[1]?.split("function isRecord")[0] ?? ""
     expect(changeHandler).toContain('fetch("/api/push/key", { credentials: "same-origin" })')
     expect(changeHandler).toContain('fetch("/api/push/subscriptions", { method: "POST", credentials: "same-origin"')
-    expect(changeHandler).toContain('fetch("/api/push/subscriptions", { method: "DELETE", credentials: "same-origin"')
+    expect(changeHandler).toContain("replaces }")
+    expect(changeHandler).not.toContain('method: "DELETE"')
     expect(source.replace(changeHandler, "")).not.toContain("/api")
     expect(source).not.toContain("/auth")
     expect(source).not.toContain("/ws/")

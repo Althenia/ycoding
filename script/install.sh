@@ -249,38 +249,39 @@ if [ "$operating_system" = darwin ]; then
 fi
 
 tar -tzf "$temporary/$asset" >"$temporary/entries" || fail "Failed to inspect $asset"
-entries=$(LC_ALL=C sort "$temporary/entries")
-expected_entries=ycoding
+tar -tvzf "$temporary/$asset" >"$temporary/details" || fail "Failed to inspect archive entry types"
+[ "$(wc -l <"$temporary/entries")" -eq "$(wc -l <"$temporary/details")" ] || fail "Release archive has invalid entry names"
+LC_ALL=C awk '
+  { name = $0; sub(/\/$/, "", name) }
+  name == "" || name ~ /^\// || name ~ /\/$/ || name ~ /\\/ || name ~ /[[:cntrl:]]/ || name ~ /(^|\/)\.\.?(\/|$)/ { bad = 1 }
+  seen[name]++ { bad = 1 }
+  END { exit bad || NR > 1024 }
+' "$temporary/entries" || fail "Release archive has unsafe or duplicate entry names, or too many entries"
+required_files=ycoding
 if [ "$operating_system" = "darwin" ]; then
-  bare_helper=
-  if [ "$helper_required" = true ]; then bare_helper=$legacy_helper; fi
-  expected_entries=$(printf '%s\n' ycoding ${bare_helper:+"$bare_helper"} | LC_ALL=C sort)
+  if [ "$helper_required" = true ]; then required_files=$(printf '%s\n' "$required_files" "$legacy_helper"); fi
   if [ "$app_required" = true ]; then
-    expected_entries=$(printf '%s\n' ycoding ${bare_helper:+"$bare_helper"} \
-      "$app_name/" \
-      "$app_name/Contents/" \
+    required_files=$(printf '%s\n' "$required_files" \
       "$app_name/Contents/Info.plist" \
-      "$app_name/Contents/MacOS/" \
       "$app_name/Contents/MacOS/$app_executable" \
-      "$app_name/Contents/Resources/" \
       "$app_name/Contents/Resources/YCoding.icns" \
-      "$app_name/Contents/_CodeSignature/" \
-      "$app_name/Contents/_CodeSignature/CodeResources" | LC_ALL=C sort)
+      "$app_name/Contents/_CodeSignature/CodeResources")
   fi
 fi
 if [ "$extension_required" = true ]; then
-  expected_entries=$({
-    printf '%s\n' "$expected_entries" "$extension_name/" "$extension_name/icons/"
+  required_files=$({
+    printf '%s\n' "$required_files"
     for file in $extension_files; do printf '%s\n' "$extension_name/$file"; done
-  } | LC_ALL=C sort)
+  })
 fi
-[ "$entries" = "$expected_entries" ] || fail "Release archive has invalid direct entries"
+printf '%s\n' "$required_files" >"$temporary/required"
+missing=$(while IFS= read -r file; do grep -Fx -- "$file" "$temporary/entries" >/dev/null || printf '%s ' "$file"; done <"$temporary/required")
+[ -z "$missing" ] || fail "Release archive is missing required entries: $missing"
 # Check types and advertised uncompressed sizes before writing extracted files.
-tar -tvzf "$temporary/$asset" >"$temporary/details" || fail "Failed to inspect archive entry types"
 awk '
   substr($1, 1, 1) == "d" { next }
   { size = $3 ~ /^[0-9]+$/ ? $3 : $5 }
-  substr($1, 1, 1) != "-" || size !~ /^[0-9]+$/ || size < 1 || size > 536870912 { exit 1 }
+  substr($1, 1, 1) != "-" || size !~ /^[0-9]+$/ || size > 536870912 { exit 1 }
   { total += size; if (total > 536870912) exit 1 }
 ' "$temporary/details" || fail "Release archive has invalid entry types or sizes"
 awk '{ print substr($1, 1, 1) }' "$temporary/details" >"$temporary/types" || fail "Failed to inspect archive entry types"
@@ -291,7 +292,7 @@ paste "$temporary/entries" "$temporary/types" | while IFS="$(printf '\t')" read 
   esac
 done || fail "Release archive has invalid entry types"
 mkdir "$temporary/extract"
-tar -xzf "$temporary/$asset" -C "$temporary/extract" || fail "Failed to extract $asset"
+tar -xzf "$temporary/$asset" -C "$temporary/extract" -T "$temporary/required" || fail "Failed to extract $asset"
 [ -f "$temporary/extract/ycoding" ] && [ ! -L "$temporary/extract/ycoding" ] && [ -s "$temporary/extract/ycoding" ] ||
   fail "Release archive did not contain a regular ycoding executable"
 if [ "$operating_system" = "darwin" ] && [ "$helper_required" = true ]; then

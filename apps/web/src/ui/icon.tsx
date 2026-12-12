@@ -15,10 +15,10 @@ export type IconName =
   | "search"
   | "copy"
   | "check"
+  | "check-all"
   | "chevron-right"
   | "chevron-down"
   | "chat"
-  | "activity"
   | "sessions"
   | "settings"
   | "send"
@@ -28,12 +28,15 @@ export type IconName =
   | "external"
   | "file"
   | "user"
+  | "team"
   | "key"
   | "plus"
   | "minus"
   | "maximize"
   | "crosshair"
   | "arrow-left"
+  | "arrow-right"
+  | "office"
   | "arrow-up"
   | "folder"
   | "sparkles"
@@ -64,10 +67,10 @@ const paths: Record<IconName, readonly string[]> = {
   search: ["M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "M16.5 16.5L21 21"],
   copy: ["M9 9h11v11H9z", "M5 15V4h11"],
   check: ["M5 12.5l4.5 4.5L19 7"],
+  "check-all": ["M2 12.5l4.5 4.5L15 8", "M11 16.5l1 1L22 8"],
   "chevron-right": ["M9 6l6 6-6 6"],
   "chevron-down": ["M6 9l6 6 6-6"],
   chat: ["M4 5h16v11H9l-5 4z"],
-  activity: ["M3 13h4l2.5-7 4 14L16 13h5"],
   sessions: ["M4 6h16", "M4 11h16", "M4 16h10"],
   settings: ["M4 7h10", "M18 7h2", "M4 12h4", "M12 12h8", "M4 17h12", "M20 17h0.5", "M16 5v4", "M10 10v4", "M18 15v4"],
   send: ["M4 12l16-8-6 16-3-7z"],
@@ -76,6 +79,7 @@ const paths: Record<IconName, readonly string[]> = {
   refresh: ["M20 12a8 8 0 1 1-2.5-5.8", "M20 4v4h-4"],
   external: ["M14 4h6v6", "M20 4l-8 8", "M18 14v6H4V6h6"],
   file: ["M6 3h8l4 4v14H6z", "M14 3v4h4"],
+  team: ["M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M3 19c0-3 2.7-5 6-5s6 2 6 5", "M16 6.2a2.8 2.8 0 0 1 0 5.2", "M17.5 14.3c2 .5 3.5 2 3.5 4.7"],
   user: ["M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M4 21c0-4 3.6-6 8-6s8 2 8 6"],
   key: ["M15 5a5 5 0 1 1-4.6 7L9 13.5H6.5L5 15v2H3v-2l7.4-7.4A5 5 0 0 1 15 5z", "M16.5 8h.01"],
   plus: ["M12 5v14", "M5 12h14"],
@@ -83,6 +87,8 @@ const paths: Record<IconName, readonly string[]> = {
   maximize: ["M4 9V4h5", "M20 9V4h-5", "M4 15v5h5", "M20 15v5h-5"],
   crosshair: ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M12 3v4", "M12 17v4", "M3 12h4", "M17 12h4"],
   "arrow-left": ["M19 12H5", "M11 6l-6 6 6 6"],
+  "arrow-right": ["M5 12h14", "M13 6l6 6-6 6"],
+  office: ["M5 20V5l7-2 7 2v15", "M3 20h18", "M9 8h2", "M13 8h2", "M9 12h2", "M13 12h2", "M10 20v-4h4v4"],
   "arrow-up": ["M12 19V5", "M6 11l6-6 6 6"],
   folder: ["M3 6h6l2 2h10v11H3z"],
   sparkles: ["M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8z", "M18.5 14.5l.8 1.7 1.7.8-1.7.8-.8 1.7-.8-1.7-1.7-.8 1.7-.8z"],

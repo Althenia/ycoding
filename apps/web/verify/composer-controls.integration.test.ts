@@ -99,24 +99,65 @@ test("selected Session speed and context share one stable composer row and acces
   }
 }, 60_000)
 
-test("in-flight prompts do not mount a transient composer row; unresolved outcomes remain actionable", async () => {
-  const page = await browser!.openPage()
-  try {
-    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
-    await wait(page, `document.querySelector('.mini-composer__mount .composer__row') !== null`)
-    await page.evaluate(`window.composerSetMutation('sending')`)
-    expect(await page.evaluate<number>(`document.querySelectorAll('.mini-composer__mount .mutation').length`)).toBe(0)
-    for (const status of ["failed", "unknown"]) {
-      await page.evaluate(`window.composerSetMutation(${JSON.stringify(status)})`)
-      expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .mutation')?.className`)).toContain(`mutation--${status}`)
-      expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .mutation__detail')?.textContent`)).toBe(status === "failed" ? "Failed" : "Outcome unknown")
-      expect(await page.evaluate<string[]>(`[...document.querySelectorAll('.mini-composer__mount .mutation button')].map(button => button.textContent.trim())`)).toEqual(["Send again", "Dismiss"])
-      await page.evaluate(`document.querySelector('.mini-composer__mount .mutation button')?.click()`)
-      expect(await page.evaluate<string>(`window.composerRequests().at(-1)?.operation`)).toBe("retry")
-    }
-    await page.evaluate(`document.querySelector('.mini-composer__mount .mutation button:last-child')?.click()`)
-    expect(await page.evaluate<number>(`document.querySelectorAll('.mini-composer__mount .mutation').length`)).toBe(0)
-  } finally { await page.close() }
+test("pending prompts, mutation toasts, and the active goal remain accessible on phone and desktop", async () => {
+  for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width!, height!)
+      if (width === 390) await page.setCoarsePointer(true)
+      await page.setReducedMotion(true)
+      await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
+      await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetPending('steer'); window.composerSetGoalStatus('active')`)
+      await wait(page, `document.querySelector('.transcript-message__receipt')?.textContent?.includes('Processing') === true`)
+      expect(await page.evaluate<string>(`document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label')`)).toBe("Processing prompt")
+      expect(await page.evaluate<string>(`document.querySelector('.session-status__active-goal')?.textContent?.trim()`)).toBe("Goal active · Finish task")
+      await page.evaluate(`window.composerSetGoalStatus(null); window.composerSetGoalPending(true)`)
+      expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .session-status__announce[role="status"]')?.textContent?.trim()`)).toBe("Setting goal…")
+      expect(await page.evaluate<boolean>(`document.querySelector('.session-status__goal-setting .transcript-dot-trail') !== null && document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-busy') === 'true'`)).toBe(true)
+      await page.evaluate(`window.composerSetGoalPending(false)`)
+      expect(await page.evaluate<boolean>(`document.querySelector('.session-status__goal-setting') === null`)).toBe(true)
+      expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .session-status__announce[role="status"]')?.textContent ?? 'missing'`)).toBe("")
+      await page.evaluate(`window.composerSetPending('queue'); window.composerSetMutation('sending')`)
+      expect(await page.evaluate<string>(`document.querySelector('.transcript-message__receipt')?.textContent?.trim()`)).toContain("Queued")
+      expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast').length`)).toBe(0)
+      await page.evaluate(`window.composerSetMutation('sent')`)
+      await wait(page, `document.querySelector('.transcript-message__send-error') === null`)
+      expect(await page.evaluate<number>(`document.querySelectorAll('.mutation-toast').length`)).toBe(0)
+      for (const status of ["failed", "unknown"] as const) {
+        await page.evaluate(`window.composerSetMutation(${JSON.stringify(status)})`)
+        await wait(page, `document.querySelector('.mutation-toast')?.classList.contains('mutation-toast--${status}') === true`)
+        expect(await page.evaluate<string>(`document.querySelector('.mutation-toast')?.getAttribute('role')`)).toBe("alert")
+        expect(await page.evaluate<string>(`getComputedStyle(document.querySelector('.mutation-toast')).animationDuration`)).toBe("0s")
+        expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+        await page.evaluate(`document.querySelector('.transcript-message__send-error button')?.click()`)
+        expect(await page.evaluate<string>(`window.composerRequests().at(-1)?.operation`)).toBe("retry")
+        await page.evaluate(`document.querySelector('.mutation-toast button')?.click()`)
+        await wait(page, `document.querySelector('.mutation-toast') === null`)
+      }
+    } finally { await page.close() }
+  }
+}, 30_000)
+
+test("retry status yields to progress and terminal state at phone and desktop widths", async () => {
+  for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width!, height!)
+      await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
+      await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetRetryPhase('countdown')`)
+      expect(await page.evaluate<string>(`document.querySelector('.session-status__label')?.textContent?.trim()`)).toMatch(/1 failed · retry 2 · in [1-5]s/)
+      await page.evaluate(`window.composerSetRetryPhase('retrying')`)
+      await wait(page, `document.querySelector('.session-status__label')?.textContent?.trim() === 'retrying · attempt 2'`)
+      expect(await page.evaluate<string>(`document.querySelector('.session-status__label')?.textContent?.trim()`)).toBe("retrying · attempt 2")
+      for (const [phase, expected] of [["progress", "Running"], ["next", "Running"], ["idle", ""], ["failed", "provider error"]] as const) {
+        await page.evaluate(`window.composerSetRetryPhase(${JSON.stringify(phase)})`)
+        await wait(page, phase === "idle" ? `document.querySelector('.session-status__slot')?.classList.contains('session-status__slot--empty') === true`
+          : `document.querySelector('.session-status__label')?.textContent?.includes(${JSON.stringify(expected)}) === true`)
+        expect(await page.evaluate<string>(`document.querySelector('.session-status__label')?.textContent?.trim() ?? ''`)).toContain(expected)
+        expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+      }
+    } finally { await page.close() }
+  }
 }, 30_000)
 
 test("phone tool-running status text stays inside its pill and footer", async () => {
@@ -211,6 +252,7 @@ test("status stays inside a fixed-height composer and pending picks survive unre
     await wait(page, `document.querySelector('[role="slider"]') !== null`)
     await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
     await page.pressKey("Home", "Home", 36)
+    await page.pressKey("ArrowRight", "ArrowRight", 39)
     await page.evaluate(`document.querySelector('button[aria-label="Close model picker"]')?.click()`)
     const idle = await page.evaluate<number>(`document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().height`)
     expect(idle).toBeLessThanOrEqual(160)
@@ -225,8 +267,8 @@ test("status stays inside a fixed-height composer and pending picks survive unre
     }
     await page.evaluate(`window.composerSetStatus('goal')`)
     await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger')?.click()`)
-    expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .session-status__goal-popover')?.textContent`)).toContain("Finish task")
-    await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-popover button')?.click()`)
+    expect(await page.evaluate<string>(`document.querySelector('.session-status__goal-popover')?.textContent`)).toContain("Finish task")
+    await page.evaluate(`document.querySelector('.session-status__goal-popover button')?.click()`)
     expect(await page.evaluate<string>(`window.composerRequests().at(-1)?.operation`)).toBe("session.goal.stop")
   } finally { await page.close() }
 }, 30_000)
@@ -282,18 +324,24 @@ test("Goal is visibly off after completion and other terminal states while its c
       await wait(page, `document.querySelector('.mini-composer__mount .session-status__goal-trigger') !== null`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetGoalStatus('active')`)
       await Bun.sleep(600)
-      const measure = () => page.evaluate<{ name: string | null; color: string; background: string; yoloBackground: string; width: number; height: number; left: number }>(`(() => { const button=document.querySelector('.mini-composer__mount .session-status__goal-trigger'), yolo=document.querySelector('.mini-composer__mount .session-status__yolo-trigger'), style=getComputedStyle(button), rect=button.getBoundingClientRect(); return { name:button.getAttribute('aria-label'), color:style.color, background:style.backgroundColor, yoloBackground:getComputedStyle(yolo).backgroundColor, width:rect.width, height:rect.height, left:rect.left } })()`)
+      const settle = () => page.evaluate(`Promise.all(document.querySelector('.mini-composer__mount .session-status__goal-trigger').getAnimations().map(animation => animation.finished.catch(() => {})))`)
+      const measure = async () => { await settle(); return page.evaluate<{ name: string | null; color: string; background: string; yoloBackground: string; count: boolean; asymmetry: number; height: number; left: number }>(`(() => { const button=document.querySelector('.mini-composer__mount .session-status__goal-trigger'), yolo=document.querySelector('.mini-composer__mount .session-status__yolo-trigger'), style=getComputedStyle(button), rect=button.getBoundingClientRect(), walker=document.createTreeWalker(button, NodeFilter.SHOW_TEXT), glyphs=[]; for (let node=walker.nextNode(); node; node=walker.nextNode()) { if (!node.textContent.trim() || getComputedStyle(node.parentElement).visibility === 'hidden') continue; const range=document.createRange(); range.selectNodeContents(node); glyphs.push(range.getBoundingClientRect()) } const left=Math.min(...glyphs.map(box => box.left)), right=Math.max(...glyphs.map(box => box.right)); return { name:button.getAttribute('aria-label'), color:style.color, background:style.backgroundColor, yoloBackground:getComputedStyle(yolo).backgroundColor, count:button.querySelector('.session-status__goal-count') !== null, asymmetry:Math.abs((left - rect.left) - (rect.right - right)), height:rect.height, left:rect.left } })()`) }
       const active = await measure()
       expect(active.name).toBe("Goal active")
+      expect(await page.evaluate<string>(`document.querySelector('.session-status__active-goal')?.textContent?.trim()`)).toBe("Goal active · Finish task")
+      expect(active.count).toBe(true)
+      expect(active.asymmetry).toBeLessThanOrEqual(1)
       expect(active.background).toBe(active.yoloBackground)
       await Bun.write(new URL(`../../../.cache/tmp/composer-goal-active-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
       for (const status of ["completed", "stopped", "exhausted", null] as const) {
         await page.evaluate(`window.composerSetGoalStatus(${JSON.stringify(status)})`)
         const off = await measure()
         expect(off.name).toBe("Goal off")
+        expect(await page.evaluate<boolean>(`document.querySelector('.session-status__active-goal') === null`)).toBe(true)
         expect(off.background).not.toBe(off.yoloBackground)
         expect(off.color).not.toBe(active.color)
-        expect(Math.abs(off.width - active.width)).toBeLessThanOrEqual(1)
+        expect(off.count).toBe(false)
+        expect(off.asymmetry).toBeLessThanOrEqual(1)
         expect(Math.abs(off.height - active.height)).toBeLessThanOrEqual(1)
         expect(Math.abs(off.left - active.left)).toBeLessThanOrEqual(1)
         if (status !== "completed") continue
@@ -390,19 +438,19 @@ test("full skill list scrolls to the last skill without unrelated updates snappi
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.mini-composer__mount textarea') !== null`)
     await type(page, ".mini-composer__mount textarea", "$")
-    await wait(page, `document.querySelectorAll('.mini-composer__mount .mini-composer__autocomplete button').length === 65`)
-    await page.evaluate(`(() => { const list = document.querySelector('.mini-composer__mount .mini-composer__autocomplete'); list.scrollTop = list.scrollHeight; })()`)
-    const before = await page.evaluate<number>(`document.querySelector('.mini-composer__mount .mini-composer__autocomplete').scrollTop`)
+    await wait(page, `document.querySelectorAll('.mini-composer__mount [role="option"]').length === 66`)
+    await page.evaluate(`(() => { const list = document.querySelector('.mini-composer__mount [role="listbox"][aria-label="Suggestions"]'); list.scrollTop = list.scrollHeight; })()`)
+    const before = await page.evaluate<number>(`document.querySelector('.mini-composer__mount [role="listbox"][aria-label="Suggestions"]').scrollTop`)
     expect(before).toBeGreaterThan(0)
     await page.evaluate(`window.composerSetStatus('running')`)
-    expect(await page.evaluate<number>(`document.querySelector('.mini-composer__mount .mini-composer__autocomplete').scrollTop`)).toBe(before)
-    expect(await page.evaluate<boolean>(`(() => { const list = document.querySelector('.mini-composer__mount .mini-composer__autocomplete'); const last = [...list.querySelectorAll('button')].at(-1); return last?.textContent?.includes('skill-62') && last.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom })()`)).toBe(true)
-    await page.evaluate(`document.querySelector('.mini-composer__mount .mini-composer__autocomplete button:last-of-type')?.click()`)
+    expect(await page.evaluate<number>(`document.querySelector('.mini-composer__mount [role="listbox"][aria-label="Suggestions"]').scrollTop`)).toBe(before)
+    expect(await page.evaluate<boolean>(`(() => { const list = document.querySelector('.mini-composer__mount [role="listbox"][aria-label="Suggestions"]'); const last = [...list.querySelectorAll('[role="option"]')].at(-1); return last?.textContent?.includes('skill-62') && last.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom })()`)).toBe(true)
+    await page.evaluate(`document.querySelector('.mini-composer__mount [role="option"]:last-of-type')?.click()`)
     expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount textarea')?.value`)).toBe("$skill-62 ")
   } finally { await page.close() }
 }, 30_000)
 
-test("model effort supports keyboard and pointer changes and reset to the catalog default", async () => {
+test("model effort supports keyboard and pointer choices and explicit reset to Base", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
@@ -411,11 +459,11 @@ test("model effort supports keyboard and pointer changes and reset to the catalo
     await wait(page, `document.querySelector('[role="slider"]') !== null`)
     await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
     await page.pressKey("Home", "Home", 36)
-    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("low")
+    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Base")
     await page.evaluate(`(() => { const slider = document.querySelector('[role="slider"]'); const rect = slider.getBoundingClientRect(); slider.setPointerCapture=()=>{}; slider.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientX: rect.right - 1, clientY: rect.top + 4 })); slider.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientX: rect.right - 1, clientY: rect.top + 4 })); })()`)
     expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("high")
     await page.evaluate(`document.querySelector('button[aria-label="Reset reasoning effort"]')?.click()`)
-    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("high")
+    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Base")
   } finally { await page.close() }
 }, 30_000)
 
@@ -448,10 +496,11 @@ test("lightning toggles paired fast models, preserves available effort, and keep
     expect(await page.evaluate<boolean>(`[...document.querySelectorAll('.model-control__model')].some(item => item.textContent.includes('gpt-6-sol-fast') || item.textContent.includes('claude-opus-5-5-fast'))`)).toBe(false)
     await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.includes('Claude Opus 5.5'))?.click()`)
     expect(await page.evaluate<string>(`document.querySelector('button[aria-label="Fast model"]')?.getAttribute('aria-pressed')`)).toBe("true")
-    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("high")
+    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Base")
     await type(page, ".mini-composer__mount textarea", "Use Claude fast")
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Send prompt"]')?.click()`)
-    expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)?.input`)).toMatchObject({ model: { providerID: "anthropic", id: "claude-opus-5-5-fast", variant: "high" } })
+    expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)?.input`)).toMatchObject({ model: { providerID: "anthropic", id: "claude-opus-5-5-fast" } })
+    expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)?.input.model.variant`)).toBeUndefined()
     await page.evaluate(`document.querySelector('.model-control__switch')?.click()`)
     await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.includes('GPT-6 Lite'))?.click()`)
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Model"]')?.click()`)
@@ -506,6 +555,7 @@ test("every effort level has a distinct gradient and AA hero text in both themes
       await wait(page, `document.querySelector('[role="slider"]') !== null`)
       await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
       await page.pressKey("Home", "Home", 36)
+      await page.pressKey("ArrowRight", "ArrowRight", 39)
       const views: { level: string; gradient: string; color: string; background: string }[] = []
       for (const [index] of variants.entries()) {
         if (index) await page.pressKey("ArrowRight", "ArrowRight", 39)
@@ -533,7 +583,7 @@ test("effort thumb follows drag before snapping, keeps keyboard semantics and su
     expect(dragging.position).toBeLessThan(.8)
     expect(dragging.fill).toBeGreaterThan(.65)
     expect(dragging.fill).toBeLessThan(.8)
-    expect(dragging.committed).toBe("low")
+    expect(dragging.committed).toBe("Base")
     await page.evaluate(`(() => { const slider=document.querySelector('[role="slider"]'), r=slider.getBoundingClientRect(); slider.dispatchEvent(new PointerEvent('pointerup', { bubbles:true, pointerId:7, clientX:r.left+r.width*.72, clientY:r.top+15 })); })()`)
     expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("medium")
     await Bun.sleep(300)
@@ -712,27 +762,27 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
         const input = ".mini-composer__mount textarea"
         for (const [trigger, choice, expected] of [["/pla", "/plan", "/plan "], ["@rev", "@reviewer", "@reviewer "], ["$aud", "$audit", "$audit "], ["#rev", "Reviewer", "@reviewer "]] as const) {
           await type(page, input, trigger)
-          await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__autocomplete button')?.textContent?.includes(${JSON.stringify(choice)}) === true`)
+          await wait(page, `document.querySelector('.mini-composer__mount [role="option"]')?.textContent?.includes(${JSON.stringify(choice)}) === true`)
           if (trigger === "/pla" || trigger === "$aud") await page.pressKey("Enter", "Enter", 13)
-          else await page.evaluate(`document.querySelector('.mini-composer__mount .mini-composer__autocomplete button')?.click()`)
+          else await page.evaluate(`document.querySelector('.mini-composer__mount [role="option"]')?.click()`)
           expect(await page.evaluate<string>(`document.querySelector(${JSON.stringify(input)})?.value`)).toBe(expected)
         }
         await type(page, input, "@apps/web")
-        await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__autocomplete')?.textContent?.includes('composer.tsx') === true`)
-        await page.evaluate(`document.querySelector('.mini-composer__mount .mini-composer__autocomplete button')?.click()`)
+        await wait(page, `document.querySelector('.mini-composer__mount [role="listbox"][aria-label="Suggestions"]')?.textContent?.includes('composer.tsx') === true`)
+        await page.evaluate(`document.querySelector('.mini-composer__mount [role="option"]')?.click()`)
         expect(await page.evaluate<string>(`document.querySelector(${JSON.stringify(input)})?.value`)).toContain("composer.tsx")
         await type(page, input, "@")
-        await wait(page, `document.querySelectorAll('.mini-composer__mount .mini-composer__autocomplete button small').length >= 2`)
-        const suggestionLayout = await page.evaluate<{ starts: number[]; lines: number[] }>(`(() => { const items = [...document.querySelectorAll('.mini-composer__mount .mini-composer__autocomplete button small')].filter(item => item.textContent.trim()); return { starts: items.map(item => item.getBoundingClientRect().left), lines: items.map(item => Math.round(item.getBoundingClientRect().height / parseFloat(getComputedStyle(item).lineHeight))) } })()`)
+        await wait(page, `document.querySelectorAll('.mini-composer__mount [role="option"] small').length >= 2`)
+        const suggestionLayout = await page.evaluate<{ starts: number[]; lines: number[] }>(`(() => { const items = [...document.querySelectorAll('.mini-composer__mount [role="option"] small')].filter(item => item.textContent.trim()); return { starts: items.map(item => item.getBoundingClientRect().left), lines: items.map(item => Math.round(item.getBoundingClientRect().height / parseFloat(getComputedStyle(item).lineHeight))) } })()`)
         expect(new Set(suggestionLayout.starts).size).toBe(1)
         expect(suggestionLayout.lines.every((lines) => lines === 1)).toBe(true)
         if (width === 390 && theme === "light") {
           await type(page, input, "@slow")
           await Bun.sleep(250)
           await type(page, input, "@apps")
-          await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__autocomplete')?.textContent?.includes('composer.tsx') === true`)
+          await wait(page, `document.querySelector('.mini-composer__mount [role="listbox"][aria-label="Suggestions"]')?.textContent?.includes('composer.tsx') === true`)
           await Bun.sleep(420)
-          expect(await page.evaluate<boolean>(`document.querySelector('.mini-composer__mount .mini-composer__autocomplete')?.textContent?.includes('slow.txt') ?? false`)).toBe(false)
+          expect(await page.evaluate<boolean>(`document.querySelector('.mini-composer__mount [role="listbox"][aria-label="Suggestions"]')?.textContent?.includes('slow.txt') ?? false`)).toBe(false)
         }
         if (width! < 480) {
           await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.click()`)
@@ -779,8 +829,8 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
         await wait(page, `document.querySelector('.mini-picker__surface [role="option"]') !== null`)
         await page.evaluate(`[...document.querySelectorAll('.mini-picker__surface [role="option"]')].find(item => item.textContent.includes('Other repository'))?.click()`)
         await type(page, ".new-session-composer textarea", "Use @apps/web")
-        await wait(page, `document.querySelector('.new-session-composer .mini-composer__autocomplete')?.textContent?.includes('composer.tsx') === true`)
-        await page.evaluate(`document.querySelector('.new-session-composer .mini-composer__autocomplete button')?.click()`)
+        await wait(page, `document.querySelector('.new-session-composer [role="listbox"][aria-label="Suggestions"]')?.textContent?.includes('composer.tsx') === true`)
+        await page.evaluate(`document.querySelector('.new-session-composer [role="option"]')?.click()`)
         await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Create session"]')?.click()`)
         await wait(page, `document.querySelector('output')?.textContent?.includes('ses_created') === true`)
         expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)?.input`)).toMatchObject({ workspaceID: "work_two", model: { providerID: "anthropic", id: "claude-opus-5-5", variant: "max" }, prompt: { text: "Use @apps/web/src/remote/ui/composer.tsx", files: [{ uri: "file:///workspace/ycoding/apps/web/src/remote/ui/composer.tsx", mention: { start: 4, text: "@apps/web/src/remote/ui/composer.tsx" } }] } })
@@ -794,9 +844,280 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
   }
 }, 180_000)
 
+test("selected slash, dollar, at and hash suggestions dispatch their TUI-equivalent operations", async () => {
+  const page = await browser!.openPage()
+  const input = ".mini-composer__mount textarea"
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
+    await wait(page, `document.querySelector(${JSON.stringify(input)}) !== null`)
+    const select = async (text: string, label: string) => {
+      await type(page, input, text)
+      await wait(page, `[...document.querySelectorAll('.mini-composer__mount [role="option"]')].some(item => item.textContent.includes(${JSON.stringify(label)}))`)
+      await page.evaluate(`[...document.querySelectorAll('.mini-composer__mount [role="option"]')].find(item => item.textContent.includes(${JSON.stringify(label)}))?.click()`)
+    }
+    const send = () => page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Send prompt"]')?.click()`)
+    const operations = () => page.evaluate<readonly { operation: string; input: unknown }[]>(`window.composerRequests()`)
+
+    await select("/go", "/goal")
+    await type(page, input, "/goal keep progress. Ship safely")
+    await send()
+    await wait(page, `window.composerRequests().some(item => item.operation === 'session.goal.set')`)
+    expect((await operations()).map((item) => item.operation)).toEqual(["session.goal.set"])
+    expect((await operations())[0]?.input).toEqual({ goal: "keep progress. Ship safely" })
+
+    await select("$gpt-", "$gpt-subgent-routing")
+    await send()
+    await wait(page, `window.composerRequests().length >= 3`)
+    expect((await operations()).slice(1).map((item) => item.operation)).toEqual(["session.skill", "session.prompt"])
+    expect((await operations())[1]?.input).toMatchObject({ skill: "gpt-subgent-routing" })
+
+    await select("#aud", "Audit")
+    expect(await page.evaluate<string>(`document.querySelector(${JSON.stringify(input)})?.value`)).toBe("$audit ")
+    await send()
+    await wait(page, `window.composerRequests().length >= 5`)
+    expect((await operations()).slice(3).map((item) => item.operation)).toEqual(["session.skill", "session.prompt"])
+    expect((await operations())[3]?.input).toMatchObject({ skill: "audit" })
+
+    await select("#rev", "Reviewer")
+    expect(await page.evaluate<string>(`document.querySelector(${JSON.stringify(input)})?.value`)).toBe("@reviewer ")
+    await send()
+    await wait(page, `window.composerRequests().length >= 6`)
+    expect((await operations())[5]).toMatchObject({ operation: "session.prompt", input: { agents: [{ name: "reviewer", mention: { text: "@reviewer" } }] } })
+
+    await select("@apps/web", "composer.tsx")
+    await send()
+    await wait(page, `window.composerRequests().length >= 7`)
+    expect((await operations())[6]).toMatchObject({ operation: "session.prompt", input: { files: [{ uri: "file:///workspace/ycoding/apps/web/src/remote/ui/composer.tsx", mention: { text: "@apps/web/src/remote/ui/composer.tsx" } }] } })
+
+    await select("/front", "/frontend-workflow")
+    await send()
+    await wait(page, `window.composerRequests().length >= 8`)
+    expect((await operations())[7]).toMatchObject({ operation: "session.skill", input: { skill: "frontend-workflow" } })
+    expect((await operations()).filter((item) => item.operation === "session.prompt")).toHaveLength(4)
+
+    await select("/pla", "/plan")
+    await type(page, input, "/plan now")
+    await send()
+    await wait(page, `window.composerRequests().length >= 9`)
+    expect((await operations())[8]).toMatchObject({ operation: "session.command", input: { command: "plan", arguments: "now" } })
+
+    await type(page, input, "/notacommand hi")
+    await send()
+    await wait(page, `window.composerRequests().length >= 10`)
+    expect((await operations())[9]).toMatchObject({ operation: "session.prompt", input: { text: "/notacommand hi" } })
+
+    await type(page, input, "/Users/me/file.ts explain")
+    await send()
+    await wait(page, `window.composerRequests().length >= 11`)
+    expect((await operations())[10]).toMatchObject({ operation: "session.prompt", input: { text: "/Users/me/file.ts explain" } })
+
+    await type(page, input, "/yolo 3")
+    await send()
+    await wait(page, `window.composerRequests().length >= 12`)
+    expect((await operations())[11]).toEqual({ operation: "session.autonomy.set", input: { yolo: 3 } })
+    await type(page, input, "/yolo")
+    await send()
+    await wait(page, `window.composerRequests().length >= 13`)
+    expect((await operations())[12]).toEqual({ operation: "session.autonomy.set", input: { yolo: 0 } })
+    expect((await operations()).filter((item) => item.operation === "session.prompt")).toHaveLength(6)
+
+    await type(page, ".new-session-composer textarea", "/go")
+    expect(await page.evaluate<boolean>(`document.querySelector('.new-session-composer [role="option"]') !== null`)).toBe(false)
+    await type(page, ".new-session-composer textarea", "/goal new objective")
+    await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Create session"]')?.click()`)
+    expect(await page.evaluate<string>(`document.querySelector('.new-session-composer [role="alert"]')?.textContent ?? ''`)).toContain("Open a session")
+    expect((await operations()).filter((item) => item.operation === "session.create")).toHaveLength(0)
+  } finally { await page.close() }
+}, 30_000)
+
+test("setting a goal from the composer never blocks it and shows one stable, announced in-flight indicator", async () => {
+  const mount = ".workspace__main .mini-composer__mount"
+  const stable = [".composer", ".composer__input", ".mini-composer__send", ".composer__attach", ".composer__delivery-toggle", ".session-status__yolo-trigger", ".session-status__goal-trigger"]
+  for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [false, true]) {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width!, height!)
+      if (width === 390) await page.setCoarsePointer(true)
+      await page.setReducedMotion(reduced)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goalGate=1&goal=none`)
+      await wait(page, `document.querySelector('${mount} textarea') !== null && document.querySelector('${mount} .session-status__goal-trigger') !== null`)
+      await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
+      const geometry = () => page.evaluate<readonly (readonly number[] | null)[]>(`${JSON.stringify(stable)}.map(selector => { const element = document.querySelector('${mount} ' + selector); if (!element) return null; const box = element.getBoundingClientRect(); return [box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10) })`)
+      const idle = await geometry()
+      expect(idle.every((box) => box !== null)).toBe(true)
+      const send = `document.querySelector('${mount} button[aria-label="Send prompt"]')?.click()`
+      await type(page, `${mount} textarea`, "/goal ship it safely")
+      await page.evaluate(send)
+      await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.goal.set')`)
+      await wait(page, `document.querySelector('${mount} .session-status__goal-setting') !== null`)
+
+      const pending = await page.evaluate<{ enabled: boolean; draft: string; busy: string | null; name: string | null; chip: string; chipHidden: string | null; dots: number; announced: string; dotAnimation: string; chipAnimation: string }>(`(() => { const chip = document.querySelector('${mount} .session-status__goal-setting'), trigger = document.querySelector('${mount} .session-status__goal-trigger'), field = document.querySelector('${mount} textarea'); return { enabled: !field.disabled, draft: field.value, busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), chip: chip.innerText.trim(), chipHidden: chip.getAttribute('aria-hidden'), dots: chip.querySelectorAll('.transcript-dot-trail').length, announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? '', dotAnimation: chip.querySelector('.transcript-dot-trail span') ? getComputedStyle(chip.querySelector('.transcript-dot-trail span')).animationName : 'missing', chipAnimation: getComputedStyle(chip).animationName } })()`)
+      expect(pending).toMatchObject({ enabled: true, draft: "", busy: "true", name: "Setting goal", chip: width === 390 ? "Setting…" : "Setting goal…", chipHidden: "true", dots: 1, announced: "Setting goal…" })
+      expect(pending.dotAnimation === "none").toBe(reduced)
+      expect(pending.chipAnimation === "none").toBe(reduced)
+      expect(await geometry()).toEqual(idle)
+      expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+      if (!reduced) await Bun.sleep(300)
+      if (!reduced) await Bun.write(new URL(`../../../.cache/tmp/composer-goal-setting-${width}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+
+      await type(page, `${mount} textarea`, "keep working meanwhile")
+      expect(await page.evaluate<boolean>(`document.querySelector('${mount} button[aria-label="Send prompt"]').disabled`)).toBe(false)
+      await page.evaluate(send)
+      await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.prompt' && item.input?.text === 'keep working meanwhile')`)
+      await wait(page, `document.querySelector('${mount} textarea').value === ''`)
+
+      await type(page, `${mount} textarea`, "/goal another objective")
+      await page.evaluate(send)
+      await wait(page, `document.querySelector('.notice-strip')?.textContent?.includes('A goal is already being set for this Session.') === true`)
+      expect(await page.evaluate<number>(`window.remoteMutationReport().filter(item => item.operation === 'session.goal.set').length`)).toBe(1)
+      expect(await page.evaluate<string>(`document.querySelector('${mount} textarea').value`)).toBe("/goal another objective")
+      await type(page, `${mount} textarea`, "")
+
+      await page.evaluate(`document.querySelector('${mount} .session-status__goal-trigger')?.click()`)
+      await wait(page, `document.querySelector('.session-status__goal-popover input[aria-label="Goal"]') !== null`)
+      await type(page, ".session-status__goal-popover input[aria-label='Goal']", "second from popover")
+      expect(await page.evaluate<boolean>(`document.querySelector('.session-status__goal-popover button[type="submit"]').disabled`)).toBe(true)
+      await page.pressEscape()
+
+      await page.evaluate(`window.remoteReleaseGoal('ok')`)
+      await wait(page, `document.querySelector('${mount} .session-status__goal-setting') === null`)
+      const settled = await page.evaluate<{ busy: string | null; name: string | null; announced: string; goal: string }>(`(() => { const trigger = document.querySelector('${mount} .session-status__goal-trigger'); return { busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? 'missing', goal: document.querySelector('${mount} .session-status__active-goal')?.textContent?.trim() ?? '' } })()`)
+      expect(settled).toEqual({ busy: null, name: "Goal active", announced: "", goal: "Goal active · ship it safely" })
+    } finally { await page.close() }
+  }
+}, 90_000)
+
+test("a failed or uncertain composer goal returns to the empty draft with its outcome toast", async () => {
+  const mount = ".workspace__main .mini-composer__mount"
+  for (const [result, toast] of [["failed", "failed"], ["unknown", "unknown"]] as const) {
+    const page = await browser!.openPage()
+    try {
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goalGate=1&goal=none`)
+      await wait(page, `document.querySelector('${mount} textarea') !== null`)
+      await type(page, `${mount} textarea`, "/goal ship it safely")
+      await page.evaluate(`document.querySelector('${mount} button[aria-label="Send prompt"]')?.click()`)
+      await wait(page, `document.querySelector('${mount} .session-status__goal-setting') !== null`)
+      await page.evaluate(`window.remoteReleaseGoal(${JSON.stringify(result)})`)
+      await wait(page, `document.querySelector('.mutation-toast--${toast}') !== null`)
+      expect(await page.evaluate<string>(`document.querySelector('.mutation-toast')?.textContent ?? ''`)).toContain("Set goal")
+      expect(await page.evaluate<string>(`document.querySelector('${mount} textarea').value`)).toBe("/goal ship it safely")
+      expect(await page.evaluate<boolean>(`document.querySelector('${mount} .session-status__goal-setting') === null && document.querySelector('${mount} .session-status__goal-trigger').getAttribute('aria-busy') === null`)).toBe(true)
+      expect(await page.evaluate<number>(`window.remoteMutationReport().filter(item => item.operation === 'session.goal.set').length`)).toBe(1)
+    } finally { await page.close() }
+  }
+}, 60_000)
+
+test("suggestions offer a named Close and stay dismissed on an unchanged token after Close, an outside press, or Escape", async () => {
+  for (const [width, height, coarse] of [[390, 844, true], [768, 1024, false], [1440, 900, false]] as const) {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, height)
+      if (coarse) await page.setCoarsePointer(true)
+      await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
+      await wait(page, `document.querySelector('.mini-composer__mount textarea') !== null`)
+      const field = ".mini-composer__mount textarea"
+      const state = () => page.evaluate<{ open: boolean; expanded: string | null; value: string; focused: boolean; close: string; name: string; hit: number[]; options: number; overflow: boolean }>(`(async () => {
+        await Promise.all((document.querySelector('.mini-composer__mount .mini-composer__suggestions')?.getAnimations() ?? []).map((animation) => animation.finished))
+        const field = document.querySelector(${JSON.stringify(field)}), panel = document.querySelector('.mini-composer__mount .mini-composer__suggestions'), close = panel?.querySelector('.mini-composer__suggestions-head button'), rect = close?.getBoundingClientRect()
+        return { open: panel !== null && panel.querySelector('[role="listbox"][aria-label="Suggestions"]') !== null, expanded: field.getAttribute('aria-expanded'), value: field.value, focused: document.activeElement === field,
+          close: close?.textContent?.trim() ?? '', name: close?.getAttribute('aria-label') ?? '', hit: rect ? [rect.width, rect.height] : [0, 0], options: panel?.querySelectorAll('[role="option"]').length ?? 0, overflow: document.documentElement.scrollWidth > innerWidth }
+      })()`)
+      await type(page, field, "$")
+      await wait(page, `document.querySelectorAll('.mini-composer__mount [role="option"]').length === 66`)
+      const open = await state()
+      expect(open).toMatchObject({ open: true, expanded: "true", value: "$", close: "Close", overflow: false })
+      expect(open.name).toContain("Close")
+      expect(open.hit[1]).toBeGreaterThanOrEqual(coarse ? 44 : 36)
+      expect(open.hit[0]).toBeGreaterThanOrEqual(coarse ? 44 : 36)
+
+      await page.evaluate(`document.querySelector('.mini-composer__suggestions-head button').click()`)
+      expect(await state()).toMatchObject({ open: false, expanded: "false", value: "$", focused: true })
+      await page.evaluate(`document.querySelector(${JSON.stringify(field)}).click()`)
+      expect((await state()).open).toBe(false)
+
+      await type(page, field, "$s")
+      await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__suggestions') !== null`)
+      await page.pressEscape()
+      expect(await state()).toMatchObject({ open: false, value: "$s", focused: true })
+      await page.evaluate(`document.querySelector(${JSON.stringify(field)}).click()`)
+      expect((await state()).open).toBe(false)
+
+      await type(page, field, "$sk")
+      await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__suggestions') !== null`)
+      await page.evaluate(`document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' }))`)
+      expect(await state()).toMatchObject({ open: false, value: "$sk" })
+      await page.evaluate(`document.querySelector(${JSON.stringify(field)}).click()`)
+      expect((await state()).open).toBe(false)
+
+      await type(page, field, "$sk @rev")
+      await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__suggestions') !== null`)
+      expect(await state()).toMatchObject({ open: true, value: "$sk @rev" })
+    } finally { await page.close() }
+  }
+}, 60_000)
+
+test("a failed file search leaves no stuck panel: Escape and Close dismiss it and the draft survives", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
+    await wait(page, `document.querySelector('.mini-composer__mount textarea') !== null`)
+    const field = ".mini-composer__mount textarea"
+    const panel = () => page.evaluate<{ open: boolean; options: number; status: string; value: string; focused: boolean }>(`(() => { const p = document.querySelector('.mini-composer__mount .mini-composer__suggestions'), f = document.querySelector(${JSON.stringify(field)}); return { open: p !== null, options: p?.querySelectorAll('[role="option"]').length ?? 0, status: p?.querySelector('[role="status"]')?.textContent ?? '', value: f.value, focused: document.activeElement === f } })()`)
+    for (const dismiss of ["escape", "close"] as const) {
+      await type(page, field, "@fai")
+      await Bun.sleep(320)
+      expect((await panel()).open).toBe(false)
+      await type(page, field, "@fail")
+      await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__suggestions [role="status"]') !== null`)
+      expect(await panel()).toMatchObject({ open: true, options: 0, status: "File search is unavailable", value: "@fail" })
+      if (dismiss === "escape") await page.pressEscape()
+      else await page.evaluate(`document.querySelector('.mini-composer__suggestions-head button').click()`)
+      expect(await panel()).toMatchObject({ open: false, value: "@fail", focused: true })
+      await Bun.sleep(320)
+      expect((await panel()).open).toBe(false)
+    }
+  } finally { await page.close() }
+}, 30_000)
+
 async function type(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, selector: string, text: string) {
   await page.evaluate(`(() => { const field = document.querySelector(${JSON.stringify(selector)}); field.focus(); field.value = ${JSON.stringify(text)}; field.setSelectionRange(field.value.length, field.value.length); field.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
 }
+test("compact autocomplete dispatches its action, rejects arguments and attachments, and keeps later drafts on settlement", async () => {
+  for (const width of [390, 1440]) {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, 900)
+      await page.setReducedMotion(true)
+      await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html?compactGate=1`)
+      await wait(page, `document.querySelector('.mini-composer__mount textarea') !== null`)
+      await page.evaluate(`(() => { const field=document.querySelector('.mini-composer__mount textarea'); field.value='/comp'; field.focus(); field.setSelectionRange(5,5); field.dispatchEvent(new Event('input',{bubbles:true})); })()`)
+      await wait(page, `[...document.querySelectorAll('.mini-composer__autocomplete [role="option"]')].some(option=>option.textContent.includes('compact'))`)
+      await page.evaluate(`[...document.querySelectorAll('.mini-composer__autocomplete [role="option"]')].find(option=>option.textContent.includes('compact')).click()`)
+      await page.evaluate(`document.querySelector('.mini-composer__mount [aria-label="Send prompt"]').click()`)
+      await wait(page, `window.composerRequests().length === 1`)
+      expect(await page.evaluate<string[]>(`window.composerRequests().map(request=>request.operation)`)).toEqual(["session.compact"])
+      await page.evaluate(`window.composerSetDraft('ses_fixture','A newer draft'); window.composerResolveCompact()`)
+      await wait(page, `!document.querySelector('.mini-composer__mount [aria-label="Send prompt"]').disabled`)
+      expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount textarea').value`)).toBe("A newer draft")
+
+      await page.evaluate(`window.composerSetDraft('ses_fixture','/compact'); document.querySelector('.mini-composer__mount [aria-label="Send prompt"]').click()`)
+      await wait(page, `window.composerRequests().length === 2`)
+      await page.evaluate(`window.composerSetDraft('ses_other','Other Session draft'); window.composerSwitchSession(); window.composerResolveCompact()`)
+      await wait(page, `document.querySelector('.mini-composer__mount textarea').value === 'Other Session draft'`)
+      expect(await page.evaluate<string>(`window.composerState().drafts.ses_other`)).toBe("Other Session draft")
+
+      await page.evaluate(`window.composerSetDraft('ses_other','/compact extra'); document.querySelector('.mini-composer__mount [aria-label="Send prompt"]').click()`)
+      await wait(page, `document.querySelector('.mini-composer__mount .composer__attachment-error') !== null`)
+      expect(await page.evaluate<number>(`window.composerRequests().length`)).toBe(2)
+      await page.evaluate(`(() => { window.composerSetDraft('ses_other','/compact'); const files=new DataTransfer(); files.items.add(new File(['safe fixture'],'probe.txt',{type:'text/plain'})); const field=document.querySelector('.mini-composer__mount input[type="file"]'); field.files=files.files; field.dispatchEvent(new Event('change',{bubbles:true})); })()`)
+      await wait(page, `document.querySelector('.mini-composer__mount .composer__attachment') !== null`)
+      await page.evaluate(`document.querySelector('.mini-composer__mount [aria-label="Send prompt"]').click()`)
+      await wait(page, `document.querySelector('.mini-composer__mount .composer__attachment-error')?.textContent.includes('Remove attachments')`)
+      expect(await page.evaluate<string[]>(`window.composerRequests().map(request=>request.operation)`)).toEqual(["session.compact", "session.compact"])
+    } finally { await page.close() }
+  }
+}, 30_000)
+
 async function wait(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {
   for (let index = 0; index < 50; index++) {
     if (await page.evaluate<boolean>(expression)) return

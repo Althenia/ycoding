@@ -99,6 +99,18 @@ describe("remote workspace documentation", () => {
 })
 
 describe("page structure", () => {
+  test("the remote guide describes family-finished and attention categories", () => {
+    const section = findDocPage("usage/remote")?.sections.find((entry) => entry.heading === "Notifications and availability")
+    const text = JSON.stringify(section?.blocks)
+    expect(section?.blocks.flatMap((block) => block.kind === "table" ? block.rows.map((row) => row[0]) : [])).toEqual(["Work finished", "Needs your attention", "Machine offline"])
+    expect(section?.blocks.flatMap((block) => block.kind === "table" ? block.rows.map((row) => row[1]) : [])).toEqual([
+      "Get notified after the agent declares its requested work finished and verified, its final reply settles, and no input, subagent, shell or goal work remains pending. An ordinary reply or idle status alone does not trigger an alert. Reconnecting does not repeat an accepted completion.",
+      "Get notified when a Session needs your decision, a guardrail blocks an action, or a run fails. A later run clears failure attention.",
+      "Get notified when a paired machine stays disconnected from the relay for 40 seconds, so a routine reconnect raises no alert. An open workspace alerts for its selected machine, and Push to this device alerts a closed browser or app; each browser shows one System alert per outage. A browser-only relay disconnect does not establish that the machine is offline.",
+    ])
+    expect(text).toContain("System switch also decides whether Push to this device")
+    expect(text).not.toContain("stops running")
+  })
   test("configuration pages describe local attention without a removed remote notification tool", () => {
     expect(JSON.stringify(DOC_PAGES.filter((page) => page.group === "Configuration"))).not.toMatch(/ntfy/i)
     expect(findDocPage("configuration/notifications")?.sections.some((section) => section.heading === "Terminal attention")).toBe(true)

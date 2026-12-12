@@ -1,12 +1,15 @@
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { CustomSelect } from "../../ui/custom-select"
 import { Modal } from "../../ui/modal"
+import { pwaInstall } from "../../pwa/install"
+import { InstallPWAButton } from "../../pwa/install-button"
 import { useTheme } from "../../theme/theme-store"
 import type { ThemePreference } from "../../theme/theme"
 import { useRemote } from "../context"
+import { keepAwakeView } from "../keep-awake"
 import { createPushHttp, createRemoteHttp } from "../http"
-import { browserPushPlatform, disablePush, enablePush, pushStatusView, syncPushState, type PushPlatform, type PushStatus } from "../push"
+import { browserPushPlatform, disablePush, enablePush, pushStatusView, savePushCategories, syncPushState, type PushPlatform, type PushStatus } from "../push"
 import type { OfficeSettingsStore, WorkspacePresentation } from "../office/storage"
 import type { OfficePreferences } from "../office/types"
 import {
@@ -20,14 +23,16 @@ import {
 import {
   NOTIFICATION_CATEGORIES,
   NOTIFICATION_CHANNELS,
-  countEnabledChannels,
   describeNotificationPermission,
   readNotificationPreferences,
+  NOTIFICATION_STORAGE_KEY,
+  pushCategoriesFor,
   toggleNotificationChannel,
   writeNotificationPreferences,
   type NotificationCategory,
   type NotificationChannel,
 } from "../preferences"
+import "./settings.css"
 
 const themeOptions: readonly { readonly id: ThemePreference; readonly label: string }[] = [
   { id: "system", label: "System" },
@@ -38,6 +43,12 @@ const themeOptions: readonly { readonly id: ThemePreference; readonly label: str
 export function MachineSettings(): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
+  const reachable = () => state().activeDeviceID !== undefined && state().transport.kind === "open" && state().connection.kind === "connected"
+  const awake = () => keepAwakeView({ keepAwake: state().keepAwake, reachable: reachable() })
+  onMount(() => void remote.store.loadKeepAwake())
+  createEffect(() => {
+    if (state().keepAwake.read === "idle" && reachable()) void remote.store.loadKeepAwake()
+  })
   const availability = () => deviceAvailabilityView(accountReadState({ connection: state().connection, owner: state().owner }), state().devices.length, {
     devices: state().devices, activeDeviceID: state().activeDeviceID, sessionCount: state().sessions.length,
     unreachable: state().connection.kind === "offline",
@@ -49,6 +60,41 @@ export function MachineSettings(): JSX.Element {
       options={state().devices.filter((device) => device.status === "active" && device.online).map((device) => ({ value: device.id, label: device.name, badge: "Online" }))}
       onChange={(deviceID) => remote.store.connect(deviceID)}
       footer={devicePickerNote(state().devices)} />
+    <div class="defs__row" aria-busy={awake().busy}>
+      <span class="defs__key" id="machine-awake-label">Keep machine awake</span>
+      <span class="defs__value">
+        <label class="switch">
+          <input type="checkbox" aria-labelledby="machine-awake-label" aria-describedby="machine-awake-status machine-awake-caveat"
+            checked={awake().checked} disabled={awake().disabled}
+            onChange={(event) => {
+              void remote.store.setKeepAwake(event.currentTarget.checked)
+              event.currentTarget.checked = awake().checked
+            }} />
+          <span>{awake().label}</span>
+        </label>
+        <Show when={awake().retry}>
+          <button type="button" class="button button--secondary button--small" aria-label="Retry Keep machine awake"
+            onClick={() => void remote.store.loadKeepAwake()}>Retry</button>
+        </Show>
+        <span id="machine-awake-status" class="field__hint machine-awake__status" data-tone={awake().tone} role="status" aria-live="polite">{awake().detail}</span>
+        <span id="machine-awake-caveat" class="field__hint machine-awake__caveat">{awake().caveat}</span>
+      </span>
+    </div>
+  </Section>
+}
+
+export function AppSettings(): JSX.Element {
+  return <Section id="app-settings" category="App" title="App" hint="Install the remote workspace for a separate app window.">
+    <div class="defs__row">
+      <span class="defs__key">Mode</span>
+      <span class="defs__value" role="status">{pwaInstall.isInstalled() ? "Installed app" : "Browser"}</span>
+    </div>
+    <Show when={pwaInstall.canInstall()}>
+      <div class="defs__row">
+        <span class="defs__key">Install</span>
+        <span class="defs__value"><InstallPWAButton /></span>
+      </div>
+    </Show>
   </Section>
 }
 
@@ -163,7 +209,7 @@ export function DeviceSettings(): JSX.Element {
   const http = createRemoteHttp()
   const [enrollment, setEnrollment] = createSignal<EnrollmentInstructions | undefined>(undefined)
   const [error, setError] = createSignal<string | undefined>(undefined)
-  const [removal, setRemoval] = createSignal<{ readonly id?: string; readonly name: string }>()
+  const [removal, setRemoval] = createSignal<{ readonly id?: string; readonly name: string; readonly trigger: HTMLButtonElement }>()
   const [removing, setRemoving] = createSignal(false)
   const [removalError, setRemovalError] = createSignal<string>()
   const state = () => remote.state()
@@ -237,7 +283,7 @@ export function DeviceSettings(): JSX.Element {
                 <Show when={device.status === "revoked"}>
                   <span class="device__action" role="cell">
                     <button type="button" class="button button--secondary button--small" aria-label={`Remove ${device.name}`}
-                      disabled={removing()} onClick={(event) => { event.currentTarget.focus(); setRemovalError(undefined); setRemoval({ id: device.id, name: device.name }) }}>
+                      disabled={removing()} onClick={(event) => { setRemovalError(undefined); setRemoval({ id: device.id, name: device.name, trigger: event.currentTarget }) }}>
                       Remove
                     </button>
                   </span>
@@ -250,7 +296,7 @@ export function DeviceSettings(): JSX.Element {
       <Show when={state().devices.some((device) => device.status === "revoked")}>
         <div class="device-cleanup-actions">
           <button type="button" class="button button--secondary button--small" aria-label="Remove all revoked devices"
-            disabled={removing()} onClick={(event) => { event.currentTarget.focus(); setRemovalError(undefined); setRemoval({ name: "all revoked devices" }) }}>
+            disabled={removing()} onClick={(event) => { setRemovalError(undefined); setRemoval({ name: "all revoked devices", trigger: event.currentTarget }) }}>
             Remove all revoked devices
           </button>
         </div>
@@ -260,7 +306,7 @@ export function DeviceSettings(): JSX.Element {
         {(selected) => {
           let close: (() => void) | undefined
           return <Modal label={selected.id === undefined ? "Remove all revoked devices" : "Remove revoked device"}
-            onClose={() => setRemoval(undefined)} requestClose={(handoff) => { close = handoff }}>
+            returnFocus={selected.trigger} onClose={() => setRemoval(undefined)} requestClose={(handoff) => { close = handoff }}>
             <p>{selected.id === undefined
               ? "Remove all revoked machines from this account? Enrolled machines stay registered."
               : `Remove ${selected.name} from this account? This cannot be undone.`}</p>
@@ -527,32 +573,46 @@ export function NotificationSettings(): JSX.Element {
   const pushHttp = createPushHttp()
   let pushPlatform: PushPlatform | undefined
   let active = true
-  const counts = () => countEnabledChannels(preferences())
+
+  const storedCategories = () => pushCategoriesFor(readNotificationPreferences())
+  const refresh = (event: StorageEvent) => {
+    if (event.key === NOTIFICATION_STORAGE_KEY || event.key === null) setPreferences(readNotificationPreferences())
+  }
 
   onMount(() => {
     pushPlatform = browserPushPlatform()
-    void syncPushState(pushPlatform, pushHttp).then((status) => {
+    window.addEventListener("storage", refresh)
+    void syncPushState(pushPlatform, pushHttp, storedCategories).then((status) => {
       if (!active) return
       setPushStatus(status)
       setPushBusy(false)
     })
   })
-  onCleanup(() => { active = false })
+  onCleanup(() => {
+    active = false
+    window.removeEventListener("storage", refresh)
+  })
 
   const togglePush = async () => {
     if (!pushPlatform || pushBusy()) return
     setPushBusy(true)
-    const result = pushStatus() === "on" ? await disablePush(pushPlatform, pushHttp) : await enablePush(pushPlatform, pushHttp)
+    const result = pushStatus() === "on" ? await disablePush(pushPlatform, pushHttp) : await enablePush(pushPlatform, pushHttp, storedCategories)
     if (!active) return
     setPushStatus(result.status)
     setPushError(result.message ?? "")
     setPushBusy(false)
   }
 
-  const update = (category: NotificationCategory, channel: NotificationChannel) => {
-    const next = toggleNotificationChannel(preferences(), category, channel)
-    setPreferences(next)
+  const update = async (category: NotificationCategory, channel: NotificationChannel) => {
+    const next = toggleNotificationChannel(readNotificationPreferences(), category, channel)
     writeNotificationPreferences(globalThis.localStorage, next)
+    setPreferences(next)
+    const platform = pushPlatform
+    if (channel !== "desktop" || !platform || (pushStatus() !== "on" && !pushBusy())) return
+    const result = await savePushCategories(platform, pushHttp, storedCategories)
+    if (!active || result.status === "off") return
+    setPushStatus(result.status)
+    setPushError(result.message ?? "")
   }
 
   return (
@@ -560,43 +620,45 @@ export function NotificationSettings(): JSX.Element {
       id="notification-settings"
       category="Notifications"
       title="Notifications"
-      hint="Categories apply to notices in this workspace and, once this browser is permitted, to desktop alerts while it is open. Push to this device can alert an installed app after it closes. If its subscription is missing, use Re-enable to restore alerts. Reopening a session never replays a past alert."
+      hint="Categories control in-app notices and System alerts. With Push to this device on, each System switch also decides which alerts reach this device while YCoding is closed. If its subscription is missing, use Re-enable to restore alerts. Reopening a session never replays a past alert."
     >
-      <table class="notification-table" aria-labelledby="notification-settings">
-        <thead>
-          <tr>
-            <th scope="col">Event</th>
-            <For each={NOTIFICATION_CHANNELS}>{(channel) => <th scope="col">{channel.label}</th>}</For>
-          </tr>
-        </thead>
-        <tbody>
-          <For each={NOTIFICATION_CATEGORIES}>
-            {(category) => (
-              <tr>
-                <th scope="row">
-                  <span>{category.label}</span>
-                  <span class="field__hint">{category.detail}</span>
-                </th>
-                <For each={NOTIFICATION_CHANNELS}>
-                  {(channel) => (
-                    <td>
-                      <label class="switch">
-                        <input
-                          type="checkbox"
-                          aria-label={`${category.label} via ${channel.label}`}
-                          checked={preferences()[category.id][channel.id]}
-                          onChange={() => update(category.id, channel.id)}
-                        />
-                        <span class="visually-hidden">{channel.label}</span>
-                      </label>
-                    </td>
-                  )}
-                </For>
-              </tr>
-            )}
-          </For>
-        </tbody>
-      </table>
+      <div class="table-scroll">
+        <table class="notification-table" aria-labelledby="notification-settings">
+          <thead>
+            <tr>
+              <th scope="col">Event</th>
+              <For each={NOTIFICATION_CHANNELS}>{(channel) => <th scope="col">{channel.label}</th>}</For>
+            </tr>
+          </thead>
+          <tbody>
+            <For each={NOTIFICATION_CATEGORIES}>
+              {(category) => (
+                <tr>
+                  <th scope="row">
+                    <span>{category.label}</span>
+                    <span class="field__hint">{category.detail}</span>
+                  </th>
+                  <For each={NOTIFICATION_CHANNELS}>
+                    {(channel) => (
+                      <td>
+                        <label class="switch">
+                          <input
+                            type="checkbox"
+                            aria-label={`${category.label} via ${channel.label}`}
+                            checked={preferences()[category.id][channel.id]}
+                            onChange={() => void update(category.id, channel.id)}
+                          />
+                          <span class="visually-hidden">{channel.label}</span>
+                        </label>
+                      </td>
+                    )}
+                  </For>
+                </tr>
+              )}
+            </For>
+          </tbody>
+        </table>
+      </div>
       <div class="defs">
         <div class="defs__row">
           <span class="defs__key">Push to this device</span>
@@ -609,7 +671,7 @@ export function NotificationSettings(): JSX.Element {
           </span>
         </div>
         <div class="defs__row">
-          <span class="defs__key">Desktop alerts</span>
+          <span class="defs__key">System alerts</span>
           <span class="defs__value">
             <Show when={permission() === "default"}>
               <button type="button" class="button button--secondary button--small"
@@ -622,11 +684,6 @@ export function NotificationSettings(): JSX.Element {
           </span>
         </div>
       </div>
-      <p class="settings__hint">
-        {counts()["approval-requested"] === 0
-          ? "Approval requests are muted, so a blocked session will wait silently."
-          : "Approval requests notify you when a decision is needed."}
-      </p>
     </Section>
   )
 }

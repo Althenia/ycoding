@@ -14,6 +14,10 @@ import type {
   SessionCreateInput,
   SessionCreateOutput,
   SessionActiveOutput,
+  SessionOutstandingInput,
+  SessionOutstandingOutput,
+  SessionCompletionsInput,
+  SessionCompletionsOutput,
   SessionGetInput,
   SessionGetOutput,
   SessionSnapshotInput,
@@ -325,6 +329,8 @@ import type {
   BrowserOpenOutput,
   BrowserCloseInput,
   BrowserCloseOutput,
+  BrowserReleaseInput,
+  BrowserReleaseOutput,
   BrowserActionInput,
   BrowserActionOutput,
   BrowserControlInput,
@@ -353,6 +359,9 @@ import type {
   RemoteGetOutput,
   RemoteSetInput,
   RemoteSetOutput,
+  KeepAwakeGetOutput,
+  KeepAwakeSetInput,
+  KeepAwakeSetOutput,
 } from "./types"
 import { ClientError } from "./client-error"
 
@@ -612,6 +621,30 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+      outstanding: (input?: SessionOutstandingInput, requestOptions?: RequestOptions) =>
+        request<SessionOutstandingOutput>(
+          {
+            method: "GET",
+            path: `/api/session/outstanding`,
+            query: { failures: input?.["failures"] },
+            successStatus: 200,
+            declaredStatuses: [401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
+      completions: (input?: SessionCompletionsInput, requestOptions?: RequestOptions) =>
+        request<SessionCompletionsOutput>(
+          {
+            method: "GET",
+            path: `/api/session/completions`,
+            query: { after: input?.["after"], limit: input?.["limit"] },
+            successStatus: 200,
+            declaredStatuses: [401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
       get: (input: SessionGetInput, requestOptions?: RequestOptions) =>
         request<{ readonly data: SessionGetOutput }>(
           {
@@ -2690,6 +2723,18 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ),
+      release: (input: BrowserReleaseInput, requestOptions?: RequestOptions) =>
+        request<BrowserReleaseOutput>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/release`,
+            body: { tabID: input["tabID"], generation: input["generation"], callID: input["callID"] },
+            successStatus: 204,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: true,
+          },
+          requestOptions,
+        ),
       action: (input: BrowserActionInput, requestOptions?: RequestOptions) =>
         request<{ readonly data: BrowserActionOutput }>(
           {
@@ -2879,6 +2924,25 @@ export function make(options: ClientOptions) {
           {
             method: "PUT",
             path: `/api/remote`,
+            body: { enabled: input["enabled"] },
+            successStatus: 200,
+            declaredStatuses: [401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+    },
+    keepAwake: {
+      get: (requestOptions?: RequestOptions) =>
+        request<{ readonly data: KeepAwakeGetOutput }>(
+          { method: "GET", path: `/api/keep-awake`, successStatus: 200, declaredStatuses: [401, 400], empty: false },
+          requestOptions,
+        ).then((value) => value.data),
+      set: (input: KeepAwakeSetInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: KeepAwakeSetOutput }>(
+          {
+            method: "PUT",
+            path: `/api/keep-awake`,
             body: { enabled: input["enabled"] },
             successStatus: 200,
             declaredStatuses: [401, 400],

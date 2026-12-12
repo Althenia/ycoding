@@ -1,27 +1,34 @@
 /**
  * Remote workspace: application frame, header rows, session rail, transcript, tool
- * and shell cards, request cards, activity and approvals queue, compact navigation,
+ * and shell cards, request cards, compact navigation,
  * and settings. The composer's own styles live in `remote/ui/composer.css`.
  *
  * Every class here is the interface the remote components author against. Geometry
- * that must not move with state — the status strip, bar row, and composer — keeps a
- * reserved height so a state change cannot move the working area.
+ * that must not move with state — the bar row and composer — keeps a reserved height
+ * so a state change cannot move the working area. The connection strip is present
+ * only while it has something to say.
  */
 
 /* --- app frame ----------------------------------------------------------
-   The workspace is an application shell, not a document: the header, the status
-   strip, and the composer keep their rows and only the middle region scrolls. The
-   shell column is the viewport width, so the widest item's max-content cannot widen
-   the shell past it and push a control off the inline edge. */
+   The workspace is an application shell, not a document: the header, the composer,
+   and, while it is present, the connection strip keep their rows and only the middle
+   region scrolls. The shell column is the viewport width, so the widest item's
+   max-content cannot widen the shell past it and push a control off the inline edge. */
 
 .app {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   block-size: 100dvh;
   overflow: hidden;
+  --app-strip-h: 0px;
   /* The selected conversation reads as one centered column. */
   --remote-column: 880px;
+}
+
+.app:has(> .status-strip) {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  --app-strip-h: var(--yc-status-strip-h);
 }
 
 html:has(.app),
@@ -164,12 +171,6 @@ body:has(.app) {
   flex: none;
 }
 
-.app-header__rail-toggle { display: none; }
-
-@media (min-width: 1024px) {
-  .app-header__rail-toggle { display: inline-flex; }
-}
-
 .app-header__inner {
   padding-inline: var(--yc-gutter);
 }
@@ -239,11 +240,20 @@ body:has(.app) {
 }
 
 .remote-connection-label {
-  display: none;
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
-/* Below 1024 the header row has no room for the label; the status strip beneath
-   it states the same connection in full. */
+/* Below 1024 the header row has no room to show the label, so the dot carries the
+   tone and the label stays readable to assistive technology. A connection that is
+   not healthy adds the connection strip. */
 @media (min-width: 1024px) {
   .remote-connection {
     min-block-size: 32px;
@@ -254,7 +264,12 @@ body:has(.app) {
   }
 
   .remote-connection-label {
-    display: inline;
+    position: static;
+    inline-size: auto;
+    block-size: auto;
+    margin: 0;
+    overflow: visible;
+    clip-path: none;
   }
 }
 
@@ -347,6 +362,12 @@ body:has(.app) {
   padding: var(--yc-space-4);
 }
 
+.new-session__trigger {
+  inline-size: var(--yc-control-h-dense);
+  min-inline-size: var(--yc-control-h-dense);
+  padding-inline: 0;
+}
+
 .new-session__support,
 .new-session__empty {
   color: var(--yc-text-muted);
@@ -426,8 +447,17 @@ body:has(.app) {
   justify-content: flex-end;
 }
 
+.sessions-page__heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2);
+  min-inline-size: 0;
+}
+
 .sessions-page__title {
   overflow: hidden;
+  min-inline-size: 0;
   margin: 0;
   font-size: var(--yc-size-lg);
   font-weight: var(--yc-weight-semibold);
@@ -490,7 +520,6 @@ body:has(.app) {
   font: inherit;
   font-size: var(--yc-size-sm);
   text-align: start;
-  cursor: pointer;
   transition:
     background-color var(--yc-dur-quick) var(--yc-ease-standard),
     color var(--yc-dur-quick) var(--yc-ease-standard),
@@ -550,10 +579,19 @@ body:has(.app) {
     display: grid;
     align-content: start;
     gap: var(--yc-space-2);
-    max-block-size: calc(100dvh - var(--yc-header-h) - var(--yc-status-strip-h) - var(--yc-space-8));
+    max-block-size: min(calc(100dvh - var(--yc-header-h) - var(--app-strip-h) - var(--yc-space-8)), var(--workspace-nav-available, 100dvh));
     overflow-y: auto;
     padding-block: var(--yc-space-1);
+    scroll-padding-block-end: var(--yc-space-8);
     overscroll-behavior: contain;
+  }
+
+  .workspace-nav[data-more-below] {
+    mask-image: linear-gradient(to bottom, black calc(100% - var(--yc-space-6)), transparent);
+  }
+
+  @media (forced-colors: active) {
+    .workspace-nav[data-more-below] { mask-image: none; }
   }
 
   .sessions-page__workspace-select {
@@ -582,9 +620,10 @@ body:has(.app) {
 
 .workspace__rail .pane__head--sessions .pane__title { grid-area: title; }
 .workspace__rail .pane__head--sessions .new-session__trigger { grid-area: new; justify-self: start; }
-.session-panel__collapse { grid-area: collapse; display: grid; place-items: center; inline-size: var(--yc-hit-min); block-size: var(--yc-hit-min); border: var(--yc-border-width) solid var(--yc-border); border-radius: var(--yc-radius-md); background: var(--yc-surface-raised); color: var(--yc-text-muted); cursor: pointer; }
+.session-panel__collapse { grid-area: collapse; display: grid; place-items: center; inline-size: var(--yc-hit-min); block-size: var(--yc-hit-min); border: var(--yc-border-width) solid var(--yc-border); border-radius: var(--yc-radius-md); background: var(--yc-surface-raised); color: var(--yc-text-muted); }
 .session-panel__collapse:hover { color: var(--yc-text); background: var(--yc-surface-sunken); }
 .session-panel__collapse:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
+.workspace__rail-expand { margin: var(--yc-space-4) auto 0; }
 
 .page-head {
   display: grid;
@@ -645,16 +684,10 @@ body:has(.app) {
   color: inherit;
   font: inherit;
   text-align: start;
-  cursor: pointer;
 }
 
 .session-row:hover:not(:disabled) {
   background: var(--yc-surface-sunken);
-}
-
-.session-row:disabled,
-.sessions-table__select:disabled {
-  cursor: default;
 }
 
 .session-row--active {
@@ -770,7 +803,6 @@ body:has(.app) {
   color: var(--yc-text-muted);
   font-family: var(--yc-font-mono);
   font-size: var(--yc-size-xs);
-  cursor: pointer;
 }
 
 .session-filters__option--active {
@@ -1011,7 +1043,6 @@ body:has(.app) {
   background: var(--yc-surface-sunken);
   font-size: var(--yc-size-sm);
   line-height: var(--yc-leading-sm);
-  cursor: pointer;
 }
 
 .question__option + .question__option {
@@ -1059,153 +1090,12 @@ body:has(.app) {
   font: inherit;
 }
 
-/* --- activity and queue ------------------------------------------------- */
-
-.activity {
-  display: grid;
-  gap: 2px;
-}
-
-.activity-row {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: var(--yc-space-3);
-  align-items: start;
-  padding: var(--yc-space-2) var(--yc-space-3);
-  border: var(--yc-border-width) solid var(--yc-border);
-  border-radius: var(--yc-radius-md);
-  background: var(--yc-surface-raised);
-}
-
-.activity-row__icon {
-  color: var(--yc-text-muted);
-  margin-block-start: 2px;
-}
-
-.activity-row__body {
-  display: grid;
-  gap: 2px;
-  min-inline-size: 0;
-}
-
-.activity-row__title {
-  font-size: var(--yc-size-sm);
-  font-weight: var(--yc-weight-medium);
-  overflow-wrap: anywhere;
-}
-
-.activity-row__detail {
-  color: var(--yc-text-muted);
-  font-family: var(--yc-font-mono);
-  font-size: var(--yc-size-2xs);
-}
-
-.activity-row__view {
-  justify-self: start;
-  min-block-size: var(--yc-control-h);
-}
-
-.activity-row__patch {
-  grid-column: 1 / -1;
-  min-inline-size: 0;
-  max-inline-size: 100%;
-}
-
-.activity-row__status {
-  color: var(--yc-text-muted);
-  font-family: var(--yc-font-mono);
-  font-size: var(--yc-size-2xs);
-  text-transform: capitalize;
-}
-
-/* An approval is a decision waiting for a human, so it is separated from a report. */
-.activity-row--approval {
-  background: var(--yc-yellow-soft);
-}
-
-.activity-row--approval .activity-row__status {
-  color: var(--yc-yellow-strong);
-}
-
-.activity-row--approval .activity-row__icon {
-  color: var(--yc-yellow-strong);
-}
-
-.queue {
-  display: grid;
-  gap: var(--yc-space-3);
-}
-
-.queue__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--yc-space-2);
-}
-
-.queue__count {
-  font-size: var(--yc-size-2xs);
-  color: var(--yc-text-muted);
-}
-
-.queue-row {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--yc-space-3);
-  min-block-size: var(--yc-hit-min);
-  padding: var(--yc-space-2) var(--yc-space-3);
-  border: var(--yc-border-width) solid color-mix(in srgb, var(--yc-yellow) 45%, var(--yc-border));
-  border-radius: var(--yc-radius-md);
-  background: color-mix(in srgb, var(--yc-yellow-soft) 50%, var(--yc-surface-raised));
-  font-size: var(--yc-size-xs);
-}
-
-.queue-row__icon {
-  color: var(--yc-yellow-strong);
-}
-
-.queue-row--hard {
-  border: 2px solid var(--yc-danger);
-  background: color-mix(in srgb, var(--yc-danger-soft) 60%, var(--yc-surface-raised));
-}
-
-.queue-row--hard .queue-row__icon,
-.queue-row--hard .queue-row__detail {
-  color: var(--yc-danger);
-}
-
-.queue-row__body {
-  display: grid;
-  gap: 2px;
-  min-inline-size: 0;
-}
-
-.queue-row__title {
-  font-weight: var(--yc-weight-semibold);
-  overflow-wrap: anywhere;
-}
-
-.queue-row__detail {
-  color: var(--yc-text-muted);
-}
-
 /* --- screen compositions ---------------------------------------------- */
 
 .app--sessions .workspace__main,
-.app--activity .workspace__main,
 .app--settings .workspace__main,
 .app--empty .workspace__main {
   grid-column: 1 / -1;
-}
-
-.app--settings .workspace__scroll {
-  inline-size: min(100%, 1180px);
-  margin-inline: auto;
-}
-
-.app--activity .workspace__scroll {
-  padding: 0;
 }
 
 /* Notices keep the top of the column; the explanation centers in the space below. */
@@ -1325,13 +1215,33 @@ body:has(.app) {
 
 .conversation-jump-slot { display: none; }
 
-@media (max-width: 1023px) {
-  .app--conversation.app--selected .conversation-jump-slot:has(.transcript-navigation__mobile-controls--visible) {
-    display: flex;
-    justify-content: flex-end;
-    inline-size: min(calc(100% - 2 * var(--yc-gutter)), var(--remote-column));
-    margin-inline: auto;
-    padding-block: var(--yc-space-2) var(--yc-space-3);
+.app--sessions .conversation-jump-slot {
+  position: relative;
+  display: block;
+  block-size: 0;
+  inline-size: calc(100% - 2 * var(--yc-gutter));
+  margin-inline: auto;
+}
+
+.app--sessions .workspace__scroll {
+  padding-block-end: var(--yc-space-20);
+}
+
+.app--conversation.app--selected:not(.app--office, .app--new-session, .app--selected-loading) .conversation-jump-slot {
+  position: relative;
+  display: block;
+  block-size: 0;
+  inline-size: min(calc(100% - 2 * var(--yc-gutter)), var(--remote-column));
+  margin-inline: auto;
+}
+
+.app--conversation.app--selected:not(.app--office, .app--new-session) .workspace__scroll {
+  padding-block-end: var(--yc-space-20);
+}
+
+@media (min-width: 1024px) {
+  .app--conversation.app--selected:not(.app--office, .app--new-session, .app--selected-loading) .conversation-jump-slot {
+    inline-size: min(calc(100% - 2 * var(--yc-gutter) - var(--yc-space-12)), var(--remote-column));
   }
 }
 
@@ -1432,7 +1342,6 @@ body:has(.app) {
   font: inherit;
   font-weight: inherit;
   text-align: start;
-  cursor: pointer;
 }
 
 .sessions-table__name {
@@ -1449,58 +1358,6 @@ body:has(.app) {
 
 .sessions-table__updated {
   white-space: nowrap;
-}
-
-/* Decisions lead the page in one column; from 1280 they take a side column beside
-   the event feed, the first width where both keep a full action row. */
-.activity-page {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-content: start;
-  min-block-size: 100%;
-  padding: 0;
-}
-
-@media (min-width: 1280px) {
-  .activity-page {
-    grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
-    align-content: stretch;
-  }
-}
-
-.activity-page__events,
-.activity-page__decisions {
-  padding: var(--yc-space-5);
-}
-
-@media (min-width: 1024px) {
-  .activity-page__events,
-  .activity-page__decisions {
-    padding: var(--yc-space-3);
-  }
-}
-
-.activity-page__decisions {
-  order: -1;
-  border-block-end: var(--yc-border-width) solid var(--yc-border);
-  background: var(--yc-surface-sunken);
-}
-
-@media (min-width: 1280px) {
-  .activity-page__decisions {
-    order: 0;
-    border-block-end: 0;
-    border-inline-start: var(--yc-border-width) solid var(--yc-border);
-  }
-}
-
-.activity-page .page-head__title {
-  font-size: var(--yc-size-md);
-  line-height: var(--yc-leading-md);
-}
-
-.activity-page .request {
-  margin-block-start: var(--yc-space-3);
 }
 
 .account-card {
@@ -1593,13 +1450,16 @@ body:has(.app) {
   }
 
   .app--conversation.app--selected.app--rail-collapsed .workspace {
-    grid-template-columns: minmax(0px, 0px) minmax(0, 1fr);
+    --rail-collapsed: calc(var(--yc-hit-min) + 2 * var(--yc-space-2));
+    grid-template-columns: minmax(var(--rail-collapsed), var(--rail-collapsed)) minmax(0, 1fr);
   }
 
   .app--conversation.app--selected.app--rail-collapsed .workspace__rail {
     overflow: hidden;
-    border-inline-end: 0;
-    pointer-events: none;
+  }
+
+  .app--conversation.app--selected.app--rail-collapsed .workspace__rail > .pane {
+    display: none;
   }
 
   .remote-nav {
@@ -1745,15 +1605,6 @@ body:has(.app) {
   .settings {
     gap: var(--yc-space-6);
   }
-
-  .activity-page__events,
-  .activity-page__decisions {
-    padding: var(--yc-space-3);
-  }
-
-  .activity-page .requests {
-    gap: var(--yc-space-3);
-  }
 }
 
 @media (min-width: 768px) and (max-width: 1023px) {
@@ -1799,10 +1650,6 @@ body:has(.app) {
   .settings .button {
     min-block-size: var(--yc-hit-min);
   }
-
-  .activity-page .request__actions .button {
-    min-block-size: var(--yc-hit-min);
-  }
 }
 
 /* On a compact screen the answers share the footer row and wrap as a group. */
@@ -1817,8 +1664,12 @@ body:has(.app) {
     inline-size: min(150px, calc(100vw - 174px));
   }
 
-  .app .app-header__end > :not(:first-child) {
+  .app .app-header__end > :not(.yc-notification-center, .app-header__team) {
     display: none;
+  }
+
+  .notification-table {
+    table-layout: auto;
   }
 
   .notification-table th,
@@ -1827,50 +1678,15 @@ body:has(.app) {
   }
 
   .notification-table thead th:not(:first-child) {
-    inline-size: 72px;
-    white-space: normal;
+    inline-size: auto;
   }
-}
-
-.mutation {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--yc-space-2);
-  padding: var(--yc-space-2) var(--yc-space-3);
-  margin-block-end: var(--yc-space-2);
-  border-radius: var(--yc-radius-sm);
-  border: var(--yc-border-width) solid var(--yc-border);
-  background: var(--yc-surface);
-  font-size: var(--yc-size-2xs);
-  color: var(--yc-text-muted);
-}
-
-.mutation--unknown {
-  border-color: color-mix(in srgb, var(--yc-yellow) 45%, var(--yc-border));
-  background: var(--yc-yellow-soft);
-  color: var(--yc-yellow-strong);
-}
-
-.mutation--failed {
-  border-color: color-mix(in srgb, var(--yc-danger) 45%, var(--yc-border));
-  background: var(--yc-danger-soft);
-  color: var(--yc-danger);
-}
-
-.mutation__label {
-  font-weight: var(--yc-weight-semibold);
-}
-
-.mutation__detail {
-  color: inherit;
 }
 
 /* --- compact navigation ------------------------------------------------- */
 
 .bottom-nav {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   border-block-start: var(--yc-border-width) solid var(--yc-border);
   background: color-mix(in srgb, var(--yc-bg) 92%, transparent);
   backdrop-filter: blur(12px);
@@ -1921,6 +1737,10 @@ body:has(.app) {
 .settings__section:last-child {
   border-block-end: 0;
   padding-block-end: 0;
+}
+
+.overlay--pwa-install .overlay__body {
+  padding: var(--yc-space-4);
 }
 
 .settings__head {
@@ -2261,8 +2081,11 @@ body:has(.app) {
   color: var(--yc-text);
 }
 
-.workspace__topbar [aria-label="Open Team"] { transition: background-color var(--yc-dur-base) var(--yc-ease-standard), border-color var(--yc-dur-base) var(--yc-ease-standard), color var(--yc-dur-base) var(--yc-ease-standard); }
-.workspace__topbar [aria-label="Open Team"][aria-expanded="true"] { border-color: var(--yc-green-strong); background: var(--yc-green-soft); color: var(--yc-green-strong); }
+.app-header__team { gap: var(--yc-space-1); min-inline-size: var(--yc-control-h); padding-inline: var(--yc-space-2); border-radius: var(--yc-radius-pill); font-family: var(--yc-font-mono); transition: background-color var(--yc-dur-base) var(--yc-ease-standard), border-color var(--yc-dur-base) var(--yc-ease-standard), color var(--yc-dur-base) var(--yc-ease-standard); }
+.app-header__team[aria-expanded="true"] { border-color: transparent; background: var(--yc-green-soft); color: var(--yc-green-strong); }
+.app-header__team[inert] { clip-path: inset(100%); }
+.app-header__team svg { flex: none; }
+.app-header__team-count { font-variant-numeric: tabular-nums; }
 
 .office-settings .list__control.filters {
   display: flex;
@@ -2356,13 +2179,15 @@ body:has(.app) {
   gap: var(--yc-space-2);
 }
 
+.presentation-switch .filters__option svg { display: block; flex: none; }
+
 .team-control__panel {
   position: fixed;
   z-index: var(--yc-z-nav);
-  inset-block-start: calc(var(--yc-header-h) + var(--yc-status-strip-h) + var(--yc-space-3));
+  inset-block-start: calc(var(--yc-header-h) + var(--app-strip-h) + var(--yc-space-3));
   inset-inline-end: var(--yc-space-4);
   inline-size: min(29rem, calc(100vw - 2 * var(--yc-space-4)));
-  max-block-size: calc(100dvh - var(--yc-header-h) - var(--yc-status-strip-h) - 2 * var(--yc-space-4));
+  max-block-size: calc(100dvh - var(--yc-header-h) - var(--app-strip-h) - 2 * var(--yc-space-4));
   overflow: auto;
   padding: var(--yc-space-4);
   border: var(--yc-border-width) solid var(--yc-border);
@@ -2381,7 +2206,6 @@ body:has(.app) {
 :root { --yc-phone-layout: 0; }
 @media (max-width: 767px), (max-height: 599px) and (pointer: coarse) {
   :root { --yc-phone-layout: 1; }
-  #office-settings { display: none; }
 }
 
 .bottom-nav__icon {
@@ -2401,7 +2225,7 @@ body:has(.app) {
     inset-block-start: auto;
     inset-block-end: 0;
     inline-size: 100%;
-    max-block-size: min(78dvh, calc(100dvh - var(--yc-header-h) - var(--yc-status-strip-h) - var(--yc-space-4)));
+    max-block-size: min(78dvh, calc(100dvh - var(--yc-header-h) - var(--app-strip-h) - var(--yc-space-4)));
     border-radius: var(--yc-radius-xl) var(--yc-radius-xl) 0 0;
     padding-block-end: env(safe-area-inset-bottom);
   }
@@ -2416,5 +2240,33 @@ body:has(.app) {
 @media (prefers-reduced-motion: no-preference) {
   .live-dot {
     animation: yc-pulse 1.6s var(--yc-ease-standard) infinite;
+  }
+}
+
+/* The owned fine-pointer scrollbar takes layout space, so primary scroll regions keep
+   its gutter reserved and never shift when overflow appears. The conversation's
+   column rows outside the scroller stop at the same edge, keeping one column with the
+   composer, while full-width bands still reach the window edge. */
+@supports (scrollbar-gutter: stable) and selector(::-webkit-scrollbar) {
+  @media (min-width: 768px) and (pointer: fine) and (forced-colors: none) {
+    .workspace__scroll {
+      scrollbar-gutter: stable;
+    }
+
+    .app--empty .workspace__scroll {
+      scrollbar-gutter: auto;
+    }
+
+    .app--conversation.app--selected .workspace__main {
+      grid-template-columns: minmax(0, 1fr) var(--yc-scrollbar-size);
+    }
+
+    .app--conversation.app--selected .workspace__main > * {
+      grid-column: 1;
+    }
+
+    .app--conversation.app--selected .workspace__main > :is(.workspace__scroll, .workspace__topbar, .subagent-resident) {
+      grid-column: 1 / -1;
+    }
   }
 }

@@ -13,18 +13,35 @@ import {
   parseChunkedValue,
   parsePublicKey,
   parsePushSubscription,
-  parsePushRemoval,
+  parsePushEndpoint,
+  parsePushTestResponse,
   parseRelayToAgentMessage,
+  noticePageValue,
+  noticeSequence,
+  parseNoticePage,
+  parseRelayToClientMessage,
   remoteError,
   remoteOperations,
   remoteSessionOperations,
   requireSession,
+  isNoticeRequest,
   serializeEvent,
+  serializeNoticeFrame,
   serializeRequest,
   serializeResponse,
   serializeSessions,
+  type RemoteNoticeFrame,
   type RemoteOperation,
 } from "../src/index"
+
+test("notice cursors identify one positive safe integer without aliases", () => {
+  expect(noticeSequence("ntc_1")).toBe(1)
+  expect(noticeSequence("ntc_999999999999999")).toBe(999999999999999)
+  for (const id of ["ntc_0", "ntc_01", "ntc_9007199254740993", "ntc_1.0", "ntc_-1"])
+    expect(noticeSequence(id)).toBeUndefined()
+  for (const id of ["ntc_0", "ntc_01", "ntc_9007199254740993"])
+    expect(parseClientMessage(JSON.stringify({ type: "request", id: "req", operation: "notice.read", input: { ids: [id] } })).ok).toBe(false)
+})
 
 test("scoped attachment chunks stay within the client frame and require ordered upload fields", () => {
   const input = { uploadID: "4ab94d33-6e6b-41a3-a638-f0a6596854a9", index: 0, last: false, data: "AAAA" }
@@ -68,6 +85,37 @@ test("compaction history is a read-only Session-scoped operation with no caller 
     expect(parseClientMessage(JSON.stringify({ ...request, input })).ok).toBe(false)
 })
 
+test("manual compaction admits only a Session and a stable compaction ID", () => {
+  const frame = { type: "request", id: "req_compact", operation: "session.compact", sessionID: "ses_1", input: { id: "cmp_web_1" } }
+  expect(parseClientMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+  expect(parseRelayToAgentMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+  expect(parseClientMessage(JSON.stringify({ ...frame, sessionID: undefined }))).toMatchObject({ ok: false, error: { code: "session_required" } })
+  for (const input of [undefined, {}, { id: "msg_wrong" }, { id: "cmp_" }, { id: "cmp_web_1", directory: "/private" }, { id: "cmp_web_1", workspaceID: "wsp_other" }])
+    expect(parseClientMessage(JSON.stringify({ ...frame, input })).ok).toBe(false)
+})
+
+test("machine keep-awake controls are global and accept only the explicit enabled flag", () => {
+  const read = { type: "request", id: "req_awake", operation: "machine.keepAwake.get" }
+  const write = { ...read, operation: "machine.keepAwake.set", input: { enabled: true } }
+  for (const frame of [read, write, { ...write, input: { enabled: false } }]) {
+    expect(parseClientMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+    expect(parseRelayToAgentMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+    expect(parseClientMessage(JSON.stringify({ ...frame, sessionID: "ses_1" })).ok).toBe(false)
+  }
+  for (const input of [undefined, {}, { enabled: "true" }, { enabled: true, directory: "/private" }, { enabled: true, workspaceID: "wsp_other" }])
+    expect(parseClientMessage(JSON.stringify({ ...write, input })).ok).toBe(false)
+  expect(parseClientMessage(JSON.stringify({ ...read, input: {} })).ok).toBe(false)
+})
+
+test("captured changes is a read-only Session-scoped paged operation without caller placement", () => {
+  const frame = { type: "request", id: "req_changes", operation: "session.capturedChanges.list", sessionID: "ses_root" }
+  expect(parseClientMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+  expect(parseRelayToAgentMessage(JSON.stringify({ ...frame, input: { cursor: "opaque_cursor" } }))).toMatchObject({ ok: true })
+  expect(parseClientMessage(JSON.stringify({ ...frame, sessionID: undefined }))).toMatchObject({ ok: false, error: { code: "session_required" } })
+  for (const input of [{ directory: "/private" }, { workspaceID: "wsp_other" }, { cursor: "" }, { cursor: "x".repeat(257) }, { limit: 1 }, {}])
+    expect(parseClientMessage(JSON.stringify({ ...frame, input })).ok).toBe(false)
+})
+
 test("Team operations stay root-scoped with bounded child, shell, side-chat, and economics inputs", () => {
   const request = (operation: string, input?: unknown) => ({ type: "request", id: "team_1", sessionID: "ses_root", operation,
     ...(input === undefined ? {} : { input }) })
@@ -106,9 +154,20 @@ test("relay-only cancel frames cannot be forged by a browser", () => {
 })
 
 test("push subscription input admits only bounded known push services and key shapes", () => {
-  const input = { endpoint: "https://fcm.googleapis.com/fcm/send/abc", keys: { p256dh: "BA" + "A".repeat(85), auth: "A".repeat(22) } }
+  const categories = { "agent-completed": true, "approval-requested": false, "machine-offline": true }
+  const input = { endpoint: "https://fcm.googleapis.com/fcm/send/abc", keys: { p256dh: "BA" + "A".repeat(85), auth: "A".repeat(22) }, categories }
   expect(parsePushSubscription(input)).toMatchObject({ ok: true, value: input })
-  expect(parsePushRemoval({ endpoint: input.endpoint })).toMatchObject({ ok: true, value: { endpoint: input.endpoint } })
+  expect(parsePushEndpoint({ endpoint: input.endpoint })).toMatchObject({ ok: true, value: { endpoint: input.endpoint } })
+  const renewal = { endpoint: "https://web.push.apple.com/renewed", keys: input.keys, replaces: input.endpoint }
+  expect(parsePushSubscription(renewal)).toEqual({ ok: true, value: renewal })
+  for (const invalid of [
+    { endpoint: input.endpoint, keys: input.keys },
+    { ...input, replaces: input.endpoint },
+    { ...renewal, replaces: "https://evil.example/old" },
+    { ...input, categories: { "agent-completed": true, "approval-requested": true } },
+    { ...input, categories: { ...categories, "machine-offline": "yes" } },
+    { ...input, categories: { ...categories, test: true } },
+  ]) expect(parsePushSubscription(invalid).ok).toBe(false)
   for (const endpoint of ["https://updates.push.services.mozilla.com/wpush/abc", "https://web.push.apple.com/Q", "https://foo.push.apple.com/Q", "https://foo.notify.windows.com/WNS"])
     expect(parsePushSubscription({ ...input, endpoint }).ok).toBe(true)
   for (const endpoint of ["http://fcm.googleapis.com/send", "https://fcm.googleapis.com.evil.example/send",
@@ -119,6 +178,14 @@ test("push subscription input admits only bounded known push services and key sh
     { ...input, keys: { ...input.keys, p256dh: "short" } },
     { ...input, extra: "untrusted" },
   ]) expect(parsePushSubscription(invalid).ok).toBe(false)
+})
+
+test("push test responses report only the push service outcome and its HTTP status", () => {
+  for (const value of [{ outcome: "accepted", status: 201 }, { outcome: "rejected", status: 403 }, { outcome: "expired", status: 410 }, { outcome: "unreachable" }] as const)
+    expect(parsePushTestResponse(value)).toEqual({ ok: true, value })
+  for (const value of [{ outcome: "delivered", status: 201 }, { outcome: "accepted" }, { outcome: "unreachable", status: 0 },
+    { outcome: "accepted", status: 201, endpoint: "https://fcm.googleapis.com/fcm/send/abc" }, { outcome: "rejected", status: 99 }])
+    expect(parsePushTestResponse(value).ok).toBe(false)
 })
 
 test("usage operations are global and validate refresh and bounded ReportInput", () => {
@@ -439,8 +506,11 @@ describe("remote operations", () => {
       "session.active",
       "session.get",
       "session.messages",
+      "session.capturedChanges.list",
       "session.compaction.list",
+      "session.compact",
       "session.snapshot",
+      "session.pending.list",
       "session.attachment.read",
       "session.message.stream",
       "session.todo.list",
@@ -467,7 +537,6 @@ describe("remote operations", () => {
       "session.form.list",
       "session.form.reply",
       "session.form.cancel",
-      "session.fileChange.list",
       "session.shell.output",
       "session.autonomy.get",
       "session.autonomy.set",
@@ -486,6 +555,8 @@ describe("remote operations", () => {
       "usage.providers",
       "usage.summary",
       "usage.report",
+      "machine.keepAwake.get",
+      "machine.keepAwake.set",
     ])
     expect(remoteOperations.filter(requireSession)).toEqual([...remoteSessionOperations])
     expect(requireSession("workspace.list")).toBe(false)
@@ -497,6 +568,9 @@ describe("remote operations", () => {
     expect(requireSession("session.family.activity")).toBe(true)
     expect(parseAgentMessage('{"type":"response","id":"r","ok":false,"error":{"code":"subagent_read_only","message":"Managed subagent"}}')).toMatchObject({ ok: true })
     expect(requireSession("session.goal.stop")).toBe(true)
+    expect(requireSession("session.compact")).toBe(true)
+    expect(requireSession("machine.keepAwake.get")).toBe(false)
+    expect(requireSession("machine.keepAwake.set")).toBe(false)
     expect(RemoteProtocolVersion).toBe(3)
     expect(RemoteWebSocketPath).toEqual({ client: "/ws/v3/client", agent: "/ws/v3/agent" })
     expect(parseClientMessage('{"type":"request","id":"r","operation":"session.question.list","sessionID":"ses_1"}').ok).toBe(false)
@@ -507,11 +581,24 @@ describe("remote operations", () => {
     const status = { type: "status" as const, running: ["ses_a"], attention: ["ses_b"] }
     expect(parseAgentMessage(JSON.stringify(status))).toEqual({ ok: true, value: status })
     expect(parseClientMessage(JSON.stringify(status)).ok).toBe(false)
+    expect(parseAgentMessage(JSON.stringify({ ...status, outstanding: ["ses_c"] }))).toEqual({
+      ok: true, value: { ...status, outstanding: ["ses_c"] },
+    })
+    expect(parseAgentMessage(JSON.stringify({ ...status, attention: ["ses_b", "ses_c"], failed: ["ses_c"] }))).toEqual({
+      ok: true, value: { ...status, attention: ["ses_b", "ses_c"], failed: ["ses_c"] },
+    })
     for (const frame of [
+      { type: "status", running: [], attention: ["ses_b"], failed: ["ses_c"] },
+      { type: "status", running: [], attention: ["ses_b"], failed: ["ses_b", "ses_b"] },
+      { type: "status", running: [], attention: ["ses_b"], failed: ["not-session"] },
+      { type: "status", running: [], attention: ["ses_b"], failed: "ses_b" },
+      { type: "status", running: [], attention: Array.from({ length: 500 }, (_, index) => `ses_${index}`), failed: Array.from({ length: 501 }, (_, index) => `ses_${index}`) },
       { type: "status", running: ["ses_a", "ses_a"], attention: [] },
       { type: "status", running: ["ses_a"], attention: ["not-session"] },
       { type: "status", running: [], attention: [], secret: "x" },
       { type: "status", running: Array.from({ length: 501 }, (_, index) => `ses_${index}`), attention: [] },
+      { type: "status", running: [], attention: [], outstanding: ["ses_a", "ses_a"] },
+      { type: "status", running: [], attention: [], outstanding: Array.from({ length: 501 }, (_, index) => `ses_${index}`) },
     ]) expect(parseAgentMessage(JSON.stringify(frame)).ok).toBe(false)
   })
 
@@ -527,12 +614,12 @@ describe("remote operations", () => {
 
     const reads: readonly RemoteOperation[] = [
       "session.snapshot",
+      "session.pending.list",
       "session.compaction.list",
       "session.permission.list",
       "session.guardrail.status",
       "session.guardrail.request.list",
       "session.form.list",
-      "session.fileChange.list",
       "session.shell.output",
       "session.autonomy.get",
     ]
@@ -619,5 +706,145 @@ describe("device authentication shapes", () => {
       code: "session_not_allowed",
       message: "Session is not served by the connected agent",
     })
+  })
+})
+
+describe("notice log contract", () => {
+  const notice = { id: "ntc_1", category: "approval-requested", sessionID: "ses_a", createdAt: 1_700_000_000_000 } as const
+  const request = (operation: string, input?: unknown, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ type: "request", id: "req_1", operation, ...(input === undefined ? {} : { input }), ...extra })
+
+  test("admits the relay-local notice operations with bounded strict input", () => {
+    expect(parseClientMessage(request("notice.subscribe"))).toEqual({ ok: true, value: { type: "request", id: "req_1", operation: "notice.subscribe" } })
+    expect(parseClientMessage(request("notice.readAll"))).toEqual({ ok: true, value: { type: "request", id: "req_1", operation: "notice.readAll" } })
+    expect(parseClientMessage(request("notice.list", { before: "ntc_51" }))).toEqual({
+      ok: true, value: { type: "request", id: "req_1", operation: "notice.list", input: { before: "ntc_51" } },
+    })
+    expect(parseClientMessage(request("notice.read", { ids: ["ntc_1", "ntc_2"] }))).toEqual({
+      ok: true, value: { type: "request", id: "req_1", operation: "notice.read", input: { ids: ["ntc_1", "ntc_2"] } },
+    })
+    expect(isNoticeRequest({ type: "request", id: "r", operation: "notice.read", input: { ids: ["ntc_1"] } })).toBe(true)
+    expect(isNoticeRequest({ type: "request", id: "r", operation: "session.list" })).toBe(false)
+    expect(isNoticeRequest({ type: "ping" })).toBe(false)
+    const ids = (count: number) => Array.from({ length: count }, (_, index) => `ntc_${index + 1}`)
+    expect(parseClientMessage(request("notice.read", { ids: ids(RemoteLimits.maxNoticeBatch) })).ok).toBe(true)
+    for (const frame of [
+      request("notice.subscribe", {}),
+      request("notice.subscribe", { push: null }),
+      request("notice.subscribe", { push: "A".repeat(43) }),
+      request("notice.readAll", { ids: [] }),
+      request("notice.subscribe", undefined, { sessionID: "ses_a" }),
+      request("notice.list"),
+      request("notice.list", {}),
+      request("notice.list", { before: "ses_1" }),
+      request("notice.list", { before: "ntc_1", extra: true }),
+      request("notice.list", { before: "ntc_1234567890123456" }),
+      request("notice.read"),
+      request("notice.read", { ids: [] }),
+      request("notice.read", { ids: ids(RemoteLimits.maxNoticeBatch + 1) }),
+      request("notice.read", { ids: ["ntc_1", "ntc_1"] }),
+      request("notice.read", { ids: ["../x"] }),
+      request("notice.read", { ids: ["ntc_x"] }),
+      request("notice.read", { ids: [1] }),
+      request("notice.read", { ids: ["ntc_1"], extra: true }),
+    ]) expect(parseClientMessage(frame).ok).toBe(false)
+  })
+
+  test("keeps notice operations off the agent surface and out of the forwarded operation set", () => {
+    expect(parseRelayToAgentMessage(request("notice.subscribe")).ok).toBe(false)
+    expect(parseRelayToAgentMessage(request("notice.readAll")).ok).toBe(false)
+    expect(remoteOperations.some((operation) => operation.startsWith("notice."))).toBe(false)
+  })
+
+  test("parses relay frames for a browser and refuses to let an agent originate them", () => {
+    const frames: RemoteNoticeFrame[] = [
+      { type: "notice.added", notices: [notice, { ...notice, id: "ntc_2", category: "agent-completed" }], total: 9 },
+      { type: "notice.removed", ids: ["ntc_1", "ntc_2"], total: 0 },
+      { type: "notice.cleared" },
+      { type: "notice.unavailable" },
+      { type: "notice.offline", at: 1_790_000_000_000 },
+      { type: "notice.present", items: [{ kind: "notice", notice }, { kind: "notice", notice: { ...notice, id: "ntc_2" } }, { kind: "offline", at: 1_790_000_000_000 }] },
+    ]
+    for (const frame of frames) {
+      expect(parseRelayToClientMessage(JSON.stringify(frame))).toEqual({ ok: true, value: frame })
+      expect(serializeNoticeFrame(frame)).toBe(JSON.stringify(frame))
+      expect(parseAgentMessage(JSON.stringify(frame)).ok).toBe(false)
+      expect(parseClientMessage(JSON.stringify(frame)).ok).toBe(false)
+    }
+    expect(parseRelayToClientMessage('{"type":"status","running":["ses_a"],"attention":[]}')).toEqual({
+      ok: true, value: { type: "status", running: ["ses_a"], attention: [] },
+    })
+    expect(parseRelayToClientMessage('{"type":"response","id":"r","ok":true,"value":null}')).toEqual({
+      ok: true, value: { type: "response", id: "r", ok: true, value: null },
+    })
+    expect(parseRelayToClientMessage('{"type":"ping"}')).toEqual({ ok: true, value: { type: "ping" } })
+  })
+
+  test("rejects malformed or oversized notice frames", () => {
+    const many = Array.from({ length: RemoteLimits.maxNoticeBatch + 1 }, (_, index) => ({ ...notice, id: `ntc_${index}` }))
+    for (const frame of [
+      { type: "notice.snapshot", notices: [], total: 0 },
+      { type: "notice.added", notices: [] , total: 0 },
+      { type: "notice.added", notices: [notice] },
+      { type: "notice.added", notices: [notice], total: -1 },
+      { type: "notice.added", notices: [notice], total: 1.5 },
+      { type: "notice.added", notices: [{ ...notice, category: "machine-offline" }], total: 1 },
+      { type: "notice.added", notices: [{ ...notice, sessionID: "not-a-session" }], total: 1 },
+      { type: "notice.added", notices: [{ ...notice, createdAt: -1 }], total: 1 },
+      { type: "notice.added", notices: [{ ...notice, createdAt: 1.5 }], total: 1 },
+      { type: "notice.added", notices: [{ ...notice, id: "../x" }], total: 1 },
+      { type: "notice.added", notices: [{ ...notice, title: "secret" }], total: 1 },
+      { type: "notice.added", notices: [notice, notice], total: 2 },
+      { type: "notice.added", notices: many, total: many.length },
+      { type: "notice.added", notices: [notice], total: 1, extra: true },
+      { type: "notice.removed", ids: [], total: 0 },
+      { type: "notice.removed", ids: ["ntc_1"] },
+      { type: "notice.removed", ids: ["ntc_1", "ntc_1"], total: 0 },
+      { type: "notice.removed", ids: many.map((entry) => entry.id), total: 0 },
+      { type: "notice.removed", ids: [7], total: 0 },
+      { type: "notice.cleared", total: 0 },
+      { type: "notice.unavailable", reason: "storage_full" },
+      { type: "notice.offline" },
+      { type: "notice.offline", at: 0 },
+      { type: "notice.offline", at: 1.5 },
+      { type: "notice.offline", at: "1790000000000" },
+      { type: "notice.offline", at: 1, deviceID: "dev_1" },
+      { type: "notice.present", items: [] },
+      { type: "notice.present" },
+      { type: "notice.present", items: [{ kind: "notice", notice }, { kind: "notice", notice }] },
+      { type: "notice.present", items: [{ kind: "offline", at: 5 }, { kind: "offline", at: 5 }] },
+      { type: "notice.present", items: [{ kind: "offline", at: 0 }] },
+      { type: "notice.present", items: [{ kind: "offline", at: 1, deviceID: "dev_1" }] },
+      { type: "notice.present", items: [{ kind: "notice", notice: { ...notice, endpoint: "https://fcm.googleapis.com/fcm/send/abc" } }] },
+      { type: "notice.present", items: [{ kind: "push", notice }] },
+      { type: "notice.present", items: many.map((entry) => ({ kind: "notice", notice: entry })) },
+    ]) expect(parseRelayToClientMessage(JSON.stringify(frame)).ok).toBe(false)
+    expect(parseRelayToClientMessage("not json").ok).toBe(false)
+    expect(parseRelayToClientMessage("x".repeat(RemoteLimits.maxAgentMessageChars + 1))).toMatchObject({ ok: false, error: { code: "message_too_large" } })
+  })
+
+  test("validates the page a subscribe or list response carries", () => {
+    const page = { notices: [notice, { ...notice, id: "ntc_2" }], next: "ntc_1", total: 7, unavailable: false }
+    expect(parseNoticePage(page)).toEqual({ ok: true, value: page })
+    expect(parseNoticePage(JSON.parse(JSON.stringify(noticePageValue(page))))).toEqual({ ok: true, value: page })
+    expect(parseNoticePage({ notices: [], total: 0, unavailable: true })).toEqual({ ok: true, value: { notices: [], total: 0, unavailable: true } })
+    const full = Array.from({ length: RemoteLimits.noticePageSize + 1 }, (_, index) => ({ ...notice, id: `ntc_${index}` }))
+    for (const bad of [
+      null, [], "page", {},
+      { notices: [], total: 0 },
+      { notices: [], total: -1, unavailable: false },
+      { notices: [], total: 0, unavailable: "no" },
+      { notices: [], next: "ses_1", total: 0, unavailable: false },
+      { notices: [notice, notice], total: 2, unavailable: false },
+      { notices: full, total: full.length, unavailable: false },
+      { notices: [{ ...notice, title: "secret" }], total: 1, unavailable: false },
+      { notices: [], total: 0, unavailable: false, extra: 1 },
+    ]) expect(parseNoticePage(bad).ok).toBe(false)
+  })
+
+  test("derives the ordering sequence from a notice id only when it is well formed", () => {
+    expect(noticeSequence("ntc_42")).toBe(42)
+    expect(noticeSequence("ntc_999999999999999")).toBe(999_999_999_999_999)
+    for (const id of ["ntc_", "ntc_x", "ntc_1234567890123456", "ses_1", "ntc_-1", "ntc_1.5"]) expect(noticeSequence(id)).toBeUndefined()
   })
 })

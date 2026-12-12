@@ -8,7 +8,7 @@
  */
 
 import type { CreateEnrollmentResponse } from "@ycoding-ai/remote"
-import type { FormAnswerView, FormFieldView, FormView, ShellOutputFetch, ShellOutputView } from "./projection"
+import type { FormAnswerView, FormFieldView, FormView, SessionView, ShellOutputFetch, ShellOutputView } from "./projection"
 
 export type FormDraft = Readonly<Record<string, FormAnswerView[string] | undefined>>
 
@@ -102,7 +102,7 @@ export type RemoteDevice = {
 }
 
 export type RemoteAutonomyMode = "normal" | "yolo" | "goal"
-export type RemoteSessionStatus = "running" | "idle" | "blocked" | "archived"
+export type RemoteSessionStatus = "running" | "idle" | "blocked" | "archived" | "failed"
 
 export type RemoteSessionSummary = {
   readonly id: string
@@ -140,14 +140,6 @@ export type RemoteMessage =
   | { readonly kind: "user"; readonly id: string; readonly text: string }
   | { readonly kind: "assistant"; readonly id: string; readonly parts: readonly RemoteMessagePart[] }
   | { readonly kind: "system"; readonly id: string; readonly text: string }
-
-export type RemoteActivityItem = {
-  readonly id: string
-  readonly kind: "tool" | "terminal" | "file" | "approval"
-  readonly title: string
-  readonly detail?: string
-  readonly status: RemoteToolStatus
-}
 
 export type RemoteApproval = {
   readonly id: string
@@ -187,7 +179,6 @@ export type RemoteViewModel = {
   readonly activeDeviceId?: string
   readonly activeSessionId?: string
   readonly messages: readonly RemoteMessage[]
-  readonly activity: readonly RemoteActivityItem[]
   readonly approvals: readonly RemoteApproval[]
   readonly actions: RemoteActions
 }
@@ -202,6 +193,13 @@ export type ConnectionSummary = {
 export type SessionChip = {
   readonly label: string
   readonly tone: "neutral" | "attention" | "success"
+}
+
+export function capturedChangesVisible(status: SessionView["status"] | undefined, messages: readonly { readonly id: string; readonly kind: string }[], placementMessageID: string): boolean {
+  if (status === undefined) return false
+  if (status !== "running") return true
+  const placement = messages.findIndex((message) => message.id === placementMessageID)
+  return placement >= 0 && messages.slice(placement + 1).some((message) => message.kind === "user")
 }
 
 export function sessionProjectLabel(session: { readonly projectID?: string; readonly directory?: string }): string {
@@ -240,7 +238,6 @@ export function createUnavailableRemoteViewModel(
     devices: [],
     sessions: [],
     messages: [],
-    activity: [],
     approvals: [],
     actions: {
       signIn: fail,
@@ -290,11 +287,16 @@ export function summarizeConnection(state: RemoteConnectionState): ConnectionSum
   return { label: "Not available", detail: describeUnavailableReason(state.reason), tone: "attention" }
 }
 
+export function hasWaitingSession(status: { readonly attention: ReadonlySet<string>; readonly failed: ReadonlySet<string> } | undefined): boolean {
+  return status !== undefined && [...status.attention].some((id) => !status.failed.has(id))
+}
+
 export function sessionStateChips(session: RemoteSessionSummary): readonly SessionChip[] {
   const chips: SessionChip[] = []
   if (session.status === "running") chips.push({ label: "Running", tone: "success" })
   if (session.status === "blocked") chips.push({ label: "Waiting for approval", tone: "attention" })
   if (session.status === "archived") chips.push({ label: "Archived", tone: "neutral" })
+  if (session.status === "failed") chips.push({ label: "Failed", tone: "neutral" })
   if (session.pinned) chips.push({ label: "Pinned", tone: "neutral" })
 
   if (session.autonomy === "goal") chips.push({ label: "Goal", tone: "neutral" })

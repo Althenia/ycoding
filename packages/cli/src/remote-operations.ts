@@ -7,6 +7,8 @@ import { basename, relative, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { Project } from "@ycoding-ai/schema/project"
 import type { FormAnswer, SessionInfo } from "@ycoding-ai/client/promise"
+import { capturedChildSessionIDs, summarizeCapturedChanges } from "@ycoding-ai/client/file-change-summary"
+import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
 import {
   RemoteLimits,
   isSessionID,
@@ -20,6 +22,7 @@ import {
   type RemoteWorkspaceInfo,
   type RemoteFamilyActivity,
   type RemoteUsageReportInput,
+  type RemoteCapturedChangesPage,
 } from "@ycoding-ai/remote"
 import {
   LocalFailure,
@@ -50,6 +53,9 @@ export const unscopedOperations: ReadonlySet<RemoteOperation> = new Set([
 // URL, HTTP method, or Location header.
 
 const maxLogReadItems = 2_000
+const maxCapturedPageChars = 512_000
+const maxCapturedFilesPerPage = 100
+const maxPendingInputs = 200
 
 // One shell-output request returns one page at most: the local default page, so a
 // remote reader pages explicitly instead of asking the device for unbounded output.
@@ -202,6 +208,7 @@ export function createSubscriptions(options: { readonly onChange?: () => void } 
 export type SessionRegistry = {
   readonly ids: () => readonly string[]
   readonly snapshot: () => readonly SessionInfo[]
+  readonly root: (sessionID: string) => string | undefined
   readonly get: (sessionID: string) => Promise<SessionInfo | undefined>
   /** Resolve the Session from the complete backend inventory, then verify its current Location. */
   readonly verify: (sessionID: string) => Promise<SessionInfo | undefined>
@@ -265,6 +272,10 @@ export function createSessionRegistry(input: {
   return {
     ids: () => [...verified.keys()],
     snapshot: () => [...verified.values()],
+    root: (sessionID) => {
+      const session = verified.get(sessionID)
+      return session === undefined ? undefined : rootSessionID(session, verified)
+    },
     get: verify,
     verify,
     refresh: async () => {
@@ -277,10 +288,10 @@ function sessionInventoryChanged(previous: SessionInfo | undefined, current: Ses
   if (previous === undefined) return true
   return JSON.stringify([
     previous.title, previous.agent, previous.model, previous.projectID, previous.location,
-    previous.time.archived, previous.time.pinned,
+    previous.time.archived, previous.time.pinned, previous.time.active,
   ]) !== JSON.stringify([
     current.title, current.agent, current.model, current.projectID, current.location,
-    current.time.archived, current.time.pinned,
+    current.time.archived, current.time.pinned, current.time.active,
   ])
 }
 
@@ -462,6 +473,15 @@ async function requireFileAttachments(local: LocalServer, location: LocalLocatio
   })
 }
 
+async function requireAgentMentions(local: LocalServer, location: LocalLocation, agents: LocalPrompt["agents"]) {
+  if (!agents?.length) return
+  const allowed = new Set((await local.agentList(location))
+    .filter((agent) => !agent.hidden && agent.mode !== "primary" && agent.id !== "btw")
+    .map((agent) => agent.id))
+  if (agents.some((agent) => typeof agent !== "object" || agent === null || !allowed.has(Reflect.get(agent, "name"))))
+    throw new OperationError("invalid_message", "Agent mention is unavailable at the Session Location")
+}
+
 function modelSelection(value: unknown): ModelSelection {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new OperationError("invalid_message", "Invalid model")
   if (Object.keys(value).some((key) => !["providerID", "id", "variant"].includes(key))) throw new OperationError("invalid_message", "Invalid model")
@@ -558,16 +578,24 @@ async function run(input: OperationInput) {
   if (validated.kind === "session.create")
     return { data: await createRootSession(input, validated.id, validated.workspace, validated.agent, validated.model) }
   if (validated.kind === "list") return listPage(input.sessions.snapshot(), validated.query,
-    validated.query.status === undefined && validated.query.order !== "active" ? undefined : activeIDs(await input.local.activeSessions()))
+    validated.query.status === undefined && validated.query.order !== "active" ? undefined : new Set((await input.local.outstandingSessions()).running))
   if (validated.kind === "active") {
     const allowed = new Set(input.sessions.ids())
     const active = await input.local.activeSessions()
     return { data: filterActiveSessions(active, allowed) }
   }
-  if (validated.kind === "status") return sessionStatus(input.local, input.sessions.snapshot())
+  if (validated.kind === "status") {
+    const status = await sessionStatus(input.local, input.sessions.snapshot())
+    const failed = status.failed.filter((id) => !status.requestAttention.includes(id)).sort()
+    return { running: status.running, attention: status.attention,
+      ...(status.outstanding === undefined ? {} : { outstanding: status.outstanding }),
+      ...(failed.length === 0 ? {} : { failed }) }
+  }
   if (validated.kind === "usage.providers") return { data: (await input.local.providerUsageList(validated.refresh)).data }
   if (validated.kind === "usage.summary") return { data: await input.local.usageSummary() }
   if (validated.kind === "usage.report") return { data: await input.local.usageReport(validated.input) }
+  if (validated.kind === "keepAwake.get") return { data: await input.local.keepAwakeGet() }
+  if (validated.kind === "keepAwake.set") return { data: await input.local.keepAwakeSet(validated.enabled) }
   if (!scopedOperation(request.operation)) return unknownOperation()
   const sessionID = request.sessionID
   if (sessionID === undefined) throw new OperationError("session_required", "Operation requires a session")
@@ -577,7 +605,7 @@ async function run(input: OperationInput) {
   if (verified === undefined)
     throw new OperationError("session_not_allowed", "Session is not available at its recorded location")
   if (verified.parentID !== undefined && verified.agent !== "btw" && [
-    "session.prompt", "session.command", "session.skill", "session.attachment.upload",
+    "session.prompt", "session.command", "session.compact", "session.skill", "session.attachment.upload",
     "session.switchModel", "session.switchAgent", "session.autonomy.set", "session.goal.set", "session.goal.stop",
   ].includes(request.operation))
     throw new OperationError("subagent_read_only", "Managed subagents accept input only from their parent Session")
@@ -589,6 +617,13 @@ async function run(input: OperationInput) {
   switch (validated.kind) {
     case "get":
       return { data: verified }
+    case "pending.list": {
+      const pending = await input.local.pendingList(sessionID, location)
+      if (!Array.isArray(pending) || pending.length > maxPendingInputs ||
+        successFrames(request.id, { data: pending })[0]?.ok === false)
+        throw new OperationError("message_too_large", "Pending Session inputs exceed the remote response bound")
+      return { data: pending }
+    }
     case "snapshot": {
       if (validated.limit === undefined) return await input.local.snapshot(sessionID, location)
       for (let limit = validated.limit;; limit = Math.max(1, Math.floor(limit / 2))) {
@@ -599,6 +634,8 @@ async function run(input: OperationInput) {
         if (limit === 1) throw new OperationError("message_too_large", "A single projected message exceeds the response bound")
       }
     }
+    case "capturedChanges.list":
+      return await capturedChangesPage(input, verified, sessionID, location, request.id, validated.cursor)
     case "attachment.read":
       return await input.local.attachmentRead(sessionID, location, validated.digest)
     case "message.stream":
@@ -686,6 +723,7 @@ async function run(input: OperationInput) {
       await input.local.switchAgent(sessionID, location, validated.agent)
       return null
     case "command":
+      await requireAgentMentions(input.local, location, validated.input.agents)
       return { data: await input.local.command(sessionID, location, { ...validated.input, ...(validated.input.files === undefined ? {} : { files: await requireFileAttachments(input.local, location, validated.input.files, input.uploads, sessionID) }) }) }
     case "skill":
       await input.local.skill(sessionID, location, validated.input)
@@ -726,8 +764,6 @@ async function run(input: OperationInput) {
     }
     case "form.list":
       return await input.local.formList(sessionID, location)
-    case "fileChange.list":
-      return { data: await input.local.fileChangeList(sessionID, location) }
     case "shell.output": {
       // Ownership is proven from the shell's own recorded Session before any output
       // byte is read, so a granted Session can never page another Session's capture.
@@ -750,10 +786,13 @@ async function run(input: OperationInput) {
     case "unsubscribe":
       return null
     case "prompt":
+      await requireAgentMentions(input.local, location, validated.input.agents)
       return { data: await input.local.prompt(sessionID, location, { ...validated.input, ...(validated.input.files === undefined ? {} : { files: await requireFileAttachments(input.local, location, validated.input.files, input.uploads, sessionID) }) }) }
     case "interrupt":
       await input.local.interrupt(sessionID, location)
       return null
+    case "compact":
+      return { data: await input.local.compact(sessionID, location, validated.id) }
     case "permission.reply":
       await input.local.permissionReply(
         sessionID,
@@ -793,6 +832,9 @@ function unknownOperation(): never {
 type Reply = "once" | "always" | "reject"
 
 type Validated =
+  | { readonly kind: "keepAwake.get" }
+  | { readonly kind: "keepAwake.set"; readonly enabled: boolean }
+  | { readonly kind: "compact"; readonly id: string }
   | { readonly kind: "workspace.list"; readonly sessionsOnly: boolean }
   | { readonly kind: "list"; readonly query: ListQuery }
   | { readonly kind: "active" }
@@ -812,6 +854,7 @@ type Validated =
   | { readonly kind: "skill"; readonly input: { readonly id?: string; readonly skill: string; readonly resume?: boolean } }
   | { readonly kind: "get" }
   | { readonly kind: "snapshot"; readonly limit?: number; readonly before?: string }
+  | { readonly kind: "capturedChanges.list"; readonly cursor?: string }
   | { readonly kind: "attachment.read"; readonly digest: string }
   | { readonly kind: "message.stream"; readonly messageID: string }
   | { readonly kind: "subagent.list"; readonly cursor?: string }
@@ -831,10 +874,10 @@ type Validated =
   | { readonly kind: "guardrail.status" }
   | { readonly kind: "guardrail.request.list" }
   | { readonly kind: "form.list" }
-  | { readonly kind: "fileChange.list" }
   | { readonly kind: "shell.output"; readonly shellID: string; readonly cursor?: number; readonly limit: number }
   | { readonly kind: "log"; readonly after?: number }
   | { readonly kind: "subscribe" }
+  | { readonly kind: "pending.list" }
   | { readonly kind: "unsubscribe" }
   | { readonly kind: "prompt"; readonly input: LocalPrompt }
   | { readonly kind: "interrupt" }
@@ -848,8 +891,10 @@ type Validated =
 
 const plainKinds: Readonly<Record<string, Validated["kind"]>> = {
   "session.get": "get",
+  "session.pending.list": "pending.list",
   "session.catalog": "catalog",
   "session.messages": "messages",
+  "session.capturedChanges.list": "capturedChanges.list",
   "session.compaction.list": "compaction.list",
   "session.todo.list": "todo.list",
   "session.autonomy.get": "autonomy.get",
@@ -857,7 +902,6 @@ const plainKinds: Readonly<Record<string, Validated["kind"]>> = {
   "session.guardrail.status": "guardrail.status",
   "session.guardrail.request.list": "guardrail.request.list",
   "session.form.list": "form.list",
-  "session.fileChange.list": "fileChange.list",
   "session.subscribe": "subscribe",
   "session.unsubscribe": "unsubscribe",
   "session.interrupt": "interrupt",
@@ -866,6 +910,12 @@ const plainKinds: Readonly<Record<string, Validated["kind"]>> = {
 
 function validate(request: RemoteRequest): Validated {
   const fields = validateFields(request)
+  if (request.operation === "machine.keepAwake.get" || request.operation === "machine.keepAwake.set") {
+    if (request.sessionID !== undefined) throw new OperationError("invalid_message", "Machine controls do not accept a Session")
+    if (request.operation === "machine.keepAwake.set") return { kind: "keepAwake.set", enabled: requireBoolean(fields.enabled, "enabled") }
+    if (request.input !== undefined) throw new OperationError("invalid_message", "Keep-awake status does not accept input")
+    return { kind: "keepAwake.get" }
+  }
   if (request.operation === "session.attachment.upload") {
     if (typeof fields.uploadID !== "string" || typeof fields.index !== "number" || typeof fields.last !== "boolean" || typeof fields.data !== "string")
       throw new OperationError("invalid_message", "Invalid attachment upload")
@@ -877,6 +927,7 @@ function validate(request: RemoteRequest): Validated {
     if (before !== undefined && limit === undefined) throw new OperationError("invalid_message", "Snapshot cursor requires a limit")
     return { kind: "snapshot", ...(limit === undefined ? {} : { limit }), ...(before === undefined ? {} : { before }) }
   }
+  if (request.operation === "session.capturedChanges.list") return { kind: "capturedChanges.list", cursor: fields.cursor === undefined ? undefined : requireString(fields.cursor, "cursor", 256) }
   if (request.operation === "session.attachment.read") {
     if (typeof fields.digest !== "string" || !/^[0-9a-f]{64}$/.test(fields.digest))
       throw new OperationError("invalid_message", "Invalid managed attachment digest")
@@ -944,6 +995,11 @@ function validate(request: RemoteRequest): Validated {
   const plain = plainKinds[request.operation]
   if (plain !== undefined) return { kind: plain } as Validated
   switch (request.operation) {
+    case "session.compact": {
+      const id = requireString(fields.id, "id", 128)
+      if (!/^cmp_[A-Za-z0-9_-]+$/.test(id)) throw new OperationError("invalid_message", "Invalid compaction ID")
+      return { kind: "compact", id }
+    }
     case "session.switchModel": return { kind: "switchModel", model: modelSelection(fields.model) }
     case "session.switchAgent": return { kind: "switchAgent", agent: requireString(fields.agent, "agent", 128) }
     case "session.command": return { kind: "command", input: {
@@ -1078,6 +1134,53 @@ async function requireFamilyMember(input: OperationInput, root: SessionInfo, mem
   return member
 }
 
+async function capturedChangesPage(input: OperationInput, owner: SessionInfo, sessionID: string, location: LocalLocation, requestID: string, cursor?: string): Promise<RemoteCapturedChangesPage> {
+  const parent = await input.local.messages(sessionID, location)
+  const children = new Map<string, typeof parent>()
+  if (owner.parentID === undefined) {
+    for (const childID of capturedChildSessionIDs(parent)) {
+      const child = await input.sessions.verify(childID)
+      if (child?.parentID !== owner.id || child.agent === "btw") continue
+      children.set(childID, await input.local.messages(child.id, locationInfo(child)))
+    }
+  }
+  const groups = summarizeCapturedChanges(parent, children, (assistantMessageID, callID) => SessionOrchestrationIdentity.send(sessionID, assistantMessageID, callID))
+    .flatMap((unit) => unit.files.map((file) => ({ placementMessageID: unit.placementMessageID, ...file })))
+  if (groups.length === 0) {
+    if (cursor !== undefined) throw new OperationError("invalid_message", "Captured change cursor is stale")
+    return { data: [] }
+  }
+  const digest = createHash("sha256").update(sessionID).update(JSON.stringify(groups)).digest("hex")
+  let offset = 0
+  if (cursor !== undefined) {
+    try {
+      const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))
+      if (!parsed || typeof parsed !== "object" || !("offset" in parsed) || !("digest" in parsed) || typeof parsed.offset !== "number" ||
+        !Number.isSafeInteger(parsed.offset) || parsed.offset < 1 || parsed.offset >= groups.length || parsed.digest !== digest)
+        throw new OperationError("invalid_message", "Captured change cursor is stale")
+      offset = parsed.offset
+    } catch (cause) {
+      if (cause instanceof OperationError) throw cause
+      throw new OperationError("invalid_message", "Captured change cursor is invalid")
+    }
+  }
+  const files: Array<RemoteCapturedChangesPage["data"][number]> = []
+  for (const original of groups.slice(offset)) {
+    const group = JSON.stringify(original).length > maxCapturedPageChars
+      ? { ...original, additions: 0, deletions: 0, files: [{ path: original.path, diff: "", additions: 0, deletions: 0, status: original.status, unavailable: true }] }
+      : original
+    if (files.length >= maxCapturedFilesPerPage || files.length > 0 && JSON.stringify([...files, group]).length > maxCapturedPageChars) break
+    files.push(group)
+  }
+  const end = offset + files.length
+  const page: RemoteCapturedChangesPage = {
+    data: files,
+    ...(end < groups.length ? { cursor: { next: Buffer.from(JSON.stringify({ offset: end, digest })).toString("base64url") } } : {}),
+  }
+  if (successFrames(requestID, page)[0]?.ok === false) throw new OperationError("message_too_large", "Captured change page exceeds the response bound")
+  return page
+}
+
 async function familyLocations(input: OperationInput, root: SessionInfo): Promise<readonly LocalLocation[]> {
   const locations = new Map<string, LocalLocation>()
   const add = (location: LocalLocation) => locations.set(JSON.stringify(location), location)
@@ -1162,19 +1265,25 @@ function boundedActivity(value: string, limit = 80): string {
   return points.length <= limit ? clean : `${points.slice(0, limit - 1).join("")}…`
 }
 
-export async function sessionStatus(local: LocalServer, sessions: readonly SessionInfo[], knownAttention?: readonly string[]) {
+export async function sessionStatus(local: LocalServer, sessions: readonly SessionInfo[], knownAttention?: readonly string[], knownFailures?: ReadonlySet<string>) {
   const byID = new Map(sessions.map((session) => [session.id, session]))
   const rootOf = (sessionID: unknown) => {
     const session = typeof sessionID === "string" ? byID.get(sessionID) : undefined
     return session === undefined ? undefined : rootSessionID(session, byID)
   }
-  const executing = [...activeIDs(await local.activeSessions())].flatMap((id) => byID.get(id) ?? [])
+  const work = await local.outstandingSessions(knownFailures === undefined)
+  const executing = work.running.flatMap((id) => byID.get(id) ?? [])
   const running = new Set(executing.flatMap((session) => rootSessionID(session, byID) ?? []))
+  const outstanding = new Set(work.data.flatMap((id) => rootOf(id) ?? []).filter((id) => !running.has(id)))
+  const failed = knownFailures ?? new Set(work.failed.flatMap((id) => rootOf(id) ?? []))
   if (running.size > RemoteLimits.maxStatusSessions || (knownAttention !== undefined && knownAttention.length > RemoteLimits.maxStatusSessions))
     throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
-  if (knownAttention !== undefined) return { running: [...running].sort(), attention: knownAttention }
-  const executingLocations = [...new Map(executing.map((session) => [JSON.stringify([session.location.directory, session.location.workspaceID ?? null]), locationInfo(session)])).values()]
+  if (outstanding.size > RemoteLimits.maxStatusSessions) throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
   const attention = new Set<string>()
+  if (knownAttention !== undefined) for (const id of knownAttention) attention.add(id)
+  const executingLocations = knownAttention === undefined
+    ? [...new Map(executing.map((session) => [JSON.stringify([session.location.directory, session.location.workspaceID ?? null]), locationInfo(session)])).values()]
+    : []
   for (let offset = 0; offset < executingLocations.length; offset += 8) {
     await Promise.all(executingLocations.slice(offset, offset + 8).map(async (location) => {
       const [permissions, forms] = await Promise.all([local.permissionRequests(location), local.formRequests(location)])
@@ -1186,7 +1295,7 @@ export async function sessionStatus(local: LocalServer, sessions: readonly Sessi
       }
     }))
   }
-  const families = [...running].flatMap((id) => byID.get(id) ?? [])
+  const families = knownAttention === undefined ? [...running].flatMap((id) => byID.get(id) ?? []) : []
   for (let offset = 0; offset < families.length; offset += 8) {
     await Promise.all(families.slice(offset, offset + 8).map(async (root) => {
       const reviews = await local.guardrailRequestList(root.id, locationInfo(root))
@@ -1197,7 +1306,11 @@ export async function sessionStatus(local: LocalServer, sessions: readonly Sessi
   }
   if (attention.size > RemoteLimits.maxStatusSessions)
     throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
-  return { running: [...running].sort(), attention: [...attention].sort() }
+  const requestAttention = [...attention].sort()
+  const combined = [...new Set([...attention, ...failed])].sort()
+  if (combined.length > RemoteLimits.maxStatusSessions) throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
+  return { running: [...running].sort(), attention: combined, requestAttention, failed: [...failed],
+    ...(outstanding.size === 0 ? {} : { outstanding: [...outstanding].sort() }) }
 }
 
 function rootSessionID(session: SessionInfo, byID: ReadonlyMap<string, SessionInfo>): string | undefined {
@@ -1236,7 +1349,7 @@ export function parseListQuery(fields: Readonly<Record<string, unknown>>): ListQ
   const anchor = fields.cursor === undefined ? undefined : cursor(fields.cursor)
   if (order === "pinned" && anchor !== undefined && anchor.pinned === undefined)
     throw new OperationError("invalid_message", "Pinned Session cursor is missing its sort key")
-  if (order === "active" && anchor !== undefined && (anchor.pinned === undefined || anchor.running === undefined))
+  if (order === "active" && anchor !== undefined && anchor.running === undefined)
     throw new OperationError("invalid_message", "Active Session cursor is missing its sort key")
   return {
     order,
@@ -1258,7 +1371,7 @@ export function listPage(sessions: readonly SessionInfo[], query: ListQuery, run
   const byID = new Map(sessions.map((session) => [session.id, session]))
   const runningRoots = new Set(sessions.filter((session) => running?.has(session.id)).map((session) => rootSessionID(session, byID)).filter((id): id is string => id !== undefined))
   const isRunning = (session: SessionInfo) => session.parentID === undefined ? runningRoots.has(session.id) : running?.has(session.id) === true
-  const activeKey = (session: SessionInfo) => ({ id: session.id, time: session.time,
+  const activeKey = (session: SessionInfo) => ({ id: session.id, time: session.time.active ?? session.time.updated,
     running: session.parentID === undefined && runningRoots.has(session.id) })
   const needle = search?.toLowerCase()
   const matching = sessions
@@ -1272,7 +1385,7 @@ export function listPage(sessions: readonly SessionInfo[], query: ListQuery, run
     .sort(order === "active" ? (left, right) => compareActiveSessions(activeKey(left), activeKey(right)) : order === "pinned" ? comparePinnedSessions : compareSessions)
   const ordered = effectiveOrder === "asc" || ((effectiveOrder === "pinned" || effectiveOrder === "active") && direction === "next") ? matching : matching.toReversed()
   const anchored = anchor === undefined ? ordered : ordered.filter((session) => effectiveOrder === "active"
-    ? compareActiveSessions(activeKey(session), { id: anchor.id, time: { updated: anchor.time, pinned: anchor.pinned ?? undefined }, running: anchor.running === true }) * (direction === "next" ? 1 : -1) > 0
+    ? compareActiveSessions(activeKey(session), { id: anchor.id, time: anchor.time, running: anchor.running === true }) * (direction === "next" ? 1 : -1) > 0
     : effectiveOrder === "pinned"
       ? comparePinnedSessions(session, { id: anchor.id, time: { updated: anchor.time, pinned: anchor.pinned ?? undefined } }) * (direction === "next" ? 1 : -1) > 0
       : afterAnchor(session, anchor, effectiveOrder))
@@ -1285,10 +1398,10 @@ export function listPage(sessions: readonly SessionInfo[], query: ListQuery, run
     data,
     cursor: {
       previous: first && (direction === "next" ? anchor !== undefined : remaining > 0)
-        ? encodeCursor({ id: first.id, time: first.time.updated, direction: "previous", ...(order === "pinned" || order === "active" ? { pinned: first.time.pinned ?? null } : {}), ...(order === "active" ? { running: activeKey(first).running } : {}) })
+        ? encodeCursor({ id: first.id, time: order === "active" ? activeKey(first).time : first.time.updated, direction: "previous", ...(order === "pinned" ? { pinned: first.time.pinned ?? null } : {}), ...(order === "active" ? { running: activeKey(first).running } : {}) })
         : undefined,
       next: last && (direction === "previous" ? anchor !== undefined : remaining > 0)
-        ? encodeCursor({ id: last.id, time: last.time.updated, direction: "next", ...(order === "pinned" || order === "active" ? { pinned: last.time.pinned ?? null } : {}), ...(order === "active" ? { running: activeKey(last).running } : {}) })
+        ? encodeCursor({ id: last.id, time: order === "active" ? activeKey(last).time : last.time.updated, direction: "next", ...(order === "pinned" ? { pinned: last.time.pinned ?? null } : {}), ...(order === "active" ? { running: activeKey(last).running } : {}) })
         : undefined,
     },
   }
@@ -1331,14 +1444,10 @@ function comparePinnedSessions(left: SessionOrderKey, right: SessionOrderKey) {
   return -compareSessions(left, right)
 }
 
-function compareActiveSessions(left: SessionOrderKey & { readonly running: boolean }, right: SessionOrderKey & { readonly running: boolean }) {
+function compareActiveSessions(left: { readonly id: string; readonly time: number; readonly running: boolean }, right: { readonly id: string; readonly time: number; readonly running: boolean }) {
   if (left.running !== right.running) return left.running ? -1 : 1
-  const pinnedLeft = left.time.pinned
-  const pinnedRight = right.time.pinned
-  if (pinnedLeft !== undefined && pinnedRight === undefined) return -1
-  if (pinnedLeft === undefined && pinnedRight !== undefined) return 1
-  if (pinnedLeft !== undefined && pinnedRight !== undefined && pinnedLeft !== pinnedRight) return pinnedRight - pinnedLeft
-  return -compareSessions(left, right)
+  if (left.time !== right.time) return right.time - left.time
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
 }
 
 function activeIDs(value: unknown): ReadonlySet<string> {
@@ -1353,6 +1462,8 @@ function afterAnchor(session: SessionInfo, anchor: Cursor, order: "asc" | "desc"
 }
 
 const allowedFields: Readonly<Record<string, readonly string[]>> = {
+  "machine.keepAwake.get": [],
+  "machine.keepAwake.set": ["enabled"],
   "workspace.list": ["sessionsOnly"],
   "session.list": ["limit", "order", "search", "searchFields", "parentID", "cursor", "workspace", "status"],
   "session.active": [],
@@ -1371,6 +1482,7 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.skill": ["id", "skill", "resume"],
   "session.get": [],
   "session.snapshot": ["limit", "before"],
+  "session.pending.list": [],
   "session.attachment.read": ["digest"],
   "session.message.stream": ["messageID"],
   "session.subagent.list": ["cursor"],
@@ -1383,7 +1495,9 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.side-chat.create": ["id"],
   "session.family.activity": ["sessionIDs"],
   "session.messages": [],
+  "session.capturedChanges.list": ["cursor"],
   "session.compaction.list": [],
+  "session.compact": ["id"],
   "session.todo.list": [],
   "session.log": ["after"],
   "session.autonomy.get": [],
@@ -1391,7 +1505,6 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.guardrail.status": [],
   "session.guardrail.request.list": [],
   "session.form.list": [],
-  "session.fileChange.list": [],
   "session.shell.output": ["shellID", "cursor", "limit"],
   "session.subscribe": [],
   "session.unsubscribe": [],
@@ -1416,6 +1529,8 @@ function validateFields(request: RemoteRequest): Readonly<Record<string, unknown
 }
 
 const mutations: ReadonlySet<string> = new Set([
+  "machine.keepAwake.set",
+  "session.compact",
   "session.create",
   "session.subagent.cancel",
   "session.subagent.answer",

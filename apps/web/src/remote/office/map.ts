@@ -1,20 +1,21 @@
-import type { OfficeLayout, OfficeRoomID, OfficeSpot, Point } from "./types"
+import type { OfficeLayout, OfficeSpot, Point } from "./types"
 
 export const tileSize = 32
-export const columns = 64
-export const rows = 40
+export const columns = 48
+export const rows = 38
 export const worldWidth = columns * tileSize
 export const worldHeight = rows * tileSize
 
-export type OfficeFurniture = "developerDesk" | "researchDesk" | "qaDesk" | "conferenceTable"
-  | "sofaPeach" | "sofaOrange" | "coffeeTable" | "beanBag" | "beanBagBlue" | "beanBagPink" | "pingPong" | "kitchenCounter" | "fridge" | "serverRack"
+export type OfficeFurniture = "developerDesk" | "developerDeskLamp" | "developerDeskPlant" | "researchDesk" | "qaDesk" | "qaDeskMug"
+  | "compactDeskCode" | "compactDeskChart" | "compactDeskTest" | "cornerDesk" | "cornerReturn" | "credenza" | "partition"
+  | "conferenceTable" | "sofaPeach" | "sofaOrange" | "coffeeTable" | "beanBag" | "beanBagBlue" | "beanBagPink" | "pingPong"
+  | "kitchenCounter" | "fridge" | "coffeeMachine" | "bistroTable" | "serverRack"
   | "deviceRack" | "bookshelf" | "whiteboard" | "bugBoard" | "wallTv" | "waterDispenser"
   | "plantFern" | "plantMonstera" | "plantBamboo" | "plantSucculent" | "plantFlowers"
-  | "globe" | "readingSeat" | "receptionDesk" | "blueRug"
+  | "globe" | "readingSeat" | "receptionDesk" | "blueRug" | "rugRound" | "rugRunner" | "rugMat" | "rugSage"
   | "wallArt" | "clock" | "floorLamp" | "sideTable" | "filingCabinet" | "printer"
-
 export type OfficeProp = {
-  readonly room: OfficeRoomID
+  readonly pod?: number
   readonly kind: OfficeFurniture
   readonly cell: Point
   readonly width: number
@@ -23,165 +24,215 @@ export type OfficeProp = {
   readonly layer: "floor" | "object"
 }
 
-type OfficeRoom = {
-  readonly id: Exclude<OfficeRoomID, "hall">
-  readonly title: string
+export type OfficePod = {
+  readonly template: PodTemplate
   readonly left: number
-  readonly top: number
   readonly right: number
+  readonly top: number
   readonly bottom: number
-  readonly center: Point
-  readonly label: Point
-  readonly doors: readonly Point[]
-  readonly floor: number
+  readonly spots: Readonly<Record<"implement" | "research" | "verify" | "coordinate", OfficeSpot>>
 }
 
-export const rooms: readonly OfficeRoom[] = [
-  { id: "meeting", title: "MEETING ROOM", left: 2, top: 2, right: 16, bottom: 16, center: { x: 9, y: 9 }, label: { x: 9, y: 1 }, doors: [{ x: 8, y: 17 }, { x: 9, y: 17 }], floor: 4 },
-  { id: "research", title: "RESEARCH LAB", left: 19, top: 2, right: 36, bottom: 16, center: { x: 27, y: 9 }, label: { x: 27, y: 1 }, doors: [{ x: 27, y: 17 }, { x: 28, y: 17 }], floor: 2 },
-  { id: "qa", title: "QA LAB", left: 40, top: 2, right: 61, bottom: 16, center: { x: 50, y: 9 }, label: { x: 50, y: 1 }, doors: [{ x: 49, y: 17 }, { x: 50, y: 17 }], floor: 3 },
-  { id: "developer", title: "DEVELOPER STUDIO", left: 2, top: 22, right: 35, bottom: 35, center: { x: 18, y: 28 }, label: { x: 8, y: 20.7 }, doors: [{ x: 10, y: 21 }, { x: 11, y: 21 }, { x: 29, y: 21 }, { x: 30, y: 21 }, { x: 10, y: 36 }, { x: 11, y: 36 }, { x: 29, y: 36 }, { x: 30, y: 36 }], floor: 1 },
-  { id: "lounge", title: "LOUNGE", left: 40, top: 22, right: 61, bottom: 35, center: { x: 50, y: 28 }, label: { x: 43, y: 20.7 }, doors: [{ x: 46, y: 21 }, { x: 47, y: 21 }, { x: 56, y: 21 }, { x: 57, y: 21 }, { x: 46, y: 36 }, { x: 47, y: 36 }, { x: 56, y: 36 }, { x: 57, y: 36 }], floor: 5 },
-]
+type PodSpots = OfficePod["spots"]
+type Piece = Omit<OfficeProp, "pod">
+type Swap = Partial<Record<OfficeFurniture, OfficeFurniture>>
 
-const outerDoor = { x: 31, y: 39 }
-
-function prop(room: OfficeRoomID, kind: OfficeFurniture, x: number, y: number, width: number, height: number, blocks = true, layer: OfficeProp["layer"] = "object"): OfficeProp {
-  return { room, kind, cell: { x, y }, width, height, blocks, layer }
+function piece(kind: OfficeFurniture, x: number, y: number, width: number, height: number, blocks = true, layer: OfficeProp["layer"] = "object"): Piece {
+  return { kind, cell: { x, y }, width, height, blocks, layer }
 }
 
-export const props: readonly OfficeProp[] = [
-  prop("meeting", "blueRug", 3, 4, 12, 9, false, "floor"),
-  prop("meeting", "conferenceTable", 4, 5, 8, 3),
-  prop("meeting", "wallTv", 6, 2, 4, 1, false),
-  prop("meeting", "whiteboard", 13, 2, 2, 1, false),
-  prop("meeting", "waterDispenser", 2, 12, 1, 2),
-  prop("meeting", "plantMonstera", 15, 14, 1, 1),
-  prop("meeting", "wallArt", 2, 2, 2, 1, false),
-  prop("meeting", "clock", 15, 2, 1, 1, false),
-  prop("meeting", "floorLamp", 15, 10, 1, 1),
-  prop("meeting", "printer", 2, 10, 1, 1),
-  ...[23, 26, 29, 32].flatMap((y) => [3, 9, 15, 24, 30].map((x) => prop("developer", "developerDesk", x, y, 3, 2))),
-  prop("developer", "serverRack", 18, 23, 2, 3),
-  prop("developer", "whiteboard", 6, 22, 4, 1, false),
-  prop("developer", "plantFern", 2, 34, 1, 1),
-  prop("developer", "plantBamboo", 19, 34, 1, 1),
-  prop("developer", "blueRug", 7, 34, 5, 1, false, "floor"),
-  prop("developer", "wallArt", 13, 22, 2, 1, false),
-  prop("developer", "clock", 3, 22, 1, 1, false),
-  prop("developer", "floorLamp", 2, 30, 1, 1),
-  prop("developer", "filingCabinet", 18, 29, 2, 2),
-  prop("developer", "blueRug", 24, 24, 11, 8, false, "floor"),
-  prop("developer", "plantMonstera", 34, 34, 1, 1),
-  ...[4, 8, 12].flatMap((y) => [21, 29].map((x) => prop("research", "researchDesk", x, y, 3, 2))),
-  prop("research", "bookshelf", 34, 3, 2, 3),
-  prop("research", "bookshelf", 34, 6, 2, 3),
-  prop("research", "bookshelf", 34, 9, 2, 3),
-  prop("research", "bookshelf", 34, 12, 2, 3),
-  prop("research", "readingSeat", 20, 15, 3, 2),
-  prop("research", "whiteboard", 25, 2, 4, 1, false),
-  prop("research", "globe", 26, 13, 1, 1),
-  prop("research", "plantBamboo", 20, 3, 1, 1),
-  prop("research", "blueRug", 20, 15, 6, 2, false, "floor"),
-  prop("research", "wallArt", 22, 2, 2, 1, false),
-  prop("research", "clock", 31, 2, 1, 1, false),
-  prop("research", "floorLamp", 23, 15, 1, 1),
-  prop("research", "sideTable", 24, 15, 1, 1),
-  prop("research", "filingCabinet", 34, 15, 2, 2),
-  ...[4, 8, 12].flatMap((y) => [41, 48, 55].map((x) => prop("qa", "qaDesk", x, y, 3, 2))),
-  prop("qa", "bugBoard", 46, 2, 4, 1, false),
-  prop("qa", "deviceRack", 59, 7, 2, 3),
-  prop("qa", "plantSucculent", 40, 14, 1, 1),
-  prop("qa", "plantFlowers", 60, 14, 1, 1),
-  prop("qa", "blueRug", 45, 14, 8, 2, false, "floor"),
-  prop("qa", "wallArt", 40, 2, 2, 1, false),
-  prop("qa", "clock", 58, 2, 1, 1, false),
-  prop("qa", "floorLamp", 40, 9, 1, 1),
-  prop("qa", "filingCabinet", 59, 12, 2, 2),
-  prop("lounge", "blueRug", 41, 24, 11, 9, false, "floor"),
-  prop("lounge", "sofaPeach", 41, 24, 5, 2),
-  prop("lounge", "sofaOrange", 48, 24, 5, 2),
-  prop("lounge", "coffeeTable", 45, 27, 3, 1),
-  prop("lounge", "beanBag", 42, 29, 2, 2),
-  prop("lounge", "beanBagBlue", 46, 29, 2, 2),
-  prop("lounge", "beanBagPink", 50, 29, 2, 2),
-  prop("lounge", "pingPong", 45, 31, 4, 2),
-  prop("lounge", "kitchenCounter", 40, 34, 5, 1),
-  prop("lounge", "fridge", 52, 32, 1, 2),
-  prop("lounge", "waterDispenser", 50, 33, 1, 2),
-  prop("lounge", "wallTv", 46, 22, 3, 1, false),
-  prop("lounge", "plantFern", 40, 32, 1, 1),
-  prop("lounge", "plantFlowers", 53, 34, 1, 1),
-  prop("lounge", "wallArt", 40, 22, 2, 1, false),
-  prop("lounge", "clock", 52, 22, 1, 1, false),
-  prop("lounge", "floorLamp", 53, 29, 1, 1),
-  prop("lounge", "printer", 40, 27, 1, 1),
-  prop("lounge", "sofaPeach", 55, 24, 5, 2),
-  prop("lounge", "beanBagBlue", 56, 29, 2, 2),
-  prop("lounge", "pingPong", 55, 31, 4, 2),
-  prop("lounge", "plantMonstera", 60, 34, 1, 1),
-  prop("hall", "blueRug", 30, 38, 4, 1, false, "floor"),
-  prop("hall", "receptionDesk", 36, 37, 2, 1),
-  prop("hall", "plantBamboo", 28, 37, 1, 1),
-  prop("hall", "plantMonstera", 39, 37, 1, 1),
+const rug = (kind: OfficeFurniture, x: number, y: number, width: number, height: number) => piece(kind, x, y, width, height, false, "floor")
+const board = (kind: "whiteboard" | "bugBoard", x: number, y: number) => piece(kind, x, y, 3, 1, false)
+const spot = (x: number, y: number, facing: OfficeSpot["facing"], pose: OfficeSpot["pose"]): OfficeSpot => ({ cell: { x, y }, facing, pose })
+
+const templates = {
+  row: {
+    width: 8, height: 5,
+    pieces: [piece("developerDesk", 0, 0, 3, 2), piece("bookshelf", 3, 0, 2, 2), piece("qaDesk", 5, 0, 3, 2), board("whiteboard", 2, 4)],
+    spots: { implement: spot(1, 2, "up", "sit"), research: spot(4, 2, "up", "stand"), verify: spot(6, 2, "up", "sit"), coordinate: spot(3, 3, "down", "stand") },
+  },
+  corner: {
+    width: 8, height: 6,
+    pieces: [piece("cornerDesk", 0, 0, 4, 2), piece("cornerReturn", 3, 2, 1, 2), piece("bookshelf", 4, 0, 2, 2), piece("compactDeskTest", 6, 0, 2, 2), board("whiteboard", 3, 5)],
+    spots: { implement: spot(1, 2, "up", "sit"), research: spot(5, 2, "up", "stand"), verify: spot(7, 2, "up", "sit"), coordinate: spot(4, 4, "down", "stand") },
+  },
+  bench: {
+    width: 6, height: 5,
+    pieces: [piece("compactDeskCode", 0, 0, 2, 2), piece("credenza", 2, 1, 2, 1), piece("compactDeskTest", 4, 0, 2, 2), board("whiteboard", 1, 4)],
+    spots: { implement: spot(1, 2, "up", "sit"), research: spot(3, 2, "up", "stand"), verify: spot(5, 2, "up", "sit"), coordinate: spot(2, 3, "down", "stand") },
+  },
+  stagger: {
+    width: 8, height: 6,
+    pieces: [piece("developerDesk", 0, 0, 3, 2), piece("bookshelf", 3, 0, 2, 2), piece("partition", 5, 1, 2, 1), piece("qaDesk", 5, 2, 3, 2), board("whiteboard", 0, 5)],
+    spots: { implement: spot(1, 2, "up", "sit"), research: spot(4, 2, "up", "stand"), verify: spot(6, 4, "up", "sit"), coordinate: spot(1, 4, "down", "stand") },
+  },
+  studio: {
+    width: 7, height: 5,
+    pieces: [piece("researchDesk", 0, 0, 3, 2), piece("bookshelf", 3, 0, 2, 2), piece("deviceRack", 5, 0, 2, 2), board("bugBoard", 2, 4)],
+    spots: { implement: spot(1, 2, "up", "sit"), research: spot(4, 2, "up", "stand"), verify: spot(6, 2, "up", "stand"), coordinate: spot(3, 3, "down", "stand") },
+  },
+} satisfies Record<string, { width: number; height: number; pieces: readonly Piece[]; spots: PodSpots }>
+
+type PodTemplate = keyof typeof templates
+
+const plan = (template: PodTemplate, left: number, top: number, swap: Swap, extras: readonly Piece[]) => ({ template, left, top, swap, extras })
+
+const one = (kind: OfficeFurniture, x: number, y: number) => piece(kind, x, y, 1, 1)
+
+const plans = [
+  plan("row", 1, 2, { developerDesk: "developerDeskLamp" }, [one("plantFern", 0, 3), one("floorLamp", 7, 3), rug("rugRunner", 2, 3, 4, 2)]),
+  plan("bench", 11, 2, { compactDeskCode: "compactDeskChart" }, [one("globe", 5, 3)]),
+  plan("corner", 19, 2, {}, [one("plantBamboo", 7, 4), rug("rugRound", 0, 3, 3, 3)]),
+  plan("stagger", 28, 2, { developerDesk: "developerDeskPlant" }, [one("sideTable", 7, 0), one("floorLamp", 7, 5), rug("rugRunner", 2, 4, 4, 2)]),
+  plan("studio", 38, 2, {}, [one("plantFlowers", 0, 3), one("printer", 6, 4)]),
+  plan("stagger", 1, 10, { qaDesk: "qaDeskMug" }, [one("plantFern", 7, 5), one("globe", 0, 3), rug("rugMat", 1, 3, 3, 2)]),
+  plan("studio", 10, 11, {}, [one("plantMonstera", 0, 4), one("sideTable", 6, 4)]),
+  plan("bench", 19, 10, {}, [one("plantBamboo", 0, 3), one("printer", 5, 3), rug("rugMat", 1, 3, 3, 2)]),
+  plan("row", 27, 11, { developerDesk: "developerDeskPlant", qaDesk: "qaDeskMug" }, [one("floorLamp", 0, 3), one("plantFlowers", 7, 4)]),
+  plan("corner", 37, 10, {}, [one("floorLamp", 7, 3), rug("rugRound", 0, 3, 3, 3)]),
+  plan("studio", 1, 18, {}, [one("plantBamboo", 0, 4), one("floorLamp", 6, 4), rug("rugMat", 4, 3, 3, 2)]),
+  plan("row", 1, 25, { qaDesk: "qaDeskMug" }, [one("plantMonstera", 0, 3), one("sideTable", 7, 3)]),
+  plan("bench", 1, 32, { compactDeskCode: "compactDeskChart" }, [one("plantFlowers", 0, 3), one("globe", 5, 4), rug("rugRunner", 1, 3, 4, 2)]),
+  plan("row", 39, 18, { developerDesk: "developerDeskLamp", qaDesk: "qaDeskMug" }, [one("plantSucculent", 7, 3), one("printer", 0, 3)]),
+  plan("bench", 41, 25, {}, [one("plantFern", 0, 3), one("floorLamp", 5, 3), rug("rugRound", 1, 2, 3, 3)]),
+  plan("studio", 40, 32, {}, [one("plantMonstera", 6, 4), one("globe", 0, 3), rug("rugRunner", 2, 3, 4, 2)]),
 ]
+
+export const pods: readonly OfficePod[] = plans.map((item) => {
+  const template = templates[item.template]
+  const shift = (value: OfficeSpot): OfficeSpot => ({ ...value, cell: { x: item.left + value.cell.x, y: item.top + value.cell.y } })
+  return {
+    template: item.template,
+    left: item.left, right: item.left + template.width - 1, top: item.top, bottom: item.top + template.height - 1,
+    spots: {
+      implement: shift(template.spots.implement), research: shift(template.spots.research),
+      verify: shift(template.spots.verify), coordinate: shift(template.spots.coordinate),
+    },
+  }
+})
+
+const podProps = plans.flatMap((item, pod) => [...templates[item.template].pieces, ...item.extras].map((entry): OfficeProp => ({
+  ...entry, kind: item.swap[entry.kind] ?? entry.kind, cell: { x: item.left + entry.cell.x, y: item.top + entry.cell.y }, pod,
+})))
+
+function shared(kind: OfficeFurniture, x: number, y: number, width: number, height: number, blocks = true, layer: OfficeProp["layer"] = "object"): OfficeProp {
+  return { kind, cell: { x, y }, width, height, blocks, layer }
+}
+
+const sharedProps: readonly OfficeProp[] = [
+  shared("clock", 23, 0, 1, 1, false),
+  shared("waterDispenser", 17, 3, 1, 1),
+  shared("plantFern", 18, 6, 1, 1),
+  shared("printer", 36, 3, 1, 1),
+  shared("plantBamboo", 37, 6, 1, 1),
+  shared("floorLamp", 18, 9, 1, 1),
+  shared("plantSucculent", 27, 8, 1, 1),
+  shared("plantMonstera", 9, 17, 1, 1),
+  shared("plantFlowers", 18, 16, 1, 1),
+  shared("floorLamp", 36, 17, 1, 1),
+  shared("plantFern", 46, 16, 1, 1),
+
+  shared("bookshelf", 10, 19, 2, 2),
+  shared("plantMonstera", 22, 18, 1, 1),
+  shared("blueRug", 14, 21, 4, 3, false, "floor"),
+  shared("sofaPeach", 14, 20, 4, 1),
+  shared("floorLamp", 18, 20, 1, 1),
+  shared("sofaOrange", 19, 20, 4, 1),
+  shared("coffeeTable", 15, 22, 3, 1),
+  shared("sideTable", 19, 22, 1, 1),
+  shared("beanBag", 10, 23, 2, 2),
+  shared("beanBagPink", 20, 23, 2, 2),
+  shared("beanBagBlue", 12, 26, 2, 2),
+  shared("pingPong", 15, 26, 4, 2),
+  shared("rugRound", 15, 29, 3, 3, false, "floor"),
+  shared("readingSeat", 10, 29, 3, 1),
+  shared("sideTable", 13, 29, 1, 1),
+  shared("bookshelf", 19, 29, 2, 2),
+  shared("globe", 21, 29, 1, 1),
+  shared("plantFern", 10, 32, 1, 1),
+  shared("plantBamboo", 22, 32, 1, 1),
+
+  shared("rugSage", 27, 21, 10, 5, false, "floor"),
+  shared("whiteboard", 26, 18, 3, 1),
+  shared("wallTv", 30, 18, 4, 1),
+  shared("plantFern", 37, 19, 1, 1),
+  shared("conferenceTable", 28, 22, 8, 3),
+  shared("floorLamp", 37, 25, 1, 1),
+
+  shared("kitchenCounter", 28, 30, 5, 1),
+  shared("fridge", 33, 30, 1, 1),
+  shared("coffeeMachine", 34, 30, 1, 1),
+  shared("waterDispenser", 35, 30, 1, 1),
+  shared("plantMonstera", 37, 30, 1, 1),
+  shared("bistroTable", 28, 33, 2, 1),
+  shared("bistroTable", 33, 33, 2, 1),
+  shared("plantFlowers", 37, 35, 1, 1),
+
+  shared("receptionDesk", 12, 35, 2, 1),
+  shared("plantFlowers", 10, 33, 1, 1),
+  shared("sideTable", 15, 35, 1, 1),
+  shared("plantBamboo", 20, 34, 1, 1),
+  shared("floorLamp", 21, 33, 1, 1),
+  shared("plantFern", 26, 34, 1, 1),
+]
+
+export const props: readonly OfficeProp[] = [...podProps, ...sharedProps]
 
 const occupied = new Set(props.filter((item) => item.blocks).flatMap((item) =>
   Array.from({ length: item.height }, (_, dy) => Array.from({ length: item.width }, (_, dx) => `${item.cell.x + dx},${item.cell.y + dy}`)).flat(),
 ))
+const outerDoor = { x: 23, y: rows - 1 }
+
+type Zone = { readonly x0: number; readonly y0: number; readonly x1: number; readonly y1: number; readonly frame: number }
+const zone = (x0: number, y0: number, x1: number, y1: number, frame: number): Zone => ({ x0, y0, x1, y1, frame })
+
+const social = [zone(10, 18, 22, 32, 5), zone(26, 18, 37, 26, 4), zone(26, 29, 37, 36, 8)]
+const floorZones = [
+  ...social,
+  zone(10, 33, 25, 36, 7),
+  zone(1, 1, 16, 7, 1), zone(19, 1, 35, 7, 6), zone(37, 1, 46, 7, 2),
+  zone(1, 10, 16, 15, 6), zone(19, 10, 34, 15, 1), zone(37, 10, 46, 15, 3),
+  zone(1, 18, 8, 36, 2), zone(39, 18, 46, 36, 1),
+]
+
+const within = (item: Zone, x: number, y: number) => x >= item.x0 && x <= item.x1 && y >= item.y0 && y <= item.y1
 
 export function wallAt(x: number, y: number): boolean {
   if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= columns || y >= rows) return true
   if (y === rows - 1 && (x === outerDoor.x || x === outerDoor.x + 1)) return false
-  if (x === 0 || x === columns - 1 || y === 0 || y === rows - 1) return true
-  return rooms.some((room) => {
-    if (room.doors.some((door) => door.x === x && door.y === y)) return false
-    return x >= room.left - 1 && x <= room.right + 1 && y >= room.top - 1 && y <= room.bottom + 1
-      && (x === room.left - 1 || x === room.right + 1 || y === room.top - 1 || y === room.bottom + 1)
-  })
+  return x === 0 || x === columns - 1 || y === 0 || y === rows - 1
 }
 
 export function walkable(x: number, y: number): boolean {
   return !wallAt(x, y) && !occupied.has(`${x},${y}`)
 }
 
-export function roomAt(cell: Point): OfficeRoomID | undefined {
+export function roomAt(cell: Point): "block" | "lounge" | "hall" | undefined {
   if (wallAt(cell.x, cell.y)) return undefined
-  return rooms.find((room) => cell.x >= room.left && cell.x <= room.right && cell.y >= room.top && cell.y <= room.bottom)?.id ?? "hall"
+  if (pods.some((pod) => cell.x >= pod.left && cell.x <= pod.right && cell.y >= pod.top && cell.y <= pod.bottom)) return "block"
+  if (social.some((item) => within(item, cell.x, cell.y))) return "lounge"
+  return "hall"
 }
 
 export function floorFrameAt(x: number, y: number): number {
-  const room = rooms.find((item) => x >= item.left && x <= item.right && y >= item.top && y <= item.bottom)
-  return room?.floor ?? 0
+  return floorZones.find((item) => within(item, x, y))?.frame ?? 0
 }
 
 export function wallFrameAt(x: number, y: number): number {
-  if (y === rows - 1 && (x === outerDoor.x || x === outerDoor.x + 1)) return 3
-  if (!wallAt(x, y)) return 2
-  if (rooms.some((room) => y === room.top - 1 && x >= room.left + 2 && x <= room.right - 2 && x % 4 < 2)) return 1
-  return 0
+  return y === rows - 1 && (x === outerDoor.x || x === outerDoor.x + 1) ? 3 : wallAt(x, y) ? 0 : 2
 }
 
-function spots(roomID: Exclude<OfficeRoomID, "hall">, seated: readonly Point[]): readonly OfficeSpot[] {
-  const room = rooms.find((item) => item.id === roomID)!
-  const seats: OfficeSpot[] = seated.map((cell) => ({ cell, facing: "up", pose: "sit" }))
-  const used = new Set(seats.map((spot) => `${spot.cell.x},${spot.cell.y}`))
-  const standing = Array.from({ length: room.bottom - room.top + 1 }, (_, dy) => room.top + dy)
-    .flatMap((y) => Array.from({ length: room.right - room.left + 1 }, (_, dx) => ({ x: room.left + dx, y })))
-    .filter((cell) => walkable(cell.x, cell.y) && !used.has(`${cell.x},${cell.y}`))
-    .map((cell): OfficeSpot => ({ cell, facing: "down", pose: "stand" }))
-  return [...seats, ...standing.slice(0, Math.max(0, 16 - seats.length))]
-}
+const rest = (x: number, y: number, facing: OfficeSpot["facing"] = "up", pose: OfficeSpot["pose"] = "stand"): OfficeSpot => spot(x, y, facing, pose)
 
 export const officeLayout: OfficeLayout = {
-  columns, rows, tileSize, walkable, roomAt, door: outerDoor,
-  work: {
-    developer: spots("developer", [25, 28, 31, 34].flatMap((y) => [4, 10, 16, 25, 31].map((x) => ({ x, y })))),
-    research: spots("research", [6, 10, 14].flatMap((y) => [22, 30].map((x) => ({ x, y })))),
-    qa: spots("qa", [6, 10, 14].flatMap((y) => [42, 49, 56].map((x) => ({ x, y })))),
-  },
-  meeting: spots("meeting", [...[5, 7, 9, 11].map((x) => ({ x, y: 4 })), ...[5, 7, 9, 11].map((x) => ({ x, y: 8 }))]),
-  lounge: spots("lounge", [...[42, 43, 44, 45].map((x) => ({ x, y: 26 })), ...[49, 50, 51, 52].map((x) => ({ x, y: 26 })), { x: 43, y: 31 }, { x: 50, y: 31 }]),
+  columns, rows, tileSize, walkable, roomAt, door: outerDoor, pods,
+  lounge: [
+    rest(14, 26, "right", "play"), rest(19, 26, "left", "play"), rest(16, 28, "up", "play"), rest(17, 28, "up", "play"),
+    rest(14, 21), rest(15, 21), rest(16, 21), rest(17, 21), rest(19, 21), rest(20, 21), rest(21, 21), rest(22, 21),
+    rest(10, 25), rest(11, 25), rest(20, 25), rest(21, 25), rest(11, 30), rest(12, 30),
+    rest(27, 22, "right"), rest(27, 23, "right"), rest(36, 22, "left"), rest(36, 23, "left"),
+    rest(29, 31), rest(31, 31), rest(34, 31), rest(36, 31),
+  ],
 }
 
 export function center(cell: Point): Point {

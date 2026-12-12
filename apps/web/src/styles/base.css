@@ -15,6 +15,74 @@
 
 html {
   -webkit-text-size-adjust: 100%;
+  cursor: var(--yc-cursor-surface);
+}
+
+:where(input:not([type="button"], [type="submit"], [type="reset"], [type="checkbox"], [type="radio"], [type="file"], [type="range"]), textarea, [contenteditable="true"], [contenteditable="plaintext-only"], h1, h2, h3, h4, h5, h6, p, pre, code, kbd, samp, blockquote, td, th, dt, dd, [data-cursor="text"]) {
+  cursor: var(--yc-cursor-text);
+}
+
+:where(a[href], button, select, summary, input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], input[type="file"], [role="button"], [role="link"], [role="tab"], [role="option"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="radio"], label:has(input[type="checkbox"], input[type="radio"]), [data-cursor="action"]) {
+  cursor: var(--yc-cursor-action);
+}
+
+:where(a[href], button, summary, [role="button"], [role="link"], [role="tab"], [role="option"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], label:has(input[type="checkbox"], input[type="radio"])) * {
+  cursor: inherit;
+}
+
+:where(input[type="range"], [role="slider"]) {
+  cursor: var(--yc-cursor-adjust-x);
+}
+
+input::-webkit-inner-spin-button,
+input::-webkit-outer-spin-button {
+  cursor: var(--yc-cursor-action);
+}
+
+input::file-selector-button,
+input:disabled::-webkit-inner-spin-button,
+input:disabled::-webkit-outer-spin-button {
+  cursor: inherit;
+}
+
+textarea::-webkit-resizer {
+  cursor: var(--yc-cursor-resize-y);
+}
+
+:where([data-cursor="surface"], .team-control__phone .team-view__sheet > .overlay__surface) {
+  cursor: var(--yc-cursor-surface);
+}
+
+:where(.team-control__phone .team-view__sheet),
+:where(dialog[data-cursor="action"], .team-control__phone .team-view__sheet)::backdrop {
+  cursor: var(--yc-cursor-action);
+}
+
+dialog[inert]::backdrop {
+  cursor: var(--yc-cursor-disabled);
+}
+
+:where([data-cursor="zoom-in"]) {
+  cursor: var(--yc-cursor-zoom-in);
+}
+
+:where([data-cursor="panning"]) {
+  --yc-cursor-pan: var(--yc-cursor-panning);
+  --yc-cursor-action: var(--yc-cursor-panning);
+  cursor: var(--yc-cursor-panning);
+}
+
+:where(:disabled, [aria-disabled="true"], label:has(:disabled), [inert]) {
+  cursor: var(--yc-cursor-disabled);
+}
+
+:where(:disabled:not(fieldset), [aria-disabled="true"], label:has(:disabled), [inert]) * {
+  cursor: inherit;
+}
+
+:where(button, input, select, textarea, [role="button"], [role="combobox"], [role="switch"])[aria-busy="true"],
+:where([aria-busy="true"]) :where(:disabled, label:has(:disabled)) {
+  cursor: var(--yc-cursor-busy);
 }
 
 body {
@@ -98,9 +166,72 @@ kbd {
   border-radius: var(--yc-radius-sm);
 }
 
+:is(button, a, summary, [role="button"]):has(svg) {
+  --yc-focus: var(--yc-border-strong);
+  --yc-focus-ring: 0 0 0 2px var(--yc-bg), 0 0 0 4px var(--yc-border-strong);
+}
+
 ::selection {
   background: var(--yc-green-soft);
   color: var(--yc-text);
+}
+
+/* Owned scrollbar for a fine pointer: a transparent gutter with no arrow buttons and a
+   pill thumb that widens under the pointer. Touch keeps the platform's transient
+   indicators and forced colors keep system scrollbars. Firefox, which lacks the
+   pseudo-elements, gets the standard properties instead; a non-auto scrollbar-color
+   would switch the pseudo-elements off in Chromium and WebKit. */
+@media (pointer: fine) and (forced-colors: none) {
+  ::-webkit-scrollbar {
+    width: var(--yc-scrollbar-size);
+    height: var(--yc-scrollbar-size);
+  }
+
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-button {
+    display: none;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border: var(--yc-space-1) solid transparent;
+    border-radius: var(--yc-radius-pill);
+    background-color: var(--yc-border-strong);
+    background-clip: padding-box;
+  }
+
+  ::-webkit-scrollbar-thumb:vertical {
+    min-height: var(--yc-space-8);
+  }
+
+  ::-webkit-scrollbar-thumb:horizontal {
+    min-width: var(--yc-space-8);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    border-width: calc(var(--yc-space-1) / 2);
+    background-color: var(--yc-text-muted);
+  }
+
+  ::-webkit-scrollbar-thumb:active {
+    border-width: calc(var(--yc-space-1) / 2);
+    background-color: var(--yc-green-strong);
+  }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  @media (pointer: fine) and (forced-colors: none) {
+    :root {
+      scrollbar-color: var(--yc-border-strong) transparent;
+    }
+
+    * {
+      scrollbar-width: thin;
+    }
+  }
 }
 
 .visually-hidden {
@@ -190,7 +321,6 @@ kbd {
   /* A wrapped label would squeeze a two-control row instead of growing it. */
   white-space: nowrap;
   text-decoration: none;
-  cursor: pointer;
   transition: background-color var(--yc-dur-quick) var(--yc-ease-standard),
     border-color var(--yc-dur-quick) var(--yc-ease-standard),
     translate var(--yc-dur-quick) var(--yc-ease-standard);
@@ -206,7 +336,6 @@ kbd {
 
 .button[disabled] {
   opacity: 0.55;
-  cursor: not-allowed;
   translate: none;
 }
 
@@ -453,7 +582,6 @@ kbd {
 .textarea[disabled] {
   background: var(--yc-surface-sunken);
   color: var(--yc-text-subtle);
-  cursor: not-allowed;
 }
 
 /* Native checkbox and radio, styled once. The whole label row is the target so the
@@ -467,7 +595,6 @@ kbd {
   border: var(--yc-border-width) solid transparent;
   border-radius: var(--yc-radius-md);
   font-size: var(--yc-size-sm);
-  cursor: pointer;
 }
 
 .check:hover {
@@ -536,7 +663,6 @@ kbd {
   align-items: center;
   gap: var(--yc-space-3);
   min-block-size: var(--yc-hit-min);
-  cursor: pointer;
   font-size: var(--yc-size-sm);
 }
 
@@ -987,6 +1113,12 @@ kbd {
 
 .overlay__close {
   margin-inline-start: auto;
+}
+
+@media (forced-colors: none) {
+  .overlay__close[data-pointer-focus]:focus-visible {
+    outline: none;
+  }
 }
 
 .overlay__body {

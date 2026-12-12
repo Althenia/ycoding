@@ -13,7 +13,6 @@
   border-radius: var(--yc-radius-pill);
   background: var(--yc-surface);
   color: var(--yc-text);
-  cursor: pointer;
 }
 
 .yc-notification-center__trigger:hover,
@@ -85,6 +84,9 @@
 .yc-notification-panel__spacer { flex: 1; }
 
 .yc-notification-panel__action {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 32px;
   min-block-size: 32px;
   padding: var(--yc-space-1);
   border: 0;
@@ -92,11 +94,39 @@
   background: transparent;
   color: var(--yc-text-muted);
   font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono);
-  cursor: pointer;
 }
 
 .yc-notification-panel__action:hover:not(:disabled) { color: var(--yc-text); background: var(--yc-surface); }
-.yc-notification-panel__action:disabled { opacity: .55; cursor: default; }
+.yc-notification-panel__action:disabled { opacity: .55; }
+
+.yc-notification-center__badge--error { background: var(--yc-danger); }
+
+.yc-notification-panel__error {
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-3);
+  padding: var(--yc-space-3) var(--yc-space-4);
+  border-block-end: var(--yc-border-width) solid var(--yc-border);
+  background: var(--yc-danger-soft);
+  color: var(--yc-text);
+  font: var(--yc-weight-regular) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono);
+}
+.yc-notification-panel__error span { flex: 1; }
+
+.yc-notification-panel__retry,
+.yc-notification-panel__more {
+  min-block-size: 32px;
+  padding: var(--yc-space-1) var(--yc-space-3);
+  border: 0;
+  border-radius: var(--yc-radius-sm);
+  background: transparent;
+  color: var(--yc-text-muted);
+  font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono);
+}
+.yc-notification-panel__more { inline-size: 100%; border-block-start: var(--yc-border-width) solid var(--yc-border); border-radius: 0; }
+.yc-notification-panel__retry:hover,
+.yc-notification-panel__more:hover:not(:disabled) { color: var(--yc-text); background: var(--yc-surface); }
+.yc-notification-panel__more:disabled { opacity: .55; }
 
 .yc-notification-panel__scroll { min-block-size: 0; overflow-y: auto; }
 .yc-notification-group h3 {
@@ -127,8 +157,6 @@
 
 .yc-notification--agent-completed { --yc-notification-tone: var(--yc-green-strong); --yc-notification-wash: var(--yc-green-soft); }
 .yc-notification--approval-requested { --yc-notification-tone: var(--yc-yellow-strong); --yc-notification-wash: var(--yc-yellow-soft); }
-.yc-notification--guardrail-blocked,
-.yc-notification--error { --yc-notification-tone: var(--yc-danger); --yc-notification-wash: var(--yc-danger-soft); }
 .yc-notification__unread {
   position: absolute;
   inset-inline-start: calc(var(--yc-space-4) / 2 - 3.5px);
@@ -138,7 +166,6 @@
   border-radius: var(--yc-radius-pill);
   background: var(--yc-notification-tone);
 }
-.yc-notification--read .yc-notification__unread { visibility: hidden; }
 .yc-notification__icon,
 .yc-toast__icon {
   display: grid;
@@ -161,10 +188,8 @@
   border: 0;
   background: transparent;
   text-align: start;
-  cursor: pointer;
 }
 
-.yc-notification__open:disabled { cursor: default; }
 .yc-notification__open strong { color: var(--yc-notification-tone); font-size: var(--yc-size-sm); line-height: var(--yc-leading-xs); }
 .yc-notification__open span {
   overflow: hidden;
@@ -189,7 +214,6 @@
   border-radius: var(--yc-radius-pill);
   background: transparent;
   color: var(--yc-text-muted);
-  cursor: pointer;
 }
 
 .yc-notification__dismiss { opacity: 0; pointer-events: none; }
@@ -226,7 +250,8 @@
 .yc-toasts {
   position: fixed;
   z-index: var(--yc-z-toast);
-  inset-block-start: calc(var(--yc-header-h) + var(--yc-space-3));
+  --yc-toast-gap: var(--yc-space-3);
+  inset-block-start: calc(var(--yc-toast-offset, var(--yc-header-h)) + var(--yc-toast-gap));
   inset-inline-end: var(--yc-gutter);
   display: grid;
   gap: var(--yc-space-2);
@@ -253,10 +278,11 @@
   animation: yc-toast-in var(--yc-dur-base) var(--yc-ease-entrance) both;
 }
 
-.yc-toast--agent-completed { --yc-notification-tone: var(--yc-green-strong); --yc-notification-wash: var(--yc-green-soft); }
 .yc-toast--approval-requested { --yc-notification-tone: var(--yc-yellow-strong); --yc-notification-wash: var(--yc-yellow-soft); }
-.yc-toast--guardrail-blocked,
-.yc-toast--error { --yc-notification-tone: var(--yc-danger); --yc-notification-wash: var(--yc-danger-soft); }
+.yc-toast.mutation-toast { grid-template-columns: 34px minmax(0, 1fr) 28px; }
+.yc-toast.mutation-toast--unknown { --yc-notification-tone: var(--yc-yellow-strong); --yc-notification-wash: var(--yc-yellow-soft); }
+.yc-toast.mutation-toast--failed { --yc-notification-tone: var(--yc-danger); --yc-notification-wash: var(--yc-danger-soft); }
+.mutation-toast .yc-toast__body span { overflow: visible; overflow-wrap: anywhere; text-overflow: clip; white-space: normal; }
 .yc-toast--leaving { animation: yc-toast-out var(--yc-dur-base) var(--yc-ease-exit) both; }
 .yc-toast__body { display: grid; gap: 2px; min-inline-size: 0; }
 .yc-toast__body strong { color: var(--yc-notification-tone); font-size: var(--yc-size-sm); line-height: var(--yc-leading-xs); }
@@ -269,7 +295,6 @@
   background: var(--yc-surface);
   color: var(--yc-text);
   font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono);
-  cursor: pointer;
 }
 .yc-toast__open:hover { border-color: var(--yc-notification-tone); }
 .yc-toast__progress {
@@ -296,7 +321,7 @@
   .yc-notification-panel__head { flex-wrap: wrap; min-block-size: 84px; }
   .yc-notification-panel__spacer { min-inline-size: var(--yc-space-4); }
   .yc-notification { gap: var(--yc-space-1); }
-  .yc-toasts { inset-block-start: calc(var(--yc-header-h) + var(--yc-space-2)); }
+  .yc-toasts { --yc-toast-gap: var(--yc-space-2); }
 }
 
 @media (pointer: coarse) {
@@ -306,6 +331,9 @@
   .yc-notification__dismiss { grid-column: 4; }
   .yc-notification:is(:hover, :focus-within) time { visibility: visible; }
   .yc-toast { grid-template-columns: 34px minmax(0, 1fr) auto var(--yc-hit-min); }
-  .yc-notification-panel__action { min-block-size: var(--yc-hit-min); }
+  .yc-notification-panel__action { inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
+  .yc-notification-panel__retry,
+  .yc-notification-panel__more { min-block-size: var(--yc-hit-min); }
   .yc-toast__open { min-block-size: var(--yc-hit-min); }
+  .yc-toast.mutation-toast { grid-template-columns: 34px minmax(0, 1fr) var(--yc-hit-min); }
 }

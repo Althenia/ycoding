@@ -7,7 +7,8 @@
  */
 
 import type { Form } from "../../../../packages/schema/src/form"
-import { RemoteLimits, isWellFormedBase64, type RemoteCompactionHistory } from "@ycoding-ai/remote"
+import { RemoteLimits, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
+import { parseUnifiedPatch } from "./file-change-diff"
 
 /** `packages/schema` `Model.Ref`: an object, never a plain string. */
 export type ModelRefView = {
@@ -164,14 +165,6 @@ export type ShellOutputFetch =
   /** A settled page added nothing while the device still holds bytes. */
   | { readonly state: "stalled" }
 
-/** `Session.Event.FileChange.Info`: one path's recorded patch. */
-export type FileChangeView = {
-  readonly path: string
-  readonly patch: string
-  readonly additions: number
-  readonly deletions: number
-}
-
 export type AssistantPart =
   | {
       readonly kind: "text"
@@ -290,6 +283,7 @@ export type PendingRequestView =
       readonly resources: readonly string[]
       readonly reason: string
       readonly hardReview: boolean
+      readonly metadata?: Readonly<Record<string, unknown>>
       readonly askedAt: number
     }
   | {
@@ -298,15 +292,6 @@ export type PendingRequestView =
       readonly form: FormView
       readonly askedAt: number
     }
-
-export type ActivityItem = {
-  readonly id: string
-  readonly kind: "tool" | "terminal" | "file" | "approval" | "status"
-  readonly title: string
-  readonly detail?: string
-  readonly status?: string
-  readonly at: number
-}
 
 export type SessionAutonomyView = {
   readonly mode: "normal" | "yolo" | "goal"
@@ -331,16 +316,14 @@ export type SessionView = {
   readonly archived?: boolean
   readonly lastError?: { readonly code: string; readonly message: string }
   readonly autonomy?: SessionAutonomyView
-  readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string }
   readonly executionStarted?: number
   readonly messages: readonly RemoteMessageView[]
   readonly compactionHistory?: RemoteCompactionHistory
   readonly requests: readonly PendingRequestView[]
-  /** Latest recorded patch per changed path, from the ledger read and live records. */
-  readonly fileChanges: readonly FileChangeView[]
-  readonly activity: readonly ActivityItem[]
+  readonly capturedChanges?: RemoteCapturedChangesPage["data"]
   readonly unhandledEvents: number
   readonly updatedAt?: number
+  readonly activeAt?: number
   /** Highest durable sequence applied for this session; the snapshot watermark seeds it. */
   readonly watermark?: number
   /** Server process epoch the current projection came from. */
@@ -376,9 +359,15 @@ export function readTeamCue(payload: unknown): TeamCue | undefined {
   return { id: `${id}:${revision}:${childID}`, kind: "reported", childID, outcome }
 }
 
+export function isGoalSteerAdmission(payload: unknown): boolean {
+  if (!isRecord(payload) || payload.type !== "session.input.admitted" || !isRecord(payload.data) || !isRecord(payload.data.input)) return false
+  const input = payload.data.input
+  const autonomy = isRecord(input.data) ? recordField(recordField(input.data.metadata)?.autonomy) : undefined
+  return input.type === "synthetic" && autonomy?.goal === true
+}
+
 /** Caps a derived summary (compaction, non-text tool content) so it cannot dominate the page. */
 export const messageTextLimit = 4_000
-export const activityLimit = 200
 
 /**
  * Events the client receives but does not project: they carry no user-visible
@@ -386,6 +375,9 @@ export const activityLimit = 200
  * unhandled counter.
  */
 const ignoredEventTypes: readonly string[] = [
+  "session.work.completed",
+  "session.file-change.recorded",
+  "guardrail.decided",
   "session.instructions.updated",
   "session.task.updated",
   "session.project-artifacts-ended",
@@ -403,7 +395,7 @@ const ignoredEventTypes: readonly string[] = [
 ]
 
 export function createSessionView(id: string): SessionView {
-  return { id, status: "idle", messages: [], requests: [], fileChanges: [], activity: [], unhandledEvents: 0 }
+  return { id, status: "idle", messages: [], requests: [], unhandledEvents: 0 }
 }
 
 export function formatElapsed(ms: number): string {
@@ -424,12 +416,14 @@ export function sessionStatusLabel(view: SessionView, now: number, waiting = 0):
   const level = view.autonomy?.yolo ?? 0
   const prefix = level > 0 && goal ? `YOLO ${level} + Goal · autonomous` : level > 0 ? `YOLO ${level} · auto-approve` : goal ? "Goal · autonomous" : ""
   const assistant = view.messages.findLast((message) => message.kind === "assistant")
+  const retry = view.status === "running" && assistant?.kind === "assistant" && assistant.completed === undefined ? assistant.retry : undefined
+  const retryProgress = assistant?.kind === "assistant" && assistant.parts.some((part) => part.kind === "text" && part.text.length > 0 || part.kind === "reasoning" || part.kind === "tool")
   const activeTool = assistant?.kind === "assistant" ? assistant.parts.findLast((part) => part.kind === "tool" && (part.status === "running" || part.status === "streaming")) : undefined
   const activeReasoning = assistant?.kind === "assistant" ? assistant.parts.findLast((part) => part.kind === "reasoning" && part.completed === undefined) : undefined
   const elapsed = view.executionStarted === undefined ? "" : ` · ${formatElapsed(now - view.executionStarted)}`
   const status = view.status === "failed" ? "provider error"
-    : view.retry && view.retry.at > now ? `${view.retry.attempt - 1} failed · retry ${view.retry.attempt} · in ${Math.ceil((view.retry.at - now) / 1_000)}s`
-    : view.retry ? `retrying · attempt ${view.retry.attempt}`
+    : retry && retry.at > now ? `${retry.attempt - 1} failed · retry ${retry.attempt} · in ${Math.ceil((retry.at - now) / 1_000)}s`
+    : retry && !retryProgress ? `retrying · attempt ${retry.attempt}`
     : view.requests.length && view.status === "running" ? `? awaiting input${elapsed}`
     : view.status === "running" && activeTool ? `tool running${elapsed}`
     : view.status === "running" && activeReasoning ? `thinking${elapsed}`
@@ -441,8 +435,9 @@ export function sessionStatusLabel(view: SessionView, now: number, waiting = 0):
 
 export function sessionStatusTimed(view: SessionView, waiting = 0): boolean {
   if (view.status !== "running") return false
-  if (view.retry || view.requests.length || waiting === 0) return true
+  if (view.requests.length || waiting === 0) return true
   const assistant = view.messages.findLast((message) => message.kind === "assistant")
+  if (assistant?.kind === "assistant" && assistant.completed === undefined && assistant.retry) return true
   return assistant?.kind === "assistant" && assistant.parts.some((part) => part.kind === "tool" && (part.status === "running" || part.status === "streaming") || part.kind === "reasoning" && part.completed === undefined)
 }
 
@@ -487,6 +482,45 @@ export function visibleTranscriptMessages(messages: readonly RemoteMessageView[]
   const visible = messages.filter((message) => transcriptMessageVisible(message) && (message.kind !== "compaction" || message.id === latestCompaction))
   const pendingInput = (message: RemoteMessageView) => message.kind === "user" && message.state === "pending" || message.kind === "synthetic" && message.pending === true
   return [...visible.filter((message) => !pendingInput(message)), ...visible.filter(pendingInput)]
+}
+
+export function readPendingInputs(payload: unknown, sessionID: string): readonly RemoteMessageView[] | undefined {
+  if (!isRecord(payload) || !Array.isArray(payload.data)) return undefined
+  const rows = payload.data.flatMap((item): readonly RemoteMessageView[] => {
+    if (!isRecord(item) || !isRecord(item.data) || item.sessionID !== sessionID) return []
+    const id = stringField(item.id)
+    const created = numberField(item.timeCreated)
+    const delivery = deliveryField(item.delivery)
+    if (id === undefined || created === undefined || delivery === undefined) return []
+    if (item.type === "user") {
+      const text = stringField(item.data.text)
+      if (text === undefined) return []
+      const attachments = readAttachments(item.data.files)
+      return [{ kind: "user", id, text, delivery, state: "pending", created,
+        ...(attachments.length === 0 ? {} : { attachments }) }]
+    }
+    if (item.type !== "synthetic") return []
+    const text = stringField(item.data.text)
+    if (text === undefined) return []
+    const metadata = recordField(item.data.metadata)
+    return [{ kind: "synthetic", id, text, pending: true, created,
+      ...(stringField(item.data.description) === undefined ? {} : { description: stringField(item.data.description) }),
+      ...(metadata === undefined ? {} : { metadata }),
+      ...(metadata && stringField(metadata.contextSource) ? { source: stringField(metadata.contextSource) } : {}) }]
+  })
+  return rows.length === payload.data.length ? rows : undefined
+}
+
+export function reconcilePendingInputs(view: SessionView, pending: readonly RemoteMessageView[], retainIDs: ReadonlySet<string> = new Set()): SessionView {
+  const known = new Map(view.messages.map((message) => [message.id, message]))
+  const retained = view.messages.filter((message) =>
+    !(message.kind === "user" && message.state === "pending" || message.kind === "synthetic" && message.pending) || retainIDs.has(message.id))
+  const admitted = pending.flatMap((message) => {
+    const existing = known.get(message.id)
+    if (existing && !(existing.kind === "user" && existing.state === "pending" || existing.kind === "synthetic" && existing.pending)) return []
+    return [{ ...message, ...(existing?.kind === "user" && message.kind === "user" && existing.attachments && !message.attachments ? { attachments: existing.attachments } : {}) }]
+  })
+  return { ...view, messages: visibleTranscript([...retained.filter((message) => !admitted.some((item) => item.id === message.id)), ...admitted]) }
 }
 
 export function classifySyntheticNotice(message: RemoteMessageView):
@@ -763,6 +797,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
   if (!event) return bump(view)
   if (ignoredEventTypes.includes(event.type)) return view
   const data = event.data
+  const activeAt = event.created === undefined ? view.activeAt : Math.max(view.activeAt ?? event.created, event.created)
   switch (event.type) {
     case "session.created": {
       const created = readModelRef(data.model)
@@ -793,27 +828,19 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         contextWindow: readContextWindow(data.diagnostics.model, context?.total, context?.limit), updatedAt: now }
     }
     case "session.execution.started":
-      return { ...view, status: "running", executionStarted: now, retry: undefined, updatedAt: now }
+      return { ...clearAssistantRetry(view), status: "running", executionStarted: now, updatedAt: now }
     case "session.execution.succeeded":
-      return { ...view, status: "idle", executionStarted: undefined, retry: undefined, updatedAt: now }
+      return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined, updatedAt: now, activeAt }
     case "session.execution.failed":
-      return { ...view, status: "failed", executionStarted: undefined, lastError: readError(data.error), updatedAt: now }
+      return { ...clearAssistantRetry(view), status: "failed", executionStarted: undefined, lastError: readError(data.error), updatedAt: now, activeAt }
     case "session.execution.interrupted":
-      return { ...view, status: "interrupted", executionStarted: undefined, retry: undefined, updatedAt: now }
+      return { ...clearAssistantRetry(view), status: "interrupted", executionStarted: undefined, updatedAt: now, activeAt }
     case "session.status":
       return applyStatus(view, data, now)
     case "session.idle":
-      return { ...view, status: "idle", executionStarted: undefined, retry: undefined, updatedAt: now }
+      return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined, updatedAt: now }
     case "session.retry.scheduled":
-      return {
-        ...view,
-        retry: {
-          attempt: numberField(data.attempt) ?? 1,
-          at: numberField(data.at) ?? now,
-          code: readError(data.error)?.code ?? "unknown",
-        },
-        updatedAt: now,
-      }
+      return { ...withAssistant(view, data, now, (message) => ({ ...message, retry: readAssistantRetry(data) ?? message.retry })), status: "running", updatedAt: now }
     case "session.input.admitted":
       return applyAdmitted(view, data, now)
     case "session.input.promoted":
@@ -835,16 +862,18 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
           created: message.parts.length === 0 ? now : message.created,
           agent: stringField(data.agent) ?? message.agent,
           model: stepModel ?? message.model,
+          retry: undefined,
         }
       })
     case "session.step.ended":
-      return withAssistant(view, data, now, (message) => ({ ...message, completed: now, retry: undefined }))
+      return { ...withAssistant(view, data, now, (message) => ({ ...message, completed: now, retry: undefined })), activeAt }
     case "session.step.failed":
-      return withAssistant(view, data, now, (message) => ({
+      return { ...withAssistant(view, data, now, (message) => ({
         ...message,
         completed: now,
+        retry: undefined,
         error: readError(data.error)?.message ?? "The step failed",
-      }))
+      })), activeAt }
     case "session.text.started":
       return withTextPart(view, data, now, (part) => part)
     case "session.text.delta":
@@ -865,17 +894,12 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.reasoning.ended":
       return withReasoningPart(view, data, now, (part) => ({ ...part, text: stringField(data.text) ?? part.text, completed: now }))
     case "session.tool.input.started":
-      return withToolActivity(
-        withToolPart(view, data, now, (part) => ({
-          ...part,
-          name: stringField(data.name) ?? part.name,
-          status: "streaming",
-          started: part.started ?? now,
-        })),
-        data,
-        "pending",
-        now,
-      )
+      return withToolPart(view, data, now, (part) => ({
+        ...part,
+        name: stringField(data.name) ?? part.name,
+        status: "streaming",
+        started: part.started ?? now,
+      }))
     case "session.tool.input.delta":
       return withToolPart(view, data, now, (part) => ({
         ...part,
@@ -890,17 +914,12 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         inputText: stringField(data.text) ?? part.inputText,
       }))
     case "session.tool.called":
-      return withToolActivity(
-        withToolPart(view, data, now, (part) => ({
-          ...part,
-          status: "running",
-          ran: part.ran ?? now,
-          input: recordField(data.input) ?? part.input,
-        })),
-        data,
-        "running",
-        now,
-      )
+      return withToolPart(view, data, now, (part) => ({
+        ...part,
+        status: "running",
+        ran: part.ran ?? now,
+        input: recordField(data.input) ?? part.input,
+      }))
     case "session.tool.progress":
       return withToolPart(view, data, now, (part) => ({
         ...part,
@@ -909,37 +928,25 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         structured: recordField(data.structured) ?? part.structured,
       }))
     case "session.tool.success":
-      return withToolActivity(
-        withToolPart(view, data, now, (part) => ({
-          ...part,
-          status: "completed",
-          completed: now,
-          content: readToolContent(data.content),
-          input: recordField(data.input) ?? part.input,
-          structured: recordField(data.structured) ?? part.structured,
-        })),
-        data,
-        "completed",
-        now,
-      )
+      return withToolPart(view, data, now, (part) => ({
+        ...part,
+        status: "completed",
+        completed: now,
+        content: readToolContent(data.content),
+        input: recordField(data.input) ?? part.input,
+        structured: recordField(data.structured) ?? part.structured,
+      }))
     case "session.tool.failed":
-      return withToolActivity(
-        withToolPart(view, data, now, (part) => ({
-          ...part,
-          status: "failed",
-          completed: now,
-          error: readError(data.error)?.message ?? "The tool failed",
-        })),
-        data,
-        "failed",
-        now,
-      )
+      return withToolPart(view, data, now, (part) => ({
+        ...part,
+        status: "failed",
+        completed: now,
+        error: readError(data.error)?.message ?? "The tool failed",
+      }))
     case "session.shell.started":
       return applyShell(view, data, now, false)
     case "session.shell.ended":
       return applyShell(view, data, now, true)
-    case "session.file-change.recorded":
-      return applyFileChange(view, data, now)
     case "session.context.observed":
       return pushMessage(view, {
         kind: data.source === "team-view" ? "synthetic" : "system",
@@ -993,15 +1000,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         askedAt: now,
       })
     case "permission.v2.replied":
-      return {
-        ...removeRequest(view, stringField(data.requestID)),
-        activity: pushActivity(view.activity, {
-          id: `permission-${stringField(data.requestID) ?? now}`,
-          kind: "approval",
-          title: `Permission ${stringField(data.reply) ?? "resolved"}`,
-          at: now,
-        }),
-      }
+      return removeRequest(view, stringField(data.requestID))
     case "guardrail.asked":
       return pushRequest(view, {
         kind: "guardrail",
@@ -1012,22 +1011,11 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         resources: stringList(data.resources),
         reason: stringField(data.reason) ?? "Guardrail review required",
         hardReview: data.hardReview === true,
+        ...(isRecord(data.metadata) ? { metadata: data.metadata } : {}),
         askedAt: now,
       })
     case "guardrail.replied":
       return removeRequest(view, stringField(data.requestID))
-    case "guardrail.decided":
-      return {
-        ...view,
-        activity: pushActivity(view.activity, {
-          id: `guardrail-${stringField(data.action) ?? now}`,
-          kind: "approval",
-          title: `Guardrail ${stringField(data.decision) ?? "decided"}`,
-          ...(stringField(data.action) === undefined ? {} : { detail: stringField(data.action) }),
-          at: now,
-        }),
-        updatedAt: now,
-      }
     case "form.created": {
       const form = readForms([data.form])[0]
       if (form === undefined || form.sessionID !== view.id) return view
@@ -1180,19 +1168,22 @@ export function readError(
   return { code: code ?? "error", message: message ?? code ?? "unknown error" }
 }
 
+function readAssistantRetry(value: unknown): Extract<RemoteMessageView, { kind: "assistant" }>["retry"] {
+  if (!isRecord(value)) return undefined
+  const attempt = positiveInteger(value.attempt)
+  const at = numberField(value.at)
+  return attempt === undefined || at === undefined || at < 0 ? undefined : { attempt, at, code: readError(value.error)?.code ?? "unknown" }
+}
+
 function applyStatus(view: SessionView, data: Record<string, unknown>, now: number): SessionView {
   const status = isRecord(data.status) ? data.status : {}
   if (status.type === "busy") return { ...view, status: "running", updatedAt: now }
-  if (status.type === "idle") return { ...view, status: "idle", executionStarted: undefined, retry: undefined, updatedAt: now }
+  if (status.type === "idle") return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined, updatedAt: now }
   if (status.type === "retry") {
-    return {
-      ...view,
+    const assistant = view.messages.findLast((message) => message.kind === "assistant")
+    return { ...(assistant?.kind !== "assistant" ? view : withAssistant(view, { assistantMessageID: assistant.id }, now, (message) => ({ ...message,
+      retry: { attempt: numberField(status.attempt) ?? 1, at: numberField(status.next) ?? now, code: stringField(status.message) ?? "retrying" } }))),
       status: "running",
-      retry: {
-        attempt: numberField(status.attempt) ?? 1,
-        at: numberField(status.next) ?? now,
-        code: stringField(status.message) ?? "retrying",
-      },
       updatedAt: now,
     }
   }
@@ -1279,6 +1270,11 @@ function withAssistant(
     existing ?? { kind: "assistant" as const, id, parts: [] as readonly AssistantPart[], created: now }
   const updated = update(message)
   return existing ? replaceMessage(view, updated) : pushMessage(view, updated)
+}
+
+export function clearAssistantRetry(view: SessionView): SessionView {
+  const assistant = view.messages.findLast((message) => message.kind === "assistant")
+  return assistant?.kind === "assistant" && assistant.retry ? replaceMessage(view, { ...assistant, retry: undefined }) : view
 }
 
 function withTextPart(
@@ -1375,35 +1371,7 @@ function applyShell(view: SessionView, data: Record<string, unknown>, now: numbe
     ...(ended ? { completed: now } : {}),
   }
   const next = existing ? replaceMessage(view, message) : pushMessage(view, message)
-  return {
-    ...next,
-    activity: pushActivity(next.activity, {
-      id: `shell-${shellID}`,
-      kind: "terminal",
-      title: message.command,
-      detail: message.status,
-      status: message.status,
-      at: now,
-    }),
-    updatedAt: now,
-  }
-}
-
-function applyFileChange(view: SessionView, data: Record<string, unknown>, now: number): SessionView {
-  const change = resolveFileChange(data)
-  if (change === undefined) return bump(view)
-  return {
-    ...view,
-    fileChanges: mergeFileChanges(view.fileChanges, [change]),
-    activity: pushActivity(view.activity, {
-      id: `file-${change.path}`,
-      kind: "file",
-      title: change.path,
-      detail: `+${change.additions} −${change.deletions}`,
-      at: now,
-    }),
-    updatedAt: now,
-  }
+  return { ...next, updatedAt: now }
 }
 
 function withCompaction(
@@ -1506,32 +1474,6 @@ export function hasCompactionCheckpoint(messages: readonly RemoteMessageView[]):
   return messages.some((message) => message.kind === "compaction" && message.status === "completed" && !!message.boundaryMessageID)
 }
 
-/** Mirrors one tool call into the activity stream so the panel reflects live work. */
-function withToolActivity(
-  view: SessionView,
-  data: Record<string, unknown>,
-  status: "pending" | "running" | "completed" | "failed",
-  now: number,
-): SessionView {
-  const assistantMessageID = stringField(data.assistantMessageID)
-  const callID = stringField(data.callID)
-  if (assistantMessageID === undefined || callID === undefined) return view
-  const message = view.messages.find((entry) => entry.id === assistantMessageID)
-  const name =
-    message?.kind === "assistant"
-      ? message.parts.find(
-          (part): part is Extract<AssistantPart, { kind: "tool" }> =>
-            part.kind === "tool" && part.callID === callID,
-        )?.name
-      : undefined
-  if (name === undefined) return view
-  return {
-    ...view,
-    activity: pushActivity(view.activity, { id: `tool-${callID}`, kind: "tool", title: name, status, at: now }),
-    updatedAt: now,
-  }
-}
-
 function pushMessage(view: SessionView, message: RemoteMessageView): SessionView {
   return { ...view, messages: [...view.messages, message] }
 }
@@ -1549,10 +1491,6 @@ function pushRequest(view: SessionView, request: PendingRequestView): SessionVie
 function removeRequest(view: SessionView, requestID: string | undefined): SessionView {
   if (requestID === undefined) return bump(view)
   return { ...view, requests: view.requests.filter((request) => request.id !== requestID) }
-}
-
-function pushActivity(activity: readonly ActivityItem[], item: ActivityItem): readonly ActivityItem[] {
-  return [...activity.filter((existing) => existing.id !== item.id), item].slice(-activityLimit)
 }
 
 export function readProjectedMessage(value: unknown): RemoteMessageView | undefined {
@@ -1632,6 +1570,7 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
   if (type === "assistant") {
     const error = readError(value.error)
     const assistantModel = readModelRef(value.model)
+    const retry = readAssistantRetry(value.retry)
     return {
       kind: "assistant",
       id,
@@ -1641,6 +1580,7 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
       created,
       ...(completed === undefined ? {} : { completed }),
       ...(error === undefined ? {} : { error: error.message }),
+      ...(retry === undefined ? {} : { retry }),
     }
   }
   return undefined
@@ -1758,15 +1698,50 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
   }
 }
 
+function openPartKey(message: Extract<RemoteMessageView, { kind: "assistant" }>, part: AssistantPart): string | undefined {
+  if (message.completed !== undefined) return undefined
+  if (part.kind === "text") return part.text === "" ? partKey(message.id, "text", String(part.ordinal)) : undefined
+  if (part.kind === "reasoning") return part.text === "" && part.completed === undefined ? partKey(message.id, "reasoning", String(part.ordinal)) : undefined
+  return part.status === "streaming" && (part.inputText ?? "") === "" ? partKey(message.id, "tool", part.callID) : undefined
+}
+
 /** Part keys a snapshot already covers; matching ephemeral fragments are stale. */
 export function sealedPartKeys(messages: readonly RemoteMessageView[]): readonly string[] {
   return messages.flatMap((message) => {
     if (message.kind !== "assistant") return []
     return message.parts.flatMap((part) => {
+      if (openPartKey(message, part) !== undefined) return []
       if (part.kind === "text" || part.kind === "reasoning") return [partKey(message.id, part.kind, String(part.ordinal))]
       if (part.kind === "tool") return [partKey(message.id, "tool", part.callID)]
       return []
     })
+  })
+}
+
+export function streamedPartText(messages: readonly RemoteMessageView[]): ReadonlyMap<string, string> {
+  return new Map(messages.flatMap((message) => {
+    if (message.kind !== "assistant") return []
+    return message.parts.flatMap((part): readonly (readonly [string, string])[] => {
+      const key = part.kind === "tool" ? partKey(message.id, "tool", part.callID) : partKey(message.id, part.kind, String(part.ordinal))
+      const text = part.kind === "tool" ? part.inputText : part.text
+      return text === undefined || text === "" ? [] : [[key, text]]
+    })
+  }))
+}
+
+export function carryStreamedText(messages: readonly RemoteMessageView[], streamed: ReadonlyMap<string, string>): readonly RemoteMessageView[] {
+  if (streamed.size === 0) return messages
+  return messages.map((message) => {
+    if (message.kind !== "assistant") return message
+    let changed = false
+    const parts = message.parts.map((part) => {
+      const key = openPartKey(message, part)
+      const text = key === undefined ? undefined : streamed.get(key)
+      if (text === undefined) return part
+      changed = true
+      return part.kind === "tool" ? { ...part, inputText: text } : { ...part, text }
+    })
+    return changed ? { ...message, parts } : message
   })
 }
 
@@ -1854,6 +1829,7 @@ export function readGuardrailRequests(payload: unknown, now: number): readonly P
         resources: stringList(item.resources),
         reason: stringField(item.reason) ?? "Guardrail review required",
         hardReview: item.hardReview === true,
+        ...(isRecord(item.metadata) ? { metadata: item.metadata } : {}),
         askedAt: now,
       },
     ]
@@ -1864,50 +1840,33 @@ export function readFormRequests(payload: unknown, now: number): readonly Extrac
   return readForms(payload).map((form) => ({ kind: "form", id: form.id, form, askedAt: now }))
 }
 
-/** Reads `GET /api/session/:sessionID/file-change`: `{ data: FileChange.Info[] }`. */
-export function readFileChangeList(payload: unknown): readonly FileChangeView[] {
-  return readDataList(payload).flatMap((item) => {
-    const change = readFileChange(item)
-    return change === undefined ? [] : [change]
+export function readCapturedChangesPage(value: unknown): RemoteCapturedChangesPage | undefined {
+  if (!isRecord(value) || !Array.isArray(value.data) ||
+    (value.cursor !== undefined && (!isRecord(value.cursor) || value.cursor.next !== undefined && (typeof value.cursor.next !== "string" || value.cursor.next.length === 0 || value.cursor.next.length > 256)))) return undefined
+  const files = value.data.map((entry: unknown) => {
+    if (!isRecord(entry) || typeof entry.placementMessageID !== "string" || entry.placementMessageID === "" || typeof entry.path !== "string" || !Number.isSafeInteger(entry.additions) || !Number.isSafeInteger(entry.deletions) ||
+      (entry.additions as number) < 0 || (entry.deletions as number) < 0 || !["created", "deleted", "modified"].includes(String(entry.status)) || !Array.isArray(entry.files)) return undefined
+    const patches = entry.files.map((patch: unknown) => {
+      if (!isRecord(patch) || typeof patch.diff !== "string" || patch.path !== entry.path || !Number.isSafeInteger(patch.additions) || !Number.isSafeInteger(patch.deletions) ||
+        (patch.additions as number) < 0 || (patch.deletions as number) < 0 || !["created", "deleted", "modified"].includes(String(patch.status)) ||
+        (patch.unavailable !== undefined && patch.unavailable !== true)) return undefined
+      const parsed = patch.unavailable === true ? undefined : parseUnifiedPatch(patch.diff)
+      if (patch.unavailable === true ? patch.diff !== "" || patch.additions !== 0 || patch.deletions !== 0
+        : !parsed || parsed.unified.filter((line) => line.kind === "added").length !== patch.additions ||
+          parsed.unified.filter((line) => line.kind === "removed").length !== patch.deletions) return undefined
+      return { path: entry.path as string, diff: patch.diff, additions: patch.additions as number, deletions: patch.deletions as number,
+        status: patch.status as "created" | "deleted" | "modified", ...(patch.unavailable === true ? { unavailable: true } : {}) }
+    })
+    if (patches.some((patch) => patch === undefined) || patches.length === 0 ||
+      patches.reduce((total, patch) => total + (patch?.additions ?? 0), 0) !== entry.additions ||
+      patches.reduce((total, patch) => total + (patch?.deletions ?? 0), 0) !== entry.deletions) return undefined
+    return { placementMessageID: entry.placementMessageID, path: entry.path, additions: entry.additions as number, deletions: entry.deletions as number,
+      status: entry.status as "created" | "deleted" | "modified", files: patches.filter((patch): patch is NonNullable<typeof patch> => patch !== undefined) }
   })
-}
-
-/** `session.file-change.recorded` change, when the payload is that event. */
-export function readFileChangeEvent(payload: unknown): FileChangeView | undefined {
-  if (!isRecord(payload) || payload.type !== "session.file-change.recorded") return undefined
-  if (!isRecord(payload.data)) return undefined
-  return resolveFileChange(payload.data)
-}
-
-/** Latest-per-path merge: an update replaces the same path and keeps first-seen order. */
-export function mergeFileChanges(
-  base: readonly FileChangeView[],
-  updates: readonly FileChangeView[],
-): readonly FileChangeView[] {
-  const byPath = new Map(base.map((change) => [change.path, change] as const))
-  for (const change of updates) byPath.set(change.path, change)
-  return [...byPath.values()]
-}
-
-/** Replaces the recorded changes with an authoritative ledger read. */
-export function replaceFileChanges(view: SessionView, fileChanges: readonly FileChangeView[]): SessionView {
-  return { ...view, fileChanges: [...fileChanges] }
-}
-
-function resolveFileChange(data: Record<string, unknown>): FileChangeView | undefined {
-  return readFileChange(isRecord(data.change) ? data.change : data)
-}
-
-function readFileChange(value: unknown): FileChangeView | undefined {
-  if (!isRecord(value)) return undefined
-  const path = stringField(value.path)
-  if (path === undefined || typeof value.patch !== "string") return undefined
+  if (files.some((file) => file === undefined)) return undefined
   return {
-    path,
-    patch: value.patch,
-    additions: numberField(value.additions) ?? 0,
-    deletions: numberField(value.deletions) ?? 0,
-  }
+    data: files.filter((file): file is NonNullable<typeof file> => file !== undefined),
+    ...(isRecord(value.cursor) && typeof value.cursor.next === "string" ? { cursor: { next: value.cursor.next } } : {}) }
 }
 
 /** Durable sequence and epoch carried by one event payload. */
@@ -1920,13 +1879,14 @@ export function readEventSequence(payload: unknown): { readonly seq?: number; re
   }
 }
 
-/**
- * A guardrail list covers the root session family. Only reviews owned by the
- * active session may be answered from this client.
- */
 export function canReplyToRequest(request: PendingRequestView, activeSessionID: string | undefined): boolean {
   if (request.kind !== "guardrail") return true
-  return activeSessionID !== undefined && request.sessionID === activeSessionID
+  return activeSessionID !== undefined
+}
+
+export function guardrailContextAvailable(request: PendingRequestView): boolean {
+  return request.kind !== "guardrail" || request.resources.some((resource) => resource.trim() !== "") ||
+    typeof request.metadata?.command === "string" && request.metadata.command.trim() !== ""
 }
 
 /** Replaces the request queue with an authoritative list read. */

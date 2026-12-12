@@ -298,7 +298,17 @@ describe("OpenRouterPlugin", () => {
               parameters: {
                 type: "object",
                 $ref: "#/$defs/__ycoding_root",
-                $defs: { __ycoding_root: { type: "object", anyOf } },
+                $defs: {
+                  __ycoding_root: {
+                    type: "object",
+                    anyOf,
+                    properties: {
+                      action: { type: "string" },
+                      text: { type: "string" },
+                    },
+                    required: ["action"],
+                  },
+                },
               },
             },
           },

@@ -63,7 +63,7 @@ describe("responsive contract", () => {
             continue
           }
           for (const feature of condition.replace(/^@media\s+/, "").split(" and ")) {
-            if (feature.startsWith("(pointer:") || feature.startsWith("(prefers-")) continue
+            if (feature.startsWith("(pointer:") || feature.startsWith("(prefers-") || feature.startsWith("(forced-colors:")) continue
             const width = feature.match(/^\((min|max)-width: (\d+)px\)$/)
             expect({ name, condition, unrecognized: width === null ? feature : undefined }).toEqual({
               name,
@@ -83,10 +83,10 @@ describe("responsive contract", () => {
     }
   })
 
-  test("shares one portrait-or-landscape phone condition with Office visibility", async () => {
+  test("leaves Office visibility to the shell's phone-layout flag, not heading-only CSS", async () => {
     const remote = await readStylesheet("remote.css")
     expect(remote.rules.some((rule) => rule.header === ":root" && rule.conditions.includes(PHONE_LAYOUT_QUERY) && rule.declarations["--yc-phone-layout"] === "1")).toBe(true)
-    expect(remote.rules.some((rule) => rule.header === "#office-settings" && rule.conditions.includes(PHONE_LAYOUT_QUERY) && rule.declarations.display === "none")).toBe(true)
+    expect(remote.rules.some((rule) => rule.header === "#office-settings" && rule.conditions.includes(PHONE_LAYOUT_QUERY) && rule.declarations.display === "none")).toBe(false)
   })
 
   test("declares the inline gutter step in one place", async () => {
@@ -136,7 +136,7 @@ describe("responsive contract", () => {
     expect(columnSteps(remote, ".workspace")).toEqual([])
     expect(columnSteps(remote, ".app--conversation.app--selected .workspace")).toEqual([{ min: 768, tracks: 2 }])
     expect(shownFrom(remote, ".app--conversation.app--selected .workspace__rail", 768)).toBe(true)
-    for (const screen of ["sessions", "activity", "settings", "empty"]) {
+    for (const screen of ["sessions", "settings", "empty"]) {
       expect(declarationsWhere(remote, (rule) =>
         rule.header.split(",").map((selector) => selector.trim()).includes(`.app--${screen} .workspace__main`),
       )["grid-column"]).toBe("1 / -1")
@@ -146,13 +146,13 @@ describe("responsive contract", () => {
     expect(columnSteps(remote, ".defs__row")).toEqual([{ min: 1024, tracks: 2 }])
   })
 
-  test("keeps compact navigation to one row of five centered icon targets above the bottom safe area", async () => {
+  test("keeps compact navigation to one row of four centered icon targets above the bottom safe area", async () => {
     const remote = await readStylesheet("remote.css")
     const nav = base(remote, ".bottom-nav")
     const item = base(remote, ".bottom-nav__item")
     expect(nav).toMatchObject({
       display: "grid",
-      "grid-template-columns": "repeat(5, minmax(0, 1fr))",
+      "grid-template-columns": "repeat(4, minmax(0, 1fr))",
       "padding-block-end": "env(safe-area-inset-bottom)",
     })
     expect(item).toMatchObject({
@@ -160,6 +160,48 @@ describe("responsive contract", () => {
       "place-items": "center",
       "min-height": "var(--yc-bottom-nav-h)",
     })
+  })
+
+  test("keeps the header connection label readable to assistive technology when the row has no room for it", async () => {
+    const remote = await readStylesheet("remote.css")
+    const label = base(remote, ".remote-connection-label")
+    expect(label.display).not.toBe("none")
+    expect(label).toMatchObject({ position: "absolute", "clip-path": "inset(50%)" })
+  })
+
+  test("floats the jump controls in a zero-height slot at every width", async () => {
+    const remote = await readStylesheet("remote.css")
+    const nav = await readStylesheet("../remote/ui/transcript-nav.css")
+    const slot = declarationsWhere(remote, (rule) => rule.header.includes(".conversation-jump-slot") && rule.header.includes(":not(") && rule.conditions.length === 0)
+    expect(slot).toMatchObject({ position: "relative", display: "block", "block-size": "0" })
+    expect(base(nav, ".transcript-navigation__controls")).toMatchObject({ position: "absolute" })
+    expect(nav.rules.some((rule) => rule.header.includes("transcript-navigation__controls") && rule.declarations.display === "none")).toBe(false)
+    expect(nav.rules.some((rule) => rule.header.includes("desktop-controls") || rule.header.includes("mobile-controls"))).toBe(false)
+    expect(declarationsWhere(remote, (rule) => rule.header === ".app--conversation.app--selected:not(.app--office, .app--new-session) .workspace__scroll" && rule.conditions.length === 0)["padding-block-end"]).toBe("var(--yc-space-20)")
+  })
+
+  test("gives Sessions the same zero-height jump slot with bottom clearance and no second pill style", async () => {
+    const remote = await readStylesheet("remote.css")
+    const nav = await readStylesheet("../remote/ui/transcript-nav.css")
+    expect(declarationsWhere(remote, (rule) => rule.header === ".app--sessions .conversation-jump-slot" && rule.conditions.length === 0)).toMatchObject({ position: "relative", display: "block", "block-size": "0" })
+    expect(declarationsWhere(remote, (rule) => rule.header === ".app--sessions .workspace__scroll" && rule.conditions.length === 0)["padding-block-end"]).toBe("var(--yc-space-20)")
+    expect(nav.rules.some((rule) => rule.header.includes("sessions"))).toBe(false)
+  })
+
+  test("anchors suggestions inside the composer and bounds them by the measured viewport space", async () => {
+    const composer = await readStylesheet("../remote/ui/composer.css")
+    expect(composer.rules.some((rule) => rule.header.includes(".mini-composer__autocomplete") && rule.declarations.position === "fixed")).toBe(false)
+    const panel = base(composer, ".mini-composer__suggestions")
+    expect(panel).toMatchObject({ position: "absolute", display: "flex", overflow: "hidden" })
+    expect(panel["max-block-size"]).toContain("--composer-suggest-max")
+    expect(base(composer, ".mini-composer__autocomplete")).toMatchObject({ overflow: "auto", "min-block-size": "0" })
+  })
+
+  test("keeps the header Team control visible in the compact header end group", async () => {
+    const remote = await readStylesheet("remote.css")
+    const hidden = remote.rules.filter((rule) => rule.header.includes(".app-header__end > :not("))
+    expect(hidden.length).toBeGreaterThan(0)
+    for (const rule of hidden) expect(rule.header).toContain(".app-header__team")
   })
 
   test("bounds the application shell column to the viewport", async () => {

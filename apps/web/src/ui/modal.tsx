@@ -21,21 +21,23 @@ export function Modal(props: {
   readonly class?: string
   readonly label: string
   readonly header?: JSX.Element
+  readonly returnFocus: HTMLElement
+  readonly pointerOpened?: boolean
   readonly onClose: () => void
   readonly onDismiss?: () => void
   readonly requestClose?: (close: () => void) => void
   readonly children: JSX.Element
 }) {
   const [closing, setClosing] = createSignal(false)
+  const [pointerFocus, setPointerFocus] = createSignal(props.pointerOpened === true)
   let element: HTMLDialogElement | undefined
-  let returnFocus: HTMLElement | null = null
   let timer: ReturnType<typeof setTimeout> | undefined
   const close = () => {
     if (closing()) return
     setClosing(true)
     if (element?.open) element.close()
     props.onDismiss?.()
-    returnFocus?.focus()
+    props.returnFocus.focus()
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       props.onClose()
       return
@@ -43,7 +45,6 @@ export function Modal(props: {
     timer = setTimeout(props.onClose, parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--yc-dur-base")))
   }
   onMount(() => {
-    returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
     element?.showModal()
     props.requestClose?.(close)
   })
@@ -60,8 +61,11 @@ export function Modal(props: {
       inert={closing()}
       data-closing={closing() ? "" : undefined}
       onClose={() => { if (!closing()) close() }}
-      onCancel={(event) => { event.preventDefault(); close() }}
+      onCancel={(event) => { event.preventDefault(); event.stopPropagation(); close() }}
+      onPointerDown={() => setPointerFocus(true)}
       onKeyDown={(event) => {
+        setPointerFocus(false)
+        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return }
         if (event.key !== "Tab") return
         const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(
           'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -80,6 +84,7 @@ export function Modal(props: {
             type="button"
             class="button button--ghost button--icon overlay__close"
             aria-label={`Close ${props.label}`}
+            data-pointer-focus={pointerFocus() ? "" : undefined}
             onClick={close}
           >
             <Icon name="close" />
