@@ -96,8 +96,7 @@ fn eligible_tag(tag: &str) -> Option<(&str, bool)> {
     if !crate::resources::valid_version(version) || version.contains(['-', '+']) {
         return None;
     }
-    let [major, minor, _] = version_core(version);
-    (major != "0" || numeric(minor, "13").is_ge()).then_some((version, combined))
+    Some((version, combined))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -255,6 +254,23 @@ mod tests {
                 "name":name, "browser_download_url":format!("{DOWNLOAD_BASE}/{tag}/{name}")
             })).collect::<Vec<_>>(),
         })
+    }
+
+    #[test]
+    fn selects_the_initial_native_desktop_release() {
+        let entries = json!([entry(
+            "desktop-v0.1.0",
+            false,
+            false,
+            &[
+                "YCoding-Desktop-v0.1.0-darwin-arm64.zip",
+                "ycoding-desktop-0.1.0-checksums.txt"
+            ]
+        )]);
+        let result = metadata(&serde_json::to_vec(&entries).unwrap(), "0.1.0").unwrap();
+        assert_eq!(result.version, "0.1.0");
+        assert!(result.desktop_artifacts_listed);
+        assert!(!result.available);
     }
 
     #[test]

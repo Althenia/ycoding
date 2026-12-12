@@ -7,6 +7,27 @@ use std::{
 
 const TARGET: &str = "10000000-0000-4000-8000-000000000001";
 const ELEMENT: &str = "10000000-0000-4000-8000-000000000002";
+#[test]
+fn browser_windows_are_never_native_control_targets() {
+    let allowed = |id: &str| {
+        validation::allows_target(
+            "macos",
+            &json!({"kind":"macos-window","id":TARGET,"label":"Synthetic","bundleID":id}),
+        )
+    };
+    assert!(allowed("com.apple.TextEdit"));
+    for id in [
+        "com.apple.Safari",
+        "COM.GOOGLE.CHROME.beta",
+        "org.mozilla.firefox",
+        "com.microsoft.edgemac",
+        "com.brave.Browser",
+        "company.thebrowser.Browser",
+    ] {
+        assert!(!allowed(id), "{id}");
+    }
+}
+
 struct Fixture {
     key: &'static str,
     empty: usize,

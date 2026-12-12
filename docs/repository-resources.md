@@ -577,7 +577,7 @@ Use actual returned signatures and relevant matches. Await calls whose completio
 
 Compaction is runtime-owned rather than a model tool; see [Runtime](./runtime.md).
 
-The built-in `interaction` tool requests native approval for a specific Chrome tab or macOS window and uses fresh observation revisions and element IDs. It requires separate confirmation for irreversible actions; isolated Chrome does not support those actions. The browser and isolated-browser operations are separate from the model tool catalog.
+The built-in `interaction` tool requests native approval for a specific Chrome tab or macOS window and uses fresh observation revisions and element IDs. It requires separate confirmation for irreversible actions. Browser control requires the paired Chrome extension; see [Session Interaction](./runtime.md#session-interaction). The browser and isolated-browser operations are separate from the model tool catalog.
 
 ## Themes
 

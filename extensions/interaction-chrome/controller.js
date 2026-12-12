@@ -104,7 +104,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
   function pause(lease, reason) {
     if (leases.get(lease.id) !== lease || lease.paused === reason) return
     lease.paused = reason
-    lease.target.held = true
+    lease.target.held = reason
     lease.refs.clear()
     lease.awaitingObservation = true
     paused({ leaseID: lease.id, epoch: lease.epoch, reason })
@@ -329,8 +329,10 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
             url: candidate.url ?? (request.action?.type === "navigate" ? request.action.url : undefined) }]
         }),
         active: [...leases.values()].filter((lease) => lease.target.windowId === selection.windowId &&
-          (lease.target.tabId === selection.tabId || lease.target.owned))
-          .toSorted((first, second) => Number(second.target.tabId === selection.tabId) - Number(first.target.tabId === selection.tabId)).map(summary),
+          (lease.target.tabId === selection.tabId || lease.target.owned || lease.paused === "user_takeover"))
+          .toSorted((first, second) => Number(second.target.tabId === selection.tabId) - Number(first.target.tabId === selection.tabId))
+          .map((lease) => lease.target.tabId === selection.tabId || lease.target.owned ? summary(lease) :
+            { ...summary(lease), label: `${lease.publicTarget.origin}${lease.publicTarget.pathname}` }),
       }
     },
 
@@ -453,7 +455,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         lease.busy = false
       }
       lease.paused = undefined
-      lease.target.held = false
+      lease.target.held = undefined
       lease.refs.clear()
       lease.awaitingObservation = true
       if (local) resumed({ leaseID: lease.id, epoch: lease.epoch })

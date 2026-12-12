@@ -88,6 +88,27 @@ async fn activate(authority: &Arc<Authority>, native: &Native) -> String {
     pending["generation"].as_str().unwrap().to_owned()
 }
 #[compio::test]
+async fn mounted_platforms_never_fall_back_to_a_temporary_browser() {
+    let authority = Authority::new(Options::default());
+    authority
+        .mount_platforms(None, std::env::temp_dir().join("unused-profiles.json"))
+        .await
+        .unwrap();
+    for selection in [
+        json!({"platform":"chrome","mode":"isolated","url":"https://example.test/"}),
+        json!({"platform":"chrome","mode":"owned","url":"https://example.test/"}),
+        json!({"platform":"chrome"}),
+        json!({"platform":"macos"}),
+    ] {
+        assert_eq!(
+            authority.request("ses_fixture", selection).unwrap(),
+            json!({"state":"unavailable"})
+        );
+    }
+    authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn consent_generation_revision_and_stop_fence_every_dispatch() {
     let (authority, native, driver) = fixture();
     let generation = activate(&authority, &native).await;

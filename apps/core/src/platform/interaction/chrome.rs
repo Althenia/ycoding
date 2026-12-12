@@ -20,6 +20,7 @@ use std::{
 };
 use url::Url;
 
+const HANDSHAKE_VERSION: u8 = 2;
 pub const CONNECT_PATH: &str = "/api/interaction/chrome/connect";
 pub const EXTENSION_ID: &str = "gdhiogddidamidlaagllklagfnghpjmn";
 pub type Confirm = Arc<dyn Fn(Value, watch::Receiver<bool>) -> Future<'static, bool> + Send + Sync>;
@@ -365,7 +366,7 @@ impl Connection {
         }
         let transport = self.transport.upgrade().ok_or(Error("disconnected"))?;
         let id = text(&frame, "profileID");
-        if frame["version"] != 1 || !secret(id) {
+        if frame["version"] != HANDSHAKE_VERSION || !secret(id) {
             return Err(Error("authentication"));
         }
         let credential = match text(&frame, "type") {
@@ -450,7 +451,7 @@ impl Connection {
         *current = Some(Arc::downgrade(self));
         drop(current);
         self.stage.store(2, Ordering::Release);
-        let mut response = json!({"type":"authenticated","version":1});
+        let mut response = json!({"type":"authenticated","version":HANDSHAKE_VERSION});
         if let Some(credential) = credential {
             response["credential"] = json!(credential);
         }

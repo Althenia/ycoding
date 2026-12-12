@@ -50,25 +50,34 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
         "192.0.2.1"
     ));
     assert!(!transport.admit(CONNECT_PATH, "https://example.test", "127.0.0.1"));
-    let (send, receive) = async_channel::unbounded();
-    let closed = Arc::new(AtomicU16::new(0));
-    let marker = closed.clone();
-    let channel = Arc::new(
-        transport
-            .connect(Peer {
-                url: CONNECT_PATH.into(),
-                origin: format!("chrome-extension://{EXTENSION_ID}"),
-                address: "127.0.0.1".into(),
-                send: Arc::new(move |frame| send.try_send(frame).is_ok()),
-                close: Arc::new(move |code| {
-                    marker.store(code, Ordering::SeqCst);
-                }),
-            })
-            .unwrap(),
-    );
+    let connect = || {
+        let (send, receive) = async_channel::unbounded();
+        let closed = Arc::new(AtomicU16::new(0));
+        let marker = closed.clone();
+        let channel = Arc::new(
+            transport
+                .connect(Peer {
+                    url: CONNECT_PATH.into(),
+                    origin: format!("chrome-extension://{EXTENSION_ID}"),
+                    address: "127.0.0.1".into(),
+                    send: Arc::new(move |frame| send.try_send(frame).is_ok()),
+                    close: Arc::new(move |code| {
+                        marker.store(code, Ordering::SeqCst);
+                    }),
+                })
+                .unwrap(),
+        );
+        (channel, receive, closed)
+    };
+    let (old, _old_receive, rejected) = connect();
+    old.receive(&json!({"type":"enroll","version":1,"profileID":"P".repeat(43),"profileLabel":"Chrome 152"}).to_string()).await;
+    assert_eq!(rejected.load(Ordering::SeqCst), 1008);
+    assert!(confirmations.lock().unwrap().is_empty());
+    old.shutdown().await.unwrap();
+    let (channel, receive, closed) = connect();
     channel
         .receive(
-            &json!({"type":"enroll","version":1,"profileID":"P".repeat(43),"profileLabel":"Chrome 152"})
+            &json!({"type":"enroll","version":2,"profileID":"P".repeat(43),"profileLabel":"Chrome 152"})
                 .to_string(),
         )
         .await;
@@ -77,7 +86,7 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
         *confirmations.lock().unwrap(),
         [json!({"profileLabel":"Chrome 152","matchCode":"MPTP-QR4T"})]
     );
-    assert_eq!(authenticated["version"], 1);
+    assert_eq!(authenticated["version"], 2);
     let stored = ycoding_core::exec::fs::read_to_string(&profiles)
         .await
         .unwrap();
@@ -118,11 +127,12 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
     assert_eq!(observing.await.unwrap().unwrap()["revision"], 2);
     channel
         .receive(
-            &json!({"type":"paused","leaseID":lease,"epoch":1,"reason":"foreground_required"})
+            &json!({"type":"paused","leaseID":lease,"epoch":1,"reason":"user_takeover"})
                 .to_string(),
         )
         .await;
     assert_eq!(authority.status("ses_chrome")["state"], "paused");
+    assert_eq!(authority.status("ses_chrome")["reason"], "user_takeover");
     channel
         .receive(&json!({"type":"resumed","leaseID":lease,"epoch":1}).to_string())
         .await;

@@ -18,10 +18,10 @@ signer=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
 
 printf '%s\n' "$version" | LC_ALL=C awk '
   NR == 1 && /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/ {
-    split($0, core, "."); valid = core[1] > 0 || core[2] >= 14
+    split($0, core, "."); valid = core[1] > 0 || core[2] < 7 || core[2] >= 14
   }
   END { exit !(NR == 1 && valid) }
-' || fail "RELEASE_VERSION must be a release version on the 0.14 or later line"
+' || fail "RELEASE_VERSION must use the native Desktop layout"
 [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || fail "Apple Silicon macOS is required"
 
 outdir=

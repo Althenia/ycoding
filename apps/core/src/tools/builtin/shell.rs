@@ -361,12 +361,8 @@ impl ShellTool {
             create_input(&input, &cwd, timeout, &context)
                 .map_err(|_| generic())
                 .map(|created| {
-                    self.shell.prepare_with_restrictions(
-                        created,
-                        &self.configuration,
-                        execution,
-                        restrictions,
-                    )
+                    self.shell
+                        .prepare_tool(created, &self.configuration, execution, restrictions)
                 })
         };
         let mut escalation = None;

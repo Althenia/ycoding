@@ -56,6 +56,7 @@ fn synthetic_helper(directory: &Path, ready: bool) -> Arc<macos::Adapter> {
         r#"#!/bin/sh
 while IFS= read -r line; do
     case "$line" in *'"operation":"hello"'*) ;; *) exit 1;; esac
+    case "$line" in *'"version":2'*) ;; *) exit 1;; esac
     id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     generation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
     : > "${0%/*}/hello-received" || exit 1
@@ -247,23 +248,8 @@ async fn absent_native_helper_never_grants_isolated_consent() {
             .unwrap(),
         )
         .unwrap();
-    if !cfg!(unix) {
-        assert_eq!(status["state"], "unavailable");
-        authority.shutdown().await.unwrap();
-        return;
-    }
-    let generation = status["generation"].as_str().unwrap().to_owned();
-    ycoding_core::exec::timeout(support::WAIT, async {
-        loop {
-            changed.recv().await.unwrap();
-            if authority.status("ses_native_absent")["state"] == "stopped" {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(status["state"], "unavailable");
+    assert!(status.get("generation").is_none());
+    assert!(changed.is_empty());
     authority.shutdown().await.unwrap();
-    assert_ne!(authority.status("ses_native_absent")["state"], "active");
-    assert!(!generation.is_empty());
 }

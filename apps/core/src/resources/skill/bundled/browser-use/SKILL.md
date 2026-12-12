@@ -16,7 +16,7 @@ Drive the user's Chrome through the single `interaction` tool. Every action need
 
 ## Start
 
-1. Call `interaction` with `operation: "request"` and a `selection` for Chrome: `mode: "tab"` for the current authorized tab, `mode: "owned"` for a new YCoding tab (add `url`), or `mode: "isolated"` for a separate temporary browser.
+1. Call `interaction` with `operation: "request"` and a `selection` for Chrome: `mode: "tab"` for the current authorized tab or `mode: "owned"` for a new YCoding tab (add `url`).
 2. Poll `operation: "status"` until the state is `active`. The user approves in the Chrome extension popup or mini panel; do not act before then. If the request is rejected or stopped, tell the user and stop.
 3. Keep the `generation` from the active status. A new request or a stop invalidates it.
 
@@ -25,7 +25,7 @@ Drive the user's Chrome through the single `interaction` tool. Every action need
 - Call `observe` with the active `generation`. Act only with element IDs and the `revision` from the latest observation.
 - Call `perform` with `generation`, `revision`, and one `action`. Observe again after every action or any `stale` result; never reuse old IDs.
 - Stay on the granted origin. Use `navigate` only within it.
-- Request exact confirmation (`operation: "confirm"` with the same action and revision) before anything irreversible: purchases, submissions, deletions, sending messages, account or permission changes. Perform only after the user approves. Isolated Chrome supports no confirmation or irreversible actions.
+- Request exact confirmation (`operation: "confirm"` with the same action and revision) before anything irreversible: purchases, submissions, deletions, sending messages, account or permission changes. Perform only after the user approves.
 - Never touch, list, or switch to tabs outside the YCoding control group.
 - YCoding never focuses Chrome, but Chrome itself raises its window when a page opens a new tab or window, or when a page in the selected tab opens a JavaScript dialog (`alert`, `confirm` or `prompt`). The dialog then takes the user's keyboard focus. Expect `paused` with reason `dialog` after any action that can open one, and tell the user to answer the dialog in Chrome before pressing Resume.
 

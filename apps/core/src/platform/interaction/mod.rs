@@ -170,8 +170,6 @@ struct MacosProbe {
 struct Platforms {
     macos: Option<Arc<macos::Adapter>>,
     macos_probe: Option<MacosProbe>,
-    #[cfg(unix)]
-    isolated: Arc<isolated::Isolated>,
     profiles: std::path::PathBuf,
     confirm_chrome: Option<chrome::Confirm>,
     chrome: Option<Arc<chrome::Transport>>,
@@ -227,17 +225,6 @@ impl Authority {
         if let Some(macos) = &macos {
             macos.mount(self)?;
         }
-        #[cfg(unix)]
-        let isolated = {
-            let isolated = isolated::Isolated::installed(macos.clone());
-            if let Err(error) = isolated.mount(self) {
-                if let Some(macos) = &macos {
-                    macos.shutdown().await?;
-                }
-                return Err(error);
-            }
-            isolated
-        };
         let macos_probe = macos.as_ref().map(|macos| {
             let (ready_tx, ready) = watch::channel(None);
             let (cancel, cancelled) = watch::channel(false);
@@ -271,8 +258,6 @@ impl Authority {
         *self.platforms.lock().unwrap_or_else(|e| e.into_inner()) = Some(Platforms {
             macos,
             macos_probe,
-            #[cfg(unix)]
-            isolated,
             profiles,
             confirm_chrome: None,
             chrome: None,
@@ -602,11 +587,6 @@ impl Authority {
         if let Some(task) = probe_task {
             let _ = task.await;
         }
-        #[cfg(unix)]
-        let drained = drained.and(match &platforms {
-            Some(platforms) => platforms.isolated.shutdown().await,
-            None => Ok(()),
-        });
         let macos = match platforms.and_then(|p| p.macos) {
             Some(macos) => macos.shutdown().await,
             None => Ok(()),

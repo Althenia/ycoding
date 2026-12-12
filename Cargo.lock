@@ -11725,7 +11725,7 @@ dependencies = [
 
 [[package]]
 name = "ycoding-tui"
-version = "0.14.1"
+version = "0.1.0"
 dependencies = [
  "arboard",
  "async-channel",

@@ -265,14 +265,19 @@ async fn native_interaction_calls_carry_the_exact_session_revision_and_generatio
             },
             json!({"platform":"chrome","mode":"owned","url":"https://owned.example.test/"}),
         ),
-        (
-            Request::ChromeOwned {
+    ];
+    assert!(matches!(
+        execute(
+            &workspace,
+            &owner,
+            Call::Mutation(Command::Request(Request::ChromeOwned {
                 mode: OwnedMode::Isolated,
                 url: "https://isolated.example.test/target".into(),
-            },
-            json!({"platform":"chrome","mode":"isolated","url":"https://isolated.example.test/target"}),
-        ),
-    ];
+            }))
+        )
+        .await,
+        Output::Mutation(Err(_))
+    ));
     for (proposal, _) in &proposals {
         assert!(matches!(
             execute(
@@ -360,7 +365,6 @@ async fn native_interaction_calls_carry_the_exact_session_revision_and_generatio
         ("request", json!({"payload":proposals[0].1})),
         ("request", json!({"payload":proposals[1].1})),
         ("request", json!({"payload":proposals[2].1})),
-        ("request", json!({"payload":proposals[3].1})),
         ("preview", json!({"query":fence(GENERATION)})),
         ("preview", json!({"query":fence(OTHER)})),
         ("resume", json!({"payload":fence(GENERATION)})),

@@ -2,6 +2,7 @@ import { ChromeFault, createChromeController, storedLink, validAddress } from ".
 import { createDiscovery } from "./discovery.js"
 import { createChromeKernel } from "./kernel.js"
 
+const handshakeVersion = 2
 const maxFrame = 262_144
 const requestLimit = 2048
 const defaultAddress = "http://127.0.0.1:42188"
@@ -87,7 +88,7 @@ function open(address, first) {
   current.timer = setTimeout(() => socket.close(), first.type === "enroll" ? 80_000 : 10_000)
   socket.addEventListener("open", () => {
     current.opened = true
-    send(current, first)
+    send(current, { ...first, version: handshakeVersion })
   }, { once: true })
   socket.addEventListener("message", ({ data }) => { void receive(current, data) })
   socket.addEventListener("close", ({ code: closeCode }) => { void closed(current, closeCode) }, { once: true })
@@ -136,9 +137,9 @@ async function resume() {
   const saved = await load()
   if (channel) return
   if (saved.forget && validAddress(saved.address))
-    return open(saved.address, { type: "forget", version: 1, extensionID: api.runtime.id, ...saved.forget })
+    return open(saved.address, { type: "forget", extensionID: api.runtime.id, ...saved.forget })
   if (!saved.credential || !saved.profileID || !validAddress(saved.address)) return
-  open(saved.address, { type: "authenticate", version: 1, extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
+  open(saved.address, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
 }
 
 async function receive(current, raw) {
@@ -185,7 +186,7 @@ async function receive(current, raw) {
 
 async function authenticated(current, frame) {
   const enrolling = current.first.type === "enroll"
-  if (frame.type !== "authenticated" || frame.version !== 1 ||
+  if (frame.type !== "authenticated" || frame.version !== handshakeVersion ||
     (enrolling ? typeof frame.credential !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(frame.credential) : frame.credential !== undefined)) {
     current.socket.close()
     return
@@ -213,12 +214,12 @@ async function connect(address) {
   attempt = 0
   if (saved.forget) throw new ChromeFault("busy")
   if (saved.credential && saved.profileID && saved.address === address)
-    return open(address, { type: "authenticate", version: 1, extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
+    return open(address, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
   const profileID = saved.address === address && saved.profileID && !saved.credential ? saved.profileID : randomSecret()
   await save({ address, profileID })
   matchCode = await profileMatchCode(profileID)
   if (channel) return
-  open(address, { type: "enroll", version: 1, profileID, profileLabel: profileLabel() })
+  open(address, { type: "enroll", profileID, profileLabel: profileLabel() })
 }
 
 async function forget() {

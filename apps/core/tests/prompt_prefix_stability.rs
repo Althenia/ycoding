@@ -579,29 +579,21 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
 }
 
 #[compio::test]
-async fn responses_computer_status_preserves_background_tool_contract() {
+async fn responses_interaction_status_preserves_background_tool_contract() {
     use ycoding_core::{
-        platform::computer::{macos, service},
-        tools::{builtin::computer::Computer, registry::Options},
+        platform::interaction::Authority,
+        tools::{builtin::interaction::Interaction, registry::Options},
     };
 
-    const STATUS: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_status\",\"call_id\":\"call_status\",\"type\":\"function_call\",\"name\":\"computer\",\"arguments\":\"{\\\"action\\\":\\\"status\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_status\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    const STATUS: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_status\",\"call_id\":\"call_status\",\"type\":\"function_call\",\"name\":\"interaction\",\"arguments\":\"{\\\"operation\\\":\\\"status\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_status\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
     let fixture = tool_fixture::ToolFixture::new();
-    let native = macos::NativeClient::new(
-        "darwin",
-        Default::default(),
-        Arc::new(macos::LaunchServices),
-        std::time::Duration::from_secs(1),
-    );
     let tools = registry();
     let _registration = tools
         .register(
             vec![(
-                "computer".into(),
-                Arc::new(Computer {
-                    service: Arc::new(
-                        service::Coordinator::new(Arc::new(native), "darwin").service(),
-                    ),
+                "interaction".into(),
+                Arc::new(Interaction {
+                    authority: Authority::new(Default::default()),
                     paths: fixture.paths(),
                     policy: fixture.policy.clone(),
                 }),
@@ -622,7 +614,7 @@ async fn responses_computer_status_preserves_background_tool_contract() {
         .unwrap();
     let first = requests.recv().await.unwrap();
     let second = requests.recv().await.unwrap();
-    assert_prefix(&first, &second, "computer status");
+    assert_prefix(&first, &second, "interaction status");
     let wire: serde_json::Value =
         serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
     let result = wire["input"]
@@ -631,17 +623,18 @@ async fn responses_computer_status_preserves_background_tool_contract() {
         .iter()
         .find(|item| item["type"] == "function_call_output")
         .unwrap();
-    assert!(result["output"].as_str().unwrap().contains("desktop"));
+    assert!(result["output"].as_str().unwrap().contains("unavailable"));
     let description = wire["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|tool| tool["name"] == "computer")
+        .find(|tool| tool["name"] == "interaction")
         .unwrap()["description"]
         .as_str()
         .unwrap();
-    assert!(description.contains("No window raising"));
-    assert!(!description.contains("synthetic activation"));
+    assert!(description.contains("background"));
+    assert!(description.contains("Chrome extension"));
+    assert!(!description.contains("`computer`"));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
     fixture.cleanup();

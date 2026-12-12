@@ -307,7 +307,7 @@ impl Adapter {
         if let Err(error) = link
             .request(
                 "hello",
-                json!({"version":1,"ownerPID":std::process::id()}),
+                json!({"version":2,"ownerPID":std::process::id()}),
                 cancel,
             )
             .await

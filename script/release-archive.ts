@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout } from "./release-layout"
+import { interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout, usesSplitLayout } from "./release-layout"
 
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
 type Target = typeof targets[number]
@@ -17,11 +17,6 @@ const desktopExecutable = "ycoding-desktop"
 const backendRuntime = `backend/${runtimeExecutable}`
 const backendManifest = "backend-manifest.json"
 const runtimeMode = /^-[r-][w-]x[r-]-[x-][r-]-[x-][+@.]?$/
-
-function usesSplitLayout(version: string) {
-  const [major, minor] = version.split(/[+-]/, 1)[0]!.split(".").map(Number)
-  return major! > 0 || minor! >= 14
-}
 
 function payload(binary: string, withApplication: boolean, version: string) {
   const interaction = usesInteractionLayout(version)
@@ -45,6 +40,7 @@ function payload(binary: string, withApplication: boolean, version: string) {
 
 function includesApplication(target: Target, version: string) {
   if (!target.startsWith("darwin")) return false
+  if (usesInteractionLayout(version)) return true
   const core = version.split("+")[0]!
   const numbers = core.split("-")[0]!.split(".").map(Number)
   return numbers[0]! > 0 || numbers[1]! > 7 || (numbers[1] === 7 && (numbers[2]! > 1 || (numbers[2] === 1 && !core.includes("-"))))

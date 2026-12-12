@@ -19,24 +19,30 @@ export const interactionApplication = {
   displayName: "YCoding Interaction",
 } as const
 
-export function usesInteractionLayout(version: string) {
+function layoutLevel(version: string) {
   const match = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
-  if (!match) return false
-  return Number(match[1]) > 0 || Number(match[2]) >= 12
+  if (!match) return -1
+  const minor = Number(match[2])
+  return Number(match[1]) === 0 && minor >= 7 && minor < 15 ? minor : 15
+}
+
+export function usesInteractionLayout(version: string) {
+  return layoutLevel(version) >= 12
 }
 
 export function usesChromeHostLayout(version: string) {
-  const match = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
-  if (!match) return false
-  return Number(match[1]) > 0 || Number(match[2]) >= 15
+  return layoutLevel(version) >= 15
 }
 
 export function usesNativeReleaseLayout(version: string) {
-  const match = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
-  return match !== null && (Number(match[1]) > 0 || Number(match[2]) >= 13)
+  return layoutLevel(version) >= 13
+}
+
+export function usesSplitLayout(version: string) {
+  return layoutLevel(version) >= 14
 }
 
 export function includesDesktopArchive(version: string) {
-  const match = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
-  return match !== null && Number(match[1]) === 0 && Number(match[2]) < 15
+  const level = layoutLevel(version)
+  return level >= 0 && level < 15
 }

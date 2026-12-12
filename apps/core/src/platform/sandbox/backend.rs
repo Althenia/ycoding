@@ -96,7 +96,37 @@ impl Backend {
         ))
     }
 
-    pub fn confine(&self, mut command: Command, policy: &Policy) -> Result<Command, Unavailable> {
+    pub fn confine(&self, command: Command, policy: &Policy) -> Result<Command, Unavailable> {
+        let (wrapper, prefix) = match self {
+            Self::Seatbelt(path) => (path, vec!["-p".into(), seatbelt_profile(policy)]),
+            Self::Bubblewrap(path) => (path, bubblewrap_args(policy)),
+        };
+        Self::wrap(command, wrapper, prefix)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn agent_shell(command: Command, policy: Option<&Policy>) -> io::Result<Command> {
+        if !Path::new(SEATBELT).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "macOS agent shells require Seatbelt for background-only control",
+            ));
+        }
+        let mut profile = policy
+            .map(seatbelt_profile)
+            .unwrap_or_else(|| "(version 1)\n(allow default)\n".into());
+        profile.push_str(concat!(
+            "(deny appleevent-send)\n",
+            "(deny process-exec (literal \"/usr/bin/osascript\") (literal \"/usr/bin/open\") (literal \"/usr/bin/shortcuts\") (literal \"/usr/bin/automator\"))\n",
+        ));
+        Self::wrap(command, Path::new(SEATBELT), vec!["-p".into(), profile]).map_err(Into::into)
+    }
+
+    fn wrap(
+        mut command: Command,
+        wrapper: &Path,
+        prefix: Vec<String>,
+    ) -> Result<Command, Unavailable> {
         let own = std::iter::once(command.program.as_str())
             .chain(command.args.iter().map(String::as_str))
             .collect::<Vec<_>>()
@@ -118,10 +148,6 @@ impl Backend {
                 std::mem::take(&mut command.program),
                 std::mem::take(&mut command.args),
             ),
-        };
-        let (wrapper, prefix) = match self {
-            Self::Seatbelt(path) => (path, vec!["-p".into(), seatbelt_profile(policy)]),
-            Self::Bubblewrap(path) => (path, bubblewrap_args(policy)),
         };
         command.program = wrapper.to_string_lossy().into_owned();
         command.args = prefix

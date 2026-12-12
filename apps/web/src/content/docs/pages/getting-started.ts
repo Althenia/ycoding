@@ -37,7 +37,7 @@ export const gettingStartedPages: readonly DocPage[] = [
           {
             kind: "list",
             items: [
-              "New Rust releases use the Apple Silicon layout introduced in v0.13.0. On Intel macOS or Linux x64, use the downloaded installer with `YCODING_VERSION=0.12.2 sh install.sh` or pin another published historical release with an archive for your platform.",
+              "The release installer supports Apple Silicon Macs. On other platforms, build from source.",
               "Have credentials for a model provider you can use. YCoding's `/connect` flow stores a provider profile; provider access and model availability come from that provider.",
               "Start YCoding in the repository or project folder you want to work in. The current directory supplies the local project context.",
             ],
@@ -122,7 +122,7 @@ export const gettingStartedPages: readonly DocPage[] = [
           },
           {
             kind: "paragraph",
-            text: "The shell installer needs `curl`, `tar`, and either `shasum` or `sha256sum`. Release installation does not require Bun. On Intel macOS or Linux x64, download the installer and run `YCODING_VERSION=0.12.2 sh install.sh`, or pin a published historical release that has a matching archive.",
+            text: "The shell installer needs `curl`, `tar`, and either `shasum` or `sha256sum`. Release installation does not require Bun.",
           },
         ],
       },
@@ -173,9 +173,8 @@ export const gettingStartedPages: readonly DocPage[] = [
             kind: "callout",
             tone: "warning",
             title: "Keep an existing Bun installation",
-            text: "The default installer refuses to replace an existing Bun executable or start over when it finds Bun data and no Rust store. To stay on Bun, install Bun 0.12.2 explicitly with the downloaded shell installer.",
+            text: "The default installer refuses to replace an existing Bun executable or start over when it finds Bun data and no Rust store. To keep your existing installation, leave the executable and data in place.",
           },
-          { kind: "code", language: "sh", label: "Stay on Bun", code: "YCODING_VERSION=0.12.2 sh install.sh" },
           {
             kind: "paragraph",
             text: "To switch to Rust, let active Sessions finish and pass `--replace-bun` to the downloaded installer. Rust uses its own `core.redb` store. It leaves Bun's SQLite database on disk and does not import its Sessions or Usage.",
@@ -183,14 +182,14 @@ export const gettingStartedPages: readonly DocPage[] = [
           { kind: "code", language: "sh", label: "Replace Bun with a clean Rust install", code: "sh install.sh --replace-bun" },
           {
             kind: "paragraph",
-            text: "On Apple Silicon, use `ycoding update` to update an existing Rust installation. Without `--version` it does not install a release older than the one running. It verifies the archive checksum, contents, and signatures before replacement. On Intel macOS or Linux x64, use `--version` to select a historical release with a matching archive.",
+            text: "On Apple Silicon, use `ycoding update` to update an existing Rust installation. Without `--version` it does not install a release older than the one running. It verifies the archive checksum, contents, and signatures before replacement. If you are switching from a higher version number, download the current installer and run `YCODING_VERSION=0.1.0 sh install.sh` to select this release explicitly.",
           },
           { kind: "code", language: "sh", label: "Install the newest release", code: "ycoding update" },
           {
             kind: "code",
             language: "sh",
             label: "Install one published version",
-            code: "ycoding update --version 0.13.0",
+            code: "ycoding update --version 0.1.0",
           },
           {
             kind: "paragraph",

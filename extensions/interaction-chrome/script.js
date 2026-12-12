@@ -52,6 +52,7 @@ export async function runScript(input, cdp, worlds) {
   if (state.dispatched) void send("Runtime.releaseObjectGroup", { objectGroup: state.group }).catch(() => {})
   if (input.mode === "script" && state.world) void state.world.dispose()
   if (settled.error) throw settled.error
+  if (settled.result?.outcome === "paused") return settled.result
   const collected = { logs: [...logs], ...(state.truncated ? { logsTruncated: true } : {}) }
   if (settled.interruption?.outcome === "paused") return settled.interruption
   if (settled.interruption) return { ...settled.interruption, ...collected }
@@ -96,7 +97,9 @@ async function execute(input, send, worlds, state, runtimeReady) {
     state.world = world
     if (state.settled) void world.dispose()
   }
+  const reason = await input.beforeDispatch?.()
   guard()
+  if (reason) return { outcome: "paused", reason }
   state.context = world.contextId
   state.dispatched = true
   const common = { awaitPromise: true, returnByValue: false, userGesture: false, objectGroup: state.group }

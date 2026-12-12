@@ -333,6 +333,10 @@ test("owned Chrome creation stays inactive and groups only the new tab; Stop pre
   ])
   expect(badge).toBe("ON")
   expect(await kernel.observe(owner, () => {})).toEqual({ pathname: "/form", elements: [] })
+  newTab.active = true
+  expect(await kernel.perform(owner, { type: "navigate", url: owner.url }, () => {}, () => {})).toEqual({ paused: "user_takeover" })
+  expect(methods.filter((method) => method === "Page.navigate")).toHaveLength(1)
+  newTab.active = false
   securityOrigin = "null"
   await rejectsWith(kernel.observe(owner, () => {}), "target_lost")
   securityOrigin = "https://example.test"
@@ -501,6 +505,8 @@ test("paired profile reloads only its exact approved URL and invalidates the pre
   try {
     const observed = await controller.observe(attached)
     expect(observed).toEqual({ revision: 2, pathname: "/form", elements: [] })
+    f.tab.active = false
+    f.peer.active = true
     const call = { ...attached, revision: observed.revision }
     const navigate = () => controller.perform({ ...call, callID: crypto.randomUUID(),
       action: { platform: "chrome", type: "navigate", url: approvedProfileURL } })
@@ -515,10 +521,11 @@ test("paired profile reloads only its exact approved URL and invalidates the pre
 })
 
 function windowKernel(options = {}) {
+  const active = options.active ?? 3
   const tabs = new Map([
-    [1, { ...page, id: 1, index: 0, active: true }],
-    [2, { ...page, id: 2, index: 1, active: false, url: "https://example.test/form" }],
-    [3, { ...page, id: 3, index: 2, active: false, groupId: 11 }],
+    [1, { ...page, id: 1, index: 0, active: active === 1 }],
+    [2, { ...page, id: 2, index: 1, active: active === 2, url: "https://example.test/form" }],
+    [3, { ...page, id: 3, index: 2, active: active === 3, groupId: 11 }],
   ])
   const groups = new Map([[11, { id: 11, windowId: 2, title: "Mine", color: "blue", collapsed: false }]])
   const effects = []
@@ -560,8 +567,21 @@ function windowKernel(options = {}) {
       detach: async () => { commands.push("debugger.detach") },
       sendCommand: async ({ tabId }, method, params) => {
         commands.push(method === "Runtime.callFunctionOn" ? `${method}:${params.arguments?.[0]?.value?.operation}` : method)
-        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: `top-${tabId}`, loaderId: "document", url: tabs.get(tabId).url, securityOrigin: "https://example.test" } } }
+        options.onCommand?.(method, params, tabs)
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: `top-${tabId}`, loaderId: tabs.get(tabId).loaderId ?? "document", url: tabs.get(tabId).url, securityOrigin: "https://example.test" } } }
+        if (method === "Page.navigate") {
+          const loaderId = "reloaded"
+          tabs.get(tabId).loaderId = loaderId
+          kernel.nativeEvent({ tabId }, "Page.lifecycleEvent", { name: "DOMContentLoaded", loaderId })
+          return { loaderId }
+        }
         if (method === "Page.createIsolatedWorld") return { executionContextId: tabId }
+        if (method === "Page.addScriptToEvaluateOnNewDocument") return { identifier: "setup" }
+        if (method === "Runtime.evaluate" && !params.replMode) return { result: { type: "function", objectId: "dispose" } }
+        if (method === "Runtime.callFunctionOn" && !params.arguments || method === "Runtime.evaluate") return { result: { type: "number", value: 1 } }
+        if (method === "Runtime.callFunctionOn" && params.arguments[0].value.operation === "observe")
+          return { result: { value: { elements: [{ id: ref, role: "button", label: "Next", editable: false }] } } }
+        if (method === "Runtime.callFunctionOn" && params.arguments[0].value.operation === "scroll") return { result: { value: { applied: true } } }
         if (method === "Runtime.callFunctionOn" && params.arguments[0].value.operation === "click") {
           effects.push(["click", tabId])
           if (options.clickOpens === "dialog") kernel.nativeEvent({ tabId: tabId }, "Page.javascriptDialogOpening", { type: "alert" })
@@ -580,6 +600,95 @@ function windowKernel(options = {}) {
   }, options.kernel)
   return { kernel, tabs, groups, effects, commands, icons }
 }
+
+test.each([
+  { type: "click", elementID: ref },
+  { type: "fill", elementID: ref, text: "sample" },
+  { type: "scroll", deltaY: 100 },
+  { type: "navigate", url: page.url },
+])("selected tab pauses $type without dispatch, then Resume from another tab requires a new observation", async (action) => {
+  const { kernel, tabs, effects, commands } = windowKernel({ active: 1 })
+  const events = []
+  const controller = createChromeController(kernel, { revoked: () => {}, paused: (event) => events.push(event), resumed: (event) => events.push(event) })
+  const attached = await grant(controller, "session-a", 1)
+  try {
+    const observed = await controller.observe(attached)
+    expect(observed.elements[0].id).toBe(ref)
+    const call = { ...attached, revision: observed.revision, callID: crypto.randomUUID(), action: { platform: "chrome", ...action } }
+    const before = commands.length
+    expect(await controller.perform(call)).toEqual({ outcome: "paused", reason: "user_takeover", revision: observed.revision })
+    expect(commands.slice(before).filter((method) => !["Page.getFrameTree", "Runtime.callFunctionOn:verify"].includes(method))).toEqual([])
+    expect(tabs.get(1).active).toBe(true)
+    expect(events).toEqual([{ leaseID: attached.leaseID, epoch: attached.epoch, reason: "user_takeover" }])
+    tabs.get(1).active = false
+    tabs.get(2).active = true
+    expect(controller.localState({ tabId: 2, windowId: 3 }).active).toEqual([])
+    const [paused] = controller.localState({ tabId: 2, windowId: 2 }).active
+    expect(paused).toMatchObject({ leaseID: attached.leaseID, tabId: 1, label: page.url, paused: "user_takeover" })
+    await rejectsWith(controller.observe(call), "paused")
+    expect(await controller.resume(paused, true)).toBe(true)
+    expect(events.at(-1)).toEqual({ leaseID: attached.leaseID, epoch: attached.epoch })
+    await rejectsWith(controller.perform({ ...call, callID: crypto.randomUUID() }), "stale")
+    const fresh = await controller.observe(call)
+    expect(await controller.perform({ ...call, revision: fresh.revision, callID: crypto.randomUUID(),
+      action: { platform: "chrome", type: "scroll", deltaY: 50 } })).toMatchObject({ outcome: "applied" })
+    expect(commands.filter((command) => command === "Runtime.callFunctionOn:scroll")).toHaveLength(1)
+    expect(effects.filter(([name]) => ["tabs.update", "windows.update", "tabs.highlight", "click"].includes(name))).toEqual([])
+  } finally {
+    await controller.detach(attached)
+  }
+})
+
+test.each(["script", "code"])("selected tab pauses %s before the runner starts", async (mode) => {
+  const { kernel, commands, tabs } = windowKernel({ active: 1 })
+  const controller = createChromeController(kernel, { revoked: () => {} })
+  const attached = await grant(controller, "session-a", 1)
+  try {
+    const observed = await controller.observe(attached)
+    const run = (revision) => controller.run({ ...attached, revision, ...script, mode, source: mode === "code" ? "1" : "return 1", runID: crypto.randomUUID() })
+    expect(await run(observed.revision)).toEqual({ outcome: "paused", reason: "user_takeover" })
+    expect(commands).not.toContain("Runtime.enable")
+    expect(controller.lease(attached.leaseID).paused).toBe("user_takeover")
+    tabs.get(1).active = false
+    tabs.get(2).active = true
+    await controller.resume(attached, true)
+    await rejectsWith(run(observed.revision), "stale")
+    const fresh = await controller.observe({ ...attached, revision: observed.revision })
+    expect(await run(fresh.revision)).toEqual({ outcome: "completed", logs: [], value: 1 })
+  } finally {
+    await controller.detach(attached)
+  }
+})
+
+test.each([
+  ["click", "Page.setInterceptFileChooserDialog"], ["navigate", "Fetch.enable"], ["script", "Runtime.evaluate"], ["code", "Runtime.evaluate"],
+])("selection during %s setup prevents dispatch and leaves the lease resumable", async (operation, selectAt) => {
+  const dispatches = []
+  const { kernel, tabs, commands } = windowKernel({ onCommand(method, params, tabs) {
+    if (method === selectAt) {
+      tabs.get(3).active = false
+      tabs.get(1).active = true
+    }
+    if (method === "Page.navigate" || params.awaitPromise && params.objectGroup || params.arguments?.[0]?.value?.operation === "click") dispatches.push(method)
+  } })
+  const target = await kernel.attach({ ...tabs.get(1) }, { windowId: 2, grouping: "move" }, () => {})
+  try {
+    if (operation === "script" || operation === "code") {
+      expect(await kernel.run(target, { ...script, leaseID: "lease", mode: operation, signal: new AbortController().signal }, () => {}))
+        .toEqual({ outcome: "paused", reason: "user_takeover" })
+    } else {
+      const action = operation === "click" ? { type: "click", elementID: ref } : { type: "navigate", url: page.url }
+      expect(await kernel.perform(target, action, () => {}, () => dispatches.push("admitted"))).toEqual({ paused: "user_takeover" })
+      if (operation === "navigate") expect(commands).toContain("Fetch.disable")
+      if (operation === "click") expect(commands.filter((method) => method === selectAt)).toHaveLength(2)
+    }
+    expect(dispatches).toEqual([])
+    expect(tabs.get(1).active).toBe(true)
+    expect(await kernel.verify(target, () => {})).toBe(true)
+  } finally {
+    await kernel.detach(target, "stopped")
+  }
+})
 
 test("controlled tabs share one adapter-owned group per window that is ungrouped, never closed, after the last Stop", async () => {
   const { kernel, tabs, groups, effects, icons } = windowKernel()

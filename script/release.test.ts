@@ -313,9 +313,9 @@ test("one v tag verifies a shared note and publishes only the TUI GitHub release
 })
 
 test("the retained unified release has nonempty shared notes", async () => {
-  const notes = Bun.file(path.join(import.meta.dir, "../docs/releases/v0.14.0.md"))
+  const notes = Bun.file(path.join(import.meta.dir, "../docs/releases/v0.1.0.md"))
   expect(await notes.exists()).toBe(true)
-  expect((await notes.text()).trim()).toContain("# YCoding v0.14.0")
+  expect((await notes.text()).trim()).toContain("# YCoding v0.1.0")
 })
 
 test("same v tag deploys web after the GitHub release is published, without GitHub write access", () => {
@@ -436,6 +436,7 @@ test("publication checks the tag at the write boundary and retains a replacement
 
 test.each([
   ["existing", "0.13.2", [[{ tag_name: "v0.12.2", draft: false }], [{ tag_name: "v0.13.2", draft: true }]], "v0.12.2", true],
+  ["new initial", "0.1.0", [[]], "v0.1.0", true],
   ["new stable", "0.13.2", [[{ tag_name: "v0.12.2", draft: false }]], "v0.13.2", true],
   ["new prerelease", "0.13.2-rc.1", [[{ tag_name: "v0.12.2", draft: false }]], "v0.12.2", true],
   ["wrong Latest", "0.13.2", [[]], "v0.12.2", false],
@@ -460,7 +461,7 @@ test.each([
       '#!/bin/sh',
       'case "$1 $2" in',
       '  "api --paginate") [ "$3" = --slurp ] && [ -n "$RELEASE_PAGES" ] || exit 1; printf "%s\\n" "$RELEASE_PAGES" ;;',
-      '  "api repos/example/ycoding/releases/latest") if [ -e created ]; then printf "%s\\n" "$LATEST_AFTER"; else echo v0.12.2; fi ;;',
+      '  "api repos/example/ycoding/releases/latest") if [ -e created ]; then printf "%s\\n" "$LATEST_AFTER"; elif [ "$RELEASE_PAGES" = "[[]]" ]; then exit 1; else echo v0.12.2; fi ;;',
       '  "release create") printf "create %s\\n" "$*" >> calls; touch created ;;',
       '  *) exit 2 ;;',
       'esac',
@@ -493,7 +494,7 @@ test.each([
       expect(calls).toBe("")
     }
     if (success) expect(fs.readFileSync(path.join(directory, "release-notes.md"), "utf8")).toBe(
-      `Tagged notes\n\n**Full Changelog**: https://github.com/example/ycoding/compare/v0.12.2...v${version}\n`,
+      scenario === "new initial" ? "Tagged notes\n" : `Tagged notes\n\n**Full Changelog**: https://github.com/example/ycoding/compare/v0.12.2...v${version}\n`,
     )
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })

@@ -703,18 +703,22 @@ jobs:
           matches=$(jq --arg tag "$tag" '[.[] | select(.tag_name == $tag)] | length' <<< "$releases")
           if (( matches > 1 )); then echo "Multiple releases found for $tag" >&2; exit 1; fi
           prev=$(jq -r --arg tag "$tag" '[.[] | select(.tag_name != $tag and (.draft | not) and (.tag_name | test("^v[0-9]"))) | .tag_name] | first // empty' <<< "$releases")
-          range="${prev:+$prev...}$tag"
           notes="docs/releases/$tag.md"
           {
             cat "$notes"
-            printf '\n**Full Changelog**: https://github.com/%s/compare/%s\n' "$GH_REPO" "$range"
+            if [[ -n "$prev" ]]; then
+              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$GH_REPO" "$prev" "$tag"
+            fi
           } > release-notes.md
           if (( matches == 1 )); then
             bash script/release-version.sh --verify-tag
             bun script/release-publish.ts --repository "$GH_REPO" --tag "$tag" --title "YCoding $version" --notes-file release-notes.md --run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --manifest release-publish-manifest.json release/* "$notes"
           else
-            previous_latest=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name | strings | select(length > 0)')
-            test -n "$previous_latest"
+            previous_latest=''
+            if jq -e 'any(.[]; (.draft or .prerelease) | not)' <<< "$releases" >/dev/null; then
+              previous_latest=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name | strings | select(length > 0)')
+              test -n "$previous_latest"
+            fi
             latest=$(bun script/release-publish.ts latest "$tag" "$previous_latest")
             expected_latest="$previous_latest"
             if [[ "$latest" == true ]]; then expected_latest="$tag"; fi
@@ -722,10 +726,12 @@ jobs:
             if [[ "${version%%+*}" == *-* ]]; then prerelease+=(--prerelease); fi
             bash script/release-version.sh --verify-tag
             gh release create "$tag" release/* "$notes" --verify-tag --latest="$latest" "${prerelease[@]}" --title "YCoding $version" --notes-file release-notes.md
-            actual_latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
-            if [[ "$actual_latest" != "$expected_latest" ]]; then
-              echo "GitHub Latest does not point to $expected_latest" >&2
-              exit 1
+            if [[ -n "$expected_latest" ]]; then
+              actual_latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+              if [[ "$actual_latest" != "$expected_latest" ]]; then
+                echo "GitHub Latest does not point to $expected_latest" >&2
+                exit 1
+              fi
             fi
           fi
 

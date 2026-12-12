@@ -4,13 +4,13 @@ private final class FirstMouseButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+private final class BackgroundPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 @MainActor
 final class ControlPanel {
-    private final class Panel: NSPanel {
-        override var canBecomeKey: Bool { false }
-        override var canBecomeMain: Bool { false }
-    }
-
     private final class Control: NSObject {
         let stop: () -> Void
         let resume: () -> Void
@@ -25,7 +25,7 @@ final class ControlPanel {
         @objc func resumed() { resume() }
     }
 
-    private let panel: Panel
+    private let panel: BackgroundPanel
     private let control: Control
     private let title: NSTextField
     private let detail: NSTextField
@@ -45,7 +45,7 @@ final class ControlPanel {
         title = NSTextField(labelWithString: "YCoding · Controlling \(app)")
         detail = NSTextField(labelWithString: scope)
         resumeButton = FirstMouseButton(title: "Resume", target: control, action: #selector(Control.resumed))
-        panel = Panel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = BackgroundPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.hidesOnDeactivate = false
@@ -92,7 +92,7 @@ final class ControlPanel {
 
     func pause(_ reason: PauseReason) {
         let text = switch reason {
-        case .foregroundRequired: "Paused · Finish this step yourself"
+        case .foregroundRequired, .userTakeover: "Paused · Finish this step yourself"
         case .dialog: "Paused · A dialog needs you"
         case .captcha: "Paused · Solve the CAPTCHA yourself"
         case .sensitive: "Paused · Sensitive input needs you"
@@ -149,11 +149,7 @@ final class ControlPanel {
 
 @MainActor
 final class WindowChooser: NSObject, NSWindowDelegate {
-    private final class Panel: NSPanel {
-        override var canBecomeKey: Bool { true }
-    }
-
-    private let panel: Panel
+    private let panel: BackgroundPanel
     private let popup: NSPopUpButton
     private let options: [(UUID, String)]
     private var waiter: CheckedContinuation<UUID?, Never>?
@@ -165,13 +161,12 @@ final class WindowChooser: NSObject, NSWindowDelegate {
         guard area.width >= 460, area.height >= 160 else { return nil }
         self.options = options
         let frame = NSRect(x: area.maxX - 460, y: area.maxY - 145, width: 460, height: 136)
-        panel = Panel(contentRect: frame, styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = BackgroundPanel(contentRect: frame, styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
         popup = NSPopUpButton(frame: NSRect(x: 16, y: 54, width: 428, height: 30), pullsDown: false)
         super.init()
 
         panel.title = "YCoding Window Control"
         panel.level = .floating
-        panel.becomesKeyOnlyIfNeeded = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -186,18 +181,17 @@ final class WindowChooser: NSObject, NSWindowDelegate {
         popup.setAccessibilityLabel("Window to control")
         popup.addItems(withTitles: options.map { $0.1 })
         popup.font = NSFont(name: "Geist", size: 12) ?? .systemFont(ofSize: 12)
-        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelled))
+        let cancel = FirstMouseButton(title: "Cancel", target: self, action: #selector(cancelled))
         cancel.frame = NSRect(x: 256, y: 13, width: 90, height: 30)
         cancel.keyEquivalent = "\u{1B}"
         cancel.bezelStyle = .rounded
-        let select = NSButton(title: "Continue", target: self, action: #selector(selected))
+        let select = FirstMouseButton(title: "Continue", target: self, action: #selector(selected))
         select.frame = NSRect(x: 354, y: 13, width: 90, height: 30)
         select.keyEquivalent = "\r"
         select.bezelStyle = .rounded
         select.bezelColor = NSColor(srgbRed: 103 / 255, green: 215 / 255, blue: 164 / 255, alpha: 1)
         for view in [prompt, popup, cancel, select] as [NSView] { content.addSubview(view) }
         panel.contentView = content
-        panel.initialFirstResponder = popup
     }
 
     func select(until expiresAt: Int64) async -> UUID? {
@@ -235,7 +229,7 @@ final class WindowChooser: NSObject, NSWindowDelegate {
 
 @MainActor
 final class ChromeProfilePanel: NSObject, NSWindowDelegate {
-    private let panel: NSPanel
+    private let panel: BackgroundPanel
     private let request: ChromeProfileRequest
     private var waiter: CheckedContinuation<Bool, Never>?
     private var expiry: Timer?
@@ -246,12 +240,11 @@ final class ChromeProfilePanel: NSObject, NSWindowDelegate {
         guard area.width >= 460, area.height >= 196 else { return nil }
         self.request = request
         let frame = NSRect(x: area.maxX - 460, y: area.maxY - 184, width: 460, height: 172)
-        panel = NSPanel(contentRect: frame, styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = BackgroundPanel(contentRect: frame, styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.title = "YCoding Chrome Profile"
         panel.level = .statusBar
         panel.hidesOnDeactivate = false
-        panel.becomesKeyOnlyIfNeeded = true
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.delegate = self

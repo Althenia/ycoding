@@ -97,6 +97,8 @@ Desktop displays the selected Session's header and conversation from the same va
 
 ## Native management contracts
 
+The Chrome [Interaction](./interaction.md) sheet offers an existing tab or a new owned tab with a credential-free HTTP(S) URL. Desktop rejects isolated Interaction proposals locally without sending a request. The separate isolated-browser management controls do not grant agent access.
+
 All connected reads and mutations use the existing native client. Mutations require a connection revision, reject stale revisions before sending anything, report unconfirmed outcomes after connection replacement and never retry automatically. A source is a Session ID or an optional absolute directory; Session-scoped reads resolve location from the backend's own Session record.
 
 - `integrations(source?)` returns `IntegrationsSnapshot` with `revision`, `source` and `items`. Items retain integration IDs, names, method descriptors and credential/environment connection summaries. Command arguments, raw credentials and backend configuration are excluded. `manageIntegration` accepts `connect-key`, `oauth-start`, `oauth-status`, `oauth-complete`, `oauth-cancel`, `command-start`, `command-status`, `command-cancel`, `wellknown-add`, `credential-activate`, `credential-rename` and `credential-remove`. Keys and completion codes are sent only to the native integration operation, never echoed. OAuth and command results project attempt ID, kind, status, timestamps and applicable URL, instructions, mode, manual-code flag or status message. The native OAuth attempt exposes `mode` and `manualCode`, not a generated device-code field. Wellknown discovery requires HTTPS.

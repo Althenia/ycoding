@@ -19,9 +19,9 @@ This page is the component map for YCoding. It names each component, the source 
 
 ## Editions
 
-This workspace builds one edition: Rust crates under `apps/`, with TypeScript for the web client, the shared browser library, the relay and the extensions. The Bun runtime of the 0.12 release line is a separate edition, and its source is not in this workspace. `script/install.sh` leaves an existing Bun installation or database in place unless `--replace-bun` is passed, and `YCODING_VERSION=0.12.2` installs the Bun edition. The two editions keep separate stores, and the relay still accepts the Bun edition's v4 sockets beside v5.
+This workspace builds one edition: Rust crates under `apps/`, with TypeScript for the web client, the shared browser library, the relay and the extensions. The legacy Bun runtime is a separate edition, and its source is not in this workspace. `script/install.sh` leaves an existing Bun installation or database in place unless `--replace-bun` is passed. Even then, it replaces the executable, not the database. The two editions keep separate stores, and the relay still accepts the Bun edition's v4 sockets beside v5.
 
-The product guides under `docs/` specify the source on `main` at commit `0305860eb`. That commit is the `v0.14.0` release tag plus seven commits, and its `ycoding-tui` crate version is 0.14.1. Behavior added or changed after `v0.14.0` is in these pages but not in the `v0.14.0` release binaries. The plan and backlog files under `docs/` do not describe current behavior; [the documentation index](./README.md#not-current-behavior) lists them.
+The product guides under `docs/` describe `main`. The [release notes](./releases/README.md) describe the tagged builds. The plan and backlog files under `docs/` do not describe current behavior; [the documentation index](./README.md#not-current-behavior) lists them.
 
 ## Component map
 

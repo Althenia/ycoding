@@ -12,7 +12,7 @@ const pauseReasons = {
   dialog: "Paused: answer the page dialog",
   captcha: "Paused: complete the human check",
   sensitive: "Paused: enter sensitive details yourself",
-  user_takeover: "Paused: you took over",
+  user_takeover: "Paused: switch tabs before resuming",
 }
 let lease
 let notice

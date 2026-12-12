@@ -520,6 +520,48 @@ async fn external_command_arguments_are_advisory_warnings_not_enforced_approval(
 
 #[cfg(target_os = "macos")]
 #[compio::test]
+async fn agent_shell_blocks_apple_events_and_automation_commands_even_with_full_access() {
+    use ycoding_core::session::autonomy::{ExecutionMode, Service as AutonomyService};
+    let harness = Harness::plain().await;
+    let session = ycoding_schema::session::Id::new("ses_tool").unwrap();
+    let autonomy = AutonomyService::new(harness.fixture.authority.store.client());
+    let probe = r#"python3 - <<'PY'
+import ctypes, errno, os, subprocess
+check = ctypes.CDLL(None).sandbox_check
+check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+assert check(os.getpid(), b'appleevent-send', 0) == 1
+for name in ['osascript', 'open', 'shortcuts', 'automator']:
+    try:
+        subprocess.run(['/usr/bin/' + name, '--help'], capture_output=True)
+    except PermissionError as error:
+        assert error.errno == errno.EPERM, error
+    else:
+        raise AssertionError(name)
+subprocess.run(['/bin/sh', '-c', 'true'], check=True)
+print('background-only')
+PY"#;
+    rule(&harness.fixture, "sandbox_escalation", "*", "allow");
+    for (mode, escalate) in [
+        (ExecutionMode::Sandboxed, false),
+        (ExecutionMode::Sandboxed, true),
+        (ExecutionMode::FullAccess, false),
+    ] {
+        autonomy.set_execution(&session, mode).await.unwrap();
+        let output = harness
+            .call(serde_json::json!({"command":probe,"escalate":escalate}))
+            .await
+            .unwrap();
+        assert_eq!(
+            texts(&output)[0].trim(),
+            "background-only",
+            "{mode:?} {escalate}"
+        );
+    }
+    harness.finish().await;
+}
+
+#[cfg(target_os = "macos")]
+#[compio::test]
 async fn execution_mode_confines_sandboxed_writes_allows_full_access_and_preserves_running_commands()
  {
     use ycoding_core::session::autonomy::{ExecutionMode, Service as AutonomyService};

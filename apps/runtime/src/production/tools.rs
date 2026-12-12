@@ -34,8 +34,6 @@ use ycoding_core::{
 
 pub(super) struct Handles<'a> {
     pub interaction: &'a Arc<ycoding_core::platform::interaction::Authority>,
-    pub isolated: &'a Arc<ycoding_core::platform::browser::isolated::Service>,
-    pub computer: &'a Arc<ycoding_core::platform::computer::service::Service>,
     pub skills: Arc<maitake_sync::Mutex<skill::Service>>,
     pub mcp: &'a Arc<mcp::Service>,
 }
@@ -124,23 +122,6 @@ pub(super) fn compose(
             "interaction".into(),
             Arc::new(ycoding_core::tools::builtin::interaction::Interaction {
                 authority: handles.interaction.clone(),
-                paths: paths.clone(),
-                policy: policy.clone(),
-            }),
-        ),
-        (
-            "browser".into(),
-            Arc::new(ycoding_core::tools::builtin::browser::Browser {
-                paired: Arc::new(factory.globals.browser.clone()),
-                isolated: Some(Arc::new(handles.isolated.clone())),
-                paths: paths.clone(),
-                policy: policy.clone(),
-            }),
-        ),
-        (
-            "computer".into(),
-            Arc::new(ycoding_core::tools::builtin::computer::Computer {
-                service: handles.computer.clone(),
                 paths: paths.clone(),
                 policy: policy.clone(),
             }),
@@ -400,19 +381,14 @@ pub(super) fn guardrails(configuration: &config::Configuration) -> CustomLayers 
 #[cfg(test)]
 mod interaction_tests {
     #[compio::test]
-    async fn production_registers_the_interaction_tool() {
+    async fn production_registers_the_interaction_tool_only_for_ui_control() {
         let fixture = super::super::tests::fixture("{}", "{}");
         let locations = fixture.locations();
         let services = fixture.services(&locations);
-        assert!(
-            services
-                .production
-                .as_ref()
-                .unwrap()
-                .tools
-                .available(&[])
-                .contains("interaction")
-        );
+        let tools = services.production.as_ref().unwrap().tools.available(&[]);
+        assert!(tools.contains("interaction"));
+        assert!(!tools.contains("computer"));
+        assert!(!tools.contains("browser"));
         locations.close().unwrap();
     }
 }

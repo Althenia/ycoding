@@ -16,7 +16,7 @@ const pauseReasons = {
   dialog: "Answer the page dialog.",
   captcha: "Complete the human check in the page.",
   sensitive: "Enter the sensitive details yourself.",
-  user_takeover: "You took over this tab.",
+  user_takeover: "Switch to another tab before resuming.",
 }
 const statusInfo = {
   idle: { text: "Not connected", state: "disconnected" },

@@ -160,11 +160,10 @@ enum WindowHost {
             let enabled = (attribute(element, kAXEnabledAttribute) as? Bool) == true
             var available: CFArray?
             var writable = DarwinBoolean(false)
-            let advertised = AXUIElementCopyActionNames(element, &available) == .success
-                && (available as? [String])?.contains(kAXPressAction) == true
+            let advertised = AXUIElementCopyActionNames(element, &available) == .success ? available as? [String] ?? [] : []
             let settable = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &writable) == .success && writable.boolValue
             var allowed: [String] = []
-            if WindowSafety.canPress(role: role, description: name, enabled: enabled, advertised: advertised) { allowed.append("press") }
+            if WindowSafety.canPress(role: role, subrole: subrole, names: names, enabled: enabled, actions: advertised) { allowed.append("press") }
             if WindowSafety.canReplace(role: role, description: name, enabled: enabled, writable: settable) { allowed.append("replaceText") }
             let control = WindowControl(id: id, role: role, label: name, actions: allowed)
             hash.update(data: try fingerprint.encode(control))
@@ -207,6 +206,7 @@ enum WindowHost {
         guard state.result.revision == revision else { throw Refusal.staleRevision }
         guard let control = state.result.controls.first(where: { $0.id == controlID }),
               control.actions.contains(action) else { throw Refusal.unverified }
+        try WindowSafety.requireBackground(target, frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
         return control.label
     }
 
@@ -242,6 +242,7 @@ enum WindowHost {
     private static func send(_ target: InteractionTarget, admit: () throws -> Void, action: () -> AXError) throws {
         try verifyTarget(target)
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        try WindowSafety.requireBackground(target, frontPID: front)
         try admit()
         let status = action()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == front else { throw Refusal.uncertain }

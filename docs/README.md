@@ -58,7 +58,6 @@ These pages record proposals, deferred work or plans. Do not cite them as behavi
 | [`tui-redesign-backlog.md`](./tui-redesign-backlog.md) | Proposed and deferred TUI work. |
 | [`windows-runtime-backlog.md`](./windows-runtime-backlog.md) | Deferred Windows process, storage and guardrail work. |
 | [`future-office.md`](./future-office.md) | A proposal for an office surface. |
-| [`release-0.10.19-plan.md`](./release-0.10.19-plan.md) | A manual release plan. |
 | `../plans/` | Working plans and verification notes. |
 
 [`okf/`](./okf/index.md) is an OKF v0.3 bundle that summarizes these pages as linked concepts with their sources. It is derived from the pages above and carries no authority of its own.

@@ -44,7 +44,7 @@ impl Driver for Chrome {
     }
 }
 #[test]
-fn interaction_advertises_computer_for_routine_macos_control() {
+fn interaction_advertises_only_background_macos_and_extension_chrome_control() {
     let fixture = ToolFixture::new();
     let interaction = Interaction {
         authority: Authority::new(Options::default()),
@@ -55,12 +55,22 @@ fn interaction_advertises_computer_for_routine_macos_control() {
     let description = definition.description.as_str().unwrap();
     fixture.cleanup();
 
-    assert!(description.starts_with("Use `computer` for routine macOS desktop control."));
-    assert!(description.contains("explicitly requests a native window grant"));
+    assert!(!description.contains("`computer`"));
+    assert!(description.contains("background"));
+    assert!(description.contains("Chrome extension"));
     assert!(description.contains("Request confirmation for an exact irreversible action"));
     let schema = stringify_json(&definition.input_schema);
     assert!(schema.contains("Interaction.Request"));
     assert!(schema.contains("macos"));
+    assert!(!schema.contains("\"isolated\""));
+}
+
+#[test]
+fn interaction_rejects_unpaired_browser_selection_before_dispatch() {
+    use ycoding_core::platform::interaction::boundary::decode_input;
+    let request = |mode: &str| json!({"operation":"request","selection":{"platform":"chrome","mode":mode,"url":"https://example.test/"}});
+    assert!(decode_input(&request("owned")).is_ok());
+    assert!(decode_input(&request("isolated")).is_err());
 }
 
 #[compio::test]

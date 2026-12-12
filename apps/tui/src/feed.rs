@@ -50,7 +50,7 @@ pub(crate) struct EventFeed {
 
 enum State {
     Live {
-        stream: Subscription,
+        stream: Box<Subscription>,
         consecutive_resyncs: u32,
     },
     Backoff {
@@ -105,7 +105,7 @@ impl EventFeed {
         Ok(Self {
             client: client.clone(),
             index: State::Live {
-                stream: index,
+                stream: Box::new(index),
                 consecutive_resyncs: 0,
             },
             live: BTreeMap::new(),
@@ -227,7 +227,7 @@ impl EventFeed {
                     match result {
                         Ok(stream) => {
                             self.index = State::Live {
-                                stream,
+                                stream: Box::new(stream),
                                 consecutive_resyncs: attempt,
                             };
                             if resubscribe {
@@ -325,7 +325,7 @@ impl EventFeed {
                             self.live.insert(
                                 id.clone(),
                                 State::Live {
-                                    stream,
+                                    stream: Box::new(stream),
                                     consecutive_resyncs: attempt,
                                 },
                             );

@@ -426,7 +426,7 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#status").hidden).toBe(false)
     expect(nodes.get("#status").textContent).toBe("Paused")
     expect(nodes.get("#status").dataset.state).toBe("paused")
-    expect(collectText(nodes.get("#active"))).toContain("You took over this tab.")
+    expect(collectText(nodes.get("#active"))).toContain("Switch to another tab before resuming.")
     const pausedButtons = findButtons(nodes.get("#active"))
     expect(pausedButtons.map((b) => [b.dataset.kind, b.textContent])).toEqual([
       ["resume", "Resume"],

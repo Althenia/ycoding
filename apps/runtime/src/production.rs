@@ -1921,8 +1921,6 @@ impl Factory {
                 memory.clone(),
                 &platform,
                 tools::Handles {
-                    isolated: &isolated,
-                    computer: &computer,
                     interaction: &self.globals.interaction,
                     skills: skills.clone(),
                     mcp: &mcp,
@@ -4390,7 +4388,6 @@ impl Composed {
         failure.map_or(Ok(()), Err)
     }
     pub(crate) fn in_use(&self) -> bool {
-        // The browser tool of this generation holds one isolated-browser reference.
         Arc::strong_count(&self.platform) > 1
             || self.pending.in_use()
             || (self
@@ -4400,7 +4397,7 @@ impl Composed {
                 == 1
                 && Arc::strong_count(&self.mcp) > Arc::strong_count(&self.mcp_owner) + 1)
             || Arc::strong_count(&self.isolated)
-                > 2 * self
+                > self
                     .mcp_owner
                     .generations
                     .load(std::sync::atomic::Ordering::Acquire)

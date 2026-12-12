@@ -1,5 +1,5 @@
 {
- "description": "Use `computer` for routine macOS desktop control. Use this tool on macOS only when the user explicitly requests a native window grant. Request native approval for an exact Chrome tab or macOS window. Poll status, then observe at the active generation and use only fresh element IDs and revisions. Request confirmation for an exact irreversible action before performing it. Isolated Chrome does not support action confirmation or irreversible actions. Stop on sensitive fields, CAPTCHAs, or uncertain results. A `paused` status or result requires takeover in the target for actions such as bringing it forward, picking a file, answering a dialog, completing a CAPTCHA, filling a sensitive field, or finishing takeover. Never solve a CAPTCHA or enter sensitive values. Do not retry, observe, or work around a pause. Report what the target needs and end the turn; observe again only after status is `active`. Chrome targets also accept `run` with a fresh revision: `script` mode runs an async function body once in a fresh isolated world, and `code` mode keeps bindings between runs of the same grant until navigation or Stop. A run consumes the revision like an action and is never replayed; observe again before the next action. Sensitive inputs, cookies and web storage are hidden from scripts. Load the browser-use skill before writing scripts. This tool does not return preview pixels. Captures from the target arrive as messages.",
+ "description": "Actions run in the background. Request native approval for an exact Chrome tab or macOS window. Poll status, then observe at the active generation and use only fresh element IDs and revisions. Request confirmation for an exact irreversible action before performing it. The user approves in the Chrome extension popup or mini panel; do not act before then. Stop on sensitive fields, CAPTCHAs, or uncertain results. A `paused` status or result requires takeover in the target for actions such as bringing it forward, picking a file, answering a dialog, completing a CAPTCHA, filling a sensitive field, or finishing takeover. Never solve a CAPTCHA or enter sensitive values. Do not retry, observe, or work around a pause. Report what the target needs and end the turn; observe again only after status is `active`. Chrome targets also accept `run` with a fresh revision: `script` mode runs an async function body once in a fresh isolated world, and `code` mode keeps bindings between runs of the same grant until navigation or Stop. A run consumes the revision like an action and is never replayed; observe again before the next action. Sensitive inputs, cookies and web storage are hidden from scripts. Load the browser-use skill before writing scripts. This tool does not return preview pixels. Captures from the target arrive as messages.",
  "inputSchema": {
   "anyOf": [
    {
@@ -181,8 +181,7 @@
        "mode": {
         "type": "string",
         "enum": [
-         "owned",
-         "isolated"
+         "owned"
         ]
        },
        "url": {

@@ -227,14 +227,23 @@ impl Shell {
         config: &Configuration,
         execution: ExecutionMode,
     ) -> io::Result<Prepared> {
-        self.prepare_with_restrictions(input, config, execution, &[])
+        self.prepare_command(input, config, execution, None)
     }
-    pub fn prepare_with_restrictions(
+    pub(crate) fn prepare_tool(
         &self,
         input: CreateInput,
         config: &Configuration,
         execution: ExecutionMode,
         restrictions: &[ycoding_schema::permission::Rule],
+    ) -> io::Result<Prepared> {
+        self.prepare_command(input, config, execution, Some(restrictions))
+    }
+    fn prepare_command(
+        &self,
+        input: CreateInput,
+        config: &Configuration,
+        execution: ExecutionMode,
+        tool_rules: Option<&[ycoding_schema::permission::Rule]>,
     ) -> io::Result<Prepared> {
         let mut env: std::collections::BTreeMap<_, _> = std::env::vars().collect();
         let configured = config.latest("shell").and_then(|value| match value {
@@ -288,13 +297,23 @@ impl Shell {
                 .transpose()?
                 .unwrap_or_else(|| self.directory.clone()),
         );
-        let mut command = sandbox::prepare_with_restrictions(
-            command,
-            execution,
-            &self.directory,
-            config,
-            restrictions,
-        )?;
+        let mut command = match tool_rules {
+            #[cfg(target_os = "macos")]
+            Some(rules) => {
+                let policy = (execution == ExecutionMode::Sandboxed)
+                    .then(|| sandbox::policy_with_restrictions(&self.directory, config, rules));
+                sandbox::Backend::agent_shell(command, policy.as_ref())?
+            }
+            #[cfg(not(target_os = "macos"))]
+            Some(rules) => sandbox::prepare_with_restrictions(
+                command,
+                execution,
+                &self.directory,
+                config,
+                rules,
+            )?,
+            None => sandbox::prepare(command, execution, &self.directory, config)?,
+        };
         command.system = self.system.clone();
         command.group_cleanup = true;
         Ok(Prepared {

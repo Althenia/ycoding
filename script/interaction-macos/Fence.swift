@@ -116,15 +116,16 @@ struct ChromeProfileRequest: Decodable, Sendable {
 enum Refusal: String, Error, Codable {
     case invalidRequest, notAuthorized, targetChanged, staleRevision, stopped, unsupported, permissionMissing
     case sensitive, captcha, unverified, busy, unavailable, uncertain, confirmationRequired
-    case foregroundRequired, dialog, paused
+    case foregroundRequired, userTakeover, dialog, paused
 }
 
 enum PauseReason: String, Codable, Sendable {
-    case foregroundRequired = "foreground_required", dialog, captcha, sensitive
+    case foregroundRequired = "foreground_required", userTakeover = "user_takeover", dialog, captcha, sensitive
 
     init?(_ refusal: Refusal) {
         switch refusal {
         case .foregroundRequired: self = .foregroundRequired
+        case .userTakeover: self = .userTakeover
         case .dialog: self = .dialog
         case .captcha: self = .captcha
         case .sensitive: self = .sensitive
@@ -241,10 +242,20 @@ final class InteractionFence: @unchecked Sendable {
 }
 
 enum WindowSafety {
+    static func requireBackground(_ target: InteractionTarget, frontPID: Int32?) throws {
+        guard let frontPID else { throw Refusal.unverified }
+        guard frontPID != target.pid else { throw Refusal.userTakeover }
+    }
+
     static func allowedApp(_ bundleID: String) -> Bool {
         let id = bundleID.lowercased()
         let denied = ["com.apple.systempreferences", "com.apple.keychainaccess", "com.apple.securityagent", "com.apple.loginwindow",
                       "com.1password", "com.bitwarden", "com.dashlane", "app.ycoding", "com.google.chrome", "org.chromium",
+                      "com.apple.safari", "com.apple.safaritechnologypreview", "com.apple.safariviewservice",
+                      "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly", "com.microsoft.edgemac",
+                      "com.brave.browser", "com.operasoftware.opera", "com.operasoftware.operagx", "com.vivaldi.vivaldi",
+                      "company.thebrowser.browser", "company.thebrowser.dia", "com.duckduckgo.macos.browser", "org.torproject.torbrowser",
+                      "com.kagi.kagimacos", "app.zen-browser", "org.mozilla.zen", "io.gitlab.librewolf-community", "com.openai.atlas", "ai.perplexity.comet",
                       "com.apple.terminal", "com.googlecode.iterm2", "dev.warp", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
                       "org.alacritty", "com.github.wez.wezterm"]
         return !id.isEmpty && !denied.contains { id == $0 || id.hasPrefix($0 + ".") }
@@ -264,9 +275,17 @@ enum WindowSafety {
             && (label == "search" || label == "filter" || label == "find")
     }
 
-    static func canPress(role: String, description: String, enabled: Bool, advertised: Bool) -> Bool {
-        return enabled && advertised && ["AXButton", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle"].contains(role)
-            && !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !sensitive(role: role, description: description)
+    static func canPress(role: String, subrole: String, names: [String], enabled: Bool, actions: [String]) -> Bool {
+        guard enabled, actions.contains("AXPress"), !actions.contains("AXRaise"),
+              ["AXButton", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle"].contains(role),
+              !["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"].contains(subrole),
+              !names.isEmpty else { return false }
+        let windowActions = ["bringtofront", "bringalltofront", "bringwindowtofront", "raisewindow", "activatewindow", "focuswindow",
+                             "showwindow", "newwindow", "openwindow", "zoomwindow", "minimizewindow", "closewindow", "fullscreen"]
+        return !names.contains { name in
+            let label = name.lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
+            return sensitive(role: role, description: name) || ["", "activate", "raise", "focus"].contains(label)
+                || windowActions.contains { label.contains($0) }
+        }
     }
 }

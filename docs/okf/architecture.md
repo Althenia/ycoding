@@ -32,7 +32,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T04:31:46Z'
+  at: '2026-12-12T07:57:09Z'
 verified: []
 ---
 
@@ -46,8 +46,8 @@ YCoding keeps four records with four owners: Session history for what happened (
 
 ## Editions and Version
 
-The YCoding workspace builds one edition, the Rust edition, and the Bun runtime of the 0.12 release line is a separate edition whose source is not in this workspace and whose store is separate.[^arch-doc]
-The YCoding product guides specify the source on `main` at commit `0305860eb`, which is the `v0.14.0` release tag plus seven commits, and the `ycoding-tui` crate version at that commit is 0.14.1, so behavior added after `v0.14.0` is described but absent from the `v0.14.0` release binaries.[^arch-doc]
+The YCoding workspace builds one edition, the Rust edition, and the legacy Bun runtime is a separate edition whose source is not in this workspace and whose store is separate.[^arch-doc]
+The product guides describe `main`; versioned release notes describe tagged builds.[^arch-doc]
 
 ## Ownership
 

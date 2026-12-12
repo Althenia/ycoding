@@ -45,6 +45,27 @@ function zipDesktop(source: string, archive: string) {
   expect(Bun.spawnSync(["zip", "-qry", archive, desktop], { cwd: path.dirname(source) }).exitCode).toBe(0)
 }
 
+test("0.1.0 packages the signed native layout without a separate Desktop archive", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-initial-archive-"))
+  try {
+    const source = await fixture(root, "darwin-arm64", version)
+    for (const member of ["ycoding-runtime", "ycoding-chrome-host"]) {
+      await Bun.write(path.join(source, member), member)
+      await fs.chmod(path.join(source, member), 0o755)
+    }
+    const cli = execute(root, ["create", "darwin-arm64", "0.1.0", source, "prepared"])
+    expect(cli.exitCode, cli.stderr.toString()).toBe(0)
+    const result = execute(root, ["finalize", "0.1.0", "prepared", "release"])
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    const manifest = await fs.readFile(path.join(root, "release/ycoding-0.1.0-checksums.txt"), "utf8")
+    expect(manifest.trim().split("\n")).toHaveLength(3)
+    expect(manifest).toContain("ycoding-0.1.0-darwin-arm64.tar.gz")
+    expect(execute(root, ["executable", "darwin-arm64", "0.1.1"]).stdout.toString()).toBe("ycoding-native\n")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
 test("0.14 archives preserve the standalone TUI and checksum only a matching native app and sidecar", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-split-archive-"))
   try {

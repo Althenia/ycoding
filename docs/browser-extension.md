@@ -4,7 +4,7 @@
 
 Use the signed macOS package with Chrome and the YCoding service on the same Mac. The service must listen on `127.0.0.1`. The **Connect Chrome** command in the terminal shows these steps:
 
-1. In `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select `ycoding-chrome-extension` beside the `ycoding` executable. After an update, select **Reload** if the popup still shows the old extension.
+1. In `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select `ycoding-chrome-extension` beside the `ycoding` executable. After updating YCoding, select **Reload** for the unpacked extension. Background control requires YCoding Interaction 1.2.0 and its matching runtime. Reloading preserves the paired profile but not active grants.
 2. Open the **YCoding Interaction** popup and choose **Connect**. The popup shows a short match code, and the Mac shows a native panel with the Chrome profile label and the same code. Choose **Allow** only when the codes match. Deny, closing the panel, or waiting 60 seconds refuses the profile. **Local service address** under **Advanced** carries the address the running service published. When no service has published one, it shows `http://127.0.0.1:42188`; set the address YCoding listens on before connecting.
 3. Chrome reconnects on its own after that. Each Session still asks separately for tab control, and you approve it in the popup.
 
@@ -24,6 +24,10 @@ Use the signed macOS package with Chrome and the YCoding service on the same Mac
 - **Forget this profile** under **Advanced** stops control in this browser, deletes the server's digest for the profile, and then clears the extension's credential. If YCoding is unreachable, the extension keeps only the pending revocation and finishes it when the service is reachable again.
 
 ### Control in Chrome
+
+Choose **Owned tab** for a new background tab with an approved starting URL. For **Existing tab**, approve the selected tab in the extension, then switch to another tab in the same window. Approval and observation can happen while the target is selected, but clicks, fills, scrolling, navigation and Script or Code runs require an inactive tab.
+
+If the target is selected at dispatch, control pauses with `user_takeover`. Switch away and choose **Resume** in the extension popup in that window or in the mini panel. Switching alone never resumes control. YCoding observes again before acting and does not replay the attempted action. Selecting a tab cannot undo code already running there.
 
 - An approved existing tab, or a new background tab that YCoding opens, joins one adapter-owned **YCoding control** group per window, created on first control and reused for later controlled tabs. A tab in one of your own groups is never moved; the popup asks you to move it out first. When the last control in a window ends, YCoding ungroups its tabs, so the group disappears while every tab stays open. YCoding closes only the background tabs it opened, and only while they are inactive.
 - While a tab is controlled, its toolbar icon switches to the active YCoding icon, its badge reads **ON**, and its favicon shows the YCoding mark. Chrome's native debugger infobar with **Cancel** stays visible. When control ends (Stop, revocation, lease expiry, a lost tab, or about 8 seconds after the extension stops renewing the mark), YCoding restores the idle toolbar icon and removes its favicon from the page, leaving no YCoding element behind. A page with its own icon links gets those links back unchanged. On a page without an icon link, Chrome reloads the site's `/favicon.ico`, or shows its default icon if the site has none.

@@ -330,7 +330,9 @@ pub fn starting_url(input: &str) -> Option<String> {
 
 fn valid_request(request: &Request) -> bool {
     match request {
-        Request::ChromeOwned { url, .. } => url.as_str().and_then(starting_url).is_some(),
+        Request::ChromeOwned { mode, url } => {
+            *mode == OwnedMode::Owned && url.as_str().and_then(starting_url).is_some()
+        }
         _ => true,
     }
 }
@@ -387,8 +389,8 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                         match proposal {
                             Request::Macos => json!({"platform":"macos"}),
                             Request::ChromeTab { .. } => json!({"platform":"chrome","mode":"tab"}),
-                            Request::ChromeOwned { mode, url } => {
-                                json!({"platform":"chrome","mode":if *mode == OwnedMode::Owned { "owned" } else { "isolated" },"url":url.as_str().and_then(starting_url)})
+                            Request::ChromeOwned { url, .. } => {
+                                json!({"platform":"chrome","mode":"owned","url":url.as_str().and_then(starting_url)})
                             }
                         },
                     )

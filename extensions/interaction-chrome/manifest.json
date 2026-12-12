@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YCoding Interaction",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Connect Chrome to YCoding on this Mac, approve tab control, and stop it.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzYjF5SitAKZJgg3P1aoAY7O4Amjetctu2oTOKSyQK/maMVJpFHUSyoJVlruPN0LSqV7LGgrkyvA/UdI0NcZ/HTvsOX/oT/4u4NQyaPGtYO5vimde9rUgmwc1kkq9pN17f96GiALBaDZ2EXnkmKI88jtC3DzS8Yvz/R1FU4TXrblolNXNjHn9Q/EpdmcSoB7riL/x1WcpAsaxFzxELGk2OBXZXAwJgkb9V3kUY2xRen+yplVfDiElbxX6NPsvFTdjj6/r5ree/t/StW+BTVEI2o1VezEAElA8BtOYvfjFe/VYl0J1mbs06EMC9gpSm40w9NL2Xa0eaIZnDoEezfYZVQIDAQAB",
   "icons": {

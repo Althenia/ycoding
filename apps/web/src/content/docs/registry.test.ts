@@ -307,21 +307,25 @@ describe("remote recovery documentation", () => {
 })
 
 describe("page structure", () => {
+  test("installation advice does not point to retired release downloads", () => {
+    expect(JSON.stringify(DOC_PAGES)).not.toMatch(/\b(?:v?0\.12\.\d+|0\.13\.1)\b/)
+  })
+
   test("the installation guide selects Rust on a new install and preserves existing Bun data", () => {
     const page = findDocPage("installation")
     const install = page?.sections.find((section) => section.heading === "Install on Apple Silicon")
     const requirements = page?.sections.find((section) => section.heading === "Requirements")
     expect(requirements?.blocks.find((block) => block.kind === "table")?.rows.map((row) => row[1])).toEqual(["darwin-arm64"])
-    expect(JSON.stringify(requirements?.blocks)).toContain("historical release that has a matching archive")
-    expect(JSON.stringify(requirements?.blocks)).toContain("YCODING_VERSION=0.12.2 sh install.sh")
+    expect(JSON.stringify(requirements?.blocks)).toContain("Apple Silicon")
+    expect(JSON.stringify(page?.sections)).not.toContain("YCODING_VERSION=0.12.2")
     expect(install?.blocks).toContainEqual(expect.objectContaining({
       kind: "paragraph", text: expect.stringMatching(/newest stable Rust release and stops if none is available/),
     }))
     const update = page?.sections.find((section) => section.heading === "Update an installation")
     const warning = update?.blocks.find((block) => block.kind === "callout" && block.title === "Keep an existing Bun installation")
-    expect(warning).toMatchObject({ kind: "callout", text: expect.stringMatching(/refuses to replace an existing Bun executable.*install Bun 0\.12\.2 explicitly/) })
+    expect(warning).toMatchObject({ kind: "callout", text: expect.stringMatching(/refuses to replace an existing Bun executable.*keep your existing installation/) })
     expect(update?.blocks).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "code", code: "YCODING_VERSION=0.12.2 sh install.sh" }),
+      expect.objectContaining({ kind: "code", code: "ycoding update --version 0.1.0" }),
       expect.objectContaining({ kind: "code", code: "sh install.sh --replace-bun" }),
       expect.objectContaining({ kind: "paragraph", text: expect.stringMatching(/core\.redb.*leaves Bun's SQLite database on disk.*does not import/) }),
     ]))

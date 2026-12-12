@@ -234,6 +234,13 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
     return target.closing
   }
 
+  async function dispatchPause(target, fence) {
+    const tab = await step(fence, () => api.tabs.get(target.tabId))
+    if (tab.id !== target.tabId || tab.windowId !== target.windowId || tab.groupId !== target.group || tab.pinned || tab.discarded || tab.incognito ||
+      target.closing || target.documentChanged || target.nativeDetached) throw new ChromeFault("target_lost")
+    return target.held ?? (tab.active === false ? undefined : "user_takeover")
+  }
+
   async function navigate(target, url, fence, dispatched = () => {}) {
     const loaded = Promise.withResolvers()
     const frame = await mainFrame(target, fence)
@@ -249,6 +256,8 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       if (current?.id !== frame.id || current.loaderId !== frame.loaderId || current.url !== frame.url || current.urlFragment !== frame.urlFragment ||
         current.securityOrigin !== frame.securityOrigin)
         throw new ChromeFault("target_lost")
+      const paused = await dispatchPause(target, fence)
+      if (paused) return paused
       fence()
       dispatched()
       const start = await command(target, fence, "Page.navigate", { url })
@@ -258,10 +267,11 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       const landed = await mainFrame(target, fence)
       if (landed?.loaderId !== start.loaderId || !matchesFrame(landed, target) || networkURL(landed.url) !== networkURL(target.url))
         throw new ChromeFault("target_lost")
-      await command(target, fence, "Fetch.disable")
+      return undefined
     } finally {
       clearTimeout(timer)
       target.loading = undefined
+      if (!target.nativeDetached && !target.closing) await command(target, () => {}, "Fetch.disable")
     }
   }
 
@@ -311,7 +321,7 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
         if (owned) {
           await command(target, stillAttached, "Page.setInterceptFileChooserDialog", { enabled: true, cancel: true })
           await command(target, stillAttached, "Page.setLifecycleEventsEnabled", { enabled: true })
-          await navigate(target, scope.url, stillAttached)
+          if (await navigate(target, scope.url, stillAttached)) throw new ChromeFault("busy")
         }
         await settleDocument(target, stillAttached)
         stillAttached()
@@ -346,13 +356,16 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       return { elements: result.elements, pathname: target.pathname }
     },
     async perform(target, action, fence, dispatched) {
+      const url = action.type === "navigate" ? pageURL(action.url) : undefined
+      if (action.type === "navigate" && (!url || url.href !== target.url)) return { refusal: "policy" }
+      const held = await dispatchPause(target, fence)
+      if (held) return { paused: held }
       if (action.type === "navigate") {
-        const url = pageURL(action.url)
-        if (!url || url.href !== target.url) return { refusal: "policy" }
         target.navigating = true
         try {
           await command(target, fence, "Page.setLifecycleEventsEnabled", { enabled: true })
-          await navigate(target, url.href, fence, dispatched)
+          const paused = await navigate(target, url.href, fence, dispatched)
+          if (paused) return { paused }
           await settleDocument(target, fence)
           fence()
           if (!await verify(target, fence)) throw new ChromeFault("target_lost")
@@ -368,8 +381,11 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       target.handoff = handoff.resolve
       let paused
       try {
+        if (intercept) {
+          const reason = await dispatchPause(target, fence)
+          if (reason) return { paused: reason }
+        }
         fence()
-        if (target.documentChanged || target.nativeDetached) throw new ChromeFault("target_lost")
         dispatched()
         const running = run(target, fence, { ...action, operation: action.type })
         void running.catch(() => {})
@@ -394,7 +410,9 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       if (!tabs.some((tab) => tab.id === target.tabId)) throw new ChromeFault("target_lost")
       if (tabs.some((tab) => tab.id === target.tabId ? tab.openerTabId !== undefined : tab.openerTabId === target.tabId))
         return { outcome: "refused", reason: "policy" }
-      if (target.closing) throw new ChromeFault("target_lost")
+      const beforeDispatch = () => dispatchPause(target, fence)
+      const reason = await beforeDispatch()
+      if (reason) return { outcome: "paused", reason }
       const attachedOnly = () => { if (target.nativeDetached) throw new ChromeFault("target_lost") }
       const cdp = {
         send(tabId, method, params) {
@@ -414,7 +432,7 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       target.runLease = request.leaseID
       try {
         const result = await Promise.race([runScript({ tabId: target.tabId, leaseID: request.leaseID, mode: request.mode, source: request.source,
-          timeoutMs: request.timeoutMs, signal: request.signal }, cdp, worlds), stopped.promise])
+          timeoutMs: request.timeoutMs, signal: request.signal, beforeDispatch }, cdp, worlds), stopped.promise])
         if (!result) return { result: { outcome: "stopped", logs: [] }, verified: false }
         if (result.outcome === "paused") return result
         return { result, verified: await verify(target, () => {}).catch(() => false) }

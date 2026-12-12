@@ -8,7 +8,7 @@ use crate::interaction::{
 pub(super) enum ChromeMode {
     #[default]
     Tab,
-    New(OwnedMode),
+    Owned,
 }
 
 impl ChromeMode {
@@ -17,8 +17,8 @@ impl ChromeMode {
             Self::Tab => Request::ChromeTab {
                 explicit_mode: true,
             },
-            Self::New(mode) => Request::ChromeOwned {
-                mode,
+            Self::Owned => Request::ChromeOwned {
+                mode: OwnedMode::Owned,
                 url: starting_url(text)?.into(),
             },
         })
@@ -222,7 +222,7 @@ impl Desktop {
             return div().into_any_element();
         };
         let (mode, focus, invalid) = (proposal.mode, proposal.focus.clone(), proposal.invalid);
-        let field = matches!(mode, ChromeMode::New(_)).then(|| {
+        let field = (mode == ChromeMode::Owned).then(|| {
             self.field(
                 "interaction-url",
                 "Starting URL",
@@ -339,8 +339,7 @@ fn chrome_dialog(
     let mut options = div().flex().gap_1().flex_wrap();
     for (value, label) in [
         (ChromeMode::Tab, "Existing tab"),
-        (ChromeMode::New(OwnedMode::Owned), "Owned tab"),
-        (ChromeMode::New(OwnedMode::Isolated), "Isolated Chrome"),
+        (ChromeMode::Owned, "Owned tab"),
     ] {
         options = options.child(button(
             label,
@@ -362,14 +361,22 @@ fn chrome_dialog(
         .my_4()
         .p_6()
         .gap_4()
-        .child(panels::page_head("Interaction · Approval", "Request Chrome control", palette))
-        .child(div().text_color(rgb(palette.secondary_ink)).child(if mode == ChromeMode::New(OwnedMode::Isolated) {
-            "Approve the target in the macOS system prompt. This request does not start control."
-        } else {
-            "Approve the target in Chrome. This request does not start control."
-        }))
+        .child(panels::page_head(
+            "Interaction · Approval",
+            "Request Chrome control",
+            palette,
+        ))
+        .child(
+            div()
+                .text_color(rgb(palette.secondary_ink))
+                .child("Approve the target in Chrome. This request does not start control."),
+        )
         .child(options)
-        .when_some(field, |dialog, field| dialog.child(panels::caps("Starting URL", palette)).child(panels::field_frame(field, palette)))
+        .when_some(field, |dialog, field| {
+            dialog
+                .child(panels::caps("Starting URL", palette))
+                .child(panels::field_frame(field, palette))
+        })
         .when(invalid, |dialog| {
             dialog.child(
                 div()
@@ -384,7 +391,10 @@ fn chrome_dialog(
                 .flex()
                 .justify_end()
                 .gap_2()
-                .child(button("Request approval", None, Action::Submit, &emit, palette).font_weight(gpui::FontWeight::BOLD))
+                .child(
+                    button("Request approval", None, Action::Submit, &emit, palette)
+                        .font_weight(gpui::FontWeight::BOLD),
+                )
                 .child(button("Cancel", None, Action::Cancel, &emit, palette)),
         )
 }
@@ -782,18 +792,12 @@ mod tests {
         assert!(sheet.size.width <= px(620.));
         assert!(sheet.top() < approve.top() && approve.bottom() <= sheet.bottom());
         assert!(approve.size.height >= px(32.));
-        for _ in 0..3 {
+        assert!(cx.debug_bounds("Isolated Chrome").is_none());
+        for _ in 0..2 {
             cx.update(|window, cx| window.focus_next(cx));
             cx.simulate_keystrokes("enter");
         }
-        assert_eq!(
-            &*modes.borrow(),
-            &[
-                ChromeMode::Tab,
-                ChromeMode::New(OwnedMode::Owned),
-                ChromeMode::New(OwnedMode::Isolated)
-            ]
-        );
+        assert_eq!(&*modes.borrow(), &[ChromeMode::Tab, ChromeMode::Owned,]);
         assert_eq!(
             modes.borrow()[0].request("https://unused.test"),
             Some(Request::ChromeTab {

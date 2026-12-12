@@ -479,7 +479,7 @@ struct InteractionService {
                     guard generation == command.generation, command.operation != .hello,
                           command.version == nil, command.ownerPID == nil else { fence.stop(); _exit(1) }
                 } else {
-                    guard command.operation == .hello, command.ownerPID == ownerPID, command.version == 1 else { fence.stop(); _exit(1) }
+                    guard command.operation == .hello, command.ownerPID == ownerPID, command.version == 2 else { fence.stop(); _exit(1) }
                     generation = command.generation
                 }
                 if command.operation == .detach, let lease = command.lease { fence.stop(lease) }

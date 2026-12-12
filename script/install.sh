@@ -234,19 +234,8 @@ valid_version() {
   '
 }
 
-uses_native_layout() {
-  printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . '
-    $1 > 0 || ($1 == 0 && $2 >= 13) { native = 1 }
-    END { exit !native }
-  '
-}
-
-uses_split_layout() {
-  printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . '$1 > 0 || $2 >= 14 { split_layout = 1 } END { exit !split_layout }'
-}
-
-uses_chrome_host_layout() {
-  printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . '$1 > 0 || $2 >= 15 { chrome_host = 1 } END { exit !chrome_host }'
+layout_at_least() {
+  printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . -v level="$2" '$1 > 0 || $2 < 7 || $2 >= level { found=1 } END { exit !found }'
 }
 
 # Chrome reads a native messaging host only from a manifest it already knows about.
@@ -324,10 +313,10 @@ installed_native_in() {
   installed_version=${record%% *}
   digests=${record#* }
   expected_digest=${digests%% *}
-  printf '%s\n' "$installed_version" | valid_version && uses_native_layout "$installed_version" &&
+  printf '%s\n' "$installed_version" | valid_version && layout_at_least "$installed_version" 13 &&
     printf '%s\n' "$expected_digest" | grep -Eq '^[a-f0-9]{64}$' &&
     [ "$(sha256 "$native_dir/ycoding")" = "$expected_digest" ] || return 1
-  if uses_split_layout "$installed_version"; then
+  if layout_at_least "$installed_version" 14; then
     expected_runtime=${digests#* }
     [ "$digests" != "$expected_runtime" ] && printf '%s\n' "$expected_runtime" | grep -Eq '^[a-f0-9]{64}$' &&
       [ -f "$native_dir/ycoding-runtime" ] && [ ! -L "$native_dir/ycoding-runtime" ] && [ -O "$native_dir/ycoding-runtime" ] && [ -x "$native_dir/ycoding-runtime" ] &&
@@ -339,7 +328,7 @@ installed_native_in() {
 }
 
 stable_rust_version() {
-  LC_ALL=C awk -v minimum=0.13.0 '
+  LC_ALL=C awk '
     function token(   result) {
       while (1) {
         sub(/^[ \t\r]+/, "", line)
@@ -402,7 +391,7 @@ stable_rust_version() {
       if (tag == "" || draft == "" || prerelease == "") exit 1
       if (draft == "true" || prerelease == "true" || tag !~ /^"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?"$/) return
       version = substr(tag, 3, length(tag) - 3)
-      if (compare(version, minimum) < 0) return
+      if (compare(version, "0.7.0") >= 0 && compare(version, "0.13.0") < 0) return
       order = best == "" ? 1 : compare(version, best)
       if (order > 0) { best = version; ambiguous = 0 }
       else if (order == 0) ambiguous = 1
@@ -439,15 +428,15 @@ printf '%s\n' "$version" | valid_version ||
 binary=ycoding
 runtime_required=false
 chrome_host_required=false
-if uses_split_layout "$version"; then runtime_required=true; fi
-if uses_chrome_host_layout "$version"; then chrome_host_required=true; fi
+if layout_at_least "$version" 14; then runtime_required=true; fi
+if layout_at_least "$version" 15; then chrome_host_required=true; fi
 recognized_native=false
 managed_runtime=false
 migrating_legacy_install=false
 cleaning_legacy_install=false
 if installed_native_in "$install_dir"; then
   recognized_native=true
-  if uses_split_layout "$installed_version"; then managed_runtime=true; fi
+  if layout_at_least "$installed_version" 14; then managed_runtime=true; fi
   current_version=$installed_version
   if ! same_directory "$legacy_install_dir" "$install_dir" && installed_native_in "$legacy_install_dir"; then cleaning_legacy_install=true; fi
   installed_version=$current_version
@@ -470,14 +459,14 @@ if [ "$runtime_required" = true ] && [ "$managed_runtime" = false ] &&
   { [ -e "$install_dir/ycoding-runtime" ] || [ -L "$install_dir/ycoding-runtime" ]; }; then
   fail "The installed ycoding-runtime does not match a verified release receipt"
 fi
-if uses_native_layout "$version"; then
+if layout_at_least "$version" 13; then
   binary=ycoding-native
   if [ "$replace_bun" != 1 ] && [ "$replace_bun" != true ]; then
     if [ -n "${XDG_DATA_HOME:-}" ]; then data="$XDG_DATA_HOME/ycoding"; else data="$HOME/.ycoding/data"; fi
     if { { [ -e "$install_dir/ycoding" ] || [ -L "$install_dir/ycoding" ]; } && [ "$recognized_native" = false ]; } ||
       { { [ -e "$data/ycoding.db" ] || [ -L "$data/ycoding.db" ]; } &&
         ! { [ -f "$data/core.redb" ] && [ ! -L "$data/core.redb" ] && [ -s "$data/core.redb" ] && [ -O "$data/core.redb" ]; }; }; then
-      fail "An existing Bun or unrecognized installation was found. Set YCODING_VERSION=0.12.2 to stay on Bun, or pass --replace-bun to replace the executable without migrating data."
+      fail "An existing Bun or unrecognized installation was found. To keep your existing installation, stop here. Otherwise pass --replace-bun to replace the executable without migrating data."
     fi
   fi
 fi
@@ -501,10 +490,10 @@ case "$target" in
 esac
 
 if [ "$target" != darwin-arm64 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
-  $1 > 0 || $2 > 13 || ($2 == 13 && $3 != 1) { apple_silicon = 1 }
+  $1 > 0 || $2 < 7 || $2 > 13 || ($2 == 13 && $3 != 1) { apple_silicon = 1 }
   END { exit !apple_silicon }
 '; then
-  fail "YCoding $version is available only for Apple Silicon. Set YCODING_VERSION to a historical release for $target."
+  fail "YCoding $version is available only for Apple Silicon."
 fi
 
 asset="ycoding-$version-$target.tar.gz"
@@ -541,38 +530,25 @@ curl --proto '=https' --proto-redir '=https' --max-filesize 1048576 -fsSL -o "$t
 report_progress 30 download
 fetch_verified "$asset"
 
-# The first bundled macOS release is 0.7.1; prereleases of that version
-# precede it, while prereleases of later versions follow it.
 app_required=false
 version_core=${version%%+*}
 interaction_layout=false
-if printf '%s\n' "${version_core%%-*}" | awk -F . '
-  $1 > 0 || ($1 == 0 && $2 >= 12) { found=1 }
-  END { exit !found }
-'; then
+if layout_at_least "$version" 12; then
   interaction_layout=true
   extension_files="icons/active-16.png icons/active-32.png icons/idle-128.png icons/idle-16.png icons/idle-32.png icons/idle-48.png manifest.json panel.css panel.html panel.js popup.css popup.html popup.js service-worker.js"
 fi
-# Releases after 0.7.1, including their prereleases, include the Chrome extension.
-if printf '%s\n' "${version_core%%-*}" | awk -F . '
-  $1 > 0 || ($1 == 0 && ($2 > 7 || ($2 == 7 && $3 > 1))) { found=1 }
-  END { exit !found }
-'; then extension_required=true; fi
+case "${version_core%%-*}" in
+  0.7.0|0.7.1) ;;
+  *) extension_required=true ;;
+esac
 if [ "$operating_system" = darwin ]; then
-  prerelease=false
-  case "$version_core" in *-*) prerelease=true ;; esac
-  if printf '%s\n' "${version_core%%-*}" | awk -F . -v prerelease="$prerelease" '
-    $1 > 0 || ($1 == 0 && ($2 > 7 || ($2 == 7 && ($3 > 1 || ($3 == 1 && prerelease == "false"))))) { found=1 }
-    END { exit !found }
-  '; then app_required=true; fi
-  # Releases after 0.7.1, including their prereleases, ship only the computer-use app;
-  # its filename is its macOS privacy-settings display name.
+  case "$version_core" in
+    0.7.0|0.7.0-*|0.7.1-*) ;;
+    *) app_required=true ;;
+  esac
   app_name=$legacy_app
   app_display_name="YCoding Computer Use"
-  if printf '%s\n' "${version_core%%-*}" | awk -F . '
-    $1 > 0 || ($1 == 0 && ($2 > 7 || ($2 == 7 && $3 > 1))) { found=1 }
-    END { exit !found }
-  '; then
+  if [ "$extension_required" = true ]; then
     app_name=$computer_use_app
     app_executable=ycoding-computer-use
     helper_required=false

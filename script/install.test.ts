@@ -21,6 +21,15 @@ afterEach(async () => {
 })
 
 describe("native release installer", () => {
+  test("selects and verifies 0.1.0 as the first native release", async () => {
+    const f = await splitInstallFixture("valid", "0.1.0")
+    const result = await runInstaller(f, { YCODING_VERSION: "" }, [], path.join(f.fixture, "install.sh"))
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await readFile(path.join(f.fixture, "signatures"), "utf8")).toContain("app.ycoding.chrome-host")
+    const check = await runInstaller(f, { YCODING_VERSION: "" }, ["--check"])
+    expect(check.stdout).toBe("0.1.0 0.1.0\n")
+  })
+
   test("0.14 installer installs an adjacent runtime, binds both digests, and removes the managed runtime on downgrade", async () => {
     const f = await splitInstallFixture()
     const install = path.join(f.home, ".ycoding/bin")
@@ -215,7 +224,7 @@ describe("native release installer", () => {
     await writeExecutable(path.join(install, "ycoding"), existing)
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
-    expect(result.stderr).toContain("YCODING_VERSION=0.12.2")
+    expect(result.stderr).toContain("keep your existing installation")
     expect(result.stderr).toContain("--replace-bun")
     expect(await Bun.file(path.join(fixture.fixture, "probed")).exists()).toBe(false)
     expect(await releaseRequests(fixture)).toEqual([])
@@ -231,7 +240,7 @@ describe("native release installer", () => {
     await writeFile(path.join(data, "ycoding.db"), "Bun store")
     const result = await runInstaller(fixture, { XDG_DATA_HOME: xdgData, YCODING_VERSION: "" })
     expect(result.exitCode).not.toBe(0)
-    expect(result.stderr).toContain("YCODING_VERSION=0.12.2")
+    expect(result.stderr).toContain("keep your existing installation")
     expect(await releaseRequests(fixture)).toEqual([releaseListURL])
     expect(await Bun.file(path.join(data, "ycoding.db")).text()).toBe("Bun store")
     expect((await readdir(fixture.home)).sort()).toEqual([".zshrc", "custom-data"])
