@@ -325,7 +325,8 @@ pub(crate) fn page_geometry(size: (usize, usize)) -> (usize, usize, usize, usize
     if size.0 < 60 || size.1 < 20 {
         return palette_geometry(size);
     }
-    (2, 2, size.0 - 4, size.1 - 4)
+    let bars = crate::atelier::bar_rows(size.1);
+    (2, bars, size.0 - 4, size.1 - 2 * bars)
 }
 
 /// The list pane's width on a page sheet `width` cells wide, when the sheet has room for a
@@ -665,6 +666,59 @@ pub(crate) fn geometry(
     }
 }
 
+pub(crate) fn search_field(
+    lines: &mut Vec<Line>,
+    (x, y, width): (usize, usize, usize),
+    filter: &Editor,
+    matches: usize,
+) -> Option<(usize, usize)> {
+    let right = width.saturating_sub(INSET_RIGHT + 1);
+    lines.push(row(
+        width,
+        vec![
+            (3, "━━━".into(), style(INFO, PANEL, false)),
+            (
+                6,
+                "─".repeat(right.saturating_sub(6)),
+                style(crate::chrome::BORDER, PANEL, false),
+            ),
+        ],
+    ));
+    lines.push(row(width, Vec::new()));
+    let text = terminal::safe(&filter.text());
+    let room = right.saturating_sub(6);
+    let empty = text.is_empty();
+    let value = if empty {
+        "Search".to_owned()
+    } else {
+        terminal::trim_cells(&text, room)
+    };
+    let mut field = vec![
+        (3, "▌".to_owned(), style(INFO, PANEL, false)),
+        (
+            6,
+            value,
+            style(if empty { SUBDUED } else { TEXT }, PANEL, false),
+        ),
+    ];
+    if !empty && matches > 0 {
+        let count = format!("{matches} match{}", if matches == 1 { "" } else { "es" });
+        if terminal::cell_width(&text) + count.len() + 2 <= room {
+            field.push((right - count.len(), count, style(SUBDUED, PANEL, false)));
+        }
+    }
+    let line = row(width, field);
+    let mut cells = terminal::cells(&line, width);
+    for (ink, _) in cells.iter_mut().take(right + 1).skip(3) {
+        ink.background_color = Some(crate::chrome::BAND);
+    }
+    let cursor =
+        (!empty && width > 6).then(|| (x + 6 + filter.cursor_cells().min(room), y + lines.len()));
+    lines.push(from_cells(&line, cells));
+    lines.push(row(width, Vec::new()));
+    cursor
+}
+
 pub(crate) fn select_panel(
     title: &str,
     select: &Select,
@@ -685,39 +739,7 @@ pub(crate) fn select_panel(
         style(SUBDUED, PANEL, false),
     ));
     lines.push(row(width, header));
-    lines.push(blank());
-    lines.push(blank());
-    let bar = (3, "▌".to_owned(), style(INFO, PANEL, false));
-    let cursor = if select.filter.text().is_empty() {
-        lines.push(row(
-            width,
-            vec![bar, (6, "Search".into(), style(SUBDUED, PANEL, false))],
-        ));
-        None
-    } else {
-        let text = terminal::safe(&select.filter.text());
-        let room = width.saturating_sub(9);
-        let shown = terminal::trim_cells(&text, room);
-        let mut cells = vec![bar, (6, shown, style(TEXT, PANEL, false))];
-        if !view.order.is_empty() {
-            let count = format!(
-                "{} match{}",
-                view.order.len(),
-                if view.order.len() == 1 { "" } else { "es" }
-            );
-            cells.push((
-                content.saturating_sub(INSET_RIGHT + terminal::cell_width(&count)),
-                count,
-                style(SUBDUED, PANEL, false),
-            ));
-        }
-        lines.push(row(width, cells));
-        Some((
-            x + 6 + select.filter.cursor_cells().min(room),
-            y + lines.len() - 1,
-        ))
-    };
-    lines.push(blank());
+    let cursor = search_field(&mut lines, (x, y, width), &select.filter, view.order.len());
     if view.order.is_empty() {
         let message = if select.filter.text().is_empty() {
             "No items available"
@@ -1020,8 +1042,17 @@ pub(crate) fn sheet(frame: &mut Frame, panel: Panel) {
     let height = frame.lines.len();
     let bottom = panel.y + panel.lines.len();
     let caps = [
-        (panel.y.checked_sub(1).filter(|row| *row >= 2), false),
-        (Some(bottom).filter(|row| row + 3 <= height), true),
+        (
+            panel
+                .y
+                .checked_sub(1)
+                .filter(|row| *row >= crate::atelier::bar_rows(height)),
+            false,
+        ),
+        (
+            Some(bottom).filter(|row| row + crate::atelier::bar_rows(height) < height),
+            true,
+        ),
     ];
     for (row, below) in caps {
         let Some(row) = row else {
@@ -1067,6 +1098,7 @@ fn lay(frame: &mut Frame, panel: Panel, backdrop: bool) {
         line.spans = spans;
         line.hit = None;
         line.images.clear();
+        line.mark = None;
     }
     frame.cursor = panel
         .cursor
@@ -1188,7 +1220,7 @@ mod tests {
                     title: fields[1].into(),
                     description: (!fields[2].is_empty()).then(|| fields[2].into()),
                     footer: fields[3].into(),
-                    keywords: fields[4].into(),
+                    keywords: fields.get(4).copied().unwrap_or_default().into(),
                     current: false,
                 }
             })

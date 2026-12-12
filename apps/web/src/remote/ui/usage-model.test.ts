@@ -202,7 +202,7 @@ test("usage surface uses rounded tokens and disables entrance motion when reduce
   expect(css).toContain("border-radius: var(--yc-radius-pill)")
   expect(css).toContain("@media (prefers-reduced-motion: reduce)")
   expect(css).toContain(".usage-meter > span, .usage-donut__arc, .usage-chart__tooltip, .usage-distribution__tooltip { animation: none; }")
-  expect(css).toContain(".usage-toggle::before { transition: none; }")
+  expect(css).toContain(".usage-toggle button { transition: none; }")
   expect(css).toContain(".usage-breakdown__head .custom-select")
   expect(css).toContain(".usage-chart__tooltip, .usage-distribution__tooltip { animation: none; }")
 })

@@ -1,4 +1,4 @@
-import type { PromptUnit, UnitStatus } from "./prompt-units"
+import type { PromptUnit } from "./prompt-units"
 
 /** How much of the displayed unit's reported state the Canvas mounts; the rest stays one control away. */
 export const CANVAS = { subagents: 4, files: 3, shells: 2 } as const
@@ -28,6 +28,7 @@ export type CanvasInput = {
   readonly tasks: readonly BoardTask[]
   readonly changes: readonly BoardChanges[]
   readonly gates: readonly BoardGate[]
+  readonly rootSessionID?: string
   /** The snapshot cursor still has older history that is not resident. */
   readonly olderHistory: boolean
   /** The unit the reader picked. Without one the Canvas follows the newest unit. */
@@ -38,8 +39,8 @@ export type LaneID = "prompt" | "agents" | "artifacts" | "gate"
 
 export type CanvasSheet =
   | { readonly id: string; readonly lane: "prompt"; readonly kind: "prompt"; readonly unit: PromptUnit; readonly ordinal?: number }
-  | { readonly id: string; readonly lane: "agents"; readonly kind: "agent"; readonly unit: PromptUnit }
-  | { readonly id: string; readonly lane: "agents"; readonly kind: "subagent"; readonly unitID: string; readonly task: BoardTask }
+  | { readonly id: string; readonly lane: "agents"; readonly kind: "agent"; readonly unit: PromptUnit; readonly working: boolean }
+  | { readonly id: string; readonly lane: "agents"; readonly kind: "subagent"; readonly unitID: string; readonly task: BoardTask; readonly working: boolean }
   | { readonly id: string; readonly lane: "agents"; readonly kind: "more"; readonly unitID: string; readonly count: number }
   | { readonly id: string; readonly lane: "artifacts"; readonly kind: "diff"; readonly unitID: string; readonly files: BoardChanges["files"]; readonly additions: number; readonly deletions: number }
   | { readonly id: string; readonly lane: "artifacts"; readonly kind: "shell"; readonly unitID: string; readonly shells: PromptUnit["shells"] }
@@ -47,7 +48,7 @@ export type CanvasSheet =
 
 export type CanvasLane = { readonly id: LaneID; readonly sheets: readonly CanvasSheet[] }
 
-export type LinkTone = "structure" | "pending" | "settled"
+export type LinkTone = "structure" | "working" | "pending" | "settled" | "chronology"
 /** A relationship between two sheets of the displayed unit; geometry comes from where the sheets render. */
 export type CanvasLink = { readonly id: string; readonly from: string; readonly to: string; readonly tone: LinkTone }
 
@@ -76,29 +77,31 @@ function unitFiles(unit: PromptUnit, changes: readonly BoardChanges[]) {
   return changes.filter((change) => ids.has(change.placementMessageID)).flatMap((change) => change.files)
 }
 
+type UnitLayout = { readonly prompt: Extract<CanvasSheet, { kind: "prompt" }>; readonly lanes: readonly CanvasLane[]; readonly links: readonly CanvasLink[] }
+
 /**
- * Deterministic composition of the displayed prompt unit as role lanes: the prompt, then the
- * root agent with the subagents it delegated to, then the artifacts it produced, then the
- * decision the unit waits on. Links join only real relationships; nothing here is stored.
+ * Deterministic composition of one prompt unit as role lanes: the prompt, then the root agent
+ * with the subagents it delegated to, then the artifacts it produced, then the decision the unit
+ * waits on. Links join only real relationships; nothing here is stored. `placed` holds subagent
+ * Sessions an earlier unit already shows, so a resumed child keeps one sheet ID per unit.
  */
-export function canvasLayout(input: CanvasInput): Canvas {
-  const index = clampUnit(input.units.length, input.picked)
-  const unit = input.units[index]
-  if (unit === undefined) return { index, total: 0, latest: true, lanes: [], links: [], olderHistory: input.olderHistory }
+function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<string> = new Set()): UnitLayout {
+  const unit = input.units[index]!
   const latest = index === input.units.length - 1
   const tasks = new Map(input.tasks.map((task) => [task.sessionID, task]))
+  const waiting = new Set(input.gates.map((gate) => gate.sessionID ?? input.rootSessionID))
   const links: CanvasLink[] = []
-  const prompt: CanvasSheet = { id: `prompt:${unit.id}`, lane: "prompt", kind: "prompt", unit, ...(input.olderHistory ? {} : { ordinal: index + 1 }) }
-  const agent: CanvasSheet | undefined = unit.steps > 0 || unit.status === "running" ? { id: `agent:${unit.id}`, lane: "agents", kind: "agent", unit } : undefined
+  const prompt = { id: `prompt:${unit.id}`, lane: "prompt", kind: "prompt", unit, ...(input.olderHistory ? {} : { ordinal: index + 1 }) } as const
+  const agent: CanvasSheet | undefined = unit.steps > 0 || unit.status === "running" ? { id: `agent:${unit.id}`, lane: "agents", kind: "agent", unit, working: unit.status === "running" && !waiting.has(input.rootSessionID) } : undefined
   const settled = unit.status === "done"
   const agents: CanvasSheet[] = agent === undefined ? [] : [agent]
-  if (agent !== undefined) links.push({ id: `link:${prompt.id}->${agent.id}`, from: prompt.id, to: agent.id, tone: settled ? "settled" : "structure" })
+  if (agent !== undefined) links.push({ id: `link:${prompt.id}->${agent.id}`, from: prompt.id, to: agent.id, tone: agent.working ? "working" : settled ? "settled" : "structure" })
   const children = unit.children.map((child) => ({ ...child, ...tasks.get(child.sessionID), sessionID: child.sessionID }))
   const shown = children.slice(0, CANVAS.subagents)
   for (const task of shown) {
-    const sheet: CanvasSheet = { id: `subagent:${task.sessionID}`, lane: "agents", kind: "subagent", unitID: unit.id, task }
+    const sheet: CanvasSheet = { id: placed.has(task.sessionID) ? `subagent:${unit.id}:${task.sessionID}` : `subagent:${task.sessionID}`, lane: "agents", kind: "subagent", unitID: unit.id, task, working: task.state === "running" && !waiting.has(task.sessionID) }
     agents.push(sheet)
-    links.push({ id: `link:${(agent ?? prompt).id}->${sheet.id}`, from: (agent ?? prompt).id, to: sheet.id, tone: settledTask(task.state) ? "settled" : "structure" })
+    links.push({ id: `link:${(agent ?? prompt).id}->${sheet.id}`, from: (agent ?? prompt).id, to: sheet.id, tone: sheet.working ? "working" : settledTask(task.state) ? "settled" : "structure" })
   }
   if (children.length > shown.length) agents.push({ id: `more:${unit.id}`, lane: "agents", kind: "more", unitID: unit.id, count: children.length - shown.length })
   const artifacts: CanvasSheet[] = []
@@ -115,7 +118,46 @@ export function canvasLayout(input: CanvasInput): Canvas {
   const lanes = ([["prompt", [prompt]], ["agents", agents], ["artifacts", artifacts], ["gate", gates]] as const)
     .filter(([, sheets]) => sheets.length > 0)
     .map(([id, sheets]): CanvasLane => ({ id, sheets }))
-  return { index, total: input.units.length, latest, unit, ...(prompt.kind === "prompt" && prompt.ordinal !== undefined ? { ordinal: prompt.ordinal } : {}), lanes, links, olderHistory: input.olderHistory }
+  return { prompt, lanes, links }
+}
+
+/** The picked unit alone, as the Timeline graphs it. */
+export function canvasLayout(input: CanvasInput): Canvas {
+  const index = clampUnit(input.units.length, input.picked)
+  const unit = input.units[index]
+  if (unit === undefined) return { index, total: 0, latest: true, lanes: [], links: [], olderHistory: input.olderHistory }
+  const layout = unitLayout(input, index)
+  return { index, total: input.units.length, latest: index === input.units.length - 1, unit, ...(layout.prompt.ordinal === undefined ? {} : { ordinal: layout.prompt.ordinal }), lanes: layout.lanes, links: layout.links, olderHistory: input.olderHistory }
+}
+
+/** One prompt unit's role lanes on the continuous Board, keyed by its first resident message. */
+export type BoardGroup = { readonly id: string; readonly index: number; readonly unit: PromptUnit; readonly ordinal?: number; readonly latest: boolean; readonly lanes: readonly CanvasLane[] }
+
+export type Board = {
+  readonly groups: readonly BoardGroup[]
+  /** Dependency links inside each group, the pending wires of the newest group, then the chronological links between adjacent prompts. */
+  readonly links: readonly CanvasLink[]
+  readonly olderHistory: boolean
+}
+
+/**
+ * Every resident prompt unit on one continuous Board, oldest first. Each unit keeps its role
+ * lanes; a chronological link joins each prompt to the next one. Pending decisions belong only
+ * to the newest unit, so a gate renders once. Older history appears only after an explicit read.
+ */
+export function boardLayout(input: Omit<CanvasInput, "picked">): Board {
+  const placed = new Set<string>()
+  const groups = input.units.map((unit, index): BoardGroup & { readonly links: readonly CanvasLink[] } => {
+    const layout = unitLayout(input, index, placed)
+    for (const child of unit.children) placed.add(child.sessionID)
+    return { id: unit.id, index, unit, ...(layout.prompt.ordinal === undefined ? {} : { ordinal: layout.prompt.ordinal }), latest: index === input.units.length - 1, lanes: layout.lanes, links: layout.links }
+  })
+  const chronology = input.units.slice(1).map((unit, index): CanvasLink => ({ id: `chronology:${input.units[index]!.id}->${unit.id}`, from: `prompt:${input.units[index]!.id}`, to: `prompt:${unit.id}`, tone: "chronology" }))
+  return {
+    groups: groups.map((group): BoardGroup => ({ id: group.id, index: group.index, unit: group.unit, ...(group.ordinal === undefined ? {} : { ordinal: group.ordinal }), latest: group.latest, lanes: group.lanes })),
+    links: [...groups.flatMap((group) => group.links), ...chronology],
+    olderHistory: input.olderHistory,
+  }
 }
 
 export type Point = { readonly x: number; readonly y: number }
@@ -210,11 +252,34 @@ function pendingWires(links: readonly CanvasLink[], rects: ReadonlyMap<string, R
   })
 }
 
+const crosses = (rect: Rect, x: number, top: number, bottom: number) => rect.x < x && rect.x + rect.width > x && rect.y < bottom && rect.y + rect.height > top
+
+/**
+ * The chronological link from one prompt to the next: a straight drop from the bottom of the
+ * earlier prompt to the top of the later one when no other sheet stands in between, otherwise a
+ * curve through the gutter beside both prompts.
+ */
+function chronologyWire(link: CanvasLink, rects: ReadonlyMap<string, Rect>, reach: number): readonly CanvasWire[] {
+  const from = rects.get(link.from)
+  const to = rects.get(link.to)
+  if (from === undefined || to === undefined || to.y <= from.y + from.height) return []
+  const x = from.x + Math.min(from.width, to.width) / 2
+  const start = { x, y: from.y + from.height }
+  const end = { x, y: to.y }
+  const blocked = [...rects].some(([id, rect]) => id !== link.from && id !== link.to && crosses(rect, x, start.y, end.y))
+  if (!blocked) return [{ ...link, start, end, path: `M ${place(start)} L ${place(end)}` }]
+  const side = { x: Math.min(from.x, to.x), y: 0 }
+  const leave = { x: side.x, y: from.y + anchor(from) }
+  const arrive = { x: side.x, y: to.y + anchor(to) }
+  return [{ ...link, start: leave, end: arrive, path: gutterPath(leave, arrive, reach) }]
+}
+
 /** Wire geometry from where the sheets rendered; a link whose sheets are not both measured has no wire. */
 export function canvasWires(canvas: Pick<Canvas, "links">, rects: ReadonlyMap<string, Rect>, reach = 28): readonly CanvasWire[] {
   const pending = pendingWires(canvas.links.filter((link) => link.tone === "pending"), rects)
   return canvas.links.flatMap((link): readonly CanvasWire[] => {
     if (link.tone === "pending") return pending.filter((wire) => wire.id === link.id)
+    if (link.tone === "chronology") return chronologyWire(link, rects, reach)
     const from = rects.get(link.from)
     const to = rects.get(link.to)
     if (from === undefined || to === undefined) return []
@@ -238,6 +303,24 @@ export function neighborSheet(canvas: Pick<Canvas, "lanes">, sheetID: string, di
   if (direction === "down") return canvas.lanes[lane]!.sheets[row + 1]?.id
   const next = canvas.lanes[lane + (direction === "left" ? -1 : 1)]
   return next === undefined ? undefined : next.sheets[Math.min(row, next.sheets.length - 1)]!.id
+}
+
+/**
+ * Keyboard travel on the continuous Board: inside a unit as `neighborSheet`; up from a lane's first
+ * sheet and down from its last continue into the previous or next unit, in the same lane when it
+ * has one and at its prompt otherwise.
+ */
+export function boardNeighbor(board: Pick<Board, "groups">, sheetID: string, direction: "left" | "right" | "up" | "down"): string | undefined {
+  const index = board.groups.findIndex((group) => group.lanes.some((lane) => lane.sheets.some((sheet) => sheet.id === sheetID)))
+  const group = board.groups[index]
+  if (group === undefined) return undefined
+  const inside = neighborSheet(group, sheetID, direction)
+  if (inside !== undefined || direction === "left" || direction === "right") return inside
+  const target = board.groups[index + (direction === "up" ? -1 : 1)]
+  if (target === undefined) return undefined
+  const laneID = group.lanes.find((lane) => lane.sheets.some((sheet) => sheet.id === sheetID))!.id
+  const lane = target.lanes.find((entry) => entry.id === laneID) ?? target.lanes[0]!
+  return (direction === "up" ? lane.sheets.at(-1) : lane.sheets[0])!.id
 }
 
 export type Band = { readonly top: number; readonly bottom: number }

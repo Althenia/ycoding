@@ -579,10 +579,98 @@ fn strip_origin(path: &Path) {
 }
 
 #[test]
+fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let previous = target()
+        .tables()
+        .iter()
+        .copied()
+        .filter(|table| !table.name.starts_with("session_transcript_"))
+        .collect::<Vec<_>>();
+    let previous = Catalog::new(7, Box::leak(previous.into_boxed_slice()));
+    let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
+    seed(&store);
+    let snapshot = store.snapshot().unwrap();
+    let task_key = session::TaskTable::primary_key(&task());
+    let message_key = session::MessageTable::primary_key(&message());
+    let session_key = session::SessionTable::primary_key(&sessions()[0]);
+    let expected_session = snapshot
+        .get::<session::SessionTable>(&session_key)
+        .unwrap()
+        .unwrap();
+    let expected_task = snapshot
+        .get::<session::TaskTable>(&task_key)
+        .unwrap()
+        .unwrap();
+    let expected_message = snapshot
+        .get::<session::MessageTable>(&message_key)
+        .unwrap()
+        .unwrap();
+    drop(snapshot);
+    store.shutdown().unwrap();
+    let before = dump(&path);
+    assert!(!before.contains_key(session::TranscriptRebuildTable::NAME));
+
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::ProviderQuota)
+    );
+    let store = open(&path);
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(
+        snapshot.get::<session::SessionTable>(&session_key).unwrap(),
+        Some(expected_session)
+    );
+    assert_eq!(
+        snapshot.get::<session::TaskTable>(&task_key).unwrap(),
+        Some(expected_task)
+    );
+    assert_eq!(
+        snapshot.get::<session::MessageTable>(&message_key).unwrap(),
+        Some(expected_message)
+    );
+    let marker = snapshot
+        .get::<session::TranscriptRebuildTable>(&[])
+        .unwrap()
+        .unwrap();
+    assert!(marker.message_after.is_none());
+    assert!(marker.session_after.is_none());
+    assert_eq!(marker.messages_done, 0);
+    drop(snapshot);
+    store.shutdown().unwrap();
+
+    let after = dump(&path);
+    for (name, rows) in &before {
+        if name != "storage_metadata" {
+            assert_eq!(after.get(name), Some(rows), "{name}");
+        }
+    }
+    let backup = PathBuf::from(format!(
+        "{}.pre-upgrade-v{}-backup",
+        path.display(),
+        target().version
+    ));
+    assert_eq!(dump(&backup), before);
+    let reopened = open(&path);
+    let snapshot = reopened.snapshot().unwrap();
+    let marker = snapshot
+        .get::<session::TranscriptRebuildTable>(&[])
+        .unwrap()
+        .unwrap();
+    assert!(marker.message_after.is_none());
+    assert!(marker.session_after.is_none());
+    assert_eq!(marker.messages_done, 0);
+    drop(snapshot);
+    reopened.shutdown().unwrap();
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+}
+
+#[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 7);
-    assert_eq!(current.tables().len(), 62);
+    assert_eq!(current.version, 8);
+    assert_eq!(current.tables().len(), 68);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(

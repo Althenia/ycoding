@@ -54,16 +54,46 @@ fn typed(app: &mut App, text: &str, size: (usize, usize)) {
 }
 
 #[test]
+fn landing_autocomplete_matches_the_visible_composer_edges() {
+    for size in [(80, 24), (110, 50), (133, 40), (211, 51)] {
+        for trigger in ["/ss", "@", "#", "$"] {
+            let mut app = oracle_app(Selection::Home);
+            typed(&mut app, trigger, size);
+            let frame = view::frame(&app, size);
+            let grid = crate::testing::grid(&frame);
+            let (_, caret) = frame.cursor.unwrap();
+            let card = grid.row(usize::from(caret));
+            let left = card.iter().position(|cell| cell.symbol() == "▌").unwrap();
+            let right = grid
+                .row(usize::from(caret) - 2)
+                .iter()
+                .rposition(|cell| cell.symbol() == "▖")
+                .unwrap();
+            let mut count = 0;
+            for row in 0..usize::from(caret) {
+                let cells = grid.row(row);
+                if let Some(start) = cells.iter().position(|cell| cell.symbol() == "┃") {
+                    assert_eq!(start, left, "{size:?} {trigger} row {row}");
+                    assert_eq!(cells[right].symbol(), "┃", "{size:?} {trigger} row {row}");
+                    count += 1;
+                }
+            }
+            assert!(count > 0, "{size:?} {trigger}");
+        }
+    }
+}
+
+#[test]
 fn landing_top_bar_and_footer_hints_frame_the_slash_popup() {
     for size in [(110, 50), (80, 24), (140, 40)] {
         let mut app = oracle_app(Selection::Home);
         typed(&mut app, "/", size);
         let frame = view::frame(&app, size);
-        let top = &frame.lines[0].text;
-        assert!(top.starts_with(" ◆ ycoding"), "{size:?}: {top}");
+        let top = &frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2].text;
+        assert!(top.starts_with(" YCoding"), "{size:?}: {top}");
         assert!(top.contains("palette-keyboard"), "{size:?}: {top}");
         assert!(top.contains("ready"), "{size:?}: {top}");
-        let footer = &frame.lines[size.1 - 1].text;
+        let footer = &frame.lines[size.1 - crate::atelier::bar_rows(size.1) + 1].text;
         assert!(footer.contains("commands"), "{size:?}: {footer}");
         assert!(
             frame
@@ -388,9 +418,11 @@ fn switch_session_search_uses_server_results() {
 /// two cells in from the left edge under the top bar.
 fn assert_page_heading(frame: &crate::terminal::Frame, size: (usize, usize), title: &str) {
     assert!(
-        frame.lines[0].text.contains("Providers"),
+        frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2]
+            .text
+            .contains("Providers"),
         "{}",
-        frame.lines[0].text
+        frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2].text
     );
     let (row, heading) = frame
         .lines
@@ -519,12 +551,16 @@ fn landing_header_keeps_failed_operation_notices_visible() {
     app.status("Session creation is uncertain", true);
     let frame = view::frame(&app, (110, 50));
     assert!(
-        frame.lines[0]
+        frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2]
             .text
             .trim_end()
             .contains("Session creation is uncertain")
     );
     app.status("Model selected for next prompt", false);
     let frame = view::frame(&app, (110, 50));
-    assert!(frame.lines[0].text.contains("ready"));
+    assert!(
+        frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2]
+            .text
+            .contains("ready")
+    );
 }

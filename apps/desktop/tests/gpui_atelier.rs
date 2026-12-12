@@ -18,6 +18,7 @@ struct Capture {
     pulsing: u64,
     animating: u64,
     glow: String,
+    halo_peak: Option<u64>,
     wires: BTreeMap<String, Vec<[f32; 2]>>,
     paint_order: Vec<String>,
     palette: serde_json::Value,
@@ -142,6 +143,7 @@ fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
         pulsing: manifest["pulsingWires"].as_u64().expect("pulsingWires"),
         animating: manifest["animating"].as_u64().expect("animating"),
         glow: manifest["glow"].as_str().expect("glow").to_owned(),
+        halo_peak: manifest["haloPeak"].as_u64(),
         palette: manifest["palette"].clone(),
         paint_order: manifest["paintOrder"]
             .as_array()
@@ -221,7 +223,7 @@ fn assert_status_footer(scene: &Capture) {
 }
 
 #[test]
-fn wide_canvas_staggers_the_real_sheets_and_docks_pager_map_and_zoom() {
+fn wide_canvas_staggers_the_real_sheets_and_docks_map_and_zoom() {
     let scene = capture("atelier-canvas", (1440, 900));
     assert_eq!(scene.view.as_deref(), Some("Board"));
     assert_eq!(scene.appearance, "dark");
@@ -229,8 +231,15 @@ fn wide_canvas_staggers_the_real_sheets_and_docks_pager_map_and_zoom() {
     let header = scene.rect("main-header");
     assert_view_tabs(&scene);
 
-    let (prompt_unit, prompt) = scene.sheet("prompt");
-    let (agent_unit, agent) = scene.sheet("agent");
+    let newest = |kind: &str| {
+        scene
+            .sheets(kind)
+            .into_iter()
+            .max_by(|a, b| top(a.1).total_cmp(&top(b.1)))
+            .unwrap_or_else(|| panic!("no {kind} sheet"))
+    };
+    let (prompt_unit, prompt) = newest("prompt");
+    let (agent_unit, agent) = newest("agent");
     assert_eq!(prompt_unit, agent_unit, "one unit's sheets");
     assert!(!prompt_unit.is_empty());
     let artifacts = scene
@@ -269,8 +278,8 @@ fn wide_canvas_staggers_the_real_sheets_and_docks_pager_map_and_zoom() {
         (gate, gate_lane),
     ] {
         assert!(
-            (top(sheet) - top(lane)).abs() <= 0.5 && (left(sheet) - left(lane)).abs() <= 0.5,
-            "a lane starts with its first sheet: {sheet:?} in {lane:?}"
+            (top(sheet) - top(lane)).abs() <= 1. && (left(sheet) - left(lane)).abs() <= 1.,
+            "a lane starts with its first sheet (inside a gate's 1pt keyline): {sheet:?} in {lane:?}"
         );
     }
     for sheet in lanes.iter().chain([&prompt, &agent, &gate]) {
@@ -280,10 +289,10 @@ fn wide_canvas_staggers_the_real_sheets_and_docks_pager_map_and_zoom() {
         );
     }
 
-    let pager = scene.rect("atelier-pager");
+    let count = scene.rect("atelier-board-count");
     assert!(
-        top(pager) >= bottom(header) && pager[2] >= 120. && pager[3] >= 24.,
-        "pager sits under the toolbar and is a real control: {pager:?}"
+        top(count) >= bottom(header) && !scene.has("atelier-pager"),
+        "the Board names its resident prompts under the toolbar and has no pager: {count:?}"
     );
     let minimap = scene.rect("atelier-minimap");
     let zoom = scene.rect("atelier-zoom");
@@ -309,7 +318,7 @@ fn wide_canvas_staggers_the_real_sheets_and_docks_pager_map_and_zoom() {
         "zoom in is a real target: {zoom_in:?}"
     );
     assert!(
-        top(minimap) > bottom(pager) && top(minimap) > bottom(header),
+        top(minimap) > bottom(count) && top(minimap) > bottom(header),
         "the map never covers the toolbar or pager"
     );
 }
@@ -322,7 +331,7 @@ fn daylight_canvas_keeps_the_same_desk_in_the_light_palette() {
     assert_eq!(light.view.as_deref(), Some("Board"));
     for name in [
         "main-header",
-        "atelier-pager",
+        "atelier-board-count",
         "atelier-minimap",
         "atelier-zoom",
         "Prompt",
@@ -343,7 +352,7 @@ fn below_the_wide_threshold_the_canvas_reflows_without_map_zoom_or_stagger() {
     let medium = capture("atelier-canvas", (1100, 800));
     assert_eq!(medium.view.as_deref(), Some("Board"));
     assert_top_bar(&medium);
-    assert!(medium.has("atelier-pager"));
+    assert!(medium.has("atelier-board-count"));
     for absent in ["atelier-minimap", "atelier-zoom"] {
         assert!(!medium.has(absent), "{absent} is wide-only");
     }
@@ -361,7 +370,7 @@ fn below_the_wide_threshold_the_canvas_reflows_without_map_zoom_or_stagger() {
     );
 
     let smallest = capture("atelier-canvas", (1000, 700));
-    assert!(smallest.has("atelier-pager"));
+    assert!(smallest.has("atelier-board-count"));
     assert!(!smallest.has("atelier-minimap") && !smallest.has("atelier-zoom"));
     assert!(
         (top(smallest.rect("Prompt")) - top(smallest.rect("Agents"))).abs() <= 1.,
@@ -372,7 +381,7 @@ fn below_the_wide_threshold_the_canvas_reflows_without_map_zoom_or_stagger() {
 #[test]
 fn a_wide_but_short_window_keeps_the_stagger_and_drops_the_map() {
     let scene = capture("atelier-canvas", (1440, 620));
-    assert!(scene.has("atelier-pager"));
+    assert!(scene.has("atelier-board-count"));
     assert!(
         !scene.has("atelier-minimap") && !scene.has("atelier-zoom"),
         "the map needs 640pt of height"
@@ -389,9 +398,23 @@ fn default_view_follows_the_window_width() {
     let compact = capture("atelier-default", (1100, 800));
     assert_eq!(compact.view.as_deref(), Some("Focus"));
     assert!(
-        !compact.has("atelier-pager") && !compact.has("atelier-minimap"),
+        !compact.has("atelier-board-count") && !compact.has("atelier-minimap"),
         "Focus Sheet has no canvas controls"
     );
+}
+
+#[test]
+fn unavailable_timeline_keeps_retry_and_pending_rows_above_the_composer() {
+    let scene = capture("atelier-recovery", (1000, 600));
+    assert_eq!(scene.view.as_deref(), Some("Timeline"));
+    assert!(!scene.has("atelier-timeline"));
+    let retry = scene.rect("transcript-retry");
+    let first = scene.rect("Remove-msg_first");
+    let second = scene.rect("Steer-msg_second");
+    assert!(bottom(retry) <= top(first));
+    assert!(bottom(first) <= top(second));
+    assert!(bottom(second) <= top(scene.rect("composer-dock")));
+    assert_status_footer(&scene);
 }
 
 #[test]
@@ -401,7 +424,7 @@ fn focus_and_timeline_replace_the_canvas_controls_with_their_own_surfaces() {
     assert_top_bar(&focus);
     assert_view_tabs(&focus);
     for absent in [
-        "atelier-pager",
+        "atelier-board-count",
         "atelier-minimap",
         "atelier-zoom",
         "atelier-desk",
@@ -435,7 +458,7 @@ fn focus_and_timeline_replace_the_canvas_controls_with_their_own_surfaces() {
         "the resident-prompt strip sits under the toolbar: {strip:?}"
     );
     for absent in [
-        "atelier-pager",
+        "atelier-board-count",
         "atelier-minimap",
         "atelier-zoom",
         "atelier-desk",
@@ -603,19 +626,77 @@ fn pending_wires_animate_only_while_visible_in_the_active_canvas_view() {
 }
 
 #[test]
+fn working_agent_edges_fit_their_cards_and_only_wide_board_wires_move() {
+    let moving = capture("atelier-processing-board-motion", (1440, 900));
+    let still = capture("atelier-processing-board", (1440, 900));
+    let reflowed = capture("atelier-processing-board-motion", (1000, 900));
+    for scene in [&moving, &still, &reflowed] {
+        assert_eq!(scene.view.as_deref(), Some("Board"));
+        assert!(scene.sheets("gate").is_empty());
+        for id in [
+            "agent:msg_atelier_prompt_2",
+            "subagent:ses_child_build",
+            "subagent:ses_child_docs",
+        ] {
+            assert_eq!(
+                scene.rect(&format!("atelier-working-edge-{id}")),
+                scene.rect(&format!("atelier-sheet-{id}")),
+                "the activity edge overlays the card without taking layout space",
+            );
+        }
+        for id in ["agent:msg_atelier_prompt_1", "subagent:ses_child_audit"] {
+            assert!(scene.has(&format!("atelier-sheet-{id}")));
+            assert!(!scene.has(&format!("atelier-working-edge-{id}")));
+        }
+    }
+
+    assert_eq!(moving.pulsing, 1, "all active links share one wire loop");
+    assert_eq!(still.pulsing, 0);
+    assert_eq!(reflowed.pulsing, 0);
+    assert_eq!(
+        moving
+            .wires
+            .keys()
+            .filter(|name| name.starts_with("working:"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "working:agent:msg_atelier_prompt_2>subagent:ses_child_build",
+            "working:agent:msg_atelier_prompt_2>subagent:ses_child_docs",
+            "working:prompt:msg_atelier_prompt_2>agent:msg_atelier_prompt_2",
+        ],
+    );
+    for scene in [&still, &reflowed] {
+        assert!(scene.wires.keys().all(|name| !name.starts_with("working:")));
+    }
+    for (name, bounds) in moving
+        .geometry
+        .iter()
+        .filter(|(name, _)| name.starts_with("atelier-sheet-"))
+    {
+        assert_eq!(*bounds, still.rect(name), "{name} stays put with motion on");
+    }
+}
+
+#[test]
 fn pending_wires_fan_out_from_the_raiser_to_each_gate_and_gates_fit_above_the_composer() {
     let scene = capture("atelier-gates", (1280, 840));
     let desk = scene.rect("atelier-desk");
     let sheet = |name: &str| scene.rect(&format!("atelier-sheet-{name}"));
+    let pending = scene
+        .wires
+        .iter()
+        .filter(|(wire, _)| wire.starts_with("gate:"))
+        .collect::<Vec<_>>();
     assert_eq!(
-        scene.wires.len(),
+        pending.len(),
         3,
         "one pending wire per gate: {:?}",
         scene.wires.keys()
     );
     let mut ends = Vec::new();
     let mut origins: BTreeMap<String, [f32; 2]> = BTreeMap::new();
-    for (wire, points) in &scene.wires {
+    for (wire, points) in pending {
         let (gate, raiser) = wire.split_once('>').expect("gate>raiser");
         let (gate_rect, raiser_rect) = (sheet(gate), sheet(raiser));
         let (first, last) = (points[0], points[points.len() - 1]);
@@ -1067,6 +1148,35 @@ fn the_daylight_command_palette_keeps_the_dark_geometry() {
 }
 
 #[test]
+fn settings_aligns_machine_and_updates_in_one_paper_card_and_stacks_at_the_width_floor() {
+    let wide = capture("atelier-settings", (1360, 900));
+    let machine = wide.rect("settings-machine");
+    let updates = wide.rect("settings-updates");
+    assert_eq!(top(machine), top(updates));
+    assert!(right(machine) <= left(updates));
+    for (name, section) in [("Machine", machine), ("Updates", updates)] {
+        assert_inside(section, wide.rect("settings-card"), name);
+    }
+
+    let narrow = capture("atelier-settings-daylight", (1000, 900));
+    let machine = narrow.rect("settings-machine");
+    let updates = narrow.rect("settings-updates");
+    let appearance = narrow.rect("settings-appearance");
+    assert_eq!(left(machine), left(updates));
+    assert!(bottom(machine) <= top(updates));
+    assert!(bottom(updates) <= top(appearance));
+}
+
+#[test]
+fn processing_edge_stays_thin_on_a_short_window() {
+    let scene = capture("atelier-processing-motion", (1000, 600));
+    assert_eq!(scene.glow, "flowing");
+    let peak = scene.halo_peak.expect("rendered halo outside the 2pt ring");
+    assert!(peak <= 140, "solid highlight extends into the halo: {peak}");
+    assert!(bottom(scene.rect("atelier-live")) < top(scene.rect("composer-dock")));
+}
+
+#[test]
 fn the_composer_glows_only_while_the_session_runs_ungated_and_holds_still_without_motion() {
     let still = capture("atelier-processing", (1280, 840));
     assert_eq!(still.view.as_deref(), Some("Focus"));
@@ -1187,5 +1297,193 @@ fn management_pages_show_the_wordmark_and_page_name_without_view_tabs() {
         ] {
             assert!(!capture.has(tab), "{scene} has no {tab}");
         }
+    }
+}
+
+#[test]
+fn session_tools_keep_the_status_footer_below_the_dialog() {
+    let scene = capture("atelier-tools", (1280, 840));
+    let tools = scene.rect("session-tools");
+    let footer = scene.rect("status-footer");
+    assert!(bottom(tools) <= top(footer));
+    assert!((bottom(footer) - scene.viewport.1).abs() <= 1.);
+    assert_inside(scene.rect("commands"), footer, "commands");
+}
+
+#[test]
+fn a_refused_backend_shows_one_placed_banner_a_phase_word_and_no_invented_repository_count() {
+    for name in ["atelier-offline", "atelier-offline-daylight"] {
+        let scene = capture(name, (1280, 840));
+        let header = scene.rect("main-header");
+        let banner = scene.rect("connection-banner");
+        assert!(
+            top(banner) >= bottom(header),
+            "{name}: banner under the top bar"
+        );
+        for part in [
+            "connection-error",
+            "connection-endpoint",
+            "connection-actions",
+            "connection-Retry",
+            "connection-Open Settings",
+        ] {
+            assert_inside(scene.rect(part), banner, part);
+        }
+        let actions = scene.rect("connection-actions");
+        assert!(
+            left(actions) >= right(scene.rect("connection-endpoint")) - 1.
+                && right(actions) >= right(banner) - 40.,
+            "{name}: actions sit at the banner's trailing edge: {actions:?} {banner:?}"
+        );
+        for button in ["connection-Retry", "connection-Open Settings"] {
+            let rect = scene.rect(button);
+            assert!(
+                rect[3] >= 32. && rect[2] >= 56.,
+                "{name}: {button} {rect:?}"
+            );
+        }
+        assert_inside(scene.rect("atelier-bell"), header, "phase word");
+        assert!(
+            scene.rect("atelier-bell")[2] <= 120.,
+            "{name}: the top bar holds a phase word, not the failure"
+        );
+        assert!(
+            !scene.has("landing-repository-count"),
+            "{name}: nothing was read"
+        );
+    }
+    let home = capture("atelier-home", (1280, 840));
+    assert!(home.has("landing-repository-count"));
+    assert!(!home.has("connection-banner") || home.rect("connection-banner")[3] < 1.);
+}
+
+#[test]
+fn the_slash_popover_floats_above_the_composer_with_described_rows() {
+    for name in ["atelier-slash", "atelier-slash-daylight"] {
+        let scene = capture(name, (1280, 840));
+        let menu = scene.rect("composer-completion");
+        let dock = scene.rect("composer-dock");
+        assert!(
+            bottom(menu) <= top(dock),
+            "{name}: {menu:?} floats above {dock:?}"
+        );
+        assert!(menu[2] <= 600., "{name}: a popover, not a full-width strip");
+        let rows: Vec<Rect> = (0..8)
+            .map(|index| scene.rect(&format!("suggestion-{index}")))
+            .collect();
+        for (index, row) in rows.iter().enumerate() {
+            assert_inside(*row, menu, "suggestion row");
+            assert!(row[3] >= 28., "{name}: row {index} is a real target");
+        }
+        assert!(rows.windows(2).all(|pair| top(pair[1]) >= bottom(pair[0])));
+        assert!(
+            !scene.has("suggestion-8"),
+            "{name}: only a window of rows is built"
+        );
+    }
+}
+
+#[test]
+fn the_board_is_one_continuous_canvas_of_every_prompt_joined_in_order() {
+    for name in ["atelier-canvas", "atelier-canvas-daylight", "atelier-gates"] {
+        let scene = capture(name, (1440, 900));
+        assert!(!scene.has("atelier-pager") && !scene.has("atelier-previous"));
+        let mut groups = scene
+            .geometry
+            .iter()
+            .filter(|(key, _)| key.starts_with("atelier-group-"))
+            .map(|(key, rect)| (key.trim_start_matches("atelier-group-").to_owned(), *rect))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            groups.len(),
+            2,
+            "{name}: both resident prompts are laid out"
+        );
+        groups.sort_by(|a, b| top(a.1).total_cmp(&top(b.1)));
+        assert!(
+            bottom(groups[0].1) + 24. <= top(groups[1].1)
+                && (left(groups[0].1) - left(groups[1].1)).abs() <= 1.,
+            "{name}: prompts stack vertically in one column: {groups:?}"
+        );
+        let desk = scene.rect("atelier-desk");
+        assert!(
+            (top(groups[1].1) - top(desk)).abs() <= 60.,
+            "{name}: the newest prompt opens at the top of the desk: {groups:?} {desk:?}"
+        );
+        let prompts = scene.sheets("prompt");
+        assert_eq!(prompts.len(), 2, "{name}: one prompt sheet per prompt");
+        let key = format!("sequence:prompt:{}>prompt:{}", groups[0].0, groups[1].0);
+        let line = scene.wires.get(&key).unwrap_or_else(|| {
+            panic!("{name}: chronology {key} missing: {:?}", scene.wires.keys())
+        });
+        let rail = line[1][0];
+        assert!(
+            prompts.iter().all(|(_, rect)| rail < left(*rect)) && line[1][0] == line[2][0],
+            "{name}: the chronology runs in the gutter left of every prompt: {line:?}"
+        );
+        assert!(
+            scene
+                .wires
+                .keys()
+                .all(|wire| !wire.starts_with("sequence:") || *wire == key),
+            "{name}: one chronology link per adjacent pair"
+        );
+        let gates = scene.sheets("gate");
+        let mut keys = gates.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        let count = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), count, "{name}: every gate appears once");
+        for (_, gate) in &gates {
+            assert!(
+                top(*gate) >= top(groups[1].1) - 1.,
+                "{name}: gates sit on the newest prompt only"
+            );
+        }
+    }
+}
+
+#[test]
+fn board_gates_are_framed_cards_whose_actions_stay_inside() {
+    let scene = capture("atelier-gates", (1440, 900));
+    let gates = scene.sheets("gate");
+    assert_eq!(gates.len(), 3);
+    for (key, gate) in &gates {
+        assert!(
+            gate[2] >= 240. && gate[3] >= 96.,
+            "{key}: a real card {gate:?}"
+        );
+        for hint in ["n", "y", "a"] {
+            let name = format!("gate-{key}-{hint}");
+            if scene.has(&name) {
+                assert_inside(scene.rect(&name), *gate, &name);
+            }
+        }
+    }
+    assert!(
+        scene.has("gate-req_bundle-y"),
+        "keyed decisions are rendered"
+    );
+}
+
+#[test]
+fn the_focus_prompt_map_floats_and_reserves_no_column() {
+    for name in ["atelier-focus-details", "atelier-focus-details-daylight"] {
+        let scene = capture(name, (1440, 900));
+        let page = scene.rect("atelier-focus-page");
+        let manuscript = scene.rect("focus-manuscript");
+        let map = scene.rect("focus-folio-map");
+        let chip = scene.rect("focus-tool-chip");
+        assert!(
+            left(map) < right(manuscript) && right(map) <= right(page) + 1.,
+            "{name}: the map floats over the reading area: {map:?} {manuscript:?}"
+        );
+        assert!(
+            right(chip) >= right(manuscript) - 2.,
+            "{name}: tool rows run to the manuscript's edge, nothing is reserved for the map: {chip:?} {manuscript:?}"
+        );
+        assert!(
+            right(manuscript) >= right(page) - 120.,
+            "{name}: the manuscript spans the wide page: {manuscript:?} {page:?}"
+        );
     }
 }

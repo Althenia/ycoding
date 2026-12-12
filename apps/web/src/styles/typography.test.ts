@@ -31,7 +31,7 @@ test("Newsreader ships its SIL OFL license beside the self-hosted face", async (
   expect(license).toContain("SIL Open Font License, Version 1.1")
 })
 
-test("only sheet titles, display headings, management page and card headings, the question legend and the public wordmark select the serif face", async () => {
+test("only sheet titles, display and section headings, the question legend and the public wordmark select the serif face", async () => {
   const glob = new Bun.Glob("src/**/*.css")
   const root = new URL("../..", import.meta.url).pathname
   const users: string[] = []
@@ -39,11 +39,18 @@ test("only sheet titles, display headings, management page and card headings, th
     if (file.endsWith("tokens.css")) continue
     const sheet = await readStylesheet(`../../${file}`)
     for (const rule of sheet.rules) {
-      if (Object.values(rule.declarations).some((value) => value.includes("--yc-font-serif"))) users.push(...rule.header.split(",").map((part) => part.trim()))
+      if (Object.values(rule.declarations).some((value) => value.includes("--yc-font-serif"))) users.push(...rule.header.split(/,(?![^()]*\))/).map((part) => part.trim()))
     }
   }
   expect(users.length).toBeGreaterThan(0)
-  expect(users.filter((selector) => !/(title|headline|h1|folio|wordmark|data-spine="prompt"|^\.settings \.settings__head h2$|^\.project-card h2$|^\.question legend$|^\.marketing \.brand__name$)/.test(selector))).toEqual([])
+  const sheetHeadings = new Set([
+    ".command-palette__model-head strong", ".model-control__surface > .mini-picker__heading strong",
+    ".overlay--model-control .overlay__head strong", ".model-control__switch strong",
+    ".project-section-heading .project-tab", ".subagent-bar__agent", ".companion__header > .rl-pane-kicker",
+    ".question legend", ".marketing .brand__name",
+    ".transcript-md__heading", ".todo-panel__heading",
+  ])
+  expect(users.filter((selector) => !sheetHeadings.has(selector) && !/(title|headline|\bh[1-4]\b|folio|wordmark|data-spine="prompt")/.test(selector))).toEqual([])
 })
 
 test("all five canonical font faces enter the existing HTML resource-discovery contract", async () => {

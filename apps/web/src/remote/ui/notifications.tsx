@@ -168,10 +168,10 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
             <h2>Notifications</h2>
             <Show when={newCount() > 0}><span class="yc-notification-panel__new">{newCount()} new</span></Show>
             <span class="yc-notification-panel__spacer" />
-            <button type="button" class="yc-notification-panel__close" aria-label="Close notifications" onClick={() => close(true)}><Icon name="close" size={16} /></button>
             <Show when={unread() > 0}>
               <button type="button" class="yc-notification-panel__action" aria-label="Read all" data-tooltip="Read all" onClick={() => { void remote.store.readAllNotifications(); trigger?.focus() }}><Icon name="check-all" size={16} /></button>
             </Show>
+            <button type="button" class="yc-notification-panel__close" aria-label="Close notifications" onClick={() => close(true)}><Icon name="close" size={16} /></button>
           </header>
           <Show when={failed()}>
             <div class="yc-notification-panel__error" role="alert">

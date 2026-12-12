@@ -49,6 +49,7 @@ impl From<crate::Error> for Error {
 
 pub struct NativeExecutor {
     connection: Option<(Client, Fence)>,
+    snapshot_cache: crate::transcript::Cache,
 }
 
 impl NativeExecutor {
@@ -56,6 +57,7 @@ impl NativeExecutor {
         let client = Client::connect(Endpoint::registered(registration)?).await?;
         Ok(Self {
             connection: Some((client, Fence::default())),
+            snapshot_cache: Default::default(),
         })
     }
 
@@ -72,7 +74,7 @@ impl NativeExecutor {
 
     pub async fn reconnect(&mut self, registration: &Path) -> Result<Fence, Error> {
         self.shutdown().await?;
-        *self = Self::connect(registration).await?;
+        self.connection = Self::connect(registration).await?.connection;
         self.fence()
     }
 
@@ -108,7 +110,21 @@ impl Backend for NativeExecutor {
             } => Some(session_id.clone()),
             _ => None,
         };
-        let request = request(operation)?;
+        let snapshot = match &operation {
+            Operation::ResumeSession {
+                session_id, before, ..
+            } if client.has_matching_contract() => Some(self.snapshot_cache.read(
+                client.origin().as_str(),
+                session_id,
+                client.source_epoch(),
+                before.as_deref(),
+            )),
+            _ => None,
+        };
+        let mut request = request(operation)?;
+        if let Some(snapshot) = &snapshot {
+            request.body = snapshot.request(request.body)?;
+        }
         let value = timeout_send(Duration::from_secs(30), async {
             let value = client
                 .call(request.name, request.scope, request.body)
@@ -123,6 +139,10 @@ impl Backend for NativeExecutor {
         })
         .await
         .map_err(|_| Error::DeadlineUnknown)??;
+        let value = match snapshot {
+            Some(snapshot) => snapshot.resolve(value)?,
+            None => value,
+        };
         let checkpoint = if request.name == "session.snapshot" {
             let projection = field(&value, "data").unwrap_or(&value);
             Some(snapshot_checkpoint(projection)?)

@@ -4467,6 +4467,7 @@ fn boundary_inventory_revocation_refunds_endpoint_assembly_immediately() {
                     before: None,
                     limit: None,
                     known_head: None,
+                    transcript: None,
                 },
             }
             .encode_to_vec(),

@@ -39,6 +39,29 @@ impl Render for Transcript {
 }
 
 #[gpui::test]
+fn transcript_loading_and_failure_have_visible_recovery(cx: &mut TestAppContext) {
+    let mut state = interactive_state(vec![]);
+    state.chat.transcript = ui::Read::Loading;
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (view, cx) = cx.add_window_view(move |_, _| Interactive {
+        state,
+        actions: output,
+        interaction: Default::default(),
+    });
+    assert!(cx.debug_bounds("transcript-loading").is_some());
+    view.update(cx, |view, cx| {
+        view.state.chat.transcript = ui::Read::Failed("Snapshot unavailable".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("transcript-loading").is_none());
+    let retry = cx.debug_bounds("transcript-retry").unwrap();
+    cx.simulate_click(retry.center(), Default::default());
+    assert_eq!(actions.borrow().as_slice(), &[Intent::Refresh]);
+}
+
+#[gpui::test]
 fn assistant_markdown_renders_table_and_code(cx: &mut TestAppContext) {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/reasoning-markdown-journey.json")).unwrap();

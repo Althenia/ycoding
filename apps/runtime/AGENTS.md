@@ -22,6 +22,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/server.rs` | `cyper-axum` router serving `axum` routes, health, WebSocket upgrade, WebTransport accept, stop |
 | `src/connection.rs`, `src/connection/event_streams.rs`, `src/tracks.rs` | One v5 `Connection` per socket; `session.log`, `event.subscribe` and `index.subscribe` feeds; per-concern MoQ track publishers (`index`, `session/<id>/live`, `session/<id>/log/<subID>`, `bulk/<transferID>`) when `Mapping::Tracks` is negotiated |
 | `src/dispatch.rs`, `src/handlers.rs` | `Dispatcher` with role and type checks; `standard()` registers every handler |
+| `src/transcript.rs` | Aligns projected row revisions with typed snapshot segments and omits claimed bytes without changing bulk pacing |
 | `src/session_*.rs`, `src/permission.rs`, `src/question.rs`, `src/pty.rs`, `src/shell.rs` and similar | One module per operation group |
 | `src/monitoring.rs`, `src/monitoring_provider.rs` | Machine-scoped read of live health and prepared operational, provider and consented client diagnostics |
 | `src/*_convert.rs`, `src/convert.rs`, `src/log.rs` | Domain to wire conversion and the `session.log` item mapping |

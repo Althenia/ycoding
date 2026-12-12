@@ -1,11 +1,16 @@
 .transcript-image { display:block; min-inline-size:0; max-inline-size:100%; padding:0; border:0; border-radius:var(--yc-radius-card); background:var(--yc-plane-hover); overflow:hidden; }
+.transcript-image:focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; }
 .transcript-attachment { min-inline-size:0; max-inline-size:100%; }
 .transcript-image img { display:block; max-inline-size:min(100%,480px); max-block-size:360px; object-fit:contain; }
 .transcript-image__unavailable { display:flex; align-items:center; flex-wrap:wrap; gap:var(--yc-space-2); color:var(--yc-ink-secondary); font-size:var(--yc-size-xs); }
-.transcript-image__unavailable button { min-block-size:44px; border:0; background:none; color:var(--yc-accent-ink); }
+.transcript-image__unavailable button { min-block-size:var(--yc-hit-min); min-inline-size:var(--yc-hit-min); padding-inline:var(--yc-space-2); border:0; border-radius:var(--yc-radius-control); background:transparent; color:var(--yc-accent-ink); overflow-wrap:anywhere; }
+@media (hover:hover) { .transcript-image__unavailable button:hover { background:var(--yc-plane-hover); } }
 /* The dialog is a UA scroll container; keep it from scrolling so the fixed sheet geometry alone places the header and image. */
 .transcript-lightbox { overflow:hidden; }
-.transcript-lightbox .overlay__surface { inline-size:96vw; max-block-size:96dvh; }
+.transcript-lightbox .overlay__surface { inline-size:96vw; max-block-size:96dvh; border-radius:var(--yc-radius-sheet); }
+.transcript-lightbox .overlay__head { border-block-end-color:var(--yc-line-divider); }
+.transcript-lightbox .overlay__title { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; min-inline-size:0; overflow:hidden; overflow-wrap:anywhere; font:var(--yc-weight-regular) var(--yc-size-xl)/var(--yc-leading-xl) var(--yc-font-serif); }
+.transcript-lightbox .overlay__close { flex:none; }
 .transcript-lightbox .overlay__body { display:grid; grid-template-rows:minmax(0,1fr); place-items:center; min-block-size:0; overflow:auto; }
 .transcript-lightbox .overlay__body img { display:block; max-inline-size:100%; max-block-size:calc(96dvh - 92px); object-fit:contain; }
 @media (max-width:767px) { .transcript-lightbox .overlay__surface { inset:0; inline-size:100%; block-size:100dvh; max-block-size:100dvh; border-radius:0; } .transcript-lightbox .overlay__body img { max-block-size:100%; } }

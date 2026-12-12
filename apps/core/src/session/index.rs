@@ -647,7 +647,8 @@ pub struct StatusPartition {
     pub durable_running: CowBTreeSet<LosslessString>,
     pub durable_waiting: CowBTreeSet<LosslessString>,
     execution_markers: CowBTreeMap<LosslessString, ExecutionMarker>,
-    pending_by_id: CowBTreeMap<LosslessString, LosslessString>,
+    pub(super) task_parents: CowBTreeMap<LosslessString, LosslessString>,
+    pub(super) pending_by_id: CowBTreeMap<LosslessString, LosslessString>,
     pending_ids_by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
     lost_shell_records: CowBTreeMap<LosslessString, LostShellRecord>,
     lost_shells_by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
@@ -1801,6 +1802,14 @@ impl SessionIndex {
         self.current.load_full().ok_or_else(recovering)
     }
 
+    pub(super) fn staging_during_recovery(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        if !self.is_degraded() {
+            return None;
+        }
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.is_degraded().then_some(guard)
+    }
+
     pub fn is_degraded(&self) -> bool {
         self.needs_recovery.load(AtomicOrdering::Acquire)
     }
@@ -1987,6 +1996,9 @@ impl SessionIndex {
 
         if self.support.task {
             visit::<TaskTable>(&db_snap, |task| {
+                status
+                    .task_parents
+                    .insert(task.session_id.clone(), task.parent_id.clone());
                 if is_active_task(&task) {
                     status.active_tasks.insert(
                         task.session_id.clone(),
@@ -2065,9 +2077,9 @@ impl SessionIndex {
             }
         }
 
+        drop(db_snap);
         status.recompute_lost_sessions();
         status.recompute_durable_outstanding(&sessions);
-        drop(db_snap);
 
         let snapshot = SessionIndexSnapshot {
             boot_epoch: self.boot_epoch,
@@ -2372,6 +2384,12 @@ impl SessionIndex {
                     continue;
                 };
                 let row = db_snap.get::<TaskTable>(raw_key)?;
+                let owners = &mut Arc::make_mut(&mut next.status).task_parents;
+                if let Some(task) = &row {
+                    owners.insert(sid.clone(), task.parent_id.clone());
+                } else {
+                    owners.remove(&sid);
+                }
                 let terminal = is_terminal_task(row.as_ref());
                 match row {
                     Some(task) if is_active_task(&task) => {
@@ -2515,6 +2533,7 @@ impl SessionIndex {
             }
         }
 
+        drop(db_snap);
         for (sid, old_root, old_rev) in sids_for_review_sync {
             Arc::make_mut(&mut next.reviews).sync_session(
                 &next.sessions,
@@ -2650,7 +2669,6 @@ impl SessionIndex {
             Arc::make_mut(&mut next.status).recompute_durable_outstanding(&next.sessions);
         }
 
-        drop(db_snap);
         let recompute = roots_changed
             || !Arc::ptr_eq(&existing.status, &next.status)
             || !Arc::ptr_eq(&existing.reviews, &next.reviews)
@@ -3752,15 +3770,32 @@ mod tests {
 
         // Recovery rebuilds from a snapshot; a commit lands before it publishes.
         let client = store.client();
-        let mut guard = index.state.lock().unwrap();
-        *index.backlog.lock().unwrap() = Backlog::default();
-        index.hydrate_locked(&mut guard, &client).unwrap();
-        retitle("Raced", 400).wait().unwrap();
-        assert!(index.is_degraded());
-        index.catch_up_locked(&mut guard, &client).unwrap();
-        drop(guard);
+        {
+            let mut guard = index.state.lock().unwrap();
+            *index.backlog.lock().unwrap() = Backlog::default();
+            index.hydrate_locked(&mut guard, &client).unwrap();
+            assert_eq!(client.active_snapshots(), 0);
+            for time in 400..432 {
+                retitle("Raced", time).wait().unwrap();
+                assert!(index.is_degraded());
+                assert_eq!(client.active_snapshots(), 0);
+            }
+            index.catch_up_locked(&mut guard, &client).unwrap();
+            assert_eq!(client.active_snapshots(), 0);
+        }
 
         assert!(!index.is_degraded());
+        service.pipeline.sync().await.unwrap();
+        assert_eq!(client.active_snapshots(), 0);
+        assert_eq!(
+            index
+                .snapshot()
+                .unwrap()
+                .get(&"ses_race_a".into())
+                .unwrap()
+                .updated,
+            431
+        );
         assert_eq!(
             index
                 .snapshot()

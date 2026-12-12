@@ -103,7 +103,11 @@ pub async fn request_list(
     request: v5::SessionGuardrailRequestListRequest,
 ) -> Result<v5::SessionGuardrailRequestListResult, Failure> {
     let session = invocation.session(&request.params.session_id)?;
-    let sets = invocation.core()?.locations.session_policy_sets(&session)?;
+    let sets = invocation
+        .core()?
+        .locations
+        .session_policy_sets(&session)
+        .await?;
     Ok(v5::SessionGuardrailRequestListResult {
         data: v5::SessionGuardrailRequestListResultData {
             items: sets

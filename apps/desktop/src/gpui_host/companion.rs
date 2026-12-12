@@ -690,7 +690,7 @@ impl Desktop {
             ))
         } else {
             match tab {
-                Tab::Activity | Tab::Running => self.companion_activity(data, tab),
+                Tab::Activity | Tab::Running => self.companion_activity(data, tab, palette),
                 Tab::Review => self.companion_review(window, cx),
                 Tab::Changes => self.companion_changes(data, palette, available),
                 Tab::Context => self.companion_context(data, palette, goal_field),
@@ -720,6 +720,9 @@ impl Desktop {
                 let _ = sender.try_send(super::Action::Companion(action));
             }),
         )
+        .when(!self.companion.docked && !full, |pane| {
+            pane.shadow(shell::raised(palette))
+        })
     }
 
     fn companion_review(&mut self, window: &mut Window, cx: &mut App) -> Div {
@@ -774,7 +777,12 @@ impl Desktop {
         body
     }
 
-    fn companion_activity(&self, data: Option<&Snapshot>, tab: Tab) -> Div {
+    fn companion_activity(
+        &self,
+        data: Option<&Snapshot>,
+        tab: Tab,
+        palette: presentation::ShellPalette,
+    ) -> Div {
         let running = tab == Tab::Running;
         let heading = div()
             .scene_probe("companion-activity-heading")
@@ -786,24 +794,20 @@ impl Desktop {
             .pt(px(if running { 16. } else { 12. }))
             .pb(px(4.))
             .child(
-                title(if running { "Running work" } else { "Activity" })
-                    .min_w_0()
-                    .truncate(),
+                panels::page_title(if running { "Running work" } else { "Activity" }, palette)
+                    .min_w_0(),
             )
             .child(
-                self.companion_button(
-                    "refresh-companion-activity",
-                    "Refresh",
-                    None,
-                    Action::Refresh,
+                shell::text_action(
+                    self.companion_button(
+                        "refresh-companion-activity",
+                        "Refresh",
+                        None,
+                        Action::Refresh,
+                    ),
+                    palette,
                 )
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(32.))
-                .px(px(12.))
-                .py_0()
-                .text_size(px(12.)),
+                .flex_none(),
             );
         let mut body = column()
             .gap_2()
@@ -846,8 +850,10 @@ impl Desktop {
                             continue;
                         }
                         if !running {
-                            body =
-                                body.child(title(&format!("{group} · {} loaded", members.len())));
+                            body = body.child(panels::caps(
+                                &format!("{group} · {} loaded", members.len()),
+                                palette,
+                            ));
                         }
                         if members.is_empty() {
                             body = body.child(if group == "Active" {
@@ -857,26 +863,59 @@ impl Desktop {
                             });
                         }
                         for child in members {
-                            let label = format!(
-                                "{} · {}",
-                                view::safe_text(&child.title),
-                                view::safe_text(&child.status)
-                            );
-                            body = body
-                                .child(self.companion_button(
-                                    format!("companion-child-{}", child.session_id),
-                                    label,
-                                    None,
-                                    Action::Navigate(
-                                        owner.clone(),
-                                        SessionNavigation::ActivityChild(child.session_id.clone()),
-                                    ),
-                                ))
+                            let child_title = view::safe_text(&child.title);
+                            let child_status = view::safe_text(&child.status);
+                            let (ink, dot) = match child.status.as_str() {
+                                "starting" | "running" | "supervising" => {
+                                    (palette.current_ink, palette.accent_graphic)
+                                }
+                                "completed" => (palette.success_ink, palette.success_graphic),
+                                "failed" | "lost" => (palette.danger_ink, palette.danger_graphic),
+                                "waiting" | "cancelling" => {
+                                    (palette.warning_ink, palette.warning_graphic)
+                                }
+                                _ => (palette.secondary_ink, palette.tertiary_ink),
+                            };
+                            let row = column()
+                                .gap_1()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(rgb(palette.divider))
+                                .child(
+                                    shell::text_action(
+                                        self.companion_button(
+                                            format!("companion-child-{}", child.session_id),
+                                            child_title.clone(),
+                                            None,
+                                            Action::Navigate(
+                                                owner.clone(),
+                                                SessionNavigation::ActivityChild(
+                                                    child.session_id.clone(),
+                                                ),
+                                            ),
+                                        )
+                                        .aria_label(format!("{child_title} · {child_status}")),
+                                        palette,
+                                    )
+                                    .px_0(),
+                                )
+                                .child(shell::state_mark(child_status, ink, dot))
                                 .when_some(child.agent.as_ref(), |body, agent| {
-                                    body.child(view::safe_text(agent))
+                                    body.child(
+                                        shell::mono()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(palette.accent_graphic))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(format!("◆ {}", view::safe_text(agent))),
+                                    )
                                 })
                                 .when_some(child.model.as_ref(), |body, model| {
-                                    body.child(view::safe_text(model))
+                                    body.child(
+                                        shell::mono()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(palette.secondary_ink))
+                                            .child(view::safe_text(model)),
+                                    )
                                 })
                                 .when_some(child.progress.as_ref(), |body, progress| {
                                     body.child(view::safe_text(progress))
@@ -884,10 +923,11 @@ impl Desktop {
                                 .when_some(child.question.as_ref(), |body, question| {
                                     body.child(view::safe_text(question))
                                 });
+                            body = body.child(row);
                         }
                     }
                 }
-                body = body.child("Shells");
+                body = body.child(panels::caps("Shells", palette));
                 let shells = activity
                     .shells
                     .iter()
@@ -941,7 +981,7 @@ impl Desktop {
         }
         if !running && let Some(id) = &self.companion.shell {
             body = body
-                .child(title("Shell output"))
+                .child(panels::caps("Shell output", palette))
                 .child(self.companion_button(
                     "close-shell-output",
                     "Close shell output",
@@ -997,7 +1037,7 @@ impl Desktop {
             }
         }
         body = body
-            .child(title("Bridge activity"))
+            .child(panels::caps("Bridge activity", palette))
             .child(self.companion_button(
                 "refresh-bridges",
                 "Refresh bridges",
@@ -2007,8 +2047,7 @@ pub(super) fn layout(
                 .bottom_0()
                 .right_0()
                 .w(px(320.))
-                .max_w_full()
-                .shadow_lg(),
+                .max_w_full(),
         )
     }
 }
@@ -2031,13 +2070,13 @@ fn surface(
         .scene_probe("companion-tabs")
         .debug_selector(|| "companion-tabs".into())
         .flex()
-        .gap_5()
+        .gap_1()
         .items_end()
         .flex_none()
         .h(px(40.))
         .min_w_0()
-        .px(px(20.))
-        .text_size(px(14.))
+        .px(px(10.))
+        .text_size(px(12.))
         .border_b_1()
         .border_color(rgb(surface.palette.divider));
     let palette = surface.palette;
@@ -2626,7 +2665,7 @@ mod tests {
                             Surface {
                                 selected: Tab::Context,
                                 running: self.running,
-                                review_count: Some(0),
+                                review_count: Some(123),
                                 full: false,
                                 palette: presentation::shell_palette("system", false),
                             },
@@ -2698,6 +2737,11 @@ mod tests {
                 assert_eq!(bounds.top(), close.top());
                 assert_eq!(bounds.bottom(), close.bottom());
                 assert!(bounds.right() <= close.left());
+                let min_width = if tab == Tab::Review { 54. } else { 36. };
+                assert!(
+                    bounds.size.width >= px(min_width),
+                    "{selector} has room for its label"
+                );
             }
             for _ in &expected {
                 cx.update(|window, cx| window.focus_next(cx));

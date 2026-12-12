@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { QueryClient, QueryObserver } from "@tanstack/solid-query"
 import { renderToString } from "solid-js/web"
-import { ProjectPanel, projectDirectoryTarget, type ProjectsData } from "./projects"
+import { ProjectPanel, ProjectsPage, projectDirectoryTarget, type ProjectsData } from "./projects"
 import type { ProjectDetail } from "../coordination"
 
 const project: ProjectDetail = {
@@ -12,18 +12,19 @@ const project: ProjectDetail = {
     pending: [{ kind: "permission", requestID: "req_sample", summary: "Approve workspace access" }] }],
 }
 
-test("Project rows keep waiting requests and navigation visible while details mount on demand", () => {
+function projectData(): ProjectsData {
   const query = new QueryObserver<NonNullable<ReturnType<ProjectsData["query"]>["data"]>>(new QueryClient(), {
     queryKey: ["project-panel"], enabled: false,
+    initialData: { groups: [], central: undefined },
     queryFn: async () => { throw new Error("Initial Project rows do not start queries") },
   })
-  const data: ProjectsData = {
+  return {
     now: () => 1, notice: () => undefined, pending: () => false,
     freshness: () => ({ stale: false, text: "Updated just now", cause: undefined, lastGood: "Updated just now" }),
     get remote(): never { throw new Error("Initial Project rows do not read the connection") },
     query: () => query.getCurrentResult(),
     connected: () => true,
-    ready: () => undefined,
+    ready: () => query.getCurrentResult().data,
     groups: () => [],
     creating: () => false,
     setCreating: () => { throw new Error("Unexpected creation change") },
@@ -39,7 +40,10 @@ test("Project rows keep waiting requests and navigation visible while details mo
     membership: () => undefined,
     open: () => { throw new Error("Unexpected navigation") },
   }
-  const html = renderToString(() => <ProjectPanel data={data} project={project} />)
+}
+
+test("Project rows keep waiting requests and navigation visible while details mount on demand", () => {
+  const html = renderToString(() => <ProjectPanel data={projectData()} project={project} />)
   expect(html).toContain("Approve workspace access")
   expect(html).toContain('aria-label="Open session Member"')
   expect(html).toContain('aria-label="Details for Member"')
@@ -50,6 +54,12 @@ test("Project rows keep waiting requests and navigation visible while details mo
   expect(html).toContain('aria-label="Project sessions" aria-expanded="true"')
   expect(html).toContain('aria-label="Project settings" aria-expanded="false"')
   expect(html).not.toContain("Save name")
+})
+
+test("Atelier gap: an empty Projects page has one New project action", () => {
+  const html = renderToString(() => <ProjectsPage data={projectData()} />)
+  expect(html).toContain("No projects")
+  expect(html.match(/New project<\/button>/g)).toHaveLength(1)
 })
 
 test("closed Project context gives its entire column back to chat and wraps row identity", async () => {
@@ -74,4 +84,29 @@ test("Windows, UNC and backslash home paths reach the target exactly as typed, t
     expect(projectDirectoryTarget(`\t  ${typed}  \n`, "")).toEqual({ target: { directory: typed } })
   }
   expect(projectDirectoryTarget("C:\\Work\\ Repo ", "")).toEqual({ target: { directory: "C:\\Work\\ Repo" } })
+})
+
+test("Ledger: Project rows sit open on the desk, Master first, with one secondary open action", async () => {
+  const read = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
+  const [css, pages, tsx] = await Promise.all([read("projects.css"), read("management-pages.css"), read("projects.tsx")])
+  const card = css.match(/\n\.project-card \{([^}]*)\}/)?.[1] ?? ""
+  expect(card).toContain("background:transparent")
+  expect(card).toContain("border-block-start:var(--yc-border-width) solid var(--yc-line-divider)")
+  expect(card).not.toMatch(/box-shadow|border-radius:var\(--yc-radius-(?:sheet|card)\)/)
+  expect(pages).not.toMatch(/\.project-card[^{]*\{[^}]*(?:background|box-shadow|border-radius)/)
+  expect(css).toMatch(/@media \(min-width:768px\) \{[^@]*\.project-card \{[^}]*grid-template-columns:minmax\(0,1fr\) minmax\(14rem,20rem\)/)
+  expect(css).toMatch(/\.project-card h2 \{[^}]*font-family:var\(--yc-font-serif\)/)
+  expect(tsx).toContain('<button class="button button--secondary project-open" aria-label={`Open project ${group().detail.name}`}')
+  expect(tsx).not.toContain('<button class="button button--primary" aria-label={`Open project')
+})
+
+test("Atelier gap: Project coordination uses open rows and serif hierarchy", async () => {
+  const css = await Bun.file(new URL("projects.css", import.meta.url)).text()
+  expect(css).toMatch(/\.project-heading h2[^{}]*\{[^}]*var\(--yc-font-serif\)/)
+  for (const selector of [".project-coordination__master", ".project-coordination__list li", ".project-coordination__request"]) {
+    const row = css.split("\n").find((line) => line.startsWith(`${selector} {`)) ?? ""
+    expect(row).not.toBe("")
+    expect(row).not.toMatch(/background|box-shadow|border-radius/)
+  }
+  expect(css).toMatch(/\.project-coordination__list li \+ li \{[^}]*var\(--yc-line-divider\)/)
 })

@@ -209,7 +209,7 @@ private enum HelperError: Error {
     case accessibilityDenied
     case screenRecordingDenied
     case backgroundUnavailable
-    case focusRestoreFailed
+    case foregroundChanged
     case quitPending
     case agentDisplayUnavailable
     case windowNotMovable
@@ -248,6 +248,8 @@ private enum HelperError: Error {
             return failure("screen_recording_denied", "Allow YCoding Computer Use in System Settings > Privacy & Security > Screen Recording, then retry")
         case .backgroundUnavailable:
             return failure("background_unavailable", "Target-only background input is unavailable; use an Accessibility element route")
+        case .foregroundChanged:
+            return failure("focus_restore_failed", "The target came to the foreground during input; inspect before any further mutation", outcome: "unknown")
         case .agentDisplayUnavailable:
             return failure("background_unavailable", "The private agent display is unavailable")
         case .windowNotMovable:
@@ -264,8 +266,6 @@ private enum HelperError: Error {
             return failure("background_unavailable", "The window did not appear on the agent display after it was moved; its original frame was restored")
         case .screenLocked:
             return failure("screen_locked", "The screen is locked; unlock it and inspect the target before retrying")
-        case .focusRestoreFailed:
-            return failure("focus_restore_failed", "Target-only synthetic focus could not be released after background input; inspect before any further mutation", outcome: "unknown")
         case .quitPending:
             return failure("quit_pending", "Application did not exit after a graceful quit request; resolve its prompt before relaunch", outcome: "not_started")
         }
@@ -878,7 +878,7 @@ private func unreachableWindowError(_ window: DesktopWindow) -> HelperError? {
     return nil
 }
 
-private func desktopWindow(_ target: DesktopTarget) throws -> DesktopWindow {
+private func desktopWindow(_ target: DesktopTarget, prepareTree: Bool = false) throws -> DesktopWindow {
     guard target.platform == "macos", target.application == "desktop", !target.bundleID.isEmpty,
           target.pid > 0, target.windowID > 0,
           let app = NSRunningApplication(processIdentifier: target.pid),
@@ -893,12 +893,12 @@ private func desktopWindow(_ target: DesktopTarget) throws -> DesktopWindow {
         throw HelperError.targetNotFound
     }
     // Requesting trust lets macOS list this app under Accessibility and show its own allow prompt.
-    guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
+    guard AXIsProcessTrusted() || AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
         throw HelperError.accessibilityDenied
     }
     let application = AXUIElementCreateApplication(target.pid)
     AXUIElementSetMessagingTimeout(application, 5)
-    enableElectronAccessibility(application)
+    if prepareTree, isChromiumClassApp(target) { enableElectronAccessibility(application) }
     let listed = (attribute(application, kAXWindowsAttribute) as? [AXUIElement] ?? []).filter { windowID($0) == target.windowID }
     let onscreen = (info[kCGWindowIsOnscreen as String] as? Bool) == true
     let matches = listed.isEmpty && !onscreen ? offSpaceWindows(target) : listed
@@ -917,8 +917,8 @@ private func enableElectronAccessibility(_ application: AXUIElement) {
     AXUIElementSetAttributeValue(application, name, kCFBooleanTrue)
 }
 
-private func desktopSnapshot(_ target: DesktopTarget) throws -> (DesktopWindow, String, [Element]) {
-    let window = try desktopWindow(target)
+private func desktopSnapshot(_ target: DesktopTarget, prepareTree: Bool = false) throws -> (DesktopWindow, String, [Element]) {
+    let window = try desktopWindow(target, prepareTree: prepareTree)
     if window.onScreen { OcclusionKeepAlive.keepVisible(window: CGWindowID(target.windowID), bounds: window.bounds) }
     var entries: [Element] = []
     var revisionParts = [target.bundleID, String(target.pid), String(target.windowID), NSStringFromRect(window.bounds), window.title]
@@ -983,8 +983,8 @@ private func windowFingerprint(_ target: DesktopTarget) async -> String? {
 
 private func captureWindow(_ target: DesktopTarget) async throws -> (String, Int, Int, Double) {
     guard #available(macOS 14, *) else { throw HelperError.nativeFailure }
-    guard CGRequestScreenCaptureAccess() else { throw HelperError.screenRecordingDenied }
     let targetWindow = try desktopWindow(target)
+    guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { throw HelperError.screenRecordingDenied }
     let windows: [SCWindow]
     do { windows = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false).windows }
     catch { throw HelperError.nativeFailure }
@@ -1118,7 +1118,8 @@ private enum BackgroundCursorSuppression {
     static let mainConnection: MainConnection? = BackgroundPost.library.flatMap { dlsym($0, "CGSMainConnectionID") }.map { unsafeBitCast($0, to: MainConnection.self) }
     static let setCursorUpdates: SetCursorUpdates? = BackgroundPost.library.flatMap { dlsym($0, "CGSSetCursorUpdatesFromBackground") }.map { unsafeBitCast($0, to: SetCursorUpdates.self) }
 
-    static func suppress<T>(_ body: () throws -> T) rethrows -> T {
+    static func suppress<T>(for target: DesktopTarget, _ body: () throws -> T) rethrows -> T {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid { return try body() }
         let connection = mainConnection?() ?? 0
         let applied = connection != 0 && setCursorUpdates != nil
         if applied { _ = setCursorUpdates?(connection, false) }
@@ -1139,172 +1140,14 @@ private enum BackgroundPost {
     static let setField: SetField? = library.flatMap { dlsym($0, "SLEventSetIntegerValueField") }.map { unsafeBitCast($0, to: SetField.self) }
     static let groupID = Int64(Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1) * 1_000_000_000)
 
-    static func send(_ event: CGEvent, target: DesktopTarget, windowLocation: CGPoint?) throws {
+    static func send(_ event: CGEvent, target: DesktopTarget, windowLocation: CGPoint) throws {
         guard let post, let setLocation, let setField else { throw HelperError.backgroundUnavailable }
         setField(event, 40, Int64(target.pid))
         for field: UInt32 in [51, 91, 92] { setField(event, field, Int64(target.windowID)) }
         setField(event, 58, groupID)
-        if let windowLocation { setLocation(event, windowLocation) }
+        setLocation(event, windowLocation)
         post(target.pid, event)
     }
-}
-
-private struct SyntheticAppFocusEnforcer {
-    static let eventUserDataTag: Int64 = 0x5943_4F44_494E_4701
-
-    let targetPID: pid_t
-    let targetWindow: UInt32
-    let shifted: Bool
-
-    static func begin(_ target: DesktopTarget, keyWindow: Bool, shifted: Bool? = nil) throws -> SyntheticAppFocusEnforcer {
-        let isShifted = shifted ?? (NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid)
-        let focus = SyntheticAppFocusEnforcer(targetPID: target.pid, targetWindow: target.windowID, shifted: isShifted)
-        if !focus.shifted { return focus }
-        guard focus.postActivation(focused: true) else { throw HelperError.backgroundUnavailable }
-        if keyWindow { Thread.sleep(forTimeInterval: 0.01) }
-        return focus
-    }
-
-    func end() -> Bool {
-        !shifted || postActivation(focused: false)
-    }
-
-    private func postActivation(focused: Bool) -> Bool {
-        guard let nsEvent = NSEvent.otherEvent(
-            with: .appKitDefined,
-            location: .zero,
-            modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: Int(targetWindow),
-            context: nil,
-            subtype: Int16(focused ? 1 : 2),
-            data1: 0,
-            data2: 0
-        ), let cgEvent = nsEvent.cgEvent else {
-            return false
-        }
-        cgEvent.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
-        cgEvent.setIntegerValueField(.eventSourceUserData, value: Self.eventUserDataTag)
-        cgEvent.postToPid(targetPID)
-        return true
-    }
-}
-
-private final class SystemFocusStealPreventer {
-    private let previousFrontmost: NSRunningApplication?
-    private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var runLoop: CFRunLoop?
-    private var thread: Thread?
-
-    init() {
-        self.previousFrontmost = NSWorkspace.shared.frontmostApplication
-    }
-
-    deinit {
-        stopTap()
-    }
-
-    func startTap(targetPID: pid_t) {
-        guard tap == nil, targetPID > 0, previousFrontmost?.processIdentifier != targetPID else { return }
-        let mask = CGEventMask(1 << 13)
-        let callback: CGEventTapCallBack = { _, type, event, _ in
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                return Unmanaged.passUnretained(event)
-            }
-            if type.rawValue == 13 && event.getIntegerValueField(.eventSourceUserData) != SyntheticAppFocusEnforcer.eventUserDataTag {
-                return nil
-            }
-            return Unmanaged.passUnretained(event)
-        }
-        guard let createdTap = CGEvent.tapCreateForPid(
-            pid: targetPID,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: callback,
-            userInfo: nil
-        ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, createdTap, 0) else {
-            return
-        }
-        self.tap = createdTap
-        self.runLoopSource = source
-        let ready = DispatchSemaphore(value: 0)
-        var capturedRunLoop: CFRunLoop?
-        let worker = Thread {
-            let current = CFRunLoopGetCurrent()
-            CFRunLoopAddSource(current, source, .commonModes)
-            CGEvent.tapEnable(tap: createdTap, enable: true)
-            capturedRunLoop = current
-            ready.signal()
-            CFRunLoopRun()
-            CFRunLoopRemoveSource(current, source, .commonModes)
-        }
-        worker.name = "ycoding.focus-steal-preventer"
-        self.thread = worker
-        worker.start()
-        _ = ready.wait(timeout: .now() + .milliseconds(200))
-        self.runLoop = capturedRunLoop
-    }
-
-    func stopTap() {
-        if let createdTap = tap {
-            CGEvent.tapEnable(tap: createdTap, enable: false)
-            CFMachPortInvalidate(createdTap)
-            self.tap = nil
-        }
-        if let activeRunLoop = runLoop {
-            CFRunLoopStop(activeRunLoop)
-            self.runLoop = nil
-        }
-        self.runLoopSource = nil
-        self.thread = nil
-    }
-
-    func restoreFocusIfStolen(by targetPID: pid_t) {
-        guard let previous = previousFrontmost,
-              previous.processIdentifier != targetPID,
-              !previous.isTerminated,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return }
-        _ = previous.activate(options: [])
-    }
-
-    @MainActor
-    func guardPostLaunch(pid: pid_t) async {
-        guard let previous = previousFrontmost,
-              previous.processIdentifier != pid,
-              !previous.isTerminated else { return }
-        startTap(targetPID: pid)
-        defer {
-            stopTap()
-            restoreFocusIfStolen(by: pid)
-        }
-        for _ in 0..<10 {
-            try? await Task.sleep(nanoseconds: 25_000_000)
-            restoreFocusIfStolen(by: pid)
-        }
-    }
-}
-
-private enum InputRoute { case pidOnly, sky }
-
-private func withSkyFocus(_ target: DesktopTarget, keyWindow: Bool, settle: TimeInterval = 0, _ body: () throws -> Void) throws {
-    let preventer = SystemFocusStealPreventer()
-    let shifted = NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid
-    if shifted { preventer.startTap(targetPID: target.pid) }
-    defer {
-        preventer.stopTap()
-        if shifted {
-            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
-            preventer.restoreFocusIfStolen(by: target.pid)
-        }
-    }
-    let focus = try SyntheticAppFocusEnforcer.begin(target, keyWindow: keyWindow, shifted: shifted)
-    var actionError: Error?
-    do { try body() } catch { actionError = error }
-    if focus.shifted, settle > 0 { Thread.sleep(forTimeInterval: settle) }
-    guard focus.end() else { throw HelperError.focusRestoreFailed }
-    if let actionError { throw actionError }
 }
 
 private func windowPoint(_ x: Int, _ y: Int, bounds: CGRect) throws -> CGPoint {
@@ -1315,50 +1158,34 @@ private func windowPoint(_ x: Int, _ y: Int, bounds: CGRect) throws -> CGPoint {
 }
 
 private func windowLocalPoint(_ screenPoint: CGPoint, in bounds: CGRect) -> CGPoint {
-    CGPoint(x: screenPoint.x - bounds.minX, y: bounds.height - (screenPoint.y - bounds.minY))
+    CGPoint(x: screenPoint.x - bounds.minX, y: screenPoint.y - bounds.minY)
 }
 
 private func pointerEvent(_ type: CGEventType, _ button: CGMouseButton, _ point: CGPoint, windowLocation: CGPoint,
-                          _ target: DesktopTarget, click: Int = 1, phase: Int64? = nil, dualPost: Bool = false, flags: CGEventFlags = []) throws {
-    guard let post = BackgroundPost.post, let setLocation = BackgroundPost.setLocation, let setField = BackgroundPost.setField,
-          let source = CGEventSource(stateID: .hidSystemState),
+                          _ target: DesktopTarget, click: Int = 1, flags: CGEventFlags = []) throws {
+    guard let source = CGEventSource(stateID: .hidSystemState),
           let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
         throw HelperError.backgroundUnavailable
     }
-    let window = Int64(target.windowID)
-    let fields: [(UInt32, Int64)] = [(0, phase ?? (type == .mouseMoved ? 2 : 3)), (1, Int64(click)), (3, Int64(button.rawValue)),
-                                     (7, 3), (40, Int64(target.pid)), (51, window), (58, BackgroundPost.groupID),
-                                     (91, window), (92, window)]
-    for (field, value) in fields { setField(event, field, value) }
+    event.setIntegerValueField(.mouseEventNumber, value: type == .mouseMoved ? 2 : 3)
+    event.setIntegerValueField(.mouseEventClickState, value: Int64(click))
+    event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
+    event.setIntegerValueField(.mouseEventSubtype, value: 3)
     event.flags = flags
-    setLocation(event, windowLocation)
-    post(target.pid, event)
-    if dualPost { event.postToPid(target.pid) }
+    try BackgroundPost.send(event, target: target, windowLocation: windowLocation)
 }
 
-private func primeUserActivation(_ target: DesktopTarget, dualPost: Bool = false) throws {
-    let offscreen = CGPoint(x: -1, y: -1)
-    try pointerEvent(.leftMouseDown, .left, offscreen, windowLocation: .zero, target, click: 1, phase: 1, dualPost: dualPost)
-    Thread.sleep(forTimeInterval: 0.001)
-    try pointerEvent(.leftMouseUp, .left, offscreen, windowLocation: .zero, target, click: 1, phase: 2, dualPost: dualPost)
-    Thread.sleep(forTimeInterval: 0.1)
-}
-
-private func routePointer(_ target: DesktopTarget, _ route: InputRoute, settle: TimeInterval = 0.1, _ body: () throws -> Void) throws {
-    if route == .pidOnly {
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid {
-            try BackgroundCursorSuppression.suppress(body)
-        } else {
-            try body()
-        }
-    } else {
-        try withSkyFocus(target, keyWindow: true, settle: settle) {
-            try BackgroundCursorSuppression.suppress(body)
-        }
+private func requireKeyboardTarget(_ target: DesktopTarget) throws {
+    let application = AXUIElementCreateApplication(target.pid)
+    AXUIElementSetMessagingTimeout(application, 5)
+    guard let focused = attribute(application, kAXFocusedWindowAttribute),
+          CFGetTypeID(focused) == AXUIElementGetTypeID(),
+          windowID(unsafeBitCast(focused, to: AXUIElement.self)) == target.windowID else {
+        throw HelperError.backgroundUnavailable
     }
 }
 
-private func coordinateClick(_ request: Request, _ target: DesktopTarget, _ window: DesktopWindow, route: InputRoute) throws {
+private func coordinateClick(_ request: Request, _ target: DesktopTarget, _ window: DesktopWindow) throws {
     guard let x = request.x, let y = request.y,
           request.button == nil || request.button == "left" || request.button == "right",
           request.count == nil || request.count == 1 || request.count == 2,
@@ -1367,45 +1194,41 @@ private func coordinateClick(_ request: Request, _ target: DesktopTarget, _ wind
     let hold: (down: CGEvent, up: CGEvent)?
     if let key = request.key, !key.isEmpty {
         guard let source = CGEventSource(stateID: .combinedSessionState) else { throw HelperError.backgroundUnavailable }
+        try requireKeyboardTarget(target)
         hold = try makeKeyEvents(key, request.modifiers, source)
     } else {
         hold = nil
     }
     let point = try windowPoint(x, y, bounds: window.bounds)
     let localPoint = windowLocalPoint(point, in: window.bounds)
-    guard BackgroundPost.post != nil, BackgroundPost.setLocation != nil, BackgroundPost.setField != nil else { throw HelperError.backgroundUnavailable }
     let right = request.button == "right"
     let button: CGMouseButton = right ? .right : .left
-    let dual = route == .sky && !right && isChromiumClassApp(target)
-    try routePointer(target, route) {
-        try pointerEvent(.mouseMoved, button, point, windowLocation: localPoint, target, click: 0, phase: 2, dualPost: dual, flags: flags)
+    try BackgroundCursorSuppression.suppress(for: target) {
+        try pointerEvent(.mouseMoved, button, point, windowLocation: localPoint, target, click: 0, flags: flags)
         Thread.sleep(forTimeInterval: 0.015)
         do {
-            if !right { try primeUserActivation(target, dualPost: dual) }
             hold?.down.postToPid(target.pid)
             defer { hold?.up.postToPid(target.pid) }
             let clicks = request.count ?? 1
             for count in 1...clicks {
-                try pointerEvent(right ? .rightMouseDown : .leftMouseDown, button, point, windowLocation: localPoint, target, click: count, dualPost: dual, flags: flags)
+                try pointerEvent(right ? .rightMouseDown : .leftMouseDown, button, point, windowLocation: localPoint, target, click: count, flags: flags)
                 Thread.sleep(forTimeInterval: max(right ? 0.028 : 0.001, TimeInterval(request.durationMs ?? 0) / 1000))
-                try pointerEvent(right ? .rightMouseUp : .leftMouseUp, button, point, windowLocation: localPoint, target, click: count, dualPost: dual, flags: flags)
+                try pointerEvent(right ? .rightMouseUp : .leftMouseUp, button, point, windowLocation: localPoint, target, click: count, flags: flags)
                 if count < clicks { Thread.sleep(forTimeInterval: 0.08) }
             }
         } catch { throw HelperError.unknownOutcome }
     }
 }
 
-private func coordinateDrag(_ request: Request, _ target: DesktopTarget, _ window: DesktopWindow, route: InputRoute) throws {
+private func coordinateDrag(_ request: Request, _ target: DesktopTarget, _ window: DesktopWindow) throws {
     guard let fromX = request.fromX, let fromY = request.fromY, let toX = request.toX, let toY = request.toY else { throw HelperError.invalidRequest }
     let start = try windowPoint(fromX, fromY, bounds: window.bounds)
     let end = try windowPoint(toX, toY, bounds: window.bounds)
     let startLocal = windowLocalPoint(start, in: window.bounds)
     let endLocal = windowLocalPoint(end, in: window.bounds)
-    guard BackgroundPost.post != nil, BackgroundPost.setLocation != nil, BackgroundPost.setField != nil else { throw HelperError.backgroundUnavailable }
-    try routePointer(target, route) {
-        try pointerEvent(.mouseMoved, .left, start, windowLocation: startLocal, target, click: 0, phase: 2)
+    try BackgroundCursorSuppression.suppress(for: target) {
+        try pointerEvent(.mouseMoved, .left, start, windowLocation: startLocal, target, click: 0)
         Thread.sleep(forTimeInterval: 0.015)
-        do { try primeUserActivation(target) } catch { throw HelperError.unknownOutcome }
         try pointerEvent(.leftMouseDown, .left, start, windowLocation: startLocal, target)
         do {
             for step in 1...5 {
@@ -1419,17 +1242,16 @@ private func coordinateDrag(_ request: Request, _ target: DesktopTarget, _ windo
     }
 }
 
-private func coordinateScroll(_ request: Request, _ target: DesktopTarget, _ window: DesktopWindow, route: InputRoute) throws {
+private func coordinateScroll(_ request: Request, _ target: DesktopTarget, _ window: DesktopWindow) throws {
     guard let x = request.x, let y = request.y, let deltaX = request.deltaX, let deltaY = request.deltaY,
           let vertical = Int32(exactly: deltaY), let horizontal = Int32(exactly: deltaX) else { throw HelperError.invalidRequest }
     let point = try windowPoint(x, y, bounds: window.bounds)
     let localPoint = windowLocalPoint(point, in: window.bounds)
-    guard BackgroundPost.post != nil, BackgroundPost.setLocation != nil, BackgroundPost.setField != nil,
-          let source = CGEventSource(stateID: .combinedSessionState),
+    guard let source = CGEventSource(stateID: .combinedSessionState),
           let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                               wheel1: vertical, wheel2: horizontal, wheel3: 0) else { throw HelperError.backgroundUnavailable }
     event.location = point
-    try routePointer(target, route, settle: 0) { try BackgroundPost.send(event, target: target, windowLocation: localPoint) }
+    try BackgroundCursorSuppression.suppress(for: target) { try BackgroundPost.send(event, target: target, windowLocation: localPoint) }
 }
 
 // AXMenuItemCmdModifiers bits: 1 shift, 2 option, 4 control; command chords only fire through
@@ -1512,16 +1334,14 @@ private func postKey(_ key: String, _ modifiers: [String]?, _ durationMs: Int?, 
         if key.isEmpty { throw HelperError.invalidRequest }
         throw HelperError.backgroundUnavailable
     }
-    try withSkyFocus(target, keyWindow: true, settle: 0.01) {
-        if let item = menuItemForCommandChord(modifiers ?? [], key: key, target: target) {
-            guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { throw HelperError.unknownOutcome }
-            Thread.sleep(forTimeInterval: 0.1)
-            return
-        }
-        events.down.postToPid(target.pid)
-        if let durationMs, durationMs > 0 { Thread.sleep(forTimeInterval: TimeInterval(durationMs) / 1000) }
-        events.up.postToPid(target.pid)
+    if let item = menuItemForCommandChord(modifiers ?? [], key: key, target: target) {
+        guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { throw HelperError.unknownOutcome }
+        Thread.sleep(forTimeInterval: 0.1)
+        return
     }
+    events.down.postToPid(target.pid)
+    if let durationMs, durationMs > 0 { Thread.sleep(forTimeInterval: TimeInterval(durationMs) / 1000) }
+    events.up.postToPid(target.pid)
 }
 
 private func plainTextFromHTML(_ html: String) -> String {
@@ -1535,6 +1355,7 @@ private func paste(_ request: Request, _ target: DesktopTarget) throws {
     guard let text = request.text, text.utf8.count <= 16384 else { throw HelperError.invalidRequest }
     let format = request.format ?? "text"
     guard ["text", "md", "html"].contains(format) else { throw HelperError.invalidRequest }
+    try requireKeyboardTarget(target)
     let pasteboard = NSPasteboard.general
     let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pasteboard.pasteboardItems ?? []).map { item in
         item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
@@ -1574,31 +1395,31 @@ private func paste(_ request: Request, _ target: DesktopTarget) throws {
 }
 
 private func keyboard(_ request: Request, _ target: DesktopTarget) throws {
+    try requireKeyboardTarget(target)
     guard let source = CGEventSource(stateID: .combinedSessionState) else { throw HelperError.backgroundUnavailable }
     if request.action == "desktop.type" {
         guard let text = request.text, text.utf8.count <= 4096 else { throw HelperError.invalidRequest }
-        try withSkyFocus(target, keyWindow: true, settle: 0.01) {
-            var dispatched = false
-            // One key event per extended grapheme cluster: many apps read only the first character
-            // of a multi-character event, and splitting UTF-16 code units corrupts surrogate pairs.
-            for character in text {
-                let chunk = Array(String(character).utf16)
-                guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
-                    throw dispatched ? HelperError.unknownOutcome : HelperError.backgroundUnavailable
-                }
-                down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                down.postToPid(target.pid)
-                dispatched = true
-                up.postToPid(target.pid)
+        var dispatched = false
+        // One key event per extended grapheme cluster: many apps read only the first character
+        // of a multi-character event, and splitting UTF-16 code units corrupts surrogate pairs.
+        for character in text {
+            let chunk = Array(String(character).utf16)
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                throw dispatched ? HelperError.unknownOutcome : HelperError.backgroundUnavailable
             }
+            down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+            up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+            down.postToPid(target.pid)
+            dispatched = true
+            up.postToPid(target.pid)
         }
         return
     }
     guard let key = request.key else { throw HelperError.invalidRequest }
     try postKey(key, request.modifiers, request.durationMs, target)
 }
+
 private func queryElements(_ request: Request, target: DesktopTarget) throws -> Response {
     guard let expected = request.expectedRevision else { throw HelperError.invalidRequest }
     let text = request.text?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1703,7 +1524,6 @@ private func handle(_ request: Request) async throws -> Response {
                !running.isTerminated, !((try? gracefulQuit(bundleID: bundleID, pid: running.processIdentifier)) ?? false) {
                 throw HelperError.quitPending
             }
-            let preventer = SystemFocusStealPreventer()
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = false
             configuration.addsToRecentItems = false
@@ -1711,7 +1531,6 @@ private func handle(_ request: Request) async throws -> Response {
             do {
                 let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
                 guard launched.bundleIdentifier == bundleID else { throw HelperError.unknownOutcome }
-                await preventer.guardPostLaunch(pid: launched.processIdentifier)
                 return success(request.action, "", pid: launched.processIdentifier, windows: windowInfos()[launched.processIdentifier] ?? [])
             } catch { throw HelperError.unknownOutcome }
         }
@@ -1719,13 +1538,11 @@ private func handle(_ request: Request) async throws -> Response {
         if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first { app = running }
         else {
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { throw HelperError.targetNotFound }
-            let preventer = SystemFocusStealPreventer()
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = false
             configuration.addsToRecentItems = false
             do { app = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration) }
             catch { throw HelperError.unknownOutcome }
-            await preventer.guardPostLaunch(pid: app.processIdentifier)
         }
         guard app.bundleIdentifier == bundleID else { throw HelperError.unknownOutcome }
         return success(request.action, "", pid: app.processIdentifier, windows: windowInfos()[app.processIdentifier] ?? [])
@@ -1741,14 +1558,13 @@ private func handle(_ request: Request) async throws -> Response {
             throw error
         }
     case ("desktop.inspect", .desktop(let target)):
-        let (window, revision, elements) = try desktopSnapshot(target)
+        let (window, revision, elements) = try desktopSnapshot(target, prepareTree: true)
         return success(request.action, revision, elements: elements, accessible: window.element != nil)
     case ("desktop.capture", .desktop(let target)):
-        let initial = try desktopSnapshot(target)
         let (image, width, height, scale) = try await captureWindow(target)
         return success(request.action, try desktopSnapshot(target).1, image: image, width: width, height: height, scale: scale)
     case ("desktop.observe", .desktop(let target)):
-        var snapshot = try desktopSnapshot(target)
+        var snapshot = try desktopSnapshot(target, prepareTree: true)
         var captured = try await captureWindow(target)
         let settled = try desktopSnapshot(target)
         if settled.1 != snapshot.1 {
@@ -1769,8 +1585,9 @@ private func handle(_ request: Request) async throws -> Response {
          ("desktop.perform_action", .desktop(let target)),
          ("desktop.key", .desktop(let target)):
         guard let expected = request.expectedRevision else { throw HelperError.invalidRequest }
-        let (window, revision, elements) = try desktopSnapshot(target)
+        let (window, revision, _) = try desktopSnapshot(target)
         guard revision == expected else { throw HelperError.staleRevision }
+        let wasFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
         let imageBefore = await windowFingerprint(target)
         let isCoordinate = request.element == nil && ["desktop.click", "desktop.drag", "desktop.scroll"].contains(request.action)
         if isCoordinate, window.placement == "other_space", !window.onScreen, isChromiumClassApp(target) {
@@ -1780,6 +1597,9 @@ private func handle(_ request: Request) async throws -> Response {
             let settled: String
             do { settled = try settledRevision { try desktopSnapshot(target).1 } }
             catch { throw HelperError.unknownOutcome }
+            if !wasFrontmost, NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
+                throw HelperError.foregroundChanged
+            }
             if window.element != nil && settled != revision { return (settled, "changed") }
             // The bounded AX snapshot can miss changes (for example deep web content), so an unchanged tree is
             // confirmed against a small window image before reporting no effect.
@@ -1788,14 +1608,6 @@ private func handle(_ request: Request) async throws -> Response {
                 ? (window.element == nil ? "unverified" : "unchanged")
                 : imageBefore == imageAfter ? "unchanged" : "changed"
             return (settled, effect)
-        }
-        func dispatchCoordinate(_ route: InputRoute) throws {
-            switch request.action {
-            case "desktop.click": try coordinateClick(request, target, window, route: route)
-            case "desktop.drag": try coordinateDrag(request, target, window, route: route)
-            case "desktop.scroll": try coordinateScroll(request, target, window, route: route)
-            default: throw HelperError.invalidRequest
-            }
         }
         if let path = request.element, request.action != "desktop.drag" {
             guard let root = window.element else { throw unreachableWindowError(window) ?? HelperError.targetNotFound }
@@ -1837,21 +1649,9 @@ private func handle(_ request: Request) async throws -> Response {
             return success(request.action, measured.settled, effect: measured.effect)
         }
         switch request.action {
-        case "desktop.click", "desktop.drag", "desktop.scroll":
-            // A frontmost target already holds key focus, so pid-posted input needs no focus handling.
-            // A background target goes straight to the target-only sky route: an effect-based retry
-            // cannot distinguish real delivery from the AX focus churn of a swallowed first click.
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
-                try dispatchCoordinate(.pidOnly)
-            } else {
-                do { try dispatchCoordinate(.sky) }
-                catch let error as HelperError {
-                    // SkyFocus.begin fails before any event is posted; only then is a pid-only attempt safe.
-                    if case .backgroundUnavailable = error { try dispatchCoordinate(.pidOnly) } else { throw error }
-                }
-            }
-            let measured = try await measureEffect()
-            return success(request.action, measured.settled, effect: measured.effect)
+        case "desktop.click": try coordinateClick(request, target, window)
+        case "desktop.drag": try coordinateDrag(request, target, window)
+        case "desktop.scroll": try coordinateScroll(request, target, window)
         case "desktop.type", "desktop.key":
             try keyboard(request, target)
         case "desktop.paste":

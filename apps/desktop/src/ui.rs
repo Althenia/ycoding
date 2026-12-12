@@ -396,7 +396,38 @@ pub struct DesktopUpdates {
     pub(crate) installed: Option<std::path::PathBuf>,
 }
 
+/// What the status footer says about a Desktop release, from the last check and install.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UpdateNotice {
+    Available(String),
+    Installing,
+    Ready,
+}
+
+impl UpdateNotice {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Available(version) => format!("Update {version}"),
+            Self::Installing => "Installing update…".into(),
+            Self::Ready => "Restart to update".into(),
+        }
+    }
+}
+
 impl DesktopUpdates {
+    pub fn notice(&self) -> Option<UpdateNotice> {
+        if self.installed.is_some() {
+            return Some(UpdateNotice::Ready);
+        }
+        if self.installing {
+            return Some(UpdateNotice::Installing);
+        }
+        self.latest
+            .as_ref()
+            .filter(|release| release.available)
+            .map(|release| UpdateNotice::Available(release.version.clone()))
+    }
+
     pub(crate) fn finish_install(&mut self, result: Result<std::path::PathBuf, String>) {
         self.installing = false;
         match result {
@@ -532,6 +563,42 @@ mod desktop_update_tests {
         assert!(!updates.checking);
         assert!(updates.error.is_none());
         assert_eq!(updates.latest, Some(next));
+    }
+
+    #[test]
+    fn the_update_notice_follows_reported_release_state_and_never_installs() {
+        let release = DesktopUpdate {
+            version: "8.0.0".into(),
+            available: true,
+            release_url: "https://example.test/release".into(),
+            notes: String::new(),
+            desktop_artifacts_listed: true,
+        };
+        let mut updates = DesktopUpdates::default();
+        assert_eq!(updates.notice(), None, "nothing is reported before a check");
+        updates.start();
+        updates.finish(Ok(DesktopUpdate {
+            available: false,
+            ..release.clone()
+        }));
+        assert_eq!(updates.notice(), None, "the running release is current");
+        updates.start();
+        updates.finish(Ok(release.clone()));
+        assert_eq!(
+            updates.notice(),
+            Some(UpdateNotice::Available("8.0.0".into()))
+        );
+        assert!(!updates.installing && updates.installed.is_none());
+        updates.installing = true;
+        assert_eq!(updates.notice(), Some(UpdateNotice::Installing));
+        updates.finish_install(Ok("/Applications/YCoding Desktop.app".into()));
+        assert_eq!(updates.notice(), Some(UpdateNotice::Ready));
+        assert_eq!(
+            UpdateNotice::Available("8.0.0".into()).label(),
+            "Update 8.0.0"
+        );
+        assert_eq!(UpdateNotice::Installing.label(), "Installing update…");
+        assert_eq!(UpdateNotice::Ready.label(), "Restart to update");
     }
 }
 
@@ -901,6 +968,7 @@ pub struct Chat {
     pub tool_session: Option<crate::session_tools::Session>,
     pub revert: Read<AtRevision<Option<String>>>,
     pub transcript: Read<AtRevision<Vec<Message>>>,
+    pub transcript_refresh_error: Option<String>,
     pub(crate) transcript_pages: Option<TranscriptPages>,
     pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
     pub context_transcript: Read<AtRevision<crate::companion::ContextTranscript>>,
@@ -1118,6 +1186,27 @@ pub(crate) struct TranscriptPages {
     pub loading: bool,
     pub error: Option<String>,
     pub prepend: u64,
+}
+
+pub(crate) fn find_transcript_page(state: &State, query: &str) -> Option<Intent> {
+    if state.page != Page::Chat || query.trim().is_empty() {
+        return None;
+    }
+    let history = state.chat.transcript_pages.as_ref()?;
+    if state.connection.revision() != Some(history.revision)
+        || state.connection.generation != history.generation
+        || state.chat.selected_session.as_deref() != Some(history.page.session.as_str())
+        || !matches!(&state.chat.transcript, Read::Ready(rendered) if rendered.revision == history.revision)
+        || history.loading
+        || history.error.is_some()
+    {
+        return None;
+    }
+    Some(Intent::MoreTranscript {
+        revision: history.revision,
+        session_id: history.page.session.clone(),
+        cursor: history.page.before.clone()?,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

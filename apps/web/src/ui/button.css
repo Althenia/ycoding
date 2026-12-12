@@ -11,7 +11,7 @@
   background: var(--button-bg);
   color: var(--button-fg);
   border: var(--yc-border-width) solid var(--button-border);
-  border-radius: var(--yc-radius-card);
+  border-radius: var(--yc-radius-control);
   font-size: var(--yc-size-sm);
   font-weight: var(--yc-weight-semibold);
   line-height: 1;

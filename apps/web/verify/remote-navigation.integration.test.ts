@@ -105,7 +105,7 @@ describe("remote navigation", () => {
           const report = await page.evaluate(`(() => {
             const visible = (element) => element instanceof HTMLElement && getComputedStyle(element).display !== "none" && element.getBoundingClientRect().width > 0
             return {
-              bar: (() => { const bar = document.querySelector('.top-bar'); return bar !== null && bar.querySelector('[aria-label="Open Team"]') !== null && bar.querySelector('.top-bar__switcher .top-bar__title') !== null && bar.querySelector('.presentation-switch') === null && document.querySelector('.workspace__rail') === null })(),
+              bar: (() => { const bar = document.querySelector('.top-bar'); return bar !== null && bar.querySelector('[aria-label="Open Team"]') === null && document.querySelector('.composer__footer-tail [aria-label="Open Team"]') !== null && bar.querySelector('.top-bar__switcher .top-bar__title') !== null && bar.querySelector('.presentation-switch') === null && document.querySelector('.workspace__rail') === null })(),
               navDot: visible(document.querySelector('.top-bar__switcher .attention-dot')),
               bottomDot: visible(document.querySelector('.overlay--sessions-sheet a[href="/remote/sessions"] .destinations__badge')),
               rowDot: document.querySelector('.overlay--sessions-sheet .session-row--active .session-row__signal[data-signal="waiting"]') !== null,

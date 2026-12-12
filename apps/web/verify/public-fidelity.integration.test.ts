@@ -314,10 +314,10 @@ describe("public routes and design-system behavior", () => {
       })`, decodeArray(decodeString))
     }
     expect(await radii("/", [".button--primary", ".feature", ".code-block"])).toEqual(["6px", "8px", "6px"])
-    expect(await radii("/docs", [".docs-search-trigger", ".doc-section", ".card"])).toEqual(["999px", "0px", "6px"])
-    expect(await radii("/docs/quickstart", [".docs-bar__nav-toggle"])).toEqual(["999px"])
+    expect(await radii("/docs", [".docs-search-trigger", ".doc-section", ".card"])).toEqual(["6px", "0px", "6px"])
+    expect(await radii("/docs/quickstart", [".docs-bar__nav-toggle"])).toEqual(["6px"])
     expect(await radii("/docs/quickstart", [".code-block", ".callout"])).toEqual(["8px", "8px"])
-    expect(await radii("/changelog", [".release", ".filters__option"])).toEqual(["0px", "8px"])
+    expect(await radii("/changelog", [".release", ".filters__option"])).toEqual(["0px", "6px"])
     await page.setViewport(390, 844)
     for (const path of ["/", "/docs", "/docs/quickstart", "/changelog"]) {
       await page.navigate(url(path))

@@ -22,6 +22,50 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.17.3",
+    date: "2026-12-12",
+    title: "Faster Session loading and smoother view changes",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      { tag: "Changed", text: "Desktop shows the conversation as soon as it loads, without waiting for pending messages or file changes. The composer keeps a thin, softly lit edge while work runs." },
+      { tag: "Changed", text: "On the web, Board connections move with their cards and Timeline tracks move with their rows. Focus fades in without replaying each message, and brief waits no longer flash a loading animation." },
+      { tag: "Fixed", text: "If a Desktop refresh fails, the last confirmed conversation stays visible. Retry reloads the selected Session without sending your draft. Late replies no longer replace a different Session after you switch." },
+      { tag: "Fixed", text: "Pending messages keep Remove and Steer side by side, even for long prompts. A missing Zed installation or a non-editor pane no longer triggers an IDE warning." },
+      { tag: "Fixed", text: "A busy Session no longer uses up the capacity other Sessions need to read updates or send commands." },
+      { tag: "Fixed", text: "On macOS, background computer actions no longer take focus away from the app you are using." },
+    ],
+  },
+  {
+    version: "0.17.2",
+    date: "2026-12-12",
+    title: "Expandable drafts, full-width prompts and clearer agent activity",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "Write multiline prompts directly in the terminal Board and Timeline. Press `i` or click the composer. It grows as you type, then scrolls with the cursor. Press `Esc` to return to navigation without losing your draft." },
+      { tag: "Added", text: "See which agents are working on the Board. Active agents and their connections animate while work runs and stay still when motion is off." },
+      { tag: "Changed", text: "Read prompts across the available width in terminal and web Focus. In the terminal, the compact header uses the YCoding logo when Kitty graphics are available." },
+      { tag: "Changed", text: "On the web, inspect Activity, Running, Changes and Context in the redesigned Session companion. The Session switcher opens from above, and the model picker groups profile, speed and reasoning controls together." },
+      { tag: "Fixed", text: "Keep terminal autocomplete aligned with the composer and prevent the web composer accent from covering attachments and upload progress." },
+      { tag: "Fixed", text: "Recover a saved local Desktop connection at launch when its address stops working, without overwriting the saved address." },
+    ],
+  },
+  {
+    version: "0.17.1",
+    date: "2026-12-12",
+    title: "In-app updates, continuous Boards and easier reading on narrow screens",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "Check for updates from the terminal footer or with `/update`. Review the version before installing it and reopen YCoding when your current work is finished." },
+      { tag: "Added", text: "Open Desktop update notices from the footer. Settings lets you disconnect the backend, install the checked version and restart when ready." },
+      { tag: "Added", text: "Choose Update or Later in a browser or installed web app. An update waits for unsent drafts, attachments and pending answers instead of reloading over them." },
+      { tag: "Changed", text: "Follow successive prompts on a continuous Board in Desktop and on the web. In terminal Focus, tables have the full width of the transcript without a floating prompt map." },
+      { tag: "Changed", text: "Reuse unchanged transcript sections on reconnect and search older Session history without loading it all when you open a Session." },
+      { tag: "Changed", text: "Compare usage trends and project capacity in the redesigned Usage and Projects views." },
+      { tag: "Fixed", text: "Keep the Theme and Color scheme controls within reach on narrow phones, including 320 px screens." },
+      { tag: "Fixed", text: "Use the matching Desktop download when the CLI and Desktop releases share a version and only the Desktop release contains the app." },
+    ],
+  },
+  {
     version: "0.17.0",
     date: "2026-12-12",
     title: "Atelier redesign for the TUI, web and desktop, with a processing glow and status footer",

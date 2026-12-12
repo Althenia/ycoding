@@ -315,7 +315,7 @@ impl Invocation {
             .await
     }
 
-    pub(crate) fn usage_location(
+    pub(crate) async fn usage_location(
         &self,
         requested: Option<&v5::LocationQueryLocation>,
         refresh: bool,
@@ -339,11 +339,11 @@ impl Invocation {
         match &self.scope.target {
             Some(v5::scope::Target::Session(id)) => {
                 let id = self.session(&convert::text(id))?;
-                crate::remote_derived::target::prepare_session_usage(core, &id, refresh)
+                crate::remote_derived::target::prepare_session_usage(core, &id, refresh).await
             }
             Some(v5::scope::Target::Form(owner)) => {
                 let id = self.form_session(&convert::text(owner))?;
-                crate::remote_derived::target::prepare_session_usage(core, &id, refresh)
+                crate::remote_derived::target::prepare_session_usage(core, &id, refresh).await
             }
             Some(v5::scope::Target::Workspace(id)) => {
                 crate::remote_derived::target::prepare_workspace_usage(
@@ -1279,7 +1279,7 @@ async fn session_exists(
         .map_err(|_| Failure::Invalid("invalid Session ID".into()))?;
     let operation = descriptor.diagnostic_name.as_str();
     let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
-    match core.sessions.get_cached(&session) {
+    match core.sessions.get_cached_async(&session).await {
         Ok(Some(session))
             if session.info.scope
                 == ycoding_core::ycoding_schema::session_scope::Scope::Standalone

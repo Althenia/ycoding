@@ -190,6 +190,7 @@ enum Action {
     ServiceForm(services::Form),
     OpenDesktopRelease,
     FinishDesktopUpdate,
+    ShowUpdates,
     BackendSettingsRefresh,
     BackendSettingsChange(ui::BackendSettingsChange),
     System(management::Tab),
@@ -298,7 +299,10 @@ struct Desktop {
     atelier_zoom: u8,
     atelier_floating: Rc<std::cell::Cell<f32>>,
     atelier_scroll: ScrollHandle,
+    atelier_board_newest: bool,
+    atelier_board_anchor: Rc<RefCell<Option<String>>>,
     atelier_timeline_scroll: ScrollHandle,
+    find_page: Option<Intent>,
     scroll: ScrollHandle,
     transcript_ui: gpui_view::TranscriptUi,
     retained_transcript: Option<Arc<State>>,
@@ -469,6 +473,7 @@ impl Desktop {
                         if let Some(root) = &mut root.0 {
                             root.refresh(window, cx);
                             root.handle(action, window, cx);
+                            root.page_find();
                             root.update_inputs();
                             cx.notify();
                         }
@@ -491,6 +496,7 @@ impl Desktop {
                                 root.update_inputs();
                                 cx.notify();
                             }
+                            root.page_find();
                             root.poll_remote();
                             root.service_tick();
                             if root.pairing_identity().is_some_and(|(_, _, pairing)| {
@@ -608,7 +614,10 @@ impl Desktop {
             atelier_zoom: 100,
             atelier_floating: Rc::new(std::cell::Cell::new(168.)),
             atelier_scroll: ScrollHandle::new(),
+            atelier_board_newest: true,
+            atelier_board_anchor: Rc::default(),
             atelier_timeline_scroll: ScrollHandle::new(),
+            find_page: None,
             scroll: transcript_scroll.clone(),
             transcript_ui: gpui_view::TranscriptUi::new(transcript_scroll),
             retained_transcript: None,
@@ -800,6 +809,9 @@ impl Desktop {
             self.suspended_answer_field = None;
             self.close_request();
         }
+        if revision_changed {
+            self.find_page = None;
+        }
         if session_changed {
             self.scroll.scroll_to_bottom();
             self.find = false;
@@ -810,6 +822,8 @@ impl Desktop {
             self.atelier_sheets.clear();
             self.atelier_details = false;
             self.atelier_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.atelier_board_newest = true;
+            self.atelier_board_anchor.borrow_mut().take();
             self.atelier_timeline_scroll
                 .set_offset(gpui::point(px(0.), px(0.)));
         } else if matches!(snapshot.chat.transcript, Read::Loading) {
@@ -902,18 +916,11 @@ impl Desktop {
             };
             self.selection = 0;
         }
-        if self.opening_session.as_ref().is_some_and(|(revision, id)| {
-            self.state.connection.revision() == Some(*revision)
-                && (self
-                    .state
-                    .chat
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| &s.id == id)
-                    || (self.state.chat.session.is_none()
-                        && self.state.notice.is_some()
-                        && matches!(self.state.chat.transcript, Read::Failed(_) | Read::Ready(_))))
-        }) {
+        if self
+            .opening_session
+            .as_ref()
+            .is_some_and(|(revision, id)| opening_settled(&self.state, *revision, id))
+        {
             self.opening_session = None;
         }
         if let Some((revision, chosen)) = &self.chosen_folder
@@ -1622,7 +1629,6 @@ impl Desktop {
                 self.atelier_unit = unit;
                 self.atelier_return = None;
                 self.atelier_details = false;
-                self.atelier_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.atelier_timeline_scroll
                     .set_offset(gpui::point(px(0.), px(0.)));
                 self.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -1649,6 +1655,7 @@ impl Desktop {
                 window.focus(&focus, cx);
             }
             Action::AtelierGate(key) => {
+                self.atelier_board_anchor.borrow_mut().take();
                 self.atelier_unit = None;
                 self.atelier_return = None;
                 let sheet = format!("gate:{}", key.id);
@@ -1695,6 +1702,7 @@ impl Desktop {
             }
             Action::CloseSwitcher => self.close_switcher(window, cx),
             Action::AtelierZoom(zoom) => {
+                self.atelier_board_anchor.borrow_mut().take();
                 self.atelier_zoom = zoom.clamp(85, 130);
                 if zoom <= 100 {
                     let mut offset = self.atelier_scroll.offset();
@@ -2183,6 +2191,13 @@ impl Desktop {
                 self.variant = None;
             }
             Action::FinishDesktopUpdate => self.finish_desktop_update(cx),
+            Action::ShowUpdates if self.state.page == Page::Settings => {
+                self.focus_updates(window, cx)
+            }
+            Action::ShowUpdates => {
+                self.focus_updates_on_settings_entry = true;
+                self.handle(Action::Intent(Intent::Show(Page::Settings)), window, cx);
+            }
             Action::OpenDesktopRelease => {
                 if self.state.page == Page::Settings
                     && let Some(release) = &self.state.desktop_update.latest
@@ -2784,6 +2799,23 @@ impl Desktop {
         .detach();
     }
 
+    fn page_find(&mut self) {
+        let query = self.field_text("find");
+        if !self.find || query.trim().is_empty() || self.opening_session.is_some() {
+            self.find_page = None;
+            return;
+        }
+        if self.inputs.get("find").is_some_and(Input::is_composing) {
+            return;
+        }
+        if let Some(intent) = ui::find_transcript_page(&self.state, &query)
+            && self.find_page.as_ref() != Some(&intent)
+        {
+            self.find_page = Some(intent.clone());
+            self.write(intent);
+        }
+    }
+
     fn open_find(&mut self, query: Option<String>, window: &mut Window, cx: &mut Context<Root>) {
         if self.state.page == Page::Chat && self.state.chat.session.is_some() {
             self.find = true;
@@ -3308,17 +3340,20 @@ impl Desktop {
             ink: foreground,
             ..
         } = palette;
+        let width = f32::from(window.viewport_size().width);
         if self.tools.is_some() {
             return div()
+                .flex()
+                .flex_col()
                 .size_full()
                 .bg(rgb(background))
                 .text_color(rgb(foreground))
-                .child(self.tools_panel(window, cx))
+                .child(div().flex_1().min_h_0().child(self.tools_panel(window, cx)))
+                .child(self.status_footer(palette, width))
                 .into_any_element();
         }
         let state = self.state.clone();
         let atelier = self.atelier_workspace();
-        let width = f32::from(window.viewport_size().width);
         let margin = shell::margin(width);
         let animate = self.appearance.animations && !cx.reduce_motion();
         let glow = glow::mode(
@@ -3379,6 +3414,7 @@ impl Desktop {
                                 .pb_4()
                                 .child(gpui_view::pending_inputs(
                                     &state,
+                                    palette,
                                     submit.clone(),
                                     &self.transcript_ui,
                                 ))
@@ -3437,11 +3473,11 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .child(top_bar)
-            .child(
-                div()
-                    .mx(px(margin))
-                    .child(gpui_view::connection_banner(&state, submit.clone())),
-            )
+            .child(div().mx(px(margin)).child(gpui_view::connection_banner(
+                &state,
+                palette,
+                submit.clone(),
+            )))
             .child(page);
         let show_companion = state.page == Page::Chat
             && self.companion.state.open
@@ -3647,6 +3683,7 @@ impl Desktop {
             && state.chat.session.is_none()
             && state.chat.outbox.is_empty()
             && self.opening_session.is_none()
+            && state.chat.selected_session.is_none()
         {
             return body
                 .child(self.landing(
@@ -3676,6 +3713,15 @@ impl Desktop {
                     view::filter_transcript(&mut messages, &query);
                     messages
                 });
+            let status = state.chat.transcript_pages.as_ref().and_then(|history| {
+                if query.trim().is_empty() || history.page.before.is_none() {
+                    None
+                } else if history.error.is_some() {
+                    Some("Search incomplete")
+                } else {
+                    Some("Searching…")
+                }
+            });
             let field = self.field("find", "Find in conversation", "", None, window, cx);
             body = body.child(
                 div()
@@ -3683,9 +3729,11 @@ impl Desktop {
                     .gap_1()
                     .items_center()
                     .child(div().min_w_0().flex_1().child(field))
-                    .when_some(filtered.as_ref(), |bar, items| {
-                        bar.child(format!("{} matching turns", items.len()))
-                    })
+                    .when_some(status, |bar, status| bar.child(status))
+                    .when_some(
+                        filtered.as_ref().filter(|_| status.is_none()),
+                        |bar, items| bar.child(format!("{} matching turns", items.len())),
+                    )
                     .child(self.button("clear-find", "Clear", None, Action::ClearFind))
                     .child(self.button("close-find", "Close find", None, Action::CloseFind)),
             );
@@ -3723,6 +3771,13 @@ impl Desktop {
                 .child(composer)
                 .into_any_element();
         }
+        if let Some(error) = &state.chat.transcript_refresh_error {
+            body = body.child(gpui_view::transcript_failure(
+                &format!("{error} Showing the last confirmed conversation."),
+                palette,
+                submit.clone(),
+            ));
+        }
         if self.atelier_workspace() && !self.find && self.opening_session.is_none() {
             return body
                 .child(self.atelier_group(
@@ -3741,7 +3796,11 @@ impl Desktop {
             Pane::Transcript | Pane::Models
                 if self.opening_session.is_some() && state.chat.outbox.is_empty() =>
             {
-                div().flex_1().child("Opening Session…").into_any_element()
+                div()
+                    .flex_1()
+                    .px_4()
+                    .child(gpui_view::transcript_loading(palette, animate))
+                    .into_any_element()
             }
             Pane::Transcript | Pane::Models => {
                 let tx = self.sender.clone();
@@ -3771,6 +3830,7 @@ impl Desktop {
         body.child(div().flex_1().min_h_0().flex().flex_col().child(pane))
             .child(gpui_view::pending_inputs(
                 &state,
+                palette,
                 submit,
                 &self.transcript_ui,
             ))
@@ -4187,25 +4247,10 @@ impl Desktop {
             }
         }
         let (trigger, suggestions) = self.completion_items();
-        if self.completion.is_open(trigger.as_ref()) && !self.composer.is_composing() {
-            let mut menu = div()
-                .id("composer-completion")
-                .role(Role::Group)
-                .aria_label("Composer suggestions")
-                .max_h(px(110.))
-                .overflow_y_scroll();
-            if suggestions.is_empty() {
-                menu = menu.child("No matching suggestions.");
-            }
-            for (index, suggestion) in suggestions.iter().enumerate() {
-                menu = menu.child(self.button(
-                    format!("suggestion-{index}"),
-                    view::safe_text(&suggestion.label),
-                    Some(index == self.completion.active),
-                    Action::Suggest(index),
-                ));
-            }
-            composer = composer.child(menu);
+        if let Some(trigger) = trigger.filter(|trigger| {
+            self.completion.is_open(Some(trigger)) && !self.composer.is_composing()
+        }) {
+            composer = composer.child(self.completion_menu(&trigger, &suggestions, palette));
         }
         let input = if self.mirror_inputs() {
             div()
@@ -4295,6 +4340,169 @@ impl Desktop {
         )
     }
 
+    /// The suggestion popover floats above the composer card: a raised sheet with a group
+    /// label, one row per suggestion (label, description, kind) and the keys that drive it.
+    /// Only a window of rows around the active one is built, so the active row stays visible.
+    fn completion_menu(
+        &self,
+        trigger: &slash::Trigger,
+        suggestions: &[slash::Suggestion],
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        const VISIBLE: usize = 8;
+        let active = self
+            .completion
+            .active
+            .min(suggestions.len().saturating_sub(1));
+        let first = active
+            .saturating_sub(VISIBLE - 1)
+            .min(suggestions.len().saturating_sub(VISIBLE));
+        let group = match trigger.kind {
+            slash::TriggerKind::Command => "COMMANDS",
+            slash::TriggerKind::Skill => "SKILLS",
+            slash::TriggerKind::Mention => "MENTIONS",
+        };
+        let caps = |text: String| {
+            div()
+                .font_family("Menlo")
+                .text_size(px(10.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(palette.tertiary_ink))
+                .child(text)
+        };
+        let rows = suggestions
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(VISIBLE)
+            .map(|(index, suggestion)| {
+                let selected = index == active;
+                let kind = match suggestion.kind {
+                    slash::SuggestionKind::Local | slash::SuggestionKind::Backend => "command",
+                    slash::SuggestionKind::Skill => "skill",
+                    slash::SuggestionKind::File => "file",
+                    slash::SuggestionKind::Directory => "folder",
+                    slash::SuggestionKind::Agent => "agent",
+                };
+                self.button(
+                    format!("suggestion-{index}"),
+                    view::safe_text(&suggestion.label),
+                    Some(selected),
+                    Action::Suggest(index),
+                )
+                .relative()
+                .flex()
+                .items_center()
+                .gap_3()
+                .h(px(32.))
+                .px_3()
+                .py_0()
+                .rounded(px(6.))
+                .font_family("Menlo")
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(if selected {
+                    palette.current_ink
+                } else {
+                    palette.ink
+                }))
+                .when(selected, |row| {
+                    row.bg(rgb(palette.current)).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(7.))
+                            .bottom(px(7.))
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(rgb(palette.accent_graphic)),
+                    )
+                })
+                .when(!selected, |row| {
+                    row.hover(move |style| style.bg(rgb(palette.hover)))
+                })
+                .when_some(suggestion.description.as_deref(), |row, description| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(".SystemUIFont")
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(view::safe_text(description)),
+                    )
+                })
+                .when(suggestion.description.is_none(), |row| {
+                    row.child(div().flex_1())
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child(kind),
+                )
+            });
+        div()
+            .id("composer-completion")
+            .scene_probe("composer-completion")
+            .debug_selector(|| "composer-completion".into())
+            .role(Role::Group)
+            .aria_label("Composer suggestions")
+            .absolute()
+            .left(px(12.))
+            .bottom(gpui::relative(1.))
+            .mb_2()
+            .w(px(560.))
+            .max_w(gpui::relative(0.9))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(10.))
+            .bg(rgb(palette.sheet))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .shadow(shell::raised(palette))
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .pt_1()
+                    .pb_1()
+                    .child(caps(group.into()))
+                    .when(suggestions.len() > VISIBLE, |header| {
+                        header.child(caps(format!("{} of {}", active + 1, suggestions.len())))
+                    }),
+            )
+            .when(suggestions.is_empty(), |menu| {
+                menu.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(13.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("No matching suggestions."),
+                )
+            })
+            .children(rows)
+            .child(
+                div()
+                    .mt_1()
+                    .pt_2()
+                    .px_3()
+                    .pb_1()
+                    .border_t_1()
+                    .border_color(rgb(palette.divider))
+                    .child(caps("↑↓ MOVE   ⏎ INSERT   ESC CLOSE".into())),
+            )
+    }
+
     fn icon_chip(
         &self,
         id: &str,
@@ -4322,6 +4530,13 @@ impl Desktop {
         .hover(move |style| style.bg(rgb(palette.hover)))
         .focus_visible(move |style| style.shadow(shell::glow(palette)))
     }
+}
+
+fn opening_settled(state: &State, revision: u64, id: &str) -> bool {
+    state.connection.revision() == Some(revision)
+        && state.chat.selected_session.as_deref() == Some(id)
+        && (state.chat.session.as_ref().is_some_and(|row| row.id == id)
+            || matches!(state.chat.transcript, Read::Failed(_) | Read::Ready(_)))
 }
 
 fn session_scope_changed(previous: &State, next: &State) -> bool {
@@ -4390,6 +4605,21 @@ mod tests {
         state.chat.selected_session = Some("ses_child".into());
         assert!(drafts.sync(&mut draft, &state));
         assert_eq!(draft.text(), "Unsent child draft");
+    }
+
+    #[test]
+    fn opening_settles_on_selected_snapshot_failure_without_waiting_for_header() {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "fixture".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_selected".into());
+        state.chat.transcript = Read::Failed("Unavailable".into());
+        assert!(!opening_settled(&state, 1, "ses_other"));
+        assert!(!opening_settled(&state, 2, "ses_selected"));
+        assert!(opening_settled(&state, 1, "ses_selected"));
     }
 
     #[test]

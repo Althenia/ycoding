@@ -677,14 +677,11 @@ async fn all_16_successes_cross_real_connector_and_reject_expired_owner_authorit
 #[compio::test]
 async fn all_16_missing_backend_failures_are_descriptor_typed_over_the_connector() {
     let fixture = Fixture::new().await;
-    let tables = ycoding_core::ycoding_store::session::TABLES
-        .iter()
-        .chain(ycoding_core::ycoding_store::project::TABLES)
-        .copied()
-        .collect::<Vec<_>>();
     let store = ycoding_core::ycoding_store::Store::disposable(
         ycoding_core::ycoding_store::Options::core(),
-        ycoding_core::ycoding_store::Catalog::new(1, Box::leak(tables.into_boxed_slice())),
+        ycoding_core::ycoding_store::native::catalog(
+            ycoding_core::ycoding_store::native::DatabaseKind::Core,
+        ),
         ycoding_core::ycoding_store::Metadata::new([39; 16], 1),
     )
     .unwrap();

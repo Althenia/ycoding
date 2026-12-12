@@ -263,7 +263,11 @@ pub(crate) fn apply(
             error_code: None,
         },
     )?;
-    super::instruction_state::apply(tx, event)
+    if let Some(state) = super::instruction_state::current(tx, &child)? {
+        tables::InstructionStateTable::put(tx, &state)?;
+        super::transcript::fork(tx, &parent, parent_seq as i64, &child, state.epoch_start)?;
+    }
+    Ok(())
 }
 
 fn title(value: &LosslessString) -> LosslessString {

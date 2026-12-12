@@ -52,8 +52,9 @@ describe("responsive contract", () => {
       [site, ".marketing .callout-bar", "card"],
       [site, ".marketing .feature", "sheet"],
       [site, ".marketing .trust__item", "composer"],
-      [docs, ".docs-bar__nav-toggle", "pill"],
-      [docs, ".docs-search-trigger", "pill"],
+      [docs, ".docs-bar__nav-toggle", "control"],
+      [docs, ".docs-bar__toc-toggle", "control"],
+      [docs, ".docs-search-trigger", "control"],
       [docs, ".docs--index .card-grid > .card", "control"],
       [docs, ".docs--article .code-block", "card"],
     ]
@@ -62,6 +63,17 @@ describe("responsive contract", () => {
     }
     expect(base(docs, ".releases--timeline .release")["border-radius"]).toBe("0")
     expect(base(docs, ".docs--index .doc-section")["border-radius"]).toBe("0")
+  })
+
+  test("shared controls, dialogs and workspace filters use Atelier shapes and hierarchy", async () => {
+    const button = await readStylesheet("../ui/button.css")
+    const select = await readStylesheet("../ui/custom-select.css")
+    const modal = await readStylesheet("../ui/modal.css")
+    const remote = await readStylesheet("remote.css")
+    expect(base(button, ".button")["border-radius"]).toBe("var(--yc-radius-control)")
+    expect(base(select, ".custom-select__trigger")["border-radius"]).toBe("var(--yc-radius-control)")
+    expect(base(modal, ".overlay__title")["font-family"]).toBe("var(--yc-font-serif)")
+    expect(base(remote, ".session-filters__option--active")["box-shadow"]).toContain("var(--yc-accent-graphic)")
   })
 
   test("lays public content on the desk as paper sheets with open navigation", async () => {

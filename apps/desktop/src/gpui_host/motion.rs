@@ -83,7 +83,7 @@ pub(crate) fn count() {
     RUNNING.set(RUNNING.get() + 1);
 }
 
-pub(super) fn breathe(dot: Div, id: ElementId) -> AnyElement {
+pub(crate) fn breathe(dot: Div, id: ElementId) -> AnyElement {
     count();
     dot.with_animation(
         id,
@@ -111,17 +111,16 @@ pub(super) fn rise(
         .into_any_element()
 }
 
-pub(super) fn flow(
+pub(super) fn draw_in(
     initial: gpui::Canvas<()>,
     id: ElementId,
-    duration: Duration,
     frame: impl Fn(f32) -> gpui::Canvas<()> + 'static,
 ) -> AnyElement {
     count();
     initial
         .with_animation(
             id,
-            Animation::new(duration).with_max_fps(30.),
+            Animation::new(Duration::from_millis(400)).with_max_fps(30.),
             move |_, delta| frame(delta),
         )
         .into_any_element()

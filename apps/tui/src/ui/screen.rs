@@ -138,13 +138,28 @@ impl Component for Surface {
                 }
             }
             if let Some(images) = &self.images {
+                if let Some(mark) = line.mark {
+                    images.draw(
+                        &mut canvas,
+                        mark.col as isize,
+                        y as isize,
+                        mark,
+                        super::images::Layer::OverText,
+                    );
+                }
                 for slice in &line.images {
                     let start = usize::from(slice.col);
                     let visible = (start..start + usize::from(slice.cols))
                         .map(marked)
                         .collect::<Vec<_>>();
                     if visible.iter().any(|&shown| shown) {
-                        images.draw(&mut canvas, start as isize, y as isize, slice, &visible);
+                        images.draw(
+                            &mut canvas,
+                            start as isize,
+                            y as isize,
+                            slice,
+                            super::images::Layer::Replace(&visible),
+                        );
                     }
                 }
             }

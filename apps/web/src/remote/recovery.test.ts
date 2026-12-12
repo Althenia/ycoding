@@ -1,5 +1,6 @@
+import { Session_Message_InfoSchema } from "../../../shared/src/protocol/generated/v5/ycoding/v5/session_pb"
 import { describe, expect, test } from "bun:test"
-import { isRemoteLatencySample, remotePayloadCodecs, type Decision } from "@ycoding-ai/remote"
+import { encodeStrict, isRemoteLatencySample, remotePayloadCodecs, type Decision } from "@ycoding-ai/remote"
 import { writeWireMessage } from "@ycoding-ai/remote/wire"
 import { MOQ_PUBLISH_DONE_GOING_AWAY, MOQ_REQUEST_ERROR_DOES_NOT_EXIST } from "../../../shared/src/protocol/v5/moq"
 import { storeTracksFixture, type TracksTask } from "../../test/tracks-store"
@@ -159,6 +160,37 @@ const snapshot = (sessionID: string, messages: readonly unknown[], seq: number, 
     ...(before === undefined ? {} : { before }),
     watermark: { type: "log.synced", aggregateID: sessionID, seq },
   },
+})
+
+test("a segmented snapshot revalidates a changed older page without resending the head", async () => {
+  const segment = async (id: string, text: string) => {
+    const data = encodeStrict(Session_Message_InfoSchema, writeWireMessage(Session_Message_InfoSchema, userMessage(id, text)))
+    const revision = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", data.slice())), (byte) => byte.toString(16).padStart(2, "0")).join("")
+    return { row: { messageID: id, revision, encodedBytes: data.length }, references: [revision], segment: { revision, data } }
+  }
+  const [head, older, changed] = await Promise.all([segment("msg_head", "head"), segment("msg_old", "old"), segment("msg_old", "revised")])
+  const requests: unknown[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.snapshot" || request.sessionID !== "ses_a") return false
+    requests.push(request.input?.transcript)
+    const page = request.input?.before === undefined ? head : requests.length === 2 ? older : changed
+    const unchanged = page === head && requests.length > 1
+    peer.result(dispatch, { data: { ...snapshot("ses_a", [], 5, fixtureSourceEpoch, page === head ? "before_head" : undefined).data,
+      transcript: { rows: [{ row: page.row, ...(unchanged ? {} : { references: page.references }) }], segments: unchanged ? [] : [page.segment] } } })
+    return true
+  } })
+  try {
+    await f.store.selectSession("ses_a")
+    await f.store.loadOlderMessages()
+    const mountedHead = f.store.state().view?.messages.find((row) => row.id === "msg_head")
+    expect(mountedHead).toBeDefined()
+    await f.store.reloadMessages()
+    expect(f.store.state().view?.messages.find((row) => row.id === "msg_head")).toBe(mountedHead)
+    expect(requests).toHaveLength(4)
+    expect(requests[2]).toMatchObject({ sourceEpoch: fixtureSourceEpoch, rows: [head.row], segments: head.references })
+    expect(requests[3]).toMatchObject({ sourceEpoch: fixtureSourceEpoch, rows: [older.row], segments: older.references })
+    expect(f.store.state().view?.messages.map((m) => m.kind === "user" && m.text)).toEqual(["revised", "head"])
+  } finally { f.cleanup() }
 })
 
 test("a matching head transfers only the header and watermark and retains the canonical window and older cursor", async () => {

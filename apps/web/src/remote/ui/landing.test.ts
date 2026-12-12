@@ -52,3 +52,11 @@ test("recent cards keep root, unarchived Sessions by latest activity, at most fo
 test("an idle Session reported as not running shows Idle", () => {
   expect(recentSessionCards([session("a", { running: false })], () => "repo", now)[0]).toMatchObject({ status: "idle", statusLabel: "Idle" })
 })
+
+test("Atelier gap: landing titles use Newsreader and the open shelf keeps keyboard focus visible", async () => {
+  const css = await Bun.file(new URL("landing.css", import.meta.url)).text()
+  expect(css).toMatch(/\.landing-starter__title \{[^}]*var\(--yc-font-serif\)/)
+  expect(css).toMatch(/\.landing \.landing-card__title \{[^}]*var\(--yc-font-serif\)/)
+  expect(css).toMatch(/\.landing \.landing-card:focus-visible \{[^}]*var\(--yc-focus-glow\)/)
+  expect(css.match(/\.landing-recent__empty \{[^}]*\}/)?.[0]).not.toMatch(/border|background/)
+})

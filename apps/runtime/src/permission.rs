@@ -92,7 +92,11 @@ pub async fn list(
     request: v5::SessionPermissionListRequest,
 ) -> Result<v5::SessionPermissionListResult, Failure> {
     let session = invocation.session(&request.params.session_id)?;
-    let sets = invocation.core()?.locations.session_policy_sets(&session)?;
+    let sets = invocation
+        .core()?
+        .locations
+        .session_policy_sets(&session)
+        .await?;
     Ok(v5::SessionPermissionListResult {
         data: v5::SessionPermissionListResultData {
             items: sets

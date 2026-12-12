@@ -104,6 +104,34 @@ for (const viewport of [{ width: 390, height: 844, inset: 424 }, { width: 390, h
   }
 }
 
+for (const width of [320, 390, 1440]) test(`${width}px composer rail clears the thumbnail and upload label`, async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(width, 900)
+    await page.setCoarsePointer(width < 768)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440&theme=dark`)
+    await wait(page, `document.querySelector('.composer-resident .composer__input') !== null`)
+    await page.evaluate(`(async () => {
+      const input = document.querySelector('.composer-resident input[type=file]')
+      const image = await new Promise(resolve => document.createElement('canvas').toBlob(resolve))
+      const transfer = new DataTransfer()
+      transfer.items.add(new File([image], 'image.png', {type:'image/png'}))
+      input.files = transfer.files
+      input.dispatchEvent(new Event('change', {bubbles:true}))
+    })()`)
+    await wait(page, `document.querySelector('.composer-resident .composer__attachment img') !== null`)
+    await page.evaluate(`window.remoteComposerState('upload')`)
+    await wait(page, `document.querySelector('.composer-resident .composer__upload') !== null`)
+    const overlaps = await page.evaluate(`(() => {
+      const body = document.querySelector('.composer-resident .composer__body')
+      const rail = getComputedStyle(body, '::before')
+      const right = body.getBoundingClientRect().left + body.clientLeft + parseFloat(rail.left) + parseFloat(rail.width)
+      return ['.composer__input', '.composer__attachment', '.composer__attachment img', '.composer__upload span'].filter(selector => body.querySelector(selector).getBoundingClientRect().left <= right)
+    })()`, decodeArray(decodeString))
+    expect(overlaps).toEqual([])
+  } finally { await page.close() }
+}, 15000)
+
 test("closed-keyboard attachment chips truncate long filenames within phone viewports", async () => {
   const files = ["notes.txt", "very-long-attachment-filename-to-exercise-truncation-and-multiple-files.txt"]
   for (const width of [390, 320]) {

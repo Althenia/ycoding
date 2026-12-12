@@ -332,7 +332,8 @@ pub async fn side_create(
     let id = convert::identifier::<session::Id>(&request.payload.id)?;
     let existing = core
         .sessions
-        .get(&id)
+        .get_async(&id)
+        .await
         .map_err(|_| target::error(10, "Session store unavailable"))?;
     if existing.as_ref().is_some_and(|info| {
         info.parent_id.as_ref() != Some(&root.id)

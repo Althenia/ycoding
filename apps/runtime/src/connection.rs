@@ -29,8 +29,8 @@ use ycoding_core::exec::{TaskError, TaskHandle};
 use ycoding_core::ycoding_schema::{DomainDecode, JsonValue, LosslessString, session};
 use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_moq::{
-    Carrier, Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST, TrackPublisher,
-    TrackRequest,
+    Carrier, Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST,
+    REQUEST_ERROR_INTERNAL_ERROR, TrackPublisher, TrackRequest,
 };
 use ycoding_protocol::{
     connection::{Close, Config, Connection, Decision, EventMetadata, ProtocolError},
@@ -682,7 +682,7 @@ impl Driver {
             }
             crate::tracks::TrackName::SessionLive(session_id) => {
                 let Some(core) = self.shared.environment.services.core.clone() else {
-                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "core unavailable");
+                    request.reject(REQUEST_ERROR_INTERNAL_ERROR, "core unavailable");
                     return;
                 };
                 let Ok(id) = session::Id::new(session_id.as_str()) else {
@@ -691,24 +691,26 @@ impl Driver {
                 };
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                if !matches!(core.sessions.get_cached(&id), Ok(Some(_))) {
-                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
-                    return;
-                }
-                spawn_read_stream(crate::tracks::run_session_live_track(
-                    request,
-                    core,
-                    id,
-                    epoch,
-                    source_epoch,
-                    None,
-                    stop,
-                ))
+                spawn_read_stream(async move {
+                    let Some(request) = admit_session_track(request, &core, &id).await else {
+                        return;
+                    };
+                    crate::tracks::run_session_live_track(
+                        request,
+                        core,
+                        id,
+                        epoch,
+                        source_epoch,
+                        None,
+                        stop,
+                    )
+                    .await;
+                })
                 .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {
                 let Some(core) = self.shared.environment.services.core.clone() else {
-                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "core unavailable");
+                    request.reject(REQUEST_ERROR_INTERNAL_ERROR, "core unavailable");
                     return;
                 };
                 let Ok(id) = session::Id::new(session.as_str()) else {
@@ -753,23 +755,25 @@ impl Driver {
                         .detach();
                     }
                     None => {
-                        if !matches!(core.sessions.get_cached(&id), Ok(Some(_))) {
-                            request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
-                            return;
-                        }
-                        let publisher = request.accept(1);
-                        spawn_read_stream(Box::pin(crate::tracks::run_session_log_track(
-                            publisher,
-                            core,
-                            id,
-                            sub_id,
-                            None,
-                            false,
-                            epoch,
-                            source_epoch,
-                            None,
-                            stop,
-                        )))
+                        spawn_read_stream(Box::pin(async move {
+                            let Some(request) = admit_session_track(request, &core, &id).await
+                            else {
+                                return;
+                            };
+                            crate::tracks::run_session_log_track(
+                                request.accept(1),
+                                core,
+                                id,
+                                sub_id,
+                                None,
+                                false,
+                                epoch,
+                                source_epoch,
+                                None,
+                                stop,
+                            )
+                            .await;
+                        }))
                         .detach();
                     }
                 }
@@ -1566,6 +1570,19 @@ impl Drop for Driver {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+async fn admit_session_track(
+    request: TrackRequest,
+    core: &crate::Core,
+    id: &session::Id,
+) -> Option<TrackRequest> {
+    match core.sessions.get_cached_async(id).await {
+        Ok(Some(_)) => return Some(request),
+        Ok(None) => request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found"),
+        Err(_) => request.reject(REQUEST_ERROR_INTERNAL_ERROR, "session store unavailable"),
+    }
+    None
 }
 
 fn stash_log(shared: &Arc<Shared>, request: &v5::Request) -> Option<PendingLog> {

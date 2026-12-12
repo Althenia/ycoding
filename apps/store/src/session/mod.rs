@@ -2,6 +2,7 @@ mod cleanup;
 pub(crate) mod codec;
 mod operations;
 mod tables;
+pub mod transcript;
 pub use cleanup::*;
 pub use codec::Document;
 pub use operations::*;
@@ -33,3 +34,12 @@ pub const TABLES: &[TableDeclaration] = &[
 ];
 
 pub(crate) mod tool_result;
+
+pub const TRANSCRIPT_TABLES: &[TableDeclaration] = &[
+    TableDeclaration::of::<TranscriptRowTable>(),
+    TableDeclaration::of::<TranscriptBodyTable>(),
+    TableDeclaration::of::<TranscriptCheckpointTable>(),
+    TableDeclaration::of::<TranscriptEpochTable>(),
+    TableDeclaration::of::<TranscriptRebuildTable>(),
+    TableDeclaration::of::<TranscriptRetirementTable>(),
+];

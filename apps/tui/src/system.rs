@@ -468,7 +468,7 @@ mod tests {
         app.apply_settings(Settings::with(json!({"theme": {"mode": "system"}})));
         let options = crate::palette::options(&app).0;
         for title in [
-            "Find in loaded history",
+            "Find in active history",
             "Session skills",
             "Copy last assistant message",
             "Refresh models and providers",
@@ -496,8 +496,12 @@ mod tests {
                 option.description.as_deref().unwrap_or_default(),
                 "{title}"
             );
-            assert_eq!(row[4], option.keywords, "{title}");
-            if title != "Find in loaded history" {
+            assert_eq!(
+                row.get(4).copied().unwrap_or_default(),
+                option.keywords,
+                "{title}"
+            );
+            if title != "Find in active history" {
                 assert_eq!(row[3], option.footer, "{title}");
             }
         }

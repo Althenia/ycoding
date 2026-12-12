@@ -158,6 +158,7 @@ pub(crate) struct Plan {
 
 pub(crate) struct Summary {
     pub(crate) sequence: i64,
+    pub(crate) boundary_id: ycoding_schema::LosslessString,
     pub(crate) text: ycoding_schema::LosslessString,
     pub(crate) digest: ycoding_schema::LosslessString,
     pub(crate) activated: i64,
@@ -407,6 +408,7 @@ pub(crate) fn prepared_summary_from(
     }
     Ok(Some(Summary {
         sequence,
+        boundary_id: summary.covered_through.message_id.as_lossless().clone(),
         text: summary.text,
         digest: digest.clone(),
         activated,
@@ -459,6 +461,7 @@ pub(crate) fn summary_from(
         .filter(|text| !text.is_empty())
         .map(|text| Summary {
             sequence: sequence.expect("valid summary has a sequence"),
+            boundary_id: message.expect("valid summary has a boundary").clone(),
             text: text.clone(),
             digest: digest.clone(),
             activated,

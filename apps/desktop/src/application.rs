@@ -545,11 +545,22 @@ async fn run(
         },
     ));
     let mut jobs = JoinSet::new();
+    // An installed, signed bundle looks for a newer release once at launch so the footer can
+    // say so; development and unsupported builds check only when asked. Nothing installs
+    // without the Settings action.
+    if app_root.is_some() && crate::updates::supported() {
+        let mut started = false;
+        update(&snapshot, |state| started = state.desktop_update.start());
+        if started {
+            jobs.spawn(async { Job::UpdateChecked(crate::updates::check(APP_VERSION).await) });
+        }
+    }
     let mut view = View::default();
     let mut pending_reads = Reads::default();
     let mut read_id = 0u64;
     let mut cursor = None;
     let mut recent_models_path = None;
+    let mut restoring = true;
     let mut preferences = match Preferences::load(&preferences_path) {
         Ok(preferences) => {
             update(&snapshot, |state| {
@@ -623,11 +634,12 @@ async fn run(
                 if matches!(
                     &intent,
                     Intent::Connect(_) | Intent::RetryConnection | Intent::Disconnect
-                ) && {
+                ) {
                     let state = lock(&snapshot);
-                    state.desktop_update.installing || state.desktop_update.installed.is_some()
-                } {
-                    continue;
+                    if state.desktop_update.installing || state.desktop_update.installed.is_some() {
+                        continue;
+                    }
+                    restoring = false;
                 }
                 match intent {
                     Intent::ReadCompanion(request) => {
@@ -2424,6 +2436,21 @@ async fn run(
                 };
                 match notice {
                     Notice::State(state) => {
+                        if let connection::State::Failed { error, .. } = state
+                            && std::mem::take(&mut restoring)
+                            && connection::recover_saved_local(&preferences.selection(), error)
+                        {
+                            preferences.shared_endpoint = None;
+                            update(&snapshot, |state| {
+                                state.settings = ui_settings(&preferences)
+                            });
+                            begin_connection(
+                                &mut jobs,
+                                (Some(preferences.selection()), lifecycle.clone()),
+                            )
+                            .await;
+                            continue;
+                        }
                         lock(&view.live_overlay).clear_all();
                         view.live_sessions_revision = None;
                         view.live_sessions.clear();
@@ -2470,6 +2497,7 @@ async fn run(
                         sync_dot_outbox(&view, &snapshot);
                     }
                     Notice::Ready { ready, .. } if workspace.revision() == Some(ready.revision) => {
+                        restoring = false;
                         lock(&view.live_overlay).clear_all();
                         for entry in &mut view.outbox {
                             if entry.in_flight != Some(ready.revision) {
@@ -5509,7 +5537,7 @@ async fn refresh_with_overlay(
             });
         });
     };
-    let chat = async {
+    let conversation = Box::pin(async {
         let Some(id) = request
             .selected
             .as_deref()
@@ -5517,7 +5545,10 @@ async fn refresh_with_overlay(
         else {
             return;
         };
-        update(&snapshot, |state| {
+        publish(&workspace, &snapshot, request.revision, |state| {
+            if state.chat.selected_session.as_deref() != Some(id) {
+                return;
+            }
             if !matches!(state.chat.transcript, ui::Read::Ready(_)) {
                 state.chat.transcript = ui::Read::Loading;
             }
@@ -5542,49 +5573,56 @@ async fn refresh_with_overlay(
                 }
             }
         });
-        let (session, transcript, details) = futures_util::join!(
-            async {
-                let lease = workspace.lease(Some(request.revision), false)?;
-                workspace.session_at(&lease, id).await
-            },
-            async {
-                let lease = workspace.lease(Some(request.revision), false)?;
-                let head = lease.client.snapshot_head_source().map(|(origin, epoch)| {
+        let transcript = async {
+            let lease = workspace.lease(Some(request.revision), false)?;
+            let (head, coverage) = lease
+                .client
+                .snapshot_head_source()
+                .map(|(origin, epoch)| {
                     let state = lock(&snapshot);
-                    resident_head(&state, id)
-                        .and_then(|history| history.page.known_head(id, origin, epoch))
-                        .unwrap_or_default()
-                        .to_owned()
-                });
-                let result = workspace
-                    .transcript_head(&lease, id, head.as_deref())
-                    .await?;
-                if result.1.is_unchanged()
-                    && !resident_head(&lock(&snapshot), id)
-                        .is_some_and(|history| history.page.accepts_head(&result.1))
-                {
-                    return workspace.transcript_head(&lease, id, None).await;
-                }
-                Ok(result)
-            },
-            async {
-                if !request.reads.chat {
-                    return None;
-                }
-                Some(futures_util::join!(
-                    workspace.pending(id),
-                    workspace.pending_inputs(id),
-                    workspace.file_changes(id),
-                    async {
-                        let lease = workspace.lease(Some(request.revision), false)?;
-                        workspace.running_at(&lease, id).await
-                    }
-                ))
+                    let resident = resident_head(&state, id);
+                    (
+                        Some(
+                            resident
+                                .and_then(|history| history.page.known_head(id, origin, epoch))
+                                .unwrap_or_default()
+                                .to_owned(),
+                        ),
+                        resident.and_then(|history| history.page.coverage(epoch)),
+                    )
+                })
+                .unwrap_or_default();
+            let result = workspace
+                .transcript_head(&lease, id, head.as_deref(), coverage)
+                .await?;
+            if result.1.is_unchanged()
+                && !resident_head(&lock(&snapshot), id)
+                    .is_some_and(|history| history.page.accepts_head(&result.1))
+            {
+                return workspace.transcript_head(&lease, id, None, None).await;
             }
-        );
+            Ok(result)
+        }
+        .await;
+        let apply_header = |state: &mut ui::State, session: workspace::SessionRecord| {
+            state.chat.tool_session = Some(session_tools::Session::from(&session));
+            state.chat.revert = ui::Read::Ready(ui::AtRevision {
+                revision: request.revision,
+                value: session.item.revert.clone(),
+            });
+            let mut row = session_row(session.item);
+            if let Some(previous) = &state.chat.session {
+                row.status_known = previous.status_known;
+                row.running = previous.running;
+                row.waiting = previous.waiting;
+            }
+            state.chat.session = Some(row);
+        };
+        let mut needs_header = false;
         let mut changed_recent = None;
         publish(&workspace, &snapshot, request.revision, |state| {
             if !covered(id)
+                || state.chat.selected_session.as_deref() != Some(id)
                 || state
                     .chat
                     .session
@@ -5603,55 +5641,16 @@ async fn refresh_with_overlay(
             {
                 return;
             }
-            let session = transcript
-                .as_ref()
-                .map_or(session, |(header, _)| Ok(header.clone()));
-            let model = session
+            let model = transcript
                 .as_ref()
                 .ok()
-                .and_then(|record| record.item.model.clone());
-            if let Some((pending, inputs, files, running)) = details {
-                if let Ok(session) = session {
-                    state.chat.tool_session = Some(session_tools::Session::from(&session));
-                    state.chat.revert = ui::Read::Ready(ui::AtRevision {
-                        revision: request.revision,
-                        value: session.item.revert.clone(),
-                    });
-                    let mut row = session_row(session.item);
-                    row.status_known = running.is_ok();
-                    row.running = running.unwrap_or(false);
-                    row.waiting = pending.as_ref().is_ok_and(|pending| {
-                        !pending.value.data.permissions.is_empty()
-                            || !pending.value.data.forms.is_empty()
-                            || pending.value.data.questions.is_some()
-                            || pending.value.data.reviews.is_some()
-                            || pending.value.data.guardrails.is_some()
-                            || !pending.value.data.child_questions.is_empty()
-                    });
-                    state.chat.session = Some(row);
-                } else if let Err(error) = session {
-                    state.chat.tool_session = None;
-                    state.chat.revert = ui::Read::Failed(error.to_string());
-                    state.notice = Some(error.to_string());
-                }
-                state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
-                state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
-                state.chat.files = to_read(files, |files| files.data);
-            } else if matched && let Ok(session) = session {
-                state.chat.tool_session = Some(session_tools::Session::from(&session));
-                state.chat.revert = ui::Read::Ready(ui::AtRevision {
-                    revision: request.revision,
-                    value: session.item.revert.clone(),
-                });
-                let mut row = session_row(session.item);
-                if let Some(previous) = &state.chat.session {
-                    row.status_known = previous.status_known;
-                    row.running = previous.running;
-                    row.waiting = previous.waiting;
-                }
-                state.chat.session = Some(row);
-            }
+                .and_then(|(header, _)| header.item.model.clone());
+            needs_header = request.reads.chat && transcript.is_err();
             if matched {
+                if let Ok((header, _)) = transcript {
+                    apply_header(state, header);
+                }
+                state.chat.transcript_refresh_error = None;
                 if let ui::Read::Ready(context) = &mut state.chat.context
                     && let Some(report) = &mut context.value
                     && report.stale.is_none()
@@ -5664,7 +5663,7 @@ async fn refresh_with_overlay(
                 return;
             }
             let generation = state.connection.generation;
-            let transcript = transcript.and_then(|(_, page)| {
+            let transcript = transcript.and_then(|(header, page)| {
                 let resident = state.chat.transcript_pages.as_ref().filter(|history| {
                     history.revision == request.revision && history.generation == generation
                 });
@@ -5675,10 +5674,25 @@ async fn refresh_with_overlay(
                 )?;
                 Ok(AtRevision {
                     revision: request.revision,
-                    value: (Workspace::project_transcript(page)?, prepend),
+                    value: (Workspace::project_transcript(page)?, prepend, header),
                 })
             });
-            state.chat.transcript = to_read(transcript, |(mut transcript, prepend)| {
+            if let Err(error) = &transcript
+                && state
+                    .chat
+                    .transcript_pages
+                    .as_ref()
+                    .is_some_and(|history| history.page.session == id)
+                && matches!(&state.chat.transcript, ui::Read::Ready(rows) if !rows.value.is_empty())
+            {
+                state.chat.transcript_refresh_error = Some(error.to_string());
+                return;
+            }
+            state.chat.transcript_refresh_error = None;
+            state.chat.transcript = to_read(transcript, |(mut transcript, prepend, header)| {
+                if request.reads.chat {
+                    apply_header(state, header);
+                }
                 let recent = state.recent_models.get_or_insert_with(|| ui::AtRevision {
                     revision: request.revision,
                     value: Vec::new(),
@@ -5744,9 +5758,67 @@ async fn refresh_with_overlay(
                 state.chat.context_transcript = ui::Read::Failed(error.clone());
             }
         });
+        if needs_header
+            && covered(id)
+            && let Ok(lease) = workspace.lease(Some(request.revision), false)
+        {
+            let session = workspace.session_at(&lease, id).await;
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if !covered(id) || state.chat.selected_session.as_deref() != Some(id) {
+                    return;
+                }
+                match session {
+                    Ok(session) => apply_header(state, session),
+                    Err(error) => {
+                        state.chat.tool_session = None;
+                        state.chat.revert = ui::Read::Failed(error.to_string());
+                        state.notice = Some(error.to_string());
+                    }
+                }
+            });
+        }
         if let (Some(path), Some(recent)) = (recent_models_path, changed_recent) {
             let _ = preferences::save_recent_models(path, &recent);
         }
+    });
+    let chat = async {
+        let Some(id) = request
+            .selected
+            .as_deref()
+            .filter(|id| request.reads.chat && covered(id))
+        else {
+            return conversation.await;
+        };
+        let ((), pending, inputs, files, running) = futures_util::join!(
+            conversation,
+            workspace.pending(id),
+            workspace.pending_inputs(id),
+            workspace.file_changes(id),
+            async {
+                let lease = workspace.lease(Some(request.revision), false)?;
+                workspace.running_at(&lease, id).await
+            }
+        );
+        publish(&workspace, &snapshot, request.revision, |state| {
+            if !covered(id) || state.chat.selected_session.as_deref() != Some(id) {
+                return;
+            }
+            if let Some(row) = &mut state.chat.session {
+                row.status_known = running.is_ok();
+                row.running = running.unwrap_or(false);
+                row.waiting = pending.as_ref().is_ok_and(|pending| {
+                    !pending.value.data.permissions.is_empty()
+                        || !pending.value.data.forms.is_empty()
+                        || pending.value.data.questions.is_some()
+                        || pending.value.data.reviews.is_some()
+                        || pending.value.data.guardrails.is_some()
+                        || !pending.value.data.child_questions.is_empty()
+                });
+            }
+            state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
+            state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
+            state.chat.files = to_read(files, |files| files.data);
+        });
     };
     let captured_origins = async {
         let Some(id) = request.selected.as_deref().filter(|id| {
@@ -8778,6 +8850,8 @@ mod workspace_page_tests {
                 watermark: Some(1),
                 messages: vec![],
                 head: None,
+                recovered: false,
+                older_rows: 0,
                 before: Some("cur_1".into()),
             },
             loading: false,
@@ -8905,7 +8979,7 @@ mod workspace_page_tests {
 
             fn request(
                 &self,
-                _: ycoding_protocol::v5::Request,
+                request: ycoding_protocol::v5::Request,
                 _: crate::client::Cancellation,
             ) -> crate::client::ClientFuture<
                 '_,
@@ -8914,6 +8988,9 @@ mod workspace_page_tests {
                 let entered = self.entered.clone();
                 let gate = self.gate.clone();
                 Box::pin(async move {
+                    if workspace_support::operation(&request).diagnostic_name == "session.get" {
+                        return Err(crate::client::ClientError::Unavailable);
+                    }
                     entered.wake_all();
                     let _ = gate.wait().await;
                     Err(crate::client::ClientError::Unavailable)
@@ -9123,6 +9200,155 @@ mod workspace_page_tests {
         assert_eq!(events[0]["id"], "0");
         assert_eq!(events[299]["id"], "299");
         assert!(app.drain_attention().1.is_empty());
+    }
+
+    #[compio::test]
+    async fn a_development_controller_never_checks_or_installs_an_update_on_its_own() {
+        use crate::client::{
+            Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFuture, Endpoint,
+            Health, ManagedRegistration,
+        };
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Backend;
+        impl crate::backend::Backend for Backend {
+            fn version(&self) -> &str {
+                APP_VERSION
+            }
+            fn prepare(
+                &self,
+            ) -> ClientFuture<
+                '_,
+                Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
+            > {
+                panic!("unexpected backend prepare")
+            }
+            fn spawn(
+                &self,
+                _: &crate::resources::VerifiedRuntime,
+            ) -> Result<crate::backend::Spawned, crate::backend::BackendError> {
+                panic!("unexpected backend spawn")
+            }
+        }
+        struct Transport {
+            script: Arc<workspace_support::Script>,
+            connected: AtomicBool,
+        }
+        impl Client for Transport {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<crate::client::AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment")
+            }
+            fn request(
+                &self,
+                request: ycoding_protocol::v5::Request,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<ycoding_protocol::v5::Result, ClientError>> {
+                self.script.request(request, cancel)
+            }
+            fn next_event(
+                &self,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                if !self.connected.swap(true, Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Ok(Some(ClientEvent::Connected {
+                            source_epoch: "source".into(),
+                            connection_epoch: "connection".into(),
+                        }))
+                    });
+                }
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err(ClientError::Cancelled)
+                })
+            }
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct Factory(Arc<Transport>);
+        impl ClientFactory for Factory {
+            fn acquire<'a>(
+                &'a self,
+                _: &'a Endpoint,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+                Box::pin(async {
+                    Ok(Acquisition {
+                        health: Health {
+                            version: APP_VERSION.into(),
+                            pid: 42,
+                            source_epoch: "source".into(),
+                        },
+                        client: self.0.clone(),
+                    })
+                })
+            }
+            fn discover_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+                panic!("unexpected discovery")
+            }
+            fn ensure_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: &'a Path,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<(), ClientError>> {
+                panic!("unexpected service start")
+            }
+        }
+        let script =
+            workspace_support::Script::new(|_| Box::pin(async { Err(ClientError::Unavailable) }));
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script: script.clone(),
+                connected: AtomicBool::new(false),
+            }))),
+            PathBuf::from("/dev/null/preferences"),
+            None,
+        )
+        .unwrap();
+        let unchecked = app.snapshot();
+        assert!(!unchecked.desktop_update.checking && unchecked.desktop_update.latest.is_none());
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        let ready = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if state.connection.revision().is_some() {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            ready.desktop_update.notice().is_none(),
+            "no launch check without a bundle"
+        );
+        app.submit(Intent::Show(ui::Page::Settings)).unwrap();
+        app.submit(Intent::InstallDesktopUpdate("8.0.0".into()))
+            .unwrap();
+        crate::runtime::sleep(Duration::from_millis(50)).await;
+        let after = app.snapshot();
+        assert!(!after.desktop_update.installing && after.desktop_update.installed.is_none());
+        assert!(
+            after.connection.revision().is_some(),
+            "an unchecked release never disconnects the backend"
+        );
+        app.shutdown();
     }
 
     #[compio::test]
@@ -12154,6 +12380,224 @@ mod workspace_page_tests {
     }
 
     #[compio::test]
+    async fn transcript_is_visible_while_pending_inputs_are_still_loading() {
+        use workspace_support::{operation, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let response = transcript_snapshot(
+                    json!([{"id":"msg_one","type":"user","text":"ready","time":{"created":1}}]),
+                    None,
+                );
+                let name = operation(&request).diagnostic_name.as_str();
+                match name {
+                    "session.get" => std::future::pending().await,
+                    "session.snapshot" => Ok(success(request, response)),
+                    "session.pending.list" => std::future::pending().await,
+                    _ => {
+                        assert_eq!(
+                            operation(&request).mutation,
+                            ycoding_protocol::v5::MutationClass::Read as i32,
+                            "{name}"
+                        );
+                        Err(crate::client::ClientError::Unavailable)
+                    }
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        let mut loading = std::pin::pin!(refresh(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    chat: true,
+                    ..Reads::default()
+                },
+                selected: view.selected.clone(),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            }
+        ));
+        assert!(futures_util::poll!(&mut loading).is_pending());
+        let state = lock(&snapshot);
+        assert!(matches!(state.chat.pending_inputs, ui::Read::Loading));
+        assert!(
+            matches!(&state.chat.transcript, ui::Read::Ready(rows) if rows.value[0].text == "ready")
+        );
+        assert_eq!(state.chat.session.as_ref().unwrap().id, "ses_example");
+    }
+
+    #[compio::test]
+    async fn transcript_does_not_publish_after_switching_to_an_unloaded_session() {
+        let gate = Arc::new(maitake_sync::WaitQueue::new());
+        let client = workspace_support::Script::new({
+            let gate = gate.clone();
+            move |request| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    let response = transcript_snapshot(json!([]), None);
+                    match workspace_support::operation(&request)
+                        .diagnostic_name
+                        .as_str()
+                    {
+                        "session.snapshot" => {
+                            let _ = gate.wait().await;
+                            Ok(workspace_support::success(request, response))
+                        }
+                        _ => Err(crate::client::ClientError::Unavailable),
+                    }
+                })
+            }
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        let mut loading = std::pin::pin!(refresh(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    chat: true,
+                    ..Reads::default()
+                },
+                selected: view.selected.clone(),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            }
+        ));
+        assert!(futures_util::poll!(&mut loading).is_pending());
+        update(&snapshot, |state| {
+            clear_chat(state);
+            state.chat.selected_session = Some("ses_other".into());
+        });
+        gate.wake();
+        loading.await;
+        let state = lock(&snapshot);
+        assert!(state.chat.session.is_none());
+        assert!(state.chat.transcript_pages.is_none());
+        assert!(matches!(state.chat.pending_inputs, ui::Read::Unavailable));
+    }
+
+    fn unavailable_snapshot(
+        request: ycoding_protocol::v5::Request,
+    ) -> ycoding_protocol::v5::Result {
+        use ycoding_protocol::{domain_json, v5};
+        let op = workspace_support::operation(&request);
+        let type_name = "ycoding.v5.InvalidRequestError".to_string();
+        let payload = domain_json::encode(&type_name, &workspace_support::json_domain(json!({
+            "_tag":"InvalidRequestError", "kind":"unavailable", "message":"Session store unavailable"
+        })), 1024).unwrap();
+        v5::Result {
+            request_id: request.request_id,
+            operation_id: op.operation_id,
+            settlement: op.settlement,
+            outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                type_name,
+                payload,
+            })),
+        }
+    }
+
+    #[compio::test]
+    async fn transcript_unavailable_recovers_a_smaller_head_and_preserves_confirmed_rows() {
+        use workspace_support::{assert_request_data, operation, success};
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let count = count.clone();
+            Box::pin(async move {
+                let response = transcript_snapshot(
+                    json!([{"id":"msg_one","type":"user","text":"hello","time":{"created":1}}]),
+                    Some("previous"),
+                );
+                match operation(&request).diagnostic_name.as_str() {
+                    "session.get" => Ok(success(
+                        request,
+                        json!({"data":response["data"]["session"]}),
+                    )),
+                    "session.snapshot" => {
+                        let index = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let limit = if matches!(index, 1 | 3) { 12 } else { 100 };
+                        assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":"ses_example"},"query":{"limit":limit}}),
+                        );
+                        match index {
+                            0 | 2 | 3 => Ok(unavailable_snapshot(request)),
+                            1 | 4 => Ok(success(request, response)),
+                            _ => panic!("unbounded snapshot recovery"),
+                        }
+                    }
+                    other => panic!("unexpected operation {other}"),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        for expected in [2, 4, 5] {
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        transcript: true,
+                        ..Reads::default()
+                    },
+                    selected: view.selected.clone(),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+            .await;
+            let state = lock(&snapshot);
+            assert!(
+                matches!(&state.chat.transcript, ui::Read::Ready(rows) if rows.value[0].text == "hello")
+            );
+            assert_eq!(
+                state
+                    .chat
+                    .transcript_pages
+                    .as_ref()
+                    .unwrap()
+                    .page
+                    .before
+                    .as_deref(),
+                Some("previous")
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), expected);
+            assert_eq!(
+                state.chat.transcript_refresh_error.as_deref(),
+                (expected == 4)
+                    .then_some("Could not load the conversation: Session store unavailable")
+            );
+        }
+    }
+
+    #[compio::test]
     async fn transcript_reads_a_bounded_session_snapshot() {
         let client = workspace_support::Script::new(|request| {
             Box::pin(async move {
@@ -12176,7 +12620,7 @@ mod workspace_page_tests {
         let lease = workspace.lease(Some(1), false).unwrap();
         assert!(lease.client.snapshot_head_source().is_none());
         let (session, page) = workspace
-            .transcript_head(&lease, "ses_example", None)
+            .transcript_head(&lease, "ses_example", None, None)
             .await
             .unwrap();
         assert_eq!(session.item.id, "ses_example");
@@ -12195,15 +12639,18 @@ mod workspace_page_tests {
                     workspace_support::operation(&request).diagnostic_name,
                     "session.snapshot"
                 );
-                if step == 1 {
+                if step > 0 {
                     let payload = workspace_support::request_data(&request);
                     let payload = ycoding_client::to_json(payload).unwrap();
                     let actual: Value =
                         serde_json::from_str(&ycoding_schema::stringify_json(&payload)).unwrap();
                     assert_eq!(
                         actual,
-                        json!({"params":{"sessionID":"ses_example"},"query":{"limit":100,"before":"cursor-1"}})
+                        json!({"params":{"sessionID":"ses_example"},"query":{"limit":if step == 1 {100} else {12},"before":"cursor-1"}})
                     );
+                    if step == 1 {
+                        return Ok(unavailable_snapshot(request));
+                    }
                 }
                 let messages = if step == 0 {
                     json!([{"id":"msg_new","type":"user","text":"new","time":{"created":2}}])
@@ -12242,7 +12689,132 @@ mod workspace_page_tests {
             ["old", "new"]
         );
         assert!(combined.page.before.is_none());
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[compio::test]
+    async fn transcript_find_pages_until_an_older_match_and_rejects_a_switched_owner() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sequence = calls.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let step = sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.snapshot"
+                );
+                let data =
+                    ycoding_client::to_json(workspace_support::request_data(&request)).unwrap();
+                let data: Value =
+                    serde_json::from_str(&ycoding_schema::stringify_json(&data)).unwrap();
+                assert_eq!(data["params"]["sessionID"], "ses_example");
+                let (cursor, next, message, text) = [
+                    (None, Some("first"), "msg_head", "recent"),
+                    (Some("first"), Some("second"), "msg_middle", "middle"),
+                    (Some("second"), None, "msg_match", "hidden needle"),
+                ][step];
+                assert_eq!(data["query"]["before"].as_str(), cursor);
+                Ok(workspace_support::success(
+                    request,
+                    transcript_snapshot(
+                        json!([{"id":message,"type":"user","text":text,"time":{"created":3-step}}]),
+                        next,
+                    ),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let head = workspace
+            .transcript("ses_example")
+            .await
+            .unwrap()
+            .value
+            .data
+            .page;
+        let connection = ui::Connection {
+            phase: ui::ConnectionPhase::Ready {
+                revision: 1,
+                version: "fixture".into(),
+                pid: 1,
+            },
+            ..Default::default()
+        };
+        let mut state = ui::State {
+            page: ui::Page::Chat,
+            chat: ui::Chat {
+                selected_session: Some("ses_example".into()),
+                transcript: ui::Read::Ready(ui::AtRevision {
+                    revision: 1,
+                    value: vec![],
+                }),
+                transcript_pages: Some(ui::TranscriptPages {
+                    revision: 1,
+                    generation: connection.generation,
+                    page: head,
+                    loading: false,
+                    error: None,
+                    prepend: 0,
+                }),
+                ..Default::default()
+            },
+            connection,
+            ..Default::default()
+        };
+        assert_eq!(ui::find_transcript_page(&state, ""), None);
+        for expected in ["first", "second"] {
+            let Some(Intent::MoreTranscript {
+                revision,
+                session_id,
+                cursor,
+            }) = ui::find_transcript_page(&state, "needle")
+            else {
+                panic!("missing find page for {expected}");
+            };
+            assert_eq!(cursor, expected);
+            let generation =
+                claim_transcript_page(&mut state, revision, &session_id, &cursor).unwrap();
+            assert_eq!(ui::find_transcript_page(&state, "needle"), None);
+            let result = workspace.transcript_page(&session_id, Some(&cursor)).await;
+            if expected == "second" {
+                let mut switched = state.clone();
+                switched.chat.selected_session = Some("ses_other".into());
+                let page = result.as_ref().unwrap().value.data.page.clone();
+                let late = workspace::AtRevision {
+                    revision,
+                    value: workspace::SessionData {
+                        session_id: session_id.clone(),
+                        data: Workspace::project_transcript(page).unwrap(),
+                    },
+                };
+                settle_transcript_page(
+                    &mut switched,
+                    revision,
+                    generation,
+                    &session_id,
+                    &cursor,
+                    Ok(late),
+                );
+                assert_eq!(switched.chat.transcript, state.chat.transcript);
+                assert_eq!(ui::find_transcript_page(&switched, "needle"), None);
+            }
+            settle_transcript_page(
+                &mut state,
+                revision,
+                generation,
+                &session_id,
+                &cursor,
+                result,
+            );
+        }
+        let mut found = crate::view::displayable(&state.chat.transcript, &state.connection)
+            .unwrap()
+            .clone();
+        crate::view::filter_transcript(&mut found, "needle");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "hidden needle");
+        assert_eq!(ui::find_transcript_page(&state, "needle"), None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[compio::test]

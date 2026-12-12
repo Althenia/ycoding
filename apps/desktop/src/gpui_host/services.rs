@@ -390,11 +390,18 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> AnyElement {
         if enabled {
-            self.button(id, label, None, Action::ServiceForm(form))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.accent_graphic))
-                .hover(move |style| style.bg(rgb(palette.hover)))
-                .into_any_element()
+            let destructive = matches!(
+                form,
+                Form::Credential(_, CredentialAction::Remove) | Form::Mcp(_, McpAction::Remove)
+            );
+            shell::text_action(
+                self.button(id, label, None, Action::ServiceForm(form)),
+                palette,
+            )
+            .when(destructive, |button| {
+                button.text_color(rgb(palette.danger_ink))
+            })
+            .into_any_element()
         } else {
             div()
                 .text_color(rgb(palette.tertiary_ink))
@@ -452,23 +459,32 @@ impl Desktop {
         let palette = self.window_palette(window);
         let search = column()
             .flex_1()
-            .child(title("Search providers"))
-            .child(self.field(
-                "service-provider-search",
-                "Search providers",
-                "",
-                None,
-                window,
-                cx,
-            ));
+            .child(panels::caps("Search providers", palette))
+            .child(
+                panels::field_frame(
+                    self.field(
+                        "service-provider-search",
+                        "Search providers",
+                        "",
+                        None,
+                        window,
+                        cx,
+                    ),
+                    palette,
+                )
+                .max_w_full(),
+            );
         let refresh = if self.state.system_busy {
             disabled("Refresh providers").into_any_element()
         } else {
-            self.button(
-                "refresh-providers",
-                "Refresh providers",
-                None,
-                Action::RefreshSystem(management::Tab::Providers),
+            shell::text_action(
+                self.button(
+                    "refresh-providers",
+                    "Refresh providers",
+                    None,
+                    Action::RefreshSystem(management::Tab::Providers),
+                ),
+                palette,
             )
             .into_any_element()
         };
@@ -483,7 +499,11 @@ impl Desktop {
         let mut panel = column().min_w_0();
         if let Some(attempt) = self.state.service_attempt.clone() {
             let active = active_authorization(&attempt);
-            panel = panel.child(title("Provider authorization"));
+            panel = shell::paper(panel, palette).p_6().child(panels::page_head(
+                "Providers · Authorization",
+                "Provider authorization",
+                palette,
+            ));
             for key in ["status", "instructions", "message"] {
                 if let Some(value) = text(&attempt.details, key) {
                     panel = panel.child(view::safe_text(value));
@@ -676,21 +696,28 @@ impl Desktop {
                             panel = panel.child(view::safe_text(label));
                             let options = rows(property(prompt, "options"));
                             if options.is_empty() {
-                                panel =
-                                    panel.child(self.field(&field, label, "", None, window, cx));
+                                panel = panel.child(panels::field_frame(
+                                    self.field(&field, label, "", None, window, cx),
+                                    palette,
+                                ));
                             } else {
                                 for (index, option) in options.iter().enumerate() {
                                     let Some(value) = text(option, "value") else {
                                         continue;
                                     };
-                                    panel = panel.child(self.button(
-                                        format!("{field}-{index}"),
-                                        view::safe_text(text(option, "label").unwrap_or(value)),
-                                        Some(current(key) == value),
-                                        Action::ServiceForm(Form::SelectInput(
-                                            field.clone(),
-                                            value.into(),
-                                        )),
+                                    let active = current(key) == value;
+                                    panel = panel.child(panels::choice(
+                                        self.button(
+                                            format!("{field}-{index}"),
+                                            view::safe_text(text(option, "label").unwrap_or(value)),
+                                            Some(active),
+                                            Action::ServiceForm(Form::SelectInput(
+                                                field.clone(),
+                                                value.into(),
+                                            )),
+                                        ),
+                                        active,
+                                        palette,
                                     ));
                                 }
                             }
@@ -790,7 +817,7 @@ impl Desktop {
         result.child(provider_layout(registry, panel, palette))
     }
 
-    fn window_palette(&self, window: &Window) -> presentation::ShellPalette {
+    pub(super) fn window_palette(&self, window: &Window) -> presentation::ShellPalette {
         let dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -844,14 +871,10 @@ impl Desktop {
                 .hover(move |style| style.bg(rgb(palette.hover)))
         };
         let servers = rows(system.sections.get("MCP servers"));
-        let mut list = column()
+        let mut list = shell::paper(column(), palette)
             .w(gpui::relative(0.36))
             .flex_none()
             .overflow_hidden()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.sheet))
             .child(
                 div()
                     .flex()
@@ -884,12 +907,12 @@ impl Desktop {
                 continue;
             };
             let status = text(server, "status").unwrap_or("Status unreported");
-            let ink = match status.to_ascii_lowercase().as_str() {
-                "connected" => palette.success_ink,
+            let (ink, dot) = match status.to_ascii_lowercase().as_str() {
+                "connected" => (palette.success_ink, palette.success_graphic),
                 "failed" | "error" | "needs_auth" | "needs_client_registration" => {
-                    palette.danger_ink
+                    (palette.danger_ink, palette.danger_graphic)
                 }
-                _ => palette.secondary_ink,
+                _ => (palette.secondary_ink, palette.tertiary_ink),
             };
             let mut actions = div().flex().flex_wrap().items_center().gap_3().ml(px(-8.));
             for (label, action) in [
@@ -916,25 +939,18 @@ impl Desktop {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .justify_between()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 div()
                                     .min_w_0()
-                                    .truncate()
                                     .text_size(px(15.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(palette.ink))
                                     .child(view::safe_text(name)),
                             )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(13.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ink))
-                                    .child(view::safe_text(status)),
-                            ),
+                            .child(shell::state_mark(view::safe_text(status), ink, dot)),
                     )
                     .when_some(text(server, "error"), |row, error| {
                         row.child(
@@ -948,15 +964,11 @@ impl Desktop {
                     .child(actions),
             );
         }
-        let mut add = column()
+        let mut add = shell::paper(column(), palette)
             .flex_1()
             .min_w_0()
             .gap_2()
             .p(px(28.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.sheet))
             .child(
                 div()
                     .font_family("Georgia")
@@ -1094,14 +1106,10 @@ fn provider_registry_panel(
         .iter()
         .filter(|row| provider_matches(row.name, row.id, query))
         .collect::<Vec<_>>();
-    let mut registry = column()
+    let mut registry = shell::paper(column(), palette)
         .w(gpui::relative(0.33))
         .flex_none()
         .overflow_hidden()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .bg(rgb(palette.sheet))
         .scene_probe("provider-registry")
         .debug_selector(|| "provider-registry".into())
         .child(
@@ -1169,14 +1177,10 @@ fn provider_layout(registry: Div, detail: Div, palette: presentation::ShellPalet
         .debug_selector(|| "provider-discovery".into())
         .child(registry)
         .child(
-            detail
+            shell::paper(detail, palette)
                 .flex_1()
                 .gap_2()
                 .p(px(28.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(palette.divider))
-                .bg(rgb(palette.sheet))
                 .scene_probe("provider-detail")
                 .debug_selector(|| "provider-detail".into()),
         )
@@ -1184,21 +1188,12 @@ fn provider_layout(registry: Div, detail: Div, palette: presentation::ShellPalet
 
 /// A provider's connection state as text: sage when a credential is connected.
 fn connection_state(connected: bool, palette: presentation::ShellPalette) -> Div {
-    let (glyph, word, ink) = if connected {
-        ("●", "Connected", palette.success_ink)
+    let (word, ink, dot) = if connected {
+        ("Connected", palette.success_ink, palette.success_graphic)
     } else {
-        ("○", "Not connected", palette.secondary_ink)
+        ("Not connected", palette.secondary_ink, palette.tertiary_ink)
     };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .text_size(px(13.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(ink))
-        .child(glyph)
-        .child(word)
+    shell::state_mark(word, ink, dot)
 }
 
 /// A registry row: a hairline above, the current one with an accent bar and the hover plane.

@@ -11,6 +11,12 @@ const phoneRule = (header: string) => declarationsWhere(sheet, (rule) => rule.he
 const metadataRule = (header: string) => phoneRule(`:is(.composer__summary, .session-status--metadata) ${header}`)
 const baseRule = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
 
+test("Atelier Goal details use a paper sheet with plain set and stop actions", () => {
+  expect(baseRule(".session-status__popover")).toMatchObject({ "border-radius": "var(--yc-radius-sheet)", "box-shadow": "var(--yc-elevation-float)" })
+  expect(baseRule(":is(.session-status__goal-popover,.session-status__goal-sheet) button")).toMatchObject({ background: "transparent", color: "var(--yc-accent-ink)", "min-block-size": "var(--yc-hit-min)" })
+  expect(baseRule(':is(.session-status__goal-popover,.session-status__goal-sheet) button:not([type="submit"])')).toEqual({ color: "var(--yc-danger-ink)" })
+})
+
 test("the composer has no bottom-left Working status or portalled activity replacement", async () => {
   const composer = await Bun.file(new URL("./composer.tsx", import.meta.url)).text()
   expect(composer).not.toContain("TranscriptActivityRow")

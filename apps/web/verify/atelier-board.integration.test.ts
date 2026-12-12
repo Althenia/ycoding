@@ -36,7 +36,7 @@ test("the Canvas lays the unit out as role lanes, opens the Focus Sheet at its p
     expect(await page.evaluate(`document.querySelector('.atelier-tabs [aria-selected="true"]')?.textContent.trim()`)).toBe("Board")
     expect(await page.evaluate(`[...document.querySelectorAll('.atelier-tabs [role="tab"]')].map((radio) => radio.textContent.trim())`, decodeArray(decodeString))).toEqual(["Board", "Focus", "Timeline"])
     expect(await page.evaluate(`document.querySelector('.conversation-pane').dataset.sessionView`)).toBe("board")
-    expect(await page.evaluate(`(() => { const lanes = [...document.querySelectorAll('.canvas__lane')].map((lane) => lane.getBoundingClientRect().left); return lanes.length >= 2 && lanes.every((left, index) => index === 0 || left > lanes[index - 1]) })()`)).toBe(true)
+    expect(await page.evaluate(`(() => { const lanes = [...document.querySelectorAll('.canvas__group[data-latest] .canvas__lane')].map((lane) => lane.getBoundingClientRect().left); return lanes.length >= 2 && lanes.every((left, index) => index === 0 || left > lanes[index - 1]) })()`)).toBe(true)
     const prompt = await page.evaluate(`document.querySelector('.canvas .board-sheet[data-kind="prompt"]').dataset.sheetId`)
     const agent = await page.evaluate(`(() => { const sheet = document.querySelector('.canvas .board-sheet[data-kind="agent"]'); sheet.focus(); return sheet.dataset.sheetId })()`)
     await page.pressKey("Enter", "Enter", 13, "\r")
@@ -56,12 +56,57 @@ test("the Canvas shows real prompt media and previews recorded patch lines", asy
   const page = await open("scenario=atelier-showcase-1440&sessionView=board&details=folded&theme=light")
   try {
     await until(page, `Boolean(document.querySelector('.canvas [data-kind="prompt"] img')?.naturalWidth)`, "the managed image")
-    await until(page, `document.querySelectorAll('.canvas__lane').length === 4`, "all four lanes")
+    await until(page, `document.querySelectorAll('.canvas__group[data-latest] .canvas__lane').length === 4`, "all four lanes")
     await until(page, `(() => { const dock = document.querySelector('.board-zoom')?.getBoundingClientRect(); const composer = document.querySelector('.composer__body')?.getBoundingClientRect(); return dock && composer && dock.bottom <= composer.top && composer.top - dock.bottom < 48 && dock.right >= innerWidth * .9 })()`, "the bottom-right dock resting clear above the composer")
     const patch = await page.evaluate(`document.querySelector('.canvas [data-kind="diff"] .board-sheet__patch')?.textContent ?? ''`)
     expect(patch).toContain("@@")
     expect(patch).toContain("self.backoff.next()")
     expect(patch).toContain(".min(MAX_DELAY)")
+  } finally { await page.close() }
+}, 60_000)
+
+test("working Board borders and incoming wires animate in place, while settled work stays still", async () => {
+  const page = await open("scenario=atelier-board-1440&sessionView=board&details=folded&theme=light&gates=none")
+  try {
+    await until(page, `document.querySelector('[data-sheet-id="subagent:ses_audit_moq"][data-status="running"]') !== null && document.querySelector('[data-sheet-id="subagent:ses_audit_ws"][data-status="completed"]') !== null && document.querySelector('.canvas__wire[data-to="subagent:ses_audit_ws"]') !== null && !document.querySelector('.canvas[data-entering]')`, "the resident agents and measured dependency wires")
+    const marks = `(() => {
+      return ['agent:msg_board_audit', 'subagent:ses_audit_moq', 'subagent:ses_audit_ws'].map((id) => {
+        const sheet = document.querySelector('[data-sheet-id="' + id + '"]')
+        const wire = document.querySelector('.canvas__wire[data-to="' + id + '"] .canvas__wire-path')
+        const edge = getComputedStyle(sheet, '::after')
+        return { ring: edge.content !== 'none' && edge.boxShadow !== 'none', glow: edge.animationName, flow: getComputedStyle(wire).animationName }
+      })
+    })()`
+    expect(await page.evaluate(marks)).toEqual([
+      { ring: true, glow: "board-working-glow", flow: "wire-flow" },
+      { ring: true, glow: "board-working-glow", flow: "wire-flow" },
+      { ring: false, glow: "none", flow: "none" },
+    ])
+    expect(await page.evaluate(`(() => {
+      const sheet = document.querySelector('[data-sheet-id="agent:msg_board_audit"]')
+      const path = document.querySelector('.canvas__wire[data-to="agent:msg_board_audit"] .canvas__wire-path')
+      if (getComputedStyle(path.parentElement).display === 'none') return false
+      const flow = path.getAnimations().find((animation) => animation.animationName === 'wire-flow')
+      const glow = sheet.getAnimations({ subtree: true }).find((animation) => animation.animationName === 'board-working-glow')
+      flow.pause()
+      glow.pause()
+      const at = (fraction) => {
+        flow.currentTime = flow.effect.getTiming().duration * fraction
+        glow.currentTime = glow.effect.getTiming().duration * fraction
+        const rect = sheet.getBoundingClientRect()
+        return { dash: parseFloat(getComputedStyle(path).strokeDashoffset), opacity: getComputedStyle(sheet, '::after').opacity, rect: [rect.x, rect.y, rect.width, rect.height].join(',') }
+      }
+      const early = at(.1), later = at(.5)
+      flow.play()
+      glow.play()
+      return later.dash < early.dash && later.opacity !== early.opacity && later.rect === early.rect
+    })()`, decodeBoolean)).toBe(true)
+    const still = [{ ring: true, glow: "none", flow: "none" }, { ring: true, glow: "none", flow: "none" }, { ring: false, glow: "none", flow: "none" }]
+    await page.evaluate(`document.documentElement.dataset.animations = 'off'`)
+    expect(await page.evaluate(marks)).toEqual(still)
+    await page.evaluate(`delete document.documentElement.dataset.animations`)
+    await page.setReducedMotion(true)
+    expect(await page.evaluate(marks)).toEqual(still)
   } finally { await page.close() }
 }, 60_000)
 
@@ -129,32 +174,52 @@ test("Focus folds process behind Details until the reader opens it, keeping the 
   } finally { await page.close() }
 }, 60_000)
 
-for (const [width, height, lanes, wires] of [[1440, 900, 3, true], [1024, 800, 2, false], [390, 844, 1, false]] as const) {
-  test(`${width}px: the Canvas reflows into ${lanes} column${lanes === 1 ? "" : "s"} and ${wires ? "draws" : "draws no"} wires`, async () => {
+for (const [width, height, columns, dependencies] of [[1440, 900, 4, true], [1024, 800, 2, false], [390, 844, 1, false]] as const) {
+  test(`${width}px: each Board unit reflows into at most ${columns} column${columns === 1 ? "" : "s"}, ${dependencies ? "draws" : "hides"} dependency wires and keeps its chronological connectors`, async () => {
     const page = await open(`scenario=atelier-board-1440&sessionView=board&details=folded&theme=light`, width, height)
     try {
-      await until(page, `document.querySelector('.canvas .board-sheet[data-kind="agent"]') !== null`, "canvas sheets")
-      expect(await page.evaluate(`new Set([...document.querySelectorAll('.canvas__lane .board-sheet')].map((sheet) => Math.round(sheet.getBoundingClientRect().left))).size`)).toBe(lanes)
-      expect(await page.evaluate(`getComputedStyle(document.querySelector('.canvas__wires')).display !== 'none'`)).toBe(wires)
+      await until(page, `document.querySelectorAll('.canvas__group').length === 3 && document.querySelectorAll('.canvas__wire[data-tone="chronology"]').length === 2`, "every unit and its connectors")
+      const lefts = Number(await page.evaluate(`new Set([...document.querySelectorAll('.canvas__lane .board-sheet')].map((sheet) => Math.round(sheet.getBoundingClientRect().left))).size`))
+      const laneKinds = Number(await page.evaluate(`new Set([...document.querySelectorAll('.canvas__lane')].map((lane) => lane.dataset.lane)).size`))
+      expect(lefts).toBe(Math.min(columns, laneKinds))
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
-      if (wires) {
-        expect(await page.evaluate(`[...document.querySelectorAll('.canvas__wire')].every((wire) => wire.querySelector('.canvas__wire-path').getAttribute('d')?.startsWith('M'))`)).toBe(true)
-        expect(await page.evaluate(`[...document.querySelectorAll('.canvas__wire')].map((wire) => wire.dataset.from + '>' + wire.dataset.to).some((link) => /^prompt:.*>agent:/.test(link))`)).toBe(true)
-      }
+      expect(await page.evaluate(`[...document.querySelectorAll('.canvas__wire[data-tone="chronology"]')].every((wire) => getComputedStyle(wire).display !== 'none' && wire.querySelector('.canvas__wire-path').getAttribute('d')?.startsWith('M'))`)).toBe(true)
+      expect(await page.evaluate(`[...document.querySelectorAll('.canvas__wire:not([data-tone="chronology"])')].some((wire) => getComputedStyle(wire).display !== 'none')`)).toBe(dependencies)
+      if (dependencies) expect(await page.evaluate(`[...document.querySelectorAll('.canvas__wire')].map((wire) => wire.dataset.from + '>' + wire.dataset.to).some((link) => /^prompt:.*>agent:/.test(link))`)).toBe(true)
     } finally { await page.close() }
   }, 60_000)
 }
 
-test("the pager moves between prompt units and Follow latest returns to the newest", async () => {
+test("the Board stacks every resident unit with no pager, opens on the newest and renders its gate once", async () => {
   const page = await open("scenario=atelier-board-1440&sessionView=board&details=folded&theme=light")
   try {
-    await until(page, `document.querySelector('.canvas__position')?.textContent === 'Prompt 3 of 3'`, "the newest unit")
-    await page.evaluate(`document.querySelector('[aria-label="Previous prompt"]').click()`)
-    await until(page, `document.querySelector('.canvas__position')?.textContent === 'Prompt 2 of 3' && document.querySelector('.canvas__follow') !== null`, "the previous unit")
-    expect(await page.evaluate(`document.querySelector('.board-sheet[data-kind="prompt"] .sheet__title').textContent`)).toMatch(/Cap the backoff/)
-    expect(await page.evaluate(`document.querySelector('.board-sheet[data-kind="gate"]') === null`)).toBe(true)
-    await page.evaluate(`document.querySelector('.canvas__follow').click()`)
-    await until(page, `document.querySelector('.canvas__position')?.textContent === 'Prompt 3 of 3' && document.querySelector('.canvas__follow') === null`, "following the newest unit")
+    await until(page, `document.querySelectorAll('.canvas__group').length === 3`, "every resident unit")
+    expect(await page.evaluate(`document.querySelector('.canvas__pager, .canvas__position, [aria-label="Previous prompt"]') === null`)).toBe(true)
+    expect(await page.evaluate(`[...document.querySelectorAll('.canvas__group')].map((group) => group.querySelector('.board-sheet[data-kind="prompt"] .sheet__title').textContent)`, decodeArray(decodeString))).toEqual([
+      expect.stringMatching(/Trace how the relay/), expect.stringMatching(/Cap the backoff/), expect.stringMatching(/Check the other transports/),
+    ])
+    expect(await page.evaluate(`document.querySelectorAll('.board-sheet[data-kind="gate"]').length === document.querySelectorAll('.canvas__group[data-latest] .board-sheet[data-kind="gate"]').length`)).toBe(true)
+    await until(page, `(() => { const scroll = document.querySelector('.workspace__scroll').getBoundingClientRect(); const newest = document.querySelector('.canvas__group[data-latest]').getBoundingClientRect(); const root = document.querySelector('.workspace__scroll'); return newest.top >= scroll.top - 1 && newest.top < scroll.bottom - 200 && (newest.top < scroll.top + 120 || root.scrollTop >= root.scrollHeight - root.clientHeight - 1) })()`, "the newest unit at the top of the view, or as high as the desk scrolls")
+    expect(await page.evaluate(`document.querySelector('.canvas__newest') === null`)).toBe(true)
+  } finally { await page.close() }
+}, 60_000)
+
+test("live updates keep every Board sheet mounted and the reader's place, and Newest prompt returns to the newest unit", async () => {
+  const page = await open("scenario=atelier-showcase-1440&sessionView=board&details=folded&theme=light&promptImages=wide")
+  try {
+    await until(page, `document.querySelectorAll('.canvas__group[data-latest] .board-sheet__images img').length === 2 && [...document.querySelectorAll('.canvas__group[data-latest] .board-sheet__images img')].every((image) => image.complete && image.naturalWidth > 0)`, "both prompt images")
+    expect(await page.evaluate(`[...document.querySelectorAll('.canvas__group[data-latest] .board-sheet__images img')].map((image) => { const box = image.getBoundingClientRect(); return Math.abs(box.width / box.height - image.naturalWidth / image.naturalHeight) < 0.2 && box.width > 0 })`, decodeArray(decodeBoolean))).toEqual([true, true])
+    expect(await page.evaluate(`(() => { const sheet = document.querySelector('.canvas__group[data-latest] .board-sheet[data-kind="prompt"]').getBoundingClientRect(); const meta = document.querySelector('.canvas__group[data-latest] .board-sheet[data-kind="prompt"] .board-sheet__meta').getBoundingClientRect(); return meta.height > 0 && meta.bottom <= sheet.bottom })()`)).toBe(true)
+    await page.wheel(700, 400, 0, -4000)
+    await until(page, `document.querySelector('.workspace__scroll').scrollTop === 0 && document.querySelector('.canvas__newest') !== null`, "the oldest unit in view with a way back")
+    await page.evaluate(`(() => { document.querySelectorAll('.canvas .board-sheet, .canvas img').forEach((node) => { node.dataset.probe = '1' }); window.boardTop = document.querySelector('.canvas__group').getBoundingClientRect().top; window.boardRemoved = 0; new MutationObserver((records) => records.forEach((record) => record.removedNodes.forEach((node) => { if (node.nodeType === 1 && (node.matches('.board-sheet, img') || node.querySelector('.board-sheet, img'))) window.boardRemoved++ }))).observe(document.querySelector('.canvas'), { childList: true, subtree: true }); return true })()`)
+    await page.evaluate(`(() => { const sid = new URLSearchParams(location.search).get('session_id'); let seq = 900000; window.remoteEmit({ type: 'session.step.started', durable: { aggregateID: sid, seq: seq++, version: 1 }, data: { assistantMessageID: 'probe_live', agent: 'god', model: { providerID: 'openai', id: 'gpt-6' } } }); window.remoteEmit({ type: 'session.text.started', durable: { aggregateID: sid, seq: seq++, version: 1 }, data: { assistantMessageID: 'probe_live', ordinal: 0 } }); for (let i = 0; i < 10; i++) window.remoteEmit({ type: 'session.text.delta', data: { assistantMessageID: 'probe_live', ordinal: 0, delta: 'token ' + i + ' ' } }); return true })()`)
+    await Bun.sleep(400)
+    expect(await page.evaluate(`window.boardRemoved`)).toBe(0)
+    expect(await page.evaluate(`[...document.querySelectorAll('.canvas .board-sheet, .canvas__group img')].every((node) => node.dataset.probe === '1')`)).toBe(true)
+    expect(await page.evaluate(`Math.abs(document.querySelector('.canvas__group').getBoundingClientRect().top - window.boardTop) <= 1`)).toBe(true)
+    await page.evaluate(`document.querySelector('.canvas__newest').click()`)
+    await until(page, `(() => { const scroll = document.querySelector('.workspace__scroll').getBoundingClientRect(); const newest = document.querySelector('.canvas__group[data-latest]').getBoundingClientRect(); return newest.top < scroll.bottom && newest.bottom > scroll.top && document.querySelector('.canvas__newest') === null })()`, "the newest unit again")
   } finally { await page.close() }
 }, 60_000)
 
@@ -196,6 +261,10 @@ for (const [width, height] of [[1440, 440], [390, 844]] as const) {
     const page = await open(`scenario=atelier-board-${width}&sessionView=board&details=folded&theme=light`, width, height)
     try {
       await until(page, `document.querySelector('.board-sheet[data-kind="gate"] .request') !== null`, "the gate sheet")
+      if (width === 1440) {
+        await page.wheel(width / 2, 200, 0, -4000)
+        await until(page, `document.querySelector('.workspace__scroll').scrollTop === 0`, "the oldest unit in view")
+      }
       await until(page, `document.querySelector('.needs-you') !== null`, "the Needs you control")
       expect(await page.evaluate(`document.querySelectorAll('.board-sheet[data-kind="gate"]').length`)).toBe(1)
       expect(await page.evaluate(`document.querySelectorAll('#pending-requests .request').length`)).toBe(0)
@@ -225,6 +294,8 @@ for (const [width, height] of [[1440, 440], [390, 844]] as const) {
 test("scrolling a decision that was reached out of reach brings Needs you back", async () => {
   const page = await open("scenario=atelier-board-1440&sessionView=board&details=folded&theme=light", 1440, 440)
   try {
+    await until(page, `document.querySelector('.board-sheet[data-kind="gate"] .request') !== null`, "the gate sheet")
+    await page.wheel(720, 200, 0, -4000)
     await until(page, `document.querySelector('.needs-you') !== null`, "the Needs you control")
     await click(page, await center(page, ".needs-you"))
     await until(page, `document.querySelector('.needs-you') === null`, "the gate in reach")
@@ -299,7 +370,7 @@ for (const width of [1440, 1280]) test(`at ${width}px pending wires fan straight
         sharedOrigin: agent.length === 2 && Math.abs(agent[0].start.x - agent[1].start.x) < 0.5 && Math.abs(agent[0].start.y - agent[1].start.y) < 0.5,
         orderedEnds: wires.every((wire, index) => index === 0 || wire.end.y > wires[index - 1].end.y),
         behind: (() => {
-          const diff = plane.querySelector('[data-sheet-id^="diff"]').getBoundingClientRect()
+          const diff = plane.querySelector('.canvas__group[data-latest] [data-sheet-id^="diff"]').getBoundingClientRect()
           const hits = [[0.3, 0.45], [0.5, 0.6], [0.7, 0.3], [0.5, 0.2]].map(([x, y]) => document.elementFromPoint(diff.left + diff.width * x, diff.top + diff.height * y))
           const wires = plane.querySelector('.canvas__wires')
           const sheets = [...plane.querySelectorAll('[data-sheet-id]')]

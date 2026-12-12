@@ -142,11 +142,14 @@ describe("wire animation lifetime", () => {
     expect(wiresLive([{ tone: "pending" }], false)).toBe(false)
   })
 
-  test("the Canvas subscribes to visibility only while a pending wire exists and carries the live flag from that state", async () => {
+  test("the Canvas shares visibility across working sheets and pending wires and releases its listener on unmount", async () => {
     const source = await Bun.file(new URL("board.tsx", import.meta.url)).text()
+    const visibility = await Bun.file(new URL("visibility.ts", import.meta.url)).text()
+    expect(source).toContain("const visible = createDocumentVisibility()")
+    expect(source).toContain("wiresLive(wires.value, visible())")
     expect(source).toContain('data-live={live() ? "" : undefined}')
-    expect(source).toMatch(/if \(!wires\(\)\.some\(\(wire\) => wire\.tone === "pending"\)\) return\n\s+const sync/)
-    expect(source).toContain('document.removeEventListener("visibilitychange", sync)')
+    expect(source).toContain('data-visible={visible() ? "" : undefined}')
+    expect(visibility).toContain('onCleanup(() => document.removeEventListener("visibilitychange", sync))')
     expect(source).toContain("staticMotion()")
   })
 })

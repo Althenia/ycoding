@@ -1,0 +1,96 @@
+import base64
+import json
+import os
+from pathlib import Path
+import plistlib
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+
+here = Path(__file__).resolve().parent
+bundle = f"app.ycoding.test.covered-window-{os.getpid()}"
+
+
+def wait_for(condition, events):
+    deadline = time.monotonic() + 8
+    while not condition():
+        if time.monotonic() > deadline:
+            raise TimeoutError("fixture or helper did not reach expected state: " + events.read_text())
+        time.sleep(0.02)
+
+
+def exercise(root, helper):
+    fixture = root / "CoveredWindow.app"
+    contents = fixture / "Contents"
+    binary = contents / "MacOS" / "probe"
+    binary.parent.mkdir(parents=True)
+    (contents / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": bundle, "CFBundleExecutable": "probe", "CFBundlePackageType": "APPL", "LSUIElement": True,
+    }))
+    subprocess.run(["swiftc", here / "CoveredWindow.swift", "-o", binary], check=True)
+    events = root / "events"
+    events.touch()
+    subprocess.run(["open", "-ng", "-a", fixture], check=True)
+    wait_for(lambda: "ready " in events.read_text(), events)
+    ready, pid, window = events.read_text().splitlines()[0].split()
+    assert ready == "ready"
+    target = dict(platform="macos", application="desktop", bundleID=bundle, pid=int(pid), windowID=int(window))
+    launch = root / "launch.json"
+    launch.write_text(json.dumps(dict(action="service", ownerPID=os.getpid(), controlDirectory=str(root))))
+    subprocess.run(["open", "-ng", "-a", helper, "--args", "--computer-control", launch], check=True)
+    endpoint = root / "computer-use.sock"
+    wait_for(endpoint.is_socket, events)
+    with socket.socket(socket.AF_UNIX) as client, client.makefile("rb") as stream:
+        client.settimeout(10)
+        client.connect(str(endpoint))
+        revision = None
+
+        def call(action, expected_error=None, **args):
+            nonlocal revision
+            request = dict(action="desktop." + action, owner=dict(sessionID="probe", callID=action),
+                           target=target, expectedRevision=revision, **args)
+            params = dict(request=request, deadlineUnixMilliseconds=time.time() * 1000 + 10000)
+            data = json.dumps(dict(jsonrpc="2.0", id=1, method="request", params=params)).encode()
+            client.sendall(struct.pack("<I", len(data)) + data)
+            length, = struct.unpack("<I", stream.read(4))
+            reply = json.loads(stream.read(length))["result"]
+            assert reply.get("code") == expected_error, (action, reply.get("code"), reply.get("message"), events.read_text())
+            if not expected_error:
+                revision = reply["revision"]
+            return reply
+
+        call("inspect")
+        for action in ("capture", "observe"):
+            snapshot = call(action)
+            assert base64.b64decode(snapshot["image"]).startswith(b"\xff\xd8")
+        button = next(e for e in snapshot["elements"] if e["role"] == "AXButton" and e["label"] == "Probe")
+        field = next(e for e in snapshot["elements"] if e["role"] == "AXTextField")
+
+        def center(element):
+            x, y, width, height = element["frame"]
+            return dict(x=round(x + width / 2), y=round(y + height / 2))
+
+        call("click", element=button["path"])
+        call("scroll", deltaX=0, deltaY=5, **center(button))
+        assert events.read_text().splitlines()[1:] == ["click", "scroll"], events.read_text()
+        call("type", "background_unavailable", text="wrong")
+        call("key", "background_unavailable", key="tab")
+        call("click", **center(button))
+        call("click", **center(field))
+        call("type", text="z")
+        wait_for(lambda: "typed" in events.read_text(), events)
+        settled = call("observe")
+        assert any(e["role"] == "AXTextField" and e.get("value") == "z" for e in settled["elements"])
+        history = events.read_text().splitlines()[1:]
+        assert history == ["click", "scroll", "down", "click", "down", "typed"], history
+
+
+if __name__ == "__main__":
+    app = Path(sys.argv[1]).resolve(strict=True)
+    subprocess.run(["sh", here.parent / "macos-signing.sh", "verify", "interaction", app], check=True)
+    with tempfile.TemporaryDirectory(prefix="cu-") as directory:
+        exercise(Path(directory), app)

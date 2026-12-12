@@ -100,7 +100,12 @@ pub const REMOVED: &[TableDeclaration] = &[
 ];
 
 pub fn with_removed(tables: &[TableDeclaration]) -> Vec<TableDeclaration> {
-    tables.iter().chain(REMOVED).copied().collect()
+    tables
+        .iter()
+        .chain(REMOVED)
+        .copied()
+        .filter(|table| !table.name.starts_with("session_transcript_"))
+        .collect()
 }
 
 pub fn removed(name: &str) -> bool {

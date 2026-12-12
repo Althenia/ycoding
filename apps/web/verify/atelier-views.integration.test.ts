@@ -33,6 +33,36 @@ const open = async (query: string, width = 1440, height = 900) => {
 const view = `document.querySelector('.conversation-pane')?.dataset.sessionView`
 const mounted = `({ canvas: document.querySelectorAll('.canvas').length, timeline: document.querySelectorAll('.timeline-view').length, transcript: document.querySelectorAll('.transcript').length, bars: document.querySelectorAll('.top-bar').length, inertBars: document.querySelectorAll('.top-bar[inert], .top-bar [inert]').length })`
 
+test("Focus prompt text fills its track on phones and wide screens with or without Context", async () => {
+  const page = await open("view=chat&acceptedPreview=1&sessionView=focus&details=folded")
+  try {
+    const prompt = `.transcript-navigation__item[data-spine="prompt"] .transcript-message__bubble-text`
+    for (const width of [1440, 390]) {
+      await page.setViewport(width, 900)
+      for (const expanded of [false, true]) {
+        if (expanded) {
+          await until(page, `!!document.querySelector('.companion-context-trigger')`, "Context trigger")
+          await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
+          await until(page, `!!document.querySelector('#companion-context:not([hidden])')`, "Context panel")
+        }
+        await until(page, `!!document.querySelector('${prompt}')`, "Focus prompt")
+        const gaps = await page.evaluate(`Array.from(document.querySelectorAll('${prompt}'), text => {
+          const track = text.closest('.transcript-message').getBoundingClientRect()
+          const body = text.querySelector('.transcript-md').getBoundingClientRect()
+          return Math.abs(track.right - body.right)
+        })`, decodeArray(decodeNumber))
+        expect(gaps.length).toBeGreaterThan(0)
+        expect(Math.max(...gaps), `${width}px, Context open: ${expanded}`).toBeLessThanOrEqual(1)
+        expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+        if (expanded) {
+          await page.evaluate(`document.querySelector('.companion__close, .companion__back').click()`)
+          await until(page, `!document.querySelector('#companion-context:not([hidden])')`, "closed Context panel")
+        }
+      }
+    }
+  } finally { await page.close() }
+}, 30_000)
+
 test("the tab control shows the active view, switches by click and arrow keys, and mounts one view at a time", async () => {
   const page = await open("scenario=atelier-board-1440&sessionView=board&details=folded")
   try {

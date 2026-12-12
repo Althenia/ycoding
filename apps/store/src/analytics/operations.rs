@@ -55,7 +55,14 @@ labels!(Metric {
     TranscriptCacheHit => "transcript_cache_hit",
     TranscriptProjectionMicros => "transcript_projection_micros",
     TranscriptRowsDecoded => "transcript_rows_decoded",
+    TranscriptPrepareMicros => "transcript_prepare_micros",
+    TranscriptRetiredRows => "transcript_retired_rows",
+    TranscriptRetiredDisplayBytes => "transcript_retired_display_bytes",
     TranscriptSnapshotReadMicros => "transcript_snapshot_read_micros",
+    TranscriptSnapshotSerializeMicros => "transcript_snapshot_serialize_micros",
+    TranscriptExportWorkMicros => "transcript_export_work_micros",
+    TranscriptExportSerializeMicros => "transcript_export_serialize_micros",
+    TranscriptExportBytes => "transcript_export_bytes",
     TranscriptSnapshotBytes => "transcript_snapshot_bytes",
     TranscriptSessionBytes => "transcript_session_bytes",
     TranscriptResidentBytes => "transcript_resident_bytes",
@@ -64,6 +71,7 @@ labels!(Metric {
     TranscriptColdWindow => "transcript_cold_window",
     TranscriptReplacementReclaimedBytes => "transcript_replacement_reclaimed_bytes",
     TranscriptConditionalMatch => "transcript_conditional_match",
+    TranscriptSegmentNoPayload => "transcript_segment_no_payload",
     ProjectionLag => "projection_lag",
     ProjectionWorkMicros => "projection_work_micros",
     StoreReadMicros => "store_read_micros",
@@ -99,6 +107,8 @@ labels!(Metric {
     PredictionMicros => "prediction_micros",
     TuiRenderMicros => "tui_render_micros",
     RuntimeStall => "runtime_stall",
+    CoreReactorHeartbeatAgeMicros => "core_reactor_heartbeat_age_micros",
+    ReadReactorHeartbeatAgeMicros => "read_reactor_heartbeat_age_micros",
     MemoryTransition => "memory_transition",
     AnalyticsQueryMicros => "analytics_query_micros",
     AnalyticsRebuild => "analytics_rebuild",
@@ -144,6 +154,65 @@ impl TranscriptColdReason {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum TranscriptSnapshotCohort {
+    LocalNewest = 1,
+    RemoteNewest = 2,
+    LocalOlder = 3,
+    RemoteOlder = 4,
+}
+
+impl TranscriptSnapshotCohort {
+    pub const fn new(remote: bool, older: bool) -> Self {
+        match (remote, older) {
+            (false, false) => Self::LocalNewest,
+            (true, false) => Self::RemoteNewest,
+            (false, true) => Self::LocalOlder,
+            (true, true) => Self::RemoteOlder,
+        }
+    }
+
+    pub fn record(self, metric: Metric, value: u64, outcome: Outcome) {
+        record_workload(metric, value, outcome, self as u16, 0);
+    }
+
+    fn label(workload: u16) -> Option<&'static str> {
+        match workload {
+            1 => Some("local_newest"),
+            2 => Some("remote_newest"),
+            3 => Some("local_older"),
+            4 => Some("remote_older"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum TranscriptExportCohort {
+    Local = 1,
+    Remote = 2,
+}
+
+impl TranscriptExportCohort {
+    pub const fn new(remote: bool) -> Self {
+        if remote { Self::Remote } else { Self::Local }
+    }
+
+    pub fn record(self, metric: Metric, value: u64, outcome: Outcome) {
+        record_workload(metric, value, outcome, self as u16, 0);
+    }
+
+    fn label(workload: u16) -> Option<&'static str> {
+        match workload {
+            1 => Some("local"),
+            2 => Some("remote"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IncidentClass {
     Resource,
     Provider,
@@ -181,7 +250,9 @@ impl Metric {
 
     pub const fn unit(self) -> &'static str {
         match self {
-            Self::TranscriptReplacementReclaimedBytes
+            Self::TranscriptRetiredDisplayBytes
+            | Self::TranscriptExportBytes
+            | Self::TranscriptReplacementReclaimedBytes
             | Self::TranscriptSessionBytes
             | Self::TranscriptResidentBytes
             | Self::TranscriptSnapshotBytes
@@ -192,7 +263,13 @@ impl Metric {
             | Self::AnalyticsWalBytes
             | Self::AnalyticsMemoryBytes
             | Self::AnalyticsSpillBytes => "bytes",
-            Self::TranscriptProjectionLagMicros
+            Self::TranscriptPrepareMicros
+            | Self::CoreReactorHeartbeatAgeMicros
+            | Self::ReadReactorHeartbeatAgeMicros
+            | Self::TranscriptExportWorkMicros
+            | Self::TranscriptExportSerializeMicros
+            | Self::TranscriptSnapshotSerializeMicros
+            | Self::TranscriptProjectionLagMicros
             | Self::TranscriptProjectionMicros
             | Self::TranscriptSnapshotReadMicros
             | Self::RecallQueryEmbeddingMicros
@@ -220,8 +297,10 @@ impl Metric {
             Self::RecallContextTokens => "tokens",
             Self::RecallTopBm25Milliscore => "bm25_x1000",
             Self::RecallTopCosineMilliscore => "cosine_plus_one_x1000",
-            Self::TranscriptCacheHit
+            Self::TranscriptRetiredRows
+            | Self::TranscriptCacheHit
             | Self::TranscriptConditionalMatch
+            | Self::TranscriptSegmentNoPayload
             | Self::TranscriptDirtyKeys
             | Self::TranscriptColdWindow
             | Self::TranscriptRowsDecoded
@@ -255,7 +334,9 @@ impl Metric {
             Self::RuntimeRssBytes | Self::RuntimeCpuMicros | Self::MemoryTransition => {
                 IncidentClass::Resource
             }
-            Self::RuntimeStall => IncidentClass::Runtime,
+            Self::RuntimeStall
+            | Self::CoreReactorHeartbeatAgeMicros
+            | Self::ReadReactorHeartbeatAgeMicros => IncidentClass::Runtime,
             Self::QuotaModelFallback | Self::ProviderQuotaRefresh | Self::ModelFallback => {
                 IncidentClass::Provider
             }
@@ -266,8 +347,15 @@ impl Metric {
             | Self::RemoteReconciliation
             | Self::MoqTransport
             | Self::RemoteConnection => IncidentClass::Transport,
-            Self::TranscriptCacheHit
+            Self::TranscriptPrepareMicros
+            | Self::TranscriptRetiredRows
+            | Self::TranscriptRetiredDisplayBytes
+            | Self::TranscriptExportWorkMicros
+            | Self::TranscriptExportSerializeMicros
+            | Self::TranscriptExportBytes
+            | Self::TranscriptCacheHit
             | Self::TranscriptConditionalMatch
+            | Self::TranscriptSegmentNoPayload
             | Self::TranscriptReplacementReclaimedBytes
             | Self::TranscriptSessionBytes
             | Self::TranscriptResidentBytes
@@ -277,6 +365,7 @@ impl Metric {
             | Self::TranscriptProjectionMicros
             | Self::TranscriptRowsDecoded
             | Self::TranscriptSnapshotReadMicros
+            | Self::TranscriptSnapshotSerializeMicros
             | Self::TranscriptSnapshotBytes
             | Self::ProjectionLag
             | Self::ProjectionWorkMicros => IncidentClass::Projection,

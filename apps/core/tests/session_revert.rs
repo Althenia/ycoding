@@ -164,6 +164,7 @@ struct Recorder {
     captures: Mutex<VecDeque<Option<snapshot::Id>>>,
     diffs: Mutex<Vec<file_diff::Info>>,
     restore_failure: Mutex<Option<String>>,
+    diff_failure: Mutex<Option<String>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -191,7 +192,11 @@ impl Snapshots for Recorder {
 
     fn capture(&self) -> Option<snapshot::Id> {
         self.calls.lock().unwrap().push("capture".into());
-        self.captures.lock().unwrap().pop_front().flatten()
+        self.captures
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected snapshot capture")
     }
 
     fn restore(&self, files: &[(RelativePath, snapshot::Id)]) -> Result<(), SnapshotFailure> {
@@ -232,6 +237,12 @@ impl Snapshots for Recorder {
                 .collect::<Vec<_>>()
                 .join(",")
         ));
+        if let Some(message) = self.diff_failure.lock().unwrap().clone() {
+            return Err(SnapshotFailure {
+                operation: "diff",
+                message,
+            });
+        }
         Ok(self.diffs.lock().unwrap().clone())
     }
 }
@@ -582,7 +593,7 @@ async fn stage_reuses_the_staged_original_and_lets_planned_trees_override_its_fi
         ))
         .await
         .unwrap();
-    let snapshots = Recorder::with_captures(&[Some("tree_now")]);
+    let snapshots = Recorder::with_captures(&[Some("tree_before_restage"), Some("tree_now")]);
     let revert = revert::stage(
         &service,
         &snapshots,
@@ -596,12 +607,14 @@ async fn stage_reuses_the_staged_original_and_lets_planned_trees_override_its_fi
     assert_eq!(
         snapshots.calls(),
         vec![
+            "capture",
             "restore b.ts=tree_later,z.ts=tree_first,a.ts=tree_later,c.ts=tree_latest",
             "capture",
             "diff tree_first..tree_now [a.ts,b.ts,c.ts]",
         ]
     );
     assert_eq!(revert.snapshot, Some(tree("tree_first")));
+    assert_eq!(info(&service, "ses_one").revert, Some(revert));
 }
 
 #[compio::test]
@@ -616,8 +629,8 @@ async fn stage_without_files_restores_only_the_original_selection_and_diffs_no_p
         ))
         .await
         .unwrap();
-    let snapshots = Recorder::with_captures(&[Some("tree_now")]);
-    revert::stage(
+    let snapshots = Recorder::with_captures(&[Some("tree_before_restage"), Some("tree_now")]);
+    let revert = revert::stage(
         &service,
         &snapshots,
         &info(&service, "ses_one"),
@@ -630,15 +643,50 @@ async fn stage_without_files_restores_only_the_original_selection_and_diffs_no_p
     assert_eq!(
         snapshots.calls(),
         vec![
+            "capture",
             "restore z.ts=tree_first",
             "capture",
             "diff tree_first..tree_now []"
         ]
     );
+    assert_eq!(revert.snapshot, Some(tree("tree_first")));
+    assert_eq!(revert.files, Some(Vec::new()));
+    assert_eq!(info(&service, "ses_one").revert, Some(revert));
 }
 
 #[compio::test]
-async fn stage_without_a_snapshot_still_restores_the_plan_and_publishes_an_empty_diff() {
+async fn stage_without_a_rollback_snapshot_rejects_file_restores_before_publishing() {
+    let (store, service) = seeded();
+    seed_history(&store);
+    let session = info(&service, "ses_one");
+    let before = latest_sequence(&store.snapshot().unwrap(), session.id.as_lossless()).unwrap();
+    let snapshots = Recorder::with_captures(&[None]);
+    let result = revert::stage(
+        &service,
+        &snapshots,
+        &session,
+        &message_id("msg_boundary"),
+        true,
+        50,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(Error::Snapshot(SnapshotFailure {
+            operation: "capture",
+            ..
+        }))
+    ));
+    assert_eq!(snapshots.calls(), ["capture"]);
+    assert_eq!(
+        latest_sequence(&store.snapshot().unwrap(), session.id.as_lossless()).unwrap(),
+        before
+    );
+    assert_eq!(info(&service, "ses_one").revert, session.revert);
+}
+
+#[compio::test]
+async fn stage_without_a_snapshot_allows_a_history_only_revert() {
     let (store, service) = seeded();
     seed_history(&store);
     let snapshots = Recorder::with_captures(&[None]);
@@ -647,20 +695,64 @@ async fn stage_without_a_snapshot_still_restores_the_plan_and_publishes_an_empty
         &snapshots,
         &info(&service, "ses_one"),
         &message_id("msg_boundary"),
-        true,
+        false,
         50,
     )
     .await
     .unwrap();
+    assert_eq!(snapshots.calls(), ["capture"]);
+    assert_eq!(revert.snapshot, None);
+    assert_eq!(revert.files, Some(Vec::new()));
+    assert_eq!(info(&service, "ses_one").revert, Some(revert));
+}
+
+#[compio::test]
+async fn restage_rolls_back_to_the_pre_stage_tree_when_diff_fails() {
+    let (store, service) = seeded();
+    seed_history(&store);
+    service
+        .publish(stage_event(
+            "ses_one",
+            r#"{"messageID":"msg_later","snapshot":"tree_first","files":[{"file":"z.ts","status":"modified","additions":1,"deletions":0,"patch":"@@"}]}"#,
+            40,
+        ))
+        .await
+        .unwrap();
+    let session = info(&service, "ses_one");
+    let before = latest_sequence(&store.snapshot().unwrap(), session.id.as_lossless()).unwrap();
+    let snapshots = Recorder::with_captures(&[Some("tree_before_restage"), Some("tree_now")]);
+    *snapshots.diff_failure.lock().unwrap() = Some("diff failed".into());
+    let result = revert::stage(
+        &service,
+        &snapshots,
+        &session,
+        &message_id("msg_boundary"),
+        true,
+        50,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(Error::Snapshot(SnapshotFailure {
+            operation: "diff",
+            ..
+        }))
+    ));
     assert_eq!(
         snapshots.calls(),
-        vec![
+        [
             "capture",
-            "restore a.ts=tree_later,b.ts=tree_later,c.ts=tree_latest"
+            "restore z.ts=tree_first,a.ts=tree_later,b.ts=tree_later,c.ts=tree_latest",
+            "capture",
+            "diff tree_first..tree_now [a.ts,b.ts,c.ts]",
+            "restore z.ts=tree_before_restage,a.ts=tree_before_restage,b.ts=tree_before_restage,c.ts=tree_before_restage",
         ]
     );
-    assert_eq!(revert.snapshot, None);
-    assert_eq!(revert.files, Some(vec![]));
+    assert_eq!(
+        latest_sequence(&store.snapshot().unwrap(), session.id.as_lossless()).unwrap(),
+        before
+    );
+    assert_eq!(info(&service, "ses_one").revert, session.revert);
 }
 
 #[compio::test]

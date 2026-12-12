@@ -2331,6 +2331,7 @@ message Monitoring_Row {
   optional uint64 windowStartMs = 9 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
   optional uint64 lastObservedAtMs = 10 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
   optional LosslessString cohort = 11 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional double p99 = 12;
 }
 
 message Monitoring_Incident {

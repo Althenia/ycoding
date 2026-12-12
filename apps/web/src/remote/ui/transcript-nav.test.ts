@@ -1,6 +1,15 @@
 import { expect, test } from "bun:test"
+import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { estimateRowHeight, rowKey } from "./transcript-nav"
 import { folioSummary, followState, navigationTargets, pillClearance, promptPreview, promptTicks, promptsInView, sameSet } from "./transcript-rail"
+
+test("Atelier Focus map gains a quiet sheet edge and emphasizes the current prompt without recoloring it on hover", async () => {
+  const sheet = await readStylesheet("../remote/ui/transcript-nav.css")
+  const base = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
+  expect(base(".transcript-navigation__rail:is(:hover, :focus-within)").border).toBe("var(--yc-border-width) solid var(--yc-line-divider)")
+  expect(base(".transcript-navigation__tick--visible")).toMatchObject({ color: "var(--yc-accent-ink)", "font-weight": "var(--yc-weight-semibold)" })
+  expect(sheet.rules.find((rule) => rule.header === ".transcript-navigation__tick:hover")?.declarations.color).toBeUndefined()
+})
 
 test("follows only near the end, yields to user scroll, and resets for another Session", () => {
   expect(followState(true, { kind: "scroll", distance: 48 })).toBe(true)

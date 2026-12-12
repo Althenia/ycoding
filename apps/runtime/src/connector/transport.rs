@@ -22,8 +22,8 @@ use ycoding_core::{
 };
 use ycoding_moq::tungstenite::client::IntoClientRequest;
 use ycoding_moq::{
-    Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST, REQUEST_ERROR_UNAUTHORIZED,
-    TrackPublisher, TrackRequest,
+    Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST, REQUEST_ERROR_INTERNAL_ERROR,
+    REQUEST_ERROR_UNAUTHORIZED, TrackPublisher, TrackRequest,
 };
 use ycoding_protocol::{
     CONTRACT_DIGEST,
@@ -2056,7 +2056,13 @@ async fn verify_track_owner(
         | crate::Failure::Connector { code: 12, .. } => {
             (REQUEST_ERROR_UNAUTHORIZED, "unauthorized")
         }
-        _ => (REQUEST_ERROR_DOES_NOT_EXIST, "session not found"),
+        crate::Failure::Connector { code: 1 | 5, .. } | crate::Failure::SessionNotFound(_) => {
+            (REQUEST_ERROR_DOES_NOT_EXIST, "session not found")
+        }
+        _ => (
+            REQUEST_ERROR_INTERNAL_ERROR,
+            "session placement unavailable",
+        ),
     };
     let owner = crate::remote_derived::target::verify_recorded_async(core, id)
         .await

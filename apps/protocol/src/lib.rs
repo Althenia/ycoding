@@ -9,11 +9,13 @@ include!(concat!(env!("OUT_DIR"), "/domain_obligations.rs"));
 include!(concat!(env!("OUT_DIR"), "/public_events.rs"));
 mod asset;
 pub mod connection;
+mod contract_hash;
 pub mod domain_json;
 pub use asset::{Asset, AssetMetadata};
 mod field_constraints;
 pub use field_constraints::Constraints;
 mod table_bin;
+pub mod transcript;
 mod validate;
 pub use validate::limits;
 pub use validate::{

@@ -30,7 +30,7 @@ describe("Atelier sheets, tabs and focus", () => {
     expect(hover?.conditions).toEqual(["@media (hover: hover)"])
     expect(hover?.declarations).toMatchObject({ "box-shadow": "var(--yc-elevation-lifted)", transform: "translateY(calc(-1px * var(--yc-motion-travel)))" })
     expect(base(board, '.sheet.board-sheet:not([data-kind="gate"]):active').transform).toBe("none")
-    expect(base(board, '.sheet.board-sheet[data-kind="gate"]')).toMatchObject({ border: "0", background: "transparent", "box-shadow": "none" })
+    expect(base(board, '.sheet.board-sheet[data-kind="gate"]')).toMatchObject({ "border-color": "var(--yc-danger-graphic)", "box-shadow": "var(--yc-elevation-raised), var(--yc-elevation-gate-glow)" })
     expect(base(board, ".sheet.board-sheet::before")).toMatchObject({ "inline-size": "3px", background: "var(--sheet-hue)" })
   })
 
@@ -42,7 +42,7 @@ describe("Atelier sheets, tabs and focus", () => {
     const landing = (await ui("landing.css")).rules
     expect(base(board, ".sheet.board-sheet:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-elevation-raised), var(--yc-focus-glow)" })
     expect(base(topBar, ".atelier-tabs__tab:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-focus-glow)" })
-    for (const selector of [".canvas__step:focus-visible", ".board-zoom > button:focus-visible", ".needs-you:focus-visible", ".unit-details__toggle:focus-visible"]) expect(base(board, selector)["box-shadow"]).toBe("var(--yc-focus-glow)")
+    for (const selector of [".board-zoom > button:focus-visible", ".needs-you:focus-visible", ".unit-details__toggle:focus-visible"]) expect(base(board, selector)["box-shadow"]).toBe("var(--yc-focus-glow)")
     expect(base(composer, ".landing-card:focus-visible")["box-shadow"]).toBe("var(--yc-focus-glow)")
     expect(base(landing, ".landing-starter:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-focus-glow)" })
     expect(base(timeline, ".river__segment:focus-visible .river__fill")["box-shadow"]).toBe("var(--yc-focus-glow)")
@@ -58,19 +58,19 @@ describe("Atelier sheets, tabs and focus", () => {
   })
 
   test("numbers use tabular numerals on sheets and the top bar", async () => {
-    for (const selector of [".board-sheet__title", ".board-sheet__live", ".board-sheet__meta", ".board-sheet__delta", ".board-sheet__well", ".canvas__position", ".board-zoom__value", ".needs-you"]) expect(base((await ui("board.css")).rules, selector)["font-variant-numeric"]).toBe("tabular-nums")
+    for (const selector of [".board-sheet__title", ".board-sheet__live", ".board-sheet__meta", ".board-sheet__delta", ".board-sheet__well", ".board-zoom__value", ".needs-you"]) expect(base((await ui("board.css")).rules, selector)["font-variant-numeric"]).toBe("tabular-nums")
     for (const selector of [".top-bar__end", ".top-bar__title", ".top-bar__repository"]) expect(base((await ui("top-bar.css")).rules, selector)["font-variant-numeric"]).toBe("tabular-nums")
     expect(base((await ui("timeline.css")).rules, ".swimlanes__time")["font-variant-numeric"]).toBe("tabular-nums")
   })
 })
 
 describe("Atelier motion runs only where something is active (R14)", () => {
-  test("looping animation exists only on running marks, pending wires and the live Timeline or landing, uses the loop duration tokens and can be turned off", async () => {
-    const sheets = [await ui("board.css"), await ui("composer.css"), await ui("top-bar.css")]
+  test("Atelier loops stay on active marks, borders and wires, use loop duration tokens and can be turned off", async () => {
+    const sheets = [await ui("board.css"), await ui("composer.css"), await ui("top-bar.css"), await ui("running-sessions.css")]
     const looping = sheets.flatMap((sheet) => sheet.rules.filter((rule) => (rule.declarations.animation ?? "").includes("infinite")))
     expect(looping.length).toBeGreaterThan(0)
     for (const rule of looping) {
-      expect(rule.header).toMatch(/sheet-status|board-sheet__pulse|canvas__wire|canvas__arrowhead|needs-you|board-sheet\[data-kind="gate"\]|top-bar__activity-dot/)
+      expect(rule.header).toMatch(/sheet-status|board-sheet__pulse|canvas__wire|canvas__arrowhead|needs-you|board-sheet\[data-(?:kind="gate"|working)\]|top-bar__activity-dot|running-sessions__item\[data-running\]/)
       expect(rule.declarations.animation).toMatch(/var\(--yc-dur-(breathe|flow)\)/)
     }
     const timeline = (await ui("timeline.css")).rules
@@ -91,12 +91,26 @@ describe("Atelier motion runs only where something is active (R14)", () => {
 
   test("entry animation is gated on a freshly mounted view, scales travel by the motion token and holds no loop", async () => {
     const board = (await ui("board.css")).rules
-    const entry = board.find((rule) => rule.header === ".canvas[data-entering] .sheet.board-sheet")
-    expect(base((await ui("timeline.css")).rules, ".timeline-view[data-entering] .swimlanes__row").animation).toBe(entry?.declarations.animation)
-    expect(entry?.declarations.animation).toBe("sheet-rise var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards")
+    const entry = base(board, ".canvas[data-entering] .sheet.board-sheet")
+    expect(base((await ui("timeline.css")).rules, ".timeline-view[data-entering] .swimlanes__row").animation).toBe(entry.animation)
+    expect(entry.animation).toBe("sheet-rise var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards")
     const rise = board.find((rule) => rule.header === "from" && rule.conditions.includes("@keyframes sheet-rise"))
     expect(rise?.declarations.transform).toContain("var(--yc-motion-travel)")
     expect(board.filter((rule) => rule.declarations.animation?.startsWith("sheet-rise") && !rule.header.includes("[data-entering]"))).toEqual([])
+  })
+
+  test("Session entry keeps connectors in step and fades Focus and delayed placeholders in place (W149)", async () => {
+    const board = (await ui("board.css")).rules
+    const timeline = (await ui("timeline.css")).rules
+    const rise = base(board, ".canvas[data-entering] .sheet.board-sheet").animation
+    expect(base(board, ".canvas[data-entering] .canvas__wires").animation).toBe(rise)
+    expect(base(timeline, ".timeline-view[data-entering] .swimlanes__graph").animation).toBe(rise)
+    expect([...board, ...timeline].filter((rule) => rule.header.includes("[data-entering]") && rule.declarations["animation-delay"])).toEqual([])
+    const fade = "yc-motion-fade var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards"
+    expect(base((await ui("transcript-nav.css")).rules, ".transcript-navigation .transcript").animation).toBe(fade)
+    const loading = (await ui("loading.css")).rules
+    expect(base(loading, ".loading-placeholder[data-visible]").animation).toBe(fade)
+    expect(base(loading, ':root[data-animations="off"] .loading-placeholder__bar').animation).toBe("none")
   })
 
   test("reduced motion collapses animation and transition for every polished control through the shared rule", async () => {
@@ -153,7 +167,7 @@ describe("Atelier top bar priority, sheet labels and Canvas insets (W31, W32)", 
     expect(board.some((rule) => rule.declarations["grid-template-columns"]?.includes("minmax(20rem, .94fr)"))).toBe(true)
   })
 
-  test("every Session view scrolls beneath the floating composer over a fading floor scrim, and the Canvas dock sits on frosted glass", async () => {
+  test("every Session view stays visible through the floating composer gutters, and the Canvas dock sits on frosted glass", async () => {
     const board = (await ui("board.css")).rules
     expect(board.some((rule) => rule.header.includes(':has(> .composer-resident:not(.route-panel--idle)) > .workspace__scroll'))).toBe(false)
     const composer = (await ui("composer.css")).rules
@@ -162,7 +176,7 @@ describe("Atelier top bar priority, sheet labels and Canvas insets (W31, W32)", 
     expect(glass.find((rule) => rule.conditions.some((condition) => condition.startsWith("@supports")))?.declarations).toMatchObject({ background: "color-mix(in srgb, var(--yc-plane-sheet) 72%, transparent)", "backdrop-filter": "blur(18px) saturate(1.2)" })
     expect(glass.find((rule) => rule.conditions.includes("@media (forced-colors: active)"))?.declarations).toMatchObject({ background: "Canvas", "backdrop-filter": "none" })
     expect(glass.find((rule) => rule.conditions.includes("@media (prefers-reduced-transparency: reduce)"))?.declarations.background).toBe("var(--yc-plane-sheet)")
-    expect(base(composer, ".app--conversation.app--selected .workspace__main > .composer-resident:not(.route-panel--idle)::before")["pointer-events"]).toBe("none")
+    expect(base(composer, ".app--conversation.app--selected .workspace__main > .composer-resident:not(.route-panel--idle)::before").background).toBeUndefined()
     expect(base(board, ".canvas")["padding"]).not.toContain("clearance")
   })
 })
@@ -172,7 +186,7 @@ describe("Pending decision wires (R14)", () => {
 
   test("flow, breathing glow and the gate halo loop only under the live Canvas, and rest static otherwise", async () => {
     const board = (await ui("board.css")).rules
-    const pendingLoops = loops(board).filter((rule) => rule.header.includes("canvas__wire") || rule.header.includes("canvas__arrowhead") || rule.header.includes('data-kind="gate"'))
+    const pendingLoops = loops(board).filter((rule) => rule.header.includes('data-tone="pending"') || rule.header.includes("canvas__arrowhead") || rule.header.includes('data-kind="gate"'))
     expect(pendingLoops.length).toBe(5)
     for (const rule of pendingLoops) expect(rule.header).toStartWith(".canvas[data-live]")
     expect(base(board, ".canvas__wire-glow").opacity).toBeDefined()

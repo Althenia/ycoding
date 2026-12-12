@@ -73,7 +73,7 @@ pub async fn list(
     invocation: Invocation,
     request: v5::SessionFormListRequest,
 ) -> Result<v5::SessionFormListResult, Failure> {
-    let (session, sets) = owner_form_sets(&invocation, &request.params.session_id)?;
+    let (session, sets) = owner_form_sets(&invocation, &request.params.session_id).await?;
     Ok(v5::SessionFormListResult {
         data: v5::SessionFormListResultData {
             items: sets
@@ -160,7 +160,7 @@ pub async fn cancel(
     Ok(v5::SessionFormCancelResult { data: v5::Empty {} })
 }
 
-fn owner_form_sets(
+async fn owner_form_sets(
     invocation: &Invocation,
     id: &v5::LosslessString,
 ) -> Result<
@@ -191,7 +191,7 @@ fn owner_form_sets(
     let session = invocation.form_session(id)?;
     let locations = &invocation.core()?.locations;
     locations.check_form_checkpoint(&session)?;
-    let sets = locations.session_form_sets(&session)?;
+    let sets = locations.session_form_sets(&session).await?;
     Ok((session.as_lossless().clone(), sets))
 }
 

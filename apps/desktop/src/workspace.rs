@@ -24,6 +24,8 @@ pub type Revision = u64;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum WorkspaceError {
+    #[error("Could not load the conversation: {0}")]
+    SnapshotUnavailable(String),
     #[error("Not sent: {0}")]
     NotSent(&'static str),
     #[error("Not confirmed: {0} Refresh before deciding what to do next.")]
@@ -42,6 +44,29 @@ pub enum WorkspaceError {
         "Side chat {0} was created, but setup was not confirmed. Open it from Sessions instead of creating another."
     )]
     SideChatSetup(String),
+}
+
+pub(crate) fn snapshot_error(error: v5::TypedPayload) -> WorkspaceError {
+    let Ok(payload) = domain_json::decode(&error.type_name, &error.payload) else {
+        return INVALID_DATA;
+    };
+    let error = ycoding_client::Error::Server {
+        type_name: error.type_name,
+        payload,
+    };
+    if !error.service_unavailable() {
+        return WorkspaceError::Read(FAILED);
+    }
+    let reason = crate::view::safe_text(&error.to_string());
+    WorkspaceError::SnapshotUnavailable(
+        reason
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(384)
+            .collect(),
+    )
 }
 
 pub(crate) const INVALID_DATA: WorkspaceError =
@@ -334,6 +359,7 @@ impl Drop for PendingClaim<'_> {
 pub struct Workspace {
     inner: Arc<Mutex<Connection>>,
     default_directory: Option<String>,
+    snapshot_cache: ycoding_client::transcript::Cache,
 }
 
 #[derive(Clone)]
@@ -521,8 +547,9 @@ impl Workspace {
         input: Value,
         mutation: bool,
     ) -> Result<Value, WorkspaceError> {
-        self.call_payload(lease, name, scope, to_domain(input), mutation)
+        self.call_payload(lease, name, scope, to_domain(input), mutation, None)
             .await
+            .map(|(value, _)| value)
     }
 
     async fn call_payload(
@@ -532,7 +559,8 @@ impl Workspace {
         scope: v5::scope::Target,
         input: Domain,
         mutation: bool,
-    ) -> Result<Value, WorkspaceError> {
+        snapshot: Option<ycoding_client::transcript::Read>,
+    ) -> Result<(Value, bool), WorkspaceError> {
         let before = if mutation {
             WorkspaceError::NotSent
         } else {
@@ -609,6 +637,9 @@ impl Workspace {
             && result.settlement == descriptor.settlement;
         let success = match result.outcome {
             Some(v5::result::Outcome::Success(success)) => success,
+            Some(v5::result::Outcome::Error(error)) if matching && name == "session.snapshot" => {
+                return Err(snapshot_error(error));
+            }
             Some(v5::result::Outcome::Error(error)) if matching && name == "dots.allow" => {
                 return Err(after(dots_allow_remediation(&error).unwrap_or(FAILED)));
             }
@@ -617,7 +648,7 @@ impl Workspace {
                     && name == "dots.thread.respond"
                     && error.type_name == "ycoding.v5.ConflictError" =>
             {
-                return Ok(json!({"data":{"outcome":"stale"}}));
+                return Ok((json!({"data":{"outcome":"stale"}}), false));
             }
             _ => return Err(after(FAILED)),
         };
@@ -626,11 +657,17 @@ impl Workspace {
         }
         let data = domain_json::decode(&descriptor.result_type, &success.payload)
             .map_err(|_| after("The backend returned invalid workspace data."))?;
+        let (data, conditional) = match snapshot {
+            Some(snapshot) => snapshot
+                .resolve_with_status(data)
+                .map_err(|_| after("The backend returned an invalid conditional transcript."))?,
+            None => (data, false),
+        };
         let data = from_domain(data);
         if self.revision() != Some(lease.revision) {
             return Err(after(CHANGED));
         }
-        Ok(data)
+        Ok((data, conditional))
     }
 
     pub async fn sessions(
@@ -800,7 +837,7 @@ impl Workspace {
     ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(None, false)?;
-        let value = self.snapshot_page(&lease, id, before, None).await?;
+        let (value, _) = self.snapshot_page(&lease, id, before, None).await?;
         let page = transcript_paging::Page::parse(&value, id)?;
         Ok(lease.at(SessionData {
             session_id: id.into(),
@@ -814,7 +851,7 @@ impl Workspace {
         id: &str,
         before: Option<&str>,
         known_head: Option<&str>,
-    ) -> Result<Value, WorkspaceError> {
+    ) -> Result<(Value, bool), WorkspaceError> {
         let mut query = json!({"limit":100});
         if let Some(before) = before {
             query["before"] = json!(before);
@@ -822,15 +859,47 @@ impl Workspace {
         if let Some(known_head) = known_head {
             query["knownHead"] = json!(known_head);
         }
-        let mut value = self
-            .read(
+        let snapshot = lease
+            .client
+            .snapshot_head_source()
+            .map(|(origin, epoch)| self.snapshot_cache.read(origin.as_str(), id, epoch, before));
+        let input = to_domain(json!({"params":{"sessionID":id},"query":query}));
+        let input = match &snapshot {
+            Some(snapshot) => snapshot.request(input).map_err(|_| INVALID_DATA)?,
+            None => input,
+        };
+        let (mut value, conditional) = match self
+            .call_payload(
                 lease,
                 "session.snapshot",
                 session_scope(id),
-                json!({"params":{"sessionID":id},"query":query}),
+                input,
+                false,
+                snapshot,
             )
-            .await?;
-        Ok(value.get_mut("data").ok_or(INVALID_DATA)?.take())
+            .await
+        {
+            Err(WorkspaceError::SnapshotUnavailable(_)) => {
+                let mut query = json!({"limit":12});
+                if let Some(before) = before {
+                    query["before"] = json!(before);
+                }
+                let page = self
+                    .read(
+                        lease,
+                        "session.snapshot",
+                        session_scope(id),
+                        json!({"params":{"sessionID":id},"query":query}),
+                    )
+                    .await?;
+                (page, false)
+            }
+            outcome => outcome?,
+        };
+        Ok((
+            value.get_mut("data").ok_or(INVALID_DATA)?.take(),
+            conditional,
+        ))
     }
 
     pub(crate) async fn transcript_head(
@@ -838,10 +907,28 @@ impl Workspace {
         lease: &Lease,
         id: &str,
         known_head: Option<&str>,
+        coverage: Option<ycoding_client::transcript::Coverage>,
     ) -> Result<(SessionRecord, transcript_paging::Page), WorkspaceError> {
         validate_session(id)?;
-        let value = self.snapshot_page(lease, id, None, known_head).await?;
+        let (mut value, conditional) = self.snapshot_page(lease, id, None, known_head).await?;
+        let recovered_older = match coverage {
+            Some(coverage) if conditional => Some(
+                coverage
+                    .refresh(
+                        &mut value,
+                        async |before| {
+                            Ok(self.snapshot_page(lease, id, Some(&before), None).await?.0)
+                        },
+                        || INVALID_DATA,
+                    )
+                    .await?,
+            ),
+            _ if conditional => Some(0),
+            _ => None,
+        };
         let mut page = transcript_paging::Page::parse(&value, id)?;
+        page.recovered = conditional;
+        page.older_rows = recovered_older.unwrap_or_default();
         if let Some((origin, epoch)) = lease.client.snapshot_head_source() {
             if page.epoch != epoch {
                 return Err(INVALID_DATA);
@@ -1279,7 +1366,7 @@ impl Workspace {
                 ("last", Domain::Bool(last)),
                 ("data", Domain::Bytes(bytes.to_vec())),
             ]);
-            let result = crate::runtime::timeout(
+            let (result, _) = crate::runtime::timeout(
                 std::time::Duration::from_secs(15),
                 self.call_payload(
                     lease,
@@ -1287,6 +1374,7 @@ impl Workspace {
                     session_scope(session),
                     object(vec![("payload", payload)]),
                     true,
+                    None,
                 ),
             )
             .await

@@ -12,7 +12,7 @@ type ResolvedQuota = (
     Option<std::sync::Arc<ycoding_core::resources::model::quota::forecast::Publication>>,
 );
 
-fn loaded_usage_location(
+async fn loaded_usage_location(
     invocation: &Invocation,
     requested: Option<&v5::LocationQueryLocation>,
 ) -> Result<Option<std::sync::Arc<crate::locations::LocationServices>>, Failure> {
@@ -49,7 +49,7 @@ fn loaded_usage_location(
     match &invocation.scope.target {
         Some(v5::scope::Target::Session(id)) => {
             let id = invocation.session(&convert::text(id))?;
-            let info = crate::remote_derived::target::verify_recorded(core, &id)?;
+            let info = crate::remote_derived::target::verify_recorded_async(core, &id).await?;
             match lookup(
                 info.location.directory.as_lossless(),
                 info.location
@@ -58,13 +58,14 @@ fn loaded_usage_location(
                     .map(|id| id.as_lossless()),
             )? {
                 Some(_) => crate::remote_derived::target::verify_loaded(core, &id)
+                    .await
                     .map(|(_, services)| Some(services)),
                 None => Ok(None),
             }
         }
         Some(v5::scope::Target::Form(owner)) => {
             let id = invocation.form_session(&convert::text(owner))?;
-            let info = crate::remote_derived::target::verify_recorded(core, &id)?;
+            let info = crate::remote_derived::target::verify_recorded_async(core, &id).await?;
             match lookup(
                 info.location.directory.as_lossless(),
                 info.location
@@ -73,6 +74,7 @@ fn loaded_usage_location(
                     .map(|id| id.as_lossless()),
             )? {
                 Some(_) => crate::remote_derived::target::verify_loaded(core, &id)
+                    .await
                     .map(|(_, services)| Some(services)),
                 None => Ok(None),
             }
@@ -151,9 +153,9 @@ async fn resolve(
         });
     let refresh = query.refresh.unwrap_or(false);
     let Some(location) = (if refresh {
-        invocation.usage_location(requested.as_ref(), true)?
+        invocation.usage_location(requested.as_ref(), true).await?
     } else {
-        loaded_usage_location(invocation, requested.as_ref())?
+        loaded_usage_location(invocation, requested.as_ref()).await?
     }) else {
         return Ok(None);
     };

@@ -1070,7 +1070,7 @@ async fn provider_waits_release_history_snapshots_on_primary_fallback_and_tool_s
         }
         let mut snapshots = Vec::new();
         for _ in 0..ycoding_store::Options::core().max_snapshots {
-            match fixture.store.snapshot() {
+            match fixture.store.transcript_snapshot() {
                 Ok(snapshot) => snapshots.push(snapshot),
                 Err(ycoding_store::Error::SnapshotLimit) => break,
                 Err(error) => panic!("snapshot failed: {error}"),
@@ -1494,6 +1494,7 @@ fn store(setup: &Setup) -> Store {
     let declarations = project::TABLES
         .iter()
         .chain(tables::TABLES)
+        .chain(tables::TRANSCRIPT_TABLES)
         .chain(resources::TABLES)
         .chain(if setup.without_incidents {
             &[]

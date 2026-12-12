@@ -303,7 +303,7 @@ pub async fn instruction_entry_list(
 ) -> Result<v5::SessionInstructionsEntryListResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id)?;
+    require_session(&core.sessions, &id).await?;
     let sessions = core.sessions.clone();
     let lookup = id.clone();
     let entries =
@@ -335,7 +335,7 @@ pub async fn instruction_entry_put(
 ) -> Result<v5::SessionInstructionsEntryPutResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id)?;
+    require_session(&core.sessions, &id).await?;
     let key =
         instruction_entry::Key::decode(&JsonValue::String(convert::domain(&request.params.key)?))
             .map_err(|_| Failure::Invalid("invalid instruction entry key".into()))?;
@@ -369,7 +369,7 @@ pub async fn instruction_entry_remove(
 ) -> Result<v5::SessionInstructionsEntryRemoveResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id)?;
+    require_session(&core.sessions, &id).await?;
     let key =
         instruction_entry::Key::decode(&JsonValue::String(convert::domain(&request.params.key)?))
             .map_err(|_| Failure::Invalid("invalid instruction entry key".into()))?;
@@ -400,8 +400,8 @@ pub async fn background(
     Ok(v5::SessionBackgroundResult { data: v5::Empty {} })
 }
 
-fn require_session(sessions: &SessionStore, id: &session::Id) -> Result<(), Failure> {
-    match sessions.get_cached(id) {
+async fn require_session(sessions: &SessionStore, id: &session::Id) -> Result<(), Failure> {
+    match sessions.get_cached_async(id).await {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(Failure::SessionNotFound(convert::readable(
             id.as_lossless(),

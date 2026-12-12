@@ -1,5 +1,6 @@
 use crate::style::Color;
 use crate::{
+    atelier::bar_rows,
     chrome,
     launch::VERSION,
     palette::Command,
@@ -17,9 +18,6 @@ use std::{
 };
 
 const WINDOW: usize = 400;
-pub(crate) const HEADER_ROWS: usize = 2;
-pub(crate) const FOOTER_ROWS: usize = 2;
-const BOARD_COMPOSER_ROWS: usize = 6;
 
 struct TranscriptBlock<'a> {
     id: &'a str,
@@ -452,7 +450,6 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 id,
                 crate::message::user_as(
                     width + 2 >= crate::message::QUOTE_MIN_WIDTH,
-                    Some(id),
                     text,
                     pending["data"]["files"]
                         .as_array()
@@ -480,7 +477,6 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 &submission.id,
                 crate::message::user_as(
                     width + 2 >= crate::message::QUOTE_MIN_WIDTH,
-                    Some(&submission.id),
                     submission.text(),
                     &submission.files(),
                     submission.skills(),
@@ -633,7 +629,6 @@ fn message_lines(
             let still = app.transcript.still || !app.settings.animations();
             let mut lines = crate::message::user_as(
                 width >= crate::message::QUOTE_MIN_WIDTH,
-                field(message, "id"),
                 message["text"].as_str().unwrap_or_default(),
                 message["files"]
                     .as_array()
@@ -685,7 +680,7 @@ fn transcript_start(app: &App, layout: &TranscriptLayout<'_>, height: usize) -> 
 }
 
 /// The Focus transcript spans the full sheet, from column 3 to 2 columns before the edge, less
-/// the scrollbar when it shows. The folio map floats over it and reserves no column.
+/// the scrollbar when it shows.
 fn transcript_width(app: &App, width: usize) -> usize {
     if app.settings.scrollbar() && app.id.is_some() {
         width.saturating_sub(3).max(1)
@@ -994,7 +989,7 @@ pub(crate) fn transcript_viewport(app: &App, size: (usize, usize)) -> Option<Tra
     };
     let all = transcript(app, layout.content_width);
     (rows > 0 && all.len > 0).then(|| TranscriptViewport {
-        top: HEADER_ROWS + layout.sibling_rows,
+        top: layout.header_rows + layout.sibling_rows,
         rows,
         start: transcript_start(app, &all, rows),
         columns: transcript_columns(app, size),
@@ -1871,6 +1866,7 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
         return frame;
     }
     match &app.modal {
+        Modal::Update(confirm) => confirm.overlay(&mut frame, size),
         Modal::Mcp(state) => place(&mut frame, crate::mcp::panel(&app.mcp, state, size)),
         Modal::Service(dialog) => place(&mut frame, crate::services::panel(app, dialog, size)),
         Modal::SessionMemory(memory) => place(&mut frame, memory.panel(size)),
@@ -2547,7 +2543,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Sessions(_)
         | Modal::DotThreads(_)
         | Modal::SessionMemory(_) => {}
-        Modal::Decision | Modal::Help => {}
+        Modal::Decision | Modal::Help | Modal::Update(_) => {}
     }
     if height >= 3 {
         lines.resize_with(height - 1, || Line::new("", Ink::Normal));
@@ -2597,7 +2593,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Decisions(_)
             | Modal::Pending(_)
             | Modal::Decision
-            | Modal::Help => "",
+            | Modal::Help
+            | Modal::Update(_) => "",
             Modal::SessionMemory(_) => "",
             Modal::Context(_) => "↑↓ scroll · Esc back",
         };
@@ -2921,19 +2918,20 @@ pub(crate) fn rail_hit(
     let placement = crate::rail::placement(app, size.0)?;
     let cols = crate::rail::columns(placement, size.0);
     if !(size.0 - cols..size.0).contains(&col)
-        || !(HEADER_ROWS..size.1.saturating_sub(FOOTER_ROWS)).contains(&row)
+        || !(bar_rows(size.1)..size.1.saturating_sub(bar_rows(size.1))).contains(&row)
     {
         return None;
     }
-    let rows = size.1.saturating_sub(HEADER_ROWS + FOOTER_ROWS);
+    let rows = size.1.saturating_sub(2 * bar_rows(size.1));
     let rail = crate::rail::render(app, cols, crate::rail::width(size.0), rows);
     rail.targets
         .into_iter()
-        .find(|(target_row, _)| *target_row + HEADER_ROWS == row)
+        .find(|(target_row, _)| *target_row + bar_rows(size.1) == row)
         .map(|(_, target)| target)
 }
 
 struct SessionGeometry {
+    header_rows: usize,
     sibling_rows: usize,
     placement: Option<crate::rail::Placement>,
     rail_cols: usize,
@@ -2988,8 +2986,8 @@ pub(crate) fn decision_dock_budget(
     }
     let placement = crate::rail::placement(app, width);
     let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, width));
-    let bottom = height - FOOTER_ROWS - docked_composer_rows(height);
-    let body = bottom - HEADER_ROWS;
+    let bottom = height - bar_rows(height) - docked_composer_rows(height);
+    let body = bottom - bar_rows(height);
     let height =
         crate::review_dialog::MAX_ROWS.min((body * 2 / 3).max(body.saturating_sub(1).min(7)));
     Some(DecisionDock {
@@ -3043,7 +3041,7 @@ impl SessionGeometry {
                 },
             )
         };
-        let footer_start = height.saturating_sub(FOOTER_ROWS);
+        let footer_start = height.saturating_sub(bar_rows(height));
         let (mut picker, picker_caret) = if dock.is_some() {
             (Vec::new(), None)
         } else {
@@ -3085,13 +3083,8 @@ impl SessionGeometry {
         };
         let tray_rows = tray.len();
         picker.extend(tray);
-        let text_rows = if height < 24 {
-            1
-        } else {
-            crate::atelier::MIN_TEXT_ROWS
-        };
         let body_rows = if economics.is_empty() {
-            1 + draft.len().max(text_rows)
+            1 + draft_rows(height, draft.len())
         } else {
             economics.len()
         };
@@ -3099,13 +3092,14 @@ impl SessionGeometry {
             Some(dock) if docked_composer_rows(height) == 0 => dock.top,
             _ => footer_start
                 .saturating_sub(body_rows + 4)
-                .max(HEADER_ROWS + picker.len())
+                .max(bar_rows(height) + picker.len())
                 .min(footer_start.saturating_sub(1))
-                .max(HEADER_ROWS),
+                .max(bar_rows(height)),
         };
         Self {
+            header_rows: bar_rows(height),
             sibling_rows: if (!answering || height >= 21)
-                && rule >= HEADER_ROWS + picker.len() + 3
+                && rule >= bar_rows(height) + picker.len() + 3
                 && crate::composer::siblings(app, text_width).is_some()
             {
                 3
@@ -3138,7 +3132,7 @@ impl SessionGeometry {
 
     fn chat_rows(&self) -> usize {
         self.rule
-            .saturating_sub(self.dock + HEADER_ROWS + self.picker.len() + self.siblings())
+            .saturating_sub(self.dock + self.header_rows + self.picker.len() + self.siblings())
     }
 
     fn siblings(&self) -> usize {
@@ -3278,6 +3272,8 @@ pub(crate) fn composer_width(app: &App, size: (usize, usize)) -> usize {
     let (width, height, _) = dimensions(size);
     if app.id.is_none() && !app.has_local_submissions() && height >= 10 {
         crate::home::geometry(app, size).text_width()
+    } else if height >= 14 && app.sheets.view != crate::sheet::View::Focus {
+        crate::atelier::text_width(size.0)
     } else if height >= 14 {
         let placement = crate::rail::placement(app, size.0);
         let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, size.0));
@@ -3313,7 +3309,7 @@ pub(crate) fn chrome_selection_plane(
     }
     let landing = app.id.is_none() && !app.has_local_submissions() && height >= 10;
     let (header, footer) = if landing || height >= 14 {
-        (HEADER_ROWS, FOOTER_ROWS)
+        (bar_rows(height), bar_rows(height))
     } else {
         (2, 1)
     };
@@ -3396,6 +3392,9 @@ pub(crate) fn composer_area(app: &App, size: (usize, usize)) -> Option<ComposerA
             viewport: home.viewport,
         });
     }
+    if app.id.is_some() && app.sheets.view != crate::sheet::View::Focus && height >= 14 {
+        return Some(BoardLayout::new(app, size).area);
+    }
     if height < 14 {
         let (inner, _, inset) = dimensions(size);
         let viewport = ((height - 3) / 3).clamp(1, 5);
@@ -3471,7 +3470,7 @@ pub(crate) fn overlay_slash(
     lines: &mut [crate::terminal::Line],
     app: &App,
     width: usize,
-    main: usize,
+    cols: std::ops::Range<usize>,
     rule: usize,
     entries: &[crate::slash::Entry],
     selected: usize,
@@ -3479,10 +3478,10 @@ pub(crate) fn overlay_slash(
     let draft = app.draft.text();
     let search = crate::slash::search(&draft, app.draft.cursor());
     let shown = crate::slash::matches(entries, search);
-    let popup = crate::slash::popup(entries, &shown, selected, search, main, rule);
+    let popup = crate::slash::popup(entries, &shown, selected, search, cols.len(), rule);
     for (offset, line) in popup.lines.into_iter().enumerate() {
         if let Some(base) = lines.get_mut(popup.top + offset) {
-            *base = crate::slash::splice(base, width, line, main);
+            *base = crate::slash::splice(base, width, line, cols.clone());
         }
     }
 }
@@ -3491,7 +3490,7 @@ pub(crate) fn overlay_completion(
     lines: &mut [Line],
     app: &App,
     width: usize,
-    main: usize,
+    cols: std::ops::Range<usize>,
     rule: usize,
 ) {
     let Some(state) = &app.completion else { return };
@@ -3513,10 +3512,10 @@ pub(crate) fn overlay_completion(
             crate::completion::Mode::Skill => "No matching skills",
         }
     };
-    let popup = crate::slash::completion_popup(&entries, state.selected, main, rule, empty);
+    let popup = crate::slash::completion_popup(&entries, state.selected, cols.len(), rule, empty);
     for (offset, line) in popup.lines.into_iter().enumerate() {
         if let Some(base) = lines.get_mut(popup.top + offset) {
-            *base = crate::slash::splice(base, width, line, main);
+            *base = crate::slash::splice(base, width, line, cols.clone());
         }
     }
 }
@@ -3565,11 +3564,90 @@ pub(crate) fn session_frame(
     session_screen(app, size, version, home, tick).0
 }
 
-pub(crate) fn board_rows(height: usize) -> std::ops::Range<usize> {
-    HEADER_ROWS
-        ..height
-            .saturating_sub(BOARD_COMPOSER_ROWS + FOOTER_ROWS)
-            .max(HEADER_ROWS)
+fn draft_rows(height: usize, rows: usize) -> usize {
+    rows.max(if height < 24 {
+        1
+    } else {
+        crate::atelier::MIN_TEXT_ROWS
+    })
+}
+
+fn append_draft(app: &App, body: &mut Vec<Line>, draft: Vec<String>, main: usize, viewport: usize) {
+    let draft_width = crate::atelier::text_width(main);
+    if app.draft.text().is_empty() {
+        body.push(chrome::body(
+            "Message YCoding…",
+            chrome::PLACEHOLDER,
+            crate::atelier::TEXT_COLUMN,
+            main,
+        ));
+    } else {
+        for (index, text) in draft.into_iter().enumerate() {
+            let mut line = chrome::body(&text, chrome::DRAFT, crate::atelier::TEXT_COLUMN, main);
+            highlight_clipboard(
+                &mut line,
+                app.draft.clipboard_columns(index, draft_width, viewport),
+                crate::atelier::TEXT_COLUMN,
+                main,
+            );
+            terminal::highlight_skills(
+                &mut line,
+                app.draft
+                    .skill_columns(index, draft_width, viewport, &app.skill_catalog),
+                crate::atelier::TEXT_COLUMN,
+                main,
+            );
+            highlight_draft_selection(
+                &mut line,
+                app.draft.selected_columns(index, draft_width, viewport),
+                &text,
+                crate::atelier::TEXT_COLUMN,
+                main,
+            );
+            body.push(line);
+        }
+    }
+}
+
+struct BoardLayout {
+    region: std::ops::Range<usize>,
+    area: ComposerArea,
+    draft: Vec<String>,
+    caret: (usize, usize),
+}
+
+impl BoardLayout {
+    fn new(app: &App, (width, height): (usize, usize)) -> Self {
+        let text = crate::atelier::text_width(width);
+        let viewport = crate::atelier::max_text_rows(height);
+        let (draft, caret) = app.draft.view(text, viewport);
+        let rows = if height <= 24 {
+            draft.len().max(1)
+        } else {
+            draft_rows(height, draft.len())
+        };
+        let bar = bar_rows(height);
+        let top = height
+            .saturating_sub(bar + crate::atelier::CARD_ROWS + rows)
+            .max(bar);
+        Self {
+            region: bar..top,
+            area: ComposerArea {
+                top: top + 2,
+                left: crate::atelier::TEXT_COLUMN,
+                rows,
+                columns: text,
+                width: text,
+                viewport,
+            },
+            draft,
+            caret,
+        }
+    }
+}
+
+pub(crate) fn board_rows(app: &App, size: (usize, usize)) -> std::ops::Range<usize> {
+    BoardLayout::new(app, size).region
 }
 
 fn board_screen(
@@ -3578,52 +3656,33 @@ fn board_screen(
     tick: usize,
 ) -> (Frame, Vec<crate::atelier::Hotspot>) {
     let (width, height) = size;
-    let (mut lines, mut spots) = crate::atelier::top_bar(app, width, tick, None);
-    let body = board_rows(height).len();
-    let (region, region_spots) = crate::sheet_view::region(app, width, body, tick);
+    let (mut lines, mut spots) = crate::atelier::top_bar(app, size, tick, None);
+    let BoardLayout {
+        region,
+        area,
+        draft,
+        caret,
+    } = BoardLayout::new(app, size);
+    let (desk, region_spots) = crate::sheet_view::region(app, width, region.len(), tick);
     spots.extend(
         region_spots
             .into_iter()
-            .map(|spot| spot.shifted(HEADER_ROWS)),
+            .map(|spot| spot.shifted(region.start)),
     );
-    lines.extend(region);
-    let draft = app.draft.text();
-    let preview = if draft.trim().is_empty() {
-        chrome::body(
-            "Message YCoding…",
-            chrome::LABEL,
-            crate::atelier::TEXT_COLUMN,
-            width,
-        )
-    } else {
-        chrome::body(
-            &terminal::trim_cells(
-                &terminal::safe(draft.lines().next().unwrap_or_default()),
-                width.saturating_sub(7),
-            ),
-            chrome::DRAFT,
-            crate::atelier::TEXT_COLUMN,
-            width,
-        )
-    };
-    let (sheet, sheet_spots) = crate::atelier::composer(
-        app,
-        width,
-        vec![chrome::empty(width), preview],
-        false,
-        false,
-    );
-    spots.extend(
-        sheet_spots
-            .into_iter()
-            .map(|spot| spot.shifted(HEADER_ROWS + body)),
-    );
+    lines.extend(desk);
+    let composing = app.sheets.composing;
+    let mut body = vec![chrome::empty(width)];
+    append_draft(app, &mut body, draft, width, area.viewport);
+    body.resize_with(area.rows + 1, || chrome::empty(width));
+    let (sheet, sheet_spots) = crate::atelier::composer(app, width, body, composing, composing);
+    let cursor = composing.then(|| ((area.left + caret.0) as u16, (area.top + caret.1) as u16));
+    spots.extend(sheet_spots.into_iter().map(|spot| spot.shifted(region.end)));
     lines.extend(sheet);
-    let (footer, footer_spots) = crate::atelier::footer(app, width, None);
+    let (footer, footer_spots) = crate::atelier::footer(app, size, None);
     spots.extend(
         footer_spots
             .into_iter()
-            .map(|spot| spot.shifted(HEADER_ROWS + body + BOARD_COMPOSER_ROWS)),
+            .map(|spot| spot.shifted(lines.len())),
     );
     lines.extend(footer);
     lines.truncate(height);
@@ -3631,7 +3690,7 @@ fn board_screen(
         Frame {
             width,
             lines,
-            cursor: None,
+            cursor,
         },
         spots,
     )
@@ -3648,8 +3707,7 @@ pub(crate) fn session_screen(
     if app.sheets.view != crate::sheet::View::Focus {
         return board_screen(app, size, tick);
     }
-    let (mut lines, mut spots) = crate::atelier::top_bar(app, width, tick, None);
-    let header_rows = lines.len();
+    let (mut lines, mut spots) = crate::atelier::top_bar(app, size, tick, None);
     let decision =
         decision_dock(app, size).map(|_| crate::review_dialog::layout(app, size).dialog.panel);
     let deciding = decision.is_some();
@@ -3657,12 +3715,13 @@ pub(crate) fn session_screen(
     let chat = layout.chat_rows();
     let first = layout.draft_start();
     let SessionGeometry {
+        header_rows,
         sibling_rows,
         placement,
         rail_cols,
         main,
         text_width,
-        draft_width,
+        draft_width: _,
         viewport,
         content_width,
         draft,
@@ -3709,11 +3768,11 @@ pub(crate) fn session_screen(
         })
     };
     let (mut footer, footer_spots) =
-        crate::atelier::footer(app, width, back.map(|label| (label, back_intent)));
+        crate::atelier::footer(app, size, back.map(|label| (label, back_intent)));
     spots.extend(
         footer_spots
             .into_iter()
-            .map(|spot| spot.shifted(height - FOOTER_ROWS)),
+            .map(|spot| spot.shifted(height - bar_rows(height))),
     );
     let answer = (!deciding).then(|| app.answer_question()).flatten();
     let question = (!deciding).then(|| answer.clone()).flatten();
@@ -3740,22 +3799,18 @@ pub(crate) fn session_screen(
             line
         })
         .collect::<Vec<_>>();
-    let reading = crate::sheet_view::reading(app);
-    let units = crate::sheet::marks(
-        &app.transcript.messages,
-        app.transcript.running,
-        deciding || app.collapsed_request().is_some(),
-    );
     if width >= crate::spine::MIN_WIDTH {
+        let messages = app.transcript.messages.iter().collect::<Vec<_>>();
+        let units = crate::sheet::spans(&messages);
         let folios = all
             .blocks
             .iter()
             .filter_map(|block| {
-                let unit = units.iter().find(|unit| unit.id == block.id)?;
+                let index = units.iter().position(|unit| unit.id == block.id)?;
                 let row = (block.start
                     + usize::from(content_width + 2 >= crate::message::QUOTE_MIN_WIDTH))
                 .checked_sub(start)?;
-                (row < shown.len()).then_some((row, unit.number))
+                (row < shown.len()).then_some((row, index + 1))
             })
             .collect();
         crate::spine::paint(
@@ -3771,14 +3826,6 @@ pub(crate) fn session_screen(
                 hues: std::array::from_fn(|index| crate::ink::hue(app, index)),
             },
         );
-    }
-    if crate::folio::applies(app, main) {
-        spots.extend(crate::folio::paint(
-            &mut shown,
-            main,
-            header_rows + sibling_rows,
-            &crate::folio::entries(&units, reading),
-        ));
     }
     lines.extend(shown);
     let content_end = rule.saturating_sub(dock_rows);
@@ -3876,39 +3923,8 @@ pub(crate) fn session_screen(
                         main,
                     ));
                 }
-            } else if app.draft.text().is_empty() {
-                body.push(chrome::body(
-                    "Message YCoding…",
-                    chrome::PLACEHOLDER,
-                    crate::atelier::TEXT_COLUMN,
-                    main,
-                ));
             } else {
-                for (index, text) in draft.into_iter().enumerate() {
-                    let mut line =
-                        chrome::body(&text, chrome::DRAFT, crate::atelier::TEXT_COLUMN, main);
-                    highlight_clipboard(
-                        &mut line,
-                        app.draft.clipboard_columns(index, draft_width, viewport),
-                        crate::atelier::TEXT_COLUMN,
-                        main,
-                    );
-                    terminal::highlight_skills(
-                        &mut line,
-                        app.draft
-                            .skill_columns(index, draft_width, viewport, &app.skill_catalog),
-                        crate::atelier::TEXT_COLUMN,
-                        main,
-                    );
-                    highlight_draft_selection(
-                        &mut line,
-                        app.draft.selected_columns(index, draft_width, viewport),
-                        &text,
-                        crate::atelier::TEXT_COLUMN,
-                        main,
-                    );
-                    body.push(line);
-                }
+                append_draft(app, &mut body, draft, main, viewport);
             }
         }
         body.resize_with(body_rows, || chrome::empty(main));
@@ -3955,11 +3971,24 @@ pub(crate) fn session_screen(
             spots,
         );
     }
+    let cols = if height >= 14 && main > 2 {
+        1..main - 1
+    } else {
+        0..main
+    };
     if let Some(selected) = app.slash {
         let entries = crate::slash::catalog(app);
-        overlay_slash(&mut lines, app, width, main, rule, &entries, selected);
+        overlay_slash(
+            &mut lines,
+            app,
+            width,
+            cols.clone(),
+            rule,
+            &entries,
+            selected,
+        );
     }
-    overlay_completion(&mut lines, app, width, main, rule);
+    overlay_completion(&mut lines, app, width, cols, rule);
     if let Some((bar, column)) = find {
         let row = rule.saturating_sub(bar.len()).min(height.saturating_sub(1));
         return (
@@ -4340,7 +4369,7 @@ mod tests {
             .lines
             .iter()
             .enumerate()
-            .skip(HEADER_ROWS)
+            .skip(bar_rows(30))
             .find(|(_, line)| line.text.contains('╭'))
             .unwrap()
             .0;
@@ -4673,8 +4702,15 @@ mod tests {
         app.press(wheel(true), size);
         assert_eq!(app.transcript.anchor.as_ref(), Some(&expected));
         let moved = frame(&app, size);
-        assert_ne!(before.lines[HEADER_ROWS], moved.lines[HEADER_ROWS]);
-        assert!(moved.lines[HEADER_ROWS].text.contains("trigger prompt"));
+        assert_ne!(
+            before.lines[bar_rows(size.1)],
+            moved.lines[bar_rows(size.1)]
+        );
+        assert!(
+            moved.lines[bar_rows(size.1)]
+                .text
+                .contains("trigger prompt")
+        );
         let delta = json!({"type":"session.text.delta","sourceEpoch":"epoch","durable":{"aggregateID":"ses_test","seq":11},"data":{"assistantMessageID":"msg_live","delta":"\n\nNew streamed output"}});
         assert_eq!(
             app.transcript.event("ses_test", "epoch", &delta),
@@ -4690,8 +4726,8 @@ mod tests {
             .unwrap();
         assert_eq!(app.transcript.anchor.as_ref(), Some(&expected));
         assert_eq!(
-            frame(&app, size).lines[HEADER_ROWS].text,
-            moved.lines[HEADER_ROWS].text
+            frame(&app, size).lines[bar_rows(size.1)].text,
+            moved.lines[bar_rows(size.1)].text
         );
         app.settings
             .update(&["scroll", "speed"], json!(200))
@@ -4892,7 +4928,7 @@ mod tests {
         let size = (144, 24);
         app.transcript.info = json!({"id":"ses_test"});
         app.transcript.messages = (0..20).map(|i| json!({"id":format!("msg_{i}"),"type":"user","text":format!("Parser test {i}")})).collect();
-        let rows = HEADER_ROWS..HEADER_ROWS + chat_rows(&app, size);
+        let rows = bar_rows(size.1)..bar_rows(size.1) + chat_rows(&app, size);
         let ready = frame(&app, size);
         app.changes_status = "Captured changes unavailable · Backend timeout".into();
         let failed = frame(&app, size);
@@ -4955,7 +4991,7 @@ mod tests {
             &app,
             cols,
             crate::rail::width(size.0),
-            size.1 - HEADER_ROWS - FOOTER_ROWS,
+            size.1 - bar_rows(size.1) - bar_rows(size.1),
         );
         let mut output = Vec::new();
         output.extend(crate::ui::ansi(&frame));
@@ -4987,14 +5023,14 @@ mod tests {
             for col in 0..cols {
                 let actual = screen
                     .screen()
-                    .cell((HEADER_ROWS + row) as u16, (main + col) as u16)
+                    .cell((bar_rows(size.1) + row) as u16, (main + col) as u16)
                     .unwrap();
                 let wanted = expected.screen().cell(row as u16, col as u16).unwrap();
                 assert_eq!(
                     (actual.contents(), actual.bgcolor(), actual.fgcolor()),
                     (wanted.contents(), wanted.bgcolor(), wanted.fgcolor()),
                     "row {} col {col}",
-                    HEADER_ROWS + row
+                    bar_rows(size.1) + row
                 );
             }
         }
@@ -5028,23 +5064,23 @@ mod tests {
             &app,
             cols,
             crate::rail::width(size.0),
-            size.1 - HEADER_ROWS - FOOTER_ROWS,
+            size.1 - bar_rows(size.1) - bar_rows(size.1),
         );
         let verify = |frame: Frame| {
             for (offset, expected) in right.lines.iter().enumerate() {
-                let line = &frame.lines[HEADER_ROWS + offset];
+                let line = &frame.lines[bar_rows(size.1) + offset];
                 let cells = terminal::cells(line, size.0);
                 assert_eq!(
                     cells[main].1,
                     "│",
                     "separator on row {}",
-                    HEADER_ROWS + offset
+                    bar_rows(size.1) + offset
                 );
                 assert_eq!(
                     &cells[main..],
                     terminal::cells(expected, cols),
                     "right pane on row {}",
-                    HEADER_ROWS + offset
+                    bar_rows(size.1) + offset
                 );
             }
         };
@@ -5647,13 +5683,7 @@ mod tests {
         assert!(text[0].starts_with('✓'), "{}", text[0]);
         assert!(text[0].contains("Decision · unknown provider · 0 questions"));
         assert!(text[0].ends_with("done"));
-        assert_eq!(
-            text[1..],
-            [
-                format!("YCODING {}", crate::message_menu::COPY_ICON).as_str(),
-                "Reply"
-            ]
-        );
+        assert_eq!(text[1..], ["YCoding", "Reply"]);
     }
 
     #[test]

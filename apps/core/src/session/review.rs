@@ -593,7 +593,6 @@ impl Service {
     }
 
     pub async fn list_staged_async(&self, session_id: &session::Id) -> Result<Vec<Item>, Error> {
-        self.sessions.pipeline.sync().await?;
         let root = self
             .sessions
             .root_id_of(session_id.as_lossless())?
@@ -1739,7 +1738,6 @@ struct View {
 
 pub(super) struct StagedReviews {
     pub(super) items: Vec<Item>,
-    pub(super) members: std::collections::HashSet<LosslessString>,
 }
 
 impl StagedReviews {
@@ -1764,10 +1762,7 @@ impl StagedReviews {
                 .map(|task| (task.agent, task.description));
             items.push(item_of(folded, &view.root, row.title, child)?);
         }
-        Ok(Some(Self {
-            items,
-            members: view.members.into_iter().collect(),
-        }))
+        Ok(Some(Self { items }))
     }
 }
 

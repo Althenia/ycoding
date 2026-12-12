@@ -21,7 +21,7 @@ use crate::{
 
 /// The reading column fills the page and stops this far from its trailing edge, where the
 /// floating prompt map sits.
-const MAP_RESERVE: f32 = 260.;
+const MAP_WIDTH: f32 = 236.;
 const MAP_INSET: f32 = 24.;
 const DASH: f32 = 6.;
 const GAP: f32 = 5.;
@@ -527,12 +527,7 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 }
 
 fn row(top_gap: f32) -> Div {
-    div()
-        .relative()
-        .w_full()
-        .min_w_0()
-        .pr(px(MAP_RESERVE))
-        .pt(px(top_gap))
+    div().relative().w_full().min_w_0().pt(px(top_gap))
 }
 
 #[derive(Clone)]
@@ -653,6 +648,7 @@ impl RenderOnce for InkChip {
             });
         };
         let header = div()
+            .scene_probe("focus-tool-chip")
             .id(format!("{}-chip", self.id))
             .debug_selector({
                 let id = format!("{}-chip", self.id);
@@ -1255,6 +1251,7 @@ pub fn focus_sheet(
         .text_size(px(14.))
         .line_height(px(22.))
         .debug_selector(|| "focus-manuscript".into())
+        .scene_probe("focus-manuscript")
         .children(
             rows.into_iter()
                 .enumerate()
@@ -1409,8 +1406,9 @@ impl Render for FolioTip {
     }
 }
 
-/// The prompt map floats over the top-right corner of the Focus page with no panel or frame:
-/// one right-aligned row per resident prompt, title then number, the current one in accent ink.
+/// The prompt map floats over the top-right corner of the Focus page on a glass sheet and
+/// reserves no column: one right-aligned row per resident prompt, title then number, the
+/// current one in accent ink.
 fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<Stateful<Div>> {
     let last = folio.units.len().checked_sub(1)?;
     let current = folio.model.index;
@@ -1418,8 +1416,20 @@ fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<S
         .absolute()
         .top(px(16.))
         .right(px(MAP_INSET))
-        .w(px(MAP_RESERVE - MAP_INSET))
+        .w(px(MAP_WIDTH))
+        .p_2()
+        .rounded(px(8.))
+        .bg({
+            let mut glass: gpui::Hsla = rgb(palette.sheet).into();
+            glass.a = 0.92;
+            glass
+        })
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .shadow(desk::raised(palette))
+        .occlude()
         .debug_selector(|| "focus-folio-map".into())
+        .scene_probe("focus-folio-map")
         .id("focus-folio-map")
         .role(Role::Group)
         .aria_label("Prompt map")

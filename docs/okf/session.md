@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-11T12:27:52Z'
+  at: '2026-12-11T14:08:13Z'
 verified: []
 ---
 
@@ -63,7 +63,7 @@ Unmerged branches, working-tree changes, plans and backlog files are not current
 
 ## Compaction and Transcript
 
-YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] The runtime stages touched newest heads from canonical redb rows within bounded decoded residency; cold or evicted heads and older pages use indexed reads. A snapshot refresh retains older loaded rows only with same-epoch overlap and no invalidating checkpoint.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
+YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] Transcript reads use durable prepared display rows and the existing compaction boundary. Model history and its token budget are separate from the presentation and its transport pages. A segmented refresh revalidates loaded pages against the current cursor chain.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
 
 A YCoding compaction checkpoint carries bounded excerpts of the first covered user request and up to two recent distinct covered requests into subsequent checkpoints, within the checkpoint size limit. The excerpts are historical context, not newly promoted inputs.[^runtime-doc]
 

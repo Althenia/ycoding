@@ -72,7 +72,7 @@ test("provider picker keeps supported routes and their profile details when an o
   } finally { await page.close() }
 }, 30_000)
 
-test("connected profiles fit more whole cards on wide screens and keep complete status on phones", async () => {
+test("connected profiles fit more whole rows on wide screens and keep complete status on phones", async () => {
   for (const [width, height] of [[1440, 900], [390, 844]] as const) {
     const page = await browser!.openPage()
     try {
@@ -99,7 +99,7 @@ test("connected profiles fit more whole cards on wide screens and keep complete 
           inset: name.left - box(sample).left,
           hit: [...sample.querySelectorAll('button')].every(button => box(button).height >= (innerWidth < 768 ? 44 : 36)) };
       })()`, decodeRecord)
-      expect(geometry).toMatchObject({ cards: 10, inline: width === 1440, status: "Connected", kind: "OAuth", contained: true, inset: width === 1440 ? 16 : 12, hit: true })
+      expect(geometry).toMatchObject({ cards: 10, inline: width === 1440, status: "Connected", kind: "OAuth", contained: true, inset: 0, hit: true })
       if (width === 1440) expect(decodeNumber(geometry["full"])).toBeGreaterThanOrEqual(5)
     } finally { await page.close() }
   }

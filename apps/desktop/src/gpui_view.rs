@@ -121,38 +121,128 @@ fn action_button_with_context(
         })
 }
 
-pub fn connection_banner(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
-    let mut panel = div()
+pub fn connection_banner(
+    state: &ui::State,
+    palette: crate::presentation::ShellPalette,
+    submit: Rc<dyn Fn(Intent)>,
+) -> impl IntoElement {
+    let panel = div()
         .id("connection-banner")
+        .scene_probe("connection-banner")
+        .debug_selector(|| "connection-banner".into())
         .role(Role::Group)
-        .aria_label("Backend status")
-        .flex()
-        .gap_2();
-    let Some(banner) =
-        crate::view::connection_banner(&state.connection, state.preferences_error.as_deref())
-    else {
+        .aria_label("Backend status");
+    let Some(banner) = crate::view::connection_banner(
+        &state.connection,
+        state.preferences_error.as_deref(),
+        state.settings.shared_endpoint.as_deref(),
+    ) else {
         return panel;
     };
-    panel = panel.child(
-        div()
-            .id("connection-error")
-            .role(Role::Alert)
-            .child(banner.message),
-    );
+    let mono = || div().font_family("Menlo");
+    let detail = |id: &'static str, text: String| {
+        mono()
+            .id(id)
+            .scene_probe(id)
+            .debug_selector(move || id.into())
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(rgb(palette.secondary_ink))
+            .child(text)
+    };
+    let mut copy = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_1()
+        .min_w_0()
+        .child(
+            mono()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(palette.danger_ink))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(rgb(palette.danger_graphic)),
+                )
+                .child(banner.title.to_uppercase()),
+        )
+        .child(
+            div()
+                .id("connection-error")
+                .scene_probe("connection-error")
+                .debug_selector(|| "connection-error".into())
+                .role(Role::Alert)
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(rgb(palette.ink))
+                .child(banner.message),
+        );
+    if let Some(endpoint) = banner.endpoint {
+        copy = copy.child(detail("connection-endpoint", endpoint));
+    }
     if let Some(message) = banner.own_backend {
-        panel = panel.child(message);
+        copy = copy.child(detail("connection-own-backend", message.to_owned()));
     }
-    for action in banner.actions {
-        let submit = submit.clone();
-        panel = panel.child(action_button(
-            format!("connection-{}", action.label()),
-            action.label().into(),
-            action.label().into(),
-            None,
-            Rc::new(move || submit(action.intent())),
-        ));
-    }
+    let actions = banner
+        .actions
+        .into_iter()
+        .enumerate()
+        .map(|(index, action)| {
+            let submit = submit.clone();
+            let primary = index == 0;
+            action_button(
+                format!("connection-{}", action.label()),
+                action.label().into(),
+                action.label().into(),
+                None,
+                Rc::new(move || submit(action.intent())),
+            )
+            .flex_none()
+            .h(px(32.))
+            .min_w(px(56.))
+            .px_3()
+            .py_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .text_color(rgb(palette.current_ink))
+            .when(primary, |button| button.font_weight(gpui::FontWeight::BOLD))
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .focus_visible(|style| style.shadow(desk::focus_ring()))
+        });
     panel
+        .mt_3()
+        .flex()
+        .items_start()
+        .gap_4()
+        .px_4()
+        .py_3()
+        .rounded(px(10.))
+        .bg(rgb(palette.sheet))
+        .border_1()
+        .border_color(rgb(palette.danger_graphic))
+        .shadow(desk::raised(palette))
+        .child(copy)
+        .child(
+            div()
+                .id("connection-actions")
+                .scene_probe("connection-actions")
+                .debug_selector(|| "connection-actions".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .children(actions),
+        )
 }
 
 pub(crate) const SHELL_INLINE_INSET: f32 = 16.;
@@ -195,7 +285,7 @@ pub fn chat(
             save_attachment,
             interaction,
         ))
-        .child(pending_inputs(state, submit, interaction))
+        .child(pending_inputs(state, palette, submit, interaction))
         .child(conversation_inset().child(composer))
 }
 
@@ -929,6 +1019,7 @@ pub fn dot_thread_turns(
 
 pub fn pending_inputs(
     state: &ui::State,
+    palette: crate::presentation::ShellPalette,
     submit: Rc<dyn Fn(Intent)>,
     interaction: &TranscriptUi,
 ) -> impl IntoElement {
@@ -938,8 +1029,12 @@ pub fn pending_inputs(
         .aria_label("Pending messages")
         .flex()
         .flex_col()
-        .gap_2()
-        .max_h(gpui::px(144.))
+        .flex_none()
+        .min_w_0()
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(rgb(palette.secondary_ink))
+        .max_h(px(144.))
         .overflow_y_scroll();
     let Some(session) = &state.chat.session else {
         return panel;
@@ -957,20 +1052,49 @@ pub fn pending_inputs(
             if items.is_empty() {
                 return panel;
             }
-            panel = panel.child(format!("Pending messages ({})", items.len()));
+            panel = panel
+                .bg(rgb(palette.sheet))
+                .border_1()
+                .border_color(rgb(palette.divider))
+                .rounded(px(8.))
+                .px_3()
+                .py_1()
+                .child(
+                    div()
+                        .flex_none()
+                        .py_1()
+                        .child(format!("Pending messages ({})", items.len())),
+                );
             for item in items {
                 let mut row = div()
                     .id(format!("pending-row-{}", item.id))
                     .on_click(bubble_click(interaction, item.id.clone()))
                     .cursor_pointer()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(crate::view::safe_text(&item.text))
-                    .child(match item.delivery {
-                        PendingDelivery::Queue => "Queued",
-                        PendingDelivery::Steer => "Steering",
-                    });
+                    .items_center()
+                    .flex_none()
+                    .min_w_0()
+                    .gap_2()
+                    .h(px(36.))
+                    .border_t_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgb(palette.ink))
+                            .child(crate::view::safe_text(&item.text).replace(['\n', '\r'], " ")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .child(match item.delivery {
+                                PendingDelivery::Queue => "Queued",
+                                PendingDelivery::Steer => "Steering",
+                            }),
+                    );
                 if !state.chat.pending_input_busy {
                     for (label, action) in [
                         ("Remove", PendingInputAction::Remove),
@@ -982,20 +1106,28 @@ pub fn pending_inputs(
                             let submit = submit.clone();
                             let session_id = session.id.clone();
                             let message_id = item.id.clone();
-                            row = row.child(action_button(
-                                button_id,
-                                label.into(),
-                                aria,
-                                None,
-                                Rc::new(move || {
-                                    submit(Intent::ChangePendingInput {
-                                        revision,
-                                        session_id: session_id.clone(),
-                                        message_id: message_id.clone(),
-                                        action,
-                                    })
-                                }),
-                            ));
+                            row = row.child(
+                                desk::pill(
+                                    button_id,
+                                    label,
+                                    if action == PendingInputAction::Remove {
+                                        desk::Tone::Danger
+                                    } else {
+                                        desk::Tone::Quiet
+                                    },
+                                    32.,
+                                    palette,
+                                    Rc::new(move || {
+                                        submit(Intent::ChangePendingInput {
+                                            revision,
+                                            session_id: session_id.clone(),
+                                            message_id: message_id.clone(),
+                                            action,
+                                        })
+                                    }),
+                                )
+                                .aria_label(aria),
+                            );
                         } else {
                             row = row.child(disabled_button(button_id, label, aria));
                         }
@@ -1006,6 +1138,59 @@ pub fn pending_inputs(
             panel
         }
     }
+}
+
+pub(crate) fn transcript_loading(
+    palette: crate::presentation::ShellPalette,
+    animate: bool,
+) -> impl IntoElement {
+    let dot = desk::dot(palette.accent_graphic, 7.);
+    div()
+        .id("transcript-loading")
+        .debug_selector(|| "transcript-loading".into())
+        .role(Role::Status)
+        .flex()
+        .items_center()
+        .gap_2()
+        .py_3()
+        .text_size(px(14.))
+        .text_color(rgb(palette.secondary_ink))
+        .child(if animate {
+            crate::gpui_host::motion::breathe(dot, "transcript-progress".into())
+        } else {
+            dot.into_any_element()
+        })
+        .child("Loading conversation…")
+}
+
+pub(crate) fn transcript_failure(
+    error: &str,
+    palette: crate::presentation::ShellPalette,
+    submit: Rc<dyn Fn(Intent)>,
+) -> Stateful<Div> {
+    div()
+        .id("transcript-failure")
+        .role(Role::Alert)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .text_color(rgb(palette.secondary_ink))
+        .text_size(px(14.))
+        .child(div().min_w_0().child(crate::view::safe_text(error)))
+        .child(
+            desk::pill(
+                "transcript-retry".into(),
+                "Retry",
+                desk::Tone::Primary,
+                32.,
+                palette,
+                Rc::new(move || submit(Intent::Refresh)),
+            )
+            .aria_label("Retry loading conversation"),
+        )
 }
 
 pub fn transcript(
@@ -1082,6 +1267,9 @@ fn transcript_rows(
     let display_phase = transcript_focus::displayed_phase(state);
     panel = panel.children(transcript_focus::older_history(state, &submit));
     let mut confirmed_ids = std::collections::HashSet::new();
+    if let Read::Failed(error) = &state.chat.transcript {
+        panel = panel.child(transcript_failure(error, palette, submit.clone()));
+    }
     let messages = match &state.chat.transcript {
         Read::Ready(messages)
             if crate::view::displayable(&state.chat.transcript, &state.connection).is_some() =>
@@ -1095,10 +1283,10 @@ fn transcript_rows(
             ))
         }
         Read::Loading if state.chat.outbox.is_empty() => {
-            return panel.child("Loading transcript…");
+            return panel.child(transcript_loading(palette, animate));
         }
-        Read::Failed(error) if state.chat.outbox.is_empty() => {
-            return panel.child(crate::view::safe_text(error));
+        Read::Failed(_) if state.chat.outbox.is_empty() => {
+            return panel;
         }
         _ if state.chat.outbox.is_empty() => return panel.child("Transcript unavailable."),
         _ => None,
@@ -2118,14 +2306,15 @@ mod conversation_layout_tests {
             loading: false,
             error: None,
             prepend: 0,
-            page: crate::workspace::transcript_paging::Page {
-                session: "ses_fixture".into(),
-                epoch: "epoch".into(),
-                watermark: Some(3),
-                before: Some("cursor".into()),
-                messages: vec![],
-                head: None,
-            },
+            page: crate::workspace::transcript_paging::Page::parse(
+                &serde_json::json!({
+                    "session": {"id":"ses_fixture"}, "sourceEpoch":"epoch",
+                    "watermark":{"aggregateID":"ses_fixture","seq":3},
+                    "before":"cursor", "messages":[],
+                }),
+                "ses_fixture",
+            )
+            .unwrap(),
         });
         let actions = Rc::new(std::cell::RefCell::new(Vec::new()));
         let output = actions.clone();

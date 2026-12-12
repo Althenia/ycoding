@@ -266,16 +266,17 @@ describe("Settings and offline states", () => {
 })
 
 describe("Touch targets", () => {
-  test("keeps the Sessions sheet status filters pill-shaped at 44px on coarse pointers", async () => {
+  test("keeps the Sessions sheet status filters open and padded at 44px on coarse pointers", async () => {
     for (const theme of themes) for (const [width, height] of [[768, 1024], [390, 844]] as const) {
       const page = await open("view=chat", width, height, theme, "Stream remote output safely")
       try {
         await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
         await Bun.sleep(300)
-        const chips = await page.evaluate(`[...document.querySelectorAll('.session-panel .session-filters__option')].filter(chip => chip.getClientRects().length).map(chip => { const box = chip.getBoundingClientRect(); return { width: box.width, height: box.height } })`, decodeArray(decodeRecord))
-        if (chips.length === 0) continue
+        const chips = await page.evaluate(`[...document.querySelectorAll('.session-panel .session-filters__option')].filter(chip => chip.getClientRects().length).map(chip => { const box = chip.getBoundingClientRect(); return { width: box.width, height: box.height, radius: getComputedStyle(chip).borderRadius } })`, decodeArray(decodeRecord))
+        expect(chips.length).toBeGreaterThan(0)
         for (const chip of chips) {
           const detail = JSON.stringify({ theme, width, chips })
+          expect(chip["radius"], detail).toBe("0px")
           expect(decodeNumber(chip["height"]), detail).toBeGreaterThanOrEqual(44)
           expect(decodeNumber(chip["width"]), detail).toBeGreaterThanOrEqual(44)
           expect(decodeNumber(chip["width"]), detail).toBeGreaterThan(decodeNumber(chip["height"]) + 2)

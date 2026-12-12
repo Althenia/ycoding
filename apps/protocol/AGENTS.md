@@ -21,6 +21,7 @@ It does not own the `.proto` sources (`protocol/ycoding/v5`, see its [guide](../
 | `src/validate.rs` | `decode_strict`, `decode_compatible`, `validate_binary`, generated limits, `WireError` |
 | `src/field_constraints.rs`, `src/domain_json.rs` | Field constraint model; typed domain values and their wire codec |
 | `src/contract_hash.rs` | The SHA-256 used for `CONTRACT_DIGEST` |
+| `src/transcript.rs` | Reusable typed-message byte segmentation and SHA-256 revisions for conditional snapshots |
 | `src/asset.rs` | `Asset` and `AssetMetadata` for raw asset transfers |
 | `src/connection/state.rs` | The `Connection` machine (`events.rs`, `ledger.rs`, `reservation.rs` hold its parts, `state/boundary.rs` its checks) |
 | `tests/*.rs` | One Cargo target per file; wire vectors read `protocol/ycoding/v5/testdata` |

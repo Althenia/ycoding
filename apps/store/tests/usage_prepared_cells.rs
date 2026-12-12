@@ -171,7 +171,7 @@ fn native_decimal_aggregates_keep_exact_typed_values_nulls_and_group_states_with
 #[test]
 fn the_native_catalog_declares_five_rebuildable_tables_and_mirror_sources() {
     let catalog = native::catalog(DatabaseKind::Core);
-    assert_eq!(catalog.version, 7);
+    assert_eq!(catalog.version, 8);
     for name in TABLES {
         assert!(
             catalog.tables().iter().any(|table| table.name == *name),

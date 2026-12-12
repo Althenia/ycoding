@@ -1,8 +1,10 @@
+import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import { build, defineConfig, type Plugin } from "vite"
 import solidPlugin from "vite-plugin-solid"
 import { markdownAssets } from "./src/seo/llms"
 import { buildSitemap } from "./src/seo/sitemap"
+import { buildIdentity } from "./src/pwa/update-protocol"
 import { schemeStylesheet } from "./src/theme/schemes"
 
 // The verification fixture is an extra entry only for `YCODING_WEB_VERIFY=1`, so a
@@ -91,10 +93,12 @@ function serviceWorkerPlugin(): Plugin {
       outDir = resolve(config.root, config.build.outDir)
     },
     async closeBundle() {
+      const identity = await buildIdentity(await readFile(resolve(outDir, "index.html"), "utf8"))
       await build({
         configFile: false,
         root,
         logLevel: "warn",
+        define: { __YCODING_BUILD__: JSON.stringify(identity) },
         build: {
           target: "esnext",
           outDir,

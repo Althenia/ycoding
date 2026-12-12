@@ -13,6 +13,9 @@ import { CodeBlock, DocsSearch } from "./docs"
 export function BrandMark(props: { readonly compact?: boolean }): JSX.Element {
   return (
     <>
+      <span class="brand__mark">
+        <img src="/brand/ycoding-mark.svg" alt="" width="28" height="28" />
+      </span>
       <span class="brand__text">
         <span class="brand__name">{SITE.productName}</span>
         <Show when={!props.compact}>

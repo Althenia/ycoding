@@ -314,9 +314,25 @@ fn separator(width: usize) -> Line {
     row.line()
 }
 
-pub(crate) fn splice(base: &Line, width: usize, popup: Line, cols: usize) -> Line {
-    let mut spans = popup.spans;
-    for (cell, text) in crate::terminal::cells(base, width).into_iter().skip(cols) {
+pub(crate) fn splice(base: &Line, width: usize, popup: Line, cols: std::ops::Range<usize>) -> Line {
+    let mut cells = crate::terminal::cells(base, width);
+    if cols.start > 0
+        && cells
+            .get(cols.start)
+            .is_some_and(|(_, text)| text.is_empty())
+    {
+        cells[cols.start - 1].1 = " ".into();
+    }
+    if let Some((_, text)) = cells.get_mut(cols.end)
+        && text.is_empty()
+    {
+        *text = " ".into();
+    }
+    let mut spans = Vec::new();
+    let mut cells = cells.into_iter();
+    spans.extend(cells.by_ref().take(cols.start));
+    spans.extend(popup.spans);
+    for (cell, text) in cells.skip(cols.len()) {
         match spans.last_mut() {
             Some((last, value)) if *last == cell => value.push_str(&text),
             _ => spans.push((cell, text)),
@@ -333,7 +349,7 @@ pub(crate) fn splice(base: &Line, width: usize, popup: Line, cols: usize) -> Lin
     line.selectable = match &base.selectable {
         crate::terminal::SelectionArea::Text(range) => {
             let end = range.end.min(width);
-            crate::terminal::SelectionArea::Text(range.start.max(cols).min(end)..end)
+            crate::terminal::SelectionArea::Text(range.start.max(cols.end).min(end)..end)
         }
         other => other.clone(),
     };
@@ -341,7 +357,7 @@ pub(crate) fn splice(base: &Line, width: usize, popup: Line, cols: usize) -> Lin
         .skill_dollars
         .iter()
         .copied()
-        .filter(|column| *column >= cols && *column < width)
+        .filter(|column| !cols.contains(column) && *column < width)
         .collect();
     line
 }

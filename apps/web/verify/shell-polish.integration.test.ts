@@ -85,6 +85,39 @@ for (const theme of ["light", "dark"] as const) {
   })
 
   describe(`Session companion in ${theme}`, () => {
+    test("keeps Activity and Running open, touch-sized and keyboard reachable", async () => {
+      const page = await requireBrowser().openPage()
+      try {
+        await page.setMobileViewport(320, 844)
+        await page.setReducedMotion(true)
+        await page.setColorScheme(theme)
+        await page.navigate(chat(theme, "&presentation=conversation&team=two"))
+        await until(page, `document.querySelector('[aria-label="Open Team"]') !== null`)
+        await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
+        await until(page, `document.querySelector('#team-panel-subagents .team-view__task') !== null`)
+        expect(await page.evaluate(`(() => {
+          const panel = document.querySelector('#session-companion-panel')
+          const style = (selector) => getComputedStyle(panel.querySelector(selector))
+          const controls = [...panel.querySelectorAll('.companion__header button, .companion__tabs button, .team-view__tabs button')]
+          return {
+            paper: style('.companion__header').backgroundColor === getComputedStyle(panel).backgroundColor,
+            serif: style('.companion__activity-heading h2').fontFamily.includes('Newsreader'),
+            plain: style('.companion__activity-heading button').borderTopWidth === '0px' && style('[aria-label="Expand Team"]').backgroundColor === 'rgba(0, 0, 0, 0)',
+            open: style('#team-panel-subagents .team-view__list').overflowY === 'visible',
+            noHorizontalOverflow: panel.scrollWidth <= panel.clientWidth,
+            touchTargets: controls.every(button => button.getBoundingClientRect().width >= 44 && button.getBoundingClientRect().height >= 44),
+          }
+        })()`)).toEqual({ paper: true, serif: true, plain: true, open: true, noHorizontalOverflow: true, touchTargets: true })
+        await page.evaluate(`document.querySelector('#companion-tab-activity').focus()`)
+        await page.pressKey("ArrowRight", "ArrowRight", 39)
+        expect(await page.evaluate(`document.activeElement.id`)).toBe("companion-tab-running")
+        expect(await page.evaluate(`(() => {
+          const running = document.querySelector('#companion-running:not([hidden])')
+          return running !== null && getComputedStyle(running.querySelector('h3')).fontFamily.includes('Newsreader') && [...running.querySelectorAll('.team-view__list')].every(list => getComputedStyle(list).overflowY === 'visible')
+        })()`)).toBe(true)
+      } finally { await page.close() }
+    }, 30_000)
+
     for (const width of [1440, 1280]) {
       test(`aligns the header, context total and breakdown columns at ${width}`, async () => {
         const page = await requireBrowser().openPage()
@@ -107,7 +140,7 @@ for (const theme of ["light", "dark"] as const) {
             const lineHeight = parseFloat(getComputedStyle(label).lineHeight)
             const actions = [...panel.querySelectorAll('#companion-context .companion__context-footer .rl-context-footer-row')]
             return {
-              column: parseFloat(getComputedStyle(document.querySelector('.app')).gridTemplateColumns.split(' ').at(-1)),
+              column: box(panel).width,
               centers: parts.map((part) => box(part).top + box(part).height / 2),
               titleLeft: box(parts[0]).left,
               tabsLeft: box(panel.querySelector('.companion__tabs')).left,
@@ -124,7 +157,7 @@ for (const theme of ["light", "dark"] as const) {
               actionPadding: actions.map((action) => getComputedStyle(action).paddingInline),
             }
           })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, column: (decodeNumber)(record["column"]), centers: (decodeArray(decodeNumber))(record["centers"]), titleLeft: (decodeNumber)(record["titleLeft"]), tabsLeft: (decodeNumber)(record["tabsLeft"]), contentLeft: (decodeNumber)(record["contentLeft"]), pillGap: (decodeNumber)(record["pillGap"]), totalBaseline: (decodeNumber)(record["totalBaseline"]), unitBaseline: (decodeNumber)(record["unitBaseline"]), unitTop: (decodeNumber)(record["unitTop"]), totalTop: (decodeNumber)(record["totalTop"]), eyebrow: (decodeString)(record["eyebrow"]), label: (decodeString)(record["label"]), capacity: (decodeString)(record["capacity"]), noteFont: (decodeString)(record["noteFont"]), labelFont: (decodeString)(record["labelFont"]), noteLines: (decodeNumber)(record["noteLines"]), countRights: (decodeArray(decodeNumber))(record["countRights"]), percentRights: (decodeArray(decodeNumber))(record["percentRights"]), valueFont: (decodeString)(record["valueFont"]), numeric: (decodeString)(record["numeric"]), actionHeights: (decodeArray(decodeNumber))(record["actionHeights"]), actionRadii: (decodeArray(decodeString))(record["actionRadii"]), actionPadding: (decodeArray(decodeString))(record["actionPadding"]) } })
-          expect(layout.column).toBeCloseTo(Math.min(448, width * 0.4), 0)
+          expect(layout.column).toBeCloseTo(Math.min(448, width * 0.5), 0)
           expect(Math.max(...layout.centers) - Math.min(...layout.centers)).toBeLessThanOrEqual(1)
           expect(Math.abs(layout.titleLeft - layout.tabsLeft)).toBeLessThanOrEqual(0.5)
           expect(Math.abs(layout.titleLeft - layout.contentLeft)).toBeLessThanOrEqual(0.5)
@@ -141,7 +174,7 @@ for (const theme of ["light", "dark"] as const) {
           expect(layout.countRights.length).toBe(7)
           expect(new Set(layout.countRights).size).toBe(1)
           expect(new Set(layout.percentRights).size).toBe(1)
-          expect(layout.valueFont).not.toContain("Mono")
+          expect(layout.valueFont).toContain("JetBrains Mono")
           expect(layout.numeric).toContain("tabular-nums")
           expect(layout.actionHeights.length).toBe(2)
           expect(new Set(layout.actionHeights).size).toBe(1)

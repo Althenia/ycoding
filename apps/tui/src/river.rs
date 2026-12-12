@@ -16,9 +16,9 @@ pub(crate) const LANES: usize = 4;
 const GUTTER: usize = 6;
 const GAP: usize = 3;
 const LANE: usize = 3;
-const TOP_ROWS: usize = 6;
-/// The most events of the previous unit the Timeline shows above the selected one.
-const PREVIOUS_MAX: usize = 6;
+pub(crate) const TOP_ROWS: usize = 5;
+/// The widest a tool or artifact label runs, so a long command never takes over its row.
+const LABEL_MAX: usize = 64;
 
 pub(crate) fn live(unit: &Unit) -> bool {
     matches!(unit.outcome, Outcome::Running | Outcome::Waiting)
@@ -160,22 +160,6 @@ pub(crate) enum Mark {
     Merge,
     Cap,
     Now,
-}
-
-impl Mark {
-    /// The node a settled event shows on the root thread.
-    fn glyph(self) -> &'static str {
-        match self {
-            Self::Prompt => "●",
-            Self::Tool => "◦",
-            Self::Artifact => "▪",
-            Self::Reply => "○",
-            Self::Gate => "◆",
-            Self::Fork | Self::Merge => "├",
-            Self::Cap => "✕",
-            Self::Now => "╎",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -371,10 +355,106 @@ fn pill(status: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Every resident prompt unit's git-graph rows in order, and one item per row across all of
+/// them: the Timeline's continuous chronology.
+pub(crate) struct Chronology {
+    pub rows: Vec<Vec<Row>>,
+    pub items: Vec<(usize, usize)>,
+}
+
+pub(crate) fn chronology(board: &Board) -> Chronology {
+    let newest = board.units.len().checked_sub(1);
+    let gates = board
+        .gates
+        .iter()
+        .map(|gate| (gate.input.title.as_str(), gate.input.session.as_str()))
+        .collect::<Vec<_>>();
+    let rows = board
+        .units
+        .iter()
+        .enumerate()
+        .map(|(index, unit)| rows(unit, if Some(index) == newest { &gates } else { &[] }))
+        .collect::<Vec<_>>();
+    let items = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(unit, rows)| (0..rows.len()).map(move |row| (unit, row)))
+        .collect();
+    Chronology { rows, items }
+}
+
+impl Chronology {
+    /// The item for a stable `(unit id, row)` key: that row, else the nearest earlier row of the
+    /// same unit when the unit's rows changed.
+    pub(crate) fn locate(&self, board: &Board, (id, row): &(String, usize)) -> Option<usize> {
+        let unit = board.units.iter().position(|unit| unit.id == *id)?;
+        self.items
+            .iter()
+            .rposition(|(at, index)| *at == unit && index <= row)
+    }
+
+    pub(crate) fn key(&self, board: &Board, item: usize) -> (String, usize) {
+        let (unit, row) = self.items[item];
+        (board.units[unit].id.clone(), row)
+    }
+
+    /// The selected item: the Timeline cursor, else the header of the unit the Board or Focus
+    /// pinned, else none while the Timeline follows the newest event.
+    pub(crate) fn cursor(&self, app: &App, board: &Board) -> Option<usize> {
+        if let Some(key) = &app.sheets.event {
+            return self.locate(board, key);
+        }
+        let unit = app.sheets.unit.as_deref().filter(|_| app.sheets.pinned)?;
+        self.locate(board, &(unit.to_owned(), 0))
+    }
+
+    /// Rows per item: the event row plus a gap row when the height allows, and a `┄` rule row
+    /// above every prompt after the first.
+    pub(crate) fn heights(&self, rhythm: usize) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(at, (_, row))| rhythm + usize::from(*row == 0 && at > 0))
+            .collect()
+    }
+}
+
+/// Two rows per event (a gap row carries the lanes) when the body has room, else one.
+pub(crate) fn rhythm(height: usize) -> usize {
+    if height.saturating_sub(TOP_ROWS) >= 30 {
+        2
+    } else {
+        1
+    }
+}
+
+/// The first item shown in `space` rows: the newest end while following, else the previous top
+/// moved just enough to keep the cursor in view, never leaving blank rows below the newest item.
+pub(crate) fn window(
+    heights: &[usize],
+    space: usize,
+    cursor: Option<usize>,
+    hint: Option<usize>,
+) -> usize {
+    let mut bottom = heights.len();
+    let mut used = 0;
+    while bottom > 0 && used + heights[bottom - 1] <= space {
+        bottom -= 1;
+        used += heights[bottom];
+    }
+    let Some(cursor) = cursor else {
+        return bottom;
+    };
+    let mut top = hint.unwrap_or(bottom).min(cursor);
+    while top < cursor && heights[top..=cursor].iter().sum::<usize>() > space {
+        top += 1;
+    }
+    top.min(bottom)
+}
+
 pub(crate) struct Draw<'a> {
     pub app: &'a App,
     pub board: &'a Board,
-    pub selected: usize,
     pub size: (usize, usize),
     pub pulse: Pulse,
     pub older: bool,
@@ -425,15 +505,16 @@ fn thread(
     )
 }
 
-/// The Timeline: the ribbon of prompt units, a blank row, then the selected unit as git-graph
-/// lanes with a time gutter, the lanes three columns apart, the labels and the status column,
-/// each 3 columns apart. Events take two rows each when the height allows, one when it is tight.
-/// Returns whether anything drawn is live, which tells the caller whether the frame moves.
+/// The Timeline: the ribbon of prompt units, then one continuous chronology of every resident
+/// unit's git-graph lanes in event order, each unit opened by a `┄` rule and its numbered
+/// header, with a time gutter, the lanes three columns apart, the labels and the status column.
+/// The view follows the newest event until the cursor moves, then scrolls just enough to keep the
+/// cursor in view. Returns whether anything drawn is live, which tells the caller whether the
+/// frame moves.
 pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) -> bool {
     let Draw {
         app,
         board,
-        selected,
         size: (width, height),
         pulse,
         older,
@@ -441,31 +522,36 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
     let x = 2;
     let room = width.saturating_sub(4);
     let units = &board.units;
-    let Some(unit) = units.get(selected) else {
+    if units.is_empty() {
         canvas.text(x, 0, width, "No prompts yet", SUBDUED, false);
         return false;
-    };
-    let inks = Inks {
-        info: crate::ink::token(app, INFO),
-        desk: crate::ink::token(app, BACKGROUND),
-        hues: unit
-            .children
-            .iter()
-            .map(|child| crate::ink::hue_of(app, &child.session))
-            .collect(),
-    };
+    }
+    let chronology = chronology(board);
+    let cursor = chronology.cursor(app, board);
+    let selected = cursor.map_or(units.len() - 1, |at| chronology.items[at].0);
+    let rhythm = rhythm(height);
+    let space = height.saturating_sub(TOP_ROWS);
+    let heights = chronology.heights(rhythm);
+    let hint = app
+        .sheets
+        .top
+        .as_ref()
+        .and_then(|key| chronology.locate(board, key));
+    let top = window(&heights, space, cursor, hint);
+    let mut end = top;
+    let mut used_rows = 0;
+    while end < heights.len() && used_rows + heights[end] <= space {
+        used_rows += heights[end];
+        end += 1;
+    }
     let segments = ribbon(units, selected, room);
-    let newest = board.units.last().is_some_and(|last| last.id == unit.id);
-    let gates = board
-        .gates
+    let live_on_screen = chronology.items[top..end]
         .iter()
-        .filter(|_| newest)
-        .map(|gate| (gate.input.title.as_str(), gate.input.session.as_str()))
-        .collect::<Vec<_>>();
-    let live_on_screen = live(unit)
-        || !gates.is_empty()
+        .any(|(unit, row)| live(&units[*unit]) || chronology.rows[*unit][*row].mark == Mark::Gate)
         || segments.iter().any(|segment| live(&units[segment.unit]));
     let pulse = if live_on_screen { pulse } else { Pulse::STILL };
+    let info = crate::ink::token(app, INFO);
+    let desk = crate::ink::token(app, BACKGROUND);
     let at = canvas.text(x, 0, width, "TIMELINE", TEXT, true);
     canvas.text(
         at + 1,
@@ -503,8 +589,8 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
             let (text, ink, bold) = segment_cell(item.outcome, cell, segment.width, pulse);
             let ink = if item.outcome == Outcome::Running {
                 crate::ink::mix(
-                    inks.faded(inks.info),
-                    inks.info,
+                    crate::ink::mix(info, desk, 0.45),
+                    info,
                     cell as f64 / segment.width.saturating_sub(1).max(1) as f64,
                 )
             } else {
@@ -526,58 +612,9 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
             });
         }
     }
-    let title = unit
-        .title
-        .as_deref()
-        .unwrap_or("Earlier prompt (history not loaded)");
-    let facts = [
-        Some(format!("{} {}", unit.outcome.glyph(), unit.outcome.word())),
-        elapsed(unit),
-        Some(crate::sheet_view::plural(unit.steps, "step")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ");
-    let facts_width = terminal::cell_width(&facts);
-    canvas.text(
-        x,
-        4,
-        width,
-        &terminal::trim_cells(&format!("▌ {title}"), room.saturating_sub(facts_width + 3)),
-        TEXT,
-        true,
-    );
-    canvas.text(
-        (x + room).saturating_sub(facts_width),
-        4,
-        width,
-        &facts,
-        outcome_ink(unit.outcome),
-        false,
-    );
-    let all = rows(unit, &gates);
-    let space = height.saturating_sub(TOP_ROWS + 1);
-    if space < 3 {
-        return live_on_screen;
-    }
-    let rhythm = if all.len() * 2 <= space + 1 { 2 } else { 1 };
-    let capacity = space.div_ceil(rhythm);
-    let (skip, tail) = if all.len() > capacity {
-        let hidden = all.len() - (capacity - 1);
-        if live(unit) {
-            (hidden, Some(hidden))
-        } else {
-            (0, None)
-        }
-    } else {
-        (0, None)
-    };
-    let shown = &all[skip..(skip + capacity.min(all.len())).min(all.len())];
-    let more =
-        (all.len() > capacity).then(|| all.len() - shown.len() + usize::from(tail.is_none()));
-    let used = all
+    let used = chronology.items[top..end]
         .iter()
+        .map(|(unit, row)| &chronology.rows[*unit][*row])
         .flat_map(|row| {
             row.open
                 .iter()
@@ -591,80 +628,28 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
     let graph = x + GUTTER + GAP;
     let label = graph + LANE * (used - 1) + 1 + GAP;
     let right = x + room;
-    let mut top = TOP_ROWS;
-    let spare = space.saturating_sub((shown.len() + usize::from(more.is_some())) * rhythm);
-    let previous = selected
-        .checked_sub(1)
-        .filter(|_| more.is_none())
-        .map(|at| &units[at]);
-    if let Some(previous) = previous {
-        let earlier = rows(previous, &[]);
-        let count = (spare / rhythm)
-            .saturating_sub(1)
-            .min(earlier.len())
-            .min(PREVIOUS_MAX);
-        if count >= 2 {
-            let title = previous
-                .title
-                .as_deref()
-                .unwrap_or("Earlier prompt (history not loaded)");
-            canvas.text(graph, top, width, "┆", SEPARATOR, false);
-            canvas.text(
-                label,
-                top,
-                width,
-                &terminal::trim_cells(
-                    &format!("{:02} · {title}", previous.number),
-                    right.saturating_sub(label),
-                ),
-                LABEL,
-                false,
-            );
-            for (index, row) in earlier[earlier.len() - count..].iter().enumerate() {
-                let y = top + (index + 1) * rhythm;
-                for gap in y + 1 - rhythm..y {
-                    canvas.text(graph, gap, width, "│", SEPARATOR, false);
-                }
-                canvas.text(graph, y, width, row.mark.glyph(), SEPARATOR, false);
-                canvas.text(
-                    label,
-                    y,
-                    width,
-                    &terminal::trim_cells(&row.label, right.saturating_sub(label)),
-                    LABEL,
-                    false,
-                );
-                if let Some(message) = &row.message {
-                    spots.push(Hotspot {
-                        row: y,
-                        cols: x..right,
-                        intent: Intent::Event(message.clone()),
-                    });
-                }
+    let mut y = TOP_ROWS;
+    for (offset, (unit_at, row_at)) in chronology.items[top..end].iter().copied().enumerate() {
+        let item = top + offset;
+        let unit = &units[unit_at];
+        let row = &chronology.rows[unit_at][row_at];
+        let node = y + heights[item] - 1;
+        y += heights[item];
+        let inks = Inks {
+            info,
+            desk,
+            hues: unit
+                .children
+                .iter()
+                .map(|child| crate::ink::hue_of(app, &child.session))
+                .collect(),
+        };
+        if row_at == 0 && item > 0 {
+            canvas.text(x, node - 1, width, &"┄".repeat(room), SEPARATOR, false);
+            if units[unit_at - 1].compacted {
+                canvas.text(label, node - 1, width, " context compacted ", LABEL, false);
             }
-            top += (count + 1) * rhythm;
-            for gap in top + 1 - rhythm..top {
-                canvas.text(graph, gap, width, "┆", SEPARATOR, false);
-            }
-        }
-    }
-    if let (Some(count), Some(_)) = (more, tail) {
-        canvas.text(
-            graph,
-            top,
-            width,
-            &format!("┆ {count} earlier steps"),
-            LABEL,
-            false,
-        );
-        top += rhythm;
-    }
-    for (index, row) in shown.iter().enumerate() {
-        let y = top + index * rhythm;
-        if y >= height {
-            break;
-        }
-        if rhythm == 2 && index > 0 {
+        } else if rhythm == 2 && row_at > 0 {
             for lane in std::iter::once(0).chain(through(row)) {
                 let (text, ink) = if lane == 0 {
                     if row.mark == Mark::Now {
@@ -676,40 +661,31 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
                     let child = row.open[lane].or(row.child).unwrap_or(0);
                     let closing = matches!(row.mark, Mark::Merge) && row.lane == lane;
                     let done = closing || finished(&unit.children[child]).is_some();
-                    thread(&inks, child, done, y - 1, pulse)
+                    thread(&inks, child, done, node - 1, pulse)
                 };
-                canvas.text(graph + LANE * lane, y - 1, width, text, ink, false);
+                canvas.text(graph + LANE * lane, node - 1, width, text, ink, false);
             }
+        }
+        if cursor == Some(item) {
+            canvas.band(x, node, room, RAISED);
+            canvas.text(x - 1, node, width, "▌", INFO, false);
         }
         draw_row(
             canvas,
             unit,
             &inks,
             row,
-            (graph, label, right, y, index, rhythm),
+            (graph, label, right, node, offset, rhythm),
             used,
             pulse,
         );
         if let Some(message) = &row.message {
             spots.push(Hotspot {
-                row: y,
+                row: node,
                 cols: x..right,
                 intent: Intent::Event(message.clone()),
             });
         }
-    }
-    if tail.is_none()
-        && let Some(count) = more
-    {
-        let y = (top + shown.len() * rhythm).min(height - 1);
-        canvas.text(
-            graph,
-            y,
-            width,
-            &format!("┆ {count} more steps"),
-            LABEL,
-            false,
-        );
     }
     live_on_screen
 }
@@ -767,8 +743,8 @@ fn draw_row(
     let mut bold = false;
     match row.mark {
         Mark::Prompt => {
-            node(canvas, "●", INFO, true);
-            ink = LABEL;
+            node(canvas, "●", outcome_ink(unit.outcome), true);
+            bold = true;
         }
         Mark::Tool => {
             node(
@@ -829,6 +805,18 @@ fn draw_row(
     }
     let room = right.saturating_sub(label);
     let (pill_text, pill_ink) = match row.mark {
+        Mark::Prompt => (
+            [
+                Some(format!("{} {}", unit.outcome.glyph(), unit.outcome.word())),
+                elapsed(unit),
+                Some(crate::sheet_view::plural(unit.steps, "step")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · "),
+            outcome_ink(unit.outcome),
+        ),
         Mark::Tool | Mark::Artifact | Mark::Fork | Mark::Merge | Mark::Gate => {
             let (glyph, word) = pill(status);
             let took = row.took.map_or_else(String::new, |ms| {
@@ -886,6 +874,30 @@ fn draw_row(
                     false,
                 );
             }
+        }
+        Mark::Prompt => {
+            let title = unit
+                .title
+                .as_deref()
+                .unwrap_or("Earlier prompt (history not loaded)");
+            canvas.text(
+                label,
+                y,
+                width,
+                &terminal::trim_cells(&format!("{:02}  {title}", unit.number), text_room),
+                ink,
+                bold,
+            );
+        }
+        Mark::Tool | Mark::Artifact => {
+            canvas.text(
+                label,
+                y,
+                width,
+                &terminal::trim_cells(&row.label, text_room.min(LABEL_MAX)),
+                ink,
+                bold,
+            );
         }
         _ => {
             canvas.text(

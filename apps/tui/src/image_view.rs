@@ -9,6 +9,23 @@ use crate::{
 
 pub(crate) const TRAY_LEFT: usize = 3;
 
+pub(crate) fn brand_mark() -> &'static Slice {
+    static MARK: std::sync::LazyLock<Slice> = std::sync::LazyLock::new(|| {
+        let bytes = include_bytes!("../../../assets/brand/ycoding-mark-256.png");
+        Slice {
+            picture: Picture::Ready(Image::new(bytes.as_slice().into())),
+            label: "Y".into(),
+            col: 0,
+            row: 0,
+            cols: 2,
+            rows: 1,
+            crop: None,
+            background: rgb(chrome::CHROME),
+        }
+    });
+    &MARK
+}
+
 fn rgb(color: Color) -> [u8; 3] {
     match color {
         Color::Rgb { r, g, b } => [r, g, b],

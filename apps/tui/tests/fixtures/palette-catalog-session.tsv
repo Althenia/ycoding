@@ -10,7 +10,7 @@ Session	Manage workspaces			/workspaces
 Session	Refresh interaction status			
 Session	First message	Scroll to the start of the transcript	⌃g, home, alt+home	
 Session	Last message	Scroll to the end of the transcript	⌃alt+g, end	
-Session	Find in loaded history		⌃shift+g	
+Session	Find in active history		⌃shift+g
 Session	Share session			/share
 Session	Rename session		⌃r	/rename
 Session	Jump to message		⌃x g	/timeline

@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
+import { appUpdate } from "../../pwa/update"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { watchVisualViewport } from "../../ui/visual-viewport"
@@ -75,6 +76,7 @@ export function MiniComposer(props: {
   const setAttachments = (value: readonly ComposerAttachment[] | ((current: readonly ComposerAttachment[]) => readonly ComposerAttachment[])) => updateDraft((current) => ({ ...current, attachments: typeof value === "function" ? value(current.attachments) : value }))
   const [attachmentError, setAttachmentError] = createSignal<string>()
   const [reading, setReading] = createSignal(0)
+  onCleanup(appUpdate.holdWhile(() => reading() > 0 || Object.values(drafts()).some(item => item.attachments.length > 0)))
   const hasSubmission = () => props.allowEmpty === true || props.text.trim() !== "" || attachments().length > 0
   const interruptAction = () => props.running && props.onInterrupt && !hasSubmission()
   const sendUnavailable = () => props.sendDisabled || reading() > 0 || !hasSubmission()

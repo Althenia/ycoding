@@ -27,6 +27,32 @@ afterAll(async () => {
 })
 
 describe("web color schemes", () => {
+  test("Settings keeps every Appearance choice inside its track and reachable on narrow screens", async () => {
+    const page = await requireBrowser().openPage()
+    try {
+      await page.setCoarsePointer(true)
+      await page.navigate(`${url()}/verify/remote.html?scenario=autonomy-goal-notification-settings-390`)
+      await waitFor(page, `document.querySelectorAll('.appearance-segments [role=radio]').length === 3`)
+      await page.evaluate(`document.fonts.ready`)
+      for (const width of [320, 346, 347, 359, 360, 390]) {
+        await page.setViewport(width, 900)
+        const choices = await page.evaluate(`(async () => {
+          const section = document.querySelector('section[aria-labelledby="appearance-settings"]');
+          section.querySelector('.appearance-segments').scrollIntoView({ block: 'center', behavior: 'instant' });
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const track = section.getBoundingClientRect();
+          return [...section.querySelectorAll('[role=radio], button[aria-label="Color scheme"]')].map(button => {
+            const box = button.getBoundingClientRect();
+            const hit = [box.left + 2, box.right - 2].every(x => button.contains(document.elementFromPoint(x, box.top + box.height / 2)));
+            const fits = box.left >= track.left && box.right <= track.right && button.scrollWidth <= button.clientWidth;
+            return hit && fits ? button.getAttribute('aria-label') ?? button.textContent.trim() : [box.left, box.right, track.right, hit];
+          });
+        })()`)
+        expect(choices, `${width}px`).toEqual(["System", "Light", "Dark", "Color scheme"])
+      }
+    } finally { await page.close() }
+  }, 20_000)
+
   test("selects a scheme in mobile Settings, paints its mode, and restores it on reload", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -65,7 +91,7 @@ describe("web color schemes", () => {
       await waitFor(page, `document.documentElement.dataset.scheme === 'onedark-pro'`)
       await page.evaluate(`[...document.querySelectorAll('section[aria-labelledby="appearance-settings"] [role="radio"]')].find(option => option.textContent?.trim() === 'Light')?.click()`)
       await waitFor(page, `document.documentElement.dataset.theme === 'light'`)
-      expect(await page.evaluate(`({ scheme: document.documentElement.dataset.scheme, background: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim() })`)).toEqual({ scheme: "onedark-pro", background: "#fffaf0" })
+      expect(await page.evaluate(`({ scheme: document.documentElement.dataset.scheme, background: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim() })`)).toEqual({ scheme: "onedark-pro", background: "#f6f3ec" })
 
       await selectScheme(page, "High contrast")
       await waitFor(page, `document.documentElement.dataset.scheme === 'high-contrast'`)

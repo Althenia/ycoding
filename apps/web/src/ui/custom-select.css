@@ -12,7 +12,7 @@
   padding-block: 0;
   padding-inline: var(--yc-space-3);
   border: var(--yc-border-width) solid var(--yc-line-field);
-  border-radius: var(--yc-radius-card);
+  border-radius: var(--yc-radius-control);
   background: var(--yc-plane-recess);
   color: var(--yc-ink);
   text-align: start;

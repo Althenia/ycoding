@@ -32,13 +32,14 @@ describe("running Sessions across workspaces", () => {
         const ready = `document.querySelectorAll('.sessions-table__select').length === 3 && document.querySelectorAll('.running-sessions__item').length === 3`
         for (let attempt = 0; attempt < 80 && !await page.evaluate(ready); attempt++) await Bun.sleep(50)
         expect(await page.evaluate(ready)).toBe(true)
-        expect(await page.evaluate(`[...document.querySelectorAll('.session-filters button')].map(item => item.textContent.trim())`)).toEqual(["All", "Waiting", "Running", "Idle"])
+        expect(await page.evaluate(`[...document.querySelectorAll('.session-filters button')].map(item => item.textContent.trim())`)).toEqual(["All (3)", "Waiting (1)", "Running (1)", "Idle (1)"])
         const titles = `[...document.querySelectorAll('.sessions-table__select')].map(item => item.textContent.trim())`
         const cards = `[...document.querySelectorAll('.running-sessions__title')].map(item => item.textContent.trim())`
         expect(await page.evaluate(titles)).toEqual(["Waiting review", "Running build", "Recent result"])
         expect(await page.evaluate(cards)).toEqual(["Waiting review", "Running build", "Recent result"])
         expect(await page.evaluate(`document.querySelector('.running-sessions__status').textContent.trim()`)).toBe("Waiting for you")
         expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].slice(0, 2).map(card => card.getAttribute('aria-description'))`)).toEqual(["Waiting for you", "Running"])
+        expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].map(card => getComputedStyle(card, '::after').animationName)`)).toEqual(["none", "running-session-glow", "none"])
         expect(await page.evaluate(`(() => { const status = document.querySelector('.running-sessions__status'); const chip = [...document.querySelectorAll('.sessions-table .chip')].find(item => item.textContent === 'Waiting for you'); return getComputedStyle(status).color === getComputedStyle(chip).color && getComputedStyle(status.querySelector('.running-sessions__dot')).backgroundColor === getComputedStyle(chip).color })()`)).toBe(true)
         await page.evaluate(`document.querySelectorAll('.session-filters button')[1].click()`)
         for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelectorAll('.sessions-table__select').length`) !== 1; attempt++) await Bun.sleep(25)
@@ -93,6 +94,34 @@ describe("running Sessions across workspaces", () => {
       expect(cards[1]?.time).toMatch(/^20\d\d-/)
       await page.evaluate(`document.querySelectorAll('.running-sessions__item')[1]?.click()`)
       expect(await page.evaluate(`window.runningSelected()`)).toEqual(["ses_beta"])
+    } finally { await page.close() }
+  })
+
+  test("only a running Session card glows and disabling motion keeps the border static", async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(390, 844)
+      await page.navigate(`http://127.0.0.1:${port}/verify/running-sessions-fixture.html?mixed=1`)
+      for (let attempt = 0; attempt < 40 && await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`) !== 2; attempt += 1) await Bun.sleep(50)
+      const marks = `['Alpha', 'Beta'].map(workspace => {
+        const card = document.querySelector('.running-sessions__item[aria-label$="in ' + workspace + '"]')
+        const edge = getComputedStyle(card, '::after')
+        return { ring: edge.content !== 'none' && edge.boxShadow !== 'none', animation: edge.animationName }
+      })`
+      const idle = { ring: false, animation: "none" }
+      const staticGlow = { ring: true, animation: "none" }
+      expect(await page.evaluate(marks)).toEqual([{ ring: true, animation: "running-session-glow" }, idle])
+      await page.evaluate(`document.documentElement.dataset.motion = 'off'`)
+      expect(await page.evaluate(marks)).toEqual([staticGlow, idle])
+      await page.evaluate(`delete document.documentElement.dataset.motion`)
+      await page.evaluate(`document.documentElement.dataset.animations = 'off'`)
+      expect(await page.evaluate(marks)).toEqual([staticGlow, idle])
+      await page.evaluate(`delete document.documentElement.dataset.animations`)
+      await page.setReducedMotion(true)
+      expect(await page.evaluate(marks)).toEqual([staticGlow, idle])
+      await page.setReducedMotion(false)
+      await page.evaluate(`window.runningFinish(1700000000000)`)
+      expect(await page.evaluate(marks)).toEqual([idle, idle])
     } finally { await page.close() }
   })
 

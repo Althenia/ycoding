@@ -775,15 +775,14 @@ pub(crate) async fn perform(
             )
             .await
         }
-        (Op::Transcript(_), Some(id)) => {
-            call(
-                client,
-                "message.list",
-                Scope::Session(id.into()),
-                json!({"params": {"sessionID": id}}),
-            )
-            .await
-        }
+        (Op::Transcript(_), Some(id)) => call(
+            client,
+            "session.messages",
+            Scope::Session(id.into()),
+            json!({"params": {"sessionID": id}}),
+        )
+        .await
+        .map(|mut result| result["data"].take()),
         (Op::Daybreak(daybreak), Some(id)) => {
             call(
                 client,
@@ -1716,6 +1715,29 @@ mod tests {
             title(&app, Command::Daybreak).as_deref(),
             Some("Daybreak: blue (cycle off→blue→red, /daybreak blue|red|off)")
         );
+    }
+
+    #[compio::test]
+    async fn copy_reads_the_full_transcript_from_the_registered_operation() {
+        let mut app = plain();
+        let (client, mut peer) = crate::testing::peer().await;
+        let (done, (name, request)) = futures_util::join!(
+            async {
+                let done = perform(&client, &app.location, app.id.clone(), Op::Transcript(Purpose::Copy)).await;
+                assert!(done.result.is_ok(), "{:?}", done.result);
+                done
+            },
+            peer.answer(json!({"data":{"data":[{"id":"msg_older","type":"user","time":{"created":0},"text":"Outside resident window"}]}}))
+        );
+        assert_eq!(name, "session.messages");
+        assert_eq!(request, json!({"params":{"sessionID":app.id}}));
+        assert!(
+            settle(&mut app, done)
+                .unwrap()
+                .text
+                .ends_with("## User\n\nOutside resident window\n")
+        );
+        let _ = client.shutdown().await;
     }
 
     #[test]

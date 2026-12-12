@@ -87,6 +87,12 @@ struct PointerPress {
     target: PointerTarget,
 }
 
+#[derive(Clone, Copy)]
+enum TimelineStep {
+    By(isize),
+    Header(bool),
+}
+
 enum PointerTarget {
     Draft(view::ComposerArea, crate::composer_editor::PointerSelection),
     Text(Range<usize>, Range<usize>),
@@ -129,6 +135,7 @@ pub(crate) struct App {
     pub location: Location,
     pub id: Option<String>,
     pub transcript: Transcript,
+    snapshot_cache: ycoding_client::transcript::Cache,
     pub(crate) session_preview: Option<Value>,
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
     pub(crate) presentation_time: Option<u64>,
@@ -250,6 +257,7 @@ pub(crate) struct App {
     pending_create_retry_at: Option<Instant>,
     pending_create_retries: u32,
     pub leader: Option<Instant>,
+    pub updates: crate::updates::Updates,
     pub settings: crate::settings::Settings,
     pub keymap: crate::keymap::Keymap,
     pub services: crate::services::State,
@@ -323,6 +331,7 @@ pub(crate) enum Modal {
     Decision,
     Pending(usize),
     Help,
+    Update(crate::confirm::Confirm),
     Context(usize),
     SessionMemory(crate::session_memory::Memory),
     Attachments(usize),
@@ -880,7 +889,7 @@ impl Settlement {
 
 enum Reply {
     FrontendManifest(u64, Location, Option<crate::frontend_extensions::Manifest>),
-    SyncSnapshot(u64, io::Result<Value>),
+    SyncSnapshot(u64, io::Result<(Value, Option<usize>)>),
     SyncAutonomy(u64, io::Result<Value>),
     SyncControls(u64, io::Result<SessionControls>),
     Decisions(u64, decision::Kind, io::Result<Vec<decision::Pending>>),
@@ -1734,6 +1743,9 @@ impl App {
 
     fn draft_focused(&self) -> bool {
         matches!(self.modal, Modal::None)
+            && (self.id.is_none()
+                || self.sheets.view == crate::sheet::View::Focus
+                || self.sheets.composing)
             && self.activity_focus.is_none()
             && !crate::find::engaged(self)
             && !crate::composer::worker(self)
@@ -2292,6 +2304,7 @@ impl App {
             location,
             id,
             transcript: Transcript::default(),
+            snapshot_cache: Default::default(),
             session_preview: None,
             transcript_layout: std::cell::RefCell::default(),
             presentation_time: None,
@@ -2413,6 +2426,7 @@ impl App {
             pending_create_retry_at: None,
             pending_create_retries: 0,
             leader: None,
+            updates: crate::updates::Updates::default(),
             settings: crate::settings::Settings::default(),
             keymap: crate::keymap::Keymap::default(),
             services: crate::services::State::default(),
@@ -3158,6 +3172,7 @@ impl App {
         self.child_answer_completed = None;
         self.changes_status.clear();
         self.transcript = Transcript::default();
+        self.find = crate::find::State::default();
         self.session_preview = None;
         self.diagnostics = None;
         self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
@@ -3625,7 +3640,12 @@ impl App {
             || crate::navigate::engaged(self)
             || crate::skills::engaged(self);
         if !dialog && self.id.is_some() && self.sheets.view != crate::sheet::View::Focus {
-            return PointerTarget::None;
+            self.sheets.composing = view::composer_area(self, size)
+                .and_then(|area| area.hit(row, col))
+                .is_some();
+            if !self.sheets.composing {
+                return PointerTarget::None;
+            }
         }
         if !dialog
             && let Some(area) = view::composer_area(self, size)
@@ -4454,7 +4474,7 @@ impl App {
                     None => return Action::None,
                 }
             }
-            Key::Click { .. } if matches!(self.modal, Modal::Swarm(_)) => key,
+            Key::Click { .. } if matches!(self.modal, Modal::Swarm(_) | Modal::Update(_)) => key,
             Key::Click { .. } if crate::connect::clickable(self) => key,
             Key::Click { .. } if crate::services::clickable(self) => key,
             Key::Click { row, col } => {
@@ -4516,16 +4536,6 @@ impl App {
                         && let Some(hit) = line.hit.clone()
                     {
                         match hit {
-                            Hit::CopyMessage { message, col: icon } => {
-                                if (col == icon || col == icon + 1)
-                                    && terminal::cells(line, frame.width).get(icon).is_some_and(
-                                        |(_, cell)| cell == crate::message_menu::COPY_ICON,
-                                    )
-                                {
-                                    return crate::message_menu::content(self, &message)
-                                        .map_or(Action::None, Action::Copy);
-                                }
-                            }
                             Hit::Toggle { target, .. } if target == "project-member-actions" => {
                                 if crate::composer::project_confirmation(self).is_none()
                                     && let Some(key) = crate::project_members::inline_action_key(
@@ -5504,6 +5514,15 @@ impl App {
                         *selected = selected.saturating_sub(n);
                     }
                     _ => {}
+                }
+                return Action::None;
+            }
+            Modal::Update(confirm) => {
+                if let Some(accepted) = confirm.key_at(&key, dimensions) {
+                    self.modal = Modal::None;
+                    if accepted {
+                        self.updates.install();
+                    }
                 }
                 return Action::None;
             }
@@ -6499,6 +6518,10 @@ impl App {
                 self.modal = Modal::Scrap;
                 Action::None
             }
+            Command::Update => {
+                crate::updates::open(self);
+                Action::None
+            }
             Command::Exit => Action::Quit,
             Command::Projects => {
                 let mut projects = crate::projects::Projects::new(self.id.clone(), epoch_millis());
@@ -7001,14 +7024,90 @@ impl App {
                     return None;
                 }
                 let _ = col;
-                Some(if view::board_rows(size.1).contains(row) {
-                    self.pan_view(*up)
-                } else {
+                Some(if !view::board_rows(self, size).contains(row) {
                     Action::None
+                } else if self.sheets.view == crate::sheet::View::Timeline {
+                    self.timeline_step(TimelineStep::By(if *up { -3 } else { 3 }), size)
+                } else {
+                    self.pan_view(*up)
                 })
             }
             _ => None,
         }
+    }
+
+    fn follow_newest(&mut self) {
+        self.sheets.pinned = false;
+        self.sheets.focus = None;
+        self.sheets.unit = None;
+        self.sheets.event = None;
+        self.sheets.top = None;
+    }
+
+    /// Moves the Timeline cursor through the chronology of every resident unit. Moving past the
+    /// newest event follows it again, and moving before the first loads older history.
+    fn timeline_step(&mut self, step: TimelineStep, size: (usize, usize)) -> Action {
+        let board = crate::sheet_view::model(self);
+        let chronology = crate::river::chronology(&board);
+        let len = chronology.items.len();
+        if len == 0 {
+            return Action::None;
+        }
+        let cursor = chronology.cursor(self, &board);
+        let position = cursor.unwrap_or(len);
+        let header = |at: usize| {
+            chronology.items[..=at]
+                .iter()
+                .rposition(|(_, row)| *row == 0)
+                .unwrap_or(0)
+        };
+        let older = if self.transcript.before.is_some() && !self.paging {
+            Action::Older
+        } else {
+            Action::None
+        };
+        let target = match step {
+            TimelineStep::By(delta) => match position.checked_add_signed(delta) {
+                None if position == 0 => return older,
+                None => Some(0),
+                Some(next) => (next < len).then_some(next),
+            },
+            TimelineStep::Header(false) => {
+                let current = header(position.min(len - 1));
+                if cursor != Some(current) {
+                    Some(current)
+                } else if current == 0 {
+                    return older;
+                } else {
+                    Some(header(current - 1))
+                }
+            }
+            TimelineStep::Header(true) => {
+                (position + 1..len).find(|at| chronology.items[*at].1 == 0)
+            }
+        };
+        let Some(at) = target else {
+            self.follow_newest();
+            return Action::None;
+        };
+        let body = view::board_rows(self, size).len();
+        let heights = chronology.heights(crate::river::rhythm(body));
+        let hint = self
+            .sheets
+            .top
+            .as_ref()
+            .and_then(|key| chronology.locate(&board, key));
+        let top = crate::river::window(
+            &heights,
+            body.saturating_sub(crate::river::TOP_ROWS),
+            Some(at),
+            hint,
+        );
+        let key = chronology.key(&board, at);
+        self.sheets.top = Some(chronology.key(&board, top));
+        self.sheet_focus(crate::sheet::Key::Prompt(key.0.clone()), &board);
+        self.sheets.event = Some(key);
+        Action::None
     }
 
     fn pan_view(&mut self, up: bool) -> Action {
@@ -7098,9 +7197,10 @@ impl App {
                 Action::None
             }
             Intent::Sheet(key) => {
+                let parked = std::mem::take(&mut self.sheets.composing);
                 let board = crate::sheet_view::model(self);
                 let focus = crate::sheet_view::focus(self, &board);
-                if focus.as_ref() == Some(&key) {
+                if !parked && focus.as_ref() == Some(&key) {
                     self.open_sheet(focus, &board)
                 } else {
                     self.sheet_focus(key, &board);
@@ -7118,6 +7218,8 @@ impl App {
                 if focus.as_ref().and_then(Sheet::unit) == Some(id.as_str()) {
                     self.open_unit(&id);
                 } else {
+                    self.sheets.event = Some((id.clone(), 0));
+                    self.sheets.top = None;
                     self.sheet_focus(Sheet::Prompt(id), &board);
                 }
                 Action::None
@@ -7161,6 +7263,7 @@ impl App {
         if target == self.sheets.view {
             return;
         }
+        self.sheets.composing = false;
         if target != View::Focus {
             self.sheets.view = target;
             return;
@@ -7186,7 +7289,10 @@ impl App {
         if leader && self.keymap.leader(key) {
             return None;
         }
-        if !leader && self.sheets.view == View::Focus && matches!(key, Key::Char(_)) {
+        if !leader
+            && (self.sheets.view == View::Focus || self.sheets.composing)
+            && matches!(key, Key::Char(_))
+        {
             return None;
         }
         let commands = self.keymap.commands(leader, key);
@@ -7234,6 +7340,17 @@ impl App {
             }
             return None;
         }
+        if self.sheets.composing {
+            if has("board_back") && !self.clipboard_pending {
+                self.sheets.composing = false;
+                return Some(Action::None);
+            }
+            return None;
+        }
+        if has("board_compose") {
+            self.sheets.composing = true;
+            return Some(Action::None);
+        }
         let board = crate::sheet_view::model(self);
         let focus = crate::sheet_view::focus(self, &board);
         let geometry = crate::sheet_view::geometry(
@@ -7252,6 +7369,46 @@ impl App {
             return Some(self.gate_decide(id, &label, size));
         }
         let timeline = self.sheets.view == View::Timeline;
+        if timeline {
+            let step = if has("board_up") || has("board_previous") {
+                Some(TimelineStep::By(-1))
+            } else if has("board_down") || has("board_next") {
+                Some(TimelineStep::By(1))
+            } else if has("board_left") {
+                Some(TimelineStep::Header(false))
+            } else if has("board_right") {
+                Some(TimelineStep::Header(true))
+            } else if matches!(key, Key::PageUp | Key::PageDown) {
+                let body = view::board_rows(self, size).len();
+                let page = (body.saturating_sub(crate::river::TOP_ROWS)
+                    / crate::river::rhythm(body))
+                .max(1) as isize;
+                Some(TimelineStep::By(if *key == Key::PageUp {
+                    -page
+                } else {
+                    page
+                }))
+            } else {
+                None
+            };
+            if let Some(step) = step {
+                return Some(self.timeline_step(step, size));
+            }
+            if has("board_open") {
+                let chronology = crate::river::chronology(&board);
+                let message = chronology
+                    .cursor(self, &board)
+                    .or(chronology.items.len().checked_sub(1))
+                    .and_then(|at| {
+                        let (unit, row) = chronology.items[at];
+                        chronology.rows[unit][row].message.clone()
+                    });
+                if let Some(message) = message {
+                    self.open_event(&message);
+                }
+                return Some(Action::None);
+            }
+        }
         let direction = [
             ("board_left", Direction::Left),
             ("board_right", Direction::Right),
@@ -7264,27 +7421,12 @@ impl App {
         .find(|(name, _)| has(name))
         .map(|(_, direction)| direction);
         if let Some(direction) = direction {
-            let next = if timeline {
-                let unit = focus
-                    .as_ref()
-                    .and_then(|key| board.column_of(key))
-                    .or_else(|| board.units.len().checked_sub(1));
-                unit.and_then(|unit| match direction {
-                    Direction::Left | Direction::Up | Direction::Previous => unit.checked_sub(1),
-                    Direction::Right | Direction::Down | Direction::Next => {
-                        (unit + 1 < board.units.len()).then_some(unit + 1)
-                    }
-                })
-                .map(|unit| Sheet::Prompt(board.units[unit].id.clone()))
-            } else {
-                focus
-                    .as_ref()
-                    .and_then(|key| board.step(key, direction, geometry.unit))
-            };
+            let next = focus
+                .as_ref()
+                .and_then(|key| board.step(key, direction, geometry.unit));
             if let Some(next) = next {
                 self.sheet_focus(next, &board);
-            } else if (direction == Direction::Left
-                || timeline && matches!(direction, Direction::Up | Direction::Previous))
+            } else if direction == Direction::Left
                 && geometry.unit == 0
                 && self.transcript.before.is_some()
                 && !self.paging
@@ -7301,9 +7443,7 @@ impl App {
             return Some(Action::None);
         }
         if has("board_follow") {
-            self.sheets.pinned = false;
-            self.sheets.focus = None;
-            self.sheets.unit = None;
+            self.follow_newest();
             return Some(Action::None);
         }
         if has("board_details")
@@ -7760,6 +7900,16 @@ impl App {
     }
 
     fn establish_snapshot(&mut self, snapshot: Value, epoch: &str, id: &str) -> io::Result<()> {
+        self.establish_covered_snapshot(snapshot, epoch, id, None)
+    }
+
+    fn establish_covered_snapshot(
+        &mut self,
+        snapshot: Value,
+        epoch: &str,
+        id: &str,
+        recovered_older: Option<usize>,
+    ) -> io::Result<()> {
         if !matches_location(&snapshot["session"], &self.location) {
             return Err(io::Error::other(
                 "the selected Session does not belong to this Location",
@@ -7771,7 +7921,12 @@ impl App {
                 wire::field(value, "text")?.to_owned(),
             ))
         });
-        self.transcript.latest(id, epoch, snapshot)?;
+        if let Some(recovered_older) = recovered_older {
+            self.transcript
+                .latest_covered(id, epoch, snapshot, Some(recovered_older))?;
+        } else {
+            self.transcript.latest(id, epoch, snapshot)?;
+        }
         self.prediction.apply_snapshot(id.to_owned(), prediction);
         self.session_preview = None;
         if self.receipt.is_none()
@@ -8442,6 +8597,7 @@ pub(crate) async fn run(
     let mut terminal = Terminal::open()?;
     let mut app = App::new(location, selection);
     app.apply_settings(crate::settings::Settings::load());
+    app.updates = crate::updates::Updates::start();
     app.frontend_package_cache = target.frontend_package_cache();
     app.remote_runtime = target.is_remote();
     app.reconnect_overlay_at = Some(Instant::now() + Duration::from_secs(5));
@@ -8919,16 +9075,13 @@ async fn captured_changes(client: &Client, id: &str) -> io::Result<Vec<Value>> {
     }
 }
 
-async fn snapshot(client: &Client, id: &str, before: Option<&str>) -> io::Result<Value> {
-    read_snapshot(client, id, before, None).await
-}
-
 async fn read_snapshot(
     client: &Client,
+    cache: &ycoding_client::transcript::Cache,
     id: &str,
     before: Option<&str>,
     known_head: Option<&str>,
-) -> io::Result<Value> {
+) -> io::Result<(Value, bool)> {
     let mut query = json!({"limit":PAGE});
     if let Some(before) = before {
         query["before"] = json!(before);
@@ -8936,14 +9089,25 @@ async fn read_snapshot(
     if let Some(known_head) = known_head {
         query["knownHead"] = json!(known_head);
     }
-    let mut result = wire::read(
-        client,
-        "session.snapshot",
-        Scope::Session(id.into()),
-        json!({"params":{"sessionID":id},"query":query}),
-    )
-    .await?;
-    let data = result["data"].take();
+    let read = client
+        .has_matching_contract()
+        .then(|| cache.read(client.origin().as_str(), id, client.source_epoch(), before));
+    let input = wire::encode(json!({"params":{"sessionID":id},"query":query}));
+    let input = match &read {
+        Some(read) => read
+            .request(input)
+            .map_err(|error| wire::read_error("session.snapshot", error))?,
+        None => input,
+    };
+    let result =
+        wire::read_domain(client, "session.snapshot", Scope::Session(id.into()), input).await?;
+    let (result, conditional) = match read {
+        Some(read) => read
+            .resolve_with_status(result)
+            .map_err(|error| wire::read_error("session.snapshot", error))?,
+        None => (result, false),
+    };
+    let data = wire::decode(result)?["data"].take();
     if data["headUnchanged"] == true
         && !known_head.is_some_and(|head| wire::field(&data, "headToken") == Some(head))
     {
@@ -8951,7 +9115,35 @@ async fn read_snapshot(
             "The unchanged snapshot did not match the requested head",
         ));
     }
-    Ok(data)
+    Ok((data, conditional))
+}
+
+async fn recover_snapshot(
+    client: &Client,
+    cache: &ycoding_client::transcript::Cache,
+    id: &str,
+    known_head: Option<&str>,
+    coverage: Option<ycoding_client::transcript::Coverage>,
+) -> io::Result<(Value, Option<usize>)> {
+    let (mut snapshot, conditional) = read_snapshot(client, cache, id, None, known_head).await?;
+    let recovered_older = match coverage {
+        Some(coverage) if conditional => Some(
+            coverage
+                .refresh(
+                    &mut snapshot,
+                    async |cursor| {
+                        Ok(read_snapshot(client, cache, id, Some(&cursor), None)
+                            .await?
+                            .0)
+                    },
+                    || io::Error::other("the older transcript did not match the recovered Session"),
+                )
+                .await?,
+        ),
+        _ if conditional => Some(0),
+        _ => None,
+    };
+    Ok((snapshot, recovered_older))
 }
 
 async fn session_controls(client: &Client, id: &str) -> io::Result<SessionControls> {
@@ -10369,6 +10561,22 @@ async fn connected(
                 }
             }
         }
+        if !state.needs_sync
+            && state.sync.is_none()
+            && let Some(id) = app.id.clone().filter(|id| feed.covers_session(id))
+            && let Some(cursor) = crate::find::page_cursor(app).map(str::to_owned)
+        {
+            let client = client.clone();
+            let cache = app.snapshot_cache.clone();
+            let session_gen = state.session_gen;
+            app.paging = true;
+            jobs.spawn(async move {
+                let result = read_snapshot(&client, &cache, &id, Some(&cursor), None)
+                    .await
+                    .map(|(page, _)| page);
+                Reply::Older(session_gen, cursor, result)
+            });
+        }
         if state.needs_sync
             && state.sync.is_none()
             && state.sync_retry.allows_sync()
@@ -10384,10 +10592,12 @@ async fn connected(
                 let id = id.clone();
                 let head = app.transcript.known_head(client.origin(), &id, &app.epoch);
                 let head = client.has_matching_contract().then(|| head.to_owned());
+                let cache = app.snapshot_cache.clone();
+                let coverage = app.transcript.coverage(&id, &app.epoch);
                 jobs.spawn(async move {
                     Reply::SyncSnapshot(
                         serial,
-                        read_snapshot(&client, &id, None, head.as_deref()).await,
+                        recover_snapshot(&client, &cache, &id, head.as_deref(), coverage).await,
                     )
                 });
             }
@@ -10844,6 +11054,10 @@ async fn connected(
                     }
                 }
             }
+            result = app.updates.next().fuse() => {
+                crate::updates::settle(app, result);
+                paint_after = Some(terminal.size()?);
+            }
             _ = remote_poll.tick().fuse() => {
                 let requests = app.services.remote.refresh();
                 service_jobs(&mut jobs, client, &app.location, requests);
@@ -11135,13 +11349,17 @@ async fn connected(
                         if SessionSync::accepts(&mut state.sync, serial).is_none() { continue; }
                         let Some(id)=app.id.clone() else { continue; };
                         let epoch=app.epoch.clone();
-                        let result = result.and_then(|value| {
+                        let result = result.and_then(|(value, recovered_older)| {
                             if !matches_location(&value["session"], &app.location)
                                 && let Some(actual) = session_location(&value["session"])
                             {
                                 on_location_changed(app, &mut state, &mut jobs, client, actual);
                             }
-                            app.establish_snapshot(value, &epoch, &id)
+                            if recovered_older.is_some() {
+                                app.establish_covered_snapshot(value, &epoch, &id, recovered_older)
+                            } else {
+                                app.establish_snapshot(value, &epoch, &id)
+                            }
                         });
                         match result {
                             Ok(())=>{
@@ -11207,6 +11425,7 @@ async fn connected(
                                 Err(error)=>{crate::browse::paged(app,false);app.status(format!("{error} · Page Up to retry the read"),true)},
                             }
                         }
+                        crate::find::paged(app, loaded);
                         match crate::actions::paged(app,loaded) {
                             crate::actions::Next::Act(op)=>if let Some(id)=app.id.clone() {
                                 let client=client.clone();
@@ -11215,13 +11434,15 @@ async fn connected(
                             },
                             crate::actions::Next::Older=>if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
-                                jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(session_gen,cursor,result)});
+                                let cache = app.snapshot_cache.clone();
+                                jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
                             },
                             _=>{}
                         }
                         if crate::navigate::paged(app,loaded) && !app.paging && let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                             let client=client.clone(); app.paging=true;
-                            jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(session_gen,cursor,result)});
+                            let cache = app.snapshot_cache.clone();
+                            jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
                         }
                     }
                     Reply::Navigate(session_gen,outcome)=>{
@@ -11585,7 +11806,8 @@ async fn connected(
                             if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
                                 let session_gen=state.session_gen;
-                                jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(session_gen,cursor,result)});
+                                let cache = app.snapshot_cache.clone();
+                                jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
                             }
                         }
                         Action::Send(_)=>{},
@@ -14310,7 +14532,7 @@ mod tests {
     }
 
     #[test]
-    fn message_copy_design_uses_small_controls_instead_of_body_popovers() {
+    fn messages_keep_receipts_without_inline_copy_controls() {
         let user = "Prompt with **formatting**";
         let reply = "Answer with `code`";
         let file = json!({"name":"attachment.png","mime":"image/png","content":{"type":"managed","digest":"synthetic"}});
@@ -14329,58 +14551,9 @@ mod tests {
             }
             let grid = crate::testing::grid(&view::frame(&app, size));
             let rows = grid.rows();
-            let icons = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(row, text)| {
-                    let byte = text.find('⧉')?;
-                    Some((row, terminal::cell_width(&text[..byte])))
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(icons.len(), 2);
-            let prompt = &rows[icons[0].0];
-            if let Some(quote) = prompt.find("▌ Prompt") {
-                assert!(
-                    icons[0].1 > terminal::cell_width(&prompt[..quote]) + user.len(),
-                    "a pull-quote carries its copy icon right-aligned on its first row: {prompt}"
-                );
-            } else {
-                let above = &rows[icons[0].0 - 1];
-                let bubble_left = above
-                    .find('╰')
-                    .map(|byte| terminal::cell_width(&above[..byte]));
-                assert_eq!(Some(icons[0].1), bubble_left);
-            }
-            assert!(rows[icons[0].0].contains("✓✓"));
-            assert!(rows[icons[1].0].contains("YCODING ⧉"));
-            for ((row, col), expected) in icons.into_iter().zip([user, reply]) {
-                assert!(matches!(
-                    click_at(&mut app, size, (row, col - 1)),
-                    Action::None
-                ));
-                assert!(matches!(
-                    click_at(&mut app, size, (row, col)),
-                    Action::Copy(text) if text == expected
-                ));
-                assert!(matches!(
-                    click_at(&mut app, size, (row, col + 1)),
-                    Action::Copy(text) if text == expected
-                ));
-                let start = locate(
-                    &app,
-                    size,
-                    if expected == user {
-                        "Prompt with"
-                    } else {
-                        "Answer with"
-                    },
-                );
-                assert!(matches!(
-                    drag_between(&mut app, size, start, (row, col)),
-                    Action::None
-                ));
-                assert!(!app.selection_text(size).contains('⧉'));
-            }
+            assert!(rows.iter().all(|row| !row.contains('⧉')));
+            assert!(rows.iter().any(|row| row.contains("✓✓")));
+            assert!(rows.iter().any(|row| row.trim_end().ends_with("YCoding")));
         }
     }
 
@@ -14796,6 +14969,106 @@ mod tests {
             .to_owned()
     }
 
+    #[compio::test]
+    async fn update_completion_distinguishes_available_installed_and_failed() {
+        use crate::updates::{Outcome, Updates, settle};
+        let mut app = swarm_app();
+        app.draft.insert("not sent");
+        let version = "2.0.0";
+        app.updates = Updates::Checking {
+            task: compio::runtime::spawn(async { Ok(Outcome::Available("2.0.0".into())) }),
+            manual: false,
+        };
+        let result = app.updates.next().await;
+        settle(&mut app, result);
+        assert!(matches!(&app.updates, Updates::Available(v) if v == version));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.updates.next().now_or_never().is_none());
+        app.updates = Updates::Installing(compio::runtime::spawn(async {
+            Err(std::io::Error::other("Release changed"))
+        }));
+        let result = app.updates.next().await;
+        settle(&mut app, result);
+        assert!(matches!(app.updates, Updates::Idle(_)));
+        assert!(
+            app.actions
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("Release changed")
+        );
+        app.updates = Updates::Installing(compio::runtime::spawn(async {
+            Ok(Outcome::Installed("2.0.0".into()))
+        }));
+        let result = app.updates.next().await;
+        settle(&mut app, result);
+        assert_eq!(app.updates.label().as_deref(), Some("Reopen for v2.0.0"));
+        assert_eq!(app.draft.text(), "not sent");
+    }
+
+    #[test]
+    fn local_update_is_available_from_the_palette_and_slash_command() {
+        use crate::updates::Updates;
+        let mut app = swarm_app();
+        assert!(crate::palette::slash(&app, "update").is_none());
+        app.updates = Updates::Idle(Instant::now());
+        assert_eq!(crate::palette::slash(&app, "update"), Some(Command::Update));
+        assert!(
+            crate::palette::options(&app)
+                .0
+                .iter()
+                .any(|option| option.title == "Check for updates")
+        );
+        let size = (160, 48);
+        app.draft.insert("unsent message");
+        app.updates = Updates::Available("1.2.3".into());
+        let narrow = view::frame(&app, (32, 20));
+        let footer = &narrow.lines[20 - crate::atelier::bar_rows(20) + 1].text;
+        assert!(footer.contains("/update v1.2.3"), "{footer}");
+        let frame = view::frame(&app, size);
+        let row = size.1 - 2;
+        let label = &frame.lines[row].text;
+        let col = crate::terminal::cell_width(label.split_once("/update v1.2.3").expect(label).0);
+        app.edit(Key::Click { row, col }, size);
+        assert!(matches!(app.modal, Modal::Update(_)));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Update YCoding to v1.2.3?"))
+        );
+        app.edit(Key::Enter, size);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(app.updates, Updates::Available(_)));
+        assert_eq!(app.draft.text(), "unsent message");
+    }
+
+    #[test]
+    fn team_activity_and_attention_are_visible_beside_the_roster() {
+        let mut app = swarm_app();
+        app.run(Command::Swarm);
+        for size in [(160, 48), (110, 40)] {
+            let lines = swarm_lines(&app, size);
+            let summary = lines[3..6].join(" ");
+            for fact in ["8 sessions", "1 waiting", "1 blocked", "1 failed"] {
+                assert!(summary.contains(fact), "{fact}: {summary}");
+            }
+            let edge = (size.0 - 6) / 2;
+            let inspector = lines
+                .iter()
+                .skip(7)
+                .map(|line| line.chars().skip(edge).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                inspector.contains("Which layout?") && inspector.contains("Slots full"),
+                "{inspector}"
+            );
+            assert!(inspector.contains("Lint"));
+        }
+    }
+
     #[test]
     fn swarm_page_lists_the_family_as_an_indented_tree_at_wide_and_narrow_widths() {
         let order = [
@@ -14825,29 +15098,29 @@ mod tests {
             let frame = view::frame(&app, size);
             let lines = swarm_lines(&app, size);
             let page = lines.join("\n");
+            let top = if size.0 >= 110 { 7 } else { 5 };
             assert!(
-                lines[0].starts_with(" ◆ ycoding") && lines[0].contains("Team"),
+                lines[1].starts_with(" YCoding   ") && lines[1].contains("Team"),
                 "the page bar names the page: {page}"
             );
             assert!(
-                !lines[0].contains("FOCUS"),
+                !lines[1].contains("FOCUS"),
                 "a page shows no view tabs: {page}"
             );
-            assert!(lines[2].starts_with("   Team"), "{page}");
             assert!(
-                lines[2].contains("8 sessions") && lines[2].contains("1 waiting"),
+                page.contains("8 sessions") && page.contains("1 waiting"),
                 "{page}"
             );
             assert!(
-                swarm_list(&lines, 4, size.0).contains(&crate::chrome::small_caps("sessions")),
+                swarm_list(&lines, top, size.0).contains(&crate::chrome::small_caps("sessions")),
                 "the list pane opens with its small-caps heading: {page}"
             );
             assert!(
-                swarm_list(&lines, 5, size.0).contains("────"),
+                swarm_list(&lines, top + 1, size.0).contains("────"),
                 "a hairline rules off the heading: {page}"
             );
             let lead = swarm_at(&lines, "Lead", size.0);
-            assert_eq!(lead, (6, 6), "{size:?}\n{page}");
+            assert_eq!(lead, (top + 2, 6), "{size:?}\n{page}");
             let mut previous = None;
             for (title, depth, state) in order {
                 let at = swarm_at(&lines, title, size.0);
@@ -14906,7 +15179,7 @@ mod tests {
             );
             if size.0 >= 110 {
                 let edge = (size.0 - 6) / 2;
-                let heading = lines[4].chars().skip(edge).collect::<String>();
+                let heading = lines[top].chars().skip(edge).collect::<String>();
                 assert!(
                     heading.contains("Lead") && heading.contains("running"),
                     "the detail pane names the selected Session beside the list: {page}"
@@ -14924,14 +15197,14 @@ mod tests {
                     "no detail rows under the list: {page}"
                 );
             } else {
-                assert!(lines[size.1 - 5].contains("▸ Lead"), "{page}");
+                assert!(lines[size.1 - 6].contains("▸ Lead"), "{page}");
                 assert!(
-                    lines[size.1 - 4].contains("master · running · current Session"),
+                    lines[size.1 - 5].contains("master · running · current Session"),
                     "{page}"
                 );
             }
-            assert!(lines[size.1 - 3].contains("esc back"), "{page}");
-            assert!(lines[size.1 - 3].contains("enter open"), "{page}");
+            assert!(lines[size.1 - 4].contains("esc back"), "{page}");
+            assert!(lines[size.1 - 4].contains("enter open"), "{page}");
         }
         let size = (48, 24);
         let mut app = swarm_app();
@@ -14961,14 +15234,14 @@ mod tests {
         app.attention.masters = None;
         app.run(Command::Swarm);
         let page = swarm_lines(&app, size).join("\n");
-        assert!(page.contains("Loading swarm…"), "{page}");
+        assert!(page.contains("Loading team…"), "{page}");
         assert!(
             !page.contains("sessions") && !page.contains("Lead"),
             "{page}"
         );
         app.attention.masters = Some(Vec::new());
         let page = swarm_lines(&app, size).join("\n");
-        assert!(page.contains("No swarm"), "{page}");
+        assert!(page.contains("No team yet"), "{page}");
         assert!(
             page.contains("This Session is not part of a Project."),
             "{page}"
@@ -14979,13 +15252,13 @@ mod tests {
             "ses_lead".into(),
         ));
         let page = swarm_lines(&app, size).join("\n");
-        assert!(page.contains("Loading swarm…"), "{page}");
+        assert!(page.contains("Loading team…"), "{page}");
         let swarm = app.rail_swarm.as_mut().unwrap();
         swarm.dirty = false;
         swarm.settle(Err("board read failed".into()));
         let lines = swarm_lines(&app, size);
         let page = lines.join("\n");
-        assert!(page.contains("Swarm unavailable"), "{page}");
+        assert!(page.contains("Team unavailable"), "{page}");
         assert!(
             page.contains("The Project board could not be read."),
             "{page}"
@@ -14998,12 +15271,12 @@ mod tests {
         app.edit(Key::Char('r'), size);
         assert!(app.rail_swarm.as_ref().unwrap().dirty);
         let page = swarm_lines(&app, size).join("\n");
-        assert!(page.contains("Loading swarm…"), "{page}");
+        assert!(page.contains("Loading team…"), "{page}");
         let mut app = swarm_app();
         app.run(Command::Swarm);
         app.online = false;
         let page = swarm_lines(&app, size).join("\n");
-        assert!(page.contains("Swarm unavailable"), "{page}");
+        assert!(page.contains("Team unavailable"), "{page}");
         assert!(page.contains("Disconnected from the backend."), "{page}");
         assert!(!page.contains("Scout"), "{page}");
     }
@@ -15071,13 +15344,13 @@ mod tests {
         assert_eq!(crate::palette::slash(&app, "swarm"), Some(Command::Swarm));
         assert!(matches!(app.run(Command::Swarm), Action::None));
         let details = |app: &App| {
-            swarm_lines(app, size)[4]
+            swarm_lines(app, size)[7]
                 .chars()
                 .skip(edge)
                 .collect::<String>()
         };
-        assert!(swarm_lines(&app, size)[0].contains("Team"));
-        assert!(swarm_lines(&app, size)[2].starts_with("   Team"));
+        assert!(swarm_lines(&app, size)[1].contains("Team"));
+        assert!(swarm_lines(&app, size)[4].contains("8 sessions"));
         assert!(details(&app).contains("Lead"));
         assert!(
             !details(&app).contains("Open Session"),
@@ -15088,10 +15361,10 @@ mod tests {
         assert!(details(&app).contains("Open Session"));
         assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id == "ses_scout"));
         let lines = swarm_lines(&app, size);
-        let byte = lines[4].find("Open Session").expect("the open action");
-        let col = lines[4][..byte].chars().count();
+        let byte = lines[7].find("Open Session").expect("the open action");
+        let col = lines[7][..byte].chars().count();
         assert!(
-            matches!(app.edit(Key::Click { row: 4, col }, size), Action::Switch(id) if id == "ses_scout"),
+            matches!(app.edit(Key::Click { row: 7, col }, size), Action::Switch(id) if id == "ses_scout"),
             "clicking Open Session opens the selected Session"
         );
         app.edit(Key::Left, size);
@@ -15106,7 +15379,7 @@ mod tests {
         );
         let page = swarm_lines(&app, size).join("\n");
         assert!(page.contains("concurrency-ceiling · Slots full"), "{page}");
-        assert!(!swarm_lines(&app, size)[size.1 - 3].contains("enter open"));
+        assert!(!swarm_lines(&app, size)[size.1 - 4].contains("enter open"));
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
         let lines = swarm_lines(&app, size);
         let (row, col) = swarm_at(&lines, "API member", size.0);
@@ -19777,7 +20050,12 @@ mod tests {
             let frame = view::frame(&app, (width, height));
             let rows = &frame.lines;
             assert_eq!(rows.len(), height, "{width}x{height}");
-            assert!(rows[0].text.starts_with(" ◆ ycoding"), "{width}x{height}");
+            assert!(
+                rows[crate::atelier::bar_rows(height) - 2]
+                    .text
+                    .starts_with(" YCoding   "),
+                "{width}x{height}"
+            );
             let index = |needle: &str| rows.iter().position(|line| line.text.contains(needle));
             let hero = index("Good evening.").expect("hero");
             let sheet = index("Message YCoding…").expect("composer card");

@@ -369,7 +369,7 @@ fn ask_dock_shares_the_subagents_dock_frame_and_keeps_the_transcript_visible() {
         assert_eq!(panel.lines.len(), rows_expected, "{size:?} dock rows");
         assert_eq!(
             panel.y + panel.lines.len(),
-            size.1 - crate::view::FOOTER_ROWS - crate::view::docked_composer_rows(size.1),
+            size.1 - crate::atelier::bar_rows(size.1) - crate::view::docked_composer_rows(size.1),
             "{size:?} dock bottom"
         );
         assert!(

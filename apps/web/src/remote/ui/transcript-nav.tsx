@@ -30,8 +30,6 @@ export function estimateRowHeight(message: RemoteMessageView | undefined): numbe
 
 export type TranscriptPosition = { readonly top: number; readonly key?: string; readonly offset?: number }
 
-const enteredRows = new Map<string, ReadonlySet<string>>()
-
 export function TranscriptNavigation(props: { readonly messages: () => readonly RemoteMessageView[]; readonly decisions?: readonly GuardrailDecisionView[]; readonly active?: boolean; readonly waiting?: boolean; readonly position?: TranscriptPosition; readonly onPositioned?: () => void }): JSX.Element {
   const remote = useRemote()
   const [intent, setIntent] = createSignal<"following" | "leaving" | "reading">("following")
@@ -83,6 +81,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   let pendingFocus: string | undefined
   let mounted = false
   let pinnedTop: number | undefined
+  let entered = new Set<string>()
+  let enteredSession: string | undefined
   let arrivals = new Set<string>()
   let settling: number | undefined
   const active = () => props.active !== false
@@ -417,9 +417,14 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   createComputed(() => {
     const current = ids()
     const session = remote.state().activeSessionID
-    const entered = session === undefined ? undefined : enteredRows.get(session)
-    const arrived = new Set(entered === undefined ? current : current.filter((id) => !entered.has(id)))
-    if (session !== undefined) enteredRows.set(session, new Set([...(entered ?? []), ...current]))
+    if (session !== enteredSession) {
+      enteredSession = session
+      entered = new Set(current)
+      arrivals.clear()
+      return
+    }
+    const arrived = new Set(current.filter((id) => !entered.has(id)))
+    for (const id of arrived) entered.add(id)
     arrivals = arrived
     queueMicrotask(() => { if (arrivals === arrived) arrivals = new Set() })
   })

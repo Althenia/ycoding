@@ -1,5 +1,6 @@
-//! The processing glow: a flowing six-hue ring around the composer card while the Session runs,
-//! with layered coloured halos spilling onto the desk and a matching `Working` shimmer.
+//! The processing glow: a six-hue ring around the composer card while the Session runs, with
+//! two bright heads that travel the whole perimeter trailing a soft coloured bloom onto the
+//! desk, a faint all-round halo and a matching `Working` shimmer.
 
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use gpui::{
 };
 
 use super::{motion, shell};
+use crate::gpui_view::SceneProbe;
 use crate::presentation::ShellPalette;
 
 /// The root `glow` hue set, in sweep order: pink, orange, yellow, mint, sky, violet.
@@ -18,7 +20,8 @@ pub(crate) const EASE: Duration = Duration::from_millis(600);
 pub(crate) const RING: f32 = 2.;
 const HALO_DARK: f32 = 0.45;
 const HALO_DAYLIGHT: f32 = 0.22;
-const STEP: f32 = 12.;
+const STEP: f32 = 24.;
+const RESTING: f32 = 0.44;
 const ARC_STEPS: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -64,6 +67,31 @@ pub(crate) fn hue(position: f32) -> u32 {
         ((a + (b - a) * amount).round() as u32) << shift
     };
     channel(16) | channel(8) | channel(0)
+}
+
+/// The two lit heads, half a perimeter apart, at their place along the contour for `phase`.
+pub(crate) fn heads(phase: f32) -> [f32; 2] {
+    [phase.rem_euclid(1.), (phase + 0.5).rem_euclid(1.)]
+}
+
+const TAIL: f32 = 0.12;
+const NOSE: f32 = 0.07;
+
+/// How lit the ring is at `position`: full at a head, a long tail behind it in the direction
+/// of travel and a short nose ahead, at rest between the heads.
+pub(crate) fn intensity(position: f32, phase: f32) -> f32 {
+    heads(phase)
+        .into_iter()
+        .map(|head| {
+            let behind = (head - position).rem_euclid(1.);
+            let (distance, width) = if behind <= 0.5 {
+                (behind, TAIL)
+            } else {
+                (1. - behind, NOSE)
+            };
+            (-(distance / width).powi(2)).exp()
+        })
+        .fold(0., f32::max)
 }
 
 #[derive(Clone, Copy)]
@@ -159,42 +187,6 @@ fn fractions(samples: &[Sample], reach: f32) -> Vec<f32> {
         .collect()
 }
 
-/// The coloured halo: one soft and one tight spill per hue, each pushed toward the part of the
-/// edge that hue currently occupies.
-pub(crate) fn halo(card: Bounds<Pixels>, phase: f32, strength: f32) -> Vec<BoxShadow> {
-    let samples = contour(card, 0.);
-    if samples.is_empty() {
-        return Vec::new();
-    }
-    let centre = card.center();
-    let (cx, cy) = (f32::from(centre.x), f32::from(centre.y));
-    let mut shadows = Vec::with_capacity(HUES.len() * 2);
-    for slot in 0..HUES.len() {
-        let at = (slot as f32 + 0.5) / HUES.len() as f32;
-        let sample = samples[((at * samples.len() as f32) as usize).min(samples.len() - 1)];
-        let (px_, py_) = sample.at(0.);
-        let (dx, dy) = (px_ - cx, py_ - cy);
-        let norm = (dx * dx + dy * dy).sqrt().max(1.);
-        let (dx, dy) = (dx / norm, dy / norm);
-        let color = hue(at - phase);
-        shadows.push(BoxShadow {
-            color: shell::alpha(color, strength * 0.55),
-            offset: point(px(dx * 18.), px(dy * 10.)),
-            blur_radius: px(36.),
-            spread_radius: px(-4.),
-            inset: false,
-        });
-        shadows.push(BoxShadow {
-            color: shell::alpha(color, strength * 0.45),
-            offset: point(px(dx * 4.), px(dy * 3.)),
-            blur_radius: px(12.),
-            spread_radius: px(0.),
-            inset: false,
-        });
-    }
-    shadows
-}
-
 fn paint(
     window: &mut Window,
     outer: Bounds<Pixels>,
@@ -213,28 +205,63 @@ fn paint(
             (outer.size.height - px(2. * RING)).max(px(1.)),
         ),
     );
-    window.paint_drop_shadows(
-        card,
-        Corners::all(px(radius)),
-        &halo(card, phase, strength * level),
-    );
     let samples = contour(card, radius);
     let positions = fractions(&samples, RING);
+    let color = |position: f32| {
+        let lit = intensity(position, phase);
+        shell::alpha(hue(position - phase), level * (RESTING + 0.38 * lit))
+    };
+    let corner = |sample: Sample, reach: f32| {
+        let (x, y) = sample.at(sample.radius + reach);
+        point(px(x), px(y))
+    };
     for index in 0..samples.len() {
         let (from, to) = (samples[index], samples[(index + 1) % samples.len()]);
+        let (start, end) = (positions[index], positions[index + 1]);
+        let middle = (start + end) / 2.;
+        if from.radius == 0. {
+            let a = corner(from, 0.);
+            let b = corner(to, RING);
+            let bounds = Bounds::from_corners(
+                point(a.x.min(b.x), a.y.min(b.y)),
+                point(a.x.max(b.x), a.y.max(b.y)),
+            );
+            let horizontal = from.normal.0 == 0.;
+            let forward = if horizontal { a.x < b.x } else { a.y < b.y };
+            let (low, high) = if forward { (start, end) } else { (end, start) };
+            let spill = shell::alpha(
+                hue(middle - phase),
+                strength * level * (0.24 + 0.76 * intensity(middle, phase)),
+            );
+            window.paint_drop_shadows(
+                bounds,
+                Corners::all(px(1.)),
+                &[BoxShadow {
+                    color: spill,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(24.),
+                    spread_radius: px(5.),
+                    inset: false,
+                }],
+            );
+            window.paint_quad(gpui::fill(
+                bounds,
+                gpui::linear_gradient(
+                    if horizontal { 90. } else { 180. },
+                    gpui::linear_color_stop(color(low), 0.),
+                    gpui::linear_color_stop(color(high), 1.),
+                ),
+            ));
+            continue;
+        }
         let mut path = gpui::PathBuilder::fill();
-        let corner = |sample: Sample, reach: f32| {
-            let (x, y) = sample.at(sample.radius + reach);
-            point(px(x), px(y))
-        };
         path.move_to(corner(from, 0.));
-        path.line_to(corner(from, RING + 0.25));
-        path.line_to(corner(to, RING + 0.25));
+        path.line_to(corner(from, RING));
+        path.line_to(corner(to, RING));
         path.line_to(corner(to, 0.));
         path.close();
-        let middle = (positions[index] + positions[index + 1]) / 2.;
         if let Ok(path) = path.build() {
-            window.paint_path(path, shell::alpha(hue(middle - phase), level));
+            window.paint_path(path, color(middle));
         }
     }
 }
@@ -263,6 +290,7 @@ pub(crate) fn around(
             .left(px(-RING))
             .right(px(-RING))
             .bottom(px(-RING))
+            .scene_probe("processing-edge")
             .child(layer)
     };
     let layer = match (glow, easing) {
@@ -362,16 +390,55 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_contour_closes_and_the_halo_spills_one_soft_and_one_tight_layer_per_hue() {
+    fn the_ring_contour_closes_with_a_constant_two_point_edge() {
         let card = Bounds::new(point(px(10.), px(20.)), gpui::size(px(400.), px(60.)));
         let samples = contour(card, 12.);
         let positions = fractions(&samples, RING);
         assert_eq!(positions.first().copied(), Some(0.));
         assert!((positions.last().copied().unwrap_or_default() - 1.).abs() < 1e-4);
         assert!(positions.windows(2).all(|pair| pair[1] >= pair[0]));
-        let shadows = halo(card, 0.25, HALO_DARK);
-        assert_eq!(shadows.len(), HUES.len() * 2);
-        assert!(shadows.iter().all(|shadow| !shadow.inset));
+        for sample in samples {
+            let inner = sample.at(sample.radius);
+            let outer = sample.at(sample.radius + RING);
+            assert!(((outer.0 - inner.0).hypot(outer.1 - inner.1) - 2.).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn two_bright_heads_travel_the_whole_perimeter_with_the_phase() {
+        for phase in [0., 0.13, 0.5, 0.87] {
+            for head in heads(phase) {
+                assert!(
+                    (intensity(head, phase) - 1.).abs() < 1e-4,
+                    "a head is at full light"
+                );
+                assert!(
+                    intensity(head + 0.25, phase) < 0.1,
+                    "between heads the ring rests"
+                );
+            }
+        }
+        assert_eq!(heads(0.), [0., 0.5]);
+        assert_eq!(heads(0.25), [0.25, 0.75]);
+        assert!(
+            intensity(0.98, 0.) > intensity(0.06, 0.),
+            "a head trails a tail behind its direction of travel"
+        );
+        let card = Bounds::new(point(px(0.), px(0.)), gpui::size(px(1240.), px(56.)));
+        let samples = contour(card, 12.);
+        let positions = fractions(&samples, RING);
+        let at = |fraction: f32| {
+            let index = positions
+                .windows(2)
+                .position(|pair| fraction < pair[1])
+                .unwrap_or(0);
+            samples[index].at(samples[index].radius)
+        };
+        let (start, later) = (at(heads(0.)[0]), at(heads(0.3)[0]));
+        assert!(
+            ((later.0 - start.0).powi(2) + (later.1 - start.1).powi(2)).sqrt() > 400.,
+            "on a wide composer the head visibly moves: {start:?} -> {later:?}"
+        );
     }
 
     #[test]

@@ -236,7 +236,8 @@ async fn view(
     } else {
         let entry = core
             .sessions
-            .get_cached(id)
+            .get_cached_async(id)
+            .await
             .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
             .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
         let locations = core.locations.clone();

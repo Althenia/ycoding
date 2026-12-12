@@ -448,7 +448,11 @@ mod tests {
             let frame = view::session_frame(&app, size, "local", None, 0);
             let grid = crate::testing::grid(&frame);
             let (row, text) = chip_row(&grid, "OpenAI/Solver");
-            assert_eq!(row, size.1 - 1, "the model sits on the status footer");
+            assert_eq!(
+                row,
+                size.1 - crate::atelier::bar_rows(size.1) + 1,
+                "the model sits on the status footer"
+            );
             assert!(text.contains("ϟ OpenAI/Solver high"), "{text}");
             let bolt = bolt(&grid, row);
             assert_eq!(bolt.bg, crate::testing::rgb(super::CHROME), "no chip fill");
@@ -844,7 +848,7 @@ mod tests {
                 &mut frame.lines,
                 &app,
                 size.0,
-                main,
+                1..main - 1,
                 rule,
                 &entries,
                 selected,

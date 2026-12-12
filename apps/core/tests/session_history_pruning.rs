@@ -972,7 +972,7 @@ fn usage_pricing_releases_its_source_snapshot_and_rejects_stale_publication() {
     let pricing: usage_view::PricingReader = Arc::new(move |_| {
         let mut snapshots = Vec::new();
         for _ in 0..Options::core().max_snapshots {
-            match pricing_client.snapshot() {
+            match pricing_client.transcript_snapshot() {
                 Ok(snapshot) => snapshots.push(snapshot),
                 Err(ycoding_store::Error::SnapshotLimit) => break,
                 Err(error) => return Err(error),

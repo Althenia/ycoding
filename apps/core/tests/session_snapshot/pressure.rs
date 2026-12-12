@@ -229,10 +229,10 @@ async fn transcript_pressure_reuses_storage_evicts_heads_and_restores_checkpoint
         .await
         .unwrap();
     let replacement = replacement.unwrap();
-    assert!(!replacement.unchanged);
-    assert_ne!(replacement.token.as_str(), original.as_str().unwrap());
-    assert_head(&back, SUSTAINED + BURST_SIZE * BURSTS);
-    println!("eviction: switched_sessions={SESSION_SWITCHES}, evicted_head_reloaded=true");
+    assert!(replacement.unchanged);
+    assert_eq!(replacement.token.as_str(), original.as_str().unwrap());
+    assert!(back.messages.is_empty());
+    println!("session_switches={SESSION_SWITCHES}, durable_head_token_stable=true");
 
     let mut saved = None;
     let mut latest = None;

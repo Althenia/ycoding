@@ -8,6 +8,7 @@ pub struct Native {
     registration: PathBuf,
     workspace: PathBuf,
     client: OnceCell<Client>,
+    snapshot_cache: ycoding_client::transcript::Cache,
 }
 
 impl Native {
@@ -16,6 +17,7 @@ impl Native {
             registration,
             workspace,
             client: OnceCell::new(),
+            snapshot_cache: Default::default(),
         }
     }
     pub async fn client(&self) -> Result<&Client, Fault> {
@@ -58,7 +60,21 @@ impl Native {
     }
     async fn raw(&self, op: &'static str, scope: Scope, body: Value) -> Result<Value, Fault> {
         let client = self.client().await?;
-        let request = client.call(op, scope, domain(&body)?);
+        let snapshot = match (&scope, op) {
+            (Scope::Session(id), "session.snapshot") => Some(self.snapshot_cache.read(
+                client.origin().as_str(),
+                id,
+                client.source_epoch(),
+                body["query"]["before"].as_str(),
+            )),
+            _ => None,
+        };
+        let input = domain(&body)?;
+        let input = match &snapshot {
+            Some(snapshot) => snapshot.request(input).map_err(fault)?,
+            None => input,
+        };
+        let request = client.call(op, scope, input);
         let response = if op == "native.mcp.call" {
             request.await
         } else {
@@ -84,6 +100,10 @@ impl Native {
         if op == "session.attachment.read" {
             return attachment(response);
         }
+        let response = match snapshot {
+            Some(snapshot) => snapshot.resolve(response).map_err(fault)?,
+            None => response,
+        };
         let mut value = value(response)?;
         Ok(value
             .as_object_mut()

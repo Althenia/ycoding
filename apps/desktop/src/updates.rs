@@ -161,8 +161,14 @@ fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
     let (release, version, _) = releases
         .iter()
         .filter_map(|entry| eligible(entry).map(|(version, combined)| (entry, version, combined)))
-        .max_by(|(_, left, left_combined), (_, right, right_combined)| {
-            compare_cores(left, right).then_with(|| left_combined.cmp(right_combined))
+        .max_by(|(a, left, left_combined), (b, right, right_combined)| {
+            compare_cores(left, right)
+                .then_with(|| {
+                    release_assets(a)
+                        .is_some()
+                        .cmp(&release_assets(b).is_some())
+                })
+                .then_with(|| left_combined.cmp(right_combined))
         })
         .ok_or(Error::NoRelease)?;
 
@@ -277,6 +283,28 @@ mod tests {
         assert!(result.desktop_artifacts_listed);
         assert_eq!(result.release_url, format!("{RELEASE_PAGE}/v1.10.0"));
         assert_eq!(result.notes, "Published release notes");
+    }
+
+    #[test]
+    fn selects_the_installable_desktop_release_when_the_matching_cli_tag_has_no_zip() {
+        let desktop = entry(
+            "desktop-v1.10.0",
+            false,
+            false,
+            &[
+                "YCoding-Desktop-v1.10.0-darwin-arm64.zip",
+                "ycoding-desktop-1.10.0-checksums.txt",
+            ],
+        );
+        let cli = entry("v1.10.0", false, false, &["ycoding-1.10.0-checksums.txt"]);
+        for entries in [[&desktop, &cli], [&cli, &desktop]] {
+            let result = metadata(&serde_json::to_vec(&entries).unwrap(), "1.9.99").unwrap();
+            assert!(result.available && result.desktop_artifacts_listed);
+            assert_eq!(
+                result.release_url,
+                format!("{RELEASE_PAGE}/desktop-v1.10.0")
+            );
+        }
     }
 
     #[test]

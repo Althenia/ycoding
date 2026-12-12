@@ -1578,6 +1578,19 @@ async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_trans
         Error::ResyncRequired("track does not exist")
     ));
 
+    let (unavailable, ()) = futures_util::join!(client.subscribe_session("ses_transient"), async {
+        let request = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        request.reject(0x0, "session store unavailable");
+    });
+    let Err(unavailable) = unavailable else {
+        panic!("a failed lookup must not admit the subscription");
+    };
+    assert!(!unavailable.track_terminal());
+    assert!(matches!(
+        unavailable,
+        Error::ResyncRequired("track internal error")
+    ));
+
     let (mut transient, _, transient_pub) =
         accepted(client.subscribe_session("ses_transient"), &requests).await;
     transient_pub.end(PublishDoneCode::TooFarBehind, "slow");
@@ -1590,11 +1603,97 @@ async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_trans
 }
 
 #[compio::test]
+async fn stalled_session_calls_leave_sibling_queries_and_commands_runnable() {
+    for blocked in ["session.wait", "session.background"] {
+        let (client, mut peer) = boot(SOURCE, SOURCE).await;
+        let client = client.unwrap();
+        let params =
+            |id: &str| wire::object([("params", wire::object([("sessionID", wire::text(id))]))]);
+        let mut held = Vec::new();
+        for _ in 0..limits::PENDING_REQUESTS * 4 {
+            let mut call =
+                Box::pin(client.call(blocked, Scope::Session(SESSION.into()), params(SESSION)));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            held.push(call);
+        }
+        let mut stalled = 0;
+        for (sibling, operation_name) in [
+            ("ses_sibling", "session.background"),
+            ("ses_sibling", "session.wait"),
+            (SESSION, "session.todo.list"),
+        ]
+        .into_iter()
+        .cycle()
+        .take(9)
+        {
+            let request = client.call(
+                operation_name,
+                Scope::Session(sibling.into()),
+                params(sibling),
+            );
+            let serve = async {
+                loop {
+                    for decision in peer.receive().await {
+                        let Decision::Request(request) = decision else {
+                            continue;
+                        };
+                        if request.scope == session_scope()
+                            && request.operation_id == operation(blocked).operation_id
+                        {
+                            stalled += 1;
+                            assert!(
+                                stalled < limits::PENDING_REQUESTS / 2,
+                                "one Session monopolized the connection: {blocked}"
+                            );
+                            continue;
+                        }
+                        assert_eq!(
+                            request.scope.target,
+                            Some(v5::scope::Target::Session(sibling.into()))
+                        );
+                        assert_eq!(request.operation_id, operation(operation_name).operation_id);
+                        peer.reply(
+                            request,
+                            operation_name,
+                            v5::result::Outcome::Success(payload(
+                                &operation(operation_name).result_type,
+                                &value(if operation_name == "session.todo.list" {
+                                    r#"{"data":[]}"#
+                                } else {
+                                    r#"{"data":{}}"#
+                                }),
+                            )),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            };
+            let (answer, ()) = timeout(GUARD, async { futures_util::join!(request, serve) })
+                .await
+                .unwrap();
+            answer.unwrap();
+        }
+        assert!(stalled > 0);
+        client.shutdown().await.unwrap();
+        let mut unsent = 0;
+        for call in held {
+            match timeout(GUARD, call).await.unwrap() {
+                Err(Error::Unsent) => unsent += 1,
+                Err(Error::Unknown) => (),
+                other => panic!("unexpected settlement {other:?}"),
+            }
+        }
+        assert_eq!(unsent + stalled, limits::PENDING_REQUESTS * 4);
+    }
+}
+
+#[compio::test]
 async fn queued_backlog_requests_settle_unsent_on_shutdown() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
-    let pending_budget = limits::PENDING_REQUESTS as usize;
-    let total = pending_budget + 6;
+    let pending_budget = limits::PENDING_REQUESTS as usize / 2;
+    let total = limits::PENDING_REQUESTS as usize * 4;
     let mut handles = Vec::with_capacity(total);
     for _ in 0..total {
         let client = client.clone();
@@ -1634,7 +1733,7 @@ async fn queued_backlog_requests_settle_unsent_on_shutdown() {
         }
     }
     assert!(
-        unsent >= 6,
+        unsent == total - pending_budget,
         "all queued backlog requests must settle as Error::Unsent on shutdown, got {unsent}"
     );
 }

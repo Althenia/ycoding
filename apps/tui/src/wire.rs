@@ -64,15 +64,22 @@ pub(crate) async fn read(
     scope: Scope,
     request: Value,
 ) -> io::Result<Value> {
-    let result =
-        compio::time::timeout(READ_TIMEOUT, client.call(operation, scope, encode(request)))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{operation} timed out")))?
-            .map_err(|error| read_error(operation, error))?;
-    decode(result)
+    decode(read_domain(client, operation, scope, encode(request)).await?)
 }
 
-fn read_error(operation: &str, error: ycoding_client::Error) -> io::Error {
+pub(crate) async fn read_domain(
+    client: &Client,
+    operation: &str,
+    scope: Scope,
+    request: Domain,
+) -> io::Result<Domain> {
+    compio::time::timeout(READ_TIMEOUT, client.call(operation, scope, request))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{operation} timed out")))?
+        .map_err(|error| read_error(operation, error))
+}
+
+pub(crate) fn read_error(operation: &str, error: ycoding_client::Error) -> io::Error {
     use ycoding_client::Error;
     use ycoding_protocol::connection::ProtocolError;
 

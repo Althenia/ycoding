@@ -19,9 +19,10 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-10T13:52:17Z'
+  at: '2026-12-12T03:24:34Z'
 verified: []
 ---
+
 
 ## Configuration Surfaces
 
@@ -44,10 +45,13 @@ Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits
 
 ## Terminal Commands and Runtime Store
 
-The `ycoding` executable accepts the interactive form plus `service`, `api`, `decision` and `mcp`, and it has no `run` command.[^config-doc]
+The `ycoding` executable accepts the interactive form plus `service`, `update`, `api`, `decision` and `mcp`, and it has no `run` command.[^config-doc]
+On installer-managed Apple silicon installations, `/update` checks or offers the exact version for confirmation. Unlike `ycoding update`, it leaves the running service alone. The global `autoupdate: false` setting and `YCODING_DISABLE_AUTOUPDATE` suppress only automatic TUI checks.[^config-doc]
 `ycoding api <operation>` calls one named v5 operation on the selected runtime and prints its result as JSON.[^config-doc]
 A private runtime started with `--standalone` takes its configuration and store from environment variables such as `YCODING_CONFIG`, `YCODING_CONFIG_CONTENT`, the XDG directories and `YCODING_DB`, and `YCODING_DB=:memory:` gives a disposable store with no persisted Sessions.[^config-doc]
 The runtime keeps Sessions in one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on the beta channel and `ycoding-<channel>.redb` on other channels.[^config-doc]
+
+At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
 
 ## Memory and Harness Settings
 

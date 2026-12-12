@@ -290,7 +290,14 @@ async fn view(client: &mut Client, session: &str) -> v5::SessionAutonomyView {
 }
 
 async fn served() -> (Server, Client) {
-    let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+    let mut settings = services(LocalAuth::disabled(), true);
+    let core = settings.core.as_mut().unwrap();
+    let configuration = core.global_configuration.clone().unwrap();
+    core.configuration = Some(std::sync::Arc::new(move |info| {
+        assert_eq!(info.directory.as_lossless().as_str(), Some("/project"));
+        Ok(configuration.clone())
+    }));
+    let server = start(settings, standard().unwrap()).await;
     let client = Client::open(server.address(), &[]).await.unwrap();
     (server, client)
 }

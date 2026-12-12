@@ -830,6 +830,8 @@ fn end(tx: &mut Write<'_>, input: &EndInput) -> Result<Settled<Job>, Error> {
         ..row
     };
     JobTable::put(tx, &ended)?;
+    let session = session::Id::new(ended.session_id.clone()).map_err(projector::record_error)?;
+    super::transcript::checkpoint(tx, &session)?;
     Ok(Ok(ended))
 }
 

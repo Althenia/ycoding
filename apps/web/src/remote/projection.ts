@@ -2301,7 +2301,7 @@ export type SessionSnapshot = {
  * A body that is not a session projection is rejected instead of being read as
  * an empty projection, so a wrong response cannot erase the transcript.
  */
-export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
+export function readSnapshot(payload: unknown, verifiedRows?: WeakMap<object, RemoteMessageView>): SessionSnapshot | undefined {
   if (!isRecord(payload) || !Array.isArray(payload.messages)) return undefined
   if (payload.before !== undefined && (typeof payload.before !== "string" || payload.before.length === 0 || payload.before.length > 256)) return undefined
   if (payload.headUnchanged !== undefined && typeof payload.headUnchanged !== "boolean") return undefined
@@ -2328,8 +2328,13 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
   const archived = isRecord(session.time) && numberField(session.time.archived) !== undefined
   const model = readModelRef(session.model)
   const allMessages = payload.messages.flatMap((item) => {
+    if (!isRecord(item)) return []
+    const cached = verifiedRows?.get(item)
+    if (cached) return [cached]
     const message = readProjectedMessage(item)
-    return message ? [message] : []
+    if (!message) return []
+    verifiedRows?.set(item, message)
+    return [message]
   })
   const messages = visibleTranscript(allMessages)
   const compactionIndex = payload.messages.findLastIndex((item) => isRecord(item) && item.type === "compaction" && item.status === "completed")

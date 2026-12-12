@@ -80,3 +80,28 @@ test("Team adds the Swarm monitor tab only when pushed swarm activity is reporte
   expect(html).toContain('aria-label="Swarm monitor"')
   expect(html).toContain("3 active · 1 waiting · 0 blocked")
 })
+
+test("Ledger: Team tabs read as underlined text and Team actions never take the pill shape", async () => {
+  const css = await Bun.file(new URL("team-view.css", import.meta.url)).text()
+  const tab = css.match(/\n\.team-view__tabs button \{[^}]*\}/)?.[0] ?? ""
+  expect(tab).toContain("border-radius: var(--yc-radius-control)")
+  expect(tab).toContain("background: transparent")
+  const selected = css.match(/\n\.team-view__tabs button\[aria-selected="true"\] \{[^}]*\}/)?.[0] ?? ""
+  expect(selected).toContain("box-shadow: inset 0 -1.5px 0 var(--yc-accent-graphic)")
+  expect(selected).toContain("color: var(--yc-ink)")
+  expect(selected).not.toContain("background")
+  const count = css.match(/\n\.team-view__heading span \{[^}]*\}/)?.[0] ?? ""
+  expect(count).not.toMatch(/background|border-radius/)
+})
+
+test("Atelier gap: Expanded Team uses open rows with a separate selected-child marker", async () => {
+  const css = await Bun.file(new URL("team-view.css", import.meta.url)).text()
+  expect(css).toMatch(/\.team-overview__heading h2 \{[^}]*var\(--yc-font-serif\)/)
+  for (const selector of ["master", "child", "blocker"]) {
+    const row = css.match(new RegExp(`\\n\\.team-overview__${selector} \\{[^}]*\\}`))?.[0] ?? ""
+    expect(row).not.toBe("")
+    expect(row).not.toMatch(/background|box-shadow|border-radius/)
+  }
+  expect(css).toMatch(/\.team-overview__child \+ \.team-overview__child \{[^}]*var\(--yc-line-divider\)/)
+  expect(css).toMatch(/\.team-overview__child\[data-selected="true"\] \{[^}]*inset[^}]*var\(--yc-accent-graphic\)/)
+})

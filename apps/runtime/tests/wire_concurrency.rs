@@ -137,6 +137,7 @@ fn snapshot_request(session: &str) -> Vec<u8> {
             limit: Some(100),
             before: None,
             known_head: None,
+            transcript: None,
         },
     }
     .encode_to_vec()

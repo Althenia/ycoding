@@ -498,5 +498,9 @@ async fn built_in_decision_guidance_directs_agentic_work_without_user_instructio
     ] {
         assert!(text.contains(phrase), "{phrase}");
     }
-    assert_eq!(text.matches("Start with the result the user asked for.").count(), 1);
+    assert_eq!(
+        text.matches("Start with the result the user asked for.")
+            .count(),
+        1
+    );
 }

@@ -207,30 +207,6 @@ fn read(
     }))
 }
 
-pub(crate) fn generation_speed_in(
-    snapshot: &Snapshot,
-    id: &session::Id,
-    boundary: Option<&session_message::Id>,
-    selected: Option<&model::Ref>,
-) -> Result<Option<cache_diagnostics::GenerationSpeedHistory>, Error> {
-    let Some(assistant) = measured_before(snapshot, id, boundary)? else {
-        return Ok(None);
-    };
-    let path = JsonPath::default();
-    let measured: model::Ref = ObjectDecoder::new(&assistant.data, &path)
-        .map_err(super::projector::record_error)?
-        .field("model")
-        .map_err(super::projector::record_error)?;
-    recent_speed(
-        snapshot,
-        id,
-        boundary,
-        &assistant.id,
-        &measured,
-        Some(selected),
-    )
-}
-
 fn measured_before(
     snapshot: &Snapshot,
     id: &session::Id,
@@ -288,32 +264,6 @@ pub fn generation_speed(
     records: &[(model::Ref, Option<ycoding_schema::provider_request::Timing>)],
 ) -> Option<cache_diagnostics::GenerationSpeedHistory> {
     super::cache_diagnostics::generation_speed(records)
-}
-
-pub(super) fn measured_assistant<'a>(
-    messages: impl DoubleEndedIterator<Item = &'a session_message::Info>,
-    boundary: Option<&session_message::Id>,
-) -> Option<&'a session_message::Assistant> {
-    let mut newest = messages.rev();
-    if let Some(boundary) = boundary {
-        newest.find(|message| message.id() == boundary)?;
-    }
-    newest
-        .take_while(|message| {
-            !matches!(
-                message,
-                session_message::Info::Compaction(
-                    session_message::Compaction::Completed(_)
-                        | session_message::Compaction::CompletedV1(_)
-                )
-            )
-        })
-        .find_map(|message| match message {
-            session_message::Info::Assistant(assistant) if assistant.tokens.is_some() => {
-                Some(assistant.as_ref())
-            }
-            _ => None,
-        })
 }
 
 pub(crate) struct Calculation {

@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui::{Animation, FontWeight, HighlightStyle, Stateful, StyledText, ease_out_quint, px};
 
 use super::{
-    shell::{alpha, glow, lifted, mono},
+    shell::{alpha, glow, mono, paper},
     *,
 };
 use crate::presentation::ShellPalette;
@@ -104,7 +104,7 @@ impl Desktop {
                 .border_color(rgb(palette.accent_graphic))
         })
         .when(!active, |row| {
-            row.hover(move |style| style.bg(rgb(palette.sheet)))
+            row.hover(move |style| style.bg(rgb(palette.hover)))
         })
         .focus_visible(move |style| style.shadow(glow(palette)))
     }
@@ -120,7 +120,7 @@ impl Desktop {
         let width = (f32::from(viewport.width) - 48.).min(WIDTH);
         let height = (f32::from(viewport.height) - 120.).clamp(320., 560.);
         let body = self.models_panel(palette, window, cx);
-        let sheet = div()
+        let sheet = paper(div(), palette)
             .id("model-panel")
             .scene_probe("model-panel")
             .role(Role::Dialog)
@@ -131,11 +131,6 @@ impl Desktop {
             .w(px(width))
             .max_h(px(height))
             .overflow_hidden()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.hover))
-            .shadow(lifted(palette))
             .child(body);
         self.sheet_over_scrim(sheet, "models", Action::CloseModels, animate, palette)
     }
@@ -316,7 +311,7 @@ impl Desktop {
                     ),
             );
         }
-        let sheet = div()
+        let sheet = paper(div(), palette)
             .id("command-palette")
             .scene_probe("palette-sheet")
             .role(Role::Dialog)
@@ -327,11 +322,6 @@ impl Desktop {
             .w(px(width))
             .h(px(height))
             .overflow_hidden()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.hover))
-            .shadow(lifted(palette))
             .child(search)
             .child(list);
         self.sheet_over_scrim(sheet, "palette", Action::Palette, animate, palette)

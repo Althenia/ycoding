@@ -1041,7 +1041,8 @@ impl Locations {
         let info = self
             .0
             .sessions
-            .get(id)
+            .get_async(id)
+            .await
             .map_err(unavailable)?
             .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
         if info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone {
@@ -1883,7 +1884,7 @@ impl Locations {
         )
     }
 
-    pub(crate) fn session_policy_sets(
+    pub(crate) async fn session_policy_sets(
         &self,
         id: &session::Id,
     ) -> Result<Vec<Arc<ServiceSet>>, Failure> {
@@ -1893,7 +1894,8 @@ impl Locations {
         let info = self
             .0
             .sessions
-            .get(id)
+            .get_async(id)
+            .await
             .map_err(unavailable)?
             .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
         let directory = canonical(info.location.directory.as_lossless())?;
@@ -1976,14 +1978,15 @@ impl Locations {
         Ok(self.form_sets_for_key(&directory, workspace))
     }
 
-    pub(crate) fn session_form_sets(&self, id: &session::Id) -> Result<Vec<Forms>, Failure> {
+    pub(crate) async fn session_form_sets(&self, id: &session::Id) -> Result<Vec<Forms>, Failure> {
         if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Failure::Unavailable("Location map is closed".into()));
         }
         let info = self
             .0
             .sessions
-            .get(id)
+            .get_async(id)
+            .await
             .map_err(unavailable)?
             .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
         let directory = canonical(info.location.directory.as_lossless())?;

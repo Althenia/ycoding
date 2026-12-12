@@ -59,4 +59,6 @@ bun script/rust-notices.ts --check              # after Cargo dependency changes
 bun test --cwd script ./rust-test-layout.test.ts ./rust-notices.test.ts ./ci-build-inputs.test.ts
 ```
 
+For native background-control changes, run `python3 script/computer-use/background.integration.py "<absolute path>/YCoding Interaction.app"` locally on macOS against a freshly built signed helper with Accessibility and Screen Recording grants. `computer-use/CoveredWindow.swift` supplies two synthetic windows for this check only. Do not package the fixture or run it in CI.
+
 CI runs `release.test.ts`, `native-bootstrap.test.ts`, `native-setup-release.test.ts`, `runtime-receipt.test.ts`, `macos-signing.test.ts`, `install.test.ts`, `build-web-assets.test.ts`, `release-archive.test.ts` and one `chrome-for-testing.test.ts` case ([`release.yml`](../.github/workflows/release.yml)), plus the notices and workspace checks in [`test.yml`](../.github/workflows/test.yml). `python3 script/rust-workspace-check.py` needs `cargo` and a fetched locked dependency set, and `script/rust_test_layout.py [root]` prints the target mapping as JSON.

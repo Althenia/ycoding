@@ -32,6 +32,7 @@ pub const AGENT_PATH: &str = "/moq/v5/agent";
 pub const CONTROL_TRACK: &str = "control";
 pub const RESET_DELIVERY_TIMEOUT: u32 = 0x2;
 pub const MAX_PRIORITY: u8 = 3;
+pub const REQUEST_ERROR_INTERNAL_ERROR: u64 = 0x0;
 pub const REQUEST_ERROR_UNAUTHORIZED: u64 = 0x1;
 pub const REQUEST_ERROR_NOT_SUPPORTED: u64 = 0x3;
 pub const REQUEST_ERROR_DOES_NOT_EXIST: u64 = 0x10;

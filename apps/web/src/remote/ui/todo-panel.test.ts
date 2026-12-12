@@ -2,6 +2,15 @@ import { expect, test } from "bun:test"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { todoInitiallyExpanded, todoLabel, todoSummary } from "./todo-panel"
 
+test("Atelier Todo uses a serif title and the shared expandable disclosure", async () => {
+  const sheet = await readStylesheet("../remote/ui/todo-panel.css")
+  const base = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
+  expect(base(".todo-panel__heading").font).toContain("var(--yc-font-serif)")
+  expect(base(".todo-panel__progress")["font-variant-numeric"]).toBe("tabular-nums")
+  const source = await Bun.file(new URL("./todo-panel.tsx", import.meta.url)).text()
+  expect(source).toContain('<Collapsible class="todo-panel__drawer" id="session-todo-items" open={expanded()}>')
+})
+
 test("summarizes completed progress and the first active task", () => {
   expect(todoSummary([
     { content: "Done", status: "completed", priority: "low" },
@@ -50,11 +59,11 @@ test("below 768px the summary keeps a 44px target and the expanded list stays sh
   expect(phone(".todo-panel__active")).toMatchObject({ flex: "1 1 0" })
 })
 
-test("progress is neutral data and only the in-progress marker carries the live signal", async () => {
+test("progress stays neutral while the task marks use the Atelier running and completed inks", async () => {
   const sheet = await readStylesheet("../remote/ui/todo-panel.css")
   const base = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
   expect(base(".todo-panel__progress").color).toBe("var(--yc-ink)")
-  expect(base(".todo-panel__item--in_progress .todo-panel__marker").color).toBe("var(--yc-info-ink)")
-  expect(base(".todo-panel__item--completed .todo-panel__marker").color).toBeUndefined()
+  expect(base(".todo-panel__item--in_progress .todo-panel__marker").color).toBe("var(--yc-accent-ink)")
+  expect(base(".todo-panel__item--completed .todo-panel__marker").color).toBe("var(--yc-success-ink)")
   expect(sheet.rules.some((rule) => rule.declarations.color?.includes("--yc-success-graphic"))).toBe(false)
 })

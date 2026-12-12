@@ -238,6 +238,7 @@ impl Desktop {
             mode,
             field,
             invalid,
+            self.window_palette(window),
             Rc::new(move |action| {
                 let _ = sender.try_send(super::Action::Interaction(action));
             }),
@@ -245,16 +246,20 @@ impl Desktop {
         .into_any_element()
     }
 
-    pub(super) fn interaction_panel(&self) -> Option<gpui::Stateful<Div>> {
+    pub(super) fn interaction_panel(&self) -> Option<InteractionPanel> {
         let view = self.interaction()?;
+        if !view.visible() {
+            return None;
+        }
         let sender = self.sender.clone();
-        panel(
-            view,
-            self.preview_requested(view),
-            Rc::new(move |action| {
+        Some(InteractionPanel {
+            view: view.clone(),
+            requested: self.preview_requested(view),
+            theme: self.appearance.theme,
+            emit: Rc::new(move |action| {
                 let _ = sender.try_send(super::Action::Interaction(action));
             }),
-        )
+        })
     }
 
     fn preview_requested(&self, view: &View) -> bool {
@@ -297,6 +302,25 @@ impl Desktop {
     }
 }
 
+#[derive(IntoElement)]
+pub(super) struct InteractionPanel {
+    view: View,
+    requested: bool,
+    theme: &'static str,
+    emit: Rc<dyn Fn(Action)>,
+}
+
+impl RenderOnce for InteractionPanel {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let palette = presentation::shell_palette(self.theme, dark);
+        div().children(panel(&self.view, self.requested, palette, self.emit))
+    }
+}
+
 fn requested_preview(
     ticket: &Option<(Owner, crate::interaction::Generation)>,
     view: &View,
@@ -309,6 +333,7 @@ fn chrome_dialog(
     mode: ChromeMode,
     field: Option<AnyElement>,
     invalid: bool,
+    palette: presentation::ShellPalette,
     emit: Rc<dyn Fn(Action)>,
 ) -> impl IntoElement {
     let mut options = div().flex().gap_1().flex_wrap();
@@ -322,36 +347,45 @@ fn chrome_dialog(
             Some(mode == value),
             Action::Mode(value),
             &emit,
+            palette,
         ));
     }
-    column()
+    shell::paper(column(), palette)
         .id("chrome-interaction-proposal")
+        .debug_selector(|| "chrome-interaction-proposal".into())
         .role(Role::Dialog)
         .aria_label("Request Chrome control")
         .track_focus(focus)
-        .gap_2()
-        .child("Request Chrome control")
-        .child(if mode == ChromeMode::New(OwnedMode::Isolated) {
+        .w_full()
+        .max_w(px(620.))
+        .mx_auto()
+        .my_4()
+        .p_6()
+        .gap_4()
+        .child(panels::page_head("Interaction · Approval", "Request Chrome control", palette))
+        .child(div().text_color(rgb(palette.secondary_ink)).child(if mode == ChromeMode::New(OwnedMode::Isolated) {
             "Approve the target in the macOS system prompt. This request does not start control."
         } else {
             "Approve the target in Chrome. This request does not start control."
-        })
+        }))
         .child(options)
-        .when_some(field, |dialog, field| dialog.child(field))
+        .when_some(field, |dialog, field| dialog.child(panels::caps("Starting URL", palette)).child(panels::field_frame(field, palette)))
         .when(invalid, |dialog| {
             dialog.child(
                 div()
                     .id("invalid-interaction-url")
                     .role(Role::Alert)
+                    .text_color(rgb(palette.danger_ink))
                     .child("Use a credential-free HTTP or HTTPS URL."),
             )
         })
         .child(
             div()
                 .flex()
-                .gap_1()
-                .child(button("Request approval", None, Action::Submit, &emit))
-                .child(button("Cancel", None, Action::Cancel, &emit)),
+                .justify_end()
+                .gap_2()
+                .child(button("Request approval", None, Action::Submit, &emit, palette).font_weight(gpui::FontWeight::BOLD))
+                .child(button("Cancel", None, Action::Cancel, &emit, palette)),
         )
 }
 
@@ -360,18 +394,31 @@ fn button(
     pressed: Option<bool>,
     action: Action,
     emit: &Rc<dyn Fn(Action)>,
-) -> impl IntoElement {
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
     let emit = emit.clone();
-    gpui_view::action_button(
+    let button = gpui_view::action_button(
         label.into(),
         label.into(),
         label.into(),
         pressed,
         Rc::new(move || emit(action.clone())),
-    )
+    );
+    if let Some(active) = pressed {
+        panels::choice(button, active, palette)
+    } else {
+        shell::text_action(button, palette).when(label == "Stop interaction", |button| {
+            button.text_color(rgb(palette.danger_ink))
+        })
+    }
 }
 
-fn panel(view: &View, requested: bool, emit: Rc<dyn Fn(Action)>) -> Option<gpui::Stateful<Div>> {
+fn panel(
+    view: &View,
+    requested: bool,
+    palette: presentation::ShellPalette,
+    emit: Rc<dyn Fn(Action)>,
+) -> Option<gpui::Stateful<Div>> {
     if !view.visible() {
         return None;
     }
@@ -392,7 +439,7 @@ fn panel(view: &View, requested: bool, emit: Rc<dyn Fn(Action)>) -> Option<gpui:
                 Command::Reveal(generation.clone()),
             )
         };
-        controls = controls.child(button(label, Some(revealed), send(command), &emit));
+        controls = controls.child(button(label, Some(revealed), send(command), &emit, palette));
     }
     if let Read::Ready(Status::Paused { generation, .. }) = &view.status
         && view.busy.is_none()
@@ -402,6 +449,7 @@ fn panel(view: &View, requested: bool, emit: Rc<dyn Fn(Action)>) -> Option<gpui:
             None,
             send(Command::Resume(generation.clone())),
             &emit,
+            palette,
         ));
     }
     if let Read::Ready(
@@ -416,6 +464,7 @@ fn panel(view: &View, requested: bool, emit: Rc<dyn Fn(Action)>) -> Option<gpui:
             None,
             send(Command::Stop(generation.clone())),
             &emit,
+            palette,
         ));
     }
     if view.can_request() {
@@ -425,12 +474,14 @@ fn panel(view: &View, requested: bool, emit: Rc<dyn Fn(Action)>) -> Option<gpui:
                 None,
                 Action::OpenChrome(view.owner.clone()),
                 &emit,
+                palette,
             ))
             .child(button(
                 "Request macOS control",
                 None,
                 send(Command::Request(Request::Macos)),
                 &emit,
+                palette,
             ));
     }
     if matches!(view.status, Read::Failed(_)) {
@@ -439,8 +490,33 @@ fn panel(view: &View, requested: bool, emit: Rc<dyn Fn(Action)>) -> Option<gpui:
             None,
             send(Command::Refresh),
             &emit,
+            palette,
         ));
     }
+    let (ink, dot) = match (&view.status, view.busy) {
+        (_, Some(_)) | (Read::Loading, _) => (palette.current_ink, palette.accent_graphic),
+        (
+            Read::Failed(_)
+            | Read::Ready(Status::Stopped {
+                cleanup: Cleanup::Failed,
+                ..
+            }),
+            _,
+        ) => (palette.danger_ink, palette.danger_graphic),
+        (
+            Read::Ready(
+                Status::Pending { .. }
+                | Status::Paused { .. }
+                | Status::Stopped {
+                    cleanup: Cleanup::Pending,
+                    ..
+                },
+            ),
+            _,
+        ) => (palette.warning_ink, palette.warning_graphic),
+        (Read::Ready(Status::Active { .. }), _) => (palette.success_ink, palette.success_graphic),
+        _ => (palette.secondary_ink, palette.tertiary_ink),
+    };
     Some(
         div()
             .id("interaction-control")
@@ -448,13 +524,13 @@ fn panel(view: &View, requested: bool, emit: Rc<dyn Fn(Action)>) -> Option<gpui:
             .aria_label("Interaction control")
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
+            .gap_2()
+            .child(panels::caps("Interaction control", palette))
             .child(
                 div()
                     .id("interaction-status")
                     .role(Role::Status)
-                    .child(status_label(view)),
+                    .child(shell::state_mark(status_label(view), ink, dot)),
             )
             .child(controls)
             .when_some(view.notice, |panel, notice| {
@@ -462,6 +538,7 @@ fn panel(view: &View, requested: bool, emit: Rc<dyn Fn(Action)>) -> Option<gpui:
                     div()
                         .id("interaction-notice")
                         .role(Role::Alert)
+                        .text_color(rgb(palette.secondary_ink))
                         .child(notice),
                 )
             }),
@@ -569,6 +646,7 @@ mod tests {
                     panel(
                         &self.view,
                         false,
+                        presentation::shell_palette("dark", true),
                         Rc::new(move |action| {
                             let Action::Send(owner, command) = action else {
                                 panic!("expected controller action")
@@ -676,6 +754,7 @@ mod tests {
                     ChromeMode::Tab,
                     None,
                     false,
+                    presentation::shell_palette("dark", true),
                     Rc::new(move |action| match action {
                         Action::Mode(mode) => modes.borrow_mut().push(mode),
                         _ => panic!("expected a Chrome mode"),
@@ -693,6 +772,16 @@ mod tests {
                 modes: selected,
             }
         });
+        cx.run_until_parked();
+        let sheet = cx
+            .debug_bounds("chrome-interaction-proposal")
+            .expect("Chrome approval sheet");
+        let approve = cx
+            .debug_bounds("Request approval")
+            .expect("approval action");
+        assert!(sheet.size.width <= px(620.));
+        assert!(sheet.top() < approve.top() && approve.bottom() <= sheet.bottom());
+        assert!(approve.size.height >= px(32.));
         for _ in 0..3 {
             cx.update(|window, cx| window.focus_next(cx));
             cx.simulate_keystrokes("enter");

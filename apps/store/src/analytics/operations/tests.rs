@@ -58,17 +58,20 @@ fn transcript_metrics_have_bounded_percentiles_and_fixed_labels() {
     let root = Root::new();
     let start = 10 * DAY_MS;
     let mut db = root.open("1.0.0", "test", start);
-    for metric in [
-        Metric::TranscriptCacheHit,
-        Metric::TranscriptProjectionMicros,
-        Metric::TranscriptRowsDecoded,
-        Metric::TranscriptSnapshotReadMicros,
-        Metric::TranscriptSnapshotBytes,
-        Metric::TranscriptSessionBytes,
-        Metric::TranscriptResidentBytes,
-        Metric::TranscriptDirtyKeys,
-        Metric::TranscriptProjectionLagMicros,
+    for (metric, unit) in [
+        (Metric::CoreReactorHeartbeatAgeMicros, "microseconds"),
+        (Metric::ReadReactorHeartbeatAgeMicros, "microseconds"),
+        (Metric::TranscriptCacheHit, "count"),
+        (Metric::TranscriptProjectionMicros, "microseconds"),
+        (Metric::TranscriptRowsDecoded, "count"),
+        (Metric::TranscriptSnapshotReadMicros, "microseconds"),
+        (Metric::TranscriptSnapshotBytes, "bytes"),
+        (Metric::TranscriptSessionBytes, "bytes"),
+        (Metric::TranscriptResidentBytes, "bytes"),
+        (Metric::TranscriptDirtyKeys, "count"),
+        (Metric::TranscriptProjectionLagMicros, "microseconds"),
     ] {
+        assert_eq!(metric.unit(), unit);
         assert_eq!(Metric::parse(metric.as_str()).unwrap(), metric);
         append(
             &mut db,
@@ -79,9 +82,187 @@ fn transcript_metrics_have_bounded_percentiles_and_fixed_labels() {
     for row in &report.rows {
         assert_eq!(row.cohort, None);
         assert_eq!(row.samples, 100);
+        assert!((row.p50.unwrap() - 50.5).abs() < 1e-10);
+        assert!((row.p95.unwrap() - 95.05).abs() < 1e-10);
         assert!((row.p99.unwrap() - 99.01).abs() < 1e-10);
     }
-    assert_eq!(report.rows.len(), 9);
+    assert_eq!(report.rows.len(), 11);
+}
+
+#[test]
+fn transcript_snapshot_metrics_separate_phase_and_transport_cohorts() {
+    let root = Root::new();
+    let start = 10 * DAY_MS;
+    let mut db = root.open("1.0.0", "test", start);
+    for metric in [
+        Metric::TranscriptSnapshotReadMicros,
+        Metric::TranscriptSnapshotSerializeMicros,
+        Metric::TranscriptSnapshotBytes,
+    ] {
+        append(
+            &mut db,
+            (1..=4).map(|workload| {
+                sample(
+                    metric,
+                    start + u64::from(workload),
+                    u64::from(workload),
+                    Outcome::Ok,
+                    workload,
+                )
+            }),
+        );
+    }
+    let report = db.report(start + 4, 0).unwrap();
+    for metric in [
+        Metric::TranscriptSnapshotReadMicros,
+        Metric::TranscriptSnapshotSerializeMicros,
+        Metric::TranscriptSnapshotBytes,
+    ] {
+        let rows = report
+            .rows
+            .iter()
+            .filter(|row| row.metric == metric)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 4);
+        for (row, cohort) in rows.iter().zip([
+            "local_newest",
+            "remote_newest",
+            "local_older",
+            "remote_older",
+        ]) {
+            assert_eq!(row.cohort, Some(cohort));
+            assert_eq!(row.samples, 1);
+            assert_eq!((row.p50, row.p95, row.p99), (None, None, None));
+        }
+    }
+    assert_eq!(TranscriptSnapshotCohort::new(false, false) as u16, 1);
+    assert_eq!(TranscriptSnapshotCohort::new(true, false) as u16, 2);
+    assert_eq!(TranscriptSnapshotCohort::new(false, true) as u16, 3);
+    assert_eq!(TranscriptSnapshotCohort::new(true, true) as u16, 4);
+    assert_eq!(
+        Metric::TranscriptSnapshotSerializeMicros.unit(),
+        "microseconds"
+    );
+}
+
+#[test]
+fn transcript_export_metrics_separate_transport_cohorts() {
+    let root = Root::new();
+    let start = 10 * DAY_MS;
+    let mut db = root.open("1.0.0", "test", start);
+    for metric in [
+        Metric::TranscriptExportWorkMicros,
+        Metric::TranscriptExportSerializeMicros,
+        Metric::TranscriptExportBytes,
+    ] {
+        append(
+            &mut db,
+            [
+                sample(metric, start + 1, 10, Outcome::Ok, 1),
+                sample(metric, start + 2, 20, Outcome::Ok, 2),
+            ],
+        );
+    }
+    let report = db.report(start + 2, 0).unwrap();
+    for metric in [
+        Metric::TranscriptExportWorkMicros,
+        Metric::TranscriptExportSerializeMicros,
+        Metric::TranscriptExportBytes,
+    ] {
+        let rows = report
+            .rows
+            .iter()
+            .filter(|row| row.metric == metric)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter().map(|row| row.cohort).collect::<Vec<_>>(),
+            [Some("local"), Some("remote")]
+        );
+        assert_eq!((rows[0].mean, rows[1].mean), (10.0, 20.0));
+    }
+}
+
+#[test]
+fn transcript_prepare_and_committed_retirement_metrics_keep_distinct_units_and_samples() {
+    let root = Root::new();
+    let start = 10 * DAY_MS;
+    let mut db = root.open("1.0.0", "test", start);
+    for (metric, unit, values) in [
+        (Metric::TranscriptPrepareMicros, "microseconds", [3, 9]),
+        (Metric::TranscriptRetiredRows, "count", [1, 3]),
+        (Metric::TranscriptRetiredDisplayBytes, "bytes", [120, 500]),
+    ] {
+        assert_eq!(metric.unit(), unit);
+        assert_eq!(Metric::parse(metric.as_str()).unwrap(), metric);
+        append(
+            &mut db,
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| sample(metric, start + i as u64, value, Outcome::Ok, 0)),
+        );
+    }
+    let report = db.report(start + 1, 0).unwrap();
+    for (metric, mean) in [
+        (Metric::TranscriptPrepareMicros, 6.0),
+        (Metric::TranscriptRetiredRows, 2.0),
+        (Metric::TranscriptRetiredDisplayBytes, 310.0),
+    ] {
+        let row = report.rows.iter().find(|row| row.metric == metric).unwrap();
+        assert_eq!((row.samples, row.failures, row.mean), (2, 0, mean));
+        assert_eq!((row.p50, row.p95, row.p99), (None, None, None));
+    }
+}
+
+#[test]
+fn transcript_segment_no_payload_is_distinct_from_conditional_head_match() {
+    let root = Root::new();
+    let start = 10 * DAY_MS;
+    let mut db = root.open("1.0.0", "test", start);
+    append(
+        &mut db,
+        [
+            sample(
+                Metric::TranscriptConditionalMatch,
+                start + 1,
+                0,
+                Outcome::Ok,
+                0,
+            ),
+            sample(
+                Metric::TranscriptSegmentNoPayload,
+                start + 2,
+                1,
+                Outcome::Ok,
+                0,
+            ),
+            sample(
+                Metric::TranscriptSegmentNoPayload,
+                start + 3,
+                0,
+                Outcome::Ok,
+                0,
+            ),
+        ],
+    );
+    let report = db.report(start + 3, 0).unwrap();
+    let head = report
+        .rows
+        .iter()
+        .find(|row| row.metric == Metric::TranscriptConditionalMatch)
+        .unwrap();
+    let segment = report
+        .rows
+        .iter()
+        .find(|row| row.metric == Metric::TranscriptSegmentNoPayload)
+        .unwrap();
+    assert_eq!((head.samples, head.mean), (1, 0.0));
+    assert_eq!((segment.samples, segment.mean), (2, 0.5));
+    assert_eq!(Metric::TranscriptSegmentNoPayload.unit(), "count");
+    assert_eq!(
+        Metric::parse("transcript_segment_no_payload").unwrap(),
+        Metric::TranscriptSegmentNoPayload
+    );
 }
 
 #[test]

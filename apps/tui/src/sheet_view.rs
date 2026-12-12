@@ -131,7 +131,7 @@ fn state_ink(state: &str) -> Color {
 
 fn tone_ink(tone: Tone) -> Color {
     match tone {
-        Tone::Structure => INFO,
+        Tone::Structure | Tone::Running => INFO,
         Tone::Pending => ERROR,
         Tone::Settled => SUCCESS,
     }
@@ -184,6 +184,7 @@ struct Body {
     rows: Vec<Row>,
     photo: Option<Photo>,
     footer: Option<Footer>,
+    working: bool,
     gate: bool,
     stacked: bool,
 }
@@ -345,6 +346,7 @@ fn body(
         rows,
         photo: None,
         footer: None,
+        working: false,
         gate: false,
         stacked: false,
     };
@@ -515,6 +517,7 @@ fn body(
             };
             Body {
                 title_ink: INFO,
+                working: unit.outcome == Outcome::Running,
                 footer,
                 ..plain(
                     format!(
@@ -539,6 +542,7 @@ fn body(
                 }
             }
             Body {
+                working: child.state == "running",
                 footer: footer(format!("agent {}", child.agent), SUBDUED, None),
                 ..plain(
                     format!(
@@ -717,6 +721,7 @@ fn body(
                 rows,
                 photo: None,
                 footer: footer(text, SUBDUED, None),
+                working: false,
                 gate: true,
                 stacked: false,
             }
@@ -807,6 +812,7 @@ fn minimap(board: &Board, unit: usize, focus: Option<&Key>, pinned: bool, width:
                 ("following".into(), SUCCESS)
             }),
         ),
+        working: false,
         gate: false,
         stacked: false,
     }
@@ -922,6 +928,8 @@ fn draw_body(
     } = look;
     let bar = if body.gate {
         Some(pulse.ink())
+    } else if body.working {
+        Some(INFO)
     } else {
         body.right
             .as_ref()
@@ -966,9 +974,10 @@ fn draw_body(
     }
     let top = y + isize::from(body.stacked);
     let height = (body.height() - usize::from(body.stacked)) as isize;
+    let fill = if focused { chrome::RAISED } else { PANEL };
     for offset in 0..height {
         row(canvas, top + offset, &|canvas, at| {
-            canvas.band(x, at, width, PANEL);
+            canvas.band(x, at, width, fill);
             canvas.text(x, at, end, &" ".repeat(width), TEXT, false);
         });
     }
@@ -981,9 +990,14 @@ fn draw_body(
         &title,
         width.saturating_sub(6 + right.map_or(0, |(text, _)| terminal::cell_width(text) + 3)),
     );
+    let highlight = (body.working && pulse.motion).then(|| {
+        let step = pulse.step as isize % (height - 1);
+        top + step + isize::from(step > 0)
+    });
     let accent = |canvas: &mut Canvas, at: usize| {
         if let Some(ink) = bar {
-            canvas.text(x, at, end, "▌", ink, false);
+            let lit = highlight == Some(at as isize);
+            canvas.text(x, at, end, "▌", if lit { TEXT } else { ink }, lit);
         }
     };
     row(canvas, top, &|canvas, at| {
@@ -1058,7 +1072,7 @@ fn draw_body(
     }
     if let Some(photo) = &body.photo {
         let first = top + 1 + body.rows.len() as isize;
-        let background = crate::message::rgb_of(PANEL);
+        let background = crate::message::rgb_of(fill);
         for slice in Slice::rows(
             photo.picture.clone(),
             &photo.label,
@@ -1131,6 +1145,7 @@ pub(crate) mod painted {
         pub wires: Vec<Cell>,
         pub paths: Vec<Vec<Cell>>,
         pub ends: Vec<Cell>,
+        pub marching: Vec<crate::sheet::Key>,
     }
 
     thread_local! {
@@ -1255,7 +1270,13 @@ type Cell = (usize, isize);
 fn mark(cells: &mut Wires, cell: Cell, mask: u8, tone: Tone) {
     let entry = cells.entry(cell).or_insert((0, tone));
     entry.0 |= mask;
-    if tone == Tone::Pending || entry.1 == Tone::Settled {
+    let rank = |tone: Tone| match tone {
+        Tone::Settled => 0,
+        Tone::Structure => 1,
+        Tone::Running => 2,
+        Tone::Pending => 3,
+    };
+    if rank(tone) > rank(entry.1) {
         entry.1 = tone;
     }
 }
@@ -1270,7 +1291,7 @@ impl Routes {
     fn path(&mut self, path: &[(Cell, u8)], tone: Tone) {
         for (index, (cell, mask)) in path.iter().enumerate() {
             mark(&mut self.cells, *cell, *mask, tone);
-            if tone == Tone::Pending {
+            if matches!(tone, Tone::Pending | Tone::Running) {
                 self.lit.entry(*cell).or_insert(index);
             }
         }
@@ -1280,7 +1301,7 @@ impl Routes {
         &self,
         canvas: &mut Canvas,
         clip: &std::ops::Range<usize>,
-        (phase, pulse): (usize, Pulse),
+        (pulse, motion): (Pulse, Pulse),
     ) {
         for ((col, row), (mask, tone)) in &self.cells {
             let Ok(at) = usize::try_from(*row) else {
@@ -1289,24 +1310,14 @@ impl Routes {
             if !clip.contains(&at) {
                 continue;
             }
+            let lit = self.lit.get(&(*col, *row)).copied().unwrap_or(0);
             let (glyph, ink, bold) = match (junction(*mask), tone) {
-                ("─", Tone::Pending) => (
-                    pulse.march(true, self.lit.get(&(*col, *row)).copied().unwrap_or(0)),
-                    pulse.ink(),
-                    true,
-                ),
-                ("│", Tone::Pending) => (
-                    pulse.march(false, self.lit.get(&(*col, *row)).copied().unwrap_or(0)),
-                    pulse.ink(),
-                    true,
-                ),
+                ("─", Tone::Pending) => (pulse.march(true, lit), pulse.ink(), true),
+                ("│", Tone::Pending) => (pulse.march(false, lit), pulse.ink(), true),
                 (glyph, Tone::Pending) => (glyph, pulse.ink(), true),
-                ("─", tone) if *tone != Tone::Settled && (col + phase) % 4 == 0 => {
-                    ("╌", tone_ink(*tone), false)
-                }
-                ("│", tone) if *tone != Tone::Settled && (at + phase) % 4 == 0 => {
-                    ("┆", tone_ink(*tone), false)
-                }
+                ("─", Tone::Running) if motion.motion => (motion.march(true, lit), INFO, true),
+                ("│", Tone::Running) if motion.motion => (motion.march(false, lit), INFO, true),
+                (glyph, Tone::Running) => (glyph, INFO, true),
                 (glyph, tone) => (glyph, tone_ink(*tone), false),
             };
             canvas.text(*col, at, col + 1, glyph, ink, bold);
@@ -1322,7 +1333,7 @@ fn wire_end(canvas: &mut Canvas, (col, row): Cell, glyph: &str, tone: Tone, puls
         col + 1,
         glyph,
         if pending { pulse.ink() } else { tone_ink(tone) },
-        pending,
+        matches!(tone, Tone::Pending | Tone::Running),
     );
 }
 
@@ -1335,7 +1346,7 @@ fn lane_wires(
     stacks: &[Stack],
     (x0, lane_width, y): (usize, usize, isize),
     clip: &std::ops::Range<usize>,
-    (phase, pulse): (usize, Pulse),
+    (pulse, motion): (Pulse, Pulse),
 ) {
     let lane_x = |lane: usize| x0 + lane * (lane_width + sheet::GUTTER);
     let locate = |key: &Key| {
@@ -1431,6 +1442,10 @@ fn lane_wires(
             path.push(((target + 1, to), LEFT | RIGHT));
         }
         routes.path(&path, wire.tone);
+        #[cfg(test)]
+        if wire.tone == Tone::Running && motion.motion {
+            painted::with(|record| record.marching.push(wire.to.clone()));
+        }
         ends.push(((lane_x(from_lane) + lane_width - 1, from), true, wire.tone));
         ends.push((
             (lane_x(to_lane), to),
@@ -1444,7 +1459,7 @@ fn lane_wires(
         record.wires.extend(routes.cells.keys().copied());
         record.ends.extend(ends.iter().map(|end| end.0));
     });
-    routes.paint(canvas, clip, (phase, pulse));
+    routes.paint(canvas, clip, (pulse, motion));
     for (curve, seed) in &curves {
         paint_curve(canvas, curve, *seed, &rects, clip, pulse);
     }
@@ -1559,7 +1574,7 @@ fn stack_wires(
     stack: &Stack,
     (x, y): (usize, isize),
     clip: &std::ops::Range<usize>,
-    (phase, pulse): (usize, Pulse),
+    (pulse, motion): (Pulse, Pulse),
 ) {
     let mut routes = Routes::default();
     let mut ends = Vec::new();
@@ -1579,10 +1594,14 @@ fn stack_wires(
         path.push(((lane, to), UP | RIGHT));
         path.extend((lane + 1..x + sheet::GUTTER).map(|column| ((column, to), LEFT | RIGHT)));
         routes.path(&path, wire.tone);
+        #[cfg(test)]
+        if wire.tone == Tone::Running && motion.motion {
+            painted::with(|record| record.marching.push(wire.to.clone()));
+        }
         ends.push((from, wire.tone));
         ends.push((to, wire.tone));
     }
-    routes.paint(canvas, clip, (phase, pulse));
+    routes.paint(canvas, clip, (pulse, motion));
     for (row, tone) in ends {
         if let Ok(row) = usize::try_from(row)
             && clip.contains(&row)
@@ -1677,17 +1696,12 @@ pub(crate) fn region(
         desk(&mut canvas, width, height);
     }
     if app.sheets.view == View::Timeline {
-        let unit = focus
-            .as_ref()
-            .and_then(|key| board.column_of(key))
-            .unwrap_or(board.units.len().saturating_sub(1));
         crate::river::draw(
             &mut canvas,
             &mut spots,
             crate::river::Draw {
                 app,
                 board: &board,
-                selected: unit,
                 size: (width, height),
                 pulse: Pulse::of(app),
                 older: board.older,
@@ -1697,19 +1711,26 @@ pub(crate) fn region(
     }
     let geometry = geometry(&board, focus.as_ref(), app.sheets.unit.as_deref(), width);
     let unit = geometry.unit;
-    let phase = if board
-        .units
-        .last()
-        .is_some_and(|last| matches!(last.outcome, Outcome::Running | Outcome::Waiting))
+    let motion = Pulse::of(app);
+    let phase = if motion.motion
+        && board
+            .units
+            .last()
+            .is_some_and(|last| matches!(last.outcome, Outcome::Running | Outcome::Waiting))
     {
         tick / 2
     } else {
         0
     };
     let pulse = if pending_on_screen(&board, unit) {
-        Pulse::of(app)
+        motion
     } else {
         Pulse::STILL
+    };
+    let shown = if app.sheets.composing {
+        None
+    } else {
+        focus.as_ref()
     };
     let top = if geometry.stack { 2 } else { 1 };
     let rows = height.saturating_sub(top);
@@ -1762,9 +1783,9 @@ pub(crate) fn region(
             &mut spots,
             (1 + sheet::GUTTER, y, area.saturating_sub(sheet::GUTTER)),
             &clip,
-            (focus.as_ref(), phase, pulse),
+            (shown, phase, motion),
         );
-        stack_wires(&mut canvas, &board, &stack, (1, y), &clip, (phase, pulse));
+        stack_wires(&mut canvas, &board, &stack, (1, y), &clip, (pulse, motion));
         return (canvas.frame(None).lines, spots);
     }
     let lane_width = (width.saturating_sub(4 + (sheet::LANES - 1) * sheet::GUTTER) / sheet::LANES)
@@ -1809,7 +1830,7 @@ pub(crate) fn region(
             &mut spots,
             (x0 + lane * (lane_width + sheet::GUTTER), y, lane_width),
             &clip,
-            (focus.as_ref(), phase, pulse),
+            (shown, phase, motion),
         );
     }
     lane_wires(
@@ -1818,27 +1839,7 @@ pub(crate) fn region(
         &stacks,
         (x0, lane_width, y),
         &clip,
-        (phase, pulse),
+        (pulse, motion),
     );
     (canvas.frame(None).lines, spots)
-}
-
-/// The position of the unit the Focus Sheet is reading: the anchored one, else the newest.
-pub(crate) fn reading(app: &App) -> Option<usize> {
-    let messages = app.transcript.messages.iter().collect::<Vec<_>>();
-    let spans = sheet::spans(&messages);
-    app.transcript
-        .anchor
-        .as_ref()
-        .and_then(|anchor| {
-            messages
-                .iter()
-                .position(|message| crate::wire::field(message, "id") == Some(&anchor.id))
-        })
-        .and_then(|index| {
-            spans
-                .iter()
-                .position(|span| (span.start..span.end).contains(&index))
-        })
-        .or_else(|| spans.len().checked_sub(1))
 }

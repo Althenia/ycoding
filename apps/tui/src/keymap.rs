@@ -222,6 +222,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("board_back", "escape"),
     ("board_follow", "f"),
     ("board_details", "d"),
+    ("board_compose", "i"),
     ("gate_allow_once", "y"),
     ("gate_allow_session", "a"),
     ("gate_deny", "n"),

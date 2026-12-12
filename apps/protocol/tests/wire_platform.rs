@@ -62,6 +62,8 @@ fn monitoring_optional_evidence_and_task_counts_round_trip() {
     assert!(older.data.tasks.is_none());
     assert!(older.data.historical.rows[0].last_observed_at_ms.is_none());
     assert!(older.data.historical.rows[0].cohort.is_none());
+    assert!(older.data.historical.rows[0].p99.is_none());
+    result.data.historical.rows[0].p99 = Some(99.01);
     result.data.historical.rows[0].last_observed_at_ms = Some(71);
     result.data.historical.rows[0].cohort = Some(text("warm"));
     result.data.tasks = Some(v5::MonitoringTasks {

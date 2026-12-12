@@ -165,8 +165,7 @@ pub(crate) fn repo(app: &App) -> String {
 
 const GAP: &str = "   ";
 
-/// The brand mark: `◆ ycoding` in a terracotta to amber blend (terracotta to cobalt in daylight).
-pub(crate) fn brand(app: &App, surface: Color, word: bool) -> Vec<Seg> {
+fn brand(app: &App, word: bool) -> Vec<Seg> {
     let from = crate::ink::token(app, ERROR);
     let to = crate::ink::token(
         app,
@@ -176,27 +175,26 @@ pub(crate) fn brand(app: &App, surface: Color, word: bool) -> Vec<Seg> {
             WARNING
         },
     );
-    let mut segs = vec![seg("◆", style(from, surface, true), None)];
+    let mut segs = vec![seg("Y", style(SUCCESS, CHROME, true), None)];
     if word {
-        let text = " ycoding";
+        let text = "Coding";
         let inks = crate::ink::gradient(from, to, text.chars().count());
         segs.extend(
             text.chars()
                 .zip(inks)
-                .map(|(glyph, ink)| seg(glyph.to_string(), style(ink, surface, true), None)),
+                .map(|(glyph, ink)| seg(glyph.to_string(), style(ink, CHROME, true), None)),
         );
     }
     segs
 }
 
-/// The two header rows of every screen. Row 0: the brand mark, the Session title (or the page
-/// name on a management page) and the workspace switcher, the view tabs of a Session as plain
-/// text with the active one bold cobalt, and the status group (activity dot and label, reported
-/// cost, execution mode), each group 3 columns apart. Row 1 is the desk with a thin cobalt `▔`
-/// under the active tab. Whatever does not fit is dropped or shortened, never wrapped.
+pub(crate) fn bar_rows(height: usize) -> usize {
+    2 + usize::from(height >= 32)
+}
+
 pub(crate) fn top_bar(
     app: &App,
-    width: usize,
+    (width, height): (usize, usize),
     tick: usize,
     page: Option<&str>,
 ) -> (Vec<Line>, Vec<Hotspot>) {
@@ -257,7 +255,7 @@ pub(crate) fn top_bar(
                  show_status_label: bool,
                  status_room: usize| {
         let mut left = vec![seg(" ", bar(TEXT, false), None)];
-        left.extend(brand(app, CHROME, show_word));
+        left.extend(brand(app, show_word));
         if show_title && let Some(title) = &title {
             left.push(seg(GAP, bar(TEXT, false), None));
             left.push(seg(
@@ -381,31 +379,34 @@ pub(crate) fn top_bar(
     ));
     spans.extend(right);
     let mut spots = Vec::new();
-    let cells = lay(spans, 0, 0, &mut spots);
-    let mut rule = vec![(style(TEXT, BACKGROUND, false), String::new())];
+    let pad = bar_rows(height) - 2;
+    let cells = lay(spans, 0, pad, &mut spots);
+    let mut rule = Vec::new();
     if let Some(cols) = active.filter(|cols| start + cols.end <= width) {
-        rule = vec![
-            (
-                style(TEXT, BACKGROUND, false),
-                " ".repeat(start + cols.start),
-            ),
-            (style(INFO, BACKGROUND, false), "▔".repeat(cols.len())),
-        ];
+        rule.push((
+            style(TEXT, BACKGROUND, false),
+            " ".repeat(start + cols.start),
+        ));
+        rule.push((style(INFO, BACKGROUND, false), "▔".repeat(cols.len())));
     }
-    (
-        vec![
-            chrome::line(cells, width, CHROME),
-            chrome::line(rule, width, BACKGROUND),
-        ],
-        spots,
-    )
+    let mut lines = Vec::with_capacity(bar_rows(height));
+    if pad > 0 {
+        lines.push(chrome::line(Vec::new(), width, CHROME));
+    }
+    let mut header = chrome::line(cells, width, CHROME);
+    if width >= 2 {
+        header.mark = Some(crate::image_view::brand_mark());
+    }
+    lines.push(header);
+    lines.push(chrome::line(rule, width, BACKGROUND));
+    (lines, spots)
 }
 
 /// The page behind a management sheet: the top bar naming the page without view tabs, the
 /// desk, and the status footer.
 pub(crate) fn page(app: &App, (width, height): (usize, usize), name: &str, tick: usize) -> Frame {
-    let (mut lines, _) = top_bar(app, width, tick, Some(name));
-    let (footer, _) = footer(app, width, None);
+    let (mut lines, _) = top_bar(app, (width, height), tick, Some(name));
+    let (footer, _) = footer(app, (width, height), None);
     lines.truncate(height.saturating_sub(footer.len()));
     lines.resize_with(height.saturating_sub(footer.len()), || chrome::empty(width));
     lines.extend(footer);
@@ -466,7 +467,7 @@ fn page_rows(size: (usize, usize), skip: usize) -> (usize, usize, usize) {
     if size.0 < 60 || size.1 < 20 {
         (1, 0, skip.min(1))
     } else {
-        (2, 2, skip)
+        (bar_rows(size.1), bar_rows(size.1), skip)
     }
 }
 
@@ -627,6 +628,13 @@ fn status_keys(app: &App) -> Vec<Vec<Seg>> {
             seg(" commands", ink(LABEL, false), intent),
         ]);
     }
+    if let Some(label) = app.updates.label() {
+        items.push(vec![seg(
+            label,
+            ink(SUCCESS, true),
+            Some(Intent::Run(Command::Update)),
+        )]);
+    }
     items
 }
 
@@ -637,7 +645,7 @@ fn status_keys(app: &App) -> Vec<Vec<Seg>> {
 /// message menu shows its notice instead of the left items; `back` leads the left items.
 pub(crate) fn footer(
     app: &App,
-    width: usize,
+    (width, height): (usize, usize),
     back: Option<(String, Option<Intent>)>,
 ) -> (Vec<Line>, Vec<Hotspot>) {
     let ink = |fg: Color| style(fg, CHROME, false);
@@ -681,6 +689,11 @@ pub(crate) fn footer(
                     left.pop();
                 }
             }
+        } else if !menu
+            && !left.is_empty()
+            && matches!(right.as_slice(), [item] if matches!(item[0].intent, Some(Intent::Run(Command::Update))))
+        {
+            left.pop();
         } else if !right.is_empty() {
             right.remove(0);
         } else if left.pop().is_none() {
@@ -705,10 +718,9 @@ pub(crate) fn footer(
     segs.extend(right);
     let mut spots = Vec::new();
     let cells = lay(segs, 0, 1, &mut spots);
-    (
-        vec![chrome::empty(width), chrome::line(cells, width, CHROME)],
-        spots,
-    )
+    let mut lines = vec![chrome::empty(width), chrome::line(cells, width, CHROME)];
+    lines.resize_with(bar_rows(height), || chrome::line(Vec::new(), width, CHROME));
+    (lines, spots)
 }
 
 /// The send affordance on the composer's last text row: dim `enter send` (or `steer` while the
@@ -850,10 +862,10 @@ pub(crate) fn composer(
     let right = if send {
         send_label(app)
     } else {
-        key_label(app, "view_focus")
+        key_label(app, "board_compose")
             .map(|key| {
                 vec![seg(
-                    format!("{key} writes in Focus"),
+                    format!("{key} to write"),
                     style(LABEL, RAISED, false),
                     None,
                 )]

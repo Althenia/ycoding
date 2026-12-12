@@ -579,6 +579,75 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
 }
 
 #[compio::test]
+async fn responses_computer_status_preserves_background_tool_contract() {
+    use ycoding_core::{
+        platform::computer::{macos, service},
+        tools::{builtin::computer::Computer, registry::Options},
+    };
+
+    const STATUS: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_status\",\"call_id\":\"call_status\",\"type\":\"function_call\",\"name\":\"computer\",\"arguments\":\"{\\\"action\\\":\\\"status\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_status\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let fixture = tool_fixture::ToolFixture::new();
+    let native = macos::NativeClient::new(
+        "darwin",
+        Default::default(),
+        Arc::new(macos::LaunchServices),
+        std::time::Duration::from_secs(1),
+    );
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "computer".into(),
+                Arc::new(Computer {
+                    service: Arc::new(
+                        service::Coordinator::new(Arc::new(native), "darwin").service(),
+                    ),
+                    paths: fixture.paths(),
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    let store = support::store();
+    initial_context(&store);
+    admit(&Service::new(store.client())).await;
+    let (endpoint, requests, server) = server(vec![STATUS, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "computer status");
+    let wire: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
+    let result = wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    assert!(result["output"].as_str().unwrap().contains("desktop"));
+    let description = wire["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "computer")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("No window raising"));
+    assert!(!description.contains("synthetic activation"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    fixture.cleanup();
+}
+
+#[compio::test]
 async fn responses_question_answer_extends_prefix_without_answer_source() {
     use ycoding_core::{
         session::autonomy::{DecisionChange, DecisionMode, Service as Autonomy},

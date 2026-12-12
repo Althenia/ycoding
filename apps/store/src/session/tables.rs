@@ -402,3 +402,43 @@ table!(InstructionStateTable, InstructionState, "instruction_state", {
 }, r, key(&r.session_id), &[], index, { let _ = (index, r); Err(Error::UnregisteredIndex) }, Ok::<_, Error>(()), tx, {
     require::<SessionTable>(tx, &key(&r.session_id))?;
 });
+
+table!(TranscriptRowTable, TranscriptRow, "session_transcript_row", {
+    session_id: LosslessString, kind: i64, seq: i64, id: LosslessString,
+    revision: LosslessString, bytes: i64, legacy_floor: i64, completed: i64, measured: Option<Document<model::Ref>>
+}, r, transcript_row_key(&r.session_id, r.kind, r.seq), &[
+    IndexDefinition::unique("session_transcript_legacy_floor_idx"),
+], index, match index.name {
+    "session_transcript_legacy_floor_idx" => Ok((r.legacy_floor != 0).then(|| tuple_key(&[KeyPart::String(&r.session_id), KeyPart::I64(r.seq)]))),
+    _ => Err(Error::UnregisteredIndex),
+}, Ok::<_, Error>(()), tx, { let _ = tx; });
+
+table!(TranscriptBodyTable, TranscriptBody, "session_transcript_body", {
+    session_id: LosslessString, kind: i64, seq: i64, data: Option<JsonValue>
+}, r, transcript_row_key(&r.session_id, r.kind, r.seq), &[], index, { let _ = (index, r); Err(Error::UnregisteredIndex) }, Ok::<_, Error>(()), tx, { let _ = tx; });
+
+table!(TranscriptCheckpointTable, TranscriptCheckpoint, "session_transcript_checkpoint", {
+    session_id: LosslessString, seq: i64, manifest_digest: LosslessString, context_revision: i64,
+    activated: i64, job_id: LosslessString, boundary_id: LosslessString,
+    boundary_revision: Option<LosslessString>, boundary_source: Option<LosslessString>, id: LosslessString, revision: LosslessString
+}, r, key(&r.session_id), &[], index, { let _ = (index, r); Err(Error::UnregisteredIndex) }, Ok::<_, Error>(()), tx, { let _ = tx; });
+
+table!(TranscriptEpochTable, TranscriptEpoch, "session_transcript_epoch", {
+    session_id: LosslessString, start: i64
+}, r, key(&r.session_id), &[], index, { let _ = (index, r); Err(Error::UnregisteredIndex) }, Ok::<_, Error>(()), tx, { let _ = tx; });
+
+pub fn transcript_row_key(session: &LosslessString, kind: i64, seq: i64) -> Vec<u8> {
+    tuple_key(&[
+        KeyPart::String(session),
+        KeyPart::I64(kind),
+        KeyPart::I64(seq),
+    ])
+}
+
+table!(TranscriptRebuildTable, TranscriptRebuild, "session_transcript_rebuild", {
+    message_after: Option<LosslessString>, session_after: Option<LosslessString>, messages_done: i64
+}, r, { let _ = r; Vec::new() }, &[], index, { let _ = (index, r); Err(Error::UnregisteredIndex) }, Ok::<_, Error>(()), tx, { let _ = tx; });
+
+table!(TranscriptRetirementTable, TranscriptRetirement, "session_transcript_retirement", {
+    session_id: LosslessString, through: i64
+}, r, key(&r.session_id), &[], index, { let _ = (index, r); Err(Error::UnregisteredIndex) }, Ok::<_, Error>(()), tx, { let _ = tx; });

@@ -26,19 +26,17 @@ const SUGGESTIONS: [(&str, &str, &str); 4] = [
     ("±", "Review my diff", "findings, fixes"),
     ("⌕", "Find a regression", "bisect with tests"),
 ];
-/// The landing wordmark: "YCODING" drawn ten pixels high with two-pixel strokes, two pixel rows
-/// to a half-block cell.
 const WORDMARK: [&str; 10] = [
-    "##..##  ######  ######  #####.  ##  ##..##  ######",
-    "##..##  ######  ######  ######  ##  ###.##  ######",
-    "##..##  ##....  ##..##  ##..##  ##  ######  ##....",
-    ".####.  ##....  ##..##  ##..##  ##  ######  ##....",
-    "..##..  ##....  ##..##  ##..##  ##  ##.###  ##.###",
-    "..##..  ##....  ##..##  ##..##  ##  ##.###  ##.###",
+    "##..##  .#####  ......  ....##  ##  ......  ......",
+    "##..##  ##....  ......  ....##  ..  ......  ......",
+    ".####.  ##....  .####.  .#####  ##  #####.  .#####",
     "..##..  ##....  ##..##  ##..##  ##  ##..##  ##..##",
     "..##..  ##....  ##..##  ##..##  ##  ##..##  ##..##",
-    "..##..  ######  ######  ######  ##  ##..##  ######",
-    "..##..  ######  ######  #####.  ##  ##..##  ######",
+    "..##..  ##....  ##..##  ##..##  ##  ##..##  ##..##",
+    "..##..  ##....  ##..##  ##..##  ##  ##..##  .#####",
+    "..##..  .#####  .####.  .#####  ##  ##..##  ....##",
+    "......  ......  ......  ......  ..  ......  ....##",
+    "......  ......  ......  ......  ..  ......  #####.",
 ];
 const WORDMARK_ROWS: usize = 5;
 
@@ -252,7 +250,8 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
     } else {
         centred
     };
-    let avail = height.saturating_sub(2 + 2);
+    let bars = atelier::bar_rows(height);
+    let avail = height.saturating_sub(2 * bars);
     let tray = if height >= 20
         && app.slash.is_none()
         && matches!(app.modal, Modal::None)
@@ -300,7 +299,7 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
         .then(|| crate::intro::zone(app, (width, height), avail.saturating_sub(rows)))
         .flatten();
     let lift = zone.unwrap_or(0);
-    let top = 2 + avail.saturating_sub(rows + lift) / 2 + lift;
+    let top = bars + avail.saturating_sub(rows + lift) / 2 + lift;
     let mut at = top;
     let mark = show[3].then_some(at);
     at += usize::from(show[3]) * (WORDMARK_ROWS + 1);
@@ -426,8 +425,9 @@ pub(crate) fn frame(
 ) -> (Frame, Vec<Hotspot>) {
     let (width, height) = size;
     let geometry = geometry(app, size);
-    let (bar, mut spots) = atelier::top_bar(app, width, 0, None);
-    let hero = (height - 3).max(1);
+    let (bar, mut spots) = atelier::top_bar(app, size, 0, None);
+    let bars = atelier::bar_rows(height);
+    let hero = (height - bars - 1).max(1);
     let mut canvas = Canvas::filled((width, hero), BACKGROUND);
     crate::sheet_view::desk(&mut canvas, width, hero);
     let moving = crate::intro::moving(app, size);
@@ -661,15 +661,16 @@ pub(crate) fn frame(
         cols: spot.cols.start + geometry.left..spot.cols.end + geometry.left,
         intent: spot.intent,
     }));
-    lines.resize_with(height - 2, || Line::new("", Ink::Normal));
-    let (mut footer, footer_spots) = atelier::footer(app, width, None);
+    lines[1..bars].clone_from_slice(&bar[1..bars]);
+    lines.resize_with(height - bars, || Line::new("", Ink::Normal));
+    let (mut footer, footer_spots) = atelier::footer(app, size, None);
     if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
         view::fill_frontend_app_bottom(app, &mut footer[..1], width);
     }
     spots.extend(
         footer_spots
             .into_iter()
-            .map(|spot| spot.shifted(height - 2)),
+            .map(|spot| spot.shifted(height - bars)),
     );
     lines.extend(footer);
     lines.truncate(height);
@@ -678,13 +679,19 @@ pub(crate) fn frame(
             &mut lines,
             app,
             width,
-            width,
+            left..left + inner,
             geometry.sheet_top,
             entries,
             selected,
         );
     }
-    view::overlay_completion(&mut lines, app, width, width, geometry.sheet_top);
+    view::overlay_completion(
+        &mut lines,
+        app,
+        width,
+        left..left + inner,
+        geometry.sheet_top,
+    );
     let cursor = (
         (geometry.text_left() + geometry.caret.0).min(width - 1) as u16,
         (geometry.sheet_top + 2 + geometry.caret.1).min(height - 1) as u16,

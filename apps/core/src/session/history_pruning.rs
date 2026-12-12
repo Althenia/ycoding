@@ -27,6 +27,7 @@ use ycoding_store::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checkpoint {
     pub through: i64,
+    pub(super) boundary_id: LosslessString,
     pub manifest_digest: LosslessString,
     pub text: LosslessString,
     pub activated: i64,
@@ -66,6 +67,7 @@ pub fn checkpoint(snapshot: &Snapshot, id: &session::Id) -> Result<Option<Checkp
     };
     Ok(Some(Checkpoint {
         through: summary.sequence,
+        boundary_id: summary.boundary_id,
         manifest_digest: summary.digest,
         text: summary.text,
         activated: summary.activated,
@@ -121,6 +123,7 @@ pub(crate) fn checkpoint_in(
     })?;
     Ok(ended.map(|(job, ended)| Checkpoint {
         through: summary.sequence,
+        boundary_id: summary.boundary_id,
         manifest_digest: summary.digest,
         text: summary.text,
         activated: summary.activated,

@@ -1,26 +1,35 @@
 .transcript-navigation { position:relative; min-inline-size:0; }
 .transcript-navigation--empty { display:none; }
-.transcript-navigation .transcript { position:relative; }
+.transcript-navigation .transcript { position:relative; animation:yc-motion-fade var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards; }
 .transcript-navigation__item { position:absolute; inset-inline:0; display:grid; min-inline-size:0; list-style:none; }
 .transcript-navigation__item { padding-block-start:var(--yc-space-6); }
 .transcript-navigation__item[data-index="0"] { padding-block-start:0; }
 .transcript-navigation__beginning,.transcript-navigation__history-error { margin:0; padding:var(--yc-space-3); text-align:center; color:var(--yc-ink-secondary); font-size:var(--yc-size-xs); }
-.transcript-navigation__history-error button { min-block-size:44px; color:var(--yc-accent-ink); border:0; background:none; }
+.transcript-navigation__history-error button { min-block-size:var(--yc-hit-min); min-inline-size:var(--yc-hit-min); color:var(--yc-accent-ink); border:0; border-radius:var(--yc-radius-control); background:transparent; }
 .transcript-navigation__item:focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; border-radius:var(--yc-radius-card); }
 .transcript-navigation__rail-slot { position:sticky; top:var(--yc-space-3); block-size:0; z-index:1; }
-/* The prompt map floats at the top-right of the Focus sheet: plain "NN · title" rows, no panel; the prompt in view reads in the accent ink. */
-.transcript-navigation__rail { display:none; position:absolute; inset-inline-start:calc(100% + var(--yc-space-6)); inset-block-start:0; inline-size:var(--focus-map, 16rem); max-block-size:50vh; }
-.transcript-navigation__ticks { display:grid; grid-template-columns:minmax(0, 1fr); gap:var(--yc-space-1); min-block-size:0; max-block-size:50vh; margin:0; padding:0; overflow-y:auto; scrollbar-width:none; list-style:none; }
-.transcript-navigation__ticks::-webkit-scrollbar { display:none; }
-.transcript-navigation__tick { display:flex; align-items:baseline; justify-content:flex-end; gap:var(--yc-space-2); inline-size:100%; min-inline-size:0; min-block-size:var(--yc-control-h-dense); padding:0 var(--yc-space-1); border:0; border-radius:var(--yc-radius-detail); background:transparent; color:var(--yc-ink-tertiary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); letter-spacing:.04em; text-align:end; }
+/* The prompt map floats at the top-right of the Focus sheet and takes no width from the transcript: at rest it is a
+   column of prompt numbers in the right gutter; on hover or keyboard focus it opens leftward over the transcript as a
+   floating sheet of "NN · title" rows. The prompt in view reads in the accent ink. */
+.transcript-navigation__rail { display:none; position:absolute; inset-block-start:0; inset-inline-start:100%; inline-size:var(--conversation-inset, var(--yc-gutter)); max-block-size:50vh; border-radius:var(--yc-radius-sheet); }
+.transcript-navigation__rail .transcript-navigation__tick-mark::after { content:none; }
+.transcript-navigation__rail .transcript-navigation__tick-title { display:none; }
+.transcript-navigation__rail:is(:hover, :focus-within) { z-index:2; inset-inline-start:auto; inset-inline-end:calc(-1 * var(--conversation-inset, var(--yc-gutter))); inline-size:var(--focus-map, 16rem); padding:var(--yc-space-1); border:var(--yc-border-width) solid var(--yc-line-divider); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-float); }
+.transcript-navigation__rail:is(:hover, :focus-within) .transcript-navigation__tick-mark::after { content:"·"; }
+.transcript-navigation__rail:is(:hover, :focus-within) .transcript-navigation__tick-title { display:inline; }
+@media (forced-colors: active) { .transcript-navigation__rail:is(:hover, :focus-within) { border:1px solid CanvasText; } }
+.transcript-navigation__ticks { display:grid; grid-template-columns:minmax(0, 1fr); gap:var(--yc-space-1); min-block-size:0; max-block-size:50vh; margin:0; padding:0; overflow-y:auto; list-style:none; }
+.transcript-navigation__tick { display:flex; align-items:baseline; justify-content:flex-end; gap:var(--yc-space-2); inline-size:100%; min-inline-size:0; min-block-size:var(--yc-control-h-dense); padding:0 var(--yc-space-1); border:0; border-radius:var(--yc-radius-detail); background:transparent; color:var(--yc-ink-tertiary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); letter-spacing:var(--yc-tracking-wide); text-align:end; }
+.transcript-navigation__rail:is(:hover, :focus-within) .transcript-navigation__tick { justify-content:flex-start; align-items:center; text-align:start; }
 .transcript-navigation__tick-mark { flex:none; font-variant-numeric:tabular-nums; }
 .transcript-navigation__tick-mark::after { content:"·"; margin-inline-start:var(--yc-space-2); }
 .transcript-navigation__tick-title { min-inline-size:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-.transcript-navigation__tick--visible { color:var(--yc-accent-ink); }
+.transcript-navigation__tick--visible { color:var(--yc-accent-ink); font-weight:var(--yc-weight-semibold); }
 .transcript-navigation[data-running] .transcript-navigation__ticks > li:last-child .transcript-navigation__tick:not(.transcript-navigation__tick--visible) { color:var(--yc-ink-secondary); }
 .transcript-navigation[data-waiting] .transcript-navigation__ticks > li:last-child .transcript-navigation__tick { color:var(--yc-danger-ink); }
-@media (hover: hover) { .transcript-navigation__tick:hover { color:var(--yc-ink); } }
-.transcript-navigation__tick:focus-visible { outline:none; box-shadow:var(--yc-focus-glow); }
+@media (hover: hover) { .transcript-navigation__tick:hover { background:var(--yc-plane-hover); } }
+.transcript-navigation__tick:focus-visible { outline:none; box-shadow:inset 0 0 0 1px var(--yc-focus), var(--yc-focus-glow); }
+@media (forced-colors: active) { .transcript-navigation__tick:focus-visible { outline:2px solid Highlight; outline-offset:-2px; } }
 .transcript-navigation__dots { display:none; }
 .transcript-navigation__tooltip { position:absolute; z-index:2; inset-inline-end:0; inline-size:max-content; max-inline-size:min(320px, calc(100vw - var(--yc-space-8))); padding:var(--yc-space-2) var(--yc-space-3); border:1px solid var(--yc-line-subtle); border-radius:var(--yc-radius-card); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-float); color:var(--yc-ink); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); white-space:normal; overflow-wrap:anywhere; pointer-events:none; }
 .transcript-navigation__tooltip-meta { display:block; margin-block-start:2px; color:var(--yc-ink-secondary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
@@ -32,7 +41,7 @@
 @media (hover: hover) { .transcript-navigation__controls button:hover { color:var(--yc-ink); background:var(--yc-plane-hover); } }
 .transcript-navigation__controls { position:absolute; inset-block-end:var(--yc-space-2); inset-inline-end:0; display:flex; gap:var(--yc-space-1); padding:var(--yc-space-1); border:1px solid var(--yc-line-field); border-radius:var(--yc-radius-pill); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-float); opacity:0; visibility:hidden; pointer-events:none; transform:translateY(6px) scale(.92); transition:opacity var(--yc-dur-base) var(--yc-ease-standard),transform var(--yc-dur-base) var(--yc-ease-standard),visibility var(--yc-dur-base); }
 .transcript-navigation__controls--visible { opacity:1; visibility:visible; pointer-events:auto; transform:translateY(0) scale(1); }
-.transcript-navigation__controls button { inline-size:36px; block-size:36px; }
-@media (pointer:coarse) { .transcript-navigation__controls button { inline-size:44px; block-size:44px; } }
+.transcript-navigation__controls button { inline-size:var(--yc-control-h-dense); block-size:var(--yc-control-h-dense); }
+@media (pointer:coarse) { .transcript-navigation__controls button { inline-size:var(--yc-hit-min); block-size:var(--yc-hit-min); } }
 
 @media (prefers-reduced-motion:reduce) { .transcript-navigation__controls { transition:none; } }

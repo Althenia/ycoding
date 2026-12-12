@@ -5686,6 +5686,38 @@ message SessionSnapshotQuery {
   optional uint64 limit = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "200" }];
   optional LosslessString before = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 utf16_max: 256 }];
   optional LosslessString knownHead = 3 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional SnapshotTranscriptKnown transcript = 4;
+}
+
+message SnapshotTranscriptKnown {
+  optional LosslessString sourceEpoch = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  repeated SnapshotMessageRevision rows = 2 [(ycoding.v5.constraints) = { count_max: 100 }];
+  repeated string segments = 3 [(ycoding.v5.constraints) = { utf8_bytes_min: 64 utf8_bytes_max: 64 count_max: 512 }];
+}
+
+message SnapshotMessageRevision {
+  required LosslessString messageID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required string revision = 2 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 64 }];
+  optional uint64 encodedBytes = 3 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "67108864" }];
+}
+
+message SnapshotTranscriptPage {
+  repeated SnapshotTranscriptRow rows = 1 [(ycoding.v5.constraints) = { count_max: 200 }];
+  repeated SnapshotTranscriptSegment segments = 2 [(ycoding.v5.constraints) = { count_max: 4096 }];
+}
+
+message SnapshotTranscriptRow {
+  required SnapshotMessageRevision row = 1;
+  optional SnapshotTranscriptReferences references = 2;
+}
+
+message SnapshotTranscriptReferences {
+  repeated string items = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 64 utf8_bytes_max: 64 count_min: 1 count_max: 4096 }];
+}
+
+message SnapshotTranscriptSegment {
+  required string revision = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 64 utf8_bytes_max: 64 }];
+  required bytes data = 2;
 }
 
 message session_snapshot_Request {
@@ -5703,6 +5735,7 @@ message SessionProjection {
   optional SessionProjection_prediction prediction = 7;
   optional LosslessString headToken = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
   optional bool headUnchanged = 9;
+  optional SnapshotTranscriptPage transcript = 10;
 }
 
 message SessionProjection_prediction {

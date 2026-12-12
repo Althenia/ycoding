@@ -43,6 +43,14 @@ describe("machine and device presentation", () => {
     expect(rule(css, ".machine-awake__status")).not.toContain("min-block-size")
     expect(settings).not.toMatch(/machine-awake__status\s*\{[^}]*min-block-size/)
   })
+
+  test("Atelier gap: Machine shows the selected machine as a visible label and value", async () => {
+    const [tsx, css, alias] = await Promise.all([read("settings.tsx"), read("settings.css"), read("device-alias.css")])
+    expect(tsx).toMatch(/class="defs__row machine-selected"[^>]*>\s*<span class="defs__key machine-selected__label" id="machine-selected-label">Selected machine<\/span>/)
+    expect(rule(css, ".settings .machine-selected__label")).toContain("var(--yc-font-mono)")
+    expect(rule(alias, ".machine-row__edit svg")).not.toContain("color:")
+    expect(rule(alias, '.machine-row__item[aria-current="true"]')).toContain("background: var(--yc-accent-tonal)")
+  })
 })
 
 const declared = (sheet: Stylesheet, selector: string, conditioned = false): Declarations =>
@@ -56,6 +64,7 @@ describe("icon-led Settings sections", () => {
     expect(section).toContain("<h2 id={props.id}>{props.title}</h2>")
     expect(section).toContain("aria-labelledby={props.id}")
     expect(section).toContain('<Show when={props.hint}><p class="settings__hint">{props.hint}</p></Show>')
+    expect(section).toContain('<div class="settings__body">{props.children}</div>')
     expect(section.indexOf("<Icon")).toBeLessThan(section.indexOf("<h2"))
     expect(tsx).not.toContain("settings__ordinal")
   })
@@ -103,19 +112,27 @@ describe("open Settings surfaces", () => {
     const section = declared(css, ".settings > .settings__section")
     expect(section.display).toBe("grid")
     for (const property of ["border", "border-radius", "background", "padding"]) expect(section[property], property).toBeUndefined()
-    expect(declarationsWhere(css, (candidate) => candidate.conditions.length > 0 && candidate.header === ".settings > .settings__section")).toEqual({})
+    const conditioned = declarationsWhere(css, (candidate) => candidate.conditions.length > 0 && candidate.header === ".settings > .settings__section")
+    for (const property of ["border", "border-radius", "background", "padding", "box-shadow"]) expect(conditioned[property], property).toBeUndefined()
   })
 
-  test("shows Appearance and Office choices as tonal segmented pills", async () => {
-    const css = await readStylesheet("remote.css")
-    for (const selector of [".appearance-segments .filters__option", ".office-settings .filters__option"]) {
-      const option = declared(css, selector)
-      expect(option["border-radius"]).toBe("var(--yc-radius-pill)")
-      expect(option["border-block-end"]).toBeUndefined()
-    }
+  test("Ledger: from 1280px each section sets its heading in a sticky margin column beside its body", async () => {
+    const css = await readStylesheet("../remote/ui/settings.css")
+    const wide = (header: string) => declarationsWhere(css, (candidate) => candidate.header === header && candidate.conditions.includes("@media (min-width: 1280px)"))
+    expect(wide(".settings > .settings__section")["grid-template-columns"]).toBe("minmax(0, 15rem) minmax(0, 1fr)")
+    expect(wide(".settings > .settings__section > .settings__head")).toMatchObject({ position: "sticky", "align-self": "start" })
+    expect(declared(css, ".settings__body")).toMatchObject({ display: "grid", gap: "var(--yc-space-4)", "min-inline-size": "0" })
+    expect(declared(css, ".settings .settings__head")["grid-template-columns"]).toBe("minmax(0, 1fr)")
+  })
+
+  test("shows Appearance and Office choices as tonal rectangular segments, never pills", async () => {
+    const settings = await readStylesheet("../remote/ui/settings.css")
+    expect(declared(settings, ".settings .filters .filters__option")["border-radius"]).toBe("var(--yc-radius-control)")
+    expect(declared(settings, ".settings .scheme-select .custom-select__trigger")["border-radius"]).toBe("var(--yc-radius-control)")
+    expect(declared(settings, ".settings .filters .filters__option").background).toBeUndefined()
     const active = declared(await readStylesheet("docs.css"), ".filters__option--active")
     expect(active.background).toBe("var(--yc-accent-tonal)")
-    expect(declared(css, ".appearance-segments .filters__option--active")).toEqual({})
+    expect(declared(await readStylesheet("remote.css"), ".appearance-segments .filters__option--active")).toEqual({})
   })
 })
 
@@ -132,7 +149,7 @@ describe("Ledger Settings composition", () => {
     const tsx = await read("settings.tsx")
     expect(tsx).toContain('id="machine-selected-name"')
     expect(tsx).toContain('<span class="machine-selected__status" data-tone={connection().tone}>{connection().label}<Show when={connection().tone === "online"}><Icon name="check" size={16} /></Show></span>')
-    expect(tsx).toContain('<span class="visually-hidden" id="machine-selected-label">Selected machine</span>')
+    expect(tsx).toContain('id="machine-selected-name" class="machine-selected__name" aria-labelledby="machine-selected-label"')
     const css = await read("settings.css")
     expect(rule(css, ".machine-selected__name")).toContain("font: var(--yc-weight-medium) var(--yc-size-md)/var(--yc-leading-md) var(--yc-font-sans)")
     expect(rule(css, ".machine-selected__status")).toContain("var(--yc-font-mono)")
@@ -142,7 +159,8 @@ describe("Ledger Settings composition", () => {
     const [css, shell] = await Promise.all([read("settings.css"), Bun.file(new URL("./shell.tsx", import.meta.url)).text()])
     const page = shell.slice(shell.indexOf("function SettingsPage"))
     expect(page).not.toContain("page-head__support")
-    expect(rule(css, ".app--settings .page-head__title")).toContain("font-size: var(--yc-size-2xl)")
+    expect(rule(css, ".app--settings .page-head__title")).toContain("font-size: var(--yc-size-3xl)")
+    expect(rule(css, ".app--settings .page-head__title")).toContain("font-weight: var(--yc-weight-regular)")
     expect(css).not.toMatch(/border-block-(start|end)/)
   })
 
@@ -160,8 +178,9 @@ describe("Ledger Settings composition", () => {
     expect(toggle).toContain("background: transparent")
     expect(rule(css, ".machine-awake .switch")).toContain("flex-direction: row-reverse")
     expect(tsx).toContain('<input type="checkbox" role="switch" aria-labelledby="machine-awake-label"')
-    expect(rule(css, ".settings__pill")).toContain("border-radius: var(--yc-radius-pill)")
-    expect(tsx).toContain('aria-expanded={open()} aria-controls="permission-settings-rules"')
+    expect(rule(css, ".settings__action")).toContain("border-radius: var(--yc-radius-control)")
+    expect(css).not.toContain("settings__pill")
+    expect(tsx).toContain('<button type="button" class="settings__action" aria-expanded={open()} aria-controls="permission-settings-rules"')
   })
 })
 

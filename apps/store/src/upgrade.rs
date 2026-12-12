@@ -48,6 +48,7 @@ pub enum Predecessor {
     BeforeUsageFacts,
     UsageFacts,
     ProviderQuota,
+    ActiveTranscript,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,13 +146,19 @@ fn upgrade_open(
     let predecessor = Predecessor::identify(&manifest)?;
     let metadata = inspect(&read, predecessor.catalog()?)?;
     let mut budget = decimal::Budget::default();
-    let decimals = if predecessor == Predecessor::ProviderQuota && decimal::current_layout(&read)? {
+    let decimals = if matches!(
+        predecessor,
+        Predecessor::ProviderQuota | Predecessor::ActiveTranscript
+    ) && decimal::current_layout(&read)?
+    {
         None
     } else {
         decimal::prepare(&read, predecessor.catalog()?, &mut budget)?
     };
-    let outcome = if predecessor == Predecessor::ProviderQuota
-        || (predecessor == Predecessor::BeforeUsageFacts && decimals.is_some())
+    let outcome = if matches!(
+        predecessor,
+        Predecessor::ProviderQuota | Predecessor::ActiveTranscript | Predecessor::BeforeUsageFacts
+    ) && decimals.is_some()
     {
         Predecessor::BeforeNonnegativeUsageCost
     } else {
@@ -425,7 +432,10 @@ impl Pruned {
 impl Predecessor {
     fn backup_path(self, database: &Path) -> std::path::PathBuf {
         match self {
-            Self::BeforeUsageFacts | Self::UsageFacts => {
+            Self::BeforeUsageFacts
+            | Self::UsageFacts
+            | Self::ProviderQuota
+            | Self::ActiveTranscript => {
                 backup::catalog_upgrade_path(database, native::catalog(DatabaseKind::Core).version)
             }
             Self::BeforeAnalytics
@@ -437,8 +447,7 @@ impl Predecessor {
             | Self::BeforeUsageDecimal
             | Self::BeforeNonnegativeUsageCost
             | Self::BeforeArtifactRemoval
-            | Self::BeforeExternalInvocation
-            | Self::ProviderQuota => backup::upgrade_path(database),
+            | Self::BeforeExternalInvocation => backup::upgrade_path(database),
         }
     }
 
@@ -449,6 +458,9 @@ impl Predecessor {
     fn pinned(manifest: &[u8]) -> Option<Self> {
         let target = native::catalog(DatabaseKind::Core);
         if manifest == target.manifest() {
+            return Some(Self::ActiveTranscript);
+        }
+        if manifest == Catalog::new(7, provider_quota_tables()).manifest() {
             return Some(Self::ProviderQuota);
         }
         if manifest == Catalog::new(6, before_provider_quota_tables()).manifest() {
@@ -480,9 +492,6 @@ impl Predecessor {
     }
 
     fn catalog(self) -> Result<Catalog, Error> {
-        if self == Self::ProviderQuota {
-            return Ok(native::catalog(DatabaseKind::Core));
-        }
         static BEFORE_ANALYTICS_TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
         static BEFORE_INCIDENTS_TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
         static BEFORE_MCP_EVENTS_TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
@@ -525,7 +534,8 @@ impl Predecessor {
                 (&BEFORE_NONNEGATIVE_USAGE_COST_TABLES, &[] as &[&str], 5)
             }
             Self::BeforeArtifactRemoval => (&BEFORE_ARTIFACT_REMOVAL_TABLES, &[] as &[&str], 5),
-            Self::ProviderQuota => unreachable!(),
+            Self::ProviderQuota => return Ok(Catalog::new(7, provider_quota_tables())),
+            Self::ActiveTranscript => return Ok(native::catalog(DatabaseKind::Core)),
         };
         let artifacts = !matches!(
             self,
@@ -568,7 +578,7 @@ impl Predecessor {
 
     fn converter(self, table: &str) -> Option<Convert> {
         match self {
-            Self::ProviderQuota | Self::UsageFacts => None,
+            Self::ActiveTranscript | Self::ProviderQuota | Self::UsageFacts => None,
             Self::BeforeExternalInvocation
             | Self::BeforeUsageFacts
             | Self::BeforeArtifactRemoval
@@ -614,16 +624,28 @@ impl Predecessor {
             | Self::BeforeUsageFacts
             | Self::BeforeExternalInvocation
             | Self::UsageFacts
-            | Self::ProviderQuota => false,
+            | Self::ProviderQuota
+            | Self::ActiveTranscript => false,
         }
     }
+}
+
+fn provider_quota_tables() -> &'static [TableDeclaration] {
+    static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        native::catalog(DatabaseKind::Core)
+            .tables()
+            .iter()
+            .copied()
+            .filter(|table| !crate::session::TRANSCRIPT_TABLES.contains(table))
+            .collect()
+    })
 }
 
 fn before_provider_quota_tables() -> &'static [TableDeclaration] {
     static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
     TABLES.get_or_init(|| {
-        native::catalog(DatabaseKind::Core)
-            .tables()
+        provider_quota_tables()
             .iter()
             .copied()
             .filter(|table| {
@@ -661,8 +683,7 @@ fn with_artifacts() -> &'static [TableDeclaration] {
 fn legacy_analytics_tables() -> &'static [TableDeclaration] {
     static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
     TABLES.get_or_init(|| {
-        native::catalog(DatabaseKind::Core)
-            .tables()
+        provider_quota_tables()
             .iter()
             .copied()
             .filter(|table| {
@@ -721,6 +742,20 @@ fn migrate(
             .insert(
                 [].as_slice(),
                 facts::BackfillTable::encode(&facts::Backfill::default())?.as_slice(),
+            )?;
+    }
+    if !previous.contains(crate::session::TranscriptRebuildTable::NAME) {
+        use crate::session::{TranscriptRebuild, TranscriptRebuildTable};
+        let rebuild = TranscriptRebuild {
+            message_after: None,
+            session_after: None,
+            messages_done: 0,
+        };
+        write
+            .open_table(definition(TranscriptRebuildTable::NAME))?
+            .insert(
+                [].as_slice(),
+                TranscriptRebuildTable::encode(&rebuild)?.as_slice(),
             )?;
     }
     {
@@ -1020,6 +1055,20 @@ fn migrated_rows(
                 let (key, value) = rows.next().transpose()?.ok_or_else(mismatch)?;
                 if !key.value().is_empty()
                     || value.value() != facts::BackfillTable::encode(&facts::Backfill::default())?
+                {
+                    return Err(mismatch());
+                }
+            }
+            if name == crate::session::TranscriptRebuildTable::NAME {
+                use crate::session::{TranscriptRebuild, TranscriptRebuildTable};
+                let expected = TranscriptRebuild {
+                    message_after: None,
+                    session_after: None,
+                    messages_done: 0,
+                };
+                let (key, value) = rows.next().transpose()?.ok_or_else(mismatch)?;
+                if !key.value().is_empty()
+                    || value.value() != TranscriptRebuildTable::encode(&expected)?
                 {
                     return Err(mismatch());
                 }
@@ -1623,6 +1672,65 @@ mod mcp_events_tests {
         assert_eq!(run(&path).unwrap(), Outcome::Current);
         assert_eq!(run(&path).unwrap(), Outcome::Current);
         assert_eq!(bytes(&path), before_reopen);
+    }
+
+    #[test]
+    fn migrated_backup_requires_exact_initial_transcript_rebuild_marker() {
+        use crate::session::{TranscriptRebuild, TranscriptRebuildTable};
+
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let original = fixture.0.join("original.redb");
+        let predecessor = Predecessor::ProviderQuota;
+        Store::initialize(
+            &path,
+            Options::core(),
+            predecessor.catalog().unwrap(),
+            identity(),
+        )
+        .unwrap()
+        .shutdown()
+        .unwrap();
+        std::fs::copy(&path, &original).unwrap();
+        let before = Database::open(&original).unwrap();
+        let after = Database::open(&path).unwrap();
+        super::migrate(&after, predecessor, None).unwrap();
+        let verify = || {
+            super::migrated_rows(
+                &before.begin_read().unwrap(),
+                &after.begin_read().unwrap(),
+                predecessor,
+                super::decimal::Budget::default(),
+            )
+        };
+        assert!(verify().is_ok(), "valid migrated marker must be accepted");
+        let valid = TranscriptRebuildTable::encode(&TranscriptRebuild {
+            message_after: None,
+            session_after: None,
+            messages_done: 0,
+        })
+        .unwrap();
+        let mutate = |key: &[u8], value: Option<&[u8]>| {
+            let tx = after.begin_write().unwrap();
+            {
+                let mut table = tx
+                    .open_table(definition(TranscriptRebuildTable::NAME))
+                    .unwrap();
+                if let Some(value) = value {
+                    table.insert(key, value).unwrap();
+                } else {
+                    table.remove(key).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        };
+        mutate(&[], None);
+        assert!(verify().is_err(), "missing marker must be rejected");
+        mutate(&[], Some(b"tampered"));
+        assert!(verify().is_err(), "tampered marker must be rejected");
+        mutate(&[], Some(&valid));
+        mutate(b"extra", Some(&valid));
+        assert!(verify().is_err(), "additional rows must be rejected");
     }
 
     #[test]

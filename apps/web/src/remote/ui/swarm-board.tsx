@@ -39,7 +39,7 @@ export function SwarmHierarchy(props: { readonly members: () => readonly SwarmMe
     const blocked = () => entry().state === "blocked"
     return <li data-session-id={node.id} data-state={entry().state ?? "unreported"} data-role={entry().role} class="swarm-board__node">
       <div class="swarm-board__participant"><div><span class="swarm-board__eyebrow">{entry().role === "master" ? "Master · main agent" : entry().role}</span><h4>{entry().title}</h4>
-        <p class="swarm-board__meta swarm-board__status">{blocked() ? "Requested subagent" : `Session ${entry().id}`} · {swarmStateLabel(entry())}</p>
+        <p class="swarm-board__meta"><span class="swarm-board__status">{swarmStateLabel(entry())}</span> · {blocked() ? "Requested subagent" : `Session ${entry().id}`}</p>
         <Show when={blockedReasonText(entry())}>{(reason) => <p class="swarm-board__reason" role="status">Blocked: {reason()}</p>}</Show>
         <p class="swarm-board__meta">Agent {entry().agent ?? "unreported"} · Model {entry().model ?? "unreported"}</p></div>
         <Show when={!blocked()}><button type="button" onClick={() => props.onOpenSession(node.id)} aria-label={`Open session ${entry().title}`}>Open session</button></Show></div>

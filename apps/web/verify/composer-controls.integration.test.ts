@@ -1011,8 +1011,27 @@ test("effort thumb follows drag before snapping, keeps keyboard semantics and su
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Medium")
     await wait(page, transitionsSettled)
     const mediumColor = await page.evaluate(`getComputedStyle(document.querySelector('.model-control__switch strong')).color`)
+    const thumb = `document.querySelector('.model-control__thumb')`
+    const middle = await page.evaluate(`${thumb}.getBoundingClientRect().left`, decodeNumber)
+    await page.setAnimationPlaybackRate(0)
     await page.pressKey("ArrowLeft", "ArrowLeft", 37)
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Low")
+    const moving = await page.evaluate(`(() => {
+      const node = ${thumb}
+      const track = node.parentElement
+      void node.offsetWidth
+      for (const animation of track.getAnimations({subtree:true})) {
+        if (animation instanceof CSSTransition) animation.currentTime = animation.effect.getTiming().duration / 2
+      }
+      return node.getBoundingClientRect().left
+    })()`, decodeNumber)
+    await page.setAnimationPlaybackRate(1)
+    await wait(page, transitionsSettled)
+    expect(moving).toBeLessThan(middle)
+    expect(moving).toBeGreaterThan(await page.evaluate(`${thumb}.getBoundingClientRect().left`, decodeNumber))
+    expect(await page.evaluate(`getComputedStyle(${thumb}, '::before').boxShadow`)).not.toBe("none")
+    expect(await page.evaluate(`document.querySelector('.model-control__labels [data-active]')?.textContent`)).toBe("Low")
+    expect(await page.evaluate(`document.querySelector('.model-control__track').offsetHeight`)).toBeLessThan(16)
     await page.pressKey("End", "End", 35)
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("High")
     await wait(page, transitionsSettled)
@@ -1031,21 +1050,21 @@ test("effort thumb follows drag before snapping, keeps keyboard semantics and su
   } finally { await page.close() }
 }, 30_000)
 
-test("effort slider keeps its thumb inside the pill and reveals sparkles with effort", async () => {
+test("effort slider centers its thumb on the narrow rail and reveals sparkles with effort", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.mini-composer__mount button[aria-label="Model"]:not([disabled])') !== null`)
     await openComposerModelSettings(page)
     await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
-    const geometry = () => page.evaluate(`(() => { const slider=document.querySelector('[role="slider"]'), track=slider.querySelector('.model-control__track'), t=track.getBoundingClientRect(), thumb=slider.querySelector('.model-control__thumb').getBoundingClientRect(), fill=slider.querySelector('.model-control__fill').getBoundingClientRect(); return { inside: thumb.left >= t.left - .5 && thumb.right <= t.right + .5 && thumb.top >= t.top - .5 && thumb.bottom <= t.bottom + .5, glow: Number(getComputedStyle(slider.querySelector('.model-control__sparkles')).opacity), sparkles: slider.querySelectorAll('.model-control__sparkles i').length, trackHeight: t.height, fillCoversThumb: fill.right >= thumb.right - .5 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, inside: (decodeBoolean)(record["inside"]), glow: (decodeNumber)(record["glow"]), sparkles: (decodeNumber)(record["sparkles"]), trackHeight: (decodeNumber)(record["trackHeight"]), fillCoversThumb: (decodeBoolean)(record["fillCoversThumb"]) } })
+    const geometry = () => page.evaluate(`(() => { const slider=document.querySelector('[role="slider"]'), track=slider.querySelector('.model-control__track'), t=track.getBoundingClientRect(), thumb=slider.querySelector('.model-control__thumb').getBoundingClientRect(), fill=slider.querySelector('.model-control__fill').getBoundingClientRect(); return { inside: thumb.left >= t.left - .5 && thumb.right <= t.right + .5 && Math.abs(thumb.top + thumb.height/2 - t.top - t.height/2) <= .5 && thumb.top >= slider.getBoundingClientRect().top && thumb.bottom <= slider.getBoundingClientRect().bottom, glow: Number(getComputedStyle(slider.querySelector('.model-control__sparkles')).opacity), sparkles: slider.querySelectorAll('.model-control__sparkles i').length, trackHeight: t.height, fillCoversThumb: fill.right >= thumb.right - .5 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, inside: (decodeBoolean)(record["inside"]), glow: (decodeNumber)(record["glow"]), sparkles: (decodeNumber)(record["sparkles"]), trackHeight: (decodeNumber)(record["trackHeight"]), fillCoversThumb: (decodeBoolean)(record["fillCoversThumb"]) } })
     await page.evaluate(`document.querySelector('[aria-label="Clear reasoning effort override"]').click()`)
     await wait(page, transitionsSettled)
     const unselected = await geometry()
     expect(unselected.inside).toBe(true)
     expect(unselected.glow).toBe(0)
     expect(unselected.sparkles).toBeGreaterThan(6)
-    expect(unselected.trackHeight).toBeGreaterThanOrEqual(44)
+    expect(unselected.trackHeight).toBeGreaterThan(0)
     expect(unselected.fillCoversThumb).toBe(true)
     await page.pressKey("Home", "Home", 36)
     await wait(page, transitionsSettled)

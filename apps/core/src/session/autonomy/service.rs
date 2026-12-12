@@ -9,7 +9,7 @@ use crate::session::{
 };
 use async_channel as mpsc;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
@@ -69,32 +69,92 @@ pub struct Applied {
     pub applied: bool,
 }
 
-pub struct Changes(mpsc::Receiver<session::Id>);
+#[derive(Default)]
+struct Notifications {
+    ready: VecDeque<session::Id>,
+    counts: BTreeMap<session::Id, u64>,
+}
 
-impl Changes {
-    pub async fn next(&mut self) -> Option<session::Id> {
-        self.0.recv().await.ok()
+impl Notifications {
+    fn pop(&mut self) -> Option<session::Id> {
+        let id = self.ready.pop_front()?;
+        let count = self
+            .counts
+            .get_mut(&id)
+            .expect("ready owner has notifications");
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(&id);
+        } else {
+            self.ready.push_back(id.clone());
+        }
+        Some(id)
     }
 }
 
+pub struct Changes {
+    pending: Arc<Mutex<Notifications>>,
+    wake: mpsc::Receiver<()>,
+}
+
+impl Changes {
+    pub async fn next(&mut self) -> Option<session::Id> {
+        loop {
+            if let Some(id) = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pop()
+            {
+                return Some(id);
+            }
+            self.wake.recv().await.ok()?;
+        }
+    }
+}
+
+struct Subscriber {
+    pending: Weak<Mutex<Notifications>>,
+    wake: mpsc::Sender<()>,
+}
+
 #[derive(Default)]
-struct Hub(Mutex<Vec<mpsc::Sender<session::Id>>>);
+struct Hub(Mutex<Vec<Subscriber>>);
 
 impl Hub {
     fn subscribe(&self) -> Changes {
-        let (sender, receiver) = mpsc::unbounded();
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(sender);
-        Changes(receiver)
+        let (sender, wake) = mpsc::bounded(1);
+        let pending = Arc::default();
+        let mut subscribers = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        subscribers.retain(|subscriber| !subscriber.wake.is_closed());
+        subscribers.push(Subscriber {
+            pending: Arc::downgrade(&pending),
+            wake: sender,
+        });
+        Changes { pending, wake }
     }
 
     fn publish(&self, id: &session::Id) {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|subscriber| subscriber.try_send(id.clone()).is_ok());
+            .retain(|subscriber| {
+                let Some(queue) = subscriber.pending.upgrade() else {
+                    return false;
+                };
+                let mut pending = queue.lock().unwrap_or_else(|error| error.into_inner());
+                let idle = pending.ready.is_empty();
+                let count = pending.counts.entry(id.clone()).or_default();
+                *count += 1;
+                if *count == 1 {
+                    pending.ready.push_back(id.clone());
+                }
+                drop(pending);
+                if idle {
+                    let _ = subscriber.wake.try_send(());
+                }
+                true
+            });
     }
 }
 
@@ -133,7 +193,21 @@ impl Service {
         hub(&self.client).subscribe()
     }
 
-    pub(super) fn notify_tree(&self, id: &session::Id) -> Result<(), Error> {
+    pub(super) async fn notify_tree(&self, id: &session::Id) -> Result<(), Error> {
+        let service = self.clone();
+        let id = id.clone();
+        crate::exec::spawn_blocking(move || service.publish_tree(&id))
+            .await
+            .map_err(|error| {
+                if error.is_overloaded() {
+                    ycoding_store::Error::QueueFull
+                } else {
+                    ycoding_store::Error::Closed
+                }
+            })?
+    }
+
+    fn publish_tree(&self, id: &session::Id) -> Result<(), Error> {
         let snapshot = self.client.snapshot()?;
         let mut members = vec![id.as_lossless().clone()];
         let mut seen = BTreeSet::new();
@@ -774,7 +848,7 @@ impl Service {
             .await?
             .ok_or_else(|| Error::NotFound(id.clone()))?;
         if applied.applied {
-            self.notify_tree(id)?;
+            self.notify_tree(id).await?;
         }
         Ok(applied)
     }
@@ -1052,4 +1126,30 @@ fn inherited_with(
         sequence,
         digest: digest.unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn stalled_consumer_preserves_counts_without_starving_another_owner() {
+        let hub = Hub::default();
+        let mut changes = hub.subscribe();
+        let busy = session::Id::new("ses_busy").unwrap();
+        let sibling = session::Id::new("ses_sibling").unwrap();
+        for _ in 0..4096 {
+            hub.publish(&busy);
+        }
+        hub.publish(&sibling);
+        assert_eq!(changes.pending.lock().unwrap().ready.len(), 2);
+        assert_eq!(changes.wake.len(), 1);
+        drop(hub);
+        assert_eq!(changes.next().await, Some(busy.clone()));
+        assert_eq!(changes.next().await, Some(sibling));
+        for _ in 1..4096 {
+            assert_eq!(changes.next().await, Some(busy.clone()));
+        }
+        assert_eq!(changes.next().await, None);
+    }
 }

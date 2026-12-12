@@ -230,7 +230,10 @@ impl ClientFactory for FakeFactory {
                     );
                 }
                 Endpoint::Explicit { password, .. } => {
-                    assert_eq!(password.as_deref(), Some(expected_auth));
+                    assert_eq!(
+                        password.as_deref(),
+                        (!expected_auth.is_empty()).then_some(expected_auth)
+                    );
                 }
                 Endpoint::Managed {
                     registration,
@@ -346,6 +349,72 @@ fn lifecycle_explicit_shared_auth_prefers_primary_and_has_no_other_credential_so
             _ => panic!("unexpected credential source"),
         });
         assert_eq!(password.as_deref(), expected);
+    }
+}
+
+#[compio::test]
+async fn saved_local_startup_recovers_through_the_managed_registration() {
+    use crate::application::DesktopApplication;
+    use crate::ui::{Application, ConnectionPhase};
+    for (url, error, registered) in [
+        (
+            "http://127.0.0.1:42001",
+            ClientError::Authentication,
+            Some(49790),
+        ),
+        (
+            "http://[::1]:42002",
+            ClientError::Refused("health connection refused"),
+            None,
+        ),
+    ] {
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-startup-{}-{}.json",
+            std::process::id(),
+            registered.is_some()
+        ));
+        let saved = Selection::Shared(SharedOrigin::parse(url).unwrap());
+        crate::preferences::Preferences::save(&path, &saved).unwrap();
+        let backend = Arc::new(FakeBackend::default());
+        let factory = Arc::new(FakeFactory::default());
+        factory.discovery.lock().unwrap().push_back(registered);
+        factory.health.lock().unwrap().extend([
+            (health(90, "old"), ""),
+            (health(91, "managed"), "synthetic-registered"),
+        ]);
+        factory
+            .acquire_errors
+            .lock()
+            .unwrap()
+            .extend([error, ClientError::ManagedStartup]);
+        let app = DesktopApplication::start(backend.clone(), factory.clone(), path.clone(), None)
+            .unwrap();
+        let state = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if matches!(state.connection.phase, ConnectionPhase::Failed(_)) {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.shutdown();
+        let stored = crate::preferences::Preferences::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(stored.selection(), saved);
+        assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            factory.ensured.load(Ordering::SeqCst),
+            usize::from(registered.is_none())
+        );
+        assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+        assert_eq!(state.settings.shared_endpoint, None);
+        assert_eq!(
+            state.connection.phase,
+            ConnectionPhase::Failed(ClientError::ManagedStartup.to_string())
+        );
     }
 }
 
@@ -1298,4 +1367,37 @@ async fn stalled_renderer_bounds_events_and_allows_disconnect() {
         .unwrap()
         .unwrap();
     lifecycle.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn lifecycle_a_refused_explicit_endpoint_fails_without_replacing_or_starting_a_backend() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(91, "unused"), "synthetic-explicit"));
+    *factory.acquire_error.lock().unwrap() =
+        Some(ClientError::Refused("health connection refused"));
+    let (lifecycle, observe) = fixture(backend.clone(), factory.clone());
+    let explicit = SharedOrigin::parse("http://127.0.0.1:42189").unwrap();
+    let refused: LifecycleError = ClientError::Refused("health connection refused").into();
+    assert_eq!(
+        lifecycle.connect(Selection::Shared(explicit)).await,
+        Err(refused)
+    );
+    state(
+        &observe,
+        State::Failed {
+            mode: Mode::Shared,
+            error: refused,
+        },
+    )
+    .await;
+    assert!(factory.health.lock().unwrap().is_empty(), "one acquisition");
+    assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
 }

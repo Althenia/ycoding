@@ -1,39 +1,18 @@
-/* Management pages (root DESIGN.md R16, R23): the top bar names the page, the page opens with a serif
-   title, its content sits on one sheet, and choices and states read as plain text in their role tone. */
+/* Management pages (root DESIGN.md R15, R16, R23; W103, W105): the top bar names the page, the page opens
+   with a serif display title, sections sit open on the desk under serif headings, figures read in tabular
+   sans and choices and states read as plain text in their role tone, never as pills. */
 
 .app:not(.app--conversation) .top-bar__slash { display:none; }
 
 :is(.page-head__title, .usage-head h1, .project-pagehead h1, .workspaces-page > h1) { font-family:var(--yc-font-serif); font-size:var(--yc-size-3xl); line-height:var(--yc-leading-3xl); font-weight:var(--yc-weight-regular); letter-spacing:var(--yc-tracking-tight); }
-.usage-head h1 > svg { display:none; }
-
-.settings.st-ledger-settings { gap:0; padding:var(--yc-space-2) var(--yc-space-8); border-radius:var(--yc-radius-sheet); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-sheet); }
-.settings.st-ledger-settings > .settings__section { padding-block:var(--yc-space-6); }
-.settings.st-ledger-settings > .settings__section + .settings__section { border-block-start:var(--yc-border-width) solid var(--yc-line-divider); }
-.settings .settings__head h2 { font-family:var(--yc-font-serif); font-size:var(--yc-size-xl); line-height:var(--yc-leading-xl); font-weight:var(--yc-weight-regular); }
-.settings .settings__head > svg { display:none; }
-
-.usage-head .usage-toggle { gap:var(--yc-space-2); padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; }
-.usage-head .usage-toggle::before { content:none; }
-.usage-head .usage-toggle button { min-block-size:var(--yc-control-h-dense); padding:0; border:0; background:transparent; color:var(--yc-ink-tertiary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); }
-.usage-head .usage-toggle button + button::before { content:"/"; margin-inline-end:var(--yc-space-2); color:var(--yc-line-field); }
-.usage-head .usage-toggle button[aria-pressed="true"] { color:var(--yc-accent-ink); font-weight:var(--yc-weight-semibold); }
-
-.project-card { padding:var(--yc-space-5) var(--yc-space-6); border-radius:var(--yc-radius-sheet); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-sheet); }
-.project-card h2 { font-family:var(--yc-font-serif); font-size:var(--yc-size-xl); line-height:var(--yc-leading-xl); font-weight:var(--yc-weight-regular); }
-
-@media (max-width: 767px) {
-  .settings.st-ledger-settings { inline-size:calc(100% + 2 * var(--yc-gutter)); margin-inline:calc(var(--yc-gutter) * -1); padding-inline:var(--yc-gutter); border-radius:0; box-shadow:none; }
-}
-@media (forced-colors: active) {
-  .settings.st-ledger-settings, .project-card { border:1px solid CanvasText; }
-}
+:is(.usage-head h1, .usage-page .usage-section-title, .settings .settings__head) > svg { display:none; }
+.usage-page .usage-section-title, .settings .settings__head h2 { font-family:var(--yc-font-serif); font-size:var(--yc-size-xl); line-height:var(--yc-leading-xl); font-weight:var(--yc-weight-regular); letter-spacing:var(--yc-tracking-tight); }
+:is(.usage-head__title > p, .project-pagehead p) { color:var(--yc-ink-secondary); font:var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); }
 
 /* The Session switcher (root DESIGN.md R23): a centred sheet over the dimmed desk on wide fine-pointer
    screens, with a serif title, plain-text filters and the destinations as one text row at its foot. */
 @media (min-width: 768px) and (min-height: 600px) {
   .app .overlay--sessions-sheet .overlay__surface { inset-block:12vh auto; inset-inline:0; margin-inline:auto; inline-size:min(56rem, calc(100vw - 2 * var(--yc-gutter))); block-size:auto; max-block-size:76vh; border:var(--yc-border-width) solid var(--yc-line-divider); border-radius:var(--yc-radius-sheet); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-lifted); }
-  .app .overlay--sessions-sheet[open] .overlay__surface, .app .overlay--sessions-sheet[data-closing] .overlay__surface { animation-name:yc-sheet-in; }
-  .app .overlay--sessions-sheet[data-closing] .overlay__surface { animation-name:yc-sheet-out; }
   .overlay--sessions-sheet .destinations { border-block-start:var(--yc-border-width) solid var(--yc-line-divider); }
   .overlay--sessions-sheet .destinations__list { display:flex; flex-wrap:wrap; justify-content:space-between; gap:var(--yc-space-2); padding:var(--yc-space-2) var(--yc-space-4); }
   .overlay--sessions-sheet .destinations__item svg { display:none; }

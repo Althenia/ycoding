@@ -1,5 +1,10 @@
 use super::{Directory, Isolated, Runtime, support};
-use std::{fs, path::Path, process::Command, sync::OnceLock};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+};
 use ycoding_core::ycoding_store::{
     Catalog, KeyPart, Metadata, Options, Store, TableDeclaration, backup, native, project,
     session::SessionTable, tuple_key,
@@ -15,21 +20,33 @@ fn previous() -> Catalog {
                 .iter()
                 .copied()
                 .filter(|t| {
-                    ![
-                        "usage_fact",
-                        "usage_fact_backfill",
-                        "consumer_cursor",
-                        "workspace_view",
-                        "workspace_view_source",
-                        "external_invocation",
-                        "session_admission_receipt",
-                        "session_attachment_retirement",
-                    ]
-                    .contains(&t.name)
+                    !t.name.starts_with("session_transcript_")
+                        && ![
+                            "provider_quota_snapshot",
+                            "provider_quota_sample",
+                            "usage_fact",
+                            "usage_fact_backfill",
+                            "consumer_cursor",
+                            "workspace_view",
+                            "workspace_view_source",
+                            "external_invocation",
+                            "session_admission_receipt",
+                            "session_attachment_retirement",
+                        ]
+                        .contains(&t.name)
                 })
                 .collect()
         }),
     )
+}
+
+fn pre_upgrade_copy(file: &Path) -> PathBuf {
+    let mut path = backup::path(file).into_os_string();
+    path.push(format!(
+        ".pre-upgrade-v{}-backup",
+        native::catalog(native::DatabaseKind::Core).version
+    ));
+    path.into()
 }
 
 const ATTACHMENT: &[u8] = b"original synthetic attachment";
@@ -164,7 +181,7 @@ async fn interrupted_pre_prune_upgrade_restarts_with_session_and_worktree_intact
     fs::create_dir(&worktree).unwrap();
     seed(&file, &worktree);
     let backup = backup::path(&file);
-    let preserved = file.with_file_name("synthetic.redb.pre-prune-backup.pre-upgrade-v6-backup");
+    let preserved = pre_upgrade_copy(&file);
     fs::copy(&backup, &preserved).unwrap();
     let before = fs::read(&preserved).unwrap();
     interrupt(&backup);
@@ -281,7 +298,7 @@ fn interrupted_backup_with_different_rows_keeps_primary_backup_and_evidence() {
     let file = directory.0.join("synthetic.redb");
     seed(&file, &directory.0);
     let backup = backup::path(&file);
-    let original = file.with_file_name("synthetic.redb.pre-prune-backup.pre-upgrade-v6-backup");
+    let original = pre_upgrade_copy(&file);
     fs::copy(&backup, &original).unwrap();
     let db = redb::Database::open(&original).unwrap();
     let tx = db.begin_write().unwrap();
@@ -388,7 +405,7 @@ fn migrated_backup_must_prove_unchanged_prepared_usage_rows() {
         "{}",
         String::from_utf8_lossy(&upgraded.stderr)
     );
-    let original = file.with_file_name("synthetic.redb.pre-prune-backup.pre-upgrade-v6-backup");
+    let original = pre_upgrade_copy(&file);
     let fixture = Store::open(&original, Options::core(), previous()).unwrap();
     fixture
         .submit(|tx| {

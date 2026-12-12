@@ -315,14 +315,21 @@ fn answer_admissions(store: &Store, child: &session::Id) -> Vec<String> {
     events(store, child, ADMITTED)
         .iter()
         .filter_map(|data| {
-            let text = field(data, "input")
-                .and_then(|input| field(input, "data"))
-                .and_then(|data| field(data, "text"))?;
-            let JsonValue::String(text) = text else {
+            let data = field(field(data, "input")?, "data")?;
+            let metadata = field(data, "metadata")?;
+            if field(metadata, "source") != Some(&JsonValue::String("subagent_parent".into()))
+                || field(metadata, "kind") != Some(&JsonValue::String("answer".into()))
+            {
                 return None;
+            }
+            assert_eq!(
+                field(metadata, "childID"),
+                Some(&JsonValue::String(child.as_lossless().clone()))
+            );
+            let JsonValue::String(text) = field(data, "text").unwrap() else {
+                panic!("answer admission is missing its text");
             };
-            let text = text.to_utf8().unwrap();
-            text.starts_with("Parent answer:").then_some(text)
+            Some(text.to_utf8().unwrap())
         })
         .collect()
 }

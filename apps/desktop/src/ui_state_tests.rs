@@ -627,12 +627,12 @@ fn reconnecting_status_shows_the_latest_observed_cause() {
 #[test]
 fn the_connection_banner_offers_retry_and_settings_only_after_a_failure() {
     let mut connection = ui::Connection::default();
-    assert_eq!(view::connection_banner(&connection, None), None);
+    assert_eq!(view::connection_banner(&connection, None, None), None);
     connection.phase = ConnectionPhase::Reconnecting;
-    assert_eq!(view::connection_banner(&connection, None), None);
+    assert_eq!(view::connection_banner(&connection, None, None), None);
     connection.mode = Some(Mode::Shared);
     connection.phase = ConnectionPhase::Failed("Connection refused".into());
-    let shared = view::connection_banner(&connection, None).unwrap();
+    let shared = view::connection_banner(&connection, None, None).unwrap();
     assert_eq!(shared.message, "Connection refused");
     assert_eq!(shared.own_backend, None);
     assert_eq!(
@@ -646,7 +646,7 @@ fn the_connection_banner_offers_retry_and_settings_only_after_a_failure() {
     );
     connection.mode = Some(Mode::Own);
     connection.phase = ConnectionPhase::Failed(String::new());
-    let own = view::connection_banner(&connection, None).unwrap();
+    let own = view::connection_banner(&connection, None, None).unwrap();
     assert_eq!(own.message, "The backend could not connect.");
     assert_eq!(
         own.own_backend,
@@ -656,16 +656,79 @@ fn the_connection_banner_offers_retry_and_settings_only_after_a_failure() {
     );
     connection.phase = ConnectionPhase::Failed("bad\u{202e}text".into());
     assert_eq!(
-        view::connection_banner(&connection, Some("ignored"))
+        view::connection_banner(&connection, Some("ignored"), None)
             .unwrap()
             .message,
         "badtext"
     );
     connection.phase = ConnectionPhase::Idle;
-    let saved =
-        view::connection_banner(&connection, Some("Could not read backend preferences.")).unwrap();
+    let saved = view::connection_banner(
+        &connection,
+        Some("Could not read backend preferences."),
+        None,
+    )
+    .unwrap();
     assert_eq!(saved.message, "Could not read backend preferences.");
     assert_eq!(saved.own_backend, None);
+}
+
+#[test]
+fn a_refused_explicit_shared_endpoint_is_named_in_the_banner_and_never_replaced() {
+    let connection = ui::Connection {
+        mode: Some(Mode::Shared),
+        phase: ConnectionPhase::Failed(
+            "Could not reach the backend: health connection refused. Check that it is running."
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let banner =
+        view::connection_banner(&connection, None, Some("http://127.0.0.1:42189/")).unwrap();
+    assert_eq!(banner.title, "Shared backend unavailable");
+    assert_eq!(
+        banner.message,
+        "Could not reach the backend: health connection refused. Check that it is running."
+    );
+    assert_eq!(
+        banner.endpoint.as_deref(),
+        Some(
+            "Endpoint http://127.0.0.1:42189/ is set in Settings. Clear it there to use this Mac's managed service."
+        )
+    );
+    assert_eq!(
+        banner.actions.map(|action| action.intent()),
+        [Intent::RetryConnection, Intent::Show(ui::Page::Settings)]
+    );
+    let managed = view::connection_banner(&connection, None, None).unwrap();
+    assert_eq!(managed.endpoint, None);
+    let own = ui::Connection {
+        mode: Some(Mode::Own),
+        ..connection.clone()
+    };
+    let own = view::connection_banner(&own, None, Some("http://127.0.0.1:42189/")).unwrap();
+    assert_eq!(own.title, "Own backend unavailable");
+    assert_eq!(own.endpoint, None);
+}
+
+#[test]
+fn the_top_bar_activity_names_only_the_connection_phase() {
+    let mut connection = ui::Connection {
+        mode: Some(Mode::Shared),
+        ..Default::default()
+    };
+    for (phase, label) in [
+        (ConnectionPhase::Idle, "not connected"),
+        (ConnectionPhase::Connecting, "connecting…"),
+        (ConnectionPhase::Reconnecting, "reconnecting…"),
+        (ConnectionPhase::Disconnecting, "disconnecting…"),
+        (
+            ConnectionPhase::Failed("Could not reach the backend.".into()),
+            "offline",
+        ),
+    ] {
+        connection.phase = phase;
+        assert_eq!(view::connection_activity(&connection), label);
+    }
 }
 
 fn open_session(revision: u64, id: &str) -> State {

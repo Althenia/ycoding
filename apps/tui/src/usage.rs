@@ -1,3 +1,6 @@
+use crate::chrome::{
+    BACKGROUND, BORDER, ERROR, INFO, LABEL, RAISED, SEPARATOR, SUBDUED, SUCCESS, TEXT, WARNING,
+};
 use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
     dialog::{PANEL, Panel, SELECTED, Select, SelectOption},
@@ -16,26 +19,8 @@ use unicode_width::UnicodeWidthStr as _;
 use ycoding_client::usage::{Coverage, coverage};
 use ycoding_client::{Client, Location, Scope};
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::Rgb { r, g, b }
-}
-
 /// The leading rows the Usage page hides under the top bar: the blank row and the title row.
 pub(crate) const PAGE_SKIP: usize = 2;
-const BACKGROUND: Color = rgb(0x11, 0x16, 0x22);
-const OFFSET: Color = rgb(0x18, 0x20, 0x32);
-const PLAIN: Color = rgb(0xff, 0xff, 0xff);
-const TEXT: Color = rgb(0xf2, 0xef, 0xe9);
-const SUBDUED: Color = rgb(0xb6, 0xc0, 0xd4);
-const BORDER: Color = rgb(0x2c, 0x3a, 0x54);
-const LABEL: Color = rgb(0x9a, 0xa6, 0xbe);
-const INFO: Color = rgb(0x82, 0xb4, 0xff);
-const INFO_SUBDUED: Color = rgb(0x5d, 0x8e, 0xc2);
-const SUCCESS: Color = rgb(0x6e, 0xe0, 0xa8);
-const SUCCESS_SUBDUED: Color = rgb(0x4f, 0xa8, 0x84);
-const WARNING: Color = rgb(0xf6, 0xc3, 0x6b);
-const WARNING_SUBDUED: Color = rgb(0xb4, 0x8f, 0x4a);
-const ERROR: Color = rgb(0xff, 0x87, 0x6b);
 
 const NAV_CELL: usize = 12;
 const DAY: f64 = 86_400_000.0;
@@ -315,7 +300,7 @@ enum Click {
 
 #[derive(Clone, Copy)]
 enum Tag {
-    Header,
+    Header(usize),
     Details,
 }
 
@@ -546,7 +531,10 @@ fn group(view: usize) -> &'static str {
 }
 
 fn view_label(view: usize) -> String {
-    let name = VIEWS[view];
+    let name = match VIEWS[view] {
+        "usage" => "quota",
+        name => name,
+    };
     name[..1].to_uppercase() + &name[1..]
 }
 
@@ -1182,7 +1170,7 @@ impl Usage {
             .iter()
             .position(|row| wire::field(row, "key") == self.selected.as_deref())
             .unwrap_or(0);
-        let page = self.report_viewport().0.max(1);
+        let page = self.report_viewport().max(1);
         let target = match key {
             Key::Up => Some(index.saturating_sub(1)),
             Key::Down => Some(index + 1),
@@ -1752,7 +1740,7 @@ impl Usage {
                 {
                     rows.push(vec![(
                         6,
-                        span("From is inclusive; To is exclusive.", PLAIN),
+                        span("From is inclusive; To is exclusive.", TEXT),
                         None,
                     )]);
                 }
@@ -1835,41 +1823,34 @@ impl Usage {
         if width == 0 || height == 0 {
             return canvas.frame();
         }
-        for y in 0..height {
-            canvas.fill(y, BACKGROUND);
-        }
-        canvas.draw(3, 1, width, &[span("Usage", PLAIN)]);
-        let actions = "r refresh  escape back";
-        canvas.draw(
-            width.saturating_sub(3 + cell_width(actions)),
-            1,
-            width,
-            &[span(actions, INFO)],
-        );
+        canvas.draw(3, 1, width, &[bold("Usage", TEXT)]);
         let right = width.saturating_sub(3);
-        self.hit(
-            1,
-            right.saturating_sub(22),
-            right.saturating_sub(13),
-            Click::Refresh,
-        );
-        self.hit(1, right.saturating_sub(11), right, Click::Back);
+        let actions = hints(&[("r", "refresh"), ("esc", "back")]);
+        let start = right.saturating_sub(actions.len());
+        if start > 9 {
+            canvas.place_from(start, 1, &actions);
+        }
+        self.hit(1, start, start + 9, Click::Refresh);
+        self.hit(1, right.saturating_sub(8), right, Click::Back);
+        let (kicker, scope) = self.kicker();
+        canvas.draw(3, 2, right, &[span(kicker, LABEL)]);
+        let scope_at = right.saturating_sub(cell_width(&scope));
+        if scope_at >= 6 + cell_width(kicker) {
+            canvas.draw(scope_at, 2, right, &[span(&scope, SUBDUED)]);
+        }
         let (footer, footer_lines) = self.footer(width);
         let footer_top = height.saturating_sub(footer.max(3));
         for (y, line) in footer_lines.iter().enumerate() {
             canvas.place(footer_top + (footer.max(3) - footer) / 2 + y, line);
         }
         self.navigation(&mut canvas);
-        let mut top = 6;
-        if self.backfilling && VIEWS[self.view] != "incidents" {
-            canvas.draw(
-                3,
-                top,
-                width - 3,
-                &[span("Loading older usage. Totals are partial.", WARNING)],
-            );
-            top += 1;
+        let notices = self.notice_rows(width);
+        for (y, row) in notices.iter().enumerate() {
+            let mut cells = vec![Glyph::blank(); 3];
+            cells.extend(row.iter().cloned());
+            canvas.place(6 + y, &cells);
         }
+        let top = 6 + notices.len();
         let bottom = footer_top.max(top);
         if self.report_view().is_none() {
             self.draw_simple(&mut canvas, top, bottom);
@@ -1887,70 +1868,182 @@ impl Usage {
         frame
     }
 
+    /// The view's kicker for the first visible row and the data scope shown at its right.
+    fn kicker(&self) -> (&'static str, String) {
+        match VIEWS[self.view] {
+            "overview" => (
+                "BACKEND ANALYTICS · RETAINED REQUEST HISTORY",
+                "YCoding backend".into(),
+            ),
+            "usage" => (
+                "PROVIDER-REPORTED QUOTA WINDOWS",
+                "Recorded consumption is not provider quota".into(),
+            ),
+            "incidents" => (
+                "RETAINED MODEL INCIDENTS · BACKEND-WIDE",
+                self.incidents
+                    .as_ref()
+                    .map(|state| state.range.label())
+                    .unwrap_or_default(),
+            ),
+            _ => (
+                "RETAINED ANALYTICS · NOT A BILL",
+                format!("All sessions · {}", self.range.label()),
+            ),
+        }
+    }
+
+    /// One `▌` notice per loading, refresh or failure state of the active view, in priority order.
+    fn notices(&self) -> Vec<(&str, Color)> {
+        let mut notices = Vec::new();
+        let view = VIEWS[self.view];
+        if self.backfilling && view != "incidents" {
+            notices.push(("Loading older usage. Totals are partial.", WARNING));
+        }
+        match view {
+            "overview" if self.summary.is_some() => {
+                if self.preparing {
+                    notices.push(("Preparing usage...", WARNING));
+                } else if self.summary_loading {
+                    notices.push((
+                        "Refreshing YCoding backend usage · showing previous data",
+                        WARNING,
+                    ));
+                }
+                if self.failed {
+                    notices.push((
+                        "YCoding backend usage refresh failed · showing stale data",
+                        ERROR,
+                    ));
+                }
+            }
+            "overview" => {}
+            "usage" => {
+                if self.preparing {
+                    notices.push(("Preparing usage...", WARNING));
+                }
+                if self.failed {
+                    notices.push(("Some provider usage could not be refreshed.", WARNING));
+                }
+            }
+            "incidents" => {
+                let Some(state) = &self.incidents else {
+                    return notices;
+                };
+                if let Some(error) = &state.range_error {
+                    notices.push((error, ERROR));
+                }
+                if state.report.loading && state.report.report.is_some() {
+                    notices.push(("Refreshing · showing previous data", WARNING));
+                }
+                if state.report.failed {
+                    notices.push((
+                        if state.report.stale {
+                            "Refresh failed · showing stale data · ctrl+r retry"
+                        } else {
+                            "Incident report could not be loaded. ctrl+r retry"
+                        },
+                        ERROR,
+                    ));
+                }
+            }
+            _ => {
+                if let Some(error) = &self.range_error
+                    && self.table_view().is_some()
+                {
+                    notices.push((error, ERROR));
+                }
+                if self.report.preparing {
+                    notices.push(("Preparing usage...", WARNING));
+                }
+                if self.report.loading && self.report.report.is_some() {
+                    notices.push(("Refreshing · showing previous data", WARNING));
+                }
+                if self.report.failed {
+                    notices.push((
+                        match (self.report.stale, self.table_view().is_some()) {
+                            (true, _) => "Refresh failed · showing stale data",
+                            (false, true) => "Usage report could not be loaded.",
+                            (false, false) => "Activity graph could not be loaded.",
+                        },
+                        ERROR,
+                    ));
+                }
+            }
+        }
+        notices
+    }
+
+    fn notice_rows(&self, width: usize) -> Vec<Vec<Glyph>> {
+        let inner = width.saturating_sub(6).max(1);
+        self.notices()
+            .into_iter()
+            .flat_map(|(text, ink)| wrap(&glyphs(&[span("▌ ", ink), span(text, ink)]), inner))
+            .collect()
+    }
+
+    fn body_top(&self) -> usize {
+        6 + self.notice_rows(self.size.get().0).len()
+    }
+
     fn footer(&self, width: usize) -> (usize, Vec<Vec<Glyph>>) {
-        let left = match VIEWS[self.view] {
-            "incidents" => "Retained model incidents · backend-wide",
-            _ if self.report_view().is_some() => "Retained analytics · not a bill",
-            "overview" => "Backend analytics · retained request history",
-            _ => "Provider-reported quota windows",
-        };
-        let right = format!(
-            "←→/Tab views · ↑↓ {} · r refresh · escape back",
+        let mut items = vec![("←→", "views")];
+        items.push((
+            "↑↓",
             if self.report_view().is_some() {
                 "select"
             } else {
                 "scroll"
-            }
-        );
-        let rows = flex_row(
-            &[
-                glyphs(&[span(left, SUBDUED)]),
-                glyphs(&[span(&right, SUBDUED)]),
-            ],
-            1,
-            width.saturating_sub(6),
-        )
-        .0
-        .into_iter()
-        .map(|row| {
-            let mut cells = vec![Glyph::blank(); 3];
-            cells.extend(row);
-            cells
-        })
-        .collect::<Vec<_>>();
+            },
+        ));
+        if self.table_view().is_some() {
+            items.push(("enter", "details"));
+        }
+        items.extend([("r", "refresh"), ("esc", "back")]);
+        let rows = wrap(&hints(&items), width.saturating_sub(6).max(1))
+            .into_iter()
+            .map(|row| {
+                let mut cells = vec![Glyph::blank(); 3];
+                cells.extend(row);
+                cells
+            })
+            .collect::<Vec<_>>();
         (rows.len(), rows)
     }
 
     fn navigation(&self, canvas: &mut Canvas) {
         let count = ((canvas.width + 1).saturating_sub(6) / (NAV_CELL + 1)).max(1);
         let start = self.view.min(VIEWS.len().saturating_sub(count));
+        let end = VIEWS.len().min(start + count);
         let mut x = 3;
-        for (index, view) in (start..VIEWS.len().min(start + count)).enumerate() {
+        for (index, view) in (start..end).enumerate() {
             if index > 0 {
                 x += 1;
             }
             let label = view_label(view);
-            let end = (x + NAV_CELL).min(canvas.width - 3);
+            let limit = (x + NAV_CELL).min(canvas.width.saturating_sub(3));
             if view == self.view {
-                canvas.draw(x, 4, end, &[bold(&label, INFO)]);
-                canvas.draw(x, 5, end, &[span(&"▔".repeat(label.len()), INFO)]);
+                canvas.draw(x, 4, limit, &[bold(&label, INFO)]);
+                canvas.draw(x, 5, limit, &[span(&"▔".repeat(cell_width(&label)), INFO)]);
             } else {
-                canvas.draw(x, 4, end, &[span(&label, SUBDUED)]);
+                canvas.draw(x, 4, limit, &[span(&label, SUBDUED)]);
             }
             self.hit(4, x, x + NAV_CELL, Click::View(view));
             x += NAV_CELL;
+        }
+        if start > 0 {
+            canvas.draw(1, 4, 2, &[span("‹", SUBDUED)]);
+        }
+        if end < VIEWS.len() && canvas.width > 3 {
+            canvas.draw(canvas.width - 2, 4, canvas.width - 1, &[span("›", SUBDUED)]);
         }
     }
 
     fn simple_viewport(&self) -> usize {
         let (width, height) = self.size.get();
-        let mut top = 6;
-        if self.backfilling {
-            top += 1;
-        }
         height
             .saturating_sub(self.footer(width).0.max(3))
-            .saturating_sub(top)
+            .saturating_sub(self.body_top())
     }
 
     fn hit(&self, y: usize, from: usize, to: usize, click: Click) {
@@ -1998,23 +2091,15 @@ impl Usage {
                     canvas.width.saturating_sub(4),
                     Click::Key(Key::Char('d')),
                 ),
-                Tag::Header => {
-                    let name = overview_name(canvas.width);
+                Tag::Header(measure) => {
+                    let Some(columns) = OverviewColumns::new(measure) else {
+                        continue;
+                    };
                     let mut x = 3;
-                    for (index, (sort, width)) in [
-                        (Sort::Key, name + 1),
-                        (Sort::Steps, 7),
-                        (Sort::Input, 11),
-                        (Sort::Output, 14),
-                        (Sort::Reasoning, 10),
-                        (Sort::CacheRead, 17),
-                        (Sort::Cost, 16),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let width = width + usize::from(index > 0);
-                        self.hit(y, x, x + width, Click::Key(Key::Char(sort.bind())));
+                    for (sort, _, width) in columns.cells() {
+                        if let Some(sort) = sort {
+                            self.hit(y, x, x + width, Click::Key(Key::Char(sort.bind())));
+                        }
                         x += width;
                     }
                 }
@@ -2052,49 +2137,44 @@ impl Usage {
 impl Usage {
     fn simple_layout(&self, measure: usize, draw: usize) -> (Vec<Vec<Glyph>>, Vec<(usize, Tag)>) {
         let mut blocks = Vec::new();
-        let overview = self.view == 0;
-        if self.view <= 1 && self.preparing {
-            blocks.push(Block::text(&[span("Preparing usage...", WARNING)]));
-        }
-        if overview && !self.preparing && self.summary_loading && self.summary.is_some() {
-            blocks.push(Block::text(&[span(
-                "Refreshing YCoding backend usage · showing previous data",
-                WARNING,
-            )]));
-        }
-        if overview && self.failed && self.summary.is_some() {
-            blocks.push(Block::text(&[span(
-                "YCoding backend usage refresh failed · showing stale data",
-                ERROR,
-            )]));
-        }
-        if self.view == 1 && self.failed {
-            blocks.push(Block::text(&[span(
-                "Some provider usage could not be refreshed.",
-                WARNING,
-            )]));
-        }
         let width = self.size.get().0;
-        if overview && let Some(live) = &self.live {
-            self.live_blocks(live, width, &mut blocks);
-        }
-        if overview && let Some(summary) = &self.summary {
-            self.overview_blocks(summary, width, &mut blocks);
+        if self.view == 0 {
+            match &self.summary {
+                Some(summary) => {
+                    for row in figures(&overview_figures(summary), measure) {
+                        blocks.push(Block::Text(row));
+                    }
+                }
+                None => {
+                    let (title, message, ink) = if self.failed {
+                        (
+                            "Usage unavailable",
+                            "YCoding backend usage could not be loaded.",
+                            ERROR,
+                        )
+                    } else if self.preparing {
+                        ("Preparing usage", "Preparing usage...", TEXT)
+                    } else if self.summary_loading {
+                        ("Loading usage", "Loading YCoding backend usage...", TEXT)
+                    } else {
+                        (
+                            "No retained usage yet",
+                            "No retained usage is reported across the YCoding backend.",
+                            TEXT,
+                        )
+                    };
+                    blocks.extend(empty(title, message, ink).map(Block::Text));
+                }
+            }
+            if let Some(live) = &self.live {
+                self.live_blocks(live, measure, &mut blocks);
+            }
+            if let Some(summary) = &self.summary {
+                self.overview_blocks(summary, measure, &mut blocks);
+            }
         }
         if self.view == 1 {
             self.quota_blocks(width.saturating_sub(7).max(1), &mut blocks);
-        }
-        if overview && self.summary.is_none() {
-            let text = if self.failed {
-                "YCoding backend usage could not be loaded."
-            } else if self.preparing {
-                "Preparing usage..."
-            } else if self.summary_loading {
-                "Loading YCoding backend usage..."
-            } else {
-                "No retained usage is reported across the YCoding backend."
-            };
-            blocks.push(Block::text(&[span(text, SUBDUED)]));
         }
         let mut rows = Vec::new();
         let mut tags = Vec::new();
@@ -2105,27 +2185,16 @@ impl Usage {
         (rows, tags)
     }
 
-    fn live_blocks(&self, live: &Value, width: usize, blocks: &mut Vec<Block>) {
-        let rule = "─".repeat(width.saturating_sub(6).clamp(1, 96));
+    fn live_blocks(&self, live: &Value, measure: usize, blocks: &mut Vec<Block>) {
         blocks.push(Block::Blank);
-        blocks.push(Block::text(&[span("LIVE · YCODING BACKEND", SUBDUED)]));
-        blocks.push(Block::text(&[span(&rule, BORDER)]));
-        if self.live_failed {
-            blocks.push(Block::text(&[span(
-                "Live updates paused · refresh to resume",
-                WARNING,
-            )]));
-        }
         let active = number(&live["active"]);
         let mut line = vec![
+            span("LIVE   ", LABEL),
+            span("● ", if active > 0.0 { SUCCESS } else { SUBDUED }),
+            bold(&format!("{} active", format_number(active)), TEXT),
             span(
-                &format!("{} active", format_number(active)),
-                if active > 0.0 { SUCCESS } else { SUBDUED },
-            ),
-            span(" · ", SUBDUED),
-            span(
-                &format!("{} streaming", format_number(number(&live["streaming"]))),
-                PLAIN,
+                &format!(" · {} streaming", format_number(number(&live["streaming"]))),
+                SUBDUED,
             ),
         ];
         if let Some(rate) = live["outputTokensPerSecond"].as_f64() {
@@ -2136,7 +2205,7 @@ impl Usage {
             ));
         }
         let history = live["history"].as_array().map_or(&[][..], |v| v);
-        let keep = width.saturating_sub(20).clamp(1, 60);
+        let keep = measure.saturating_sub(14).clamp(1, 60);
         let points = &history[history.len().saturating_sub(keep)..];
         if points
             .iter()
@@ -2146,29 +2215,39 @@ impl Usage {
                 .iter()
                 .map(|point| number(&point["outputTokensPerSecond"]))
                 .collect::<Vec<_>>();
-            line.push(span(&format!(" {}", speed_trend(&values)), SUBDUED));
+            line.push(span(&format!("  {}", speed_trend(&values)), INFO));
         }
-        blocks.push(Block::text(&line));
+        blocks.push(Block::Text(ruled(glyphs(&line), measure)));
+        if self.live_failed {
+            blocks.push(Block::text(&[span(
+                "▌ Live updates paused · refresh to resume",
+                WARNING,
+            )]));
+        }
         for entry in live["models"].as_array().into_iter().flatten() {
+            let identity = model_identity(&entry["model"]);
             let rate = entry["outputTokensPerSecond"]
                 .as_f64()
                 .map(|rate| format!(" · {}", tokens_per_second(rate)))
                 .unwrap_or_default();
-            let text = format!(
-                "  {} · {} active · {} streaming{rate}",
-                model_identity(&entry["model"]),
-                js_number(number(&entry["active"])),
-                js_number(number(&entry["streaming"])),
+            let text = truncate(
+                &format!(
+                    "{identity} · {} active · {} streaming{rate}",
+                    js_number(number(&entry["active"])),
+                    js_number(number(&entry["streaming"])),
+                ),
+                measure.saturating_sub(2).max(1),
             );
-            blocks.push(Block::text(&[span(
-                &truncate(&text, width.saturating_sub(6).max(1)),
-                SUBDUED,
-            )]));
+            let lead = identity.graphemes(true).count();
+            let mut cells = glyphs(&[span(&text, SUBDUED)]);
+            for cell in cells.iter_mut().take(lead) {
+                cell.fg = TEXT;
+            }
+            blocks.push(Block::Indented(2, cells));
         }
     }
 
-    fn overview_blocks(&self, summary: &Value, width: usize, blocks: &mut Vec<Block>) {
-        let mut items = vec![OverviewItem::summary(summary)];
+    fn overview_blocks(&self, summary: &Value, measure: usize, blocks: &mut Vec<Block>) {
         let mut models = summary["models"]
             .as_array()
             .into_iter()
@@ -2185,104 +2264,121 @@ impl Usage {
             let order = if ascending { order } else { order.reverse() };
             order.then_with(|| locale_compare(&left.model, &right.model))
         });
+        let metric = if sort == Sort::Key {
+            Sort::Tokens
+        } else {
+            sort
+        };
+        let peak = models
+            .iter()
+            .map(|item| item.value(metric))
+            .fold(0.0, f64::max);
+        let mut items = vec![OverviewItem::summary(summary)];
         items.extend(models);
-        let name = overview_name(width);
-        let fits = width.saturating_sub(7).max(1) >= 20 + OVERVIEW_RESERVED;
         blocks.push(Block::Blank);
-        blocks.push(Block::text(&[span(
-            "RETAINED MODEL BREAKDOWN · YCODING BACKEND",
-            SUBDUED,
-        )]));
-        blocks.push(Block::text(&[span(
-            &"─".repeat(width.saturating_sub(6).clamp(1, 96)),
-            BORDER,
-        )]));
-        if fits {
-            let columns = [
-                (Sort::Key, "MODEL", name + 1),
-                (Sort::Steps, "STEPS", 7),
-                (Sort::Input, "INPUT", 11),
-                (Sort::Output, "OUTPUT", 14),
-                (Sort::Reasoning, "REASONING", 10),
-                (Sort::CacheRead, "CACHE R/W", 17),
-                (Sort::Cost, "COST", 16),
-            ];
-            let mut header = String::new();
-            for (index, (key, label, width)) in columns.into_iter().enumerate() {
-                let mut column = String::new();
-                if index > 0 {
-                    column.push('\u{a0}');
-                    column.push_str(&pad_start(label, width - 1));
-                } else {
-                    column.push_str(&pad_end(label, width - 1));
-                }
-                column.push(if key == sort {
-                    if ascending { '▲' } else { '▼' }
-                } else {
-                    '\u{a0}'
-                });
-                header.extend(column.chars().take(width + usize::from(index > 0)));
-            }
-            blocks.push(Block::Tagged(
-                Tag::Header,
-                glyphs(&[span(&header, SUBDUED)]),
-            ));
-        }
-        for (index, item) in items.iter().enumerate() {
-            let identity = if index == 0 { "Total" } else { &item.model };
-            let color = if index == 0 { INFO } else { TEXT };
-            if !fits {
-                blocks.push(Block::Blank);
+        blocks.push(Block::Text(ruled(
+            glyphs(&[span("MODELS · retained by model", LABEL)]),
+            measure,
+        )));
+        let Some(columns) = OverviewColumns::new(measure) else {
+            for (index, item) in items.iter().enumerate() {
+                let total = index == 0;
+                let identity = if total { "Total" } else { &item.model };
                 let spent = if item.spent.is_empty() {
                     String::new()
                 } else {
                     format!(" · {}", item.spent)
                 };
-                blocks.push(Block::text(&[span(
-                    &format!(
-                        "{identity} · {} in · {} out{spent}",
-                        item.input, item.output
-                    ),
-                    color,
+                blocks.push(Block::Blank);
+                blocks.push(Block::text(&[styled(
+                    &truncate(identity, measure),
+                    TEXT,
+                    total,
                 )]));
-                blocks.push(Block::text(&[span(
-                    &format!(
-                        " steps {} · reasoning {} · cache {}/{}",
-                        item.steps, item.reasoning, item.cache_read, item.cache_write
-                    ),
-                    SUBDUED,
-                )]));
-                continue;
+                blocks.push(Block::Indented(
+                    2,
+                    glyphs(&[span(
+                        &format!("{} in · {} out{spent}", item.input, item.output),
+                        TEXT,
+                    )]),
+                ));
+                blocks.push(Block::Indented(
+                    2,
+                    glyphs(&[span(
+                        &format!(
+                            "steps {} · reasoning {} · cache {}/{}",
+                            item.steps, item.reasoning, item.cache_read, item.cache_write
+                        ),
+                        SUBDUED,
+                    )]),
+                ));
             }
-            blocks.push(Block::text(&[
-                span(&pad_end(&truncate(identity, name), name), color),
-                span(" ", PLAIN),
-                span(&pad_start(&item.steps, 7), PLAIN),
-                span(" ", PLAIN),
-                span(&pad_start(&item.input, 11), SUCCESS),
-                span(" ", PLAIN),
-                span(&pad_start(&item.output, 14), WARNING_SUBDUED),
-                span(" ", PLAIN),
-                span(&pad_start(&item.reasoning, 10), LABEL),
-                span(" ", PLAIN),
-                span(
-                    &pad_start(&format!("{}/{}", item.cache_read, item.cache_write), 17),
-                    INFO,
+            return;
+        };
+        let mut header = Vec::new();
+        for (key, label, width) in columns.cells() {
+            let sorted = key == Some(sort);
+            let caption = match key {
+                Some(_) if sorted => format!("{label}{}", if ascending { '▲' } else { '▼' }),
+                _ => label.to_owned(),
+            };
+            let caption = if key == Some(Sort::Key) {
+                pad_end(&caption, width)
+            } else {
+                pad_start(&caption, width)
+            };
+            header.push(styled(&caption, if sorted { INFO } else { LABEL }, sorted));
+        }
+        blocks.push(Block::Tagged(Tag::Header(measure), glyphs(&header)));
+        for (index, item) in items.iter().enumerate() {
+            let total = index == 0;
+            let identity = if total { "Total" } else { &item.model };
+            let ink = |key: Sort| {
+                if total || key == sort { TEXT } else { SUBDUED }
+            };
+            let mut spans = vec![styled(
+                &pad_end(&truncate(identity, columns.name - 1), columns.name),
+                TEXT,
+                total,
+            )];
+            for (key, value, width) in [
+                (Sort::Steps, item.steps.clone(), 7),
+                (Sort::Input, item.input.clone(), 10),
+                (Sort::Output, item.output.clone(), 9),
+                (Sort::Reasoning, item.reasoning.clone(), 10),
+                (
+                    Sort::CacheRead,
+                    format!("{}/{}", item.cache_read, item.cache_write),
+                    15,
                 ),
-                span(" ", PLAIN),
-                span(&pad_start(&item.spent, 16), SUCCESS_SUBDUED),
-            ]));
+                (Sort::Cost, item.spent.clone(), 10),
+            ] {
+                spans.push(styled(
+                    &format!(" {}", pad_start(&value, width)),
+                    ink(key),
+                    total,
+                ));
+            }
+            let mut cells = glyphs(&spans);
+            if columns.meter > 0 && !total {
+                cells.push(Glyph::blank());
+                cells.push(Glyph::blank());
+                cells.extend(meter(item.value(metric) / peak, columns.meter, INFO));
+            }
+            blocks.push(Block::Text(cells));
         }
     }
 
     fn quota_blocks(&self, width: usize, blocks: &mut Vec<Block>) {
         let now = self.now();
         let link = if self.details {
-            "Hide details · d"
+            "hide details"
         } else {
-            "Details · d"
+            "details"
         };
-        blocks.push(Block::Tagged(Tag::Details, glyphs(&[span(link, INFO)])));
+        let mut heading = glyphs(&[span("PROVIDER QUOTAS   ", LABEL)]);
+        heading.extend(hints(&[("d", link)]));
+        blocks.push(Block::Tagged(Tag::Details, heading));
         let forecast = if self.failed {
             None
         } else {
@@ -2295,8 +2391,33 @@ impl Usage {
         let as_of = forecast.and_then(|forecast| forecast["asOf"].as_f64());
         let snapshots = visible_snapshots(&self.snapshots);
         for &snapshot in &snapshots {
-            self.quota_section(snapshot, quotas, as_of.unwrap_or(now), blocks);
+            self.quota_section(snapshot, quotas, as_of.unwrap_or(now), width, blocks);
         }
+        if self.quota_error.is_none() && snapshots.is_empty() {
+            let (title, message, ink) = if self.quota_preparing {
+                ("Preparing quotas", "Preparing provider quotas...", TEXT)
+            } else if self.refreshing {
+                ("Loading quotas", "Loading provider quotas...", TEXT)
+            } else if self.failed {
+                (
+                    "Quotas unavailable",
+                    "Provider quotas could not be loaded.",
+                    ERROR,
+                )
+            } else {
+                (
+                    "No provider quotas",
+                    "No provider quotas are reported.",
+                    TEXT,
+                )
+            };
+            blocks.extend(empty(title, message, ink).map(Block::Text));
+        }
+        blocks.push(Block::Blank);
+        blocks.push(Block::Text(ruled(
+            glyphs(&[span("RECORDED CONSUMPTION · YCoding backend", LABEL)]),
+            width,
+        )));
         if let Some(message) = &self.quota_error {
             blocks.push(Block::text(&[span(message, ERROR)]));
         } else if self.quota_preparing {
@@ -2311,18 +2432,6 @@ impl Usage {
                 blocks,
             );
         }
-        if self.quota_error.is_none() && snapshots.is_empty() {
-            let text = if self.quota_preparing {
-                "Preparing provider quotas..."
-            } else if self.refreshing {
-                "Loading provider quotas..."
-            } else if self.failed {
-                "Provider quotas could not be loaded."
-            } else {
-                "No provider quotas are reported."
-            };
-            blocks.push(Block::text(&[span(text, SUBDUED)]));
-        }
     }
 
     fn quota_section(
@@ -2330,11 +2439,13 @@ impl Usage {
         snapshot: &Value,
         quotas: Option<&Vec<Value>>,
         as_of: f64,
+        width: usize,
         blocks: &mut Vec<Block>,
     ) {
         let now = self.now();
         let status = wire::field(snapshot, "status").unwrap_or("");
-        let fresh = if matches!(status, "available" | "stale") {
+        let healthy = matches!(status, "available" | "stale");
+        let fresh = if healthy {
             freshness(snapshot, now)
         } else {
             status.to_owned()
@@ -2342,64 +2453,76 @@ impl Usage {
         let profile = wire::field(snapshot, "profile")
             .map(|profile| format!(" · {profile}"))
             .unwrap_or_default();
-        blocks.push(Block::text(&[span(
-            &format!(
-                "{}{profile} · {fresh}",
-                wire::field(snapshot, "label").unwrap_or("")
-            ),
-            INFO,
-        )]));
+        blocks.push(Block::Blank);
+        blocks.push(Block::text(&[
+            bold(wire::field(snapshot, "label").unwrap_or(""), TEXT),
+            span(&format!("{profile} · "), SUBDUED),
+            span(&fresh, if healthy { SUBDUED } else { WARNING }),
+        ]));
         if self.details {
-            blocks.push(Block::text(&[span(
-                &format!(
-                    " Source {} · Stability {}",
-                    humanize(wire::field(snapshot, "source").unwrap_or("")),
-                    humanize(wire::field(snapshot, "stability").unwrap_or(""))
-                ),
-                SUBDUED,
-            )]));
+            blocks.push(Block::Indented(
+                2,
+                glyphs(&[span(
+                    &format!(
+                        "Source {} · Stability {}",
+                        humanize(wire::field(snapshot, "source").unwrap_or("")),
+                        humanize(wire::field(snapshot, "stability").unwrap_or(""))
+                    ),
+                    SUBDUED,
+                )]),
+            ));
         }
         let windows = snapshot["windows"].as_array().map_or(&[][..], |v| v);
+        let label = windows
+            .iter()
+            .map(|window| cell_width(wire::field(window, "label").unwrap_or("")))
+            .max()
+            .unwrap_or(0)
+            .min(18);
+        let gauge = (width / 4).clamp(10, 32);
         let mut previous: Option<&Value> = None;
         for window in windows {
             let group = &window["group"];
             if group.is_string() && previous.is_none_or(|previous| previous["group"] != *group) {
-                blocks.push(Block::text(&[span(
-                    &format!(" {}", group.as_str().unwrap_or("")),
-                    LABEL,
-                )]));
+                blocks.push(Block::Indented(
+                    2,
+                    glyphs(&[span(group.as_str().unwrap_or(""), LABEL)]),
+                ));
             }
             previous = Some(window);
-            let ratio = quota_ratio(window);
-            let reset = window["resetAt"].as_f64();
-            let deadline = relative_deadline(reset, now);
-            let color = match ratio {
-                Some(ratio) if ratio >= 90.0 => ERROR,
-                Some(ratio) if ratio >= 70.0 => WARNING,
-                _ => SUCCESS,
-            };
-            let bar = ratio
-                .and_then(progress_bar)
-                .map(|bar| format!("{bar} "))
-                .unwrap_or_default();
-            let deadline = deadline
+            let ratio = quota_ratio(window).filter(|ratio| ratio.is_finite());
+            let deadline = relative_deadline(window["resetAt"].as_f64(), now)
                 .map(|text| format!(" · {text}"))
                 .unwrap_or_default();
-            blocks.push(Block::text(&[
-                span(
-                    &format!(" {} ", wire::field(window, "label").unwrap_or("")),
-                    PLAIN,
+            let mut cells = glyphs(&[span(
+                &pad_end(
+                    &truncate(wire::field(window, "label").unwrap_or(""), label),
+                    label,
                 ),
-                span(&bar, color),
-                span(&format!("{}{deadline}", window_value(window)), PLAIN),
-            ]));
+                TEXT,
+            )]);
+            cells.extend(glyphs(&[span("  ", TEXT)]));
+            if let Some(ratio) = ratio {
+                let ink = match ratio {
+                    ratio if ratio >= 90.0 => ERROR,
+                    ratio if ratio >= 70.0 => WARNING,
+                    _ => SUCCESS,
+                };
+                cells.extend(meter(ratio / 100.0, gauge, ink));
+                cells.extend(glyphs(&[span("  ", TEXT)]));
+            }
+            cells.extend(glyphs(&[span(
+                &format!("{}{deadline}", window_value(window)),
+                TEXT,
+            )]));
+            blocks.push(Block::Indented(2, cells));
             let matching = quotas.and_then(|quotas| {
                 ycoding_client::quota::dashboard_forecast(&self.snapshots, quotas, snapshot, window)
             });
             match matching {
                 Some(quota) if self.details => {
                     for line in forecast_lines(quota, now, as_of) {
-                        blocks.push(Block::text(&[span(&line, SUBDUED)]));
+                        blocks.push(Block::Indented(4, glyphs(&[span(&line, SUBDUED)])));
                     }
                 }
                 Some(quota) => {
@@ -2409,7 +2532,7 @@ impl Usage {
                         let (pace, tone) = pace_summary(&quota["pace"], now, as_of);
                         line.push(span(&format!(" · Pace: {pace}"), tone));
                     }
-                    blocks.push(Block::text(&line));
+                    blocks.push(Block::Indented(4, glyphs(&line)));
                 }
                 None => {
                     let reason = if self.failed {
@@ -2419,27 +2542,24 @@ impl Usage {
                     } else {
                         "No matching quota observation"
                     };
-                    blocks.push(Block::text(&[span(
-                        &format!("Forecast unavailable · {reason}"),
-                        SUBDUED,
-                    )]));
+                    blocks.push(Block::Indented(
+                        4,
+                        glyphs(&[span(&format!("Forecast unavailable · {reason}"), SUBDUED)]),
+                    ));
                 }
             }
-            blocks.push(Block::Blank);
         }
         if let Some(message) = wire::field(snapshot, "message") {
-            blocks.push(Block::text(&[span(&format!(" {message}"), SUBDUED)]));
+            blocks.push(Block::Indented(2, glyphs(&[span(message, SUBDUED)])));
         } else if windows.is_empty() {
-            blocks.push(Block::text(&[span(
-                " Quota information is not reported.",
-                SUBDUED,
-            )]));
+            blocks.push(Block::Indented(
+                2,
+                glyphs(&[span("Quota information is not reported.", SUBDUED)]),
+            ));
         }
-        blocks.push(Block::Blank);
     }
 
     fn recorded(&self, rates: Option<&Vec<Value>>, width: usize, blocks: &mut Vec<Block>) {
-        blocks.push(Block::text(&[span("Recorded consumption · Backend", INFO)]));
         let Some(rates) = rates else {
             blocks.push(Block::text(&[span(
                 "Recorded consumption unavailable",
@@ -2473,15 +2593,15 @@ impl Usage {
                 tail.push(span(PARTIAL, WARNING));
             }
             if stacked {
-                blocks.push(Block::text(&[span(&row.0, SUBDUED)]));
+                blocks.push(Block::text(&[span(&row.0, TEXT)]));
                 let mut line = vec![span(&measures, SUBDUED)];
                 line.extend(tail);
                 blocks.push(Block::text(&line));
             } else {
-                let mut line = vec![span(
-                    &format!("{}{measures}", pad_end(&row.0, identity.max(0) as usize)),
-                    SUBDUED,
-                )];
+                let mut line = vec![
+                    span(&pad_end(&row.0, identity.max(0) as usize), TEXT),
+                    span(&measures, SUBDUED),
+                ];
                 line.extend(tail);
                 blocks.push(Block::text(&line));
             }
@@ -2503,30 +2623,21 @@ impl Usage {
         }
     }
 
-    fn report_viewport(&self) -> (usize, bool) {
+    fn report_viewport(&self) -> usize {
         let (width, height) = self.size.get();
-        let narrow = width.saturating_sub(6) < 144;
-        let mut top = 6 + usize::from(self.backfilling);
+        let inner = width.saturating_sub(6).max(1);
         let bottom = height.saturating_sub(self.footer(width).0.max(3));
-        if self.range_error.is_some() {
-            top += 1;
+        let head = match (self.table_view(), &self.report.report) {
+            (Some(view), Some(report)) => self.report_head(view, report, inner).0.len(),
+            _ => 0,
+        } + 1;
+        let foot = 1 + self.scope_lines(width).len() + self.sort_rows(width).len();
+        let rows = bottom.saturating_sub(self.body_top() + head + foot).max(1);
+        if Table::new(inner).is_none() {
+            rows / 2
+        } else {
+            rows
         }
-        if self.report.preparing {
-            top += 1;
-        }
-        if self.report.loading && self.report.report.is_some() {
-            top += 1;
-        }
-        if self.report.failed {
-            top += 1;
-        }
-        let fixed = 5
-            + usize::from(!narrow)
-            + usize::from(self.table_view().map(|view| self.group_of(view)) == Some("task"))
-            + self.scope_lines(width).len()
-            + self.sort_rows(width).len();
-        let rows = bottom.saturating_sub(top + fixed).max(1);
-        (if narrow { rows / 2 } else { rows }, narrow)
     }
 
     fn scope_lines(&self, width: usize) -> Vec<Vec<Glyph>> {
@@ -2549,16 +2660,115 @@ impl Usage {
                 format_number((offset + rows) as f64)
             )
         };
+        let metered = if sort == Sort::Key {
+            Sort::Tokens
+        } else {
+            sort
+        };
         let text = format!(
-            "Scope: All sessions · Range: {} · Sort: {} {} · {page}",
-            self.range.label(),
+            "Sort: {} {} · {page} · Meters compare {} on this page",
             sort.label(),
-            if ascending { "ascending" } else { "descending" }
+            if ascending { "ascending" } else { "descending" },
+            metered.label(),
         );
         wrap(
             &glyphs(&[span(&text, SUBDUED)]),
             width.saturating_sub(6).max(1),
         )
+    }
+
+    /// The rows above a report table: the Total figures, the inclusive-task caution, the keyed
+    /// filter row with the pointer target of each filter when it fits on one row, and the cobalt
+    /// lead-in rule.
+    fn report_head(
+        &self,
+        view: usize,
+        report: &Value,
+        inner: usize,
+    ) -> (Vec<Vec<Glyph>>, Vec<FilterHit>) {
+        let total = &report["total"];
+        let gap = || span("   ", SUBDUED);
+        let mut items = vec![glyphs(&[
+            span("TOTAL   ", LABEL),
+            bold(&format_number(number(&total["logical"])), TEXT),
+            span(" steps", SUBDUED),
+        ])];
+        let tokens = token_total(total, format_number);
+        if !tokens.is_empty() {
+            items.push(glyphs(&[bold(&tokens, TEXT), span(" tokens", SUBDUED)]));
+        }
+        if let Some(note) = coverage(total).and_then(Coverage::note) {
+            items.push(glyphs(&[span(&note, WARNING)]));
+        }
+        let cost = cost_label(total);
+        if !cost.is_empty() {
+            let ink = if cost.contains("incomplete") {
+                WARNING
+            } else {
+                TEXT
+            };
+            items.push(glyphs(&[bold(&cost, ink)]));
+        }
+        let mut rows = arrange(&items, &[], inner)
+            .0
+            .into_iter()
+            .flat_map(|row| wrap(&row, inner))
+            .collect::<Vec<_>>();
+        let group = self.group_of(view);
+        if group == "task" {
+            rows.extend(wrap(
+                &glyphs(&[span(
+                    "Inclusive task rows overlap; do not add them for a family total.",
+                    SUBDUED,
+                )]),
+                inner,
+            ));
+        }
+        let named = GROUPS
+            .iter()
+            .find(|(key, _)| *key == group)
+            .map_or(group, |(_, label)| label);
+        let range = self.range.label();
+        let mut items = vec![
+            ('b', "group", Some(named.to_owned())),
+            ('f', "range", Some(range)),
+        ];
+        for (field, (_, bind, _)) in FILTERS.iter().enumerate() {
+            let label = ["provider", "profile", "model", "effort"][field];
+            items.push((*bind, label, self.filters[field].clone()));
+        }
+        let mut line: Vec<Glyph> = Vec::new();
+        let mut places = Vec::new();
+        for (index, (key, label, value)) in items.into_iter().enumerate() {
+            let set = index > 1 && value.is_some();
+            let item = glyphs(&[
+                bold(&key.to_string(), TEXT),
+                span(&format!(" {label} "), SUBDUED),
+                span(
+                    value.as_deref().unwrap_or("any"),
+                    if set {
+                        INFO
+                    } else if value.is_some() {
+                        TEXT
+                    } else {
+                        SUBDUED
+                    },
+                ),
+            ]);
+            if !line.is_empty() && line.len() + 3 + item.len() > inner {
+                rows.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.extend(glyphs(&[gap()]));
+            }
+            let from = line.len();
+            line.extend(item);
+            places.push((rows.len(), from, line.len().min(inner), key));
+            line.truncate(inner);
+        }
+        rows.push(line);
+        rows.push(lead_rule(inner));
+        (rows, places)
     }
 
     fn draw_report(&self, canvas: &mut Canvas, top: usize, bottom: usize) {
@@ -2567,155 +2777,102 @@ impl Usage {
         };
         let width = canvas.width;
         let inner = width.saturating_sub(6).max(1);
-        let narrow = inner < 144;
-        let mut y = top;
-        let line = |canvas: &mut Canvas, y: &mut usize, spans: &[Span]| {
-            for row in wrap(&glyphs(spans), inner) {
-                if *y < bottom {
-                    let mut cells = vec![Glyph::blank(); 3];
-                    cells.extend(row);
-                    canvas.place(*y, &cells);
-                }
-                *y += 1;
+        let place = |canvas: &mut Canvas, y: usize, row: Vec<Glyph>| {
+            if y < bottom {
+                let mut cells = vec![Glyph::blank(); 3];
+                cells.extend(row);
+                canvas.place(y, &cells);
             }
         };
-        if let Some(error) = &self.range_error {
-            line(canvas, &mut y, &[span(error, ERROR)]);
-        }
-        if self.report.preparing {
-            line(canvas, &mut y, &[span("Preparing usage...", WARNING)]);
-        }
-        if self.report.loading && self.report.report.is_some() {
-            line(
-                canvas,
-                &mut y,
-                &[span("Refreshing · showing previous data", WARNING)],
-            );
-        }
-        if self.report.failed {
-            let text = if self.report.stale {
-                "Refresh failed · showing stale data"
-            } else {
-                "Usage report could not be loaded."
-            };
-            line(canvas, &mut y, &[span(text, ERROR)]);
-        }
-        if self.report.report.is_none() && self.report.loading {
-            line(canvas, &mut y, &[span("Loading usage...", SUBDUED)]);
-        }
         let Some(report) = &self.report.report else {
+            let state = if self.report.loading {
+                Some(("Loading report", "Loading usage...", TEXT))
+            } else if self.report.failed {
+                Some(("Report unavailable", "Press r to try again.", ERROR))
+            } else {
+                None
+            };
+            for (at, row) in state
+                .map(|(title, message, ink)| empty(title, message, ink))
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                place(canvas, top + at, row);
+            }
             return;
         };
         let group = self.group_of(view);
         let (sort, ascending) = self.sort_of(view);
-        line(
-            canvas,
-            &mut y,
-            &[bold(
-                &format!(
-                    "{} · All sessions · Group {group}{}",
-                    view_label(view),
-                    self.filters[3]
-                        .as_ref()
-                        .map(|effort| format!(" · selected effort {effort}"))
-                        .unwrap_or_default()
-                ),
-                TEXT,
-            )],
-        );
-        if !narrow {
-            line(
-                canvas,
-                &mut y,
-                &[span(
-                    "b group · p provider · l profile · m model · e selected effort",
-                    SUBDUED,
-                )],
-            );
+        let (head, places) = self.report_head(view, report, inner);
+        let mut y = top;
+        for (row, from, to, key) in places {
+            self.hit(top + row, 3 + from, 3 + to, Click::Key(Key::Char(key)));
         }
-        if group == "task" {
-            line(
-                canvas,
-                &mut y,
-                &[span(
-                    "Inclusive task rows overlap; do not add them for a family total.",
-                    SUBDUED,
-                )],
-            );
+        for row in head {
+            place(canvas, y, row);
+            y += 1;
         }
-        line(canvas, &mut y, &[span(&"─".repeat(inner.min(96)), BORDER)]);
         let date = matches!(VIEWS[view], "daily" | "hourly" | "monthly");
-        let heading = if date { "DATE" } else { "NAME" };
         let indicator = if ascending { "▲" } else { "▼" };
-        let geometry = Geometry::new(width);
-        if narrow {
-            let current = match sort {
-                Sort::Key => heading.to_owned(),
-                Sort::Tokens => "TOTAL".into(),
-                Sort::CacheRead => "CACHE READ".into(),
-                Sort::CacheWrite => "CACHE WRITE".into(),
-                other => other.wire().to_uppercase(),
-            };
-            line(
-                canvas,
-                &mut y,
-                &[span(
-                    &format!("{heading} · STEPS / TOTAL TOKENS / COST · {current} {indicator}"),
-                    SUBDUED,
-                )],
-            );
-        } else {
-            let mut columns = vec![
-                (Some(Sort::Key), heading, geometry.name),
-                (Some(Sort::Steps), "STEPS", 7),
-                (Some(Sort::Input), "INPUT", 8),
-                (Some(Sort::Output), "OUTPUT", 8),
-                (Some(Sort::Reasoning), "REASON", 8),
-                (Some(Sort::CacheRead), "CACHE READ", 11),
-                (Some(Sort::CacheWrite), "CACHE WRITE", 11),
-                (Some(Sort::Tokens), "TOTAL", 9),
-                (Some(Sort::Cost), "COST", 14),
-            ];
-            if geometry.timing {
-                for label in [
-                    "FIRST P50",
-                    "FIRST P95",
-                    "TOTAL P50",
-                    "TOTAL P95",
-                    "MEAN TOK/S",
-                    "AGG TOK/S",
-                    "ERR RATE",
-                ] {
-                    columns.push((None, label, 11));
+        let table = Table::new(inner);
+        match &table {
+            Some(table) => {
+                let mut header = Vec::new();
+                let mut x = 3;
+                for (index, (column, size)) in table.columns.iter().enumerate() {
+                    let gap = usize::from(index > 0);
+                    let sorted = column.sort() == Some(sort);
+                    let caption = column.caption(date, table.compact);
+                    let caption = if sorted {
+                        format!("{caption} {indicator}")
+                    } else {
+                        caption.to_owned()
+                    };
+                    let caption = if *column == Column::Name {
+                        pad_end(&caption, *size)
+                    } else {
+                        format!("{}{}", " ".repeat(gap), pad_start(&caption, *size))
+                    };
+                    if let Some(key) = column.sort() {
+                        self.hit(y, x, x + size + gap, Click::Key(Key::Char(key.bind())));
+                    }
+                    x += size + gap;
+                    header.push(styled(&caption, if sorted { INFO } else { LABEL }, sorted));
                 }
+                place(canvas, y, glyphs(&header));
             }
-            let mut header = String::new();
-            let mut x = 3;
-            for (index, (key, label, width)) in columns.into_iter().enumerate() {
-                if let Some(key) = key {
-                    let span = width + usize::from(index > 0);
-                    self.hit(y, x, x + span, Click::Key(Key::Char(key.bind())));
-                }
-                x += width + usize::from(index > 0);
-                if index > 0 {
-                    header.push('\u{a0}');
-                }
-                let label = match key {
-                    Some(key) if key == sort => format!("{label} {indicator}"),
-                    _ => label.to_owned(),
+            None => {
+                let heading = if date { "DATE" } else { "NAME" };
+                let current = match sort {
+                    Sort::Key => heading.to_owned(),
+                    Sort::Tokens => "TOTAL".into(),
+                    Sort::CacheRead => "CACHE READ".into(),
+                    Sort::CacheWrite => "CACHE WRITE".into(),
+                    other => other.wire().to_uppercase(),
                 };
-                header.push_str(&if key == Some(Sort::Key) {
-                    pad_end(&label, width)
-                } else {
-                    pad_start(&label, width)
-                });
+                place(
+                    canvas,
+                    y,
+                    wrap(
+                        &glyphs(&[
+                            span(
+                                &format!("{heading} · STEPS / TOTAL TOKENS / COST · "),
+                                LABEL,
+                            ),
+                            bold(&format!("{current} {indicator}"), INFO),
+                        ]),
+                        inner,
+                    )
+                    .remove(0),
+                );
             }
-            line(canvas, &mut y, &[span(&header, PLAIN)]);
         }
-        let footer_lines = 2 + self.scope_lines(width).len() + self.sort_rows(width).len();
-        let area_bottom = bottom.saturating_sub(footer_lines).max(y + 1);
+        y += 1;
+        let foot = 1 + self.scope_lines(width).len() + self.sort_rows(width).len();
+        let area_bottom = bottom.saturating_sub(foot).max(y + 1);
         let rows = report["rows"].as_array().map_or(&[][..], |v| v);
-        let per = if narrow { 2 } else { 1 };
+        let per = if table.is_some() { 1 } else { 2 };
         let viewport = area_bottom - y;
         let selected = rows
             .iter()
@@ -2732,119 +2889,92 @@ impl Usage {
             }
         }
         self.report_scroll.set(scroll);
+        if rows.is_empty() {
+            for (at, row) in empty(
+                "No usage in this range",
+                "No retained usage matches this range and these filters.",
+                TEXT,
+            )
+            .into_iter()
+            .enumerate()
+            {
+                if y + at < area_bottom {
+                    place(canvas, y + at, row);
+                }
+            }
+        }
+        let metric = if sort == Sort::Key {
+            Sort::Tokens
+        } else {
+            sort
+        };
+        let measures = rows
+            .iter()
+            .map(|row| measured(row, metric))
+            .collect::<Vec<_>>();
+        let peak = measures.iter().flatten().copied().fold(0.0, f64::max);
         for (index, row) in rows.iter().enumerate() {
             let chosen = selected == Some(index);
             let label = report_label(row, group);
-            let mark = if chosen { ">" } else { " " };
-            let name_color = if chosen { INFO } else { TEXT };
-            let lines = if narrow {
-                let mut second = vec![span(
-                    &format!("  {} steps", format_number(number(&row["logical"]))),
-                    PLAIN,
-                )];
-                let tokens = token_total(row, compact_number);
-                if !tokens.is_empty() {
-                    second.push(span(" · ", SUBDUED));
-                    second.push(span(&format!("{tokens} tokens"), INFO));
-                } else if let Some(note) = coverage(row).and_then(Coverage::note) {
-                    second.push(span(" · ", SUBDUED));
-                    second.push(span(&note, SUBDUED));
-                }
-                let cost = table_cost(row);
-                if !cost.is_empty() {
-                    second.push(span(" · ", SUBDUED));
-                    second.push(span(&cost, SUCCESS));
-                }
-                vec![
-                    vec![styled(
-                        &format!(
-                            "{mark} {}",
-                            truncate(&label, inner.saturating_sub(2).max(1))
-                        ),
-                        name_color,
-                        chosen,
-                    )],
-                    second,
-                ]
-            } else {
-                let tokens = &row["tokens"];
-                let token = |value: &Value| token_subtotal(row, value, compact_number);
-                let mut cells = vec![
-                    styled(
-                        &pad_end(
-                            &format!("{mark} {}", truncate(&label, geometry.name - 2)),
-                            geometry.name,
-                        ),
-                        name_color,
-                        chosen,
-                    ),
-                    styled(" ", PLAIN, chosen),
-                    styled(
-                        &pad_start(&compact_number(number(&row["logical"])), 7),
-                        PLAIN,
-                        chosen,
-                    ),
-                    styled(" ", PLAIN, chosen),
-                    styled(&pad_start(&token(&tokens["input"]), 8), SUCCESS, chosen),
-                    styled(" ", PLAIN, chosen),
-                    styled(
-                        &pad_start(&token(&tokens["output"]), 8),
-                        WARNING_SUBDUED,
-                        chosen,
-                    ),
-                    styled(" ", PLAIN, chosen),
-                    styled(&pad_start(&token(&tokens["reasoning"]), 8), LABEL, chosen),
-                    styled(" ", PLAIN, chosen),
-                    styled(
-                        &pad_start(&cache_read(row, compact_number), 11),
-                        INFO,
-                        chosen,
-                    ),
-                    styled(" ", PLAIN, chosen),
-                    styled(
-                        &pad_start(&token(&tokens["cache"]["write"]), 11),
-                        INFO_SUBDUED,
-                        chosen,
-                    ),
-                    styled(" ", PLAIN, chosen),
-                    styled(
-                        &pad_start(&token_total(row, compact_number), 9),
-                        TEXT,
-                        chosen,
-                    ),
-                    styled(" ", PLAIN, chosen),
-                    styled(&pad_start(&table_cost(row), 14), SUCCESS_SUBDUED, chosen),
-                ];
-                if geometry.timing {
-                    let speed = &row["speed"];
-                    let latency = |key: &str| {
-                        speed[key]
-                            .as_f64()
-                            .map(|value| format!("{}ms", format_number(value)))
-                            .unwrap_or_default()
-                    };
-                    let rate = |key: &str| {
-                        speed[key]
-                            .as_f64()
-                            .map(|value| to_fixed(value, 1))
-                            .unwrap_or_default()
-                    };
-                    for value in [
-                        latency("firstOutputP50Ms"),
-                        latency("firstOutputP95Ms"),
-                        latency("totalP50Ms"),
-                        latency("totalP95Ms"),
-                        rate("meanTokensPerSecond"),
-                        rate("outputTokensPerSecond"),
-                        error_rate(row),
-                    ] {
-                        cells.push(styled(" ", PLAIN, chosen));
-                        cells.push(styled(&pad_start(&value, 11), SUBDUED, chosen));
-                    }
-                }
-                vec![cells]
+            let mark = if chosen { "▌ " } else { "  " };
+            let name = |text: String, size: usize| {
+                styled(
+                    &pad_end(&truncate(&text, size.saturating_sub(1).max(1)), size),
+                    TEXT,
+                    chosen,
+                )
             };
-            for (offset, spans) in lines.iter().enumerate() {
+            let lines = match &table {
+                Some(table) => {
+                    let mut cells = glyphs(&[span(mark, INFO)]);
+                    for (position, (column, size)) in table.columns.iter().enumerate() {
+                        let gap = if position > 0 { " " } else { "" };
+                        match column {
+                            Column::Name => {
+                                cells.extend(glyphs(&[name(label.clone(), size - 2)]));
+                            }
+                            Column::Meter => {
+                                cells.extend(glyphs(&[span(gap, TEXT)]));
+                                let share = measures[index].map_or(0.0, |value| value / peak);
+                                cells.extend(meter(share, *size, INFO));
+                            }
+                            other => {
+                                let (value, ink) = other.value(row);
+                                cells.extend(glyphs(&[styled(
+                                    &format!("{gap}{}", pad_start(&value, *size)),
+                                    ink,
+                                    chosen && ink != SUBDUED,
+                                )]));
+                            }
+                        }
+                    }
+                    vec![cells]
+                }
+                None => {
+                    let mut second = vec![span(
+                        &format!("  {} steps", format_number(number(&row["logical"]))),
+                        SUBDUED,
+                    )];
+                    let tokens = token_total(row, compact_number);
+                    if !tokens.is_empty() {
+                        second.push(span(" · ", SUBDUED));
+                        second.push(span(&format!("{tokens} tokens"), TEXT));
+                    } else if let Some(note) = coverage(row).and_then(Coverage::note) {
+                        second.push(span(" · ", SUBDUED));
+                        second.push(span(&note, SUBDUED));
+                    }
+                    let cost = table_cost(row);
+                    if !cost.is_empty() {
+                        second.push(span(" · ", SUBDUED));
+                        let ink = if cost == "Incomplete" { WARNING } else { TEXT };
+                        second.push(span(&cost, ink));
+                    }
+                    let mut first = glyphs(&[span(mark, INFO)]);
+                    first.extend(glyphs(&[name(label, inner.saturating_sub(2).max(1))]));
+                    vec![first, glyphs(&second)]
+                }
+            };
+            for (offset, cells) in lines.into_iter().enumerate() {
                 let Some(target) = (index * per + offset)
                     .checked_sub(scroll)
                     .filter(|line| *line < viewport)
@@ -2853,70 +2983,49 @@ impl Usage {
                     continue;
                 };
                 if chosen {
-                    canvas.fill_span(3, width - 3, target, OFFSET);
+                    canvas.fill_span(3, width - 3, target, RAISED);
                 }
                 if let Some(key) = wire::field(row, "key") {
                     self.hit(target, 3, width - 3, Click::Row(key.to_owned()));
                 }
-                let mut cells = vec![Glyph::blank(); 3];
-                cells.extend(
-                    wrap(&glyphs(spans), inner)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default(),
+                place(
+                    canvas,
+                    target,
+                    wrap(&cells, inner).into_iter().next().unwrap_or_default(),
                 );
-                canvas.place(target, &cells);
             }
         }
         let mut y = area_bottom;
-        let total = &report["total"];
-        let tokens = token_total(total, format_number);
-        let mut parts = vec![
-            "Total".to_owned(),
-            format!("{} steps", format_number(number(&total["logical"]))),
-        ];
-        if !tokens.is_empty() {
-            parts.push(format!("{tokens} tokens"));
-        }
-        parts.extend(coverage(total).and_then(Coverage::note));
-        let cost = cost_label(total);
-        if !cost.is_empty() {
-            parts.push(cost);
-        }
-        line(canvas, &mut y, &[bold(&parts.join(" · "), PLAIN)]);
-        let legend = if narrow {
-            "b group · p provider · l profile · m model · e effort · retained analytics"
-        } else {
+        let legend = if table.as_ref().is_some_and(|table| !table.compact) {
             LEGEND
+        } else {
+            "STEPS model calls · TOKENS include cache · ≥ lower bound · details hold every token category"
         };
-        line(canvas, &mut y, &[span(&truncate(legend, inner), SUBDUED)]);
+        place(
+            canvas,
+            y,
+            glyphs(&[span(&truncate(legend, inner), SUBDUED)]),
+        );
+        y += 1;
         for row in self.scope_lines(width) {
-            if y < bottom {
-                let mut cells = vec![Glyph::blank(); 3];
-                cells.extend(row);
-                canvas.place(y, &cells);
-            }
+            place(canvas, y, row);
             y += 1;
         }
         let (rows, places) = self.sort_items(width);
-        for (item, (left, size)) in places.into_iter().enumerate() {
-            let key = match item {
-                0 => 'd',
-                2 => 't',
-                4 => 'c',
-                6 => 'f',
-                8 => '[',
-                10 => ']',
-                _ => continue,
-            };
-            self.hit(y, 3 + left, 3 + left + size, Click::Key(Key::Char(key)));
+        let keys = [
+            Key::Char('d'),
+            Key::Char('t'),
+            Key::Char('c'),
+            Key::Char('f'),
+            Key::Enter,
+            Key::Char('['),
+            Key::Char(']'),
+        ];
+        for ((row, left, size), key) in places.into_iter().zip(keys) {
+            self.hit(y + row, 3 + left, 3 + left + size, Click::Key(key));
         }
         for row in rows {
-            if y < bottom {
-                let mut cells = vec![Glyph::blank(); 3];
-                cells.extend(row);
-                canvas.place(y, &cells);
-            }
+            place(canvas, y, row);
             y += 1;
         }
     }
@@ -2925,37 +3034,24 @@ impl Usage {
         self.sort_items(width).0
     }
 
-    fn sort_items(&self, width: usize) -> (Vec<Vec<Glyph>>, Vec<(usize, usize)>) {
+    fn sort_items(&self, width: usize) -> Arranged {
         let (Some(view), Some(report)) = (self.table_view(), &self.report.report) else {
             return (Vec::new(), Vec::new());
         };
-        let next = if report["nextOffset"].is_number() {
-            TEXT
-        } else {
-            SUBDUED
-        };
-        let previous = if self.offset_of(view) > 0 {
-            TEXT
-        } else {
-            SUBDUED
-        };
-        let items = [
-            span("d date/name", SUBDUED),
-            span(" · ", SUBDUED),
-            span("t tokens", SUBDUED),
-            span(" · ", SUBDUED),
-            span("c cost", SUBDUED),
-            span(" · ", SUBDUED),
-            span("f range", SUBDUED),
-            span(" · Enter details", SUBDUED),
-            span("[ previous ]", previous),
-            span(" ", PLAIN),
-            span("[ next ]", next),
-        ]
-        .iter()
-        .map(|item| glyphs(std::slice::from_ref(item)))
-        .collect::<Vec<_>>();
-        flex_row(&items, 8, width.saturating_sub(6))
+        arrange(
+            &[
+                hints(&[("d", "date/name")]),
+                hints(&[("t", "tokens")]),
+                hints(&[("c", "cost")]),
+                hints(&[("f", "range")]),
+                hints(&[("enter", "details")]),
+            ],
+            &[
+                pager("[", "previous", self.offset_of(view) > 0),
+                pager("]", "next", report["nextOffset"].is_number()),
+            ],
+            width.saturating_sub(6).max(1),
+        )
     }
 }
 
@@ -2977,34 +3073,21 @@ impl Usage {
                 *y += 1;
             }
         };
-        line(
-            canvas,
-            &mut y,
-            glyphs(&[bold(&format!("Activity graph · last {weeks} weeks"), INFO)]),
-        );
-        if self.report.preparing {
-            line(
-                canvas,
-                &mut y,
-                glyphs(&[span("Preparing usage...", WARNING)]),
-            );
-        }
-        if self.report.loading && self.report.report.is_none() {
-            line(
-                canvas,
-                &mut y,
-                glyphs(&[span("Loading daily usage...", SUBDUED)]),
-            );
-        }
-        if self.report.failed {
-            let text = if self.report.stale {
-                "Refresh failed · showing stale data"
-            } else {
-                "Activity graph could not be loaded."
-            };
-            line(canvas, &mut y, glyphs(&[span(text, ERROR)]));
-        }
         let Some(report) = &self.report.report else {
+            let state = if self.report.loading {
+                Some(("Loading activity", "Loading daily usage...", TEXT))
+            } else if self.report.failed {
+                Some(("Activity unavailable", "Press r to try again.", ERROR))
+            } else {
+                None
+            };
+            for row in state
+                .map(|(title, message, ink)| empty(title, message, ink))
+                .into_iter()
+                .flatten()
+            {
+                line(canvas, &mut y, row);
+            }
             return;
         };
         let rows = report["rows"].as_array().map_or(&[][..], |rows| rows);
@@ -3014,6 +3097,85 @@ impl Usage {
                 .find(|row| wire::field(row, "key").is_some_and(|key| key.get(..10) == Some(day)))
         };
         let (start, today) = stats_start(self.now());
+        let days = ((today - start) / DAY).floor() as usize + 1;
+        let active = (0..days)
+            .map(|index| {
+                by_day(&iso(start + index as f64 * DAY)[..10]).map_or(0.0, known_tokens) > 0.0
+            })
+            .collect::<Vec<_>>();
+        let longest = active
+            .iter()
+            .fold((0, 0), |(run, best), value| {
+                let run = if *value { run + 1 } else { 0 };
+                (run, best.max(run))
+            })
+            .1;
+        let trailing = if active.last() == Some(&true) {
+            &active[..]
+        } else {
+            &active[..active.len().saturating_sub(1)]
+        };
+        let current = trailing.len()
+            - trailing
+                .iter()
+                .rposition(|value| !value)
+                .map_or(0, |at| at + 1);
+        let total = &report["total"];
+        let cost = table_cost(total);
+        let strip = [
+            Figure {
+                caption: "TOTAL TOKENS",
+                value: if coverage(total) == Some(Coverage::Unreported) {
+                    "No measurements".into()
+                } else {
+                    token_total(total, compact_number)
+                },
+                ink: TEXT,
+                note: "last 52 weeks".into(),
+            },
+            Figure {
+                caption: "TOTAL COST",
+                value: if cost.is_empty() {
+                    "unreported".into()
+                } else {
+                    cost.clone()
+                },
+                ink: match cost.as_str() {
+                    "" => SUBDUED,
+                    "Incomplete" => WARNING,
+                    _ => TEXT,
+                },
+                note: "retained estimate".into(),
+            },
+            Figure {
+                caption: "ACTIVE DAYS",
+                value: format!(
+                    "{}/{}",
+                    format_number(active.iter().filter(|value| **value).count() as f64),
+                    format_number(days as f64)
+                ),
+                ink: TEXT,
+                note: "UTC days with tokens".into(),
+            },
+            Figure {
+                caption: "CURRENT STREAK",
+                value: day_count(current),
+                ink: TEXT,
+                note: format!("longest {}", day_count(longest)),
+            },
+        ];
+        for row in figures(&strip, inner) {
+            line(canvas, &mut y, row);
+        }
+        y += 1;
+        line(
+            canvas,
+            &mut y,
+            ruled(
+                glyphs(&[span(&format!("ACTIVITY · LAST {weeks} WEEKS"), LABEL)]),
+                inner,
+            ),
+        );
         let graph = today - (weekday(today) + (weeks - 1) * 7) as f64 * DAY;
         let maximum = rows.iter().map(known_tokens).fold(1.0, f64::max);
         let level = |row: Option<&Value>| {
@@ -3044,56 +3206,37 @@ impl Usage {
             }
             months = format!("{months:<position$}{}", MONTHS[month as usize - 1]);
         }
+        line(
+            canvas,
+            &mut y,
+            glyphs(&[span(&format!("    {months}"), LABEL)]),
+        );
+        for (index, label) in WEEKDAYS.iter().enumerate() {
+            let mut spans = vec![span(&format!("{label} "), LABEL)];
+            for week in 0..weeks {
+                let time = graph + (week * 7 + index) as f64 * DAY;
+                if time > today {
+                    spans.push(span(&" ".repeat(cell), SUBDUED));
+                    continue;
+                }
+                let level = level(by_day(&iso(time)[..10]));
+                spans.push(span(
+                    &format!("{} ", LEVELS[level].repeat(cell - 1)),
+                    if level == 0 { SEPARATOR } else { SUCCESS },
+                ));
+            }
+            line(canvas, &mut y, glyphs(&spans));
+        }
+        let mut legend = vec![span("Less ", SUBDUED), span("· ", SEPARATOR)];
+        legend.push(span(&LEVELS[1..].join(" "), SUCCESS));
+        legend.push(span(" More · height = tokens per UTC day", SUBDUED));
+        line(canvas, &mut y, glyphs(&legend));
         y += 1;
         line(
             canvas,
             &mut y,
-            glyphs(&[span(&format!("    {months}"), SUBDUED)]),
+            ruled(glyphs(&[span("HIGHLIGHTS", LABEL)]), inner),
         );
-        for (index, label) in WEEKDAYS.iter().enumerate() {
-            let mut spans = vec![span(&format!("{label} "), SUBDUED)];
-            for week in 0..weeks {
-                let time = graph + (week * 7 + index) as f64 * DAY;
-                spans.push(if time > today {
-                    span(&" ".repeat(cell), PALETTE[0])
-                } else {
-                    span(&"█".repeat(cell), PALETTE[level(by_day(&iso(time)[..10]))])
-                });
-            }
-            line(canvas, &mut y, glyphs(&spans));
-        }
-        let mut legend = vec![span("Less ", SUBDUED)];
-        for color in PALETTE {
-            legend.push(span(&format!("{} ", "█".repeat(cell)), color));
-        }
-        legend.push(span("More · shade = tokens per UTC day", SUBDUED));
-        line(canvas, &mut y, glyphs(&legend));
-        y += 1;
-        line(canvas, &mut y, glyphs(&[bold("Stats", INFO)]));
-        y += 2;
-        let days = ((today - start) / DAY).floor() as usize + 1;
-        let active = (0..days)
-            .map(|index| {
-                by_day(&iso(start + index as f64 * DAY)[..10]).map_or(0.0, known_tokens) > 0.0
-            })
-            .collect::<Vec<_>>();
-        let longest = active
-            .iter()
-            .fold((0, 0), |(run, best), value| {
-                let run = if *value { run + 1 } else { 0 };
-                (run, best.max(run))
-            })
-            .1;
-        let trailing = if active.last() == Some(&true) {
-            &active[..]
-        } else {
-            &active[..active.len().saturating_sub(1)]
-        };
-        let current = trailing.len()
-            - trailing
-                .iter()
-                .rposition(|value| !value)
-                .map_or(0, |at| at + 1);
         let busiest = rows
             .iter()
             .fold(None, |best: Option<&Value>, row| match best {
@@ -3114,48 +3257,23 @@ impl Usage {
                 format!("{date} · {tokens} tokens")
             }
         });
-        let total = &report["total"];
         let columns = [
             [
-                (
-                    "Favorite model",
-                    favorite.unwrap_or("No usage yet".into()),
-                    SUCCESS,
-                ),
-                ("Sessions", format_number(sessions), INFO),
-                ("Current streak", day_count(current), INFO),
-                (
-                    "Active days",
-                    format!(
-                        "{}/{}",
-                        format_number(active.iter().filter(|value| **value).count() as f64),
-                        format_number(days as f64)
-                    ),
-                    INFO,
-                ),
+                ("Favorite model", favorite.unwrap_or("No usage yet".into())),
+                ("Sessions", format_number(sessions)),
             ],
             [
-                (
-                    "Total tokens",
-                    if coverage(total) == Some(Coverage::Unreported) {
-                        "No measurements".into()
-                    } else {
-                        token_total(total, compact_number)
-                    },
-                    INFO,
-                ),
-                ("Total cost", table_cost(total), WARNING),
-                ("Longest streak", day_count(longest), INFO),
-                ("Busiest day", busiest, INFO),
+                ("Longest streak", day_count(longest)),
+                ("Busiest day", busiest),
             ],
         ];
         let half = inner / 2;
         let mut height = 0;
         for (column, stats) in columns.iter().enumerate() {
             let mut at = y;
-            for (label, value, color) in stats {
-                let cells = glyphs(&[span(&format!("{label}: "), SUBDUED), span(value, *color)]);
-                for row in wrap(&cells, half.max(1)) {
+            for (label, value) in stats {
+                let cells = glyphs(&[span(&pad_end(label, 16), LABEL), span(value, TEXT)]);
+                for row in wrap(&cells, half.saturating_sub(2).max(1)) {
                     if at < bottom {
                         canvas.place_from(3 + column * half, at, &row);
                     }
@@ -3190,55 +3308,47 @@ impl Usage {
                 *y += 1;
             }
         };
-        if let Some(error) = &state.range_error {
-            line(canvas, &mut y, glyphs(&[span(error, ERROR)]));
-        }
-        if state.report.loading && state.report.report.is_some() {
-            line(
-                canvas,
-                &mut y,
-                glyphs(&[span("Refreshing · showing previous data", WARNING)]),
-            );
-        }
-        if state.report.failed {
-            let text = if state.report.stale {
-                "Refresh failed · showing stale data · ctrl+r retry"
-            } else {
-                "Incident report could not be loaded. ctrl+r retry"
-            };
-            line(canvas, &mut y, glyphs(&[span(text, ERROR)]));
-        }
-        if state.report.report.is_none() && state.report.loading {
-            line(
-                canvas,
-                &mut y,
-                glyphs(&[span("Loading incidents...", SUBDUED)]),
-            );
-        }
         let Some(report) = &state.report.report else {
+            let empty_state = if state.report.loading {
+                Some(("Loading incidents", "Loading incidents...", TEXT))
+            } else if state.report.failed {
+                Some(("Incidents unavailable", "Press ctrl+r to try again.", ERROR))
+            } else {
+                None
+            };
+            for row in empty_state
+                .map(|(title, message, ink)| empty(title, message, ink))
+                .into_iter()
+                .flatten()
+            {
+                line(canvas, &mut y, row);
+            }
             return;
         };
         let group = state.group;
-        line(
-            canvas,
-            &mut y,
-            glyphs(&[bold(
-                &format!("Incidents · All sessions · Group {group}"),
-                TEXT,
-            )]),
-        );
-        line(
-            canvas,
-            &mut y,
-            glyphs(&[span(
-                "b group · f range · ctrl+r refresh · ctrl+d clear guidance · [ ] page",
-                SUBDUED,
-            )]),
-        );
-        let rule = || glyphs(&[span(&"─".repeat(inner.min(96)), BORDER)]);
-        line(canvas, &mut y, rule());
-        let rows = state.rows();
         let count = |value: &Value| format_number(number(value));
+        line(
+            canvas,
+            &mut y,
+            glyphs(&[
+                span("INCIDENTS   ", LABEL),
+                bold(&count(&report["groups"]), TEXT),
+                span(&format!(" groups · Group {group}"), SUBDUED),
+            ]),
+        );
+        line(
+            canvas,
+            &mut y,
+            hints(&[
+                ("b", "group"),
+                ("f", "range"),
+                ("ctrl+r", "refresh"),
+                ("ctrl+d", "clear guidance"),
+                ("[ ]", "page"),
+            ]),
+        );
+        line(canvas, &mut y, lead_rule(inner));
+        let rows = state.rows();
         let page = if rows.is_empty() {
             format!("Rows 0 of {}", count(&report["groups"]))
         } else {
@@ -3251,41 +3361,31 @@ impl Usage {
         };
         let scope = wrap(
             &glyphs(&[span(
-                &format!(
-                    "Scope: All sessions · Range: {} · {page}",
-                    state.range.label()
-                ),
+                &format!("Range: {} · {page}", state.range.label()),
                 SUBDUED,
             )]),
             inner,
         );
-        let previous = if state.offset > 0 { TEXT } else { SUBDUED };
-        let next = if state.next_offset().is_some() {
-            TEXT
-        } else {
-            SUBDUED
-        };
-        let (pager, places) = flex_row(
+        let (pager, places) = arrange(
+            &[hints(&[
+                ("b", "group"),
+                ("f", "range"),
+                ("ctrl+r", "refresh"),
+            ])],
             &[
-                glyphs(&[span("b group · f range · ctrl+r refresh", SUBDUED)]),
-                glyphs(&[span("[ previous ]", previous)]),
-                glyphs(&[span(" ", PLAIN)]),
-                glyphs(&[span("[ next ]", next)]),
+                pager("[", "previous", state.offset > 0),
+                pager("]", "next", state.next_offset().is_some()),
             ],
-            1,
             inner,
         );
         let footer = 1 + scope.len() + pager.len();
         if rows.is_empty() {
-            line(
-                canvas,
-                &mut y,
-                glyphs(&[span("No incidents recorded in this range.", SUBDUED)]),
-            );
+            for row in empty("No incidents", "No incidents recorded in this range.", TEXT) {
+                line(canvas, &mut y, row);
+            }
         } else {
-            let available = inner;
-            let name = available.saturating_sub(50).max(22);
-            let fits = available >= 72;
+            let name = inner.saturating_sub(50).max(22);
+            let fits = inner >= 72;
             if fits {
                 let heading = if group == "agent" {
                     "MODEL · AGENT"
@@ -3304,7 +3404,7 @@ impl Usage {
                             pad_start("REJECTED", 10),
                             pad_start("LAST", 16)
                         ),
-                        SUBDUED,
+                        LABEL,
                     )]),
                 );
             }
@@ -3328,37 +3428,46 @@ impl Usage {
             for (index, row) in rows.iter().enumerate() {
                 let chosen = selected == Some(index);
                 let label = incident_label(row, group);
-                let mark = if chosen { ">" } else { " " };
+                let mark = span(if chosen { "▌ " } else { "  " }, INFO);
+                let tally = |value: &Value, ink: Color| {
+                    if number(value) > 0.0 { ink } else { SUBDUED }
+                };
                 let lines = if fits {
                     vec![vec![
+                        mark,
                         styled(
-                            &pad_end(&format!("{mark} {}", truncate(&label, name - 2)), name),
-                            if chosen { INFO } else { TEXT },
+                            &pad_end(&truncate(&label, name - 3), name - 2),
+                            TEXT,
                             chosen,
                         ),
-                        styled(" ", PLAIN, chosen),
-                        styled(
+                        span(" ", TEXT),
+                        span(
                             &pad_start(&count(&row["fallbacks"]), 10),
-                            WARNING_SUBDUED,
-                            chosen,
+                            tally(&row["fallbacks"], WARNING),
                         ),
-                        styled(" ", PLAIN, chosen),
-                        styled(&pad_start(&count(&row["escalated"]), 10), INFO, chosen),
-                        styled(" ", PLAIN, chosen),
-                        styled(&pad_start(&count(&row["rejected"]), 10), ERROR, chosen),
-                        styled(" ", PLAIN, chosen),
-                        styled(&pad_start(&utc(number(&row["last"])), 16), SUBDUED, chosen),
+                        span(" ", TEXT),
+                        span(
+                            &pad_start(&count(&row["escalated"]), 10),
+                            tally(&row["escalated"], INFO),
+                        ),
+                        span(" ", TEXT),
+                        span(
+                            &pad_start(&count(&row["rejected"]), 10),
+                            tally(&row["rejected"], ERROR),
+                        ),
+                        span(" ", TEXT),
+                        span(&pad_start(&utc(number(&row["last"])), 16), SUBDUED),
                     ]]
                 } else {
                     vec![
-                        vec![styled(
-                            &format!(
-                                "{mark} {}",
-                                truncate(&label, inner.saturating_sub(2).max(1))
+                        vec![
+                            mark,
+                            styled(
+                                &truncate(&label, inner.saturating_sub(2).max(1)),
+                                TEXT,
+                                chosen,
                             ),
-                            if chosen { INFO } else { TEXT },
-                            chosen,
-                        )],
+                        ],
                         vec![span(
                             &format!(
                                 "  {} fallbacks · {} escalated · {} rejected · last {}",
@@ -3381,7 +3490,7 @@ impl Usage {
                         continue;
                     };
                     if chosen {
-                        canvas.fill_span(3, width - 3, target, OFFSET);
+                        canvas.fill_span(3, width - 3, target, RAISED);
                     }
                     self.hit(target, 3, width - 3, Click::Incident(incident_key(row)));
                     let mut cells = vec![Glyph::blank(); 3];
@@ -3394,8 +3503,7 @@ impl Usage {
                     canvas.place(target, &cells);
                 }
             }
-            y += viewport;
-            line(canvas, &mut y, rule());
+            y += viewport + 1;
             let detail_bottom = bottom.saturating_sub(footer).max(y + 4);
             let detail = self.incident_detail(state, inner);
             let room = detail_bottom - y;
@@ -3428,13 +3536,13 @@ impl Usage {
         for row in scope {
             line(canvas, &mut y, row);
         }
-        for (item, (left, size)) in places.into_iter().enumerate() {
-            let key = match item {
-                1 => '[',
-                3 => ']',
-                _ => continue,
-            };
-            self.hit(y, 3 + left, 3 + left + size, Click::Key(Key::Char(key)));
+        for ((row, left, size), key) in places.into_iter().skip(1).zip(['[', ']']) {
+            self.hit(
+                y + row,
+                3 + left,
+                3 + left + size,
+                Click::Key(Key::Char(key)),
+            );
         }
         for row in pager {
             if y < bottom {
@@ -3450,16 +3558,16 @@ impl Usage {
         let Some(row) = state.selected_row() else {
             return Vec::new();
         };
-        let mut lines: Vec<Vec<Glyph>> = Vec::new();
+        let mut lines = vec![ruled(glyphs(&[span("DETAIL", LABEL)]), inner)];
         let mut push = |spans: &[Span]| lines.extend(wrap(&glyphs(spans), inner));
-        push(&[bold(&incident_label(row, state.group), INFO)]);
-        push(&[span("Guidance", LABEL)]);
+        push(&[bold(&incident_label(row, state.group), TEXT)]);
+        push(&[span("GUIDANCE", LABEL)]);
         match &state.guidance {
             Load::Loading => push(&[span("Loading guidance...", SUBDUED)]),
             Load::Failed => push(&[span("Guidance could not be loaded · ctrl+r retry", ERROR)]),
             Load::Ready(guidance) => {
                 match wire::field(guidance, "text") {
-                    Some(text) => push(&[span(text, PLAIN)]),
+                    Some(text) => push(&[span(text, TEXT)]),
                     None => push(&[span("No guidance for this model", SUBDUED)]),
                 }
                 if let Some(cleared) = guidance["clearedAt"].as_f64() {
@@ -3499,7 +3607,7 @@ impl Usage {
         let count = items
             .map(|items| format!(" · {}", items.len()))
             .unwrap_or_default();
-        push(&[span(&format!("Recent incidents{count}"), LABEL)]);
+        push(&[span(&format!("RECENT INCIDENTS{count}"), LABEL)]);
         lines.push(Vec::new());
         match &state.recent {
             Load::Loading => lines.extend(wrap(
@@ -3588,26 +3696,11 @@ impl Usage {
     }
 }
 
-const OVERVIEW_RESERVED: usize = 7 + 11 + 14 + 10 + 17 + 16 + 6;
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-const PALETTE: [Color; 5] = [
-    rgb(0x11, 0x16, 0x22),
-    rgb(0x00, 0x30, 0x0f),
-    rgb(0x29, 0x63, 0x36),
-    rgb(0x53, 0x9c, 0x61),
-    rgb(0x7f, 0xd8, 0x8f),
-];
-
-fn overview_name(width: usize) -> usize {
-    width
-        .saturating_sub(7)
-        .max(1)
-        .saturating_sub(OVERVIEW_RESERVED)
-        .max(20)
-}
+const LEVELS: [&str; 5] = ["·", "▂", "▄", "▆", "█"];
 
 fn weekday(time: f64) -> usize {
     ((time / DAY).floor() as i64 + 4).rem_euclid(7) as usize
@@ -3727,7 +3820,7 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                 format_number(number(&row["logical"])),
                 format_number(number(&row["physical"]))
             ),
-            PLAIN,
+            TEXT,
         ),
         (
             format!(
@@ -3736,7 +3829,7 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                 format_number(number(&row["continued"])),
                 format_number(number(&row["fallback"]))
             ),
-            PLAIN,
+            TEXT,
         ),
     ];
     let usage = coverage(row);
@@ -3754,11 +3847,11 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                     token(&tokens["input"]),
                     token(&tokens["output"])
                 ),
-                PLAIN,
+                TEXT,
             ),
             (
                 format!("Reported reasoning {}", token(&tokens["reasoning"])),
-                PLAIN,
+                TEXT,
             ),
             (
                 if read.is_empty() {
@@ -3766,7 +3859,7 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                 } else {
                     format!("Cache read {read} · write {write}")
                 },
-                PLAIN,
+                TEXT,
             ),
         ]);
     }
@@ -3804,7 +3897,7 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
         ]),
         outcome_line(row),
     ];
-    lines.extend(optional.into_iter().flatten().map(|line| (line, PLAIN)));
+    lines.extend(optional.into_iter().flatten().map(|line| (line, TEXT)));
     lines.extend(
         measured_speed_lines(speed)
             .into_iter()
@@ -3818,11 +3911,11 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                 js_number(number(&coverage["pricedRequests"])),
                 js_number(number(&coverage["unpricedRequests"]))
             ),
-            PLAIN,
+            TEXT,
         ));
     }
     if let Some(variant) = wire::field(&row["model"], "variant") {
-        lines.push((format!("Selected effort {variant}"), PLAIN));
+        lines.push((format!("Selected effort {variant}"), TEXT));
     }
     if let Some(state) = row["dimensions"].get("profileState") {
         lines.push((
@@ -3832,7 +3925,7 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                 "Recorded profile"
             }
             .to_owned(),
-            PLAIN,
+            TEXT,
         ));
     }
     if row["cacheReadReported"] != true {
@@ -3910,64 +4003,424 @@ fn measured_speed_lines(speed: &Value) -> Vec<String> {
     lines
 }
 
-struct Geometry {
-    name: usize,
-    timing: bool,
+/// Bold keys with muted labels, three columns apart.
+fn hints(items: &[(&str, &str)]) -> Vec<Glyph> {
+    let mut spans = Vec::new();
+    for (index, (key, label)) in items.iter().enumerate() {
+        if index > 0 {
+            spans.push(span("   ", SUBDUED));
+        }
+        spans.push(bold(key, TEXT));
+        spans.push(span(&format!(" {label}"), SUBDUED));
+    }
+    glyphs(&spans)
 }
 
-impl Geometry {
-    fn new(width: usize) -> Self {
-        let available = width.saturating_sub(6).max(1);
-        let primary = 7 + 8 + 8 + 8 + 11 + 11 + 9 + 14 + 8;
-        let timing = available >= 60 + primary + 7 * 12;
-        let reserved = primary + if timing { 7 * 12 } else { 0 };
-        Self {
-            name: available.saturating_sub(reserved).max(22),
-            timing,
-        }
+/// A section heading: its caption, then a hairline to the measure when it fits on the row.
+fn ruled(mut cells: Vec<Glyph>, measure: usize) -> Vec<Glyph> {
+    let used = cells.iter().map(|cell| cell.text.width()).sum::<usize>();
+    if used + 4 <= measure {
+        cells.push(Glyph::blank());
+        cells.extend(glyphs(&[span(&"─".repeat(measure - used - 1), BORDER)]));
     }
+    cells
 }
 
-fn flex_row(
-    items: &[Vec<Glyph>],
-    spacer: usize,
-    available: usize,
-) -> (Vec<Vec<Glyph>>, Vec<(usize, usize)>) {
-    let bases = items
-        .iter()
-        .map(|item| item.len() as f64)
-        .collect::<Vec<_>>();
-    let total = bases.iter().sum::<f64>();
-    let overflow = (total - available as f64).max(0.0);
-    let mut position = 0.0;
-    let mut placed = Vec::new();
-    for (index, (item, base)) in items.iter().zip(&bases).enumerate() {
-        if index == spacer && overflow == 0.0 {
-            position += available as f64 - total;
+/// The cobalt lead-in that separates a filter row from the rows below it.
+fn lead_rule(measure: usize) -> Vec<Glyph> {
+    glyphs(&[
+        span(&"━".repeat(measure.min(3)), INFO),
+        span(&"─".repeat(measure.saturating_sub(3)), BORDER),
+    ])
+}
+
+/// A meter: `━` filled to the share in its ink over a `─` hairline. A positive share keeps one
+/// cell; zero, an unreported measure or an empty page fills none.
+fn meter(share: f64, width: usize, ink: Color) -> Vec<Glyph> {
+    let filled = if share.is_finite() && share > 0.0 {
+        ((share.min(1.0) * width as f64).round() as usize).clamp(1, width)
+    } else {
+        0
+    };
+    glyphs(&[
+        span(&"━".repeat(filled), ink),
+        span(&"─".repeat(width - filled), BORDER),
+    ])
+}
+
+struct Figure {
+    caption: &'static str,
+    value: String,
+    ink: Color,
+    note: String,
+}
+
+/// A metric strip: each figure's caption over its bold value and a muted qualifier, in equal
+/// columns, two to a row under 96 columns.
+fn figures(items: &[Figure], measure: usize) -> Vec<Vec<Glyph>> {
+    let per = if measure >= 96 { items.len() } else { 2 }.max(1);
+    let column = measure / per;
+    let room = column.saturating_sub(2).max(1);
+    let mut rows = Vec::new();
+    for (group, chunk) in items.chunks(per).enumerate() {
+        if group > 0 {
+            rows.push(Vec::new());
         }
-        let size = base - overflow * base / total.max(1.0);
-        placed.push((position.floor() as usize, size, item));
-        position += size;
-    }
-    let height = placed
-        .iter()
-        .map(|(_, size, item)| wrap(item, size.floor() as usize).len())
-        .max()
-        .unwrap_or(1);
-    let mut rows = vec![vec![Glyph::blank(); available]; height];
-    let places = placed
-        .iter()
-        .map(|(left, size, _)| (*left, size.floor() as usize))
-        .collect();
-    for (left, size, item) in placed {
-        for (row, line) in rows.iter_mut().zip(wrap(item, size.ceil() as usize)) {
-            for (offset, glyph) in line.into_iter().enumerate() {
-                if let Some(cell) = row.get_mut(left + offset)
-                    && (glyph.text != " " || cell.text == " ")
-                {
-                    *cell = glyph;
+        let mut lines = vec![vec![Glyph::blank(); measure]; 3];
+        for (index, item) in chunk.iter().enumerate() {
+            let parts = [
+                glyphs(&[span(&truncate(item.caption, room), LABEL)]),
+                glyphs(&[bold(&truncate(&item.value, room), item.ink)]),
+                glyphs(&[span(&truncate(&item.note, room), SUBDUED)]),
+            ];
+            for (line, cells) in lines.iter_mut().zip(parts) {
+                for (offset, cell) in cells.into_iter().enumerate() {
+                    if let Some(slot) = line.get_mut(index * column + offset) {
+                        *slot = cell;
+                    }
                 }
             }
+        }
+        rows.extend(lines);
+    }
+    rows
+}
+
+fn overview_figures(summary: &Value) -> [Figure; 4] {
+    let tokens = &summary["tokens"];
+    let unreported = |value: String| {
+        if value.is_empty() {
+            ("unreported".to_owned(), SUBDUED)
+        } else {
+            (value, TEXT)
+        }
+    };
+    let cost = cost_label(summary);
+    let (spend, spend_ink) = match unreported(cost.clone()) {
+        (value, _) if cost.contains("incomplete") => (value, WARNING),
+        other => other,
+    };
+    let (total, total_ink) = unreported(token_total(summary, compact_number));
+    let (read, read_ink) = unreported(cache_read(summary, compact_number));
+    [
+        Figure {
+            caption: "SPEND",
+            value: spend,
+            ink: spend_ink,
+            note: "estimate · not a bill".into(),
+        },
+        Figure {
+            caption: "TOKENS",
+            value: total,
+            ink: total_ink,
+            note: coverage(summary)
+                .and_then(Coverage::note)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} in · {} out",
+                        compact_number(number(&tokens["input"])),
+                        compact_number(number(&tokens["output"]))
+                    )
+                }),
+        },
+        Figure {
+            caption: "STEPS",
+            value: format_number(number(&summary["logical"])),
+            ink: TEXT,
+            note: "model calls".into(),
+        },
+        Figure {
+            caption: "CACHE READ",
+            value: read,
+            ink: read_ink,
+            note: format!(
+                "{} written",
+                compact_number(number(&tokens["cache"]["write"]))
+            ),
+        },
+    ]
+}
+
+/// An empty or loading region: one blank row, a bold title and the region's own message.
+fn empty(title: &str, message: &str, ink: Color) -> [Vec<Glyph>; 3] {
+    [
+        Vec::new(),
+        glyphs(&[bold(title, ink)]),
+        glyphs(&[span(message, SUBDUED)]),
+    ]
+}
+
+/// The Overview model table: the name, six figures and, when there is room, a meter of the
+/// sorted measure at the end of each row.
+struct OverviewColumns {
+    name: usize,
+    meter: usize,
+}
+
+impl OverviewColumns {
+    const FIGURES: [(Sort, &'static str, usize); 6] = [
+        (Sort::Steps, "STEPS", 7),
+        (Sort::Input, "INPUT", 10),
+        (Sort::Output, "OUTPUT", 9),
+        (Sort::Reasoning, "REASONING", 10),
+        (Sort::CacheRead, "CACHE R/W", 15),
+        (Sort::Cost, "COST", 10),
+    ];
+
+    fn new(measure: usize) -> Option<Self> {
+        let free = measure.checked_sub(61 + 6).filter(|free| *free >= 20)?;
+        let meter = if free >= 24 + 10 {
+            (free - 24 - 2).min(16)
+        } else {
+            0
+        };
+        Some(Self {
+            name: free - if meter > 0 { meter + 2 } else { 0 },
+            meter,
+        })
+    }
+
+    /// Each column's sort key, caption and width, the gap before it included.
+    fn cells(&self) -> Vec<(Option<Sort>, &'static str, usize)> {
+        let mut cells = vec![(Some(Sort::Key), "MODEL", self.name)];
+        cells.extend(
+            Self::FIGURES
+                .iter()
+                .map(|(sort, label, width)| (Some(*sort), *label, width + 1)),
+        );
+        if self.meter > 0 {
+            cells.push((None, "", self.meter + 2));
+        }
+        cells
+    }
+}
+
+const TIMING: [&str; 7] = [
+    "FIRST P50",
+    "FIRST P95",
+    "TOTAL P50",
+    "TOTAL P95",
+    "MEAN TOK/S",
+    "AGG TOK/S",
+    "ERR RATE",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Column {
+    Name,
+    Steps,
+    Input,
+    Output,
+    Reasoning,
+    CacheRead,
+    CacheWrite,
+    Tokens,
+    Cost,
+    Timing(usize),
+    Meter,
+}
+
+impl Column {
+    fn sort(self) -> Option<Sort> {
+        Some(match self {
+            Self::Name => Sort::Key,
+            Self::Steps => Sort::Steps,
+            Self::Input => Sort::Input,
+            Self::Output => Sort::Output,
+            Self::Reasoning => Sort::Reasoning,
+            Self::CacheRead => Sort::CacheRead,
+            Self::CacheWrite => Sort::CacheWrite,
+            Self::Tokens => Sort::Tokens,
+            Self::Cost => Sort::Cost,
+            Self::Timing(_) | Self::Meter => return None,
+        })
+    }
+
+    fn caption(self, date: bool, compact: bool) -> &'static str {
+        match self {
+            Self::Name if date => "DATE",
+            Self::Name => "NAME",
+            Self::Steps => "STEPS",
+            Self::Input => "INPUT",
+            Self::Output => "OUTPUT",
+            Self::Reasoning => "REASON",
+            Self::CacheRead => "CACHE READ",
+            Self::CacheWrite => "CACHE WRITE",
+            Self::Tokens if compact => "TOKENS",
+            Self::Tokens => "TOTAL",
+            Self::Cost => "COST",
+            Self::Timing(index) => TIMING[index],
+            Self::Meter => "",
+        }
+    }
+
+    /// The cell text and ink of a figure column; a missing value stays empty and an unreported
+    /// total says so.
+    fn value(self, row: &Value) -> (String, Color) {
+        let tokens = &row["tokens"];
+        let token = |value: &Value| token_subtotal(row, value, compact_number);
+        let speed = &row["speed"];
+        let latency = |key: &str| {
+            speed[key]
+                .as_f64()
+                .map(|value| format!("{}ms", format_number(value)))
+                .unwrap_or_default()
+        };
+        let rate = |key: &str| {
+            speed[key]
+                .as_f64()
+                .map(|value| to_fixed(value, 1))
+                .unwrap_or_default()
+        };
+        match self {
+            Self::Name | Self::Meter => (String::new(), TEXT),
+            Self::Steps => (compact_number(number(&row["logical"])), SUBDUED),
+            Self::Input => (token(&tokens["input"]), SUBDUED),
+            Self::Output => (token(&tokens["output"]), SUBDUED),
+            Self::Reasoning => (token(&tokens["reasoning"]), SUBDUED),
+            Self::CacheRead => (cache_read(row, compact_number), SUBDUED),
+            Self::CacheWrite => (token(&tokens["cache"]["write"]), SUBDUED),
+            Self::Tokens if coverage(row) == Some(Coverage::Unreported) => {
+                ("unreported".into(), SUBDUED)
+            }
+            Self::Tokens => (token_total(row, compact_number), TEXT),
+            Self::Cost => match table_cost(row) {
+                cost if cost == "Incomplete" => (cost, WARNING),
+                cost => (cost, TEXT),
+            },
+            Self::Timing(index) => (
+                match index {
+                    0 => latency("firstOutputP50Ms"),
+                    1 => latency("firstOutputP95Ms"),
+                    2 => latency("totalP50Ms"),
+                    3 => latency("totalP95Ms"),
+                    4 => rate("meanTokensPerSecond"),
+                    5 => rate("outputTokensPerSecond"),
+                    _ => error_rate(row),
+                },
+                SUBDUED,
+            ),
+        }
+    }
+}
+
+/// A report table's columns and their widths (the gap before each column excluded): every token
+/// column from 144 content columns, with timing from 288; one compact line from 72; none below.
+struct Table {
+    columns: Vec<(Column, usize)>,
+    compact: bool,
+}
+
+impl Table {
+    fn new(inner: usize) -> Option<Self> {
+        let (mut columns, compact) = if inner >= 144 {
+            let mut columns = vec![
+                (Column::Steps, 7),
+                (Column::Input, 8),
+                (Column::Output, 8),
+                (Column::Reasoning, 8),
+                (Column::CacheRead, 11),
+                (Column::CacheWrite, 11),
+                (Column::Tokens, 9),
+                (Column::Cost, 14),
+            ];
+            if inner >= 60 + 84 + 7 * 12 {
+                columns.extend((0..TIMING.len()).map(|index| (Column::Timing(index), 11)));
+            }
+            (columns, false)
+        } else if inner >= 72 {
+            (
+                vec![(Column::Steps, 7), (Column::Tokens, 10), (Column::Cost, 12)],
+                true,
+            )
+        } else {
+            return None;
+        };
+        let fixed = columns.iter().map(|(_, size)| size + 1).sum::<usize>();
+        let free = inner.saturating_sub(fixed);
+        let meter = (free / 4).clamp(8, 18);
+        let name = if free >= meter + 1 + 24 {
+            columns.insert(0, (Column::Meter, meter));
+            free - meter - 1
+        } else {
+            free.max(22)
+        };
+        columns.insert(0, (Column::Name, name));
+        Some(Self { columns, compact })
+    }
+}
+
+/// The measure a row's meter shows, or None when the row did not report it.
+fn measured(row: &Value, sort: Sort) -> Option<f64> {
+    let tokens = &row["tokens"];
+    let reported = coverage(row) != Some(Coverage::Unreported);
+    match sort {
+        Sort::Key => None,
+        Sort::Steps => row["logical"].as_f64(),
+        Sort::Tokens => (!token_total(row, compact_number).is_empty()).then(|| known_tokens(row)),
+        Sort::Cost => row["cost"].as_f64(),
+        Sort::Input => reported.then(|| number(&tokens["input"])),
+        Sort::Output => reported.then(|| number(&tokens["output"])),
+        Sort::Reasoning => reported.then(|| number(&tokens["reasoning"])),
+        Sort::CacheRead => {
+            (!cache_read(row, compact_number).is_empty()).then(|| number(&tokens["cache"]["read"]))
+        }
+        Sort::CacheWrite => reported.then(|| number(&tokens["cache"]["write"])),
+    }
+}
+
+/// Key groups on as few rows as fit: the left items three columns apart from the left edge, the
+/// right items after them, aligned to the right edge on the last row. Returns the rows and each
+/// item's row, column and width, left items first.
+/// Arranged rows and each item's row, column and width.
+type Arranged = (Vec<Vec<Glyph>>, Vec<(usize, usize, usize)>);
+
+/// A filter's row, columns and key on the report head.
+type FilterHit = (usize, usize, usize, char);
+
+/// A pager key: live as a key hint, or dimmed when there is no page that way.
+fn pager(key: &str, label: &str, open: bool) -> Vec<Glyph> {
+    if open {
+        hints(&[(key, label)])
+    } else {
+        glyphs(&[span(&format!("{key} {label}"), SEPARATOR)])
+    }
+}
+
+fn arrange(left: &[Vec<Glyph>], right: &[Vec<Glyph>], available: usize) -> Arranged {
+    let mut rows: Vec<Vec<Glyph>> = vec![Vec::new()];
+    let mut places = Vec::new();
+    for item in left {
+        let line = rows.last().map_or(0, Vec::len);
+        if line > 0 && line + 3 + item.len() > available {
+            rows.push(Vec::new());
+        }
+        let row = rows.len() - 1;
+        let line = &mut rows[row];
+        if !line.is_empty() {
+            line.extend(vec![Glyph::blank(); 3]);
+        }
+        places.push((row, line.len(), item.len()));
+        line.extend(item.iter().cloned());
+    }
+    let size = right.iter().map(Vec::len).sum::<usize>() + 3 * right.len().saturating_sub(1);
+    if size > 0 {
+        let used = rows.last().map_or(0, Vec::len);
+        if used > 0 && used + 3 + size > available {
+            rows.push(Vec::new());
+        }
+        let row = rows.len() - 1;
+        let line = &mut rows[row];
+        let start = available
+            .saturating_sub(size)
+            .max(line.len() + usize::from(!line.is_empty()) * 3);
+        line.resize(start, Glyph::blank());
+        for (index, item) in right.iter().enumerate() {
+            if index > 0 {
+                line.extend(vec![Glyph::blank(); 3]);
+            }
+            places.push((row, line.len(), item.len()));
+            line.extend(item.iter().cloned());
         }
     }
     (rows, places)
@@ -3992,7 +4445,7 @@ impl Glyph {
     }
 
     fn blank() -> Self {
-        Self::new(" ", PLAIN, false)
+        Self::new(" ", TEXT, false)
     }
 }
 
@@ -4720,14 +5173,6 @@ fn quota_ratio(window: &Value) -> Option<f64> {
     Some(used / limit * 100.0)
 }
 
-fn progress_bar(percent: f64) -> Option<String> {
-    if !percent.is_finite() {
-        return None;
-    }
-    let filled = ((percent.clamp(0.0, 100.0) / 100.0 * 10.0).round() as usize).min(10);
-    Some(format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled)))
-}
-
 fn intl(value: f64) -> String {
     format_fraction(value, 2)
 }
@@ -5101,14 +5546,17 @@ mod tests {
         }
     }
 
-    fn replay(name: &str) -> Option<String> {
-        let script: Value = serde_json::from_str(&fixture(&format!("{name}.json"))).unwrap();
-        let (width, height) = name
-            .rsplit('-')
+    fn size_of(name: &str) -> (usize, usize) {
+        name.rsplit('-')
             .next()
             .and_then(|size| size.split_once('x'))
             .map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))
-            .unwrap();
+            .unwrap()
+    }
+
+    fn rendered(name: &str) -> (Usage, Frame) {
+        let script: Value = serde_json::from_str(&fixture(&format!("{name}.json"))).unwrap();
+        let (width, height) = size_of(name);
         let keymap = Keymap::default();
         let now = number(&script["now"]);
         let exchanges = script["exchanges"].as_array().unwrap();
@@ -5132,15 +5580,207 @@ mod tests {
             let requests = usage.key(input, &keymap).unwrap();
             serve(name, exchanges, &mut used, &mut usage, requests);
         }
-        let actual = encode(
-            &usage.frame((width, height), now, &keymap),
-            (0, 0, width, height),
-        );
+        let frame = usage.frame((width, height), now, &keymap);
+        (usage, frame)
+    }
+
+    fn replay(name: &str) -> Option<String> {
+        let (width, height) = size_of(name);
+        let (usage, frame) = rendered(name);
+        let actual = encode(&frame, (0, 0, width, height));
         let expected = fixture(&format!("{name}.panel"));
         if usage.dialog.is_some() {
             compare_relocated_dialog(name, &expected, &actual)
         } else {
             compare(name, &expected, &actual)
+        }
+    }
+
+    fn row_of<'a>(rows: &'a [String], text: &str) -> (usize, &'a str) {
+        rows.iter()
+            .enumerate()
+            .find(|(_, row)| row.contains(text))
+            .map(|(at, row)| (at, row.as_str()))
+            .unwrap_or_else(|| panic!("no row contains {text}:\n{}", rows.join("\n")))
+    }
+
+    fn column_of(row: &str, text: &str) -> u16 {
+        let at = row.find(text).unwrap();
+        u16::try_from(row[..at].chars().count()).unwrap()
+    }
+
+    fn rule_cells(grid: &crate::testing::Grid, y: usize, ink: Color) -> usize {
+        let ink = crate::testing::rgb(ink);
+        grid.row(y)
+            .iter()
+            .filter(|cell| cell.symbol() == "━" && cell.fg == ink)
+            .count()
+    }
+
+    #[test]
+    fn usage_overview_opens_on_a_metric_strip_and_metered_breakdown() {
+        let (_, frame) = rendered("usage-overview-160x40");
+        let grid = crate::testing::grid(&frame);
+        let rows = grid.rows();
+        assert!(
+            rows[2].starts_with("   BACKEND ANALYTICS · RETAINED REQUEST HISTORY"),
+            "{}",
+            rows[2]
+        );
+        assert_eq!(grid[(3, 2)].fg, crate::testing::rgb(LABEL));
+        let (strip, captions) = row_of(&rows, "SPEND");
+        for caption in ["TOKENS", "STEPS", "CACHE READ"] {
+            assert!(captions.contains(caption), "{captions}");
+        }
+        let spend = column_of(&rows[strip + 1], "$48.13");
+        assert_eq!(spend, column_of(captions, "SPEND"));
+        assert!(grid[(spend, u16::try_from(strip + 1).unwrap())].bold);
+        let (live, line) = row_of(&rows, "LIVE");
+        assert!(live > strip + 2 && line.contains("2 active"), "{line}");
+        let (models, heading) = row_of(&rows, "MODELS");
+        assert!(models > live && heading.contains("───"), "{heading}");
+        let bar = |model: &str| {
+            let (at, _) = row_of(&rows[models..], model);
+            rule_cells(&grid, models + at, INFO)
+        };
+        let opus = bar("anthropic/claude-opus-4-1 · selected effort high");
+        let gpt = bar("openai/gpt-5.6");
+        assert!(opus > gpt && gpt > 0, "{opus} {gpt}");
+        assert_eq!(
+            bar("ollama/qwen3-coder"),
+            0,
+            "an unpriced model meters nothing by cost"
+        );
+        let (footer, hints) = row_of(&rows, "←→ views");
+        assert!(footer > models && hints.contains("esc back"), "{hints}");
+        let key = column_of(hints, "←→ views");
+        assert!(grid[(key, u16::try_from(footer).unwrap())].bold);
+
+        let (usage, _) = rendered("usage-overview-80x24");
+        let frame = usage.frame((70, 24), 1_800_000_000_000.0, &Keymap::default());
+        let rows = crate::testing::grid(&frame).rows();
+        let (_, captions) = row_of(&rows, "SPEND");
+        assert!(
+            captions.contains("TOKENS") && !captions.contains("STEPS"),
+            "{captions}"
+        );
+    }
+
+    #[test]
+    fn usage_tables_band_the_selection_and_fit_one_line_rows_from_72_columns() {
+        for name in ["usage-models-110x40", "usage-models-80x24"] {
+            let (_, frame) = rendered(name);
+            let grid = crate::testing::grid(&frame);
+            let rows = grid.rows();
+            let (y, row) = row_of(&rows, "anthropic/claude-opus-4-1");
+            for value in ["1,000", "3.1M", "$41.50"] {
+                assert!(row.contains(value), "{name}: {row}");
+            }
+            let at = u16::try_from(y).unwrap();
+            assert_eq!(grid[(3, at)].symbol(), "▌", "{name}");
+            assert_eq!(grid[(3, at)].fg, crate::testing::rgb(INFO));
+            for x in 3..grid.width - 3 {
+                let cell = &grid[(u16::try_from(x).unwrap(), at)];
+                assert_eq!(
+                    cell.bg,
+                    crate::testing::rgb(crate::chrome::RAISED),
+                    "{name} at {x}"
+                );
+            }
+            let (header, captions) = row_of(&rows, "TOKENS ▼");
+            assert_eq!(header + 1, y, "{name}");
+            let sorted = column_of(captions, "TOKENS ▼");
+            let cell = &grid[(sorted, u16::try_from(header).unwrap())];
+            assert!(cell.bold && cell.fg == crate::testing::rgb(INFO), "{name}");
+            let (_, other) = row_of(&rows, "openai/gpt-5.6");
+            assert!(
+                other.contains("413.7K") && other.contains("$6.63"),
+                "{other}"
+            );
+            let (_, total) = row_of(&rows, "TOTAL");
+            assert!(
+                total.contains("3,514,811 tokens") && total.contains("$48.13"),
+                "{total}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_meters_follow_the_reported_measure_and_quota_state() {
+        let (_, frame) = rendered("usage-quota-110x40");
+        let grid = crate::testing::grid(&frame);
+        let rows = grid.rows();
+        let five = row_of(&rows, "5 hours").0;
+        assert!(rule_cells(&grid, five, SUCCESS) > 0, "{}", rows[five]);
+        let weekly = row_of(&rows, "Weekly").0;
+        assert!(rule_cells(&grid, weekly, ERROR) > 0, "{}", rows[weekly]);
+        assert!(rows[weekly].contains('─'), "{}", rows[weekly]);
+
+        let (_, frame) = rendered("usage-daily-160x40");
+        let grid = crate::testing::grid(&frame);
+        let rows = grid.rows();
+        let bar = |label: &str| rule_cells(&grid, row_of(&rows, label).0, INFO);
+        assert!(bar("anthropic/claude-opus-4-1") > bar("openai/gpt-5.6"));
+        assert!(bar("openai/gpt-5.6") > bar("ollama/qwen3-coder"));
+
+        let (_, frame) = rendered("usage-stats-110x40");
+        let rows = crate::testing::grid(&frame).rows();
+        let (_, legend) = row_of(&rows, "Less");
+        assert!(legend.contains("· ▂ ▄ ▆ █ More"), "{legend}");
+    }
+
+    #[test]
+    fn usage_states_read_as_notices_and_titled_empty_regions() {
+        let keymap = Keymap::default();
+        let (mut usage, _) = Usage::open();
+        let grid = crate::testing::grid(&usage.frame((110, 40), 0.0, &keymap));
+        let rows = grid.rows();
+        let (title, _) = row_of(&rows, "Loading usage");
+        assert!(grid[(3, u16::try_from(title).unwrap())].bold);
+        assert!(rows[title + 1].contains("Loading YCoding backend usage..."));
+
+        usage.view = 2;
+        usage.report.report = Some(json!({"rows": [], "total": {}}));
+        usage.report.loading = true;
+        usage.report.failed = true;
+        usage.report.stale = true;
+        let grid = crate::testing::grid(&usage.frame((110, 40), 0.0, &keymap));
+        let rows = grid.rows();
+        for (text, ink) in [
+            ("Refreshing · showing previous data", WARNING),
+            ("Refresh failed · showing stale data", ERROR),
+        ] {
+            let (y, row) = row_of(&rows, text);
+            assert_eq!(column_of(row, "▌"), 3, "{row}");
+            assert_eq!(
+                grid[(3, u16::try_from(y).unwrap())].fg,
+                crate::testing::rgb(ink)
+            );
+            assert!((6..8).contains(&y), "{y}");
+        }
+    }
+
+    #[test]
+    fn usage_paints_only_theme_tokens() {
+        for name in fixture_names("usage-", ".json") {
+            let (usage, frame) = rendered(&name);
+            if usage.dialog.is_some() {
+                continue;
+            }
+            for line in &frame.lines {
+                for (style, text) in &line.spans {
+                    for color in [style.foreground_color, style.background_color]
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert_ne!(
+                            crate::theme::daylight(color),
+                            color,
+                            "{name}: {text:?} uses a colour no theme remaps"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -5174,8 +5814,8 @@ mod tests {
             {"label":"Measured zero","logical":1,"usageReportedRequests":1,"tokens":{"input":0}},
             {"label":"Older record","logical":1,"tokens":{"input":18},"cacheReadReported":true}
         ],"total":{"logical":5,"tokens":{"input":30},"usageReportedRequests":2}}));
-        let frame = usage.frame((105, 34), 1_800_000_000_000.0, &Keymap::default());
-        let text = encode(&frame, (0, 0, 105, 34));
+        let frame = usage.frame((70, 34), 1_800_000_000_000.0, &Keymap::default());
+        let text = encode(&frame, (0, 0, 70, 34));
         for expected in [
             "≥12 tokens",
             "0 tokens",
@@ -5185,6 +5825,21 @@ mod tests {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
         assert!(text.contains("Token usage unreported"), "{text}");
+
+        let frame = usage.frame((105, 34), 1_800_000_000_000.0, &Keymap::default());
+        let rows = crate::testing::grid(&frame).rows();
+        let tokens = |label: &str| {
+            let (_, row) = row_of(&rows, label);
+            row.split_whitespace()
+                .rfind(|word| !word.chars().all(|glyph| matches!(glyph, '━' | '─')))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(tokens("No sample"), "unreported");
+        assert_eq!(tokens("One sample"), "≥12");
+        assert_eq!(tokens("Measured zero"), "0");
+        assert_eq!(tokens("Older record"), "18");
+        assert!(row_of(&rows, "TOTAL").1.contains("2/5 requests reported"));
     }
 
     #[test]
@@ -5285,6 +5940,17 @@ mod tests {
         }
     }
 
+    /// The screen cell of a Usage body cell under the page chrome.
+    fn on_screen(click: Key, size: (usize, usize)) -> Key {
+        let Key::Click { col, row } = click else {
+            return click;
+        };
+        let row = (0..size.1)
+            .find(|screen| crate::atelier::page_row(*screen, size, PAGE_SKIP) == Some(row))
+            .unwrap();
+        Key::Click { col, row }
+    }
+
     #[test]
     fn mouse_leaves_the_route_and_drives_dialogs() {
         let keymap = Keymap::default();
@@ -5383,7 +6049,7 @@ mod tests {
             panic!("{failure}");
         }
         let requests = app
-            .usage(Key::Click { col: 33, row: 4 }, size)
+            .usage(on_screen(Key::Click { col: 33, row: 4 }, size), size)
             .expect("a usage click stays in the route");
         assert!(matches!(
             requests.as_slice(),
@@ -5542,7 +6208,10 @@ mod tests {
         let Modal::Usage(usage) = &app.modal else {
             panic!("expected Usage")
         };
-        let click = dialog_option(usage, "Model (recorded selection)", &app.keymap);
+        let click = on_screen(
+            dialog_option(usage, "Model (recorded selection)", &app.keymap),
+            size,
+        );
         assert!(matches!(app.usage(click, size).unwrap().as_slice(),
             [Request::Report { query, .. }] if query["group"] == "model"));
     }
@@ -5601,7 +6270,10 @@ mod tests {
         let Modal::Usage(usage) = &app.modal else {
             panic!("expected Usage")
         };
-        let click = dialog_option(usage, "All retained history", &app.keymap);
+        let click = on_screen(
+            dialog_option(usage, "All retained history", &app.keymap),
+            size,
+        );
         assert!(matches!(app.usage(click, size).unwrap().as_slice(),
             [Request::Report { query, .. }] if query["from"].is_null()));
     }
@@ -5653,7 +6325,10 @@ mod tests {
         let Modal::Usage(usage) = &app.modal else {
             panic!("expected Usage")
         };
-        let click = dialog_option(usage, "All retained history", &app.keymap);
+        let click = on_screen(
+            dialog_option(usage, "All retained history", &app.keymap),
+            size,
+        );
         app.usage(Key::Ctrl('x'), size);
         assert!(matches!(app.usage(click, size).unwrap().as_slice(),
             [Request::Report { query, .. }] if query["from"].is_null()));

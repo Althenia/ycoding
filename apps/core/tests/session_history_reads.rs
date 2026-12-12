@@ -94,6 +94,362 @@ fn snapshot_lookahead_does_not_materialize_the_older_tool_result() {
 }
 
 #[compio::test]
+async fn full_size_active_snapshot_is_conditional_without_a_head_cache() {
+    use ycoding_core::{generation_activity, session::history::SnapshotHeadRequest};
+    use ycoding_schema::LosslessString;
+
+    let store = support::store();
+    insert(
+        &store,
+        (1..=151)
+            .map(|seq| {
+                row(
+                    &format!("msg_full_{seq}"),
+                    "synthetic",
+                    seq,
+                    r#"{"text":"A transcript row","time":{"created":1}}"#,
+                )
+            })
+            .collect(),
+    );
+    let service = Service::new(store.client());
+    let activity = generation_activity::Service::new(0, 0);
+    let known = LosslessString::default();
+    let (page, head) = service
+        .snapshot_conditional_async(
+            &id(),
+            150,
+            None,
+            &activity,
+            Some(SnapshotHeadRequest {
+                known: &known,
+                source_epoch: "full-page",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 150);
+    assert_eq!(message_id(&page.messages[0]), "msg_full_2");
+    assert_eq!(page.before, page.cursors.first().cloned());
+    let known = LosslessString::from(
+        head.expect("every active page limit has a conditional head")
+            .token,
+    );
+    let (unchanged, head) = service
+        .snapshot_conditional_async(
+            &id(),
+            150,
+            None,
+            &activity,
+            Some(SnapshotHeadRequest {
+                known: &known,
+                source_epoch: "full-page",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(head.unwrap().unchanged);
+    assert!(unchanged.messages.is_empty());
+}
+
+#[compio::test]
+async fn warm_window_skips_descriptors_and_bodies_but_reads_current_commit() {
+    use ycoding_core::generation_activity;
+    use ycoding_store::{
+        TableSpec,
+        session::{TranscriptBodyTable, TranscriptRowTable},
+    };
+
+    let store = support::store();
+    insert(
+        &store,
+        (1..=151)
+            .map(|seq| {
+                row(
+                    &format!("msg_warm_{seq}"),
+                    "synthetic",
+                    seq,
+                    r#"{"text":"Original","time":{"created":1}}"#,
+                )
+            })
+            .collect(),
+    );
+    let (committed, observed) = async_channel::bounded(1);
+    let (release, resume) = std::sync::mpsc::channel();
+    let resume = std::sync::Mutex::new(resume);
+    store.observe_projections(move |tables, _, _, _| {
+        if tables.contains(&TranscriptRowTable::NAME) {
+            committed.try_send(()).unwrap();
+            resume
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+            return false;
+        }
+        true
+    });
+    let read = store.read_statement(10_000);
+    let service = Service::new(read.client().clone());
+    let activity = generation_activity::Service::new(0, 0);
+    let first = service
+        .snapshot_staged_async(&id(), 150, None, &activity)
+        .await
+        .unwrap();
+    let baseline = read.usage();
+    assert_eq!(
+        service
+            .snapshot_staged_async(&id(), 150, None, &activity)
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        read.usage().tables.get(TranscriptRowTable::NAME),
+        baseline.tables.get(TranscriptRowTable::NAME)
+    );
+    assert_eq!(
+        read.usage().tables.get(TranscriptBodyTable::NAME),
+        baseline.tables.get(TranscriptBodyTable::NAME)
+    );
+
+    let mut other = row(
+        "msg_other_warm_1",
+        "synthetic",
+        1,
+        r#"{"text":"Unrelated","time":{"created":1}}"#,
+    );
+    other.session_id = "ses_two".into();
+    let (entered, running) = async_channel::bounded(1);
+    let (proceed, barrier) = std::sync::mpsc::channel();
+    let blocker = store
+        .submit(move |_| {
+            entered.try_send(()).unwrap();
+            barrier
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    running.recv().await.unwrap();
+    let earlier = store
+        .submit(move |tx| MessageTable::insert(tx, &other))
+        .unwrap();
+    let latest = store
+        .submit(|tx| {
+            MessageTable::put(
+                tx,
+                &row(
+                    "msg_warm_151",
+                    "synthetic",
+                    151,
+                    r#"{"text":"Changed","time":{"created":1}}"#,
+                ),
+            )
+        })
+        .unwrap();
+    proceed.send(()).unwrap();
+    blocker.await.unwrap();
+    observed.recv().await.unwrap();
+    let pending = service
+        .snapshot_staged_async(&id(), 150, None, &activity)
+        .await;
+    release.send(()).unwrap();
+    earlier.await.unwrap();
+    latest.await.unwrap();
+    let pending = pending.unwrap();
+    assert_eq!(pending.watermark, first.watermark);
+    assert_ne!(pending.revisions.last(), first.revisions.last());
+    assert!(
+        matches!(pending.messages.last(), Some(session_message::Info::Synthetic(row)) if row.text.as_str() == Some("Changed"))
+    );
+    assert_eq!(
+        read.usage().tables.get(TranscriptBodyTable::NAME),
+        Some(&151)
+    );
+    assert_eq!(
+        service
+            .snapshot_staged_async(&id(), 150, None, &activity)
+            .await
+            .unwrap(),
+        pending
+    );
+}
+
+#[compio::test]
+async fn prepared_pages_reopen_without_reading_canonical_bodies() {
+    use ycoding_core::{generation_activity, session::history::SnapshotHeadRequest};
+    use ycoding_schema::LosslessString;
+    use ycoding_store::{
+        Metadata, Options, TableSpec, native, project,
+        resources::KvTable,
+        session::{SessionTable, TranscriptBodyTable},
+    };
+
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory = Directory(std::env::temp_dir().join(format!(
+        "ycoding-prepared-transcript-{}",
+        std::process::id()
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let path = directory.0.join("transcript.redb");
+    let catalog = native::catalog(native::DatabaseKind::Core);
+    let store =
+        Store::initialize(&path, Options::core(), catalog, Metadata::new([91; 16], 1)).unwrap();
+    store
+        .submit(|tx| {
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: "prj_one".into(),
+                    worktree: "/project".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            SessionTable::insert(tx, &support::record("ses_one"))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    insert(
+        &store,
+        (1..=170)
+            .map(|seq| {
+                row(
+                    &format!("msg_prepared_{seq}"),
+                    "synthetic",
+                    seq,
+                    r#"{"text":"Prepared","time":{"created":1}}"#,
+                )
+            })
+            .collect(),
+    );
+    let tool_result = (0..200u64)
+        .map(|value| format!("{value:04x}"))
+        .collect::<String>();
+    let tool_json = format!(
+        r#"{{"type":"tool","id":"call_reopen","name":"read","time":{{"created":1}},"state":{{"status":"completed","input":{{}},"structured":{{}},"content":[{{"type":"text","text":"{tool_result}"}}],"result":"{tool_result}"}}}}"#
+    );
+    insert(
+        &store,
+        vec![row(
+            "msg_prepared_tool",
+            "assistant",
+            171,
+            &assistant(&[tool_json]),
+        )],
+    );
+    store.shutdown().unwrap();
+
+    let store = Store::open(&path, Options::core(), catalog).unwrap();
+    let statement = store.client().read_statement(4_000);
+    let service = Service::new(statement.client().clone());
+    let activity = generation_activity::Service::new(0, 0);
+    let (page, head) = service
+        .snapshot_conditional_async(
+            &id(),
+            150,
+            None,
+            &activity,
+            Some(SnapshotHeadRequest {
+                known: &LosslessString::from(""),
+                source_epoch: "reopen",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 150);
+    assert_eq!(page.revisions.len(), 150);
+    assert!(
+        ycoding_schema::stringify_json(&page.messages.last().unwrap().encode())
+            .contains(&tool_result)
+    );
+    let known = LosslessString::from(head.unwrap().token);
+    let (unchanged, head) = service
+        .snapshot_conditional_async(
+            &id(),
+            150,
+            None,
+            &activity,
+            Some(SnapshotHeadRequest {
+                known: &known,
+                source_epoch: "reopen",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(head.unwrap().unchanged);
+    assert!(unchanged.messages.is_empty());
+    assert_eq!(
+        statement.usage().tables.get(TranscriptBodyTable::NAME),
+        Some(&150)
+    );
+    assert_eq!(statement.usage().tables.get(MessageTable::NAME), None);
+    assert_eq!(statement.usage().tables.get(EventTable::NAME), None);
+
+    store
+        .submit(|tx| {
+            MessageTable::put(
+                tx,
+                &row(
+                    "msg_prepared_169",
+                    "synthetic",
+                    169,
+                    r#"{"text":"Changed","time":{"created":1}}"#,
+                ),
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let changed = service
+        .snapshot_staged_async(&id(), 150, None, &activity)
+        .await
+        .unwrap();
+    assert_eq!(
+        statement.usage().tables.get(TranscriptBodyTable::NAME),
+        Some(&151)
+    );
+    assert_eq!(statement.usage().tables.get(MessageTable::NAME), None);
+    assert_eq!(
+        page.revisions
+            .iter()
+            .zip(&changed.revisions)
+            .filter(|(old, new)| old != new)
+            .count(),
+        1
+    );
+    let older = service
+        .snapshot_staged_async(&id(), 150, changed.before.as_deref(), &activity)
+        .await
+        .unwrap();
+    assert_eq!(older.messages.len(), 21);
+    assert!(older.before.is_none());
+    assert_eq!(
+        statement.usage().tables.get(TranscriptBodyTable::NAME),
+        Some(&172)
+    );
+    assert_eq!(statement.usage().tables.get(MessageTable::NAME), None);
+    assert_eq!(statement.usage().tables.get(KvTable::NAME), None);
+    drop(service);
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
 async fn staged_snapshot_updates_the_newest_window_and_backfills_a_deleted_row() {
     use ycoding_core::generation_activity;
     use ycoding_store::session::{SessionTable, reserve_sequence};
@@ -310,12 +666,18 @@ fn snapshot_notices_bound_local_and_inherited_payloads_before_decoding() {
             before = Some(next);
         }
         paged.reverse();
+        let expected = if forked {
+            vec![2, 4, 8, 9, 10, 11]
+        } else {
+            vec![2, 4, 8, 9, 10, 11, 12]
+        };
         assert_eq!(
-            paged,
-            ycoding_core::session::history::transcript(&snapshot, &target).unwrap()
+            ids(&paged),
+            expected
+                .into_iter()
+                .map(|seq| format!("msg_notice_{seq}"))
+                .collect::<Vec<_>>()
         );
-        let full = ycoding_core::session::history::transcript(&snapshot, &target).unwrap();
-        assert_eq!(full.len(), if forked { 6 } else { 7 });
     }
 }
 
@@ -905,6 +1267,101 @@ async fn ended_local_checkpoint_defines_canonical_retained_floor() {
 }
 
 #[compio::test]
+async fn completed_checkpoint_retires_prepared_bodies_but_preserves_canonical_rows() {
+    use ycoding_store::{
+        TableSpec,
+        session::{TranscriptBodyTable, TranscriptRetirementTable, transcript, transcript_row_key},
+    };
+
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let (changed, changes) = async_channel::bounded(1);
+    client.observe_commits(move |tables| {
+        if tables.contains(&TranscriptRetirementTable::NAME) {
+            let _ = changed.try_send(());
+        }
+        true
+    });
+    let scenario = checkpoint::scenario(&client, &service, "ses_retired_display", 1_000).await;
+    let owner = scenario.session.as_lossless();
+    let primary = tuple_key(&[KeyPart::String(owner)]);
+    for _ in 0..8 {
+        if store
+            .snapshot()
+            .unwrap()
+            .get::<TranscriptRetirementTable>(&primary)
+            .unwrap()
+            .is_none()
+        {
+            break;
+        }
+        compio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        snapshot
+            .get::<TranscriptRetirementTable>(&primary)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<TranscriptBodyTable>(&transcript_row_key(
+                owner,
+                transcript::MESSAGE,
+                scenario.through
+            ))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<MessageTable>(&checkpoint::key(&scenario.ids.boundary))
+            .unwrap()
+            .is_some()
+    );
+    drop(snapshot);
+    let transcript = service.transcript(&scenario.session).unwrap();
+    assert!(message_id(&transcript[0]).starts_with("msg_compaction_"));
+    assert!(ids(&transcript).contains(&scenario.ids.tail_user));
+    assert!(!ids(&transcript).contains(&scenario.ids.boundary));
+
+    let boundary = scenario.ids.boundary.clone();
+    client
+        .submit(move |tx| {
+            let mut row = tx
+                .get::<MessageTable>(&checkpoint::key(&boundary))?
+                .unwrap();
+            let JsonValue::Object(data) = &mut row.data else {
+                panic!()
+            };
+            data.insert("finish".into(), JsonValue::String("length".into()));
+            MessageTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let read = client.read_statement(1000);
+    let restored = ycoding_core::session::history::transcript(
+        &read.client().snapshot().unwrap(),
+        &scenario.session,
+    )
+    .unwrap();
+    assert_eq!(message_id(&restored[0]), scenario.ids.first_user);
+    assert!(ids(&restored).contains(&scenario.ids.boundary));
+    assert!(
+        !ids(&restored)
+            .iter()
+            .any(|id| id.starts_with("msg_compaction_"))
+    );
+    assert_eq!(read.usage().tables.get(MessageTable::NAME), None);
+}
+
+#[compio::test]
 async fn failed_remote_unended_and_changed_checkpoints_keep_the_full_canonical_history() {
     let store = support::store();
     let client = store.client();
@@ -986,6 +1443,42 @@ async fn failed_remote_unended_and_changed_checkpoints_keep_the_full_canonical_h
         .wait()
         .unwrap();
     full("ses_changed", &changed.ids.first_user);
+}
+
+#[compio::test]
+async fn projected_ended_event_advances_notices_without_creating_a_checkpoint() {
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let name = "ses_notice_epoch";
+    checkpoint::session(&client, name);
+    let first = checkpoint::user(&service, name, "Original request", 1).await;
+    for (key, hash) in [("initial", "a"), ("before", "b")] {
+        checkpoint::publish(
+            &service,
+            name,
+            "session.instructions.updated.2",
+            1,
+            &format!(r#","delta":{{"core/{key}":"{}"}}"#, hash.repeat(64)),
+        )
+        .await;
+    }
+    checkpoint::publish(&service, name, "session.compaction.ended.2", 2,
+        &format!(r#","jobID":"cmp_remote_untracked","revision":1,"boundary":{{"messageID":"{first}","seq":1}},"metrics":{{"excludedMessages":1,"excludedParts":1,"inputTokens":10,"retainedTokens":5}}"#)).await;
+    checkpoint::publish(
+        &service,
+        name,
+        "session.instructions.updated.2",
+        3,
+        &format!(r#","delta":{{"core/after":"{}"}}"#, "c".repeat(64)),
+    )
+    .await;
+    let transcript = service.transcript(&checkpoint::id(name)).unwrap();
+    assert_eq!(message_id(&transcript[0]), first);
+    assert_eq!(transcript.len(), 2);
+    assert!(
+        matches!(&transcript[1], session_message::Info::System(system) if system.text.as_str() == Some("Instructions updated: core/after"))
+    );
 }
 
 #[compio::test]

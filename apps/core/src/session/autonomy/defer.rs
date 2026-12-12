@@ -337,7 +337,7 @@ impl Service {
             })?
             .await?;
         if changed {
-            self.notify_tree(root)?;
+            self.notify_tree(root).await?;
         }
         Ok(())
     }
@@ -393,7 +393,7 @@ impl Service {
             })?
             .await?;
         if changed {
-            self.notify_tree(root)?;
+            self.notify_tree(root).await?;
         }
         if changed && let Some(awake) = shared(&self.client).awake() {
             let key = hold_key(root.as_lossless());

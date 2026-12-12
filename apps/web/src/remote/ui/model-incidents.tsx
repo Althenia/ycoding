@@ -120,28 +120,28 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
       const indicator = () => guidance() ? guidanceIndicator(guidance()!) : undefined
       return <section id="incident-detail" class="incidents__detail" aria-label={`Incident details for ${label()}`}>
         <h3>{label()}</h3>
-        <div><h4><Icon name="bell" />Recent incidents</h4>
+        <div><h4>Recent incidents</h4>
           <Show when={recent().status === "loading" && !recent().data}><LoadingPlaceholder kind="usage" label="Loading recent incidents…" /></Show>
           <Show when={recent().status === "unsupported"}><p class="usage-message" role="status">{unsupportedMessage}</p></Show>
-          <Show when={recent().status === "error"}><p class="incidents__error" role="alert">{recent().message} <button type="button" onClick={retryRecent}>Retry</button></p></Show>
+          <Show when={recent().status === "error"}><p class="incidents__error" role="alert">{recent().message} <button class="button button--secondary" type="button" onClick={retryRecent}>Retry</button></p></Show>
           <Show when={recent().data}>{(data) => <Show when={data().items.length > 0} fallback={<p class="usage-message" role="status">No recent incidents.</p>}>
             <ol class="incidents__recent" aria-label="Recent incidents"><For each={data().items}>{(item) => <li>
-              <div class="incidents__item-head"><strong class="incidents__kind">{incidentKindLabel[item.kind]}</strong><time datetime={new Date(item.time).toISOString()}>{incidentTime(item.time)}</time><span class="usage-provider-chip">{item.category}</span></div>
-              <Show when={item.ruleIDs.length > 0}><span class="incidents__rules"><For each={item.ruleIDs}>{(rule) => <span class="usage-provider-chip">{rule}</span>}</For></span></Show>
+              <div class="incidents__item-head"><strong class="incidents__kind">{incidentKindLabel[item.kind]}</strong><time datetime={new Date(item.time).toISOString()}>{incidentTime(item.time)}</time><span class="incidents__item-meta">{item.category}</span></div>
+              <Show when={item.ruleIDs.length > 0}><span class="incidents__rules incidents__item-meta"><For each={item.ruleIDs}>{(rule) => <code>{rule}</code>}</For></span></Show>
               <span class="incidents__item-meta">Agent {item.agent}{item.variant ? ` · variant ${item.variant}` : ""}{item.profile ? ` · profile ${item.profile}` : ""}{item.target ? ` · fallback target ${item.target.providerID}/${item.target.id}` : ""}{item.decidedBy ? ` · decided by ${decidedByLabel[item.decidedBy]}` : ""}</span>
             </li>}</For></ol>
           </Show>}</Show>
         </div>
-        <div class="incidents__guidance"><div class="incidents__guidance-head"><h4><Icon name="shield" />Model guidance</h4>
+        <div class="incidents__guidance"><div class="incidents__guidance-head"><h4>Model guidance</h4>
           <Show when={indicator()}>{(state) => <span class="incidents__indicator" data-enabled={String(state().enabled)}>{state().label}</span>}</Show></div>
           <Show when={guidanceRead().status === "loading" && !guidance()}><LoadingPlaceholder kind="usage" label="Loading guidance…" /></Show>
           <Show when={guidanceRead().status === "unsupported"}><p class="usage-message" role="status">{unsupportedMessage}</p></Show>
-          <Show when={guidanceRead().status === "error" && !guidance()}><p class="incidents__error" role="alert">{guidanceRead().message} <button type="button" onClick={retryGuidance}>Retry</button></p></Show>
+          <Show when={guidanceRead().status === "error" && !guidance()}><p class="incidents__error" role="alert">{guidanceRead().message} <button class="button button--secondary" type="button" onClick={retryGuidance}>Retry</button></p></Show>
           <Show when={indicator()}>{(state) => <>
             <Show when={state().preview} fallback={<p class="incidents__hint">No guidance text.</p>}>{(text) => <pre class="incidents__preview">{text()}</pre>}</Show>
             <Show when={state().cleared}>{(text) => <p class="incidents__hint">{text()}</p>}</Show>
             <p class="incidents__hint">Reflects the backend default setting.</p>
-            <button type="button" class="button button--secondary incidents__clear" data-incident-clear disabled={state().preview === undefined || clearing()}
+            <button type="button" class="button button--ghost incidents__clear" data-incident-clear disabled={state().preview === undefined || clearing()}
               onClick={(event) => { setClearError(undefined); setConfirming({ trigger: event.currentTarget }) }}><Icon name="reset" />Clear guidance</button>
           </>}</Show>
         </div>
@@ -149,13 +149,13 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
     }}</Show>
 
   return <section class="incidents" aria-labelledby="incidents-title">
-    <div class="incidents__head"><UsageHeading level={2} id="incidents-title"><Icon name="shield" />Model incidents</UsageHeading>
+    <div class="incidents__head"><UsageHeading level={2} id="incidents-title">Model incidents</UsageHeading>
       <p>Fallbacks and guardrail escalations or rejections retained by this backend. Guidance belongs to a model and applies across agents and Sessions.</p></div>
     <div class="incidents__controls">
       <div class={`usage-toggle${group() === "agent" ? " usage-toggle--tokens" : ""}`} role="group" aria-label="Incident grouping">
         <For each={groups}>{(item) => <button type="button" aria-pressed={group() === item.value} onClick={() => reset(() => setGroup(item.value))}><Icon name={item.value === "model" ? "cpu" : "team"} />{item.label}</button>}</For>
       </div>
-      <Show when={props.phone} fallback={<div class="incidents__range" role="group" aria-label="Incident range">
+      <Show when={props.phone} fallback={<div class="usage-toggle incidents__range" role="group" aria-label="Incident range">
         <For each={ranges}>{(item) => <button type="button" aria-pressed={range() === item.value} aria-expanded={item.value === "custom" ? customOpen() : undefined} onClick={() => chooseRange(item.value)}><Icon name="sessions" />{item.label}</button>}</For>
       </div>}>
         <div class="incidents__range-select field"><span class="field__label"><Icon name="sessions" />Range</span>
@@ -174,9 +174,9 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
       <Show when={!shown() && !connected() && report().status === "idle"}><p class="usage-message" role="status">Connect to a machine to see model incidents.</p></Show>
       <Show when={!shown() && connected() && (report().status === "loading" || report().status === "idle")}><LoadingPlaceholder kind="usage" label="Loading model incidents…" /></Show>
       <Show when={!shown() && report().status === "unsupported"}><p class="usage-message" role="status">{unsupportedMessage}</p></Show>
-      <Show when={!shown() && report().status === "error"}><p class="usage-message" role="alert">{report().message} <button type="button" onClick={retryReport}>Retry</button></p></Show>
+      <Show when={!shown() && report().status === "error"}><p class="usage-message" role="alert">{report().message} <button class="button button--secondary" type="button" onClick={retryReport}>Retry</button></p></Show>
       <Show when={shown()}>{(page) => <>
-        <Show when={report().status === "error"}><p class="incidents__feedback" role="alert">{report().message} <button type="button" onClick={retryReport}>Retry</button></p></Show>
+        <Show when={report().status === "error"}><p class="incidents__feedback" role="alert">{report().message} <button class="button button--secondary" type="button" onClick={retryReport}>Retry</button></p></Show>
         <Show when={page().report.rows.length > 0} fallback={<p class="usage-message" role="status">No model incidents in this period.</p>}>
           <div class="incidents__table-wrap usage-table-wrap"><table class="incidents__table"><caption>{page().input.group === "agent" ? "Incidents by model and agent" : "Incidents by model"}</caption>
             <thead><tr><th scope="col">Model</th><Show when={page().input.group === "agent"}><th scope="col">Agent</th></Show><th scope="col">Fallbacks</th><th scope="col">Escalated</th><th scope="col">Rejected</th><th scope="col">Total</th><th scope="col">Last incident</th><th scope="col"><span class="visually-hidden">Details</span></th></tr></thead>
@@ -185,7 +185,7 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
               const name = `${incidentModelLabel(row)}${row.agent === undefined ? "" : ` · ${row.agent}`}`
               return <><tr data-incident-row classList={{ "is-selected": selected()?.key === key }}>
                 <th scope="row" data-label="Model">{incidentModelLabel(row)}</th>
-                <Show when={page().input.group === "agent"}><td data-label="Agent"><span class="usage-provider-chip">{row.agent}</span></td></Show>
+                <Show when={page().input.group === "agent"}><td data-label="Agent">{row.agent}</td></Show>
                 <td data-label="Fallbacks">{incidentCount(row.fallbacks)}</td><td data-label="Escalated">{incidentCount(row.escalated)}</td><td data-label="Rejected">{incidentCount(row.rejected)}</td>
                 <td data-label="Total">{incidentCount(incidentTotal(row))}</td>
                 <td data-label="Last incident"><time datetime={new Date(row.last).toISOString()}>{incidentTime(row.last)}</time></td>

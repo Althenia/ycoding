@@ -82,6 +82,7 @@ pub(crate) struct Facts<'a> {
     pub shells: Option<usize>,
     pub context: Option<u64>,
     pub cache_tenths: Option<Option<u16>>,
+    pub update: Option<ui::UpdateNotice>,
 }
 
 /// Left and right footer items. The left side lists agent, model, approval, execution, Goal,
@@ -185,7 +186,16 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
             Tone::Strong,
         ));
     }
-    let right = vec![
+    let mut right = Vec::new();
+    if let Some(notice) = &facts.update {
+        right.push(Item::new(
+            "footer-update",
+            None,
+            notice.label(),
+            Tone::Accent,
+        ));
+    }
+    right.extend([
         Item::new(
             "companion-context",
             Some("ctx"),
@@ -213,7 +223,7 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
         ),
         Item::new("footer-usage", None, "Usage", Tone::Strong),
         Item::new("commands", None, "Commands", Tone::Strong),
-    ];
+    ]);
     (left, right)
 }
 
@@ -296,10 +306,14 @@ impl Desktop {
                     .and_then(|transcript| transcript.cache.as_ref())
                     .and_then(|cache| cache.hit_tenths)
             }),
+            update: state.desktop_update.notice(),
         }
     }
 
     fn footer_action(&self, id: &str) -> Option<Action> {
+        if self.tools.is_some() {
+            return None;
+        }
         let session = self.state.chat.session.is_some();
         let context = Action::Companion(companion::Action::Show(crate::companion::Tab::Context));
         Some(match id {
@@ -318,6 +332,7 @@ impl Desktop {
             "companion-context" if session => Action::Companion(companion::Action::Context),
             "footer-cache" if session => context,
             "footer-usage" => Action::Intent(Intent::Show(Page::Usage)),
+            "footer-update" => Action::ShowUpdates,
             "commands" => Action::Palette,
             _ => return None,
         })
@@ -461,6 +476,18 @@ mod tests {
 
     fn texts(items: &[Item]) -> Vec<String> {
         items.iter().map(Item::text).collect()
+    }
+
+    #[test]
+    fn an_update_notice_leads_the_right_side_only_while_reported() {
+        let (_, right) = items(&Facts::default());
+        assert!(right.iter().all(|item| item.id != "footer-update"));
+        let (_, right) = items(&Facts {
+            update: Some(ui::UpdateNotice::Available("8.0.0".into())),
+            ..Facts::default()
+        });
+        assert_eq!(right[0].id, "footer-update");
+        assert_eq!(right[0].text(), "Update 8.0.0");
     }
 
     #[test]

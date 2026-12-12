@@ -315,29 +315,11 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
             ],
         ),
     ];
-    let mut cursor = None;
-    if spec.filter {
-        lines.push(blank());
-        lines.push(blank());
-        if list.filter.text().is_empty() {
-            lines.push(row(
-                width,
-                vec![
-                    (3, "▌".into(), style(dialog::INFO, PANEL, false)),
-                    (6, "Search".into(), style(SUBDUED, PANEL, false)),
-                ],
-            ));
-        } else {
-            let room = width.saturating_sub(9);
-            let shown = terminal::trim_cells(&terminal::safe(&list.filter.text()), room);
-            lines.push(row(width, vec![(6, shown, style(TEXT, PANEL, false))]));
-            cursor = Some((
-                x + 6 + list.filter.cursor_cells().min(room),
-                y + lines.len() - 1,
-            ));
-        }
-        lines.push(blank());
-    }
+    let cursor = if spec.filter {
+        dialog::search_field(&mut lines, (x, y, width), &list.filter, layout.order.len())
+    } else {
+        None
+    };
     if layout.order.is_empty() {
         let message = if list.filter.text().is_empty() {
             "No items available"

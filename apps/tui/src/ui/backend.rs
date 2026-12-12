@@ -931,6 +931,64 @@ mod tests {
     }
 
     #[test]
+    fn header_mark_uses_kitty_without_moving_the_wordmark_or_losing_the_text_fallback() {
+        use crate::graphics::kitty::{PLACEHOLDER, Passthrough};
+        let app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/sample".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        let (images, queue, _) = Images::new(Passthrough::None, false);
+        let (mut core, written) = core();
+        core.images = Some(images.clone());
+        let frame = crate::view::frame(&app, (110, 24));
+        let row = |canvas: &Canvas| crate::testing::Grid::from_canvas(canvas).rows().remove(0);
+        let fallback = row(&render_with(&frame, &images));
+        assert!(fallback.starts_with(" YCoding"), "{fallback}");
+        assert!(queue.is_empty());
+        core.set_graphics(Capability::Kitty);
+        assert_eq!(row(&render_with(&frame, &images)), fallback);
+        let mut commands = Vec::new();
+        for _ in 0..5 {
+            let canvas = render_with(&frame, &images);
+            while let Ok(job) = queue.try_recv() {
+                images.complete(job);
+            }
+            core.begin();
+            core.write_canvas(&canvas);
+            core.finish().unwrap();
+            commands.extend(graphics_commands(&std::mem::take(
+                &mut *written.lock().unwrap(),
+            )));
+        }
+        let shown = row(&render_with(&frame, &images));
+        assert_eq!(shown.matches(PLACEHOLDER).count(), 2, "{shown}");
+        let tall = crate::view::frame(&app, (160, 48));
+        let rows = crate::testing::Grid::from_canvas(&render_with(&tall, &images)).rows();
+        assert_eq!(rows[1].matches(PLACEHOLDER).count(), 2);
+        assert_eq!(rows.join("").matches(PLACEHOLDER).count(), 2);
+        assert_eq!(
+            shown.split_once("Coding").unwrap().1,
+            fallback.split_once("Coding").unwrap().1
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|cmd| cmd.starts_with("a=t,f=100"))
+                .count(),
+            1
+        );
+        core.set_graphics(Capability::None);
+        assert_eq!(row(&render_with(&frame, &images)), fallback);
+        let (mono, jobs, _) = Images::new(Passthrough::None, true);
+        mono.set_capability(crate::graphics::store::Capability::Kitty { animation: false });
+        assert_eq!(row(&render_with(&frame, &mono)), fallback);
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
     fn kitty_images_transmit_once_hide_under_dialogs_and_delete_only_owned_ids() {
         use crate::graphics::{
             Picture, Slice,

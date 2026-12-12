@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use async_channel::Sender;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Context, Entity, FontWeight, Role, Subscription, Task,
@@ -87,8 +89,9 @@ pub(super) fn card(
     notice: Option<&str>,
     open: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let mono = || div().font_family("Menlo");
+    let mono = shell::mono;
     let kicker = format!("COMPANION · {}", view.to_uppercase());
+    let open = Rc::new(open);
     div()
         .id("companion-window-card")
         .scene_probe("companion-window-card")
@@ -229,20 +232,29 @@ pub(super) fn card(
         }))
         .child(div().flex_1())
         .child(
-            div().flex().justify_end().child(
+            div().flex().justify_end().child(shell::text_action(
                 div()
                     .id("companion-window-open")
                     .debug_selector(|| "companion-window-open".into())
                     .role(Role::Button)
                     .aria_label("Open in main window")
+                    .focusable()
+                    .tab_stop(true)
                     .cursor_pointer()
-                    .text_size(px(15.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.current_ink))
-                    .hover(|link| link.underline())
+                    .on_key_down({
+                        let open = open.clone();
+                        move |event, window, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                open(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }
+                    })
                     .on_click(move |_, window, cx| open(window, cx))
                     .child("Open in main window →"),
-            ),
+                palette,
+            )),
         )
 }
 
@@ -543,6 +555,12 @@ mod tests {
             assert!(cx.debug_bounds(selector).is_some(), "{selector} renders");
         }
         assert!(cx.debug_bounds("companion-window-notice").is_none());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(
+            opened.replace(false),
+            "the link accepts keyboard activation"
+        );
         let open = cx.debug_bounds("companion-window-open").expect("open link");
         cx.simulate_click(open.center(), gpui::Modifiers::none());
         assert!(opened.get(), "the link returns to the main window");

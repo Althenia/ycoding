@@ -1,3 +1,7 @@
+.overlay--dots .overlay__head {
+  border-block-end-color: var(--yc-line-divider);
+}
+
 .overlay--dots .overlay__body {
   padding: var(--yc-space-4);
 }
@@ -18,7 +22,7 @@
 }
 
 .dots-connection__facts dt {
-  font-size: var(--yc-size-2xs);
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
   letter-spacing: var(--yc-tracking-wide);
   text-transform: uppercase;
 }
@@ -28,6 +32,7 @@
   font-family: var(--yc-font-mono);
   font-size: var(--yc-size-2xs);
   line-height: var(--yc-leading-2xs);
+  font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 479px) {

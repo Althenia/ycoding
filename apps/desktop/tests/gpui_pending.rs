@@ -19,6 +19,7 @@ impl Render for Tray {
         let actions = self.actions.clone();
         gpui_view::pending_inputs(
             &self.state,
+            ycoding_desktop::presentation::shell_palette("dark", true),
             Rc::new(move |intent| actions.borrow_mut().push(intent)),
             &self.interaction,
         )
@@ -49,11 +50,18 @@ fn pending_actions_are_keyboard_accessible(cx: &mut TestAppContext) {
     });
     state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
         revision: 7,
-        value: vec![ui::PendingInput {
-            id: "msg_12345678-1234-4abc-8def-123456789abc".into(),
-            text: "Queued text".into(),
-            delivery: ui::PendingDelivery::Queue,
-        }],
+        value: vec![
+            ui::PendingInput {
+                id: "msg_12345678-1234-4abc-8def-123456789abc".into(),
+                text: "Queued text".into(),
+                delivery: ui::PendingDelivery::Queue,
+            },
+            ui::PendingInput {
+                id: "msg_second".into(),
+                text: "A long pending message\n".repeat(120),
+                delivery: ui::PendingDelivery::Steer,
+            },
+        ],
     });
     let actions = Rc::new(RefCell::new(Vec::new()));
     let captured = actions.clone();
@@ -62,6 +70,15 @@ fn pending_actions_are_keyboard_accessible(cx: &mut TestAppContext) {
         actions: captured,
         interaction: Default::default(),
     });
+    let remove = cx
+        .debug_bounds("Remove-msg_12345678-1234-4abc-8def-123456789abc")
+        .unwrap();
+    let steer = cx
+        .debug_bounds("Steer-msg_12345678-1234-4abc-8def-123456789abc")
+        .unwrap();
+    assert_eq!(remove.top(), steer.top());
+    assert!(remove.right() <= steer.left());
+    assert!(cx.debug_bounds("Steer-msg_second").unwrap().bottom() <= remove.top() + gpui::px(84.));
     cx.update(|window, cx| window.focus_next(cx));
     cx.simulate_keystrokes("enter");
     assert!(matches!(

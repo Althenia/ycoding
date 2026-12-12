@@ -872,12 +872,14 @@ async fn directory_with(
             format!("Session creation was refused: {failure:?}"),
         )
     })?;
-    crate::remote_derived::target::verify(core, &session_id).map_err(|_| {
-        Problem::Engine(
-            "agent_unavailable",
-            "The created Session's backend Location could not be verified".into(),
-        )
-    })?;
+    crate::remote_derived::target::verify_async(core, &session_id)
+        .await
+        .map_err(|_| {
+            Problem::Engine(
+                "agent_unavailable",
+                "The created Session's backend Location could not be verified".into(),
+            )
+        })?;
     decoded(
         &v5::SessionCreateResult::full_name(),
         &created.encode_to_vec(),

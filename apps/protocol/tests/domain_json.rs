@@ -204,6 +204,32 @@ fn conditional_snapshot_fields_are_additive_and_bounded() {
 }
 
 #[test]
+fn transcript_segments_are_opt_in_and_bound_cached_references() {
+    let request = "ycoding.v5.SessionSnapshotQuery";
+    let query = object(&[
+        ("limit", Domain::Number(100.0)),
+        ("transcript", object(&[])),
+    ]);
+    let bytes = encode(request, &query).unwrap();
+    let decoded = domain_json::decode(request, &bytes).unwrap();
+    assert_ne!(decoded, object(&[("limit", Domain::Number(100.0))]));
+    let invalid = object(&[(
+        "transcript",
+        object(&[("segments", Domain::List(vec![text(&"0".repeat(64)); 513]))]),
+    )]);
+    assert!(encode(request, &invalid).is_err());
+    let projection = domain_json::message("ycoding.v5.SessionProjection").unwrap();
+    assert_eq!(
+        projection
+            .fields
+            .iter()
+            .find(|field| field.name == "transcript")
+            .map(|field| (field.tag, field.required)),
+        Some((10, false))
+    );
+}
+
+#[test]
 fn enumerations_carry_canonical_domain_labels() {
     let reply = domain_json::enumeration("ycoding.v5.Permission_Reply").unwrap();
     let values = reply

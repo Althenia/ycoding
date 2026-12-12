@@ -114,7 +114,7 @@ export function SubagentBar(props: {
     </div>
     <Show when={props.question !== undefined && props.onAnswer !== undefined ? props.question.id : undefined} keyed><TeamAnswerForm question={props.question!} blocked={props.answerBlocked} onAnswer={props.onAnswer!} /></Show>
     <Show when={detailsOpen()}>
-      <Modal label="Subagent details" returnFocus={detailsTrigger!} onClose={() => setDetailsOpen(false)}>
+      <Modal class="overlay--subagent-details" label="Subagent details" returnFocus={detailsTrigger!} onClose={() => setDetailsOpen(false)}>
         <div class="subagent-bar__details">
           <p class="subagent-bar__description">{props.description ?? "Description unavailable"}</p>
           <Show when={metrics().length > 0}>

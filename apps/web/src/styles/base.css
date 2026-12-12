@@ -332,7 +332,7 @@ kbd {
   padding: var(--yc-space-2) var(--yc-space-4);
   background: var(--yc-plane-recess);
   border: var(--yc-border-width) solid var(--yc-line-field);
-  border-radius: var(--yc-radius-card);
+  border-radius: var(--yc-radius-control);
   font-size: var(--yc-size-sm);
   color: var(--yc-ink);
   text-decoration: none;

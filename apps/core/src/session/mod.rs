@@ -103,3 +103,5 @@ use ycoding_store::{KeyPart, tuple_key};
 pub(crate) fn key(id: &LosslessString) -> Vec<u8> {
     tuple_key(&[KeyPart::String(id)])
 }
+
+mod transcript;

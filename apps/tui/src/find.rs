@@ -34,6 +34,7 @@ pub(crate) const ACTIVE: Color = Color::Rgb {
 #[derive(Default)]
 pub(crate) struct State {
     open: bool,
+    page_failed: bool,
     query: Editor,
     active: Option<Match>,
     cache: RefCell<Option<SearchCache>>,
@@ -64,6 +65,32 @@ pub(crate) fn engaged(app: &App) -> bool {
     app.find.open
 }
 
+pub(crate) fn page_cursor(app: &App) -> Option<&str> {
+    (app.online && app.fresh && !app.paging && pending_pages(app) && !app.find.page_failed)
+        .then_some(app.transcript.before.as_deref())
+        .flatten()
+}
+
+fn pending_pages(app: &App) -> bool {
+    engaged(app) && !app.find.query.text().trim().is_empty() && app.transcript.before.is_some()
+}
+
+pub(crate) fn paged(app: &mut App, loaded: bool) {
+    if !engaged(app) || app.find.query.text().trim().is_empty() {
+        return;
+    }
+    app.find.page_failed = !loaded;
+    if loaded {
+        let first = active(app);
+        if first != app.find.active {
+            if let Some(found) = &first {
+                jump(app, found);
+            }
+            app.find.active = first;
+        }
+    }
+}
+
 pub(crate) fn key(app: &mut App, key: &Key) -> bool {
     match key {
         Key::Escape => app.find.open = false,
@@ -85,6 +112,7 @@ pub(crate) fn key(app: &mut App, key: &Key) -> bool {
             };
             app.find.query.edit(input);
             if app.find.query.text() != before {
+                app.find.page_failed = false;
                 let first = matches(app).into_iter().next();
                 app.find.active = first.clone();
                 if let Some(found) = first {
@@ -229,7 +257,14 @@ pub(crate) fn bar(app: &App, width: usize) -> Option<(Vec<Line>, usize)> {
         return None;
     }
     let found = matches(app);
-    let count = if !found.is_empty() {
+    let count = if pending_pages(app) {
+        if app.find.page_failed {
+            "Search incomplete"
+        } else {
+            "Searching…"
+        }
+        .into()
+    } else if !found.is_empty() {
         let at = app
             .find
             .active
@@ -243,7 +278,7 @@ pub(crate) fn bar(app: &App, width: usize) -> Option<(Vec<Line>, usize)> {
         String::new()
     };
     let (text, fg) = if app.find.query.text().is_empty() {
-        ("Find in loaded history".to_owned(), SUBDUED)
+        ("Find in active history".to_owned(), SUBDUED)
     } else {
         (terminal::safe(&app.find.query.text()), LABEL)
     };
@@ -331,7 +366,7 @@ mod tests {
         let mut failures = Vec::new();
         for size in [(110, 50), (80, 24)] {
             let mut app = sample();
-            crate::browse::palette(&mut app, "Find in loaded history", size);
+            crate::browse::palette(&mut app, "Find in active history", size);
             assert!(engaged(&app));
             failures.extend(check("find", &app, size));
             typed(&mut app, "answer 2", size);
@@ -339,28 +374,86 @@ mod tests {
         }
         let size = (110, 50);
         let mut app = sample();
-        crate::browse::palette(&mut app, "Find in loaded history", size);
+        crate::browse::palette(&mut app, "Find in active history", size);
         typed(&mut app, "answer 2", size);
         app.press(Key::Enter, size);
         failures.extend(check("find-next", &app, size));
         let mut app = sample();
-        crate::browse::palette(&mut app, "Find in loaded history", size);
+        crate::browse::palette(&mut app, "Find in active history", size);
         typed(&mut app, "answer 2", size);
         app.press(Key::Up, size);
         failures.extend(check("find-previous", &app, size));
         app.press(Key::Escape, size);
         assert!(!engaged(&app));
         let mut app = sample();
-        crate::browse::palette(&mut app, "Find in loaded history", size);
+        crate::browse::palette(&mut app, "Find in active history", size);
         typed(&mut app, "zzqx", size);
         failures.extend(check("find-none", &app, size));
         let mut app = sample();
-        crate::browse::palette(&mut app, "Find in loaded history", size);
+        crate::browse::palette(&mut app, "Find in active history", size);
         typed(&mut app, "answer 2", size);
         app.press(Key::Escape, size);
         failures.extend(check("find-close", &app, size));
         assert!(app.draft.text().is_empty());
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn find_pages_to_an_older_match_and_stops_on_selection_change() {
+        let mut app = sample();
+        let id = app.id.clone().unwrap();
+        let page = |id: &str, message: &str, text: &str, before: Option<&str>| {
+            let mut value = serde_json::json!({"sourceEpoch":"epoch","session":{"id":id},
+                "watermark":{"aggregateID":id,"seq":1},"messages":[{"type":"user","id":message,"text":text}]});
+            if let Some(before) = before {
+                value["before"] = serde_json::json!(before);
+            }
+            value
+        };
+        app.transcript
+            .latest(&id, "epoch", page(&id, "msg_head", "recent", Some("first")))
+            .unwrap();
+        assert_eq!(page_cursor(&app), None);
+        open(&mut app);
+        key(&mut app, &Key::Paste("hidden needle".into()));
+        assert_eq!(page_cursor(&app), Some("first"));
+        assert!(bar(&app, 110).unwrap().0[0].text.contains("Searching"));
+        app.paging = true;
+        assert_eq!(page_cursor(&app), None);
+        app.paging = false;
+        let loaded = app
+            .transcript
+            .older(
+                &id,
+                "epoch",
+                "first",
+                page(&id, "msg_middle", "middle", Some("second")),
+            )
+            .unwrap();
+        paged(&mut app, loaded);
+        assert_eq!(page_cursor(&app), Some("second"));
+        assert!(matches(&app).is_empty());
+        let loaded = app
+            .transcript
+            .older(
+                &id,
+                "epoch",
+                "second",
+                page(&id, "msg_match", "hidden needle", Some("third")),
+            )
+            .unwrap();
+        paged(&mut app, loaded);
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "msg_match");
+        assert_eq!(active(&app).unwrap().message, "msg_match");
+        key(&mut app, &Key::Escape);
+        assert_eq!(page_cursor(&app), None);
+        open(&mut app);
+        key(&mut app, &Key::Paste("hidden needle".into()));
+        assert_eq!(page_cursor(&app), Some("third"));
+        app.switch("ses_other".into());
+        assert!(!engaged(&app));
+        assert_eq!(page_cursor(&app), None);
+        assert!(matches(&app).is_empty());
     }
 
     #[test]

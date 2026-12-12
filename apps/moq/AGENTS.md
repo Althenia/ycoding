@@ -7,7 +7,7 @@
 - The `Carrier` handle (`mapping`, `send`, `recv`, `subscribe_track`, `take_track_requests`, `accept_track`, `close`), the base-track `Incoming` outcomes (`Frame`, `Oversized`, `Failed`, `Closed`), and the multi-track handles (`TrackRequest`, `TrackPublisher`, `SubgroupPublisher`, `TrackReceiver`, `TrackEvent`).
 - The MoQ control and object codec, namespace negotiation between `ycoding/v5/tracks` (`Mapping::Tracks`) and `ycoding/v5` (`Mapping::Legacy`), `Options`, `PublishDoneCode`/`PublishDoneStatus`, priority mapping (`0..=3`), sliding `MAX_REQUEST_ID`, and the close-code mapping (v5 code `c` travels as application code `c + 64`).
 - The WebTransport `Listener` with its per-process self-signed certificate, `dial_webtransport`/`dial_webtransport_with_options`, `Request::accept`/`accept_with_options`, and the WebSocket `accept_websocket`/`accept_websocket_with_options`, `dial_websocket`/`dial_websocket_with_options`, and `offers_subprotocol`.
-- The constants `ALPN` (`moqt-16`), `SUBPROTOCOL` (`qmux-01.moqt-16`), `LOCAL_PATH`, `AGENT_PATH`, `CONTROL_TRACK`, `RESET_DELIVERY_TIMEOUT`, `MAX_PRIORITY`, `REQUEST_ERROR_UNAUTHORIZED`, `REQUEST_ERROR_NOT_SUPPORTED`, and `REQUEST_ERROR_DOES_NOT_EXIST`.
+- The constants `ALPN` (`moqt-16`), `SUBPROTOCOL` (`qmux-01.moqt-16`), `LOCAL_PATH`, `AGENT_PATH`, `CONTROL_TRACK`, `RESET_DELIVERY_TIMEOUT`, `MAX_PRIORITY`, `REQUEST_ERROR_INTERNAL_ERROR`, `REQUEST_ERROR_UNAUTHORIZED`, `REQUEST_ERROR_NOT_SUPPORTED`, and `REQUEST_ERROR_DOES_NOT_EXIST`.
 
 It does not own authentication, health, routes or the v5 `Connection` (`apps/runtime`, `apps/client` and `apps/protocol` do), nor the relay side of the carrier (`infra/cloudflare`).
 

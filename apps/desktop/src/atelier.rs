@@ -509,11 +509,40 @@ fn unit_children<'a>(input: &Input<'a>, index: usize) -> Vec<&'a TeamChild> {
         .collect()
 }
 
+/// The Board: every resident unit composed into its own lanes, oldest first, and the
+/// chronological links that join each prompt to the next one. Pending gates sit only on the
+/// newest unit, as in [`canvas`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Board {
+    pub groups: Vec<Canvas>,
+    pub sequence: Vec<(String, String)>,
+    pub older_history: bool,
+}
+
+pub fn board(input: &Input<'_>) -> Board {
+    let groups = (0..input.units.len())
+        .map(|position| compose(input, Some(position), Vec::new()))
+        .collect::<Vec<_>>();
+    let sequence = input
+        .units
+        .windows(2)
+        .map(|pair| {
+            (
+                format!("prompt:{}", pair[0].id),
+                format!("prompt:{}", pair[1].id),
+            )
+        })
+        .collect();
+    Board {
+        groups,
+        sequence,
+        older_history: input.older_history,
+    }
+}
+
 /// Composes the displayed unit into lanes: the prompt, the root agent with its subagents,
 /// the artifacts it produced and the decision the unit waits on.
 pub fn canvas(input: &Input<'_>) -> Canvas {
-    let total = input.units.len();
-    let index = clamp_unit(total, input.picked);
     let ticks = input
         .older_history
         .then_some(Tick::Older)
@@ -531,6 +560,11 @@ pub fn canvas(input: &Input<'_>) -> Canvas {
                 }),
         )
         .collect::<Vec<_>>();
+    compose(input, clamp_unit(input.units.len(), input.picked), ticks)
+}
+
+fn compose(input: &Input<'_>, index: Option<usize>, ticks: Vec<Tick>) -> Canvas {
+    let total = input.units.len();
     let Some(position) = index else {
         return Canvas {
             index,
@@ -747,15 +781,6 @@ pub fn neighbor(canvas: &Canvas, id: &str, direction: Direction) -> Option<Strin
             Some(sheets[row.min(sheets.len() - 1)].id.clone())
         }
     }
-}
-
-/// The picked index after stepping the pager; stepping onto the newest unit follows it again.
-pub fn step(canvas: &Canvas, delta: isize) -> Option<Option<usize>> {
-    let index = canvas.index? as isize + delta;
-    if index < 0 || index >= canvas.total as isize {
-        return None;
-    }
-    Some((index as usize + 1 < canvas.total).then_some(index as usize))
 }
 
 #[cfg(test)]
@@ -1131,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pager_follows_the_newest_unit_and_clamps_a_stale_pick() {
+    fn the_focus_unit_follows_the_newest_and_clamps_a_stale_pick() {
         let units = units(&session(), false);
         let at = |picked| {
             canvas(&Input {
@@ -1142,9 +1167,6 @@ mod tests {
         assert_eq!(at(None).index, Some(1));
         assert_eq!(at(Some(9)).index, Some(1));
         assert_eq!(at(Some(0)).ordinal, Some(1));
-        assert_eq!(step(&at(None), -1), Some(Some(0)));
-        assert_eq!(step(&at(Some(0)), 1), Some(None));
-        assert_eq!(step(&at(None), 1), None);
         assert_eq!(clamp_unit(0, Some(2)), None);
         let paged = canvas(&Input {
             older_history: true,
@@ -1152,6 +1174,91 @@ mod tests {
         });
         assert_eq!(paged.ordinal, None);
         assert_eq!(paged.ticks[0], Tick::Older);
+    }
+
+    #[test]
+    fn the_board_lays_every_resident_prompt_in_order_with_chronology_and_one_gate_set() {
+        let mut messages = session();
+        messages.extend([
+            message("u3", true, "Ship it", 30),
+            message("a3", false, "Waiting on approval", 31),
+        ]);
+        let units = units(&messages, true);
+        let gates = vec![Gate {
+            key: "perm".into(),
+            kind: "Permission",
+            title: "Run the bundle".into(),
+            owner: "ses_x".into(),
+        }];
+        let laid = board(&Input {
+            gates,
+            picked: Some(0),
+            ..input(&units, &[child("ses_child", Some(12), "completed")])
+        });
+        assert_eq!(
+            laid.groups
+                .iter()
+                .map(|group| group.unit.as_ref().map(|unit| unit.id.clone()))
+                .collect::<Vec<_>>(),
+            units
+                .iter()
+                .map(|unit| Some(unit.id.clone()))
+                .collect::<Vec<_>>(),
+            "every resident unit, oldest first, whatever unit Focus picked"
+        );
+        assert_eq!(
+            laid.groups
+                .iter()
+                .map(|group| group.ordinal)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(3)]
+        );
+        let prompt = |index: usize| format!("prompt:{}", units[index].id);
+        assert_eq!(
+            laid.sequence,
+            [(prompt(0), prompt(1)), (prompt(1), prompt(2))]
+        );
+        assert!(
+            laid.groups
+                .iter()
+                .flat_map(|group| &group.links)
+                .all(|link| !(link.from.starts_with("prompt:") && link.to.starts_with("prompt:"))),
+            "chronology is not mixed into dependency wires"
+        );
+        let gate_groups = laid
+            .groups
+            .iter()
+            .map(|group| {
+                group
+                    .lanes
+                    .iter()
+                    .filter(|(lane, _)| *lane == Lane::Gate)
+                    .map(|(_, sheets)| sheets.len())
+                    .sum::<usize>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            gate_groups,
+            [0, 0, 1],
+            "a gate appears once, on the newest prompt"
+        );
+        let mut ids = laid
+            .groups
+            .iter()
+            .flat_map(|group| group.lanes.iter().flat_map(|(_, sheets)| sheets))
+            .map(|sheet| sheet.id.clone())
+            .collect::<Vec<_>>();
+        let count = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "sheet ids are unique across the board");
+        let older = board(&Input {
+            older_history: true,
+            ..input(&units, &[])
+        });
+        assert!(older.older_history);
+        assert!(older.groups.iter().all(|group| group.ordinal.is_none()));
+        assert!(board(&input(&[], &[])).groups.is_empty());
     }
 
     #[test]

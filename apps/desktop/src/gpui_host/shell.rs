@@ -137,11 +137,16 @@ pub(super) fn glass(palette: ShellPalette) -> Vec<BoxShadow> {
     shadows
 }
 
-pub(super) fn scrim(palette: ShellPalette) -> gpui::Background {
+pub(super) fn scrim(palette: ShellPalette, working: bool) -> gpui::Background {
+    let (start, opacity, stop) = if working {
+        (0.18, 0.995, 0.34)
+    } else {
+        (0., 0.35, 1.)
+    };
     gpui::linear_gradient(
         180.,
-        gpui::linear_color_stop(alpha(palette.canvas, 0.), 0.),
-        gpui::linear_color_stop(alpha(palette.canvas, 0.35), 1.),
+        gpui::linear_color_stop(alpha(palette.canvas, 0.), start),
+        gpui::linear_color_stop(alpha(palette.canvas, opacity), stop),
     )
 }
 
@@ -214,6 +219,51 @@ pub(super) fn mono() -> Div {
     div().font_family("Menlo")
 }
 
+pub(super) fn paper_shadow(palette: ShellPalette) -> Vec<BoxShadow> {
+    let mut shadow = raised(palette);
+    shadow.push(BoxShadow {
+        color: alpha(
+            0xffffff,
+            if palette.canvas >> 16 < 0x80 {
+                0.07
+            } else {
+                0.7
+            },
+        ),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: true,
+    });
+    shadow
+}
+
+pub(super) fn paper<E: Styled>(surface: E, palette: ShellPalette) -> E {
+    surface
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .bg(rgb(palette.sheet))
+        .shadow(paper_shadow(palette))
+}
+
+pub(super) fn text_action(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
+    button
+        .flex()
+        .items_center()
+        .min_h(px(32.))
+        .px_2()
+        .py_0()
+        .rounded(px(6.))
+        .text_size(px(13.))
+        .line_height(px(16.))
+        .text_color(rgb(palette.current_ink))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .hover(move |style| style.bg(rgb(palette.hover)))
+        .focus_visible(move |style| style.border_color(rgb(palette.focus)).shadow(glow(palette)))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Tone {
     Running,
@@ -232,17 +282,23 @@ pub(super) fn state_label(
         Tone::Waiting => (palette.warning_ink, palette.warning_graphic),
         Tone::Idle => (palette.secondary_ink, palette.tertiary_ink),
     };
+    state_mark(label, ink, dot)
+}
+
+pub(super) fn state_mark(label: impl Into<SharedString>, ink: u32, dot: u32) -> Div {
     mono()
         .flex()
         .flex_none()
+        .min_w_0()
+        .max_w_full()
         .items_center()
         .gap_1p5()
-        .h(px(20.))
+        .min_h(px(20.))
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(ink))
-        .child(div().size(px(6.)).rounded_full().bg(rgb(dot)))
-        .child(label.into())
+        .child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(dot)))
+        .child(div().min_w_0().child(label.into()))
 }
 
 pub(super) fn status_dot(tone: Tone, palette: ShellPalette, animate: bool, id: &str) -> AnyElement {
@@ -259,38 +315,74 @@ pub(super) fn status_dot(tone: Tone, palette: ShellPalette, animate: bool, id: &
     }
 }
 
-/// `◆ ycoding` with a terracotta→amber sweep across the letters.
+/// The canonical branch Y of `assets/brand/ycoding-wordmark.svg` in its 256 viewBox: the
+/// Trace left arm, the Frost right arm and stem, and the Attention junction.
+const BRAND_ARMS: [[(f32, f32); 4]; 3] = [
+    [(40., 40.), (80., 40.), (128., 104.), (104., 136.)],
+    [(176., 40.), (216., 40.), (152., 136.), (128., 104.)],
+    [(104., 112.), (152., 112.), (152., 216.), (104., 216.)],
+];
+const BRAND_TRACE: u32 = 0x67D7A4;
+const BRAND_ATTENTION: u32 = 0xF0BE62;
+const WORDMARK: &str = "YCoding";
+
+/// The brand mark at `size` points. Frost becomes the theme ink so the mark keeps its contrast
+/// in daylight.
+pub(crate) fn brand_mark(size: f32, palette: ShellPalette) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let scale = f32::from(bounds.size.width.min(bounds.size.height)) / 176.;
+            let at = |(x, y): (f32, f32)| {
+                bounds.origin + point(px((x - 40.) * scale), px((y - 40.) * scale))
+            };
+            let fill = |points: &[(f32, f32)], color: u32, window: &mut Window| {
+                let mut path = gpui::PathBuilder::fill();
+                path.move_to(at(points[0]));
+                for &corner in &points[1..] {
+                    path.line_to(at(corner));
+                }
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, rgb(color));
+                }
+            };
+            fill(&BRAND_ARMS[0], BRAND_TRACE, window);
+            fill(&BRAND_ARMS[1], palette.ink, window);
+            fill(&BRAND_ARMS[2], palette.ink, window);
+            let reach = 12. * std::f32::consts::SQRT_2;
+            fill(
+                &[
+                    (128., 116. - reach),
+                    (128. + reach, 116.),
+                    (128., 116. + reach),
+                    (128. - reach, 116.),
+                ],
+                BRAND_ATTENTION,
+                window,
+            );
+        },
+    )
+    .flex_none()
+    .size(px(size))
+}
+
+/// The brand mark and the `YCoding` wordmark.
 pub(super) fn wordmark(palette: ShellPalette) -> Stateful<Div> {
-    let (from, to) = (palette.danger_graphic, palette.warning_graphic);
-    let mix = |amount: f32| {
-        let channel = |shift: u32| {
-            let a = ((from >> shift) & 0xff) as f32;
-            let b = ((to >> shift) & 0xff) as f32;
-            ((a + (b - a) * amount).round() as u32) << shift
-        };
-        channel(16) | channel(8) | channel(0)
-    };
-    let letters = "ycoding";
     div()
         .id("wordmark")
         .scene_probe("wordmark")
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
-        .text_size(px(17.))
+        .gap(px(8.))
+        .text_size(px(16.))
+        .font_family("Menlo")
         .font_weight(FontWeight::SEMIBOLD)
-        .aria_label("YCoding")
-        .child(div().text_size(px(13.)).text_color(rgb(from)).child("◆"))
-        .child(
-            div()
-                .flex()
-                .children(letters.chars().enumerate().map(|(index, letter)| {
-                    div()
-                        .text_color(rgb(mix(index as f32 / (letters.len() - 1) as f32)))
-                        .child(letter.to_string())
-                })),
-        )
+        .text_color(rgb(palette.ink))
+        .aria_label(WORDMARK)
+        .child(brand_mark(20., palette))
+        .child(WORDMARK)
 }
 
 pub(super) fn status_dot_colored(color: u32, breathe: bool) -> AnyElement {
@@ -537,7 +629,7 @@ impl Desktop {
             _ if self.system.is_some() => self.system.map(|tab| tab.page().to_owned()),
             (Some(dot), _) if chat => Some(view::safe_text(dot.title())),
             (None, Some(row)) => Some(view::safe_text(&row.title)),
-            _ if chat => None,
+            _ if chat => Some("Sessions".to_owned()),
             _ => Some(state.page.label().to_owned()),
         };
         let workspace = session
@@ -629,11 +721,20 @@ impl Desktop {
         } else {
             Action::Waiting
         };
+        let failed = matches!(state.connection.phase, ui::ConnectionPhase::Failed(_));
         let (activity, activity_ink, dot) = if !connected {
             (
-                view::connection_status(&state.connection),
-                palette.warning_ink,
-                palette.warning_graphic,
+                view::connection_activity(&state.connection).to_owned(),
+                if failed {
+                    palette.danger_ink
+                } else {
+                    palette.warning_ink
+                },
+                if failed {
+                    palette.danger_graphic
+                } else {
+                    palette.warning_graphic
+                },
             )
         } else if attention {
             (
@@ -666,7 +767,11 @@ impl Desktop {
                         .text_color(rgb(activity_ink))
                         .child(activity),
                 ),
-            "Requests and notifications".into(),
+            if connected {
+                "Requests and notifications".into()
+            } else {
+                view::connection_status(&state.connection)
+            },
             None,
             Rc::new(move || {
                 let _ = tx.try_send(bell_action.clone());
@@ -943,24 +1048,25 @@ impl Desktop {
         };
         let tx = self.sender.clone();
         let new_chat = if connected {
-            gpui_view::action_button_with_body(
-                "new-chat".into(),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(Icon::Plus, 16., palette.on_accent))
-                    .child("New chat")
-                    .child(mono().text_size(px(11.)).opacity(0.8).child("⌘N")),
-                "New chat".into(),
-                None,
-                Rc::new(move || {
-                    let _ = tx.try_send(Action::Intent(Intent::NewChat));
-                }),
+            text_action(
+                gpui_view::action_button_with_body(
+                    "new-chat".into(),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(Icon::Plus, 16., palette.current_ink))
+                        .child("New chat")
+                        .child(mono().text_size(px(11.)).opacity(0.8).child("⌘N")),
+                    "New chat".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx.try_send(Action::Intent(Intent::NewChat));
+                    }),
+                ),
+                palette,
             )
-            .bg(rgb(palette.accent_solid))
-            .text_color(rgb(palette.on_accent))
-            .hover(move |style| style.bg(rgb(palette.accent_graphic)))
+            .font_weight(FontWeight::BOLD)
         } else {
             gpui_view::disabled_button("new-chat".into(), "New chat", "New chat".into())
         }
@@ -1492,8 +1598,8 @@ impl Desktop {
         width: f32,
     ) -> AnyElement {
         let connected = state.connection.revision().is_some();
-        let directories = view::displayable(&state.chat.directories, &state.connection)
-            .map_or(&[][..], Vec::as_slice);
+        let read = view::displayable(&state.chat.directories, &state.connection);
+        let directories = read.map_or(&[][..], Vec::as_slice);
         let selected = self.draft.directory.as_deref().map(|path| {
             directories
                 .iter()
@@ -1836,7 +1942,7 @@ impl Desktop {
                 .children(shelf_rows)
                 .into_any_element()
         };
-        let count = directories.len();
+        let count = read.map(Vec::len);
         let workspace = div()
             .flex()
             .items_center()
@@ -1853,19 +1959,23 @@ impl Desktop {
                 .into_any_element()
             })
             .child(refresh)
-            .child(
-                mono()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.tertiary_ink))
-                    .child(format!(
-                        "{count} {}",
-                        if count == 1 {
-                            "repository"
-                        } else {
-                            "repositories"
-                        }
-                    )),
-            );
+            .when_some(count, |row, count| {
+                row.child(
+                    mono()
+                        .id("landing-repository-count")
+                        .scene_probe("landing-repository-count")
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child(format!(
+                            "{count} {}",
+                            if count == 1 {
+                                "repository"
+                            } else {
+                                "repositories"
+                            }
+                        )),
+                )
+            });
         let (greeting_size, line) = if compact { (34., 40.) } else { (44., 52.) };
         let heading = div()
             .flex()
@@ -1874,10 +1984,16 @@ impl Desktop {
             .gap_3()
             .child(
                 mono()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.danger_graphic))
-                    .child("Y C O D I N G"),
+                    .id("landing-brand")
+                    .scene_probe("landing-brand")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.ink))
+                    .child(brand_mark(22., palette))
+                    .child(WORDMARK),
             )
             .child(
                 div()
@@ -2100,5 +2216,37 @@ mod gate_glow_tests {
         assert_eq!(gate_edge(palette, 0.), palette.danger_graphic);
         assert_eq!(gate_edge(palette, 1.), palette.danger_ink);
         assert_ne!(gate_edge(palette, 0.5), gate_edge(palette, 0.));
+    }
+}
+
+#[cfg(test)]
+mod brand_tests {
+    use super::*;
+
+    #[test]
+    fn the_chrome_mark_is_the_canonical_branch_y_with_its_brand_colours() {
+        let canonical = include_str!("../../../../assets/brand/ycoding-wordmark.svg");
+        for path in [
+            r##"<path d="M40 40h40l48 64-24 32z" fill="#67D7A4"/>"##,
+            r##"<path d="M176 40h40l-64 96-24-32z" fill="#F2F3F5"/>"##,
+            r##"<path d="M104 112h48v104h-48z" fill="#F2F3F5"/>"##,
+            r##"<rect x="116" y="104" width="24" height="24" transform="rotate(45 128 116)" fill="#F0BE62"/>"##,
+            ">YCoding</text>",
+        ] {
+            assert!(
+                canonical.contains(path),
+                "the canonical wordmark still draws {path}"
+            );
+        }
+        assert_eq!(
+            BRAND_ARMS,
+            [
+                [(40., 40.), (80., 40.), (128., 104.), (104., 136.)],
+                [(176., 40.), (216., 40.), (152., 136.), (128., 104.)],
+                [(104., 112.), (152., 112.), (152., 216.), (104., 216.)],
+            ]
+        );
+        assert_eq!((BRAND_TRACE, BRAND_ATTENTION), (0x67D7A4, 0xF0BE62));
+        assert_eq!(WORDMARK, "YCoding");
     }
 }

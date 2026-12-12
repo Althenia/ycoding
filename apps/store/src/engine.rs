@@ -212,6 +212,9 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::PendingTable::NAME,
     crate::session::TodoTable::NAME,
     crate::session::MessageTable::NAME,
+    crate::session::TranscriptRowTable::NAME,
+    crate::session::TranscriptCheckpointTable::NAME,
+    crate::session::TranscriptEpochTable::NAME,
     crate::session::ContextStateTable::NAME,
     crate::session::InstructionStateTable::NAME,
     crate::session::SequenceTable::NAME,
@@ -932,6 +935,13 @@ impl Client {
     pub fn catalog(&self) -> Catalog {
         self.0.write.catalog
     }
+    pub fn projection_position(&self) -> u64 {
+        self.0
+            .write
+            .stamp
+            .projection_position
+            .load(Ordering::SeqCst)
+    }
     pub fn is_fenced(&self) -> bool {
         self.0.write.fenced.load(Ordering::Acquire)
     }
@@ -1174,7 +1184,20 @@ impl Client {
 
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
         let start = Instant::now();
-        let result = self.open_snapshot();
+        let max = self.0.options.max_snapshots;
+        let reserve = if self
+            .0
+            .write
+            .catalog
+            .require::<crate::session::TranscriptRowTable>()
+            .is_ok()
+            && max >= 8
+        {
+            2
+        } else {
+            0
+        };
+        let result = self.open_snapshot(max - reserve);
         operations::record(
             Metric::StoreReadMicros,
             start.elapsed().as_micros() as u64,
@@ -1183,7 +1206,18 @@ impl Client {
         result
     }
 
-    fn open_snapshot(&self) -> Result<Snapshot, Error> {
+    pub fn transcript_snapshot(&self) -> Result<Snapshot, Error> {
+        let start = Instant::now();
+        let result = self.open_snapshot(self.0.options.max_snapshots);
+        operations::record(
+            Metric::StoreReadMicros,
+            start.elapsed().as_micros() as u64,
+            measured(&result),
+        );
+        result
+    }
+
+    fn open_snapshot(&self, limit: usize) -> Result<Snapshot, Error> {
         self.0.ensure_open()?;
         let database = self
             .0
@@ -1194,7 +1228,7 @@ impl Client {
         self.0
             .snapshots
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < self.0.options.max_snapshots).then_some(count + 1)
+                (count < limit).then_some(count + 1)
             })
             .map_err(|_| Error::SnapshotLimit)?;
         let permit = SnapshotPermit(Arc::clone(&self.0.snapshots));
@@ -1892,13 +1926,22 @@ impl Write<'_> {
                 .transpose()?
         };
         self.update_indexes::<T>(old.as_ref(), Some(record), &key)?;
-        if let Some(old) = old {
-            tool_result::remove::<T>(self, &old, &key)?;
+        if let Some(old) = &old {
+            tool_result::remove::<T>(self, old, &key)?;
         }
         let encoded = tool_result::encode::<T>(self, record, &key)?;
         self.transaction
             .open_table(definition(T::NAME))?
             .insert(key.as_slice(), encoded.as_slice())?;
+        if T::NAME == crate::session::MessageTable::NAME {
+            crate::session::transcript::message_changed::<T>(
+                self,
+                old.as_ref(),
+                Some((record, &encoded)),
+            )?;
+        } else if T::NAME == crate::session::JobTable::NAME {
+            crate::session::transcript::job_changed::<T>(self, record, false)?;
+        }
         if PROJECTION_KEY_TABLES.contains(&T::NAME) {
             self.changed_keys.push((T::NAME, key));
         }
@@ -1924,6 +1967,11 @@ impl Write<'_> {
             self.transaction
                 .open_table(definition(T::NAME))?
                 .remove(key)?;
+            if T::NAME == crate::session::MessageTable::NAME {
+                crate::session::transcript::message_changed::<T>(self, Some(&old), None)?;
+            } else if T::NAME == crate::session::JobTable::NAME {
+                crate::session::transcript::job_changed::<T>(self, &old, true)?;
+            }
             crate::analytics::facts::source_changed(self, T::NAME, key, true)?;
             Ok(true)
         })();
@@ -2092,8 +2140,13 @@ impl SnapshotStatement<'_> {
         upper: Bound<&[u8]>,
         limit: usize,
     ) -> Result<Vec<T::Record>, Error> {
-        self.snapshot
-            .scan_with_budget::<T>(lower, upper, limit, Some(&self.budget))
+        self.snapshot.scan_with_budget::<T>(
+            lower,
+            upper,
+            IndexOrder::Ascending,
+            limit,
+            Some(&self.budget),
+        )
     }
 }
 
@@ -2120,6 +2173,14 @@ impl Snapshot {
 
     pub(crate) fn view(&self) -> Option<&SnapshotView> {
         self.view.as_ref()
+    }
+
+    pub fn table_version<T: TableSpec>(&self) -> Option<u64> {
+        let view = self.view.as_ref()?;
+        view.stamp
+            .tables
+            .index(T::NAME)
+            .map(|index| view.versions[index])
     }
 
     pub fn projection_position(&self) -> Option<u64> {
@@ -2270,13 +2331,24 @@ impl Snapshot {
         upper: Bound<&[u8]>,
         limit: usize,
     ) -> Result<Vec<T::Record>, Error> {
-        self.scan_with_budget::<T>(lower, upper, limit, self.budget.as_deref())
+        self.scan_ordered::<T>(lower, upper, IndexOrder::Ascending, limit)
+    }
+
+    pub fn scan_ordered<T: TableSpec>(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        order: IndexOrder,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        self.scan_with_budget::<T>(lower, upper, order, limit, self.budget.as_deref())
     }
 
     fn scan_with_budget<T: TableSpec>(
         &self,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
+        order: IndexOrder,
         limit: usize,
         budget: Option<&ReadBudget>,
     ) -> Result<Vec<T::Record>, Error> {
@@ -2290,7 +2362,11 @@ impl Snapshot {
             {
                 return Some(Err(error));
             }
-            range.next().map(|entry| entry.map_err(Error::from))
+            match order {
+                IndexOrder::Ascending => range.next(),
+                IndexOrder::Descending => range.next_back(),
+            }
+            .map(|entry| entry.map_err(Error::from))
         })
         .take(limit)
         .map(|entry| {

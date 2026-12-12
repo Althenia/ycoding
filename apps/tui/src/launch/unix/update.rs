@@ -87,6 +87,63 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
     Ok(Some(options))
 }
 
+fn versions(selection: &str) -> io::Result<(&str, &str)> {
+    selection
+        .strip_suffix('\n')
+        .and_then(|line| line.split_once(' '))
+        .ok_or_else(|| io::Error::other("the installer returned an invalid selection"))
+}
+
+fn newer_release(selection: &str) -> io::Result<Option<&str>> {
+    let (installed, target) = versions(selection)?;
+    if installed == "-" {
+        return Err(io::Error::other("No verified YCoding installation found"));
+    }
+    let candidate = Version::parse(target)?;
+    if candidate.pre.is_some() || target.chars().any(char::is_whitespace) {
+        return Err(io::Error::other("Expected a stable YCoding release"));
+    }
+    Ok((candidate.rank() > Version::parse(installed)?.rank()).then_some(target))
+}
+
+pub(crate) fn managed() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && install_directory().is_ok()
+}
+
+pub(crate) fn interactive(confirmed: Option<&str>) -> io::Result<crate::updates::Outcome> {
+    install_directory()?;
+    run_interactive(confirmed, |mut command| command.output())
+}
+
+fn run_interactive(
+    confirmed: Option<&str>,
+    mut run: impl FnMut(Command) -> io::Result<std::process::Output>,
+) -> io::Result<crate::updates::Outcome> {
+    use crate::updates::Outcome;
+    let check = run(installer(None, true))?;
+    if !check.status.success() {
+        return Err(io::Error::other("Release check failed. Try /update again."));
+    }
+    let selection = String::from_utf8(check.stdout).map_err(io::Error::other)?;
+    let newer = newer_release(&selection)?;
+    let Some(version) = confirmed else {
+        return Ok(newer.map_or(Outcome::Current, |version| {
+            Outcome::Available(version.to_owned())
+        }));
+    };
+    if newer != Some(version) {
+        return Err(io::Error::other(
+            "Release changed. Check again with /update.",
+        ));
+    }
+    if !run(installer(Some(version), false))?.status.success() {
+        return Err(io::Error::other(
+            "Installation failed. Run `ycoding update` for details.",
+        ));
+    }
+    Ok(Outcome::Installed(version.to_owned()))
+}
+
 fn update(options: &Options) -> io::Result<ExitCode> {
     let target_install = install_directory()?;
     let mut progress = ProgressBar::stderr("Checking ycoding release");
@@ -102,15 +159,9 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         ));
     }
     let selection = String::from_utf8(check.stdout).unwrap_or_default();
-    let Some((installed, target)) = selection
-        .strip_suffix('\n')
-        .and_then(|line| line.split_once(' '))
-    else {
+    let (installed, target) = versions(&selection).inspect_err(|_| {
         progress.fail("Invalid release selection");
-        return Err(io::Error::other(
-            "the installer returned an invalid selection",
-        ));
-    };
+    })?;
     if installed == "-" {
         progress.fail("Installation not verified");
         return Err(io::Error::other(format!(
@@ -435,6 +486,79 @@ async fn running_sessions(directory: &Path) -> io::Result<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_app_update_checks_again_and_only_installs_the_confirmed_version() {
+        use crate::updates::Outcome;
+        use std::os::unix::process::ExitStatusExt;
+        for (confirmed, successful, expected_calls) in [
+            (None, true, 1),
+            (Some("2.0.0"), true, 1),
+            (Some("1.1.0"), false, 2),
+            (Some("1.1.0"), true, 2),
+        ] {
+            let mut calls = 0;
+            let result = run_interactive(confirmed, |command| {
+                calls += 1;
+                assert_eq!(command.get_program(), "/bin/sh");
+                let args = command
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect::<Vec<_>>();
+                let pin = command
+                    .get_envs()
+                    .find(|(key, _)| *key == "YCODING_VERSION")
+                    .unwrap()
+                    .1;
+                if calls == 1 {
+                    assert_eq!(args, ["-c", INSTALLER, "install.sh", "--check"]);
+                    assert!(pin.is_none());
+                } else {
+                    assert_eq!(args, ["-c", INSTALLER, "install.sh"]);
+                    assert_eq!(pin.unwrap(), "1.1.0");
+                }
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(if calls == 1 || successful {
+                        0
+                    } else {
+                        256
+                    }),
+                    stdout: b"1.0.0 1.1.0\n".to_vec(),
+                    stderr: vec![],
+                })
+            });
+            assert_eq!(calls, expected_calls);
+            match confirmed {
+                None => {
+                    assert!(matches!(result, Ok(Outcome::Available(version)) if version == "1.1.0"))
+                }
+                Some("1.1.0") if successful => {
+                    assert!(matches!(result, Ok(Outcome::Installed(version)) if version == "1.1.0"))
+                }
+                _ => assert!(result.is_err()),
+            }
+        }
+    }
+
+    #[test]
+    fn in_app_update_selects_only_newer_verified_stable_versions() {
+        assert_eq!(newer_release("1.2.9 1.2.10\n").unwrap(), Some("1.2.10"));
+        assert_eq!(
+            newer_release("1.2.10-rc.1 1.2.10\n").unwrap(),
+            Some("1.2.10")
+        );
+        for pair in ["1.2.9 1.2.9\n", "2.0.0 1.2.9\n", "1.2.9 1.2.9+build\n"] {
+            assert_eq!(newer_release(pair).unwrap(), None);
+        }
+        for pair in [
+            "- 1.2.10\n",
+            "bad",
+            "1.0.0 2.0.0-beta\n",
+            "1.0.0 2.0.0\n3.0.0\n",
+        ] {
+            assert!(newer_release(pair).is_err(), "{pair:?}");
+        }
+    }
 
     #[test]
     fn parse_progress_maps_known_and_unknown_stages() {

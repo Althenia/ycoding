@@ -111,6 +111,7 @@ Every crate and each folder with its own rules has an `AGENTS.md` beside its sou
 ### Clients
 
 - The TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, discards durable events at or below the watermark, and resynchronizes after a gap ([transcript history](./docs/runtime.md#transcript-history)).
+- Transcript presentation, model-input selection and archive retention are distinct. Prepare display rows with canonical mutations; never rebuild active history on open or use transport pagination as its storage boundary.
 - A transcript row mounts only when its message or part is resident. An unresolved row takes zero terminal lines.
 - Subagent indicators and Session skill status come from durable state and must be correct after a reconnect or restart without opening each child.
 

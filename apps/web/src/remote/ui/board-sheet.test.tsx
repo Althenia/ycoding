@@ -20,7 +20,7 @@ function render(attachments: PromptUnit["attachments"]): string {
     const canvas = canvasLayout({ units: [unit(attachments)], tasks: [], changes: [], gates: [], olderHistory: false })
     const sheet = canvas.lanes[0]!.sheets[0]!
     const handlers = { now: () => 0, renderGate: () => null, onOpen: () => {}, onOpenSession: () => {}, onOpenTeam: () => {} }
-    return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}><SheetView sheet={sheet} canvas={canvas} handlers={handlers} /></RemoteProvider>)
+    return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}><SheetView sheet={sheet} index={0} handlers={handlers} /></RemoteProvider>)
   } finally {
     store.dispose()
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)

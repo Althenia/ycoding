@@ -10,6 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 const FIRST_ID: u32 = 1;
 const WORKERS: usize = 2;
 
+pub(super) enum Layer<'a> {
+    OverText,
+    Replace(&'a [bool]),
+}
+
 pub(crate) struct Images {
     store: Mutex<Store>,
     state: Mutex<State>,
@@ -130,11 +135,17 @@ impl Images {
         x: isize,
         y: isize,
         slice: &Slice,
-        visible: &[bool],
+        layer: Layer<'_>,
     ) {
         let state = *lock(&self.state);
-        let whole = visible.iter().all(|&shown| shown);
-        let shown = |col: usize| visible.get(col).copied().unwrap_or(false);
+        let visible = match layer {
+            Layer::OverText if state.monochrome || !lock(&self.store).supports_kitty() => return,
+            Layer::OverText => None,
+            Layer::Replace(cells) => Some(cells),
+        };
+        let whole = visible.is_none_or(|cells| cells.iter().all(|&shown| shown));
+        let shown =
+            |col: usize| visible.is_none_or(|cells| cells.get(col).copied().unwrap_or(false));
         if state.monochrome {
             if slice.row == 0 && whole {
                 label(canvas, x, y, slice, &slice.label);
@@ -169,6 +180,7 @@ impl Images {
                     }
                 }
             }
+            _ if visible.is_none() => {}
             Request::Fallback(cells) => {
                 let Some(row) = cells.get(usize::from(slice.row)) else {
                     return;

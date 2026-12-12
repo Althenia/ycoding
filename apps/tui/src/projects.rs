@@ -699,7 +699,44 @@ impl Projects {
         let left = width - 6 - if preview { 44 } else { 0 };
         let list = content.saturating_sub(8);
         self.list(&mut canvas, (3, 3, left, list), width, wide);
-        self.legend(&mut canvas, (3, 3 + content.saturating_sub(7), left, 7));
+        if content >= 11
+            && let Some(projects) = &self.items
+        {
+            let top = height - 7;
+            let active = projects.iter().filter(|project| project.active).count();
+            let sessions = |state| {
+                projects
+                    .iter()
+                    .flat_map(Project::roster)
+                    .filter(|(_, member)| member.state == state)
+                    .count()
+            };
+            for (index, (label, count, color)) in [
+                ("Active projects", active, INFO),
+                ("Running", sessions(State::Running), SUCCESS),
+                ("Waiting on you", sessions(State::Waiting), WARNING),
+                ("Failed", sessions(State::Failed), ERROR),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 3 + (left + 1) * index / 4;
+                let w = 2 + (left + 1) * (index + 1) / 4 - x;
+                if w < 5 {
+                    continue;
+                }
+                canvas.sheet((x, top, w, 5), ("", TEXT));
+                canvas.text(x + 1, top + 1, x + w, &truncate(label, w - 1), QUIET, false);
+                canvas.text(
+                    x + 1,
+                    top + 3,
+                    x + w,
+                    &count.to_string(),
+                    if count > 0 { color } else { QUIET },
+                    true,
+                );
+            }
+        }
         if let (true, Some(project)) = (preview, project) {
             preview_panel(&mut canvas, project, (width - 45, 3, 42, content), tick);
         }
@@ -727,7 +764,11 @@ impl Projects {
         if h < 3 || w < 5 {
             return;
         }
-        canvas.sheet(area, (&format!("▸ PROJECTS {}", self.len()), INFO));
+        let title = self.items.as_ref().map_or_else(
+            || "Projects".to_owned(),
+            |items| format!("Projects   {}", items.len()),
+        );
+        canvas.sheet(area, (&title, INFO));
         let inner = x + 2;
         let limit = x + w - 2;
         let available = width.saturating_sub(11 + if wide { 44 } else { 0 });
@@ -784,17 +825,11 @@ impl Projects {
             }
             let selected = cursor == index;
             if selected {
-                canvas.band(inner, row, limit - inner, SELECTED);
+                canvas.band(x, row, limit - x, SELECTED);
+                canvas.text(x, row, limit, "▌", INFO, false);
             }
             let plain = if selected { SELECTED_TEXT } else { TEXT };
-            let mut at = canvas.text(
-                inner,
-                row,
-                limit,
-                if selected { "▸ " } else { "  " },
-                plain,
-                false,
-            );
+            let mut at = canvas.text(inner, row, limit, "  ", plain, false);
             at = canvas.text(
                 at,
                 row,
@@ -852,17 +887,11 @@ impl Projects {
         row += 1;
         if row < bottom {
             if cursor == len {
-                canvas.band(inner, row, limit - inner, SELECTED);
+                canvas.band(x, row, limit - x, SELECTED);
+                canvas.text(x, row, limit, "▌", INFO, false);
             }
-            let marker = if cursor == len { "▸ " } else { "  " };
-            canvas.text(
-                inner,
-                row,
-                limit,
-                &format!("{marker}[n] + New project"),
-                INFO,
-                false,
-            );
+
+            canvas.text(inner, row, limit, "  [n] + New project", INFO, false);
         }
         if footer > 0 {
             canvas.text(
@@ -883,59 +912,6 @@ impl Projects {
             );
         }
     }
-
-    fn legend(&self, canvas: &mut Canvas, area: (usize, usize, usize, usize)) {
-        let (x, y, w, _) = area;
-        if w < 5 {
-            return;
-        }
-        canvas.sheet(area, ("LEGEND", QUIET));
-        let inner = x + 2;
-        let limit = x + w - 2;
-        let mut at = canvas.text(inner, y + 1, limit, "LIVE ", TEXT, false);
-        for (index, (state, text)) in [
-            (State::Running, "● running"),
-            (State::Idle, "○ idle"),
-            (State::Waiting, "? waiting on you"),
-            (State::Failed, "✗ failed"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if index > 0 {
-                at = canvas.text(at, y + 1, limit, " ", TEXT, false);
-            }
-            at = canvas.text(at, y + 1, limit, text, state.color(false), false);
-        }
-        let mut at = canvas.text(inner, y + 2, limit, "STATUS ", TEXT, false);
-        at = canvas.text(
-            at,
-            y + 2,
-            limit,
-            "● active",
-            active_color(true, false),
-            false,
-        );
-        at = canvas.text(at, y + 2, limit, " ", TEXT, false);
-        canvas.text(
-            at,
-            y + 2,
-            limit,
-            "○ paused",
-            active_color(false, false),
-            false,
-        );
-        for (offset, text) in [
-            "[k] action · (k) unavailable · › opens · ✎ editable",
-            "▸ filled band = cursor · ● = this Session",
-            "MEMBERS excludes the Master · LIVE includes it",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            canvas.text(inner, y + 3 + offset, limit, text, TEXT, false);
-        }
-    }
 }
 
 fn preview_panel(
@@ -948,7 +924,7 @@ fn preview_panel(
     if h < 3 {
         return;
     }
-    canvas.sheet(area, (&format!("{} · preview", project.name), QUIET));
+    canvas.sheet(area, ("Selected project", INFO));
     let inner = x + 2;
     let limit = x + w - 2;
     let content = limit - inner;
@@ -1906,6 +1882,22 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn project_overview_shows_live_counts_without_the_legend() {
+        let frame = state(Some(Ok(ready())), "").render((140, 40), NOW, "", 0);
+        let text = frame
+            .lines
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Active projects") && text.contains("Waiting on you"),
+            "{text}"
+        );
+        assert!(text.contains("▌") && !text.contains("LEGEND"));
     }
 
     #[test]

@@ -175,11 +175,11 @@ describe("windowed history", () => {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
-      expect(test.relay.requests.find((request) => request.operation === "session.snapshot")?.input).toEqual({ limit: 100 })
+      expect(test.relay.requests.find((request) => request.operation === "session.snapshot")?.input).toEqual({ limit: 100, knownHead: "", transcript: { rows: [], segments: [] } })
       expect(test.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_2", "msg_3"])
       expect(test.store.state().history).toEqual({ status: "idle", before: "older" })
       await test.store.loadOlderMessages()
-      expect(test.relay.requests.findLast((request) => request.operation === "session.snapshot")?.input).toEqual({ limit: 100, before: "older" })
+      expect(test.relay.requests.findLast((request) => request.operation === "session.snapshot")?.input).toEqual({ limit: 100, before: "older", transcript: { rows: [], segments: [] } })
       expect(test.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_1", "msg_2", "msg_3"])
       expect(test.store.state().view?.watermark).toBe(8)
       expect(test.store.state().history).toEqual({ status: "idle" })
@@ -649,7 +649,7 @@ describe("selection log confirmation", () => {
         ...((response.ok || snapshots > 1) ? [{ sessionID, input: { recall: true, lifecycle: true } }] : []),
       ])
       expect(snapshotRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual(
-        Array.from({ length: snapshots }, () => ({ sessionID, input: { limit: 100 } })),
+        Array.from({ length: snapshots }, () => ({ sessionID, input: { limit: 100, knownHead: "", transcript: { rows: [], segments: [] } } })),
       )
       expect(new Set([...logRequests, ...snapshotRequests].map((request) => request.id)).size).toBe(logRequests.length + snapshots)
       const advanced = live || snapshots > 1

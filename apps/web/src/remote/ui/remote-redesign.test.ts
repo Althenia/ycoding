@@ -502,19 +502,22 @@ describe("Atelier top bar and switcher", () => {
     for (const removed of ["SharedActivityBar", "bottom-nav", "railCollapsed", "session-rail", "SharedConversationHeader"]) expect(source).not.toContain(removed)
   })
 
-  test("lays one full-width top strip with the gradient mark, the switcher, the view switch and plain-text status", async () => {
+  test("lays one full-width top strip with the YCoding mark and wordmark, the switcher, the view switch and plain-text status", async () => {
     const css = await topBar()
     expect(declared(css, ".top-bar")).toMatchObject({ "padding-inline": "var(--yc-gutter)", "border-block-end": "var(--yc-border-width) solid var(--yc-line-divider)" })
     expect(declared(css, ".top-bar")["border-radius"]).toBeUndefined()
     expect(declared(css, ".top-bar")["box-shadow"]).toBeUndefined()
-    expect(declared(css, ".top-bar__brand").background).toBe("linear-gradient(90deg, var(--yc-danger-graphic), var(--yc-warning-graphic))")
+    expect(declared(css, ".top-bar__brand")).toMatchObject({ color: "var(--yc-ink)" })
+    expect(declared(css, ".top-bar__brand").background).toBeUndefined()
+    expect(declared(css, ".top-bar__mark")).toMatchObject({ "inline-size": "20px", "block-size": "20px" })
     expect(declared(css, ".atelier-tabs__indicator")).toMatchObject({ background: "var(--yc-accent-graphic)", "block-size": "1.5px" })
     expect(declared(css, ".atelier-tabs__tab")).toMatchObject({ background: "transparent", "text-transform": "uppercase" })
     for (const selector of [".top-bar__activity", ".top-bar__mode"]) expect(declared(css, selector).background ?? "transparent").toBe("transparent")
     expect(declared(css, ".destinations__badge").background).toBeUndefined()
     const source = await shell()
     expect(source).toContain('<header class="app-header top-bar" data-toast-clearance>')
-    expect(source).toContain('<span class="top-bar__mark" aria-hidden="true">◆</span><span class="top-bar__wordmark">ycoding</span>')
+    expect(source).toContain('<img class="top-bar__mark" src="/brand/ycoding-mark.svg" alt="" width="20" height="20" /><span class="top-bar__wordmark">YCoding</span>')
+    expect(source).not.toContain("◆</span>")
     expect(source).toContain('class="top-bar__switcher" aria-haspopup="dialog"')
     expect(source).toContain("focusAfterSelection")
     expect(source).toContain(".top-bar .top-bar__switcher")
@@ -769,8 +772,8 @@ describe("Ledger accents and floating request cards", () => {
 
   test("keeps companion header status as neutral plain text and filters in the sans face", async () => {
     const css = await readStylesheet("remote.css")
-    expect(declared(css, ".companion__pill")).toMatchObject({ background: "transparent", color: "var(--yc-ink-secondary)", "min-block-size": "var(--yc-space-6)", "padding-inline": "var(--yc-space-1)", border: "0" })
-    expect(declared(css, ".companion__close")).toMatchObject({ "inline-size": "28px", "block-size": "28px", background: "transparent" })
+    expect(declared(css, ".companion__pill")).toMatchObject({ background: "transparent", color: "var(--yc-ink-secondary)", "min-block-size": "var(--yc-space-6)", padding: "0", border: "0" })
+    expect(declared(css, ".companion__close")).toMatchObject({ "inline-size": "var(--yc-space-6)", "block-size": "var(--yc-space-6)", background: "transparent" })
     expect(declared(css, ".session-filters__option")["font-family"]).toBe("var(--yc-font-sans)")
     for (const selector of [".settings__head > svg", ".telemetry-consent > svg"]) expect(declared(css, selector).color).toBe("var(--yc-ink-secondary)")
   })
@@ -795,6 +798,14 @@ describe("tonal Sessions status labels", () => {
 })
 
 describe("borderless remote component planes", () => {
+  test("Office uses sheet typography for its inspector and roster and leaves rows open", async () => {
+    const css = parseStylesheet("office.css", await Bun.file(new URL("../office/office.css", import.meta.url)).text())
+    for (const selector of [".office-entity-card h3", ".office-roster__title"]) {
+      expect(declared(css, selector)["font-family"]).toBe("var(--yc-font-serif)")
+    }
+    expect(declared(css, ".office-roster__row")["border-radius"]).toBe("var(--yc-radius-control)")
+  })
+
   test("keeps carousel cells, notification rows and Office chrome free of spreadsheet rules", async () => {
     for (const [file, selectors] of [
       ["running-sessions.css", [".running-sessions__list", ".running-sessions__list li", ".running-sessions__item"]],
@@ -807,7 +818,8 @@ describe("borderless remote component planes", () => {
         const plane = declared(css, selector)
         expect(plane["border-block"]).toBeUndefined()
         expect(plane["border-block-start"]).toBeUndefined()
-        expect(plane["border-block-end"]).toBeUndefined()
+        if (selector === ".yc-notification-panel__head") expect(plane["border-block-end"]).toBe("var(--yc-border-width) solid var(--yc-line-divider)")
+        if (selector !== ".yc-notification-panel__head") expect(plane["border-block-end"]).toBeUndefined()
         expect(plane["border-inline-start"]).toBeUndefined()
       }
       if (file === "running-sessions.css") {

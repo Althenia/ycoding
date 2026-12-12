@@ -81,6 +81,25 @@ impl Locations for TestLocations {
     }
 }
 
+#[test]
+fn runtime_fixture_catalog_matches_production_transcript_tables() {
+    let production = ycoding_core::ycoding_store::native::catalog(
+        ycoding_core::ycoding_store::native::DatabaseKind::Core,
+    );
+    let expected = production
+        .tables()
+        .iter()
+        .filter(|table| table.name.starts_with("session_transcript_"))
+        .collect::<Vec<_>>();
+    let actual = CATALOG
+        .tables()
+        .iter()
+        .filter(|table| table.name.starts_with("session_transcript_"))
+        .collect::<Vec<_>>();
+    assert_eq!(actual.len(), 6);
+    assert_eq!(actual, expected);
+}
+
 struct Fixture {
     store: StoreClient,
     core: Core,

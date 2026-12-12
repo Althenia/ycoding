@@ -8,10 +8,10 @@
   min-block-size: var(--yc-control-h);
   padding: 0 var(--yc-space-3);
   background: var(--yc-plane-recess);
-  border-radius: var(--yc-radius-pill);
+  border-radius: var(--yc-radius-control);
   font-size: var(--yc-size-sm);
 }
-.docs-bar__toc-toggle { display:inline-flex; align-items:center; gap:var(--yc-space-2); min-block-size:var(--yc-hit-min); padding:0 var(--yc-space-3); border:0; border-radius:var(--yc-radius-pill); background:var(--yc-plane-recess); color:var(--yc-ink); font-size:var(--yc-size-sm); }
+.docs-bar__toc-toggle { display:inline-flex; align-items:center; gap:var(--yc-space-2); min-block-size:var(--yc-hit-min); padding:0 var(--yc-space-3); border:0; border-radius:var(--yc-radius-control); background:var(--yc-plane-recess); color:var(--yc-ink); font-size:var(--yc-size-sm); }
 .docs-toc__sheet { display:grid; gap:var(--yc-space-2); }
 .docs-toc__sheet a { display:flex; align-items:center; min-block-size:var(--yc-hit-min); color:var(--yc-ink); text-decoration:none; }
 
@@ -496,7 +496,7 @@
 .search__result--active .search__result-group { color:var(--yc-accent-ink); }
 .docs-search__footer { display:flex; align-items:center; min-block-size:var(--yc-space-10); padding:var(--yc-space-2) var(--yc-space-4); border-block-start:var(--yc-border-width) solid var(--yc-line-subtle); color:var(--yc-ink-secondary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
 .app-header__docs-search { display:flex; }
-@media (max-width: 767px) { .app-header__docs-search .docs-search-trigger { justify-content:center; min-inline-size:var(--yc-hit-min); } .app-header__docs-search .docs-search-trigger > :is(span,kbd) { display:none; } }
+@media (max-width: 1023px) { .app-header__docs-search .docs-search-trigger { justify-content:center; min-inline-size:var(--yc-hit-min); } .app-header__docs-search .docs-search-trigger > :is(span,kbd) { display:none; } }
 
 .search__result-title {
   font-size: var(--yc-size-sm);
@@ -686,7 +686,7 @@
 
 .filters--inline .filters__option {
   inline-size: auto;
-  border-radius: var(--yc-radius-pill);
+  border-radius: var(--yc-radius-control);
   border-color: var(--yc-line-field);
 }
 
@@ -948,14 +948,13 @@
 }
 
 .docs--article .code-block,
-.docs--article .callout,
-.docs .filters__option {
+.docs--article .callout {
   border-radius: var(--yc-radius-card);
 }
 
-.docs-bar__nav-toggle,
+.docs .filters__option,
 .docs-search-trigger {
-  border-radius: var(--yc-radius-pill);
+  border-radius: var(--yc-radius-control);
 }
 
 @media (max-width: 1023px) {

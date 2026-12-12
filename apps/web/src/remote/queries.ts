@@ -325,18 +325,20 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     })
   }
 
+  const unsupportedIncident = (outcome: RemoteRequestOutcome) => outcome.status === "failed" && outcome.error.code === "unknown_operation"
+
   const incidentReport = (scope: QueryScope | undefined, enabled: boolean, input: RemoteIncidentReportInput) => usageQuery<RemoteIncidentReport["data"]>({
     scope, enabled: enabled && validIncidentReport(input), key: (current) => remoteKeys.incidentReport(current, input),
     operation: "incident.report", request: () => ({ input: reportInput(input) }),
     read: (raw) => readIncidentReport(raw, input.group),
-    label: "Incident report", unreadable: "The device returned an unreadable incident report.",
+    unsupported: unsupportedIncident, label: "Incident report", unreadable: "The device returned an unreadable incident report.",
   })
 
   const incidentRecent = (scope: QueryScope | undefined, enabled: boolean, input: RemoteIncidentRecentInput) => usageQuery<RemoteIncidentRecent["data"]>({
     scope, enabled: enabled && validIncidentRecent(input), key: (current) => remoteKeys.incidentRecent(current, input),
     operation: "incident.recent", request: () => ({ input: recentInput(input) }),
     read: readIncidentRecent,
-    label: "Recent incidents", unreadable: "The device returned unreadable incident data.",
+    unsupported: unsupportedIncident, label: "Recent incidents", unreadable: "The device returned unreadable incident data.",
   })
 
   const incidentGuidance = (scope: QueryScope | undefined, enabled: boolean, input: IncidentGuidanceQueryInput) => usageQuery<RemoteIncidentGuidance["data"]>({
@@ -344,7 +346,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     key: (current) => remoteKeys.incidentGuidance(current, input),
     operation: "incident.guidance.get", request: () => guidanceRequest(input),
     read: readIncidentGuidance,
-    label: "Model guidance", unreadable: "The device returned unreadable model guidance.",
+    unsupported: unsupportedIncident, label: "Model guidance", unreadable: "The device returned unreadable model guidance.",
   })
 
   const clearIncidentGuidance = async (scope: QueryScope, input: IncidentGuidanceQueryInput): Promise<RemoteIncidentGuidance["data"]> => {

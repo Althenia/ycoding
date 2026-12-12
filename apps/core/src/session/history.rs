@@ -3,20 +3,12 @@ use super::{
     info, key,
     model_history::Plan,
     store::Service,
+    transcript,
 };
-use ring::{
-    hmac,
-    rand::{SecureRandom, SystemRandom},
-};
-use std::{
-    borrow::Borrow,
-    collections::{BTreeSet, HashMap, HashSet},
-    ops::Bound,
-    sync::Arc,
-};
+use std::{borrow::Borrow, collections::BTreeSet, ops::Bound};
 use ycoding_schema::{
-    DomainDecode, JsonValue, LosslessString, model, session,
-    session_cache_diagnostics::{GenerationLive, GenerationSpeed, GenerationSpeedHistory},
+    DomainDecode, JsonValue, LosslessString, session,
+    session_cache_diagnostics::{GenerationLive, GenerationSpeedHistory},
     session_message,
 };
 use ycoding_store::{
@@ -28,7 +20,6 @@ use ycoding_store::{
 
 const OBSERVATION_PAGE: usize = 100;
 const OBSERVATION_SOURCES: usize = 3;
-pub(super) const SNAPSHOT_WINDOW: usize = 100;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
@@ -49,6 +40,7 @@ pub struct SessionSnapshot {
     pub messages: Vec<session_message::Info>,
     pub before: Option<String>,
     pub cursors: Vec<String>,
+    pub revisions: Vec<String>,
     pub watermark: Option<i64>,
     pub generation_speed: Option<GenerationSpeedHistory>,
 }
@@ -60,6 +52,7 @@ impl SessionSnapshot {
             self.before = Some(self.cursors[start].clone());
             self.messages.drain(..start);
             self.cursors.drain(..start);
+            self.revisions.drain(..start);
         }
     }
 }
@@ -80,383 +73,6 @@ struct WindowEntries<T> {
     cursors: Vec<String>,
 }
 
-#[derive(Clone)]
-struct StagedEntry {
-    entry: Arc<Entry>,
-    bytes: usize,
-    notice: bool,
-}
-
-impl Borrow<Entry> for StagedEntry {
-    fn borrow(&self) -> &Entry {
-        &self.entry
-    }
-}
-
-impl From<Entry> for StagedEntry {
-    fn from(entry: Entry) -> Self {
-        let bytes = match &entry.message {
-            session_message::Info::System(notice) => {
-                text_bytes(&notice.text) + notice.metadata.as_ref().map_or(0, object_heap_bytes)
-            }
-            session_message::Info::Synthetic(notice) => {
-                text_bytes(&notice.text)
-                    + notice.description.as_ref().map_or(0, text_bytes)
-                    + notice.metadata.as_ref().map_or(0, object_heap_bytes)
-            }
-            _ => 0,
-        } + text_bytes(entry.message.id().as_lossless());
-        Self {
-            entry: Arc::new(entry),
-            bytes: bytes + ENTRY_ALLOCATION_BYTES,
-            notice: true,
-        }
-    }
-}
-
-const ENTRY_ALLOCATION_BYTES: usize = size_of::<Entry>() + 2 * size_of::<usize>();
-
-pub(super) struct StagedSessionSnapshot {
-    session: session::Info,
-    window: WindowEntries<StagedEntry>,
-    rows: HashMap<Vec<u8>, StagedEntry>,
-    watermark: Option<i64>,
-    generation_speed: Option<GenerationSpeedHistory>,
-    selected_speed: Option<GenerationSpeedHistory>,
-    retained_bytes: usize,
-    head_nonce: Option<[u8; 32]>,
-}
-
-impl StagedSessionSnapshot {
-    pub(super) fn load(
-        snapshot: &Snapshot,
-        id: &session::Id,
-        previous: Option<&Self>,
-        changed: &HashSet<Vec<u8>>,
-    ) -> Result<Self, Error> {
-        let mut decoded = 0;
-        let result = (|| {
-            let header = snapshot_session(snapshot, id)?;
-            let session = info::from_row(&header)?;
-            let previous = previous.filter(|view| view.session.id == *id);
-            let floor = retained_floor(snapshot, id)?;
-            let mut cursors = tables::message_cursors(
-                snapshot,
-                id.as_lossless(),
-                floor.lower,
-                Bound::Unbounded,
-                IndexOrder::Descending,
-                None,
-                SNAPSHOT_WINDOW + 1,
-            )?;
-            let has_older = cursors.len() > SNAPSHOT_WINDOW;
-            cursors.truncate(SNAPSHOT_WINDOW);
-            let payloads = snapshot.read_statement(2 * cursors.len());
-            let mut rows = HashMap::with_capacity(cursors.len());
-            let mut entries = Vec::with_capacity(cursors.len());
-            for cursor in cursors.into_iter().rev() {
-                let primary = cursor.primary_key;
-                let entry = if let Some(entry) = previous
-                    .filter(|_| !changed.contains(&primary))
-                    .and_then(|view| view.rows.get(&primary))
-                {
-                    entry.clone()
-                } else {
-                    let row = payloads
-                        .get::<MessageTable>(&primary)?
-                        .ok_or(Error::Incompatible("dangling index entry"))?;
-                    if row.session_id != *id.as_lossless()
-                        || tuple_key(&[KeyPart::String(&row.session_id), KeyPart::I64(row.seq)])
-                            != cursor.logical_key
-                    {
-                        return Err(Error::Incompatible("stale or inconsistent index entry"));
-                    }
-                    let message = row.info()?;
-                    decoded += 1;
-                    let bytes = ENTRY_ALLOCATION_BYTES
-                        + text_bytes(&row.id)
-                        + 2 * json_heap_bytes(&row.data)
-                        + match &message {
-                            session_message::Info::Assistant(assistant) => {
-                                size_of::<session_message::Assistant>()
-                                    + assistant.content.capacity()
-                                        * size_of::<session_message::AssistantContent>()
-                            }
-                            _ => 0,
-                        };
-                    StagedEntry {
-                        entry: Arc::new(Entry {
-                            seq: row.seq,
-                            message,
-                        }),
-                        bytes,
-                        notice: false,
-                    }
-                };
-                entries.push(entry.clone());
-                rows.insert(primary, entry);
-            }
-            let window = finish_window(
-                snapshot,
-                id,
-                SNAPSHOT_WINDOW,
-                None,
-                &floor,
-                entries,
-                has_older,
-            )?;
-            let watermark = snapshot_watermark(snapshot, id)?;
-            let boundary = session.revert.as_ref().map(|revert| &revert.message_id);
-            let measured = super::diagnostics::measured_assistant(
-                window.entries.iter().map(|entry| &entry.entry.message),
-                boundary,
-            );
-            let generation_speed = match (measured, boundary) {
-                (Some(_), Some(_)) => super::diagnostics::generation_speed_in(
-                    snapshot,
-                    id,
-                    boundary,
-                    session.model.as_ref(),
-                )?,
-                (Some(assistant), None) => speed_for_model(
-                    snapshot,
-                    id,
-                    session.model.as_ref().unwrap_or(&assistant.model),
-                )?,
-                (None, _) => None,
-            };
-            let selected_speed = match session.model.as_ref().filter(|_| boundary.is_none()) {
-                Some(model)
-                    if generation_speed
-                        .as_ref()
-                        .and_then(|speed| speed.model.as_ref())
-                        != Some(model) =>
-                {
-                    speed_for_model(snapshot, id, model)?
-                }
-                _ => None,
-            };
-            let retained_bytes = size_of::<Self>()
-                + header_heap_bytes(&header)
-                + generation_speed.as_ref().map_or(0, speed_heap_bytes)
-                + selected_speed.as_ref().map_or(0, speed_heap_bytes)
-                + rows.capacity()
-                    * (size_of::<Vec<u8>>() + size_of::<StagedEntry>() + size_of::<usize>())
-                + rows
-                    .iter()
-                    .map(|(key, row)| key.capacity() + row.bytes)
-                    .sum::<usize>()
-                + window.entries.capacity() * size_of::<StagedEntry>()
-                + window
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.notice)
-                    .map(|entry| entry.bytes)
-                    .sum::<usize>()
-                + window.cursors.capacity() * size_of::<String>()
-                + window.cursors.iter().map(String::capacity).sum::<usize>()
-                + window.before.as_ref().map_or(0, String::capacity);
-            Ok(Self {
-                session,
-                window,
-                rows,
-                watermark,
-                generation_speed,
-                selected_speed,
-                retained_bytes,
-                head_nonce: {
-                    let mut nonce = [0; 32];
-                    SystemRandom::new().fill(&mut nonce).ok().map(|()| nonce)
-                },
-            })
-        })();
-        record(
-            Metric::TranscriptRowsDecoded,
-            decoded,
-            if result.is_ok() {
-                Outcome::Ok
-            } else {
-                Outcome::Failed
-            },
-        );
-        result
-    }
-
-    /// Estimated resident bytes for decoded rows and presentation metadata, not allocator or RSS usage.
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.retained_bytes
-    }
-
-    fn head(&self, limit: usize, request: SnapshotHeadRequest<'_>) -> Option<SnapshotHead> {
-        let nonce = self.head_nonce.as_ref()?;
-        let source_epoch = request.source_epoch.into();
-        let binding = tuple_key(&[
-            KeyPart::String(&source_epoch),
-            KeyPart::String(self.session.id.as_lossless()),
-            KeyPart::U64(limit as u64),
-        ]);
-        let key = hmac::Key::new(hmac::HMAC_SHA256, nonce);
-        let token = encode_base64(hmac::sign(&key, &binding).as_ref());
-        Some(SnapshotHead {
-            unchanged: request.known.as_str() == Some(token.as_str()),
-            token,
-        })
-    }
-
-    fn present(
-        &self,
-        id: &session::Id,
-        limit: usize,
-        activity: &crate::generation_activity::Service,
-        include_messages: bool,
-    ) -> Result<SessionSnapshot, Error> {
-        if limit == 0 {
-            return Err(invalid_cursor());
-        }
-        let start = self.window.entries.len().saturating_sub(limit);
-        let entries = &self.window.entries[start..];
-        let boundary = self
-            .session
-            .revert
-            .as_ref()
-            .map(|revert| &revert.message_id);
-        let generation_speed = if boundary.is_none()
-            && let Some((model, live)) = activity.current(id)
-        {
-            let mut speed = self
-                .selected_speed
-                .as_ref()
-                .or(self.generation_speed.as_ref())
-                .filter(|speed| speed.model.as_ref() == Some(&model))
-                .cloned()
-                .unwrap_or_else(|| GenerationSpeedHistory {
-                    live: None,
-                    model: Some(model),
-                    unreported_reason: None,
-                    latest: None,
-                    recent: Vec::new(),
-                });
-            speed.live =
-                Some(GenerationLive::decode(&live).map_err(super::projector::record_error)?);
-            Some(speed)
-        } else if super::diagnostics::measured_assistant(
-            entries.iter().map(|entry| &entry.entry.message),
-            boundary,
-        )
-        .is_some()
-        {
-            self.generation_speed.clone()
-        } else {
-            None
-        };
-        let mut snapshot = SessionSnapshot {
-            session: self.session.clone(),
-            messages: Vec::new(),
-            before: None,
-            cursors: Vec::new(),
-            watermark: self.watermark,
-            generation_speed,
-        };
-        if include_messages {
-            snapshot.messages = entries
-                .iter()
-                .map(|entry| entry.entry.message.clone())
-                .collect();
-            snapshot.cursors = self.window.cursors[start..].to_vec();
-            snapshot.before = if start == 0 {
-                self.window.before.clone()
-            } else {
-                snapshot.cursors.first().cloned()
-            };
-        }
-        Ok(snapshot)
-    }
-}
-
-fn text_bytes(text: &LosslessString) -> usize {
-    text.as_str().map_or_else(|| 2 * text.len(), str::len)
-}
-
-fn json_heap_bytes(value: &JsonValue) -> usize {
-    match value {
-        JsonValue::String(text) => text_bytes(text),
-        JsonValue::Array(values) => {
-            values.capacity() * size_of::<JsonValue>()
-                + values.iter().map(json_heap_bytes).sum::<usize>()
-        }
-        JsonValue::Object(fields) => object_heap_bytes(fields),
-        _ => 0,
-    }
-}
-
-fn object_heap_bytes(fields: &ycoding_schema::JsonObject) -> usize {
-    fields
-        .iter()
-        .map(|(key, value)| {
-            size_of::<(LosslessString, JsonValue)>() + text_bytes(key) + json_heap_bytes(value)
-        })
-        .sum()
-}
-
-fn header_heap_bytes(row: &tables::Session) -> usize {
-    [
-        Some(&row.id),
-        Some(&row.project_id),
-        Some(&row.directory),
-        Some(&row.title),
-        Some(&row.scope),
-        row.workspace_id.as_ref(),
-        row.parent_id.as_ref(),
-        row.fork_session_id.as_ref(),
-        row.fork_message_id.as_ref(),
-        row.path.as_ref(),
-        row.agent.as_ref(),
-        row.daybreak.as_ref(),
-        row.origin.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(text_bytes)
-    .sum::<usize>()
-        + 2 * [
-            row.model.as_ref().map(|value| value.value()),
-            row.revert.as_ref().map(|value| value.value()),
-            row.permission.as_ref().map(|value| value.value()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(json_heap_bytes)
-        .sum::<usize>()
-}
-
-fn speed_heap_bytes(speed: &GenerationSpeedHistory) -> usize {
-    let model_bytes = |model: &model::Ref| {
-        text_bytes(&model.id)
-            + text_bytes(&model.provider_id.0)
-            + model.variant.as_ref().map_or(0, text_bytes)
-            + model.profile.as_ref().map_or(0, |name| text_bytes(&name.0))
-    };
-    speed.model.as_ref().map_or(0, &model_bytes)
-        + speed.unreported_reason.as_ref().map_or(0, text_bytes)
-        + speed.recent.capacity() * size_of::<GenerationSpeed>()
-        + speed
-            .recent
-            .iter()
-            .chain(speed.latest.iter())
-            .map(|speed| model_bytes(&speed.model))
-            .sum::<usize>()
-}
-
-fn speed_for_model(
-    snapshot: &Snapshot,
-    id: &session::Id,
-    model: &model::Ref,
-) -> Result<Option<GenerationSpeedHistory>, Error> {
-    let mut records = super::provider_request::recent_steps_in(snapshot, id, Some(model), None)?;
-    records.push((model.clone(), None));
-    Ok(super::diagnostics::generation_speed(&records))
-}
-
 fn snapshot_session(snapshot: &Snapshot, id: &session::Id) -> Result<tables::Session, Error> {
     snapshot
         .get::<SessionTable>(&key(id.as_lossless()))?
@@ -471,6 +87,17 @@ fn snapshot_watermark(snapshot: &Snapshot, id: &session::Id) -> Result<Option<i6
     Ok((sequence >= 0).then_some(sequence))
 }
 
+fn page_boundary(
+    id: &session::Id,
+    limit: usize,
+    before: Option<&str>,
+) -> Result<Option<i64>, Error> {
+    if !(1..=200).contains(&limit) {
+        return Err(invalid_cursor());
+    }
+    before.map(|value| cursor(id, value)).transpose()
+}
+
 impl Service {
     pub fn snapshot(
         &self,
@@ -479,7 +106,16 @@ impl Service {
         before: Option<&str>,
         activity: &crate::generation_activity::Service,
     ) -> Result<SessionSnapshot, Error> {
-        Self::snapshot_in(&self.client.snapshot()?, id, limit, before, Some(activity))
+        let before = page_boundary(id, limit, before)?;
+        self.snapshot_prepared(
+            self.pipeline.transcript_snapshot()?,
+            id,
+            limit,
+            before,
+            activity,
+            None,
+        )
+        .map(|(page, _)| page)
     }
 
     pub async fn snapshot_staged_async(
@@ -502,77 +138,117 @@ impl Service {
         activity: &crate::generation_activity::Service,
         request: Option<SnapshotHeadRequest<'_>>,
     ) -> Result<(SessionSnapshot, Option<SnapshotHead>), Error> {
-        if before.is_some() || limit > SNAPSHOT_WINDOW {
-            let (store, id, before, activity) = (
-                self.clone(),
-                id.clone(),
-                before.map(str::to_owned),
-                activity.clone(),
-            );
-            return crate::exec::spawn_read_blocking(move || {
-                store.snapshot(&id, limit, before.as_deref(), &activity)
+        let before = page_boundary(id, limit, before)?;
+        let (store, id, activity) = (self.clone(), id.clone(), activity.clone());
+        let request =
+            request.map(|request| (request.known.clone(), request.source_epoch.to_owned()));
+        self.pipeline
+            .read_transcript(move |snapshot| {
+                let request = request
+                    .as_ref()
+                    .map(|(known, source_epoch)| SnapshotHeadRequest {
+                        known,
+                        source_epoch,
+                    });
+                store.snapshot_prepared(snapshot, &id, limit, before, &activity, request)
             })
             .await
-            .map_err(|_| Error::Closed)?
-            .map(|snapshot| (snapshot, None));
-        }
-        let staged = self.pipeline.snapshot(id).await?;
-        let head = request
-            .filter(|_| self.pipeline.is_resident_snapshot(id, &staged))
-            .and_then(|request| staged.head(limit, request));
-        let include_messages = !head.as_ref().is_some_and(|head| head.unchanged);
-        let snapshot = staged.present(id, limit, activity, include_messages)?;
-        if let Some(head) = &head {
-            record(
-                Metric::TranscriptConditionalMatch,
-                u64::from(head.unchanged),
-                Outcome::Ok,
-            );
-        }
-        Ok((snapshot, head))
     }
 
-    fn snapshot_in(
-        snapshot: &Snapshot,
+    fn snapshot_prepared(
+        &self,
+        snapshot: Snapshot,
         id: &session::Id,
         limit: usize,
-        before: Option<&str>,
-        activity: Option<&crate::generation_activity::Service>,
-    ) -> Result<SessionSnapshot, Error> {
-        let row = snapshot_session(snapshot, id)?;
-        let window = window(
-            snapshot,
-            id,
-            limit,
-            before.map(|value| cursor(id, value)).transpose()?,
-        )?;
-        let watermark = snapshot_watermark(snapshot, id)?;
-        let session = info::from_row(&row)?;
+        before: Option<i64>,
+        activity: &crate::generation_activity::Service,
+        request: Option<SnapshotHeadRequest<'_>>,
+    ) -> Result<(SessionSnapshot, Option<SnapshotHead>), Error> {
+        let session = info::from_row(&snapshot_session(&snapshot, id)?)?;
+        let watermark = snapshot_watermark(&snapshot, id)?;
+        let cache = self.pipeline.transcript_cache();
+        let read = cache.window(&snapshot, id, limit, before)?;
+        let rows = &read.page.rows;
+        let has_older = read.page.has_older;
+
+        let head = request.filter(|_| before.is_none()).map(|request| {
+            let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+            digest.update(&tuple_key(&[
+                KeyPart::String(&request.source_epoch.into()),
+                KeyPart::String(id.as_lossless()),
+                KeyPart::U64(limit as u64),
+                KeyPart::U64(u64::from(has_older)),
+            ]));
+            for row in rows {
+                digest.update(&tuple_key(&[
+                    KeyPart::I64(row.seq),
+                    KeyPart::String(&row.id),
+                    KeyPart::String(&row.revision),
+                ]));
+            }
+            let token = encode_base64(digest.finish().as_ref());
+            let unchanged = request.known.as_str() == Some(token.as_str());
+            record(
+                Metric::TranscriptConditionalMatch,
+                u64::from(unchanged),
+                Outcome::Ok,
+            );
+            SnapshotHead { token, unchanged }
+        });
+
         let boundary = session.revert.as_ref().map(|revert| &revert.message_id);
-        let mut generation_speed =
-            if let Some(activity) = activity.filter(|_| before.is_none() && boundary.is_none()) {
-                super::diagnostics::active_speed_for_session(snapshot, id, activity)?
+        let generation_speed = if before.is_none()
+            && boundary.is_none()
+            && let Some((model, live)) = activity.current(id)
+        {
+            let mut speed = cache
+                .speed(&snapshot, id, &model, None)?
+                .expect("live model registered");
+            speed.live =
+                Some(GenerationLive::decode(&live).map_err(super::projector::record_error)?);
+            Some(speed)
+        } else {
+            let mut newest = rows.iter().rev();
+            if boundary.is_none_or(|boundary| {
+                newest
+                    .find(|row| &row.id == boundary.as_lossless())
+                    .is_some()
+            }) && let Some(measured) = newest
+                .take_while(|row| row.completed == 0)
+                .find(|row| row.measured.is_some())
+            {
+                let measured_model = measured.measured.as_ref().expect("measured row").domain()?;
+                let selected = if boundary.is_some() {
+                    &measured_model
+                } else {
+                    session.model.as_ref().unwrap_or(&measured_model)
+                };
+                cache.speed(&snapshot, id, selected, boundary.map(|_| &measured.id))?
             } else {
                 None
-            };
-        if generation_speed.is_none()
-            && super::diagnostics::measured_assistant(window.messages.iter(), boundary).is_some()
-        {
-            generation_speed = super::diagnostics::generation_speed_in(
-                snapshot,
-                id,
-                boundary,
-                session.model.as_ref(),
-            )?;
-        }
-        Ok(SessionSnapshot {
-            generation_speed,
+            }
+        };
+        let mut page = SessionSnapshot {
             session,
-            messages: window.messages,
-            before: window.before,
-            cursors: window.cursors,
             watermark,
-        })
+            generation_speed,
+            messages: Vec::new(),
+            before: None,
+            cursors: Vec::new(),
+            revisions: Vec::new(),
+        };
+        let bodies = !head.as_ref().is_some_and(|head| head.unchanged);
+        let window = cache.finish(&snapshot, read, bodies)?;
+        drop(snapshot);
+        if bodies {
+            page.messages = window.messages();
+            page.cursors = window.cursors.clone();
+            page.revisions = window.revisions.clone();
+            if has_older {
+                page.before = page.cursors.first().cloned();
+            }
+        }
+        Ok((page, head))
     }
 
     pub fn context(&self, id: &session::Id) -> Result<Vec<session_message::Info>, Error> {
@@ -580,7 +256,15 @@ impl Service {
     }
 
     pub fn transcript(&self, id: &session::Id) -> Result<Vec<session_message::Info>, Error> {
-        transcript(&self.client.snapshot()?, id)
+        transcript(&self.pipeline.transcript_snapshot()?, id)
+    }
+
+    pub fn visit_transcript(
+        &self,
+        id: &session::Id,
+        visit: impl FnMut(&session_message::Info) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        transcript::visit(&self.pipeline.transcript_snapshot()?, id, visit)
     }
 
     pub fn latest(
@@ -704,37 +388,12 @@ pub fn transcript(
     snapshot: &Snapshot,
     id: &session::Id,
 ) -> Result<Vec<session_message::Info>, Error> {
-    let floor = retained_floor(snapshot, id)?;
-    let mut entries = Vec::new();
-    let mut after = None;
-    loop {
-        let rows = tables::messages(
-            snapshot,
-            id.as_lossless(),
-            floor.lower,
-            Bound::Unbounded,
-            IndexOrder::Ascending,
-            after.as_ref(),
-            128,
-        )?;
-        let Some(last) = rows.last() else {
-            break;
-        };
-        after = Some(last.cursor.clone());
-        for row in rows {
-            entries.push(Entry {
-                seq: row.record.seq,
-                message: row.record.info()?,
-            });
-        }
-    }
-    Ok(merge(
-        entries,
-        retained_notices(snapshot, id, &floor, floor.lower, None)?,
-    )
-    .into_iter()
-    .map(|entry| entry.message)
-    .collect())
+    let mut messages = Vec::new();
+    transcript::visit(snapshot, id, |message| {
+        messages.push(message.clone());
+        Ok(())
+    })?;
+    Ok(messages)
 }
 
 fn retained_notices(
@@ -863,7 +522,7 @@ fn finish_window<T: Borrow<Entry> + From<Entry>>(
     })
 }
 
-fn owner(id: &session::Id) -> String {
+pub(super) fn owner(id: &session::Id) -> String {
     let utf8 = String::from_utf16_lossy(&id.as_lossless().code_units().collect::<Vec<_>>());
     ring::digest::digest(&ring::digest::SHA256, utf8.as_bytes()).as_ref()[..8]
         .iter()
@@ -875,7 +534,7 @@ pub fn encode_cursor(id: &session::Id, sequence: i64) -> String {
     encode_owner_cursor(&owner(id), sequence)
 }
 
-fn encode_owner_cursor(owner: &str, sequence: i64) -> String {
+pub(super) fn encode_owner_cursor(owner: &str, sequence: i64) -> String {
     encode_base64(format!("{owner}:{sequence}").as_bytes())
 }
 

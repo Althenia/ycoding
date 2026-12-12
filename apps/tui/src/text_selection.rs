@@ -514,7 +514,7 @@ mod tests {
         let covered = crate::rail::cover(&line, 30, right, 7);
         let mut popup = Line::new("  ", Ink::Normal);
         popup.spans = terminal::cells(&popup, 2);
-        let spliced = crate::slash::splice(&line, 30, popup, 2);
+        let spliced = crate::slash::splice(&line, 30, popup, 0..2);
         for line in [covered, spliced] {
             let frame = Frame {
                 width: 30,
@@ -536,7 +536,7 @@ mod tests {
         let mut rail = Line::new("   ", Ink::Normal);
         rail.spans = terminal::cells(&rail, 3);
         for line in [
-            crate::slash::splice(&line, 12, popup, 2),
+            crate::slash::splice(&line, 12, popup, 0..2),
             crate::rail::cover(&line, 12, rail, 3),
         ] {
             let frame = Frame {

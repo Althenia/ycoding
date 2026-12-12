@@ -135,12 +135,7 @@ impl Lifecycle {
         factory: Arc<dyn ClientFactory>,
         publish: impl Fn(Notice, Option<OwnedPermit>) + Send + 'static,
     ) -> Self {
-        Self::start(
-            backend,
-            factory,
-            || shared_password(|name| std::env::var(name).ok()),
-            publish,
-        )
+        Self::start(backend, factory, environment_password, publish)
     }
 
     fn start(
@@ -188,6 +183,30 @@ impl Lifecycle {
             .map_err(|_| LifecycleError::Worker)?;
         receive.await.map_err(|_| LifecycleError::Worker)?
     }
+}
+
+fn environment_password() -> Option<String> {
+    shared_password(|name| std::env::var(name).ok())
+}
+
+pub(crate) fn recover_saved_local(selection: &Selection, error: LifecycleError) -> bool {
+    let Selection::Shared(Some(origin)) = selection else {
+        return false;
+    };
+    origin.url().scheme() == "http"
+        && match origin.url().host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain("localhost")) => true,
+            _ => false,
+        }
+        && matches!(
+            error,
+            LifecycleError::Client(
+                ClientError::Authentication | ClientError::Refused(_) | ClientError::Unavailable
+            )
+        )
+        && environment_password().is_none()
 }
 
 fn shared_password(mut get: impl FnMut(&str) -> Option<String>) -> Option<String> {

@@ -197,12 +197,16 @@ export const gettingStartedPages: readonly DocPage[] = [
             text: "Expected result: YCoding prints `Updated ycoding to <version>` after a successful replacement, or reports that the installed version is already up to date. After a replacement it restarts a running background server that has no Session work outstanding and prints `Restarted the background server`; with no server running it says there is nothing to restart, and with Sessions that have running work it leaves the server running and tells you to run `ycoding service restart` once they finish. If the restart fails, the update stays installed and the command reports the failure and exits with status 1. If the command says self-update is unavailable, the executable is a local development build; install a release build instead. If checksum validation or download fails, the installed executable is left in place; check network access and retry the explicit update command.",
           },
           {
+            kind: "paragraph",
+            text: "In the terminal app on Apple Silicon, an installation managed by the shell installer in `~/.ycoding/bin` checks for the newest stable release when it opens and every 6 hours after that. When a newer release exists, a notice says `YCoding v<version> available · /update to review` and the status line shows `/update v<version>`. Type `/update` to check now or to review the release. YCoding installs only after you confirm **Install update** in the dialog, and it never forces a reinstall or a downgrade. Running Sessions stay open. On success the status line shows `Reopen for v<version>`; reopen YCoding once your work finishes to use the new version. If the release changed after the check, `/update` asks you to check again.",
+          },
+          {
             kind: "table",
             head: ["Update setting", "Effect"],
             rows: [
               ["`autoupdate` omitted, `true`, or `\"notify\"`", "A background check may announce an update; it does not install it."],
-              ["`autoupdate: false`", "Disable the background update notice."],
-              ["`YCODING_DISABLE_AUTOUPDATE=1`", "Disable update checks for the process."],
+              ["`autoupdate: false` in the global `ycoding.jsonc`", "Disable the background check. `/update` still checks when you ask."],
+              ["`YCODING_DISABLE_AUTOUPDATE=1`", "Disable the background check for the process. `/update` still checks when you ask."],
             ],
           },
           {

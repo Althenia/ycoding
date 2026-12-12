@@ -3,6 +3,7 @@ import { QueryClientProvider } from "@tanstack/solid-query"
 import { useStore } from "@tanstack/solid-store"
 import { createContext, onCleanup, useContext, type Accessor, type JSX } from "solid-js"
 import type { RemoteDeviceInfo } from "@ycoding-ai/remote"
+import { appUpdate } from "../pwa/update"
 import { displayDeviceName } from "./device-alias"
 import { createRemoteHttp, type SignInProvider } from "./http"
 import { createRemoteQueries, createRemoteQueryClient, type QueryScope, type RemoteQueries } from "./queries"
@@ -60,6 +61,11 @@ export function RemoteProvider(props: { readonly children: JSX.Element; readonly
       ? "Google sign-in did not complete. Try again, or check that this account is allowed for the workspace."
       : undefined
 
+  onCleanup(appUpdate.holdWhile(() => {
+    const current = store.container.state
+    return current.upload !== undefined || Object.values(current.drafts).some(text => text.trim() !== "")
+      || current.mutations.some(item => item.state === "sending" && (item.kind === "prompt" || item.kind === "command" || item.kind === "form"))
+  }))
   onCleanup(() => store.dispose())
 
   void store.load()

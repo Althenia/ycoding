@@ -381,10 +381,12 @@ describe("built PWA shell in Chrome", () => {
     }
   }, 30_000)
 
-  test("upgrades the existing shell cache for the install manifest and keeps offline navigation", async () => {
+  test("upgrades the existing shell cache only on request, protects other tabs and keeps offline navigation", async () => {
     const worker = await Bun.file(new URL("../dist/sw.js", import.meta.url)).text()
     expect(worker).toContain(CACHE_NAME)
-    const previousWorker = worker.replaceAll(CACHE_NAME, "ycoding-web-shell-v2")
+    const build = createHash("sha256").update(await Bun.file(new URL("../dist/index.html", import.meta.url)).text()).digest("hex").slice(0, 16)
+    expect(worker).toContain(build)
+    const previousWorker = worker.replaceAll(CACHE_NAME, "ycoding-web-shell-v2").replaceAll(build, "previous")
     expect(previousWorker).toContain("ycoding-web-shell-v2")
     expect(previousWorker).not.toBe(worker)
     let publishedWorker = previousWorker
@@ -394,8 +396,28 @@ describe("built PWA shell in Chrome", () => {
     const updateOrigin = updateServer.url.origin
     let serverStopped = false
     const page = await browser!.openPage()
+    const sibling = await browser!.openPage()
+    const update = `document.querySelector('.update-notice button:last-child')`
+    const identify = `new Promise(resolve => {
+      navigator.serviceWorker.addEventListener('message', event => {
+        if (event.data.type === 'ycoding:build') resolve(event.data.build);
+      });
+      navigator.serviceWorker.controller.postMessage({ type: 'ycoding:build' });
+    })`
+    const apply = async (tab: typeof page) => {
+      await tab.evaluate(`${update}.click()`)
+      for (let attempt = 0; attempt < 100; attempt++) {
+        await Bun.sleep(50)
+        if (await tab.evaluate(`document.readyState === 'complete' && sessionStorage.loads === '2'`).catch(() => false)) break
+      }
+      expect(await tab.evaluate(`({ loads: sessionStorage.loads, notice: Boolean(${update}) })`)).toEqual({ loads: "2", notice: false })
+      expect(await tab.evaluate(identify)).toBe(build)
+    }
     try {
-      await page.allowServiceWorker()
+      for (const tab of [page, sibling]) {
+        await tab.allowServiceWorker()
+        await tab.injectOnNewDocument(`sessionStorage.loads = String(Number(sessionStorage.loads ?? 0) + 1)`)
+      }
       await page.navigate(updateServer.url.origin)
       expect(await page.evaluate(`(async () => {
         await navigator.serviceWorker.ready;
@@ -406,22 +428,56 @@ describe("built PWA shell in Chrome", () => {
         return { controlled: Boolean(navigator.serviceWorker.controller), names: await caches.keys() };
       })()`)).toEqual({ controlled: true, names: ["ycoding-web-shell-v2", "unrelated-local-cache"] })
 
+      expect(await page.evaluate(identify)).toBe("previous")
+      expect(await page.evaluate(`Boolean(${update})`)).toBe(false)
+      await sibling.injectOnNewDocument(`Object.defineProperty(Navigator.prototype, 'standalone', { configurable: true, get: () => true })`)
+      await sibling.navigate(updateOrigin)
+      await sibling.evaluate(`navigator.serviceWorker.ready.then(() => true)`)
       publishedWorker = worker
       expect(await page.evaluate(`(async () => {
         const registration = await navigator.serviceWorker.ready;
         const previous = navigator.serviceWorker.controller;
         await registration.update();
-        for (let attempt = 0; attempt < 60; attempt++) {
-          if (navigator.serviceWorker.controller !== previous && registration.active?.state === 'activated' &&
-            !(await caches.keys()).includes('ycoding-web-shell-v2')) break;
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-        return {
-          switched: navigator.serviceWorker.controller !== previous,
-          active: registration.active?.state === 'activated',
-          names: await caches.keys(),
-        };
-      })()`)).toEqual({ switched: true, active: true, names: ["unrelated-local-cache", CACHE_NAME] })
+        for (let attempt = 0; attempt < 100 && !registration.waiting; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+        return { switched: navigator.serviceWorker.controller !== previous, waiting: registration.waiting?.state };
+      })()`)).toEqual({ switched: false, waiting: "installed" })
+      for (const tab of [page, sibling]) {
+        expect(await tab.evaluate(`(async () => {
+          for (let attempt = 0; attempt < 100 && !${update}; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+          const button = ${update};
+          const rect = button?.getBoundingClientRect();
+          return { text: button?.textContent, visible: rect?.width > 0 && rect.right <= innerWidth && rect.bottom <= innerHeight };
+        })()`)).toEqual({ text: "Update", visible: true })
+      }
+      expect(await sibling.evaluate(`(() => {
+        const composer = document.body.appendChild(document.createElement('form'));
+        composer.className = 'composer';
+        const draft = composer.appendChild(document.createElement('textarea'));
+        draft.value = 'unsent';
+        ${update}.click();
+        return Boolean(document.querySelector('.update-notice__detail--held'));
+      })()`)).toBe(true)
+      expect(await sibling.evaluate(`(() => {
+        const form = document.body.appendChild(document.createElement('form'));
+        form.className = 'request';
+        const answer = form.appendChild(document.createElement('input'));
+        answer.type = 'number';
+        answer.value = '0';
+        const draft = document.querySelector('.composer textarea');
+        draft.value = '';
+        ${update}.click();
+        draft.value = 'unsent';
+        form.remove();
+        return ${update}.disabled;
+      })()`)).toBe(false)
+      expect(await sibling.evaluate(identify)).toBe("previous")
+      await apply(page)
+      expect(await page.evaluate(`navigator.serviceWorker.ready.then(async registration => ({ active: registration.active?.state, names: await caches.keys() }))`))
+        .toEqual({ active: "activated", names: ["unrelated-local-cache", CACHE_NAME] })
+      expect(await sibling.evaluate(`({ loads: sessionStorage.loads, draft: document.querySelector('.composer textarea')?.value })`))
+        .toEqual({ loads: "1", draft: "unsent" })
+      await sibling.evaluate(`document.querySelector('.composer textarea').value = ''`)
+      await apply(sibling)
       const previousFailures = page.networkFailures().length
       await updateServer.stop(true)
       serverStopped = true
@@ -436,6 +492,7 @@ describe("built PWA shell in Chrome", () => {
       }).toEqual({ state: { path: "/docs/transport-outage-probe", controlled: true, docs: true }, failures: [] })
     } finally {
       await page.setOffline(false)
+      await sibling.close()
       await page.close()
       if (!serverStopped) await updateServer.stop(true)
     }

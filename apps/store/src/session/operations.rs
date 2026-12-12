@@ -591,6 +591,13 @@ pub fn delete(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Error> {
     remove_primary_prefix::<RevisionTable>(tx, &prefix)?;
     remove_primary_prefix::<InstructionEntryTable>(tx, &prefix)?;
     tx.delete::<InstructionStateTable>(&prefix)?;
+    if tx.registered::<super::TranscriptRowTable>() {
+        remove_primary_prefix::<super::TranscriptRowTable>(tx, &prefix)?;
+        remove_primary_prefix::<super::TranscriptBodyTable>(tx, &prefix)?;
+        tx.delete::<super::TranscriptCheckpointTable>(&prefix)?;
+        tx.delete::<super::TranscriptEpochTable>(&prefix)?;
+        tx.delete::<super::TranscriptRetirementTable>(&prefix)?;
+    }
     tx.delete::<SessionTable>(&key(id))
 }
 

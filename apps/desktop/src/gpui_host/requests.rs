@@ -536,32 +536,6 @@ impl Desktop {
         ))
     }
 
-    pub(super) fn canvas_decision(
-        &mut self,
-        palette: presentation::ShellPalette,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<gpui::AnyElement> {
-        if self.decision_dock_open() {
-            return Some(
-                div()
-                    .id("decision-dock")
-                    .scene_probe("decision-dock")
-                    .role(Role::Group)
-                    .aria_label("Pending decision")
-                    .max_h(px(420.))
-                    .overflow_y_scroll()
-                    .p_3()
-                    .bg(rgb(palette.sheet))
-                    .child(self.request_panel_in(window, cx, true))
-                    .into_any_element(),
-            );
-        }
-        let key = self.collapsed_decision.clone()?;
-        let item = key.current(&self.state)?.clone();
-        Some(collapsed_dock_card(key, &item, palette, self.sender.clone()).into_any_element())
-    }
-
     pub(super) fn inline_child_answer_open(&self) -> bool {
         self.request
             .as_ref()
@@ -923,10 +897,6 @@ impl Desktop {
     }
 
     pub(super) fn request_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
-        self.request_panel_in(window, cx, false)
-    }
-
-    fn request_panel_in(&mut self, window: &mut Window, cx: &mut App, canvas: bool) -> Div {
         use RequestKind as K;
         use ReviewKind as R;
         let Some(editor) = &self.request else {
@@ -945,42 +915,19 @@ impl Desktop {
         let palette = presentation::shell_palette(self.appearance.theme, dark);
         let position = self.decision_position(&key);
         let header_text = view::request_header(&item, Some(field_index), position);
-        let eyebrow = if canvas {
-            div()
-                .font_family("Menlo")
-                .text_size(px(11.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.danger_graphic))
-                .child(
-                    if matches!(
-                        item.kind,
-                        K::Permission { .. }
-                            | K::Guardrail
-                            | K::Review(R::Permission { .. } | R::Guardrail)
-                    ) {
-                        match position {
-                            Some((index, total)) if total > 1 => {
-                                format!("APPROVAL GATE · {index} OF {total}")
-                            }
-                            _ => "APPROVAL GATE".into(),
-                        }
-                    } else {
-                        header_text.to_uppercase()
-                    },
-                )
-        } else {
+        let eyebrow = {
             let (kind, rest) = header_text
                 .split_once(" · ")
                 .unwrap_or((header_text.as_str(), ""));
-            let dot = if matches!(
+            let (ink, dot) = if matches!(
                 item.kind,
                 K::Permission { .. }
                     | K::Guardrail
                     | K::Review(R::Permission { .. } | R::Guardrail)
             ) {
-                palette.danger_graphic
+                (palette.danger_ink, palette.danger_graphic)
             } else {
-                palette.accent_graphic
+                (palette.warning_ink, palette.warning_graphic)
             };
             div()
                 .flex()
@@ -989,20 +936,12 @@ impl Desktop {
                 .min_w_0()
                 .font_family("Menlo")
                 .text_size(px(12.))
-                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(dot)))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.ink))
-                        .child(kind.to_lowercase()),
-                )
+                .child(shell::state_mark(kind.to_uppercase(), ink, dot))
                 .when(!rest.is_empty(), |line| {
                     line.child(div().text_color(rgb(palette.tertiary_ink)).child("·"))
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
                                 .text_color(rgb(palette.secondary_ink))
                                 .child(rest.to_owned()),
                         )
@@ -1034,39 +973,22 @@ impl Desktop {
                 .rounded(px(4.))
                 .hover(move |style| style.bg(rgb(palette.hover)))
             } else {
-                self.button(
-                    "close-request",
-                    "Back to pending requests",
-                    None,
-                    Action::CloseRequest,
+                shell::text_action(
+                    self.button(
+                        "close-request",
+                        "Back to pending requests",
+                        None,
+                        Action::CloseRequest,
+                    ),
+                    palette,
                 )
             });
-        let header = if canvas {
-            header
-        } else {
-            header
-                .pb_3()
-                .border_b_1()
-                .border_color(rgb(palette.divider))
-        };
+        let header = header
+            .pb_3()
+            .border_b_1()
+            .border_color(rgb(palette.divider));
         let mut panel = column().gap_3().child(header);
-        if canvas
-            && !item.title.is_empty()
-            && !matches!(item.kind, K::Form(_) | K::Review(R::Form(_)))
-        {
-            panel = panel.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.))
-                    .bg(rgb(palette.recess))
-                    .border_l_2()
-                    .border_color(rgb(palette.warning_graphic))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(view::safe_text(&item.title)),
-            );
-        }
-        if let Some(facts) = decision_fact_rows(&item, palette.secondary_ink, canvas) {
+        if let Some(facts) = decision_fact_rows(&item, palette.secondary_ink) {
             panel = panel.child(facts);
         }
         if let Some(status) = &editor.review_status {
@@ -1099,12 +1021,20 @@ impl Desktop {
                         ),
                     ] {
                         has_extra_actions = true;
-                        extra_actions = extra_actions.child(self.button(
-                            label,
-                            label,
-                            None,
-                            Action::Recover(key.clone(), action),
-                        ));
+                        extra_actions = extra_actions.child(
+                            shell::text_action(
+                                self.button(
+                                    label,
+                                    label,
+                                    None,
+                                    Action::Recover(key.clone(), action),
+                                ),
+                                palette,
+                            )
+                            .when(action == ui::GuardrailRecovery::Cancel, |button| {
+                                button.text_color(rgb(palette.danger_ink))
+                            }),
+                        );
                     }
                 }
             }
@@ -1317,13 +1247,6 @@ impl Desktop {
                 ("Stop", Decision::Review(ReviewDecision::StopRecovery)),
             ]),
         }
-        if canvas {
-            let mut actions = canvas_decision_rows(&key, decisions, palette, self.sender.clone());
-            if has_extra_actions {
-                actions = actions.child(extra_actions);
-            }
-            return panel.child(actions);
-        }
         let decisions = decision_action_buttons(&key, decisions, palette, self.sender.clone());
         panel.child(
             div()
@@ -1345,13 +1268,8 @@ impl Desktop {
         action: Action,
         palette: presentation::ShellPalette,
     ) -> gpui::Stateful<Div> {
-        self.button(id, label, None, action)
-            .px_1()
-            .rounded(px(4.))
-            .text_size(px(14.))
+        shell::text_action(self.button(id, label, None, action), palette)
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(palette.accent_graphic))
-            .hover(move |style| style.bg(rgb(palette.hover)))
     }
 }
 
@@ -1459,12 +1377,8 @@ pub(super) fn next_dockable_key(
         })
 }
 
-fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32, skip_title: bool) -> Option<Div> {
-    let title = view::safe_text(&item.title);
-    let mut fact_rows = view::request_fact_rows(item);
-    if skip_title {
-        fact_rows.retain(|(_, value)| !value.trim().eq_ignore_ascii_case(title.trim()));
-    }
+fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32) -> Option<Div> {
+    let fact_rows = view::request_fact_rows(item);
     if fact_rows.is_empty() {
         return None;
     }
@@ -1535,52 +1449,6 @@ fn decision_action_buttons(
     actions
 }
 
-fn canvas_decision_rows(
-    key: &RequestKey,
-    decisions: Vec<(&'static str, Decision)>,
-    palette: presentation::ShellPalette,
-    sender: Sender<Action>,
-) -> Div {
-    let mut rows = column().gap_1();
-    for (label, decision) in decisions {
-        let sender = sender.clone();
-        let action = Action::Answer(key.clone(), decision);
-        let negative = label.starts_with("Deny")
-            || label.starts_with("Reject")
-            || label.starts_with("Dismiss")
-            || label == "Stop";
-        let edge = if negative {
-            palette.danger_graphic
-        } else {
-            palette.subtle
-        };
-        rows = rows.child(
-            gpui_view::action_button(
-                label.into(),
-                label.into(),
-                label.into(),
-                None,
-                Rc::new(move || {
-                    let _ = sender.try_send(action.clone());
-                }),
-            )
-            .w_full()
-            .min_h(px(32.))
-            .flex()
-            .items_center()
-            .px_3()
-            .py_1()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(edge))
-            .bg(rgb(palette.sheet))
-            .when(negative, |row| row.text_color(rgb(palette.danger_graphic)))
-            .hover(move |style| style.bg(rgb(palette.hover))),
-        );
-    }
-    rows
-}
-
 fn collapsed_dock_card(
     key: RequestKey,
     item: &ui::PendingRequest,
@@ -1599,14 +1467,17 @@ fn collapsed_dock_card(
         .border_1()
         .border_color(rgb(palette.subtle))
         .rounded(px(8.))
-        .child(gpui_view::action_button(
-            "reopen-decision-dock".into(),
-            label.clone(),
-            label,
-            None,
-            Rc::new(move || {
-                let _ = sender.try_send(Action::OpenRequest(key.clone()));
-            }),
+        .child(shell::text_action(
+            gpui_view::action_button(
+                "reopen-decision-dock".into(),
+                label.clone(),
+                label,
+                None,
+                Rc::new(move || {
+                    let _ = sender.try_send(Action::OpenRequest(key.clone()));
+                }),
+            ),
+            palette,
         ))
 }
 
@@ -1841,7 +1712,7 @@ mod tests {
                     });
                     let header = view::request_header(item, None, pos);
                     let mut card = column().gap_3().child(title(&header));
-                    if let Some(facts) = decision_fact_rows(item, palette.secondary_ink, false) {
+                    if let Some(facts) = decision_fact_rows(item, palette.secondary_ink) {
                         card = card.child(facts);
                     }
                     let decisions = match &item.kind {

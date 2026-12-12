@@ -506,7 +506,14 @@ let pendingInputs: readonly unknown[] = accountParams.get("queued") === "1" || l
 const pendingOperations: { readonly operation: string; readonly sessionID: string; readonly input?: Readonly<Record<string, unknown>> }[] = []
 const staleInputs = new Set<string>()
 const notesDigest = "32beecb58a128af8248504600bd203dcc676adf41045300485655e6b8780a01d"
-const imageDigests = ["a", "b", "c"].map((letter) => `${letter}${"0".repeat(63)}`)
+const imageDigests = ["a", "b", "c", "e"].map((letter) => `${letter}${"0".repeat(63)}`)
+/** `promptImages=wide` attaches two different screenshots to the newest prompt, the second a very wide strip. */
+if (accountParams.get("promptImages") === "wide") {
+  const newest = messages.findLastIndex((entry) => typeof entry === "object" && entry !== null && Reflect.get(entry, "type") === "user")
+  messages = messages.map((entry, index) => index === newest ? { ...Object(entry), files: [imageDigests[0], imageDigests[3]].map((digest, order) => ({
+    name: order === 0 ? "relay-layout.png" : "reconnect-timeline-wide.png", mime: "image/png", content: { type: "managed", digest, bytes: 2_048 },
+  })) } : entry)
+}
 if (accountParams.get("images") === "1") messages = [...messages,
   { id: "msg_images", type: "user", text: "Compare [Image 1] with [Image 2] and keep the spacing from the second one.", files: imageDigests.slice(0, 2).map((digest, index) => ({ name: `layout-${index + 1}.png`, mime: "image/png", content: { type: "managed", digest, bytes: 2_048 } })), time: { created: ago(1), consumed: ago(1) } },
   { id: "msg_image_only", type: "user", text: "[Image 1]", files: [{ name: "screenshot.png", mime: "image/png", content: { type: "managed", digest: imageDigests[2], bytes: 2_048 } }, { name: "notes.txt", mime: "text/plain", content: { type: "managed", digest: notesDigest, bytes: 512 } }], time: { created: ago(1), consumed: ago(1) } },
@@ -544,6 +551,19 @@ const fixtureRecord = (value: unknown): value is Record<string, unknown> => type
 const fixtureStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item: unknown) => typeof item === "string")
 
 async function fixtureImage(digest: string) {
+  if (digest[0] === "e") {
+    const strip = new OffscreenCanvas(2400, 240)
+    const context = strip.getContext("2d")!
+    const gradient = context.createLinearGradient(0, 0, 2400, 0)
+    gradient.addColorStop(0, "hsl(265 55% 45%)")
+    gradient.addColorStop(1, "hsl(330 60% 62%)")
+    context.fillStyle = gradient
+    context.fillRect(0, 0, 2400, 240)
+    context.fillStyle = "rgb(255 255 255 / .85)"
+    for (const left of [40, 820, 1600]) context.fillRect(left, 60, 680, 40)
+    context.fillRect(2300, 150, 60, 40)
+    return new Uint8Array(await (await strip.convertToBlob({ type: "image/png" })).arrayBuffer())
+  }
   const canvas = new OffscreenCanvas(640, 400)
   const context = canvas.getContext("2d")!
   const key = digest[0]

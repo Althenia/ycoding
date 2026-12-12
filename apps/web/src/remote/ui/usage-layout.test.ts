@@ -56,7 +56,7 @@ test("quota providers use inline dividers and the chart pair shares one paper sh
 test("accounting sections and phone records remain flat", async () => {
   const incidents = await Bun.file(new URL("./model-incidents.css", import.meta.url)).text()
   expect(rule(".usage-breakdown-section")).not.toContain("border")
-  expect(rule(".usage-breakdown-section")).toContain("padding-block: var(--yc-space-6)")
+  expect(rule(".usage-breakdown-section")).toContain("padding-block: var(--yc-space-8)")
   expect(rule(".usage-breakdown-section")).not.toContain("background:")
   expect(css).not.toMatch(/\.usage-mobile-row \{[^}]*border: 1px/)
   expect(incidents).not.toMatch(/\.incidents(?:__panel)? \{[^}]*border: 1px/)
@@ -90,7 +90,7 @@ test("responsive layout follows the content width beside the global rail", () =>
 })
 
 test("quota refresh keeps a content-sized target and a reduced-motion busy indicator", () => {
-  expect(rule(".usage-refresh, .usage-chart__head button, .usage-pagination button")).toContain("min-height: var(--yc-hit-min); padding: 0 var(--yc-space-4)")
+  expect(rule(".usage-refresh, .usage-pagination button")).toContain("min-height: var(--yc-hit-min); padding: 0 var(--yc-space-4)")
   expect(rule(".usage-refresh")).toContain("display: inline-flex")
   expect(rule(".usage-refresh")).toContain("flex: 0 0 auto")
   expect(rule(".usage-refresh")).not.toContain("width: 100%")
@@ -171,6 +171,7 @@ test("usage headings carry no section ordinal or counter and keep their owned ic
     const html = renderToString(() => UsageHeading({ level, id: "usage-allowances", children: "Provider quotas" }))
     expect(html).toMatch(new RegExp(`^<h${level}[^>]*id="usage-allowances"[^>]*>Provider quotas</h${level}>$`))
     expect(html).not.toContain("§")
+    expect(html.includes('class="usage-section-title"')).toBe(level === 2)
   }
   const sources = await Promise.all(["usage.tsx", "usage-speed.tsx", "model-incidents.tsx", "usage-sections.tsx"].map((name) => Bun.file(new URL(`./${name}`, import.meta.url)).text()))
   for (const source of sources) expect(source).not.toMatch(/ordinal|usageSectionNumbers|numbers\(\)|§/)
@@ -180,7 +181,7 @@ test("usage headings carry no section ordinal or counter and keep their owned ic
   expect(page).toContain('<UsageHeading level={2} id="usage-allowances"><Icon name="usage" />Provider quotas</UsageHeading>')
   expect(page).toContain('<UsageHeading level={2} id="usage-breakdown-title"><Icon name="sessions" />Breakdown</UsageHeading>')
   expect(page).toContain("<UsageGroupControl")
-  expect(sources[2]).toContain('<UsageHeading level={2} id="incidents-title"><Icon name="shield" />Model incidents</UsageHeading>')
+  expect(sources[2]).toContain('<UsageHeading level={2} id="incidents-title">Model incidents</UsageHeading>')
 })
 
 test("figures are sans tabular steps and labels are uppercase at wide tracking", async () => {
@@ -235,7 +236,60 @@ test("data values, meters, bars and status marks use neutral ink; green is limit
   expect(rule(".usage-status")).toContain("background: var(--yc-ink-secondary)")
   expect(rule(".usage-pace")).not.toContain("var(--yc-success-graphic")
   expect(rule(".usage-meter > span")).toContain("background: var(--yc-ink-secondary)")
-  for (const block of [rule(".usage-toggle button[aria-pressed=\"true\"]"), incidents.match(/\.incidents__range button\[aria-pressed="true"\] \{[^}]*\}/)?.[0] ?? ""]) {
-    expect(block).toContain("color: var(--yc-ink)")
+  expect(await owned("model-incidents.tsx")).toContain('class="usage-toggle incidents__range"')
+  expect(rule('.usage-toggle button[aria-pressed="true"]')).toContain("color: var(--yc-ink)")
+})
+
+const owned = (name: string) => Bun.file(new URL(`./${name}`, import.meta.url)).text()
+
+test("Atelier gap: phone range choices are underlined text and trend charts sit open", async () => {
+  const [filters, speed] = await Promise.all([owned("usage-filters.css"), owned("usage-speed.css")])
+  expect(filters).toMatch(/\.usage-filter-sheet__range \{[^}]*background: transparent/)
+  expect(filters).toMatch(/\.usage-filter-sheet__range\[aria-pressed="true"\] \{[^}]*inset 0 -1\.5px 0 var\(--yc-accent-graphic\)/)
+  expect(speed.match(/\n\.usage-trends \{[^}]*\}/)?.[0]).not.toMatch(/background|box-shadow|border-radius/)
+  expect(speed).toMatch(/\.usage-series__head h3 \{[^}]*var\(--yc-font-serif\)/)
+})
+
+test("Ledger: management controls never take the pill shape; only dots and swatches stay round", async () => {
+  for (const name of ["usage.css", "usage-speed.css", "usage-filters.css", "usage-cost.css", "management-pages.css", "settings.css", "projects.css", "team-view.css", "provider-connect.css", "dots-connection.css"]) {
+    for (const block of (await owned(name)).match(/[^{}]+\{[^{}]*radius-pill[^{}]*\}/g) ?? []) expect(`${name}: ${block.split("{")[0]!.trim()}`).toMatch(/status|swatch|dot|freshness::before|::after/)
   }
+})
+
+test("Ledger: range, zone and metric choices are underlined text with no sliding plane", () => {
+  const group = rule(".usage-toggle")
+  for (const declaration of ["border: 0", "background: transparent"]) expect(group).toContain(declaration)
+  expect(css).not.toContain(".usage-toggle::before")
+  expect(css).not.toContain("translateX(")
+  expect(rule(".usage-toggle button")).toContain("background: transparent")
+  const pressed = rule(".usage-toggle button[aria-pressed=\"true\"]")
+  for (const declaration of ["color: var(--yc-ink)", "font-weight: var(--yc-weight-semibold)", "box-shadow: inset 0 -1.5px 0 var(--yc-accent-graphic)"]) expect(pressed).toContain(declaration)
+})
+
+test("Ledger: the overview gives the 30-day figure the widest column and a full-width trend", () => {
+  expect(rule(".usage-tiles")).toContain("grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.6fr)")
+  const trend = rule(".usage-tile svg")
+  expect(trend).toContain("width: 100%")
+  expect(trend).toContain("height: 48px")
+})
+
+test("Ledger: table heads are open uppercase labels over one inset hairline", () => {
+  const head = rule(".usage-page thead")
+  expect(head).toContain("background: transparent")
+  expect(rule(".usage-page thead th")).toContain("box-shadow: inset 0 -1px 0 var(--yc-line-divider)")
+  expect(rule(".usage-breakdown thead th")).toContain("background: var(--yc-plane-canvas)")
+})
+
+test("Ledger: chart and series actions are quiet text actions rather than outlined capsules", async () => {
+  const speed = await owned("usage-speed.css")
+  for (const block of [rule(".usage-chart__head button"), speed.match(/\n\.usage-series__head button \{[^}]*\}/)?.[0] ?? ""]) {
+    for (const declaration of ["border: 0", "background: transparent", "color: var(--yc-ink-secondary)", "border-radius: var(--yc-radius-control)"]) expect(block).toContain(declaration)
+  }
+})
+
+test("Ledger: management pages share serif section headings and frame neither Settings nor Projects", async () => {
+  const pages = await owned("management-pages.css")
+  expect(pages).toMatch(/\n\.usage-page \.usage-section-title, \.settings \.settings__head h2 \{[^}]*font-family:var\(--yc-font-serif\);[^}]*font-size:var\(--yc-size-xl\)/)
+  expect(pages).not.toContain("st-ledger-settings")
+  expect(pages).not.toMatch(/\.project-card[^{]*\{[^}]*(?:background|box-shadow|border-radius)/)
 })

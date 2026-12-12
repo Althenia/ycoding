@@ -118,9 +118,8 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
   }
   const connection = () => summarizeConnection(state().connection)
   return <Section id="machine-settings" category="Machine" title="Machine">
-    <span class="visually-hidden" id="machine-selected-label">Selected machine</span>
     <div class="defs__row machine-selected">
-      <Icon name="devices" size={16} class="machine-selected__icon" />
+      <span class="defs__key machine-selected__label" id="machine-selected-label">Selected machine</span>
       <span id="machine-selected-name" class="machine-selected__name" aria-labelledby="machine-selected-label">{selectedMachineName()}</span>
       <span class="machine-selected__status" data-tone={connection().tone}>{connection().label}<Show when={connection().tone === "online"}><Icon name="check" size={16} /></Show></span>
     </div>
@@ -290,7 +289,7 @@ export function PermissionSettings(): JSX.Element {
   const [open, setOpen] = createSignal(false)
   return <Section id="permission-settings" category="Permissions" title="Permissions" hint="Rules you saved with Always allow.">
     <div class="settings__actions settings__actions--compact">
-      <button type="button" class="settings__pill" aria-expanded={open()} aria-controls="permission-settings-rules" onClick={() => setOpen(!open())}>Review saved rules</button>
+      <button type="button" class="settings__action" aria-expanded={open()} aria-controls="permission-settings-rules" onClick={() => setOpen(!open())}>Review saved rules</button>
     </div>
     <div id="permission-settings-rules" class="settings__disclosure" hidden={!open()}>
       <p>Saved permissions are managed in YCoding on the enrolled machine.</p>
@@ -446,7 +445,7 @@ function Section(props: {
         <h2 id={props.id}>{props.title}</h2>
         <Show when={props.hint}><p class="settings__hint">{props.hint}</p></Show>
       </div>
-      {props.children}
+      <div class="settings__body">{props.children}</div>
     </section>
   )
 }

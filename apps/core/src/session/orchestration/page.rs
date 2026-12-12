@@ -126,15 +126,7 @@ impl StagedOrchestrationPage {
             running: count(|state| *state == State::Running)?,
             waiting: count(|state| *state == State::Waiting)?,
         };
-        let children = entries
-            .iter()
-            .map(|(_, task)| task.session_id.as_lossless().clone())
-            .collect();
-        Ok(Some(Self {
-            entries,
-            summary,
-            children,
-        }))
+        Ok(Some(Self { entries, summary }))
     }
 
     pub(crate) fn load_presented(

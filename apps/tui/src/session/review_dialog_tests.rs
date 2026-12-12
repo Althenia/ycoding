@@ -426,7 +426,7 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
     use decision::Kind::*;
     let size = (192, 51);
     let footer_start =
-        size.1 - crate::view::FOOTER_ROWS - crate::view::docked_composer_rows(size.1);
+        size.1 - crate::atelier::bar_rows(size.1) - crate::view::docked_composer_rows(size.1);
     let main = size.0 - crate::rail::columns(crate::rail::Placement::Docked, size.0);
     let question = json!({"id":"qst_sample","sessionID":"ses_review","questions":[{"question":"Which label?","options":[{"label":"sample","description":"Use the sample label"}]}]});
     let form = json!({"id":"frm_sample","sessionID":"ses_review","title":"Questions","fields":[{"key":"label","type":"string","required":true}]});
@@ -519,7 +519,7 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
                 "sidebar row {row}"
             );
         }
-        for row in size.1 - crate::view::FOOTER_ROWS..size.1 {
+        for row in size.1 - crate::atelier::bar_rows(size.1)..size.1 {
             assert_eq!(
                 terminal::cells(&actual.lines[row], size.0),
                 terminal::cells(&normal.lines[row], size.0),
@@ -911,7 +911,9 @@ fn option_focus_and_answer_caret_remain_visible_while_paging_and_resizing() {
             assert_eq!((panel.x, panel.width), (0, size.0));
             assert_eq!(
                 panel.y + panel.lines.len(),
-                size.1 - crate::view::FOOTER_ROWS - crate::view::docked_composer_rows(size.1)
+                size.1
+                    - crate::atelier::bar_rows(size.1)
+                    - crate::view::docked_composer_rows(size.1)
             );
         } else {
             assert!(panel.width <= 98 && panel.lines.len() <= 13);
@@ -1055,7 +1057,7 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
     let text = screen(&app, size);
     assert!(
         text.lines()
-            .next()
+            .nth(crate::atelier::bar_rows(size.1) - 2)
             .unwrap()
             .contains("Session command failed"),
         "the top bar keeps the session failure:\n{text}"
@@ -1084,7 +1086,7 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
     let text = screen(&app, size);
     assert!(
         text.lines()
-            .next()
+            .nth(crate::atelier::bar_rows(size.1) - 2)
             .unwrap()
             .contains("Session command failed")
     );

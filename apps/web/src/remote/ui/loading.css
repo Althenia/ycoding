@@ -1,4 +1,5 @@
 .loading-placeholder { min-inline-size:0; color:var(--yc-ink-secondary); }
+.loading-placeholder[data-visible] { animation:yc-motion-fade var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards; }
 .loading-placeholder__shape { display:grid; align-content:center; gap:var(--yc-space-2); min-inline-size:0; min-block-size:64px; padding:var(--yc-space-3) var(--yc-space-4); border:0; border-radius:var(--yc-radius-card); background:var(--yc-plane-recess); }
 .loading-placeholder__bar { display:block; inline-size:72%; block-size:10px; border-radius:var(--yc-radius-pill); background:linear-gradient(100deg,var(--yc-line-subtle) 30%,var(--yc-plane-hover) 50%,var(--yc-line-subtle) 70%); background-size:200% 100%; animation:yc-loading-sweep 1.8s linear infinite; }
 .loading-placeholder__bar:nth-child(2) { inline-size:48%; }
@@ -26,4 +27,8 @@
 .loading-placeholder--office .loading-placeholder__shape { block-size:100%; background:var(--yc-plane-hover); }
 .office-workspace .office-roster { min-block-size:112px; }
 .loading-placeholder--screen .loading-placeholder__shape { min-block-size:240px; }
+.loading-placeholder:not([data-visible]) .loading-placeholder__bar,
+.loading-placeholder--image:not([data-visible]) .loading-placeholder__shape,
+:root[data-animations="off"] .loading-placeholder__bar,
+:root[data-animations="off"] .loading-placeholder--image .loading-placeholder__shape { animation:none; }
 @keyframes yc-loading-sweep { from { background-position:100% 0; } to { background-position:-100% 0; } }

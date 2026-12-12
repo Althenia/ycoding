@@ -3,6 +3,7 @@ use crate::{
     client::Cancellation,
     inspector::{self, Command as TerminalCommand, Content as Inspection, Kind},
     palette::SessionTool,
+    presentation::ShellPalette,
     session_tools::{
         Action as Operation, Memory, Output, Owner, Progress, Purpose, Request, Terminal, UndoDraft,
     },
@@ -1039,9 +1040,17 @@ impl Desktop {
         window.focus(&self.composer.focus_handle(cx), cx);
     }
 
-    pub(super) fn tools_panel(&self, _: &mut Window, _: &mut App) -> AnyElement {
+    pub(super) fn tools_panel(&self, window: &mut Window, _: &mut App) -> AnyElement {
         let Some(editor) = &self.tools else {
             return div().into_any_element();
+        };
+        let palette = self.window_palette(window);
+        let tx = self.sender.clone();
+        let buttons = ToolControls {
+            palette,
+            emit: Rc::new(move |event| {
+                let _ = tx.try_send(Action::Tool(event));
+            }),
         };
         let busy = editor.busy();
         let can_write = editor.can_write(&self.state, &self.draft);
@@ -1049,12 +1058,15 @@ impl Desktop {
         let can_submit_work =
             can_write && view::visible(&self.state.chat.revert, editor.revision) == Some(&None);
         let mut content = column()
-            .child(title(editor.tab.label()))
+            .when(editor.tab != Tab::Draft, |body| {
+                body.child(panels::caps(editor.tab.label(), palette))
+            })
             .when_some(editor.error.as_deref(), |body, error| {
                 body.child(
                     div()
                         .id("session-tool-error")
                         .role(Role::Alert)
+                        .text_color(rgb(palette.danger_ink))
                         .child(view::safe_text(error)),
                 )
             })
@@ -1063,17 +1075,22 @@ impl Desktop {
                     div()
                         .id("session-tool-status")
                         .role(Role::Status)
+                        .text_color(rgb(palette.secondary_ink))
                         .child(view::safe_text(note)),
                 )
             })
             .when(busy, |body| {
-                body.child(div().id("session-tool-working").role(Role::Status).child(
-                    if editor.editing_external {
-                        "Waiting for the external editor…"
-                    } else {
-                        "Working…"
-                    },
-                ))
+                body.child(
+                    div()
+                        .id("session-tool-working")
+                        .role(Role::Status)
+                        .text_color(rgb(palette.current_ink))
+                        .child(if editor.editing_external {
+                            "Waiting for the external editor…"
+                        } else {
+                            "Working…"
+                        }),
+                )
             })
             .when(
                 has_session
@@ -1086,8 +1103,16 @@ impl Desktop {
                 |body, parent| body.child(format!("Target parent Session: {parent}")),
             )
             .when_some(editor.input.as_ref(), |body, input| {
-                body.child(editor.tab.field().unwrap_or_default())
-                    .child(div().w_full().h(px(130.)).child(input.view()))
+                body.child(panels::caps(
+                    editor.tab.field().unwrap_or_default(),
+                    palette,
+                ))
+                .child(
+                    panels::field_frame(input.view().into_any_element(), palette)
+                        .max_w_full()
+                        .h(px(130.))
+                        .py_2(),
+                )
             });
         let nonempty = editor.input.is_some() && !editor.text().trim().is_empty();
         match editor.tab {
@@ -1101,11 +1126,11 @@ impl Desktop {
                 let placed = matches!(&editor.owner, Owner::Session(owner) if !owner.standalone && !owner.directory.is_empty());
                 content = content.when(!idle, |body| body.child("Stop the running response or refresh Session status before starting a shell command."))
                     .when(!placed, |body| body.child("This Session has no working folder for shell commands."))
-                    .child(self.tool_option("Run shell command", can_submit_work && nonempty && idle && placed, Event::Submit));
+                    .child(buttons.action("Run shell command", can_submit_work && nonempty && idle && placed, Event::Submit));
             }
             Tab::Editor => {
                 content = content.child("Review IDE context here before sending it separately from the composer draft.")
-                    .child(self.tool_option("Send editor context", can_submit_work && nonempty, Event::Submit));
+                    .child(buttons.action("Send editor context", can_submit_work && nonempty, Event::Submit));
                 match editor.inspection(&self.state) {
                     Some((_, Inspection::Editor { status, selection })) => {
                         content =
@@ -1130,7 +1155,7 @@ impl Desktop {
                                 content =
                                     content.child("Select less text in the IDE to send it here.");
                             }
-                            content = content.child(self.tool_option(
+                            content = content.child(buttons.action(
                                 "Copy selection to context field",
                                 readable && !busy && !nonempty && editor.input.is_some(),
                                 Event::UseIdeSelection,
@@ -1148,7 +1173,7 @@ impl Desktop {
                 if let Some(Some(id)) = view::visible(&self.state.chat.revert, editor.revision) {
                     content = content
                         .child(
-                            self.tool_option(
+                            buttons.action(
                                 "Commit staged revert",
                                 can_write
                                     && self
@@ -1164,15 +1189,15 @@ impl Desktop {
                 }
             }
             Tab::Parent => {
-                content = content.child(self.tool_option(
+                content = content.child(buttons.action(
                     "Send to parent",
                     can_submit_work && nonempty,
                     Event::Submit,
                 ))
             }
             Tab::SideChat => {
-                content = content.child(self.side_models(editor)).child(
-                    self.tool_option(
+                content = content.child(self.side_models(editor, &buttons)).child(
+                    buttons.action(
                         "Open side chat",
                         can_submit_work
                             && editor.input.is_some()
@@ -1205,7 +1230,7 @@ impl Desktop {
                     (Purpose::Queue, "Queue"),
                     (Purpose::Goal, "Goal"),
                 ] {
-                    purposes = purposes.child(self.tool_choice(
+                    purposes = purposes.child(buttons.choice(
                         label,
                         editor.purpose == purpose,
                         !busy,
@@ -1223,7 +1248,7 @@ impl Desktop {
                     (Memory::Repository, "Repository memory"),
                     (Memory::Knowledge, "Shared knowledge"),
                 ] {
-                    memory = memory.child(self.tool_choice(
+                    memory = memory.child(buttons.choice(
                         label,
                         editor.memory.contains(&scope),
                         !busy,
@@ -1235,12 +1260,12 @@ impl Desktop {
                         .flex()
                         .gap_1()
                         .flex_wrap()
-                        .child(self.tool_option(
+                        .child(buttons.action(
                             "Predict next prompt",
                             !busy && editor.input.is_some(),
                             Event::Assist(true),
                         ))
-                        .child(self.tool_option(
+                        .child(buttons.action(
                             "Generate prompt draft",
                             !busy && nonempty,
                             Event::Assist(false),
@@ -1251,7 +1276,7 @@ impl Desktop {
                         .child(title("Generated draft"))
                         .child(view::safe_text(text))
                         .child("Using this draft does not send it or change the Session goal.")
-                        .child(self.tool_option(
+                        .child(buttons.action(
                             "Use draft in composer",
                             !busy && !self.draft.locked(),
                             Event::UseDraft,
@@ -1259,7 +1284,7 @@ impl Desktop {
                 }
             }
             Tab::Assist => {
-                content = content.child(self.tool_option(
+                content = content.child(buttons.action(
                     "Create Session",
                     can_write && editor.input.is_some(),
                     Event::Submit,
@@ -1267,12 +1292,12 @@ impl Desktop {
             }
             Tab::Draft => {
                 content = content
-                    .child(self.tool_option(
+                    .child(buttons.action(
                         "Apply to composer",
                         !busy && !self.draft.locked() && editor.input.is_some(),
                         Event::Submit,
                     ))
-                    .child(self.tool_option(
+                    .child(buttons.action(
                         "Open external editor",
                         !busy && !self.draft.locked() && editor.directory().is_some(),
                         Event::ExternalEditor,
@@ -1301,7 +1326,7 @@ impl Desktop {
                     };
                     let label =
                         view::safe_text(&format!("{title} · {status} · {}", item.directory));
-                    content = content.child(self.tool_choice(
+                    content = content.child(buttons.choice(
                         &label,
                         editor.selected_terminal.as_ref() == Some(&item.id),
                         !busy,
@@ -1325,7 +1350,7 @@ impl Desktop {
                     content = content.child(title("Terminal details"))
                         .child(view::safe_text(&format!("Command: {command}\nDirectory: {}\nStatus: {status}\nProcess: {}\nSize: {cols} × {rows}", item.directory, item.pid)))
                         .when_some(exit_code, |body, code| body.child(format!("Exit code: {code}")))
-                        .child(self.inspector_panel(editor));
+                        .child(self.inspector_panel(editor, &buttons));
                 }
             }
             Tab::Undo => {
@@ -1338,7 +1363,7 @@ impl Desktop {
                         .is_some_and(|row| row.status_known && !row.running);
                     content = content
                         .child(view::safe_text(&undo.text))
-                        .child(self.tool_option(
+                        .child(buttons.action(
                             "Stage revert and restore draft",
                             can_write && idle,
                             Event::Submit,
@@ -1348,10 +1373,6 @@ impl Desktop {
                 }
             }
         }
-        let tx = self.sender.clone();
-        let action: Rc<dyn Fn(Event)> = Rc::new(move |event| {
-            let _ = tx.try_send(Action::Tool(event));
-        });
         tool_panel(
             &editor.focus,
             tabs(editor),
@@ -1359,12 +1380,12 @@ impl Desktop {
             !busy,
             has_session,
             content.into_any_element(),
-            action,
+            buttons,
         )
         .into_any_element()
     }
 
-    fn inspector_panel(&self, editor: &Editor) -> AnyElement {
+    fn inspector_panel(&self, editor: &Editor, buttons: &ToolControls) -> AnyElement {
         let status = |text: &str| {
             div()
                 .id("terminal-status")
@@ -1392,6 +1413,7 @@ impl Desktop {
             &editor.terminal_scroll,
             contents.clone(),
             control,
+            buttons.palette,
             move |command| {
                 let _ = sender.try_send(Action::Tool(Event::TerminalInput(token, epoch, command)));
             },
@@ -1400,37 +1422,37 @@ impl Desktop {
             .flex()
             .flex_wrap()
             .gap_2()
-            .child(self.tool_option(
+            .child(buttons.action(
                 "Take control",
                 terminal.synchronized && terminal.owner != TerminalOwner::User,
                 command(TerminalCommand::Control(Control::Take)),
             ))
-            .child(self.tool_option(
+            .child(buttons.action(
                 "Pause control",
                 control,
                 command(TerminalCommand::Control(Control::Pause)),
             ))
-            .child(self.tool_option(
+            .child(buttons.action(
                 "Resume agent",
                 terminal.synchronized && terminal.owner == TerminalOwner::Paused,
                 command(TerminalCommand::Control(Control::Agent)),
             ))
-            .child(self.tool_option(
+            .child(buttons.action(
                 "Fit terminal to pane",
                 control,
                 Event::FitTerminal(token, epoch),
             ))
-            .child(self.tool_option(
+            .child(buttons.action(
                 "Scroll up",
                 !contents.is_empty(),
                 command(TerminalCommand::Scroll(12)),
             ))
-            .child(self.tool_option(
+            .child(buttons.action(
                 "Scroll down",
                 !contents.is_empty(),
                 command(TerminalCommand::Scroll(-12)),
             ))
-            .child(self.tool_option(
+            .child(buttons.action(
                 "Copy screen output",
                 !contents.is_empty(),
                 Event::CopyTerminal(token),
@@ -1441,36 +1463,9 @@ impl Desktop {
             .child(viewport).child(controls).into_any_element()
     }
 
-    fn tool_option(&self, label: &str, enabled: bool, event: Event) -> AnyElement {
-        self.tool_control(label, None, enabled, event)
-    }
-
-    fn tool_choice(&self, label: &str, selected: bool, enabled: bool, event: Event) -> AnyElement {
-        self.tool_control(label, Some(selected), enabled, event)
-    }
-
-    fn tool_control(
-        &self,
-        label: &str,
-        selected: Option<bool>,
-        enabled: bool,
-        event: Event,
-    ) -> AnyElement {
-        let tx = self.sender.clone();
-        control(
-            label,
-            selected,
-            enabled,
-            event,
-            Rc::new(move |event| {
-                let _ = tx.try_send(Action::Tool(event));
-            }),
-        )
-    }
-
-    fn side_models(&self, editor: &Editor) -> Div {
+    fn side_models(&self, editor: &Editor, buttons: &ToolControls) -> Div {
         let mut panel = column().child("The side chat inherits the parent model and profile unless you choose another model.")
-            .child(self.tool_choice("Inherit parent model", editor.model.is_none(), !editor.busy(), Event::Model(None)));
+            .child(buttons.choice("Inherit parent model", editor.model.is_none(), !editor.busy(), Event::Model(None)));
         let Some(catalog) = side_catalog(&self.state, editor) else {
             return match &self.state.models {
                 Read::Failed(error) => panel.child(view::safe_text(error)),
@@ -1503,7 +1498,7 @@ impl Desktop {
                 crate::model_picker::display_name(&catalog.items, item),
                 item.identity.provider_id
             ));
-            models = models.child(self.tool_choice(
+            models = models.child(buttons.choice(
                 &label,
                 selected,
                 enabled,
@@ -1528,13 +1523,13 @@ impl Desktop {
                 let mut options = div().flex().flex_wrap().gap_1();
                 for (label, active, next) in speeds {
                     options =
-                        options.child(self.tool_choice(label, active, enabled, Event::Speed(next)));
+                        options.child(buttons.choice(label, active, enabled, Event::Speed(next)));
                 }
                 panel = panel.child("Model speed").child(options);
             }
             let mut profiles = div().flex().flex_wrap().gap_1();
             if item.enabled {
-                profiles = profiles.child(self.tool_choice(
+                profiles = profiles.child(buttons.choice(
                     "Default profile",
                     choice.profile.is_none(),
                     enabled,
@@ -1542,7 +1537,7 @@ impl Desktop {
                 ));
             }
             for profile in &item.profiles {
-                profiles = profiles.child(self.tool_choice(
+                profiles = profiles.child(buttons.choice(
                     &view::safe_text(&profile.name),
                     choice.profile.as_ref() == Some(&profile.name),
                     enabled,
@@ -1551,14 +1546,14 @@ impl Desktop {
             }
             panel = panel.child(profiles);
             if let Some(variants) = view::variants(item, choice.profile.as_deref()) {
-                let mut options = div().flex().flex_wrap().gap_1().child(self.tool_choice(
+                let mut options = div().flex().flex_wrap().gap_1().child(buttons.choice(
                     "Default reasoning effort",
                     choice.variant.is_none(),
                     enabled,
                     Event::Variant(None),
                 ));
                 for variant in variants {
-                    options = options.child(self.tool_choice(
+                    options = options.child(buttons.choice(
                         &view::safe_text(&variant),
                         choice.variant.as_ref() == Some(&variant),
                         enabled,
@@ -1577,6 +1572,7 @@ fn terminal_screen(
     scroll: &ScrollHandle,
     contents: String,
     control: bool,
+    palette: ShellPalette,
     action: impl Fn(TerminalCommand) + 'static,
 ) -> impl IntoElement {
     let focus = focus.clone();
@@ -1585,9 +1581,16 @@ fn terminal_screen(
         .aria_label("Terminal output and keyboard input")
         .track_focus(&focus)
         .tab_stop(true)
-        .focus_visible(|style| style.border_color(rgb(0x5983b3)))
+        .focus_visible(move |style| {
+            style
+                .border_color(rgb(palette.focus))
+                .shadow(shell::glow(palette))
+        })
         .border_1()
-        .border_color(rgb(0x727981))
+        .border_color(rgb(palette.field_edge))
+        .rounded(px(6.))
+        .bg(rgb(palette.recess))
+        .text_color(rgb(palette.ink))
         .font_family(TERMINAL_FONT)
         .text_size(px(TERMINAL_GLYPH))
         .line_height(px(TERMINAL_ROW))
@@ -1681,47 +1684,74 @@ fn valid_model(state: &State, editor: &Editor, choice: &ui::ModelChoice) -> bool
     })
 }
 
-fn control(
-    label: &str,
-    selected: Option<bool>,
-    enabled: bool,
-    event: Event,
-    action: Rc<dyn Fn(Event)>,
-) -> AnyElement {
-    let id = match &event {
-        Event::Terminal(id) => format!("session-tool-terminal-{id}"),
-        Event::Model(Some(identity)) => format!(
-            "session-tool-model-{}-{}",
-            identity.provider_id, identity.id
-        ),
-        _ => format!("session-tool-{label}"),
-    };
-    if enabled {
-        gpui_view::action_button(
-            id,
-            label.into(),
-            label.into(),
-            selected,
-            Rc::new(move || action(event.clone())),
-        )
-        .into_any_element()
-    } else {
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(format!("{label}, unavailable"))
-            .when_some(selected, |button, selected| {
-                button.aria_toggled(if selected {
-                    gpui::Toggled::True
-                } else {
-                    gpui::Toggled::False
-                })
-            })
-            .px_2()
-            .py_1()
-            .opacity(0.6)
-            .child(label.to_owned())
+struct ToolControls {
+    palette: ShellPalette,
+    emit: Rc<dyn Fn(Event)>,
+}
+
+impl ToolControls {
+    fn action(&self, label: &str, enabled: bool, event: Event) -> AnyElement {
+        self.button(label, None, enabled, event)
+    }
+
+    fn choice(&self, label: &str, active: bool, enabled: bool, event: Event) -> AnyElement {
+        self.button(label, Some(active), enabled, event)
+    }
+
+    fn button(
+        &self,
+        label: &str,
+        selected: Option<bool>,
+        enabled: bool,
+        event: Event,
+    ) -> AnyElement {
+        let id = match &event {
+            Event::Terminal(id) => format!("session-tool-terminal-{id}"),
+            Event::Model(Some(identity)) => format!(
+                "session-tool-model-{}-{}",
+                identity.provider_id, identity.id
+            ),
+            _ => format!("session-tool-{label}"),
+        };
+        if enabled {
+            let emit = self.emit.clone();
+            let button = gpui_view::action_button(
+                id,
+                label.into(),
+                label.into(),
+                selected,
+                Rc::new(move || emit(event.clone())),
+            );
+            if let Some(active) = selected {
+                panels::choice(button, active, self.palette)
+                    .whitespace_normal()
+                    .h_auto()
+                    .min_h(px(28.))
+            } else {
+                shell::text_action(button, self.palette)
+            }
             .into_any_element()
+        } else {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(format!("{label}, unavailable"))
+                .text_color(rgb(self.palette.tertiary_ink))
+                .min_h(px(32.))
+                .flex()
+                .items_center()
+                .when_some(selected, |button, selected| {
+                    button.aria_toggled(if selected {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                })
+                .px_2()
+                .py_1()
+                .child(label.to_owned())
+                .into_any_element()
+        }
     }
 }
 
@@ -1732,7 +1762,7 @@ fn tool_panel(
     enabled: bool,
     refresh: bool,
     content: AnyElement,
-    action: Rc<dyn Fn(Event)>,
+    buttons: ToolControls,
 ) -> impl IntoElement {
     let name = if selected == Tab::Draft {
         selected.label()
@@ -1747,62 +1777,99 @@ fn tool_panel(
         .flex_wrap()
         .gap_1();
     for &tab in tabs {
-        navigation = navigation.child(control(
+        navigation = navigation.child(buttons.choice(
             tab.label(),
-            Some(selected == tab),
+            selected == tab,
             enabled,
             Event::Tab(tab),
-            action.clone(),
         ));
     }
-    let escape = action.clone();
-    div()
-        .id("session-tools")
-        .role(Role::Dialog)
-        .aria_label(name.to_owned())
-        .track_focus(focus)
-        .size_full()
-        .flex()
-        .flex_col()
-        .min_h_0()
-        .gap_3()
-        .px_6()
-        .py_4()
-        .on_key_down(
-            move |event, window, cx| match event.keystroke.key.as_str() {
-                "escape" => {
-                    escape(Event::Close);
-                    cx.stop_propagation();
-                }
-                "tab" => {
-                    if event.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
+    let escape = buttons.emit.clone();
+    let palette = buttons.palette;
+    div().size_full().flex().flex_col().p_4().child(
+        shell::paper(div(), palette)
+            .relative()
+            .id("session-tools")
+            .scene_probe("session-tools")
+            .debug_selector(|| "session-tools".into())
+            .role(Role::Dialog)
+            .aria_label(name.to_owned())
+            .track_focus(focus)
+            .w_full()
+            .max_w(px(880.))
+            .mx_auto()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap_3()
+            .on_key_down(
+                move |event, window, cx| match event.keystroke.key.as_str() {
+                    "escape" => {
+                        escape(Event::Close);
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                }
-                _ => {}
-            },
-        )
-        .child(title(name))
-        .when(!tabs.is_empty(), |panel| panel.child(navigation))
-        .child(scroll_panel("session-tool-content", content))
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .when(refresh, |footer| {
-                    footer.child(control(
-                        "Refresh Session state",
-                        None,
-                        enabled,
-                        Event::Refresh,
-                        action.clone(),
-                    ))
-                })
-                .child(control("Close", None, true, Event::Close, action)),
-        )
+                    "tab" => {
+                        if event.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_6()
+                    .pr(px(104.))
+                    .pt_4()
+                    .child(panels::page_head("Session · Tools", name, palette)),
+            )
+            .when(!tabs.is_empty(), |panel| {
+                panel.child(
+                    navigation
+                        .px_6()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(rgb(palette.divider)),
+                )
+            })
+            .child(
+                div()
+                    .id("session-tool-content")
+                    .debug_selector(|| "session-tool-body".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_6()
+                    .child(content),
+            )
+            .when(refresh, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_end()
+                        .px_6()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(palette.divider))
+                        .child(buttons.action("Refresh Session state", enabled, Event::Refresh)),
+                )
+            })
+            .child(div().absolute().right_6().top_4().child(buttons.action(
+                "Close",
+                true,
+                Event::Close,
+            ))),
+    )
 }
 
 #[cfg(test)]
@@ -1825,6 +1892,7 @@ mod tests {
                     &self.scroll,
                     "Synthetic replay".into(),
                     self.control,
+                    presentation::shell_palette("dark", true),
                     move |command| sent.borrow_mut().push(command),
                 )
             }
@@ -1887,11 +1955,14 @@ mod tests {
                     true,
                     true,
                     div().into_any_element(),
-                    Rc::new(move |event| match event {
-                        Event::Tab(tab) => selected.borrow_mut().push(tab),
-                        Event::Close => *cancelled.borrow_mut() = true,
-                        _ => panic!("Unexpected action"),
-                    }),
+                    ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: Rc::new(move |event| match event {
+                            Event::Tab(tab) => selected.borrow_mut().push(tab),
+                            Event::Close => *cancelled.borrow_mut() = true,
+                            _ => panic!("Unexpected action"),
+                        }),
+                    },
                 )
             }
         }
@@ -1907,6 +1978,17 @@ mod tests {
                 cancelled: close,
             }
         });
+        cx.run_until_parked();
+        let sheet = cx
+            .debug_bounds("session-tools")
+            .expect("Session action sheet");
+        let body = cx
+            .debug_bounds("session-tool-body")
+            .expect("scrolling body");
+        let close = cx.debug_bounds("session-tool-Close").expect("Close action");
+        assert!(sheet.size.width <= px(880.));
+        assert!(sheet.top() <= close.top() && close.bottom() < body.top());
+        assert!(body.bottom() <= sheet.bottom());
         cx.simulate_keystrokes(
             "tab enter tab space tab enter tab space tab enter tab space escape",
         );

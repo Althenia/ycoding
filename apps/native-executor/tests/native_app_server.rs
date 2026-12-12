@@ -823,6 +823,11 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         json!({"threadId":MOVING,"excludeTurns":true}),
     )
     .await;
+    peer.call(
+        "thread/resume",
+        json!({"threadId":THREAD,"excludeTurns":true}),
+    )
+    .await;
     let scope = ycoding_client::Scope::Session(MOVING.into());
     let pending_call = observer.call(
         "native.mcp.call",
@@ -896,6 +901,21 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         }
         error => panic!("Expected the runtime to reject stale placement: {error}"),
     }
+    assert_eq!(
+        peer.notification("thread/status/changed").await,
+        json!({"method":"thread/status/changed","params":{"threadId":MOVING,"status":{"type":"notLoaded"}}})
+    );
+    assert_eq!(
+        peer.call("thread/loaded/list", json!({})).await["data"],
+        json!([THREAD])
+    );
+    let sibling_catalog = peer
+        .call(
+            "mcpServerStatus/list",
+            json!({"threadId":THREAD,"serverName":"fixture","detail":"toolsAndAuthOnly"}),
+        )
+        .await;
+    assert_eq!(sibling_catalog["data"][0]["tools"]["ping"], ping);
     let mut calls: Vec<Value> = fs::read_to_string(log)
         .unwrap()
         .lines()

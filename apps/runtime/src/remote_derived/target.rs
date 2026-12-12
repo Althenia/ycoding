@@ -30,7 +30,13 @@ pub async fn verify_async(
     core: &Core,
     id: &session::Id,
 ) -> Result<(session::Info, Arc<LocationServices>), Failure> {
-    if !living(core, id)? {
+    if core
+        .sessions
+        .get_cached_async(id)
+        .await
+        .map_err(|_| error(10, "Session lifecycle unavailable"))?
+        .is_none()
+    {
         return Err(error(5, "Session is deleted"));
     }
     let (info, services) =
@@ -43,23 +49,31 @@ pub async fn verify_async(
                 }
                 _ => error(10, "Session Location is unavailable"),
             })?;
-    assert_session_placement(&info, &services)?;
-    Ok((info, services))
+    spawn_read_blocking(move || {
+        assert_session_placement(&info, &services)?;
+        Ok((info, services))
+    })
+    .await
+    .map_err(|_| error(10, "Session placement check failed"))?
 }
 
-pub(crate) fn verify_loaded(
+pub(crate) async fn verify_loaded(
     core: &Core,
     id: &session::Id,
 ) -> Result<(session::Info, Arc<LocationServices>), Failure> {
-    verify_placement(core, id, true)
+    let core = core.clone();
+    let id = id.clone();
+    spawn_read_blocking(move || verify_placement(&core, &id, true))
+        .await
+        .map_err(|_| error(10, "Session placement check failed"))?
 }
 
-pub(crate) fn prepare_session_usage(
+pub(crate) async fn prepare_session_usage(
     core: &Core,
     id: &session::Id,
     refresh: bool,
 ) -> Result<Option<Arc<LocationServices>>, Failure> {
-    let info = verify_recorded(core, id)?;
+    let info = verify_recorded_async(core, id).await?;
     match core.locations.prepare_usage_location(
         info.location.directory.as_lossless(),
         info.location
@@ -68,22 +82,23 @@ pub(crate) fn prepare_session_usage(
             .map(|id| id.as_lossless()),
         refresh,
     )? {
-        Some(_) => verify_loaded(core, id).map(|(_, services)| Some(services)),
+        Some(_) => verify_loaded(core, id)
+            .await
+            .map(|(_, services)| Some(services)),
         None => Ok(None),
     }
-}
-
-pub(crate) fn verify_recorded(core: &Core, id: &session::Id) -> Result<session::Info, Failure> {
-    let info = recorded_session(core, id)?;
-    recorded_project(core, info.project_id.as_lossless())?;
-    verify_recorded_directory(core, info)
 }
 
 pub(crate) async fn verify_recorded_async(
     core: &Core,
     id: &session::Id,
 ) -> Result<session::Info, Failure> {
-    let info = recorded_session(core, id)?;
+    let info = core
+        .sessions
+        .get_async(id)
+        .await
+        .map_err(|_| error(10, "Session lifecycle unavailable"))?
+        .ok_or_else(|| error(5, "Session is deleted"))?;
     recorded_project_async(core, info.project_id.as_lossless()).await?;
     let core = core.clone();
     spawn_read_blocking(move || verify_recorded_directory(&core, info))
@@ -109,33 +124,6 @@ fn verify_recorded_directory(core: &Core, info: session::Info) -> Result<session
     Ok(info)
 }
 
-pub(crate) fn recorded_location(core: &Core, scope: &v5::Scope) -> Result<location::Ref, Failure> {
-    let target = match &scope.target {
-        Some(v5::scope::Target::Session(id) | v5::scope::Target::Form(id)) => {
-            let id = session::Id::new(id.as_str())
-                .map_err(|_| error(5, "Session identity is invalid"))?;
-            return Ok(verify_recorded(core, &id)?.location);
-        }
-        Some(v5::scope::Target::Workspace(id)) => workspace_reference(core, &id.as_str().into())?,
-        Some(v5::scope::Target::Machine(_)) => {
-            let directory = std::env::current_dir()
-                .map_err(|_| error(10, "Default machine placement unavailable"))?;
-            return Ok(location::Ref {
-                directory: AbsolutePath::new(
-                    directory
-                        .to_str()
-                        .ok_or_else(|| error(10, "Default machine placement unavailable"))?,
-                )
-                .map_err(|_| error(10, "Default machine placement unavailable"))?,
-                workspace_id: None,
-            });
-        }
-        _ => return Err(error(5, "Remote placement scope is unavailable")),
-    };
-    recorded_project(core, &target.project)?;
-    workspace_location(core, target)
-}
-
 pub(crate) async fn recorded_location_async(
     core: &Core,
     scope: &v5::Scope,
@@ -153,7 +141,20 @@ pub(crate) async fn recorded_location_async(
                 .await
                 .map_err(|_| error(10, "Workspace placement check failed"))?
         }
-        _ => recorded_location(core, scope),
+        Some(v5::scope::Target::Machine(_)) => {
+            let directory = std::env::current_dir()
+                .map_err(|_| error(10, "Default machine placement unavailable"))?;
+            Ok(location::Ref {
+                directory: AbsolutePath::new(
+                    directory
+                        .to_str()
+                        .ok_or_else(|| error(10, "Default machine placement unavailable"))?,
+                )
+                .map_err(|_| error(10, "Default machine placement unavailable"))?,
+                workspace_id: None,
+            })
+        }
+        _ => Err(error(5, "Remote placement scope is unavailable")),
     }
 }
 

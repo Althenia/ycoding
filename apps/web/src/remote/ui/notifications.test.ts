@@ -1,7 +1,17 @@
 import { describe, expect, test } from "bun:test"
+import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { NOTICE_WINDOW } from "../notifications"
 import { enqueueToasts, groupNotifications, noticeCenterView, notificationAge, newlyAddedNotifications, systemAlertsView } from "./notifications"
 import type { RemoteNotificationView } from "../notifications"
+
+test("Atelier notifications use a serif sheet title and bare open rows without removing the unread badge", async () => {
+  const sheet = await readStylesheet("../remote/ui/notifications.css")
+  const base = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
+  expect(base(".yc-notification-panel__head h2").font).toContain("var(--yc-font-serif)")
+  expect(base(".yc-notification__icon").background).toBe("transparent")
+  expect(base(".yc-notification + .yc-notification")["border-block-start"]).toBe("var(--yc-border-width) solid var(--yc-line-divider)")
+  expect(base(".yc-notification-center__badge").background).toBe("var(--yc-ink)")
+})
 
 const today = new Date(2026, 8, 27, 12).getTime()
 const notice = (id: string, at: number, live = true): RemoteNotificationView => ({

@@ -2,13 +2,13 @@ import { Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX }
 import { useRemote } from "../context"
 import type { DockedDecision } from "../decision-dock"
 import { CanvasView, TimelineView, type SheetHandlers } from "./board"
-import { canvasLayout } from "./board-model"
+import { boardLayout, canvasLayout } from "./board-model"
 import { boardGate, boardGates } from "./board-gates"
 import { promptUnits } from "./prompt-units"
 import { riverSegments, swimlanes } from "./timeline-model"
 
 /**
- * The Canvas and Timeline views of the selected Session, derived only from resident Session
+ * The Board and Timeline views of the selected Session, derived only from resident Session
  * state: prompt units, Team tasks, captured changes and the pending decisions of the current turn.
  */
 export function SessionBoard(props: {
@@ -40,7 +40,7 @@ export function SessionBoard(props: {
   })
   createEffect(on(() => [props.mode, props.sessionID] as const, ([mode]) => {
     const scroller = props.scroller()
-    if (scroller) scroller.scrollTop = props.scrollTop(mode) ?? 0
+    if (scroller && mode === "timeline") scroller.scrollTop = props.scrollTop(mode) ?? 0
   }))
   const units = createMemo(() => promptUnits(state().view?.messages ?? [], state().view?.status))
   const tasks = createMemo(() => (state().team?.tasks ?? []).map((task) => ({
@@ -50,17 +50,9 @@ export function SessionBoard(props: {
     ...(task.tokens === undefined ? {} : { tokens: task.tokens }),
   })))
   const changes = createMemo(() => (state().view?.capturedChanges ?? []).map((change) => ({ placementMessageID: change.placementMessageID, files: change.files.length > 0 ? change.files : [change] })))
-  const canvas = createMemo(() => {
-    const view = state().view
-    return canvasLayout({
-      units: units(),
-      tasks: tasks(),
-      changes: changes(),
-      gates: props.mode === "board" ? boardGates(props.decisions, view?.id) : [],
-      olderHistory: state().history?.before !== undefined,
-      ...(props.picked === undefined ? {} : { picked: props.picked }),
-    })
-  })
+  const olderHistory = () => state().history?.before !== undefined
+  const canvas = createMemo(() => canvasLayout({ units: units(), tasks: tasks(), changes: changes(), gates: [], olderHistory: olderHistory(), ...(props.picked === undefined ? {} : { picked: props.picked }) }))
+  const board = createMemo(() => boardLayout({ units: units(), tasks: tasks(), changes: changes(), gates: props.mode === "board" ? boardGates(props.decisions, state().view?.id) : [], rootSessionID: props.sessionID, olderHistory: olderHistory() }))
   const handlers: SheetHandlers = {
     now,
     renderGate: (key) => <Show when={props.decisions.find((decision) => decision.key === key)}>{(decision) => props.renderDecision(decision)}</Show>,
@@ -81,6 +73,6 @@ export function SessionBoard(props: {
     return swimlanes({ unit, messages: state().view?.messages ?? [], tasks: tasks(), changes: changes(), gates: latest ? boardGates(props.decisions, state().view?.id) : [] })
   })
   return <Show when={props.mode === "board"} fallback={<TimelineView canvas={canvas()} segments={segments()} lanes={lanes()} handlers={handlers} onPick={props.onPick} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} pending={props.decisions[0] === undefined ? undefined : boardGate(props.decisions[0], state().view?.id)} pendingCount={props.decisions.length} />}>
-    <CanvasView canvas={canvas()} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onPick={props.onPick} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />
+    <CanvasView board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />
   </Show>
 }

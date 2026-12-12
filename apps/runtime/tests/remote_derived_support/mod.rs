@@ -32,7 +32,7 @@ use ycoding_core::{
         DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder,
         credential as credential_schema, integration, parse_json, session,
     },
-    ycoding_store::{self, Metadata, Options, Store, TableDeclaration, project, resources},
+    ycoding_store::{self, Metadata, Options, Store, project, resources},
 };
 use ycoding_protocol::connection::Budgets;
 use ycoding_runtime::{
@@ -134,27 +134,9 @@ pub async fn settle_views() {
 pub fn world() -> &'static World {
     static WORLD: OnceLock<World> = OnceLock::new();
     WORLD.get_or_init(|| {
-        let tables = ycoding_store::session::TABLES
-            .iter()
-            .chain(project::TABLES)
-            .chain(resources::TABLES)
-            .chain(ycoding_store::database_format::TABLES)
-            .chain(ycoding_store::usage_cells::TABLES)
-            .chain(ycoding_store::coordination::TABLES)
-            .copied()
-            .chain([
-                TableDeclaration::of::<ycoding_store::analytics::DeliveryTable>(),
-                TableDeclaration::of::<ycoding_store::analytics::IntentTable>(),
-                TableDeclaration::of::<ycoding_store::analytics::facts::FactTable>(),
-                TableDeclaration::of::<ycoding_store::analytics::facts::BackfillTable>(),
-                TableDeclaration::of::<ycoding_store::analytics::facts::CursorTable>(),
-                TableDeclaration::of::<ycoding_store::workspace_view::ViewTable>(),
-                TableDeclaration::of::<ycoding_store::workspace_view::SourceTable>(),
-            ])
-            .collect::<Vec<_>>();
         let store = Store::disposable(
             Options::core(),
-            ycoding_store::Catalog::new(1, Box::leak(tables.into_boxed_slice())),
+            ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
             Metadata::new([27; 16], 1),
         )
         .unwrap();

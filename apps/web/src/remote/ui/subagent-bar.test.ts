@@ -1,6 +1,16 @@
 import { expect, test } from "bun:test"
+import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { subagentMetrics } from "./subagent-bar"
 import { accountedTask } from "../../../test/usage-fixture"
+
+test("Atelier subagent context uses plain status words and bare navigation actions", async () => {
+  const sheet = await readStylesheet("../remote/ui/subagent-bar.css")
+  const base = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
+  expect(base(".subagent-bar__status").background).toBeUndefined()
+  expect(base(".subagent-bar__status--starting, .subagent-bar__status--running")).toEqual({ color: "var(--yc-accent-ink)" })
+  expect(base(".subagent-bar__status--completed").color).toBe("var(--yc-success-ink)")
+  expect(base(".subagent-bar__navigation button")).toMatchObject({ background: "transparent", "min-block-size": "var(--yc-control-h-dense)" })
+})
 
 const read = (metrics: ReturnType<typeof subagentMetrics>) => metrics.map((metric) => `${metric.label}: ${metric.value}`)
 

@@ -240,6 +240,96 @@ async fn a_burst_beyond_the_pending_request_budget_queues_instead_of_failing() {
 }
 
 #[compio::test]
+async fn stalled_session_commands_and_waits_leave_prepared_reads_and_sibling_writes_runnable() {
+    use futures_util::{StreamExt, poll, stream::FuturesUnordered};
+    use ycoding_core::ycoding_schema::{session, stringify_json};
+
+    let _shared = GLOBAL_POOL.read().await;
+    timeout(Duration::from_secs(60), async {
+        let fixture = remote_derived_support::Fixture::new().await;
+        let busy = fixture.root.clone();
+        let sibling = fixture.other.clone();
+        let id = session::Id::new(busy.as_str()).unwrap();
+        let execution = remote_derived_support::world().core.execution;
+        let mut dispatcher = standard().unwrap();
+        let backlog_size = ycoding_protocol::limits::PENDING_REQUESTS as usize * 2;
+        let (entered, invocations) = async_channel::bounded(2 * (backlog_size + 1));
+        let scope = support::session_scope(&busy);
+        dispatcher.observe_local_invocations(move |request| {
+            if request.scope == scope {
+                let _ = entered.try_send(request.operation_id);
+            }
+        });
+        let server = start(fixture.environment(true).services.clone(), dispatcher).await;
+        let origin = format!("http://{}", server.address());
+        let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+            .await
+            .unwrap();
+        let params = |id: &str| domain_json(&format!(r#"{{"params":{{"sessionID":"{id}"}}}}"#));
+        let get = |id: &str| client.call("session.get", Scope::Session(id.into()), params(id));
+        let directory = stringify_json(&JsonValue::String(fixture.directory.as_str().into()));
+        let turn = format!("msg_{busy}");
+        let start = domain_json(&format!(
+            r#"{{"params":{{"sessionID":"{busy}"}},"payload":{{"directory":{directory},"id":"{turn}","text":"hold this turn"}}}}"#
+        ));
+        let mut transition = Some(execution.transition(&id).await.unwrap());
+        let mut rounds = Vec::new();
+        for (blocked, request) in [("session.turn.start", start), ("session.wait", params(&busy))] {
+            let mut backlog = (0..backlog_size)
+                .map(|_| client.call(blocked, Scope::Session(busy.clone()), request.clone()))
+                .collect::<FuturesUnordered<_>>();
+            assert!(poll!(backlog.next()).is_pending());
+            let probes = timeout(Duration::from_secs(5), async {
+                let expected = operation(blocked).operation_id;
+                while invocations.recv().await.unwrap() != expected {}
+                let rename = client.call(
+                    "session.rename",
+                    Scope::Session(sibling.clone()),
+                    domain_json(&format!(
+                        r#"{{"params":{{"sessionID":"{sibling}"}},"payload":{{"title":"{blocked}"}}}}"#
+                    )),
+                );
+                let (same, write) = futures_util::join!(get(&busy), rename);
+                (same, write, get(&sibling).await)
+            })
+            .await;
+            assert!(poll!(backlog.next()).is_pending(), "{blocked} escaped its gate");
+            if let Some(guard) = transition.take() {
+                drop(guard);
+            } else {
+                remote_derived_support::stop(&busy).await;
+            }
+            let replies = backlog.collect::<Vec<_>>().await;
+            assert_eq!(execution.is_active(&id), blocked == "session.turn.start");
+            rounds.push((blocked, probes, replies));
+        }
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        fixture.close().await;
+
+        for (blocked, probes, replies) in rounds {
+            let (same, write, other) = probes.unwrap_or_else(|_| panic!("{blocked} stalled probes"));
+            write.unwrap();
+            let same = to_json(same.unwrap()).unwrap();
+            let other = to_json(other.unwrap()).unwrap();
+            assert_eq!(json_text(&same, &["data", "id"]).as_deref(), Some(busy.as_str()));
+            assert_eq!(json_text(&other, &["data", "id"]).as_deref(), Some(sibling.as_str()));
+            assert_eq!(json_text(&other, &["data", "title"]).as_deref(), Some(blocked));
+            for reply in replies {
+                let value = to_json(reply.unwrap()).unwrap();
+                if blocked == "session.turn.start" {
+                    assert_eq!(json_text(&value, &["data", "turnID"]).as_deref(), Some(turn.as_str()));
+                } else {
+                    assert_eq!(value, parse_json(r#"{"data":{}}"#).unwrap());
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
 async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_and_keep_identity() {
     let _shared = GLOBAL_POOL.read().await;
     timeout(Duration::from_secs(60), async {

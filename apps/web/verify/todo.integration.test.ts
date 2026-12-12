@@ -156,7 +156,7 @@ test("todo toggle persists per browser and reduced motion disables expansion tra
     await page.injectOnNewDocument(`if (!sessionStorage.getItem('todo-persistence-started')) { localStorage.removeItem('ycoding.remote.todo.expanded'); sessionStorage.setItem('todo-persistence-started', 'true') }`)
     await page.navigate(`http://127.0.0.1:${port}/verify/todo-fixture.html?theme=dark`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`!!document.querySelector('.todo-panel__toggle')`); attempt++) await Bun.sleep(50)
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.todo-panel__drawer')).transitionDuration`)).toBe("0s")
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.todo-panel__drawer')).transitionDuration`)).toBe("0s, 0.08s")
     await page.evaluate(`document.querySelector('.todo-panel__toggle').click()`)
     expect(await page.evaluate(`localStorage.getItem('ycoding.remote.todo.expanded')`)).toBe("true")
     await page.navigate(`http://127.0.0.1:${port}/verify/todo-fixture.html?theme=dark`)

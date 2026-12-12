@@ -75,6 +75,7 @@ mod session_subagent;
 mod shell;
 mod telemetry;
 mod tracks;
+mod transcript;
 mod usage;
 mod usage_accounting;
 mod usage_dashboard;

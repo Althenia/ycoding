@@ -174,7 +174,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.prediction", session_helpers::prediction)?;
     dispatcher.handle("session.promptGenerate", session_helpers::prompt_generate)?;
     dispatcher.handle_encoded("session.snapshot", session_snapshot)?;
-    dispatcher.handle("session.messages", session_messages)?;
+    dispatcher.handle_encoded("session.messages", session_messages)?;
     dispatcher.handle("session.message", session_message)?;
     dispatcher.handle("session.deleteMessage", session_delete_message)?;
     dispatcher.handle("session.pending.list", session_pending_list)?;
@@ -266,7 +266,8 @@ async fn session_get(
     let id = invocation.session(&request.params.session_id)?;
     let info = core
         .sessions
-        .get_cached(&id)
+        .get_cached_async(&id)
+        .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .ok_or_else(|| Failure::SessionNotFound(String::from_utf16_lossy(&units(&id))))?;
     Ok(v5::SessionGetResult {
@@ -431,10 +432,15 @@ async fn session_snapshot(
         .as_ref()
         .map(convert::domain)
         .transpose()?;
-    let head_request = known_head.as_ref().map(|known| SnapshotHeadRequest {
-        known,
-        source_epoch: &source_epoch,
-    });
+    let segment_request = request.query.transcript;
+    let head_request = known_head
+        .as_ref()
+        .filter(|_| segment_request.is_none())
+        .map(|known| SnapshotHeadRequest {
+            known,
+            source_epoch: &source_epoch,
+        });
+    let cohort = operations::TranscriptSnapshotCohort::new(invocation.remote, before.is_some());
     let started = std::time::Instant::now();
     let snapshot = core
         .sessions
@@ -446,7 +452,7 @@ async fn session_snapshot(
             head_request,
         )
         .await;
-    operations::record(
+    cohort.record(
         Metric::TranscriptSnapshotReadMicros,
         started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
         if snapshot.is_ok() {
@@ -457,93 +463,143 @@ async fn session_snapshot(
     );
     let (mut snapshot, head) = snapshot.map_err(|error| store_failure(error, &id))?;
     let result = ycoding_core::exec::spawn_read_blocking(move || {
-        let prediction = if before.is_none() {
-            core.locations
-                .cached_prediction(&snapshot.session)
-                .map(|current| v5::SessionProjectionPrediction {
-                    source_message_id: convert::wire(current.source_message_id.as_lossless()),
-                    text: convert::wire(&current.text),
-                })
-        } else {
-            None
-        };
-        let mut result = v5::SessionSnapshotResult {
-            data: v5::SessionProjection {
-                source_epoch: convert::text(&source_epoch),
-                session: convert::session_info(&snapshot.session).map_err(unrepresentable_info)?,
-                messages: v5::SessionProjectionMessages {
-                    items: messages(&snapshot.messages)?,
+        let started = std::time::Instant::now();
+        let result = (|| {
+            let prediction = if before.is_none() {
+                core.locations
+                    .cached_prediction(&snapshot.session)
+                    .map(|current| v5::SessionProjectionPrediction {
+                        source_message_id: convert::wire(current.source_message_id.as_lossless()),
+                        text: convert::wire(&current.text),
+                    })
+            } else {
+                None
+            };
+            let mut result = v5::SessionSnapshotResult {
+                data: v5::SessionProjection {
+                    source_epoch: convert::text(&source_epoch),
+                    session: convert::session_info(&snapshot.session)
+                        .map_err(unrepresentable_info)?,
+                    messages: v5::SessionProjectionMessages { items: Vec::new() },
+                    watermark: v5::EventLogSynced {
+                        r#type: 1,
+                        aggregate_id: convert::wire(id.as_lossless()),
+                        seq: snapshot.watermark.map(|watermark| watermark as u64),
+                    },
+                    generation_speed: snapshot
+                        .generation_speed
+                        .as_ref()
+                        .map(convert::generation_speed)
+                        .transpose()
+                        .map_err(unrepresentable_info)?,
+                    before: snapshot.before.as_deref().map(convert::text),
+                    prediction,
+                    head_token: head.as_ref().map(|head| convert::text(&head.token)),
+                    head_unchanged: head.as_ref().filter(|head| head.unchanged).map(|_| true),
+                    transcript: None,
                 },
-                watermark: v5::EventLogSynced {
-                    r#type: 1,
-                    aggregate_id: convert::wire(id.as_lossless()),
-                    seq: snapshot.watermark.map(|watermark| watermark as u64),
-                },
-                generation_speed: snapshot
-                    .generation_speed
-                    .as_ref()
-                    .map(convert::generation_speed)
-                    .transpose()
-                    .map_err(unrepresentable_info)?,
-                before: snapshot.before.as_deref().map(convert::text),
-                prediction,
-                head_token: head.as_ref().map(|head| convert::text(&head.token)),
-                head_unchanged: head.as_ref().filter(|head| head.unchanged).map(|_| true),
-            },
-        };
-        loop {
-            match crate::dispatch::Encoded::validate(&result) {
-                Ok(encoded) => return Ok(encoded),
-                Err("byte limit" | "field count limit") if snapshot.messages.len() > 1 => {
-                    result.data.head_token = None;
-                    let keep = (snapshot.messages.len() / 2).max(1);
-                    let drop_count = snapshot.messages.len() - keep;
-                    snapshot.retain_newest(keep);
-                    result.data.messages.items.drain(..drop_count);
-                    result.data.before = snapshot.before.as_deref().map(convert::text);
-                }
-                Err("byte limit" | "field count limit") => {
-                    let Some(original) = snapshot.messages.first() else {
-                        return Err(Failure::Unavailable(
-                            "Session snapshot exceeds the typed message bound".into(),
-                        ));
-                    };
-                    if result.data.messages.items.len() != 1 {
-                        return Err(Failure::Unavailable(
-                            "Session snapshot exceeds the typed message bound".into(),
-                        ));
+            };
+            if let Some(known) = segment_request.as_ref()
+                && snapshot.revisions.len() == snapshot.messages.len()
+            {
+                let conditional = crate::transcript::Conditional::new(known, &source_epoch);
+                loop {
+                    match conditional.page(&snapshot).and_then(|page| {
+                        result.data.transcript = Some(page);
+                        crate::dispatch::Encoded::validate(&result)
+                    }) {
+                        Ok(encoded) => {
+                            operations::record(
+                                Metric::TranscriptSegmentNoPayload,
+                                u64::from(
+                                    result
+                                        .data
+                                        .transcript
+                                        .as_ref()
+                                        .is_some_and(|page| page.segments.is_empty()),
+                                ),
+                                Outcome::Ok,
+                            );
+                            return Ok(encoded);
+                        }
+                        Err("byte limit" | "field count limit" | "count constraint")
+                            if snapshot.messages.len() > 1 =>
+                        {
+                            snapshot.retain_newest((snapshot.messages.len() / 2).max(1));
+                            result.data.before = snapshot.before.as_deref().map(convert::text);
+                        }
+                        Err(_) => {
+                            result.data.transcript = None;
+                            break;
+                        }
                     }
-                    result.data.head_token = None;
-                    result.data.messages.items.clear();
-                    if crate::dispatch::Encoded::validate(&result).is_err() {
-                        return Err(Failure::Unavailable(
-                            "Session snapshot is not representable on the wire".into(),
-                        ));
-                    }
-                    result
-                        .data
-                        .messages
-                        .items
-                        .push(preview_oversized_message(original));
-                    return match crate::dispatch::Encoded::validate(&result) {
-                        Ok(encoded) => Ok(encoded),
-                        Err(_) => Err(Failure::Unavailable(
-                            "Session snapshot is not representable on the wire".into(),
-                        )),
-                    };
-                }
-                Err(_) => {
-                    return Err(Failure::Unavailable(
-                        "Session snapshot is not representable on the wire".into(),
-                    ));
                 }
             }
-        }
+            result.data.messages.items = messages(&snapshot.messages)?;
+            loop {
+                match crate::dispatch::Encoded::validate(&result) {
+                    Ok(encoded) => return Ok(encoded),
+                    Err("byte limit" | "field count limit") if snapshot.messages.len() > 1 => {
+                        result.data.head_token = None;
+                        let keep = (snapshot.messages.len() / 2).max(1);
+                        let drop_count = snapshot.messages.len() - keep;
+                        snapshot.retain_newest(keep);
+                        result.data.messages.items.drain(..drop_count);
+                        result.data.before = snapshot.before.as_deref().map(convert::text);
+                    }
+                    Err("byte limit" | "field count limit") => {
+                        let Some(original) = snapshot.messages.first() else {
+                            return Err(Failure::Unavailable(
+                                "Session snapshot exceeds the typed message bound".into(),
+                            ));
+                        };
+                        if result.data.messages.items.len() != 1 {
+                            return Err(Failure::Unavailable(
+                                "Session snapshot exceeds the typed message bound".into(),
+                            ));
+                        }
+                        result.data.head_token = None;
+                        result.data.messages.items.clear();
+                        if crate::dispatch::Encoded::validate(&result).is_err() {
+                            return Err(Failure::Unavailable(
+                                "Session snapshot is not representable on the wire".into(),
+                            ));
+                        }
+                        result
+                            .data
+                            .messages
+                            .items
+                            .push(preview_oversized_message(original));
+                        return match crate::dispatch::Encoded::validate(&result) {
+                            Ok(encoded) => Ok(encoded),
+                            Err(_) => Err(Failure::Unavailable(
+                                "Session snapshot is not representable on the wire".into(),
+                            )),
+                        };
+                    }
+                    Err(_) => {
+                        return Err(Failure::Unavailable(
+                            "Session snapshot is not representable on the wire".into(),
+                        ));
+                    }
+                }
+            }
+        })();
+        cohort.record(
+            Metric::TranscriptSnapshotSerializeMicros,
+            started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+            if result.is_ok() {
+                Outcome::Ok
+            } else {
+                Outcome::Failed
+            },
+        );
+        result
     })
     .await
     .map_err(|_| Failure::Unavailable("Session snapshot worker failed".into()))?;
     if let Ok(snapshot) = &result {
-        operations::record(
+        cohort.record(
             Metric::TranscriptSnapshotBytes,
             snapshot.byte_len().try_into().unwrap_or(u64::MAX),
             Outcome::Ok,
@@ -596,22 +652,104 @@ fn preview_oversized_message(original: &session_message::Info) -> v5::SessionMes
 async fn session_messages(
     invocation: Invocation,
     request: v5::SessionMessagesRequest,
-) -> Result<v5::SessionMessagesResult, Failure> {
+) -> Result<crate::dispatch::Encoded<v5::SessionMessagesResult>, Failure> {
+    use prost::Message as _;
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
     let sessions = core.sessions.clone();
-    let lookup = id.clone();
-    let transcript = ycoding_core::exec::spawn_read_blocking(move || sessions.transcript(&lookup))
-        .await
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-        .map_err(|error| store_failure(error, &id))?;
-    Ok(v5::SessionMessagesResult {
-        data: v5::SessionMessagesResponse {
-            data: v5::SessionMessagesResponseData {
-                items: messages(&transcript)?,
-            },
-        },
+    let cohort = operations::TranscriptExportCohort::new(invocation.remote);
+    ycoding_core::exec::spawn_read_blocking(move || {
+        let started = std::time::Instant::now();
+        let mut serialization = std::time::Duration::ZERO;
+        let mut serialized = false;
+        let result = (|| {
+            let mut items = Vec::new();
+            let mut size = 0;
+            sessions
+                .visit_transcript(&id, |info| {
+                    let item_started = std::time::Instant::now();
+                    serialized = true;
+                    let item = message::message(info).map_err(|error| Error::Domain {
+                        kind: "transcript_wire",
+                        message: error.0,
+                    });
+                    if let Ok(item) = &item {
+                        size += prost::encoding::message::encoded_len(1, item);
+                    }
+                    serialization += item_started.elapsed();
+                    let item = item?;
+                    if size > ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize {
+                        return Err(Error::Domain {
+                            kind: "transcript_wire",
+                            message: "result exceeds the typed message bound",
+                        });
+                    }
+                    items.push(item);
+                    Ok(())
+                })
+                .map_err(|error| match error {
+                    Error::Domain {
+                        kind: "transcript_wire",
+                        message,
+                    } => Failure::Unavailable(message.into()),
+                    error => store_failure(error, &id),
+                })?;
+            let result = v5::SessionMessagesResult {
+                data: v5::SessionMessagesResponse {
+                    data: v5::SessionMessagesResponseData { items },
+                },
+            };
+            let encoding_started = std::time::Instant::now();
+            serialized = true;
+            let encoded =
+                if result.encoded_len() > ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize {
+                    Err(Failure::Unavailable(
+                        "result exceeds the typed message bound".into(),
+                    ))
+                } else {
+                    crate::dispatch::Encoded::validate(&result).map_err(|reason| {
+                        Failure::Unavailable(
+                            match reason {
+                                "byte limit" | "field count limit" => {
+                                    "result exceeds the typed message bound"
+                                }
+                                _ => "result is not representable on the wire",
+                            }
+                            .into(),
+                        )
+                    })
+                };
+            serialization += encoding_started.elapsed();
+            encoded
+        })();
+        let outcome = if result.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        };
+        cohort.record(
+            Metric::TranscriptExportWorkMicros,
+            started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+            outcome,
+        );
+        if serialized {
+            cohort.record(
+                Metric::TranscriptExportSerializeMicros,
+                serialization.as_micros().try_into().unwrap_or(u64::MAX),
+                outcome,
+            );
+        }
+        if let Ok(encoded) = &result {
+            cohort.record(
+                Metric::TranscriptExportBytes,
+                encoded.byte_len().try_into().unwrap_or(u64::MAX),
+                Outcome::Ok,
+            );
+        }
+        result
     })
+    .await
+    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
 }
 
 async fn session_message(

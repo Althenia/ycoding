@@ -1010,6 +1010,18 @@ function validUsageReportInput(input: unknown, sessionScoped = false): boolean {
     (input.order === undefined || input.order === "asc" || input.order === "desc")
 }
 
+function validTranscriptClaims(input: unknown): boolean {
+  return isRecord(input) && Object.keys(input).every((key) => ["sourceEpoch", "rows", "segments"].includes(key)) &&
+    (input.sourceEpoch === undefined || typeof input.sourceEpoch === "string" && input.sourceEpoch.length > 0 && input.sourceEpoch.length <= 256) &&
+    (input.rows === undefined || Array.isArray(input.rows) && input.rows.length <= 100 && input.rows.every((row) => isRecord(row) &&
+      Object.keys(row).every((key) => ["messageID", "revision", "encodedBytes"].includes(key)) && typeof row.messageID === "string" && row.messageID.length > 0 && row.messageID.length <= 128 &&
+      typeof row.revision === "string" && /^[\x21-\x7e]{1,64}$/.test(row.revision) &&
+      (row.encodedBytes === undefined || typeof row.encodedBytes === "number" && Number.isSafeInteger(row.encodedBytes) &&
+        row.encodedBytes >= 1 && row.encodedBytes <= 67_108_864))) &&
+    (input.segments === undefined || Array.isArray(input.segments) && input.segments.length <= 512 &&
+      input.segments.every((segment) => typeof segment === "string" && /^[a-f0-9]{64}$/.test(segment)))
+}
+
 function validOperationInput(operation: RemoteOperation, input: unknown): boolean {
   if (operation === "mcp.app.view") return isRecord(input) && Object.keys(input).length === 2 &&
     typeof input.messageID === "string" && input.messageID.length <= 128 && /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) &&
@@ -1061,7 +1073,9 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
   if (operation === "session.snapshot") return input === undefined || (isRecord(input) &&
     typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= 200 &&
     (input.before === undefined || (typeof input.before === "string" && input.before.length > 0 && input.before.length <= 256)) &&
-    Object.keys(input).every((key) => key === "limit" || key === "before"))
+    (input.knownHead === undefined || typeof input.knownHead === "string" && input.knownHead.length <= 256) &&
+    (input.transcript === undefined || validTranscriptClaims(input.transcript)) &&
+    Object.keys(input).every((key) => ["limit", "before", "knownHead", "transcript"].includes(key)))
   if (operation === "session.file.read" || operation === "session.file.open") return isRecord(input) && typeof input.path === "string" && input.path.length > 0 && input.path.length <= 4096 && Object.keys(input).length === 1
   if (operation === "session.attachment.read") return isRecord(input) && typeof input.digest === "string" &&
     /^[0-9a-f]{64}$/.test(input.digest) && Object.keys(input).length === 1

@@ -104,9 +104,10 @@ describe("web design contract inventory", () => {
         if (title !== undefined) expect({ id: scenario.id, title: switcher.title }).toEqual({ id: scenario.id, title })
         else expect(switcher.title).not.toBe("")
       }
-      const settled = `${JSON.stringify(scenario.expectedText)}.every((text) => document.body.innerText.includes(text))`
+      const surface = scenario.connection === "offline" ? `document.querySelector('.remote-connection[role="status"]')?.getAttribute('aria-label') ?? ''` : "document.body.innerText"
+      const settled = `${JSON.stringify(scenario.expectedText)}.every((text) => (${surface}).includes(text))`
       for (let attempt = 0; attempt < 50 && !(await page.evaluate(settled)); attempt += 1) await Bun.sleep(100)
-      const visibleText = await page.evaluate("document.body.innerText", decodeString)
+      const visibleText = await page.evaluate(surface, decodeString)
       for (const expected of scenario.expectedText) {
         expect({ id: scenario.id, missing: visibleText.includes(expected) ? undefined : expected }).toEqual({ id: scenario.id, missing: undefined })
       }

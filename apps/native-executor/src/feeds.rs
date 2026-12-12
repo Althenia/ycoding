@@ -57,21 +57,25 @@ impl Feeds {
     }
     pub fn close(&mut self, id: &str) -> bool {
         let existed = self.opened.remove(id);
+        self.detach(id, false);
+        existed
+    }
+    fn detach(&mut self, id: &str, revoked: bool) -> Vec<String> {
         let mut removed = Vec::new();
         self.watches.retain(|thread, watch| {
             watch.roots.remove(id);
-            if watch.roots.is_empty() {
+            if watch.roots.is_empty() || (revoked && thread == id) {
                 removed.push(thread.clone());
                 false
             } else {
                 true
             }
         });
-        for key in removed {
-            self.decisions.close(&key);
-            self.projection.forget(&key);
+        for key in &removed {
+            self.decisions.close(key);
+            self.projection.forget(key);
         }
-        existed
+        removed
     }
     pub async fn open(&mut self, native: &Native, id: &str) -> Result<Vec<Value>, Fault> {
         let notices = self
@@ -252,8 +256,16 @@ impl Feeds {
                 kind,
                 "session.moved" | "session.location.changed" | "session.updated"
             )
+            && native.workspace_session(&id).await?.is_none()
         {
-            native.authorize(&id).await?;
+            self.opened.remove(&id);
+            return Ok(self
+                .detach(&id, true)
+                .into_iter()
+                .map(|thread| {
+                    json!({"method":"thread/status/changed","params":{"threadId":thread,"status":{"type":"notLoaded"}}})
+                })
+                .collect());
         }
         let mut frames = self.projection.event(&id, &event)?;
         if repeated {
@@ -340,11 +352,23 @@ impl Feeds {
             };
             frames.extend(self.update(native, update).await?);
         }
+        let retired = frames
+            .iter()
+            .filter(|frame| {
+                frame["method"] == "thread/status/changed"
+                    && frame["params"]["status"]["type"] == "notLoaded"
+            })
+            .filter_map(|frame| frame["params"]["threadId"].as_str())
+            .collect::<BTreeSet<_>>();
         let mut requests = BTreeMap::new();
         let mut suppressed = BTreeSet::new();
         for (index, frame) in frames.iter().enumerate() {
             if let Some(key) = request_key(frame) {
-                requests.insert(key, index);
+                if retired.contains(key.0) {
+                    suppressed.insert(index);
+                } else {
+                    requests.insert(key, index);
+                }
             } else if frame["method"] == "serverRequest/resolved"
                 && let Some(thread) = frame["params"]["threadId"].as_str()
                 && let Some(id) = frame["params"]["requestId"].as_str()

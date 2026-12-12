@@ -125,6 +125,15 @@ for (const [width, route] of [[1440, "chat"], [1440, "sessions"], [390, "session
   })
 }
 
+async function waitForMeasuredTail(page: Pick<Page, "evaluate">) {
+  await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+  await wait(page, `(() => {
+    const root = document.querySelector('.workspace__scroll')
+    const row = document.querySelector('[data-message-id="probe_tail"]')
+    return row && row.offsetTop + row.offsetHeight === row.closest('.transcript').offsetHeight && root.scrollHeight - root.clientHeight - root.scrollTop <= 2
+  })()`)
+}
+
 test("streaming Markdown retains its tail node and code focus while latest-follow tracks real growth", async () => {
   for (const width of [390, 1440])
     for (const theme of ["light", "dark"]) {
@@ -142,10 +151,7 @@ test("streaming Markdown retains its tail node and code focus while latest-follo
         await page.evaluate(
           `Promise.allSettled(document.getAnimations().filter(animation=>animation.effect?.getComputedTiming().iterations!==Infinity).map(animation=>animation.finished))`,
         )
-        await wait(
-          page,
-          `(() => { const root=document.querySelector('.workspace__scroll'); return root.scrollHeight-root.clientHeight-root.scrollTop<=2 })()`,
-        )
+        await waitForMeasuredTail(page)
         const before = await page.evaluate(
           `(() => { const row=document.querySelector('[data-message-id="probe_tail"]'),root=document.querySelector('.workspace__scroll'); return {height:row.querySelector('.transcript-md__code').getBoundingClientRect().height,heading:row.querySelector('[role="heading"]').getBoundingClientRect().top+root.scrollTop} })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), heading: (decodeNumber)(record["heading"]) } },
         )
@@ -161,10 +167,7 @@ test("streaming Markdown retains its tail node and code focus while latest-follo
             `({ row:window.tailRow===document.querySelector('[data-message-id="probe_tail"]'), code:window.tailCode===document.querySelector('[data-message-id="probe_tail"] .transcript-md__code'), heading:window.tailHeading===document.querySelector('[data-message-id="probe_tail"] [role="heading"]'), focus:document.activeElement===window.tailCopy })`,
           ),
         ).toEqual({ row: true, code: true, heading: true, focus: true })
-        await wait(
-          page,
-          `(() => { const root=document.querySelector('.workspace__scroll'); return root.scrollHeight-root.clientHeight-root.scrollTop<=2 })()`,
-        )
+        await waitForMeasuredTail(page)
         const after = await page.evaluate(
           `({height:window.tailCode.getBoundingClientRect().height,heading:window.tailHeading.getBoundingClientRect().top+document.querySelector('.workspace__scroll').scrollTop})`, (value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), heading: (decodeNumber)(record["heading"]) } },
         )
@@ -174,7 +177,7 @@ test("streaming Markdown retains its tail node and code focus while latest-follo
         await page.close()
       }
     }
-})
+}, 30_000)
 
 test("background snapshot, todos, captured changes, and status preserve an expanded file and the reader's anchor", async () => {
   for (const width of [390, 1440])

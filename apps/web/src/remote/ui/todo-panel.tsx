@@ -1,4 +1,5 @@
 import { For, Show, createMemo, createRenderEffect, createSignal, onCleanup, type JSX } from "solid-js"
+import { Collapsible } from "../../ui/collapsible"
 import { Icon } from "../../ui/icon"
 import type { TodoView } from "../store"
 import "./todo-panel.css"
@@ -46,7 +47,7 @@ export function TodoPanel(props: { readonly todos?: readonly TodoView[] }): JSX.
     setClosing(true)
     if (!panel) { setPresent(false); setClosing(false); return }
     if (panel.contains(document.activeElement) && document.activeElement instanceof HTMLElement) document.activeElement.blur()
-    const duration = getComputedStyle(panel).getPropertyValue("--yc-dur-base").trim()
+    const duration = getComputedStyle(panel).getPropertyValue("--yc-motion-spatial-dur").trim()
     const milliseconds = duration.endsWith("ms") ? Number.parseFloat(duration) : Number.parseFloat(duration) * 1_000
     closeTimer = window.setTimeout(() => { closeTimer = undefined; setPresent(false); setClosing(false) }, Number.isFinite(milliseconds) ? milliseconds : 220)
   })
@@ -68,14 +69,14 @@ export function TodoPanel(props: { readonly todos?: readonly TodoView[] }): JSX.
           <Show when={!expanded() && summary().active}><span class="todo-panel__active">{summary().active}</span></Show>
           <span class="todo-panel__chevron" aria-hidden="true"><Icon name="chevron-down" size={16} /></span>
         </button>
-        <div class={`todo-panel__drawer${expanded() ? " todo-panel__drawer--open" : ""}`} id="session-todo-items" aria-hidden={!expanded()} inert={!expanded()}>
+        <Collapsible class="todo-panel__drawer" id="session-todo-items" open={expanded()}>
           <ul class="todo-panel__list">
             <For each={shownTodos()}>{(todo) => <li class={`todo-panel__item todo-panel__item--${todo.status}`}>
               <span class="todo-panel__marker" aria-hidden="true">{marker(todo.status)}</span>
               <span class="todo-panel__text">{todo.content}</span>
             </li>}</For>
           </ul>
-        </div>
+        </Collapsible>
       </div>
     </section>
   </Show>

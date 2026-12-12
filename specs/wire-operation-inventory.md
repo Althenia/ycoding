@@ -14,6 +14,14 @@ For an existing read such as `session.get` that does not declare `ServiceUnavail
 
 For reads that declare `Connector_Error`, such as `workspace.list` and `session.status`, the runtime uses its existing `internal_error` code for backend service failures. It does not report a healthy connection as `agent_unavailable` when only the read failed.
 
+### Conditional transcript snapshots
+
+`session.snapshot` opts into incremental synchronization with the optional `query.transcript`. An ordinary request receives the existing typed projection, including its existing `knownHead` behavior. Strict local peers send the new field only on a matching contract; older Remote runtimes ignore it and return a traditional projection. A segmented reply always has an empty conventional `messages` list and never sets `headUnchanged`; it can fall back to a conventional projection when the result needs an oversized-message preview.
+
+The ordered manifest describes every row in that returned window, with its stable message ID and opaque row revision. A row without references is a match for an exact ID and revision advertised by this request with its encoded size, scoped to the Session and source epoch. A row with references names the ordered SHA-256 digests of its typed `Session_Message_Info` protobuf byte segments. A reply carries a digest's bytes only when missing from the request's claims; the client checks the bytes and reconstructs and validates each typed row before applying the projection. It must not interpret absent data as an empty transcript or mark live recovery complete on an invalid manifest. Claims and page manifests are bounded; a cached row's encoded size counts toward the page's reconstructed byte limit even when no bytes are sent. Preview content is never a cache validator. The cursor and event watermark refer to the full described window, not the set of newly sent bytes.
+
+These responses still use the existing inline-or-typed-bulk channel, credits, byte limits and pacing. Conditional reads do not create an alternate binary carrier, replay transcript events, or trust or resolve the peer's claims against another Session or source.
+
 ### Early transfer settlement
 
 `Hello.capabilities` (tag 5) and `Ready.capabilities` (tag 7) carry the optional `PeerCapabilities`. A remote client offers `transfer_abort` in Hello; the relay acknowledges it in Ready only on that remote client's leg and only when it was offered. No agent, local client or server offers it, the relay never acknowledges it toward an agent, and no peer infers it from the contract digest or revision. A relay that predates the field skips it as a well-formed unknown Hello field, so it never acknowledges; an older browser never offers, so it never receives an acknowledgment. A browser that receives an acknowledgment it did not offer fails the handshake.

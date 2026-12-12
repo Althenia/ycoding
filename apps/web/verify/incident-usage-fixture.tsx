@@ -67,10 +67,11 @@ const answer = async (operation: string, request?: RemoteTransportRequest): Prom
     if (detailFailing) return failed("internal_error", "Recent incidents could not be loaded.")
     return ok({ items: mode === "no-recent" ? [] : recentItems(request!.input as IncidentRecentInput) })
   }
-  if (operation === "incident.guidance") {
+  if (operation === "incident.guidance.get") {
     if (detailFailing) return failed("internal_error", "Guidance could not be loaded.")
     return ok(guidance)
   }
+  if (operation !== "incident.guidance.clear") return failed("unknown_operation", "Unknown operation")
   if (clearGate) await clearGate
   if (clearFailing) {
     clearFailing = false

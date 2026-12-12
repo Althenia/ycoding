@@ -111,7 +111,38 @@ impl Transcript {
         }
     }
 
+    pub fn coverage(
+        &self,
+        session: &str,
+        epoch: &str,
+    ) -> Option<ycoding_client::transcript::Coverage> {
+        if self.session != session || self.epoch != epoch || self.older.is_empty() {
+            return None;
+        }
+        let oldest = self
+            .messages
+            .iter()
+            .filter_map(|message| field(message, "id"))
+            .find(|id| self.older.contains(*id))?
+            .to_owned();
+        Some(ycoding_client::transcript::Coverage {
+            oldest,
+            before: self.before.clone(),
+            older_rows: self.older.len(),
+        })
+    }
+
     pub fn latest(&mut self, session: &str, epoch: &str, snapshot: Value) -> io::Result<()> {
+        self.latest_covered(session, epoch, snapshot, None)
+    }
+
+    pub fn latest_covered(
+        &mut self,
+        session: &str,
+        epoch: &str,
+        snapshot: Value,
+        recovered_older: Option<usize>,
+    ) -> io::Result<()> {
         let page = Page::parse(&snapshot, session, epoch)?;
         let same_source = self.epoch == epoch;
         let same_session = self.session == session;
@@ -172,7 +203,8 @@ impl Transcript {
             .iter()
             .filter_map(|message| field(message, "id"))
             .collect();
-        let overlap = if !self.older.is_empty()
+        let overlap = if recovered_older.is_none()
+            && !self.older.is_empty()
             && same_source
             && same_session
             && page.before.is_some()
@@ -247,6 +279,10 @@ impl Transcript {
             }
         }
         self.messages = kept;
+        if let Some(count) = recovered_older {
+            self.older
+                .extend(incoming_ids.iter().take(count).map(|id| (*id).to_owned()));
+        }
         self.info = snapshot["session"].clone();
         self.epoch = epoch.to_owned();
         self.through = page.through;
@@ -1178,6 +1214,53 @@ mod tests {
     }
 
     #[test]
+    fn recovered_coverage_keeps_stable_rows_and_removes_deleted_older_rows_from_the_frame() {
+        let mut app = stream_app();
+        app.transcript
+            .latest(
+                "ses_a",
+                "epoch_a",
+                snapshot("epoch_a", 8, Some("c1"), &["msg_head"]),
+            )
+            .unwrap();
+        let mut older = snapshot("epoch_a", 8, Some("c0"), &["msg_deleted", "msg_retained"]);
+        older["messages"][0] = json!({"id":"msg_deleted","type":"system","text":"Older row to remove","time":{"created":1}});
+        assert!(
+            app.transcript
+                .older("ses_a", "epoch_a", "c1", older)
+                .unwrap()
+        );
+        app.transcript.anchor = Some(Anchor {
+            id: HISTORY_STATUS.into(),
+            line: 0,
+        });
+        let before = stream_screen(&mut app);
+        assert!(before.contains("Older row to remove"), "{before}");
+        let mut recovered = snapshot(
+            "epoch_a",
+            9,
+            Some("c0"),
+            &["msg_retained", "msg_head", "msg_new"],
+        );
+        recovered["messages"][0] = json!({"id":"msg_retained","type":"system","text":"retained row revised","time":{"created":2}});
+        app.transcript
+            .latest_covered("ses_a", "epoch_a", recovered, Some(1))
+            .unwrap();
+        let screen = stream_screen(&mut app);
+        assert!(screen.contains("retained row revised"), "{screen}");
+        assert!(!screen.contains("Older row to remove"));
+        assert!(app.transcript.find("msg_deleted").is_none());
+        assert_eq!(
+            app.transcript.find("msg_retained").unwrap()["id"],
+            "msg_retained"
+        );
+        assert_eq!(
+            app.transcript.coverage("ses_a", "epoch_a").unwrap().oldest,
+            "msg_retained"
+        );
+    }
+
+    #[test]
     fn streamed_reply_stays_visible_across_partial_snapshots_and_final_replay() {
         let mut app = stream_app();
         let partial = |seq| stream_page(seq, json!([{"type":"text","text":""}]), false);
@@ -1810,6 +1893,68 @@ mod tests {
             ],
             "a contiguous refresh keeps the resident prefix once and drops the deleted input"
         );
+    }
+
+    #[test]
+    fn validated_refresh_replaces_old_rows_and_retains_unprojected_promotions() {
+        let mut view = Transcript::default();
+        let sync = |view: &mut Transcript, seq, ids: &[&str]| {
+            view.latest(
+                "ses_a",
+                "epoch_a",
+                snapshot("epoch_a", seq, Some("latest"), ids),
+            )
+            .unwrap();
+        };
+        let input = |view: &mut Transcript, kind: &str, seq, id: &str| {
+            view.event("ses_a", "epoch_a", &json!({"type":kind,"created":seq,"sourceEpoch":"epoch_a","durable":{"aggregateID":"ses_a","seq":seq},"data":{"inputID":id,"input":{"type":"user","delivery":"steer","data":{"text":"admitted text"}}}}));
+        };
+        sync(&mut view, 10, &["msg_aged_out", "msg_latest"]);
+        assert!(
+            view.older(
+                "ses_a",
+                "epoch_a",
+                "latest",
+                snapshot("epoch_a", 10, None, &["msg_paged"])
+            )
+            .unwrap()
+        );
+        input(&mut view, "session.input.admitted", 11, "msg_promoted");
+        input(&mut view, "session.input.promoted", 12, "msg_promoted");
+        input(&mut view, "session.input.admitted", 13, "msg_deleted");
+        input(&mut view, "session.input.promoted", 14, "msg_deleted");
+        let recover = |view: &mut Transcript, seq, head: &[&str]| {
+            let mut ids = vec!["msg_paged"];
+            ids.extend_from_slice(head);
+            view.latest_covered(
+                "ses_a",
+                "epoch_a",
+                snapshot("epoch_a", seq, None, &ids),
+                Some(1),
+            )
+            .unwrap();
+        };
+        recover(&mut view, 14, &["msg_latest", "msg_new"]);
+        assert!(view.find("msg_paged").is_some());
+        assert!(view.before.is_none());
+        assert!(view.find("msg_aged_out").is_none());
+        assert_eq!(view.find("msg_promoted").unwrap()["text"], "admitted text");
+        assert!(view.pending("msg_promoted").is_none());
+        assert!(view.find("msg_deleted").is_some());
+        input(&mut view, "session.input.deleted", 15, "msg_deleted");
+        recover(&mut view, 15, &["msg_new", "msg_promoted", "msg_after"]);
+        assert_eq!(view.find("msg_promoted").unwrap()["text"], "msg_promoted");
+        assert_eq!(
+            view.messages
+                .iter()
+                .filter(|row| row["id"] == "msg_promoted")
+                .count(),
+            1
+        );
+        assert!(view.find("msg_deleted").is_none());
+        recover(&mut view, 16, &["msg_after"]);
+        assert!(view.find("msg_promoted").is_none());
+        assert!(view.find("msg_paged").is_some());
     }
 
     #[test]

@@ -10,6 +10,7 @@ import { RemoteShell } from "./remote/ui/shell"
 import { InvitePage } from "./remote/ui/invite"
 import { REMOTE_INVITE_PATH, REMOTE_ROOT, REMOTE_VIEWS, canonicalRemotePath, remoteRouteRewrite } from "./routes"
 import { Tooltips } from "./ui/tooltip"
+import { UpdateNotice } from "./pwa/update-notice"
 
 const remoteUnknownPath = "/remote/$"
 const ChangelogPage = lazyRouteComponent(() => import("./ui/changelog"), "ChangelogPage")
@@ -141,7 +142,7 @@ function RootShell(): JSX.Element {
     preference.removeEventListener("change", updateMotion)
     delete document.documentElement.dataset.motion
   })
-  return <><Outlet /><Tooltips /></>
+  return <><Outlet /><UpdateNotice /><Tooltips /></>
 }
 
 export function App(props: { readonly createRemoteStore?: () => RemoteStore }): JSX.Element {

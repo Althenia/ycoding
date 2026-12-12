@@ -471,6 +471,8 @@ impl Workspaces {
             QUIET,
             false,
         );
+        canvas.band(1, 1, width - 3, crate::chrome::BAND);
+        canvas.text(1, 1, right, "▌", INFO, false);
         let caret = if self.search.is_empty() {
             canvas.text(3, 1, right, "Search workspaces", QUIET, false);
             3
@@ -491,6 +493,7 @@ impl Workspaces {
         track.draw(&mut canvas, clip - 1, 3, (BORDER, BACKGROUND));
         let clip = clip - usize::from(track.visible());
         let mut row = 3;
+        canvas.sheet((2, row, clip.saturating_sub(2), bottom - row), ("", TEXT));
         let line = |canvas: &mut Canvas,
                     row: &mut usize,
                     x: usize,
@@ -539,6 +542,9 @@ impl Workspaces {
                             line(&mut canvas, &mut row, 3, &[]);
                         }
                         first = false;
+                        if row < bottom {
+                            canvas.band(2, row, clip - 2, crate::chrome::BAND);
+                        }
                         let title = entry.title();
                         let worktree = format!(" {}", abbreviate(&entry.worktree, home));
                         line(
@@ -722,7 +728,7 @@ impl Workspaces {
         now: u64,
         home: Option<&str>,
     ) {
-        canvas.text(x, 3, width, "┃", BORDER, false);
+        canvas.sheet((x + 1, 3, width - x - 3, bottom - 3), ("", TEXT));
         let left = x + 3;
         let right = width - 3;
         let mut row = 3;
@@ -730,6 +736,13 @@ impl Workspaces {
             canvas.text(left, row, right, "Select a workspace", QUIET, false);
             return;
         };
+        let (status, ink) = if entry.available {
+            ("Available", crate::projects::SUCCESS)
+        } else {
+            ("Unavailable", ERROR)
+        };
+        canvas.text(left, row, right, status, ink, true);
+        row += 2;
         let value_x = left + 17;
         for (label, value) in [
             ("Directory", abbreviate(&entry.directory, home)),
@@ -754,7 +767,9 @@ impl Workspaces {
                 row += 1;
             }
         }
+        row += 1;
         if row < bottom {
+            canvas.band(x + 1, row - 1, width - x - 3, BACKGROUND);
             canvas.text(left, row, right, "Recent sessions", INFO, true);
         }
         row += 2;
@@ -1141,6 +1156,24 @@ mod tests {
             }
         }
         state
+    }
+
+    #[test]
+    fn workspace_overview_pairs_search_with_availability_and_recent_sessions() {
+        let frame = run(140, Some(Ok(inventory())), &[]).render((140, 40), NOW, "", None);
+        let text = frame
+            .lines
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Search workspaces")
+                && text.contains("Available")
+                && text.contains("Recent sessions"),
+            "{text}"
+        );
+        assert!(text.contains("▌") && !text.contains('┃'));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use maitake_sync::WaitQueue;
 use std::collections::HashSet;
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     fmt,
     future::Future,
     io,
@@ -239,11 +239,16 @@ impl From<compio::runtime::JoinError> for TaskError {
     }
 }
 
+enum Cancellation {
+    Core(oneshot::Sender<()>),
+    Queued(Weak<BlockingPool>, u64),
+}
+
 enum HandleKind<T> {
     Local(compio::runtime::JoinHandle<T>),
     Remote {
         result: oneshot::Receiver<Result<T, TaskError>>,
-        cancel: Option<oneshot::Sender<()>>,
+        cancel: Option<Cancellation>,
         cancelled: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
     },
@@ -289,11 +294,24 @@ impl<T> TaskHandle<T> {
                 self.kind = HandleKind::Empty;
             }
             HandleKind::Remote {
-                cancel, cancelled, ..
+                cancel,
+                cancelled,
+                finished,
+                ..
             } => {
                 cancelled.store(true, Ordering::Release);
-                if let Some(cancel) = cancel.take() {
-                    let _ = cancel.send(());
+                match cancel.take() {
+                    Some(Cancellation::Core(cancel)) => {
+                        let _ = cancel.send(());
+                    }
+                    Some(Cancellation::Queued(pool, id)) => {
+                        if let Some(pool) = pool.upgrade()
+                            && pool.remove(id)
+                        {
+                            finished.store(true, Ordering::Release);
+                        }
+                    }
+                    None => {}
                 }
             }
             HandleKind::Failed(_) | HandleKind::Empty => {}
@@ -387,11 +405,17 @@ impl CoreState {
             .store(elapsed_ms(self.epoch), Ordering::Release);
     }
 
-    fn lag(&self, now: u64) -> Duration {
+    fn active_heartbeat_age(&self, now: u64) -> Option<Duration> {
         if self.in_flight.load(Ordering::Acquire) == 0 {
-            return Duration::ZERO;
+            return None;
         }
-        Duration::from_millis(now.saturating_sub(self.beat_ms.load(Ordering::Acquire)))
+        Some(Duration::from_millis(
+            now.saturating_sub(self.beat_ms.load(Ordering::Acquire)),
+        ))
+    }
+
+    fn lag(&self, now: u64) -> Duration {
+        self.active_heartbeat_age(now).unwrap_or_default()
     }
 
     async fn heartbeat(&self) {
@@ -690,6 +714,14 @@ impl CorePool {
             .collect()
     }
 
+    pub fn active_heartbeat_age(&self) -> Option<Duration> {
+        let now = elapsed_ms(self.epoch);
+        self.core_states
+            .iter()
+            .filter_map(|state| state.active_heartbeat_age(now))
+            .max()
+    }
+
     pub fn current_core_id() -> Option<usize> {
         CURRENT_CORE.with_borrow(|core| core.as_ref().and_then(|core| core.write_core))
     }
@@ -819,7 +851,7 @@ impl CorePool {
         let handle = TaskHandle {
             kind: HandleKind::Remote {
                 result: result_rx,
-                cancel: Some(cancel_tx),
+                cancel: Some(Cancellation::Core(cancel_tx)),
                 cancelled,
                 finished,
             },
@@ -1244,6 +1276,10 @@ impl ReadPool {
         self.0.stalled_cores(bound)
     }
 
+    pub fn active_heartbeat_age(&self) -> Option<Duration> {
+        self.0.active_heartbeat_age()
+    }
+
     pub async fn run_responsive<F>(
         &self,
         bound: Duration,
@@ -1408,7 +1444,8 @@ where
 type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
 
 struct BlockingQueue {
-    jobs: VecDeque<(Instant, BlockingJob)>,
+    jobs: BTreeMap<u64, (Instant, BlockingJob)>,
+    next: u64,
     threads: usize,
     idle: usize,
 }
@@ -1462,7 +1499,8 @@ impl BlockingPool {
     fn with_epoch(limit: usize, capacity: usize, epoch: Instant) -> Self {
         Self {
             queue: Mutex::new(BlockingQueue {
-                jobs: VecDeque::new(),
+                jobs: BTreeMap::new(),
+                next: 0,
                 threads: 0,
                 idle: 0,
             }),
@@ -1484,8 +1522,8 @@ impl BlockingPool {
     fn publish_oldest(&self, queue: &BlockingQueue) {
         let oldest = queue
             .jobs
-            .front()
-            .map_or(0, |(queued, _)| self.mark(*queued));
+            .first_key_value()
+            .map_or(0, |(_, (queued, _))| self.mark(*queued));
         self.oldest_queued_ms.store(oldest, Ordering::Release);
     }
 
@@ -1500,7 +1538,23 @@ impl BlockingPool {
             .any(|since| since != 0 && now.saturating_sub(since.max(progress)) >= bound)
     }
 
+    fn remove(&self, id: u64) -> bool {
+        let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+        let removed = queue.jobs.remove(&id);
+        if removed.is_some() {
+            self.publish_oldest(&queue);
+            self.rejecting_since_ms.store(0, Ordering::Release);
+        }
+        drop(queue);
+        removed.is_some()
+    }
+
+    #[cfg(test)]
     fn submit(self: &Arc<Self>, job: BlockingJob) -> Result<(), DispatchError> {
+        self.enqueue(job).map(drop)
+    }
+
+    fn enqueue(self: &Arc<Self>, job: BlockingJob) -> Result<u64, DispatchError> {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
         if queue.jobs.len() >= self.capacity {
@@ -1510,11 +1564,13 @@ impl BlockingPool {
             }
             return Err(DispatchError::Full);
         }
-        queue.jobs.push_back((now, job));
+        let id = queue.next;
+        queue.next = id.checked_add(1).ok_or(DispatchError::Closed)?;
+        queue.jobs.insert(id, (now, job));
         self.publish_oldest(&queue);
         if queue.idle >= queue.jobs.len() || queue.threads >= self.limit {
             self.ready.notify_one();
-            return Ok(());
+            return Ok(id);
         }
         queue.threads += 1;
         drop(queue);
@@ -1527,15 +1583,17 @@ impl BlockingPool {
             None => "ycoding-blocking".into(),
         };
         match thread::Builder::new().name(name).spawn(move || pool.work()) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(id),
             Err(_) => {
                 let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
                 queue.threads -= 1;
                 if queue.threads > 0 {
-                    return Ok(());
+                    return Ok(id);
                 }
-                queue.jobs.clear();
+                let abandoned = std::mem::take(&mut queue.jobs);
                 self.publish_oldest(&queue);
+                drop(queue);
+                drop(abandoned);
                 Err(DispatchError::Closed)
             }
         }
@@ -1544,7 +1602,7 @@ impl BlockingPool {
     fn work(&self) {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         loop {
-            if let Some((queued, job)) = queue.jobs.pop_front() {
+            if let Some((_, (queued, job))) = queue.jobs.pop_first() {
                 self.progress_ms
                     .fetch_max(self.mark(Instant::now()), Ordering::Release);
                 self.publish_oldest(&queue);
@@ -1622,11 +1680,11 @@ where
             let _ = result_tx.send(outcome);
         }
     });
-    pool.submit(job)?;
+    let id = pool.enqueue(job)?;
     Ok(TaskHandle {
         kind: HandleKind::Remote {
             result: result_rx,
-            cancel: None,
+            cancel: Some(Cancellation::Queued(Arc::downgrade(pool), id)),
             cancelled,
             finished,
         },
@@ -2545,18 +2603,47 @@ mod tests {
         let bound = Duration::from_secs(1);
         std::thread::sleep(Duration::from_millis(1200));
         assert!(pool.stalled_cores(bound).is_empty());
+        assert_eq!(pool.active_heartbeat_age(), None);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let wedge = pool.spawn_on_core(1, async move {
             let _ = release_rx.recv();
         });
         std::thread::sleep(Duration::from_millis(1700));
         assert_eq!(pool.stalled_cores(bound), vec![1]);
+        assert!(pool.active_heartbeat_age().is_some_and(|age| age > bound));
         release_tx.send(()).unwrap();
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(wedge).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(pool.stalled_cores(bound).is_empty());
+        assert_eq!(pool.active_heartbeat_age(), None);
         pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn cancelled_backlog_releases_capacity_and_captures_before_worker_returns() {
+        let pool = BlockingPool::new(1, 1);
+        let (release, held) = std::sync::mpsc::channel();
+        let (entered, running) = oneshot::channel();
+        let first = submit_blocking(&pool, move || {
+            let _ = entered.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        })
+        .unwrap();
+        running.await.unwrap();
+        for _ in 0..64 {
+            let capture = Arc::new(vec![0u8; 4096]);
+            let weak = Arc::downgrade(&capture);
+            drop(submit_blocking(&pool, move || capture).unwrap());
+            assert!(
+                weak.upgrade().is_none(),
+                "cancelled request retained its payload"
+            );
+        }
+        let sibling = submit_blocking(&pool, || 42).unwrap();
+        release.send(()).unwrap();
+        first.await.unwrap();
+        assert_eq!(sibling.await, Ok(42));
     }
 
     #[test]

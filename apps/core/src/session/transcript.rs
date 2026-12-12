@@ -1,0 +1,880 @@
+use super::{history_pruning, instruction_state, key, projector::record_error};
+use std::{
+    collections::BTreeMap,
+    ops::{Bound, RangeBounds},
+    sync::{Arc, Mutex},
+};
+use ycoding_schema::{
+    DomainDecode, DomainEncode, LosslessString, model, session,
+    session_cache_diagnostics::GenerationSpeedHistory, session_message, stringify_json,
+};
+use ycoding_store::{
+    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
+    analytics::operations::{self, Metric, Outcome},
+    resources::RequestTable,
+    session::{
+        ContextStateTable, Event, JobTable, MessageTable, SessionTable, TranscriptBodyTable,
+        TranscriptCheckpoint, TranscriptCheckpointTable, TranscriptEpoch, TranscriptEpochTable,
+        TranscriptRebuildTable, TranscriptRetirement, TranscriptRetirementTable, TranscriptRow,
+        TranscriptRowTable,
+        transcript::{self as stored, CHECKPOINT, MESSAGE, NOTICE},
+        transcript_row_key,
+    },
+    tuple_key,
+};
+
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_WINDOWS: usize = 128;
+const RESTORE_MESSAGES: usize = 32;
+
+#[derive(Default)]
+pub(super) struct Cache {
+    windows: Mutex<Windows>,
+    speed: Mutex<BTreeMap<Vec<u8>, GenerationSpeedHistory>>,
+}
+
+type WindowKey = (Vec<u8>, usize, Option<i64>);
+
+#[derive(Default)]
+struct Windows {
+    entries: BTreeMap<WindowKey, CachedWindow>,
+    clock: u64,
+    bytes: usize,
+    observed: u64,
+}
+
+struct CachedWindow {
+    page: Arc<Window>,
+    stale: bool,
+    used: u64,
+    bytes: usize,
+}
+
+pub(super) struct WindowRead {
+    pub(super) page: Arc<Window>,
+    key: WindowKey,
+    previous: Option<Arc<Window>>,
+    fresh: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct Window {
+    pub(super) rows: Vec<TranscriptRow>,
+    pub(super) has_older: bool,
+    pub(super) cursors: Vec<String>,
+    pub(super) revisions: Vec<String>,
+    messages: Option<Vec<Arc<session_message::Info>>>,
+}
+
+impl Window {
+    fn load(
+        snapshot: &Snapshot,
+        id: &session::Id,
+        limit: usize,
+        before: Option<i64>,
+    ) -> Result<Self, Error> {
+        let floor = Floor::read(snapshot, id)?;
+        let mut rows = floor.rows(
+            snapshot,
+            Bound::Unbounded,
+            before.map_or(Bound::Unbounded, Bound::Excluded),
+            IndexOrder::Descending,
+            limit + 1,
+        )?;
+        let has_older = rows.len() > limit;
+        rows.truncate(limit);
+        rows.reverse();
+        let owner = super::history::owner(id);
+        let cursors = rows
+            .iter()
+            .map(|row| super::history::encode_owner_cursor(&owner, row.seq))
+            .collect();
+        let revisions = rows
+            .iter()
+            .map(|row| {
+                row.revision
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(Error::Incompatible("invalid prepared transcript revision"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            rows,
+            has_older,
+            cursors,
+            revisions,
+            messages: None,
+        })
+    }
+
+    fn prepare(&mut self, snapshot: &Snapshot, previous: Option<&Self>) -> Result<(), Error> {
+        self.messages = Some(
+            self.rows
+                .iter()
+                .map(|row| {
+                    if let Some(previous) = previous
+                        && let Some(messages) = &previous.messages
+                        && let Ok(index) =
+                            previous.rows.binary_search_by_key(&row.seq, |row| row.seq)
+                    {
+                        let old = &previous.rows[index];
+                        if (old.kind, &old.id, &old.revision) == (row.kind, &row.id, &row.revision)
+                        {
+                            return Ok(Arc::clone(&messages[index]));
+                        }
+                    }
+                    decode(snapshot, row).map(Arc::new)
+                })
+                .collect::<Result<_, _>>()?,
+        );
+        Ok(())
+    }
+
+    pub(super) fn messages(&self) -> Vec<session_message::Info> {
+        self.messages
+            .as_ref()
+            .expect("prepared window")
+            .iter()
+            .map(|message| (**message).clone())
+            .collect()
+    }
+
+    fn bytes(&self) -> usize {
+        512usize.saturating_add(
+            self.rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let descriptor = 1024usize
+                        .saturating_add(row.id.len().saturating_mul(4))
+                        .saturating_add(row.measured.as_ref().map_or(0, |model| {
+                            stringify_json(model.value()).len().saturating_mul(4)
+                        }));
+                    let Some(messages) = &self.messages else {
+                        return descriptor;
+                    };
+                    let factor = match messages[index].as_ref() {
+                        session_message::Info::Synthetic(row) if row.metadata.is_none() => 2,
+                        session_message::Info::System(row) if row.metadata.is_none() => 2,
+                        _ => 6,
+                    };
+                    descriptor.saturating_add((row.bytes as usize).saturating_mul(factor))
+                })
+                .fold(0usize, usize::saturating_add),
+        )
+    }
+}
+
+impl Cache {
+    pub(super) fn speed(
+        &self,
+        snapshot: &Snapshot,
+        id: &session::Id,
+        model: &model::Ref,
+        boundary_assistant: Option<&LosslessString>,
+    ) -> Result<Option<GenerationSpeedHistory>, Error> {
+        let selected = LosslessString::from(stringify_json(&model.encode()));
+        let version = snapshot
+            .table_version::<RequestTable>()
+            .ok_or(Error::UnregisteredTable(RequestTable::NAME))?;
+        let key = tuple_key(&[
+            KeyPart::String(id.as_lossless()),
+            KeyPart::String(&selected),
+            boundary_assistant.map_or(KeyPart::Null, KeyPart::String),
+            KeyPart::U64(version),
+        ]);
+        if let Some(speed) = self
+            .speed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(Some(speed));
+        }
+        let before = boundary_assistant
+            .map(|assistant| super::provider_request::newest_step_of(snapshot, id, assistant))
+            .transpose()?
+            .map(|request| request.map_or(1, |request| request.request + 1));
+        let mut rows = super::provider_request::recent_steps_in(snapshot, id, Some(model), before)?;
+        rows.push((model.clone(), None));
+        let speed = super::diagnostics::generation_speed(&rows);
+        if let Some(speed) = &speed {
+            let mut cache = self.speed.lock().unwrap_or_else(|error| error.into_inner());
+            if cache.len() >= 128 {
+                cache.pop_first();
+            }
+            cache.insert(key, speed.clone());
+        }
+        Ok(speed)
+    }
+
+    pub(super) fn observe(&self, position: u64, tables: &[&str], keys: &[(&str, Vec<u8>)]) {
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        windows.observed = windows.observed.max(position);
+        if windows.entries.is_empty() {
+            return;
+        }
+        let before = windows.bytes;
+        if tables.contains(&TranscriptRebuildTable::NAME) {
+            windows.entries.clear();
+            windows.bytes = 0;
+        }
+        if tables.contains(&JobTable::NAME) {
+            for entry in windows.entries.values_mut() {
+                entry.stale = true;
+            }
+        }
+        for (table, key) in keys {
+            let (owner, retire) = match *table {
+                TranscriptRowTable::NAME => (
+                    key.split_last_chunk::<{ 2 * (1 + size_of::<i64>()) }>()
+                        .expect("transcript key includes kind and sequence")
+                        .0,
+                    false,
+                ),
+                TranscriptCheckpointTable::NAME
+                | TranscriptEpochTable::NAME
+                | ContextStateTable::NAME => (key.as_slice(), true),
+                _ => continue,
+            };
+            let lower = (owner.to_vec(), 0, None);
+            if retire {
+                let obsolete = windows
+                    .entries
+                    .range(lower..)
+                    .take_while(|((session, _, _), _)| session == owner)
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                for id in obsolete {
+                    let entry = windows.entries.remove(&id).expect("resident window");
+                    windows.bytes -= entry.bytes;
+                }
+            } else {
+                for (_, entry) in windows
+                    .entries
+                    .range_mut(lower..)
+                    .take_while(|((session, _, _), _)| session == owner)
+                {
+                    entry.stale = true;
+                }
+            }
+        }
+        if before != windows.bytes {
+            operations::record(
+                Metric::TranscriptResidentBytes,
+                windows.bytes as u64,
+                Outcome::Ok,
+            );
+        }
+    }
+
+    pub(super) fn window(
+        &self,
+        snapshot: &Snapshot,
+        id: &session::Id,
+        limit: usize,
+        before: Option<i64>,
+    ) -> Result<WindowRead, Error> {
+        let key = (key(id.as_lossless()), limit, before);
+        let (previous, fresh) = {
+            let mut windows = self
+                .windows
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let observed = windows.observed;
+            windows.clock += 1;
+            let used = windows.clock;
+            windows
+                .entries
+                .get_mut(&key)
+                .map_or((None, false), |entry| {
+                    entry.used = used;
+                    (
+                        Some(Arc::clone(&entry.page)),
+                        // The durable snapshot sees an entire write batch before all its observers run.
+                        !entry.stale && Some(observed) == snapshot.projection_position(),
+                    )
+                })
+        };
+        operations::record(Metric::TranscriptCacheHit, u64::from(fresh), Outcome::Ok);
+        if fresh {
+            return Ok(WindowRead {
+                page: previous.expect("resident window"),
+                key,
+                previous: None,
+                fresh,
+            });
+        }
+        Ok(WindowRead {
+            page: Arc::new(Window::load(snapshot, id, limit, before)?),
+            key,
+            previous,
+            fresh,
+        })
+    }
+
+    pub(super) fn finish(
+        &self,
+        snapshot: &Snapshot,
+        read: WindowRead,
+        bodies: bool,
+    ) -> Result<Arc<Window>, Error> {
+        let WindowRead {
+            mut page,
+            key,
+            previous,
+            fresh,
+        } = read;
+        if bodies && page.messages.is_none() {
+            Arc::make_mut(&mut page).prepare(snapshot, previous.as_deref())?;
+        } else if fresh {
+            return Ok(page);
+        }
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if Some(windows.observed) != snapshot.projection_position()
+            || windows.entries.get(&key).is_some_and(|entry| {
+                !entry.stale && entry.page.messages.is_some() && page.messages.is_none()
+            })
+        {
+            return Ok(page);
+        }
+        let bytes = page.bytes();
+        if bytes > CACHE_BYTES {
+            return Ok(page);
+        }
+        if let Some(entry) = windows.entries.remove(&key) {
+            windows.bytes -= entry.bytes;
+        }
+        while windows.bytes > CACHE_BYTES - bytes || windows.entries.len() == CACHE_WINDOWS {
+            let id = windows
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .expect("nonempty window cache")
+                .0
+                .clone();
+            let entry = windows.entries.remove(&id).expect("resident window");
+            windows.bytes -= entry.bytes;
+        }
+        windows.clock += 1;
+        let used = windows.clock;
+        windows.bytes += bytes;
+        windows.entries.insert(
+            key,
+            CachedWindow {
+                page: Arc::clone(&page),
+                stale: false,
+                used,
+                bytes,
+            },
+        );
+        operations::record(
+            Metric::TranscriptResidentBytes,
+            windows.bytes as u64,
+            Outcome::Ok,
+        );
+        Ok(page)
+    }
+}
+
+fn decode(snapshot: &Snapshot, row: &TranscriptRow) -> Result<session_message::Info, Error> {
+    let result = (|| {
+        let body = snapshot
+            .get::<TranscriptBodyTable>(&TranscriptRowTable::primary_key(row))?
+            .and_then(|row| row.data)
+            .ok_or(Error::Incompatible("prepared transcript body unavailable"))?;
+        let message = session_message::Info::decode(&body).map_err(record_error)?;
+        if message.id().as_lossless() != &row.id {
+            return Err(Error::Incompatible(
+                "prepared transcript body identity mismatch",
+            ));
+        }
+        Ok(message)
+    })();
+    operations::record(
+        Metric::TranscriptRowsDecoded,
+        1,
+        if result.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        },
+    );
+    result
+}
+
+pub(super) struct Floor {
+    owner: LosslessString,
+    checkpoint: Option<TranscriptCheckpoint>,
+    legacy: Option<i64>,
+    epoch: Option<i64>,
+}
+
+impl Floor {
+    pub(super) fn read(snapshot: &Snapshot, id: &session::Id) -> Result<Self, Error> {
+        if snapshot.get::<TranscriptRebuildTable>(&[])?.is_some() {
+            return Err(Error::Domain {
+                kind: "transcript_preparing",
+                message: "The active transcript is being prepared after a store upgrade",
+            });
+        }
+        let owner = id.as_lossless();
+        let primary = key(owner);
+        let checkpoint = snapshot.get::<TranscriptCheckpointTable>(&primary)?;
+        let checkpoint = match checkpoint {
+            Some(checkpoint) if valid_checkpoint(snapshot, &primary, &checkpoint)? => {
+                Some(checkpoint)
+            }
+            Some(_) => {
+                return Err(Error::Incompatible(
+                    "prepared transcript checkpoint no longer matches its authority",
+                ));
+            }
+            None => None,
+        };
+        let legacy = if checkpoint.is_none() {
+            snapshot
+                .index_range::<TranscriptRowTable>(
+                    "session_transcript_legacy_floor_idx",
+                    IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        prefix: Some(&primary),
+                        order: IndexOrder::Descending,
+                        after: None,
+                        limit: 1,
+                    },
+                )?
+                .first()
+                .map(|entry| entry.record.seq)
+        } else {
+            None
+        };
+        let epoch = snapshot
+            .get::<TranscriptEpochTable>(&primary)?
+            .map(|row| row.start);
+        Ok(Self {
+            owner: owner.clone(),
+            checkpoint,
+            legacy,
+            epoch,
+        })
+    }
+
+    pub(super) fn rows(
+        &self,
+        snapshot: &Snapshot,
+        lower: Bound<i64>,
+        upper: Bound<i64>,
+        order: IndexOrder,
+        limit: usize,
+    ) -> Result<Vec<TranscriptRow>, Error> {
+        let floor = self.checkpoint.as_ref().map_or_else(
+            || self.legacy.map_or(Bound::Unbounded, Bound::Included),
+            |checkpoint| Bound::Excluded(checkpoint.seq),
+        );
+        let message_lower = max_lower(lower, floor);
+        let messages = self.scan(snapshot, MESSAGE, message_lower, upper, order, limit)?;
+        let notices = match self.epoch {
+            Some(epoch) => self.scan(
+                snapshot,
+                NOTICE,
+                max_lower(message_lower, Bound::Excluded(epoch)),
+                upper,
+                order,
+                limit,
+            )?,
+            None => Vec::new(),
+        };
+        let checkpoint = self
+            .checkpoint
+            .as_ref()
+            .filter(|checkpoint| contains(lower, upper, checkpoint.seq));
+        let mut rows = Vec::with_capacity(limit);
+        if order == IndexOrder::Ascending
+            && let Some(checkpoint) = checkpoint
+        {
+            rows.push(self.checkpoint_row(snapshot, checkpoint)?);
+        }
+        let mut messages = messages.into_iter().peekable();
+        let mut notices = notices.into_iter().peekable();
+        while rows.len() < limit {
+            let next = match (messages.peek(), notices.peek()) {
+                (Some(message), Some(notice)) if message.seq == notice.seq => {
+                    notices.next();
+                    messages.next()
+                }
+                (Some(message), Some(notice))
+                    if match order {
+                        IndexOrder::Ascending => message.seq < notice.seq,
+                        IndexOrder::Descending => message.seq > notice.seq,
+                    } =>
+                {
+                    messages.next()
+                }
+                (_, Some(_)) => notices.next(),
+                _ => messages.next(),
+            };
+            let Some(next) = next else {
+                break;
+            };
+            rows.push(next);
+        }
+        if order == IndexOrder::Descending
+            && rows.len() < limit
+            && let Some(checkpoint) = checkpoint
+        {
+            rows.push(self.checkpoint_row(snapshot, checkpoint)?);
+        }
+        Ok(rows)
+    }
+
+    fn checkpoint_row(
+        &self,
+        snapshot: &Snapshot,
+        checkpoint: &TranscriptCheckpoint,
+    ) -> Result<TranscriptRow, Error> {
+        let row = snapshot
+            .get::<TranscriptRowTable>(&transcript_row_key(
+                &self.owner,
+                CHECKPOINT,
+                checkpoint.seq,
+            ))?
+            .ok_or(Error::Incompatible(
+                "prepared transcript checkpoint row unavailable",
+            ))?;
+        if row.revision != checkpoint.revision || row.id != checkpoint.id {
+            return Err(Error::Incompatible(
+                "prepared transcript checkpoint row mismatch",
+            ));
+        }
+        Ok(row)
+    }
+
+    fn scan(
+        &self,
+        snapshot: &Snapshot,
+        kind: i64,
+        lower: Bound<i64>,
+        upper: Bound<i64>,
+        order: IndexOrder,
+        limit: usize,
+    ) -> Result<Vec<TranscriptRow>, Error> {
+        let lower = match lower {
+            Bound::Excluded(seq) => seq.checked_add(1),
+            Bound::Included(seq) => Some(seq),
+            Bound::Unbounded => Some(i64::MIN),
+        };
+        let upper = match upper {
+            Bound::Excluded(seq) => seq.checked_sub(1),
+            Bound::Included(seq) => Some(seq),
+            Bound::Unbounded => Some(i64::MAX),
+        };
+        let (Some(lower), Some(upper)) = (lower, upper) else {
+            return Ok(Vec::new());
+        };
+        if lower > upper {
+            return Ok(Vec::new());
+        }
+        snapshot.scan_ordered::<TranscriptRowTable>(
+            Bound::Included(&transcript_row_key(&self.owner, kind, lower)),
+            Bound::Included(&transcript_row_key(&self.owner, kind, upper)),
+            order,
+            limit,
+        )
+    }
+}
+
+fn max_lower(left: Bound<i64>, right: Bound<i64>) -> Bound<i64> {
+    let order = |bound| match bound {
+        Bound::Unbounded => (i64::MIN, false),
+        Bound::Included(seq) => (seq, false),
+        Bound::Excluded(seq) => (seq, true),
+    };
+    if order(left) >= order(right) {
+        left
+    } else {
+        right
+    }
+}
+
+fn contains(lower: Bound<i64>, upper: Bound<i64>, seq: i64) -> bool {
+    (lower, upper).contains(&seq)
+}
+
+fn valid_checkpoint(
+    snapshot: &Snapshot,
+    key: &[u8],
+    checkpoint: &TranscriptCheckpoint,
+) -> Result<bool, Error> {
+    let state = snapshot.get::<ContextStateTable>(key)?;
+    let job = snapshot.get::<JobTable>(&super::key(&checkpoint.job_id))?;
+    if !state.is_some_and(|row| {
+        row.status.as_str() == Some("active")
+            && row.revision == checkpoint.context_revision
+            && row.manifest_digest.as_ref() == Some(&checkpoint.manifest_digest)
+            && row.time_activated == Some(checkpoint.activated)
+    }) || !job.is_some_and(|row| {
+        row.status.as_str() == Some("ended")
+            && row.time_ended.is_some()
+            && row.session_id == checkpoint.session_id
+            && row.manifest_digest.as_ref() == Some(&checkpoint.manifest_digest)
+    }) {
+        return Ok(false);
+    }
+    Ok(snapshot
+        .get::<TranscriptRowTable>(&transcript_row_key(
+            &checkpoint.session_id,
+            MESSAGE,
+            checkpoint.seq,
+        ))?
+        .is_none_or(|row| {
+            row.id == checkpoint.boundary_id && Some(row.revision) == checkpoint.boundary_revision
+        }))
+}
+
+pub(super) fn visit(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    mut visit: impl FnMut(&session_message::Info) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let floor = Floor::read(snapshot, id)?;
+    let mut lower = Bound::Unbounded;
+    loop {
+        let rows = floor.rows(
+            snapshot,
+            lower,
+            Bound::Unbounded,
+            IndexOrder::Ascending,
+            128,
+        )?;
+        for row in &rows {
+            visit(&decode(snapshot, row)?)?;
+        }
+        if rows.len() < 128 {
+            return Ok(());
+        }
+        lower = Bound::Excluded(rows.last().expect("full page").seq);
+    }
+}
+
+pub(super) fn checkpoint(tx: &mut Write<'_>, id: &session::Id) -> Result<(), Error> {
+    let owner = id.as_lossless();
+    let primary = key(owner);
+    let previous = tx.get::<TranscriptCheckpointTable>(&primary)?;
+    let qualified = history_pruning::checkpoint_in(tx, id)?;
+    if let Some(previous) = &previous {
+        match &qualified {
+            None => stored::restore_checkpoint(tx, previous)?,
+            Some(next) if next.through < previous.seq => stored::restore_checkpoint(tx, previous)?,
+            Some(next) if next.through > previous.seq => {
+                stored::delete_display(tx, owner, CHECKPOINT, previous.seq)?
+            }
+            _ => {}
+        }
+    }
+    let Some(qualified) = qualified else {
+        return Ok(());
+    };
+    let boundary =
+        tx.get::<TranscriptRowTable>(&transcript_row_key(owner, MESSAGE, qualified.through))?;
+    let boundary_revision = boundary.map(|row| row.revision).or_else(|| {
+        previous.and_then(|row| {
+            (row.boundary_id == qualified.boundary_id)
+                .then_some(row.boundary_revision)
+                .flatten()
+        })
+    });
+    let boundary_source = tx
+        .get::<MessageTable>(&key(&qualified.boundary_id))?
+        .as_ref()
+        .map(stored::source_revision);
+    let entry = history_pruning::checkpoint_message(&qualified)?;
+    let row = stored::put_display(tx, owner, CHECKPOINT, qualified.through, &entry.message)?;
+    TranscriptCheckpointTable::put(
+        tx,
+        &TranscriptCheckpoint {
+            session_id: owner.clone(),
+            seq: qualified.through,
+            manifest_digest: qualified.manifest_digest,
+            context_revision: qualified.state.revision,
+            activated: qualified.activated,
+            job_id: qualified.job,
+            boundary_id: qualified.boundary_id,
+            boundary_revision,
+            boundary_source,
+            id: row.id,
+            revision: row.revision,
+        },
+    )?;
+    TranscriptRetirementTable::put(
+        tx,
+        &TranscriptRetirement {
+            session_id: owner.clone(),
+            through: qualified.through,
+        },
+    )
+}
+
+pub(super) fn notice(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
+    if let Some(entry) = instruction_state::notice(event)? {
+        stored::put_display(tx, &event.aggregate_id, NOTICE, entry.seq, &entry.message)?;
+    }
+    Ok(())
+}
+
+pub(super) fn epoch(tx: &mut Write<'_>, session: &LosslessString, seq: i64) -> Result<(), Error> {
+    TranscriptEpochTable::put(
+        tx,
+        &TranscriptEpoch {
+            session_id: session.clone(),
+            start: seq,
+        },
+    )
+}
+
+pub(super) fn fork(
+    tx: &mut Write<'_>,
+    parent: &session::Id,
+    through: i64,
+    child: &session::Id,
+    start: i64,
+) -> Result<(), Error> {
+    epoch(tx, child.as_lossless(), start)?;
+    if start >= through {
+        return Ok(());
+    }
+    let upper = transcript_row_key(parent.as_lossless(), NOTICE, through);
+    let mut lower = Bound::Included(transcript_row_key(parent.as_lossless(), NOTICE, start));
+    loop {
+        let rows = tx.scan::<TranscriptRowTable>(
+            lower.as_ref().map(Vec::as_slice),
+            Bound::Included(&upper),
+            128,
+        )?;
+        let Some(last) = rows.last() else {
+            return Ok(());
+        };
+        lower = Bound::Excluded(TranscriptRowTable::primary_key(last));
+        for mut row in rows {
+            let mut body = tx
+                .get::<TranscriptBodyTable>(&TranscriptRowTable::primary_key(&row))?
+                .ok_or(Error::Incompatible("prepared transcript body unavailable"))?;
+            row.session_id = child.as_lossless().clone();
+            body.session_id = child.as_lossless().clone();
+            stored::put(tx, &row, &body)?;
+        }
+    }
+}
+
+pub(super) async fn maintain(client: Client) -> Result<bool, Error> {
+    if !client
+        .catalog()
+        .tables()
+        .iter()
+        .any(|table| table.name == TranscriptRebuildTable::NAME)
+    {
+        return Ok(false);
+    }
+    let (changed, retired) = client
+        .submit_background(move |tx| {
+            if tx.get::<TranscriptRebuildTable>(&[])?.is_some() {
+                rebuild(tx)?;
+                return Ok((true, None));
+            }
+            let Some(target) = tx
+                .scan::<TranscriptRetirementTable>(Bound::Unbounded, Bound::Unbounded, 1)?
+                .pop()
+            else {
+                return Ok((false, None));
+            };
+            let owner = &target.session_id;
+            let mut remaining = RESTORE_MESSAGES;
+            let mut retired_rows = 0_u64;
+            let mut display_bytes = Some(0_u64);
+            for kind in [MESSAGE, NOTICE] {
+                let floor = transcript_row_key(owner, kind, i64::MIN);
+                let through = transcript_row_key(owner, kind, target.through);
+                let rows = tx.scan::<TranscriptRowTable>(
+                    Bound::Included(&floor),
+                    Bound::Included(&through),
+                    remaining,
+                )?;
+                remaining -= rows.len();
+                for row in rows {
+                    stored::delete_display(tx, owner, kind, row.seq)?;
+                    retired_rows += 1;
+                    display_bytes = display_bytes.and_then(|sum| {
+                        u64::try_from(row.bytes)
+                            .ok()
+                            .and_then(|bytes| sum.checked_add(bytes))
+                    });
+                }
+                if remaining == 0 {
+                    return Ok((true, Some((retired_rows, display_bytes))));
+                }
+            }
+            tx.delete::<TranscriptRetirementTable>(&key(owner))?;
+            Ok((
+                true,
+                (retired_rows > 0).then_some((retired_rows, display_bytes)),
+            ))
+        })?
+        .await?;
+    if let Some((rows, bytes)) = retired {
+        operations::record(Metric::TranscriptRetiredRows, rows, Outcome::Ok);
+        if let Some(bytes) = bytes {
+            operations::record(Metric::TranscriptRetiredDisplayBytes, bytes, Outcome::Ok);
+        }
+    }
+    Ok(changed)
+}
+
+fn rebuild(tx: &mut Write<'_>) -> Result<(), Error> {
+    let Some(mut rebuild) = tx.get::<TranscriptRebuildTable>(&[])? else {
+        return Ok(());
+    };
+    if rebuild.messages_done == 0 {
+        let after = rebuild.message_after.as_ref().map(key);
+        let rows = tx.scan::<MessageTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            RESTORE_MESSAGES,
+        )?;
+        for row in &rows {
+            stored::prepare_existing_message(tx, row)?;
+        }
+        rebuild.message_after = rows.last().map(|row| row.id.clone());
+        rebuild.messages_done = i64::from(rows.len() < RESTORE_MESSAGES);
+    } else {
+        let after = rebuild.session_after.as_ref().map(key);
+        let mut rows = tx.scan::<SessionTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            1,
+        )?;
+        let Some(row) = rows.pop() else {
+            tx.delete::<TranscriptRebuildTable>(&[])?;
+            return Ok(());
+        };
+        let id = session::Id::new(row.id.clone()).map_err(record_error)?;
+        checkpoint(tx, &id)?;
+        if let Some(state) = instruction_state::current(tx, &id)? {
+            epoch(tx, &row.id, state.epoch_start)?;
+            for event in instruction_state::updates_in(tx, &id, state.epoch_start)? {
+                if let Some(entry) = instruction_state::notice(&event)? {
+                    stored::put_display(tx, &row.id, NOTICE, entry.seq, &entry.message)?;
+                }
+            }
+        }
+        rebuild.session_after = Some(row.id);
+    }
+    TranscriptRebuildTable::put(tx, &rebuild)
+}

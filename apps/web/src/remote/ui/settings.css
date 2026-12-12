@@ -20,9 +20,9 @@
 
 .app--settings .page-head__title {
   font-family: var(--yc-font-serif);
-  font-size: var(--yc-size-2xl);
-  line-height: var(--yc-leading-2xl);
-  font-weight: var(--yc-weight-semibold);
+  font-size: var(--yc-size-3xl);
+  line-height: var(--yc-leading-3xl);
+  font-weight: var(--yc-weight-regular);
   letter-spacing: var(--yc-tracking-tight);
 }
 
@@ -41,25 +41,31 @@
 }
 
 .settings .settings__head {
-  column-gap: var(--yc-space-2);
+  grid-template-columns: minmax(0, 1fr);
   row-gap: var(--yc-space-2);
 }
 
-.settings .settings__head h2 {
-  font-size: var(--yc-size-md);
-  line-height: var(--yc-leading-md);
-  font-weight: var(--yc-weight-semibold);
-  letter-spacing: var(--yc-tracking-tight);
+.settings__body {
+  display: grid;
+  gap: var(--yc-space-4);
+  min-inline-size: 0;
 }
 
-.settings .settings__head > svg {
-  color: var(--settings-icon-ink, var(--yc-info-ink));
-}
+/* Ledger margin: from the 1280px step the section heading and its note hold a sticky margin column
+   beside the section body, so long sections keep their name in view while they scroll. */
+@media (min-width: 1280px) {
+  .settings > .settings__section {
+    grid-template-columns: minmax(0, 15rem) minmax(0, 1fr);
+    column-gap: var(--yc-space-10);
+    align-items: start;
+  }
 
-.settings__section[data-category="Appearance"], .settings__section[data-category="Office"] { --settings-icon-ink: var(--yc-note-ink); }
-.settings__section[data-category="Notifications"], .settings__section[data-category="Diagnostics"] { --settings-icon-ink: var(--yc-warning-ink); }
-.settings__section[data-category="Permissions"] { --settings-icon-ink: var(--yc-accent-ink); }
-.settings__section[data-category="Devices"], .settings__section[data-category="Account"] { --settings-icon-ink: var(--yc-tool-ink); }
+  .settings > .settings__section > .settings__head {
+    position: sticky;
+    top: var(--yc-space-6);
+    align-self: start;
+  }
+}
 
 .settings .settings__hint {
   color: var(--yc-ink-secondary);
@@ -72,30 +78,38 @@
   padding-block: var(--yc-space-2);
 }
 
+.appearance-segments .list__row {
+  flex-wrap: wrap;
+}
+
 .settings .list__label {
   color: var(--yc-ink);
 }
 
 .settings .scheme-select .custom-select__trigger {
   min-block-size: var(--yc-space-8);
-  border-radius: var(--yc-radius-pill);
+  border-radius: var(--yc-radius-control);
 }
 
-.settings__pill {
+.settings .filters .filters__option {
+  border-radius: var(--yc-radius-control);
+}
+
+.settings__action {
   display: inline-flex;
   align-items: center;
   min-block-size: var(--yc-space-8);
-  padding-inline: 14px;
+  padding-inline: var(--yc-space-3);
   border: 1px solid var(--yc-line-field);
-  border-radius: var(--yc-radius-pill);
+  border-radius: var(--yc-radius-control);
   background: transparent;
   color: var(--yc-ink);
   font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
 }
 
-@media (hover: hover) { .settings__pill:hover { background: var(--yc-plane-hover); } }
-.settings__pill:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
-@media (pointer: coarse) { .settings__pill, .settings .scheme-select .custom-select__trigger { min-block-size: var(--yc-hit-min); } }
+@media (hover: hover) { .settings__action:hover { background: var(--yc-plane-hover); } }
+.settings__action:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
+@media (pointer: coarse) { .settings__action, .settings .scheme-select .custom-select__trigger { min-block-size: var(--yc-hit-min); } }
 
 .settings .settings__actions--compact {
   margin-block-start: 0;
@@ -151,9 +165,11 @@
   line-height: 1.25;
 }
 
-.machine-selected__icon {
-  flex: none;
+.settings .machine-selected__label {
   color: var(--yc-ink-secondary);
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+  letter-spacing: var(--yc-tracking-wide);
+  text-transform: uppercase;
 }
 
 .machine-selected__name {

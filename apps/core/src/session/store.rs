@@ -206,16 +206,30 @@ impl Service {
     }
 
     pub async fn get_async(&self, id: &session::Id) -> Result<Option<session::Info>, Error> {
+        Ok(self
+            .get_cached_async(id)
+            .await?
+            .map(|entry| entry.info.clone()))
+    }
+
+    pub async fn get_cached_async(
+        &self,
+        id: &session::Id,
+    ) -> Result<Option<Arc<SessionEntry>>, Error> {
         match self.index.snapshot() {
-            Ok(snapshot) => Ok(snapshot
-                .get(id.as_lossless())
-                .map(|entry| entry.info.clone())),
+            Ok(snapshot) => Ok(snapshot.get(id.as_lossless()).cloned()),
             Err(error) if super::index::is_recovering(&error) => {
-                let store = self.clone();
+                let index = self.index.clone();
                 let id = id.clone();
-                crate::exec::spawn_blocking(move || store.get(&id))
+                crate::exec::spawn_read_blocking(move || index.get_cached(&id))
                     .await
-                    .map_err(|_| Error::Closed)?
+                    .map_err(|error| {
+                        if error.is_overloaded() {
+                            Error::QueueFull
+                        } else {
+                            Error::Closed
+                        }
+                    })?
             }
             Err(error) => Err(error),
         }
@@ -339,5 +353,38 @@ impl Service {
                 Ok(())
             })?
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt as _;
+
+    #[compio::test]
+    async fn async_point_lookup_reuses_the_index_and_rejects_a_closed_store() {
+        let store = crate::test_support::store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        let absent = session::Id::new("ses_missing").unwrap();
+        let indexed = service.get_cached(&id).unwrap().unwrap();
+        let read = service
+            .get_cached_async(&id)
+            .now_or_never()
+            .expect("healthy lookup yielded")
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&indexed, &read));
+        assert!(matches!(
+            service.get_async(&absent).now_or_never(),
+            Some(Ok(None))
+        ));
+        store.shutdown().unwrap();
+        for key in [&id, &absent] {
+            assert!(matches!(
+                service.get_cached_async(key).await,
+                Err(Error::Closed)
+            ));
+        }
     }
 }

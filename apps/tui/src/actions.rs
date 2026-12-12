@@ -1447,7 +1447,7 @@ mod tests {
                 (
                     cells[1].to_owned(),
                     cells[3].to_owned(),
-                    cells[4].to_owned(),
+                    cells.get(4).copied().unwrap_or_default().to_owned(),
                 )
             })
             .collect::<Vec<_>>();

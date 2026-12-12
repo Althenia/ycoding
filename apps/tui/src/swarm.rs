@@ -11,7 +11,6 @@ use crate::{
 use unicode_width::UnicodeWidthStr;
 
 const STEP_MS: u64 = 160;
-const TOP: usize = 2;
 /// The first width at which the selected Session's detail pane sits beside the list.
 const SPLIT: usize = 110;
 const OPEN: &str = "Open Session";
@@ -45,6 +44,7 @@ struct Node<'a> {
 /// The page's panes: the list's and the detail pane's left column and width, and the row the
 /// panes end above.
 struct Panes {
+    top: usize,
     list: (usize, usize),
     detail: Option<(usize, usize)>,
     bottom: usize,
@@ -113,7 +113,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
             1,
             width,
             &truncate(
-                "Enlarge the terminal to see the swarm · esc back",
+                "Enlarge the terminal to see the team · esc back",
                 width.saturating_sub(3),
             ),
             QUIET,
@@ -121,24 +121,31 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
         );
         return canvas.frame(None);
     }
-    let at = canvas.text(3, 0, right, "Team", TEXT, true);
+    let panes = panes(size);
     let footer = height - 1;
     let state = |canvas: &mut Canvas, lines: &[(&str, Color, bool)], hint: &str| {
-        for (row, (text, color, bold)) in lines.iter().enumerate() {
-            canvas.text(3, TOP + row, right, text, *color, *bold);
+        let row = height.saturating_sub(5) / 3;
+        let w = (width - 4).min(62);
+        let x = (width - w) / 2;
+        canvas.sheet((x, row, w, 4), ("", TEXT));
+        for y in row..row + 4 {
+            canvas.text(x, y, x + w, "▌", lines[0].1, false);
+        }
+        for (offset, (text, color, bold)) in lines.iter().enumerate() {
+            canvas.text(x + 3, row + 1 + offset, x + w - 1, text, *color, *bold);
         }
         canvas.text(3, footer, right, hint, QUIET, false);
     };
     let nodes = match source(app) {
         Source::Loading => {
-            state(&mut canvas, &[("Loading swarm…", QUIET, false)], "esc back");
+            state(&mut canvas, &[("Loading team…", QUIET, false)], "esc back");
             return canvas.frame(None);
         }
         Source::Offline => {
             state(
                 &mut canvas,
                 &[
-                    ("Swarm unavailable", WARNING, true),
+                    ("Team unavailable", WARNING, true),
                     ("Disconnected from the backend.", QUIET, false),
                 ],
                 "esc back",
@@ -149,7 +156,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
             state(
                 &mut canvas,
                 &[
-                    ("Swarm unavailable", WARNING, true),
+                    ("Team unavailable", WARNING, true),
                     ("The Project board could not be read.", QUIET, false),
                 ],
                 "r retry · esc back",
@@ -160,7 +167,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
             state(
                 &mut canvas,
                 &[
-                    ("No swarm", INFO, true),
+                    ("No team yet", INFO, true),
                     ("This Session is not part of a Project.", QUIET, false),
                 ],
                 "esc back",
@@ -169,9 +176,13 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
         }
         Source::Chart(nodes) => nodes,
     };
-    canvas.text(at, 0, right, &summary(&nodes, right - at), QUIET, false);
+    if panes.top == 4 {
+        activity(&mut canvas, &nodes, width);
+    } else {
+        let at = canvas.text(3, 0, right, "Team", TEXT, true);
+        canvas.text(at, 0, right, &summary(&nodes, right - at), QUIET, false);
+    }
     let selected = page.index(app, &nodes);
-    let panes = panes(size);
     let tick = app
         .settings
         .animations()
@@ -181,7 +192,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     let current = app.id.as_deref() == Some(node.row.id);
     let alert = alert(&node.row);
     if let Some(pane) = panes.detail {
-        detail(&mut canvas, app, &nodes, selected, pane, panes.bottom, tick);
+        detail(&mut canvas, app, &nodes, selected, pane, &panes, tick);
     } else {
         let title = crate::terminal::safe(node.row.title);
         let mut meta = format!("{} · {}", node.row.role, node.row.state);
@@ -227,12 +238,14 @@ fn panes((width, height): (usize, usize)) -> Panes {
         let list = (width - 6) / 2;
         let x = 2 + list + 2;
         Panes {
+            top: if height >= 24 { 4 } else { 2 },
             list: (2, list),
             detail: Some((x, width - 2 - x)),
             bottom: height - 1,
         }
     } else {
         Panes {
+            top: 2,
             list: (2, width - 4),
             detail: None,
             bottom: height - 3,
@@ -241,7 +254,7 @@ fn panes((width, height): (usize, usize)) -> Panes {
 }
 
 /// Each node's first row below the list heading and its height: the title row, the role row and
-/// the reported question or blocker, with one blank row after it.
+/// the reported question or blocker, with a blank row when there is no detail.
 fn entries(nodes: &[Node<'_>]) -> Vec<(usize, usize)> {
     let mut at = 0;
     nodes
@@ -249,7 +262,7 @@ fn entries(nodes: &[Node<'_>]) -> Vec<(usize, usize)> {
         .map(|node| {
             let rows = 2 + usize::from(node.row.detail.is_some());
             let entry = (at, rows);
-            at += rows + 1;
+            at += 3;
             entry
         })
         .collect()
@@ -293,17 +306,24 @@ fn list(
 ) {
     let (x, width) = panes.list;
     let (left, right) = (x + 2, x + width - 2);
-    canvas.sheet((x, TOP, width, panes.bottom - TOP), ("", TEXT));
-    canvas.text(left, TOP, right, &small_caps("sessions"), LABEL, false);
+    canvas.sheet((x, panes.top, width, panes.bottom - panes.top), ("", TEXT));
     canvas.text(
         left,
-        TOP + 1,
+        panes.top,
+        right,
+        &small_caps("sessions"),
+        LABEL,
+        false,
+    );
+    canvas.text(
+        left,
+        panes.top + 1,
         right,
         &"─".repeat(right - left),
         BORDER,
         false,
     );
-    let top = TOP + 2;
+    let top = panes.top + 2;
     let viewport = panes.bottom.saturating_sub(top);
     let entries = entries(nodes);
     let scroll = scroll(&entries, selected, viewport);
@@ -419,40 +439,41 @@ fn detail(
     nodes: &[Node<'_>],
     selected: usize,
     (x, width): (usize, usize),
-    bottom: usize,
+    panes: &Panes,
     tick: Option<usize>,
 ) {
+    let bottom = panes.bottom;
     let (left, right) = (x + 2, x + width - 2);
-    canvas.sheet((x, TOP, width, bottom - TOP), ("", TEXT));
+    canvas.sheet((x, panes.top, width, bottom - panes.top), ("", TEXT));
     let node = &nodes[selected];
     let (symbol, ink) = state_glyph(&node.row, tick);
     let current = app.id.as_deref() == Some(node.row.id);
     let tail = action(app, node).or(current.then_some("current Session"));
     let end = tail.map_or(right, |tail| right.saturating_sub(tail.width() + 2));
-    canvas.text(left, TOP, end, symbol, ink, false);
+    canvas.text(left, panes.top, end, symbol, ink, false);
     let title = crate::terminal::safe(node.row.title);
     let word = format!("  {}", node.row.state);
     let at = canvas.text(
         left + 2,
-        TOP,
+        panes.top,
         end,
         &truncate(&title, end.saturating_sub(left + 2 + word.width())),
         TEXT,
         true,
     );
-    canvas.text(at, TOP, end, &word, ink, false);
+    canvas.text(at, panes.top, end, &word, ink, false);
     match tail {
         Some(OPEN) => {
-            canvas.text(right - OPEN.width(), TOP, right, OPEN, INFO, true);
+            canvas.text(right - OPEN.width(), panes.top, right, OPEN, INFO, true);
         }
         Some(tail) => {
-            canvas.text(right - tail.width(), TOP, right, tail, QUIET, false);
+            canvas.text(right - tail.width(), panes.top, right, tail, QUIET, false);
         }
         None => {}
     }
     canvas.text(
         left,
-        TOP + 1,
+        panes.top + 1,
         right,
         &"─".repeat(right - left),
         BORDER,
@@ -474,10 +495,46 @@ fn detail(
         if at + label.width() + 2 + value.width() > right {
             break;
         }
-        let next = canvas.text(at, TOP + 3, right, &label, LABEL, false);
-        at = canvas.text(next + 2, TOP + 3, right, &value, TEXT, false) + 3;
+        let next = canvas.text(at, panes.top + 3, right, &label, LABEL, false);
+        at = canvas.text(next + 2, panes.top + 3, right, &value, TEXT, false) + 3;
     }
-    let mut row = TOP + 5;
+    let mut row = panes.top + 5;
+    if bottom >= panes.top + 16 && attention(nodes).next().is_some() {
+        canvas.text(
+            left,
+            row,
+            right,
+            &small_caps("needs attention"),
+            WARNING,
+            true,
+        );
+        for index in attention(nodes).take(4) {
+            row += 1;
+            let issue = &nodes[index].row;
+            let (mark, color) = state_glyph(issue, tick);
+            canvas.band(left, row, right - left, crate::chrome::BAND);
+            let title = crate::terminal::safe(issue.title);
+            let detail = crate::terminal::safe(issue.detail.unwrap_or(issue.state));
+            let at = canvas.text(left, row, right, &format!("{mark} "), color, true);
+            let at = canvas.text(
+                at,
+                row,
+                right,
+                &truncate(&title, (right - left) / 3),
+                TEXT,
+                true,
+            );
+            canvas.text(
+                at + 2,
+                row,
+                right,
+                &truncate(&detail, right.saturating_sub(at + 2)),
+                color,
+                false,
+            );
+        }
+        row += 2;
+    }
     if let Some(text) = node.row.detail {
         let label = match node.row.bucket {
             "waiting" => "pending question",
@@ -537,16 +594,24 @@ fn hit(
         return None;
     }
     let panes = panes(size);
-    if let Some((x, width)) = panes.detail
-        && let Some(action) = action(app, &nodes[selected])
-    {
+    if let Some((x, width)) = panes.detail {
+        if panes.bottom >= panes.top + 16
+            && (x + 2..x + width - 2).contains(&col)
+            && let Some(offset) = row.checked_sub(panes.top + 6)
+            && let Some(index) = attention(nodes).take(4).nth(offset)
+        {
+            return Some(Hit::Entry(index));
+        }
         let right = x + width - 2;
-        if row == TOP && (right - action.width()..right).contains(&col) {
+        if row == panes.top
+            && let Some(action) = action(app, &nodes[selected])
+            && (right - action.width()..right).contains(&col)
+        {
             return Some(Hit::Open);
         }
     }
     let (x, width) = panes.list;
-    let top = TOP + 2;
+    let top = panes.top + 2;
     if !(top..panes.bottom).contains(&row) || !(x..x + width).contains(&col) {
         return None;
     }
@@ -611,6 +676,65 @@ fn open(app: &App, node: &Node<'_>) -> Outcome {
         return Outcome::Close;
     }
     Outcome::Open(node.row.id.to_owned())
+}
+
+fn activity(canvas: &mut Canvas, nodes: &[Node<'_>], width: usize) {
+    let sessions = nodes
+        .iter()
+        .filter(|node| node.row.bucket != "blocked")
+        .count();
+    let buckets = std::iter::once("sessions").chain(SWARM_BUCKETS);
+    let columns = SWARM_BUCKETS.len() + 1;
+    for (i, bucket) in buckets.enumerate() {
+        let x = 2 + (width - 3) * i / columns;
+        let right = 1 + (width - 3) * (i + 1) / columns;
+        let count = if i == 0 {
+            sessions
+        } else {
+            nodes
+                .iter()
+                .filter(|node| node.row.bucket == bucket)
+                .count()
+        };
+        let ink = match bucket {
+            _ if count == 0 => LABEL,
+            "sessions" => TEXT,
+            "waiting" => WARNING,
+            "failed" | "blocked" => ERROR,
+            "running" => INFO,
+            "finished" => SUCCESS,
+            _ => QUIET,
+        };
+        canvas.sheet((x, 0, right - x, 3), ("", TEXT));
+        let noun = if i == 0 && count == 1 {
+            "session"
+        } else {
+            bucket
+        };
+        canvas.text(x + 1, 1, right, &format!("{count} {noun}"), ink, count > 0);
+        let span = right - x - 2;
+        let total = if bucket == "blocked" {
+            nodes.len()
+        } else {
+            sessions
+        };
+        let filled = (span * count).div_ceil(total.max(1));
+        canvas.text(x + 1, 2, right, &"━".repeat(filled), ink, false);
+        canvas.text(
+            x + 1 + filled,
+            2,
+            right,
+            &"─".repeat(span - filled),
+            BORDER,
+            false,
+        );
+    }
+}
+
+fn attention<'a>(nodes: &'a [Node<'_>]) -> impl Iterator<Item = usize> + 'a {
+    nodes.iter().enumerate().filter_map(|(index, node)| {
+        matches!(node.row.bucket, "waiting" | "failed" | "blocked").then_some(index)
+    })
 }
 
 fn summary(nodes: &[Node<'_>], room: usize) -> String {

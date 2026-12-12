@@ -11,6 +11,8 @@ pub(crate) struct Page {
     pub before: Option<String>,
     pub messages: Vec<Value>,
     pub head: Option<Head>,
+    pub recovered: bool,
+    pub older_rows: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +77,19 @@ impl Page {
             before,
             messages,
             head,
+            recovered: false,
+            older_rows: 0,
+        })
+    }
+
+    pub fn coverage(&self, epoch: &str) -> Option<ycoding_client::transcript::Coverage> {
+        if self.epoch != epoch || self.older_rows == 0 {
+            return None;
+        }
+        Some(ycoding_client::transcript::Coverage {
+            oldest: self.messages.first()?.get("id")?.as_str()?.to_owned(),
+            before: self.before.clone(),
+            older_rows: self.older_rows,
         })
     }
 
@@ -154,7 +169,8 @@ impl Page {
                     || (message["type"] == "synthetic"
                         && message["metadata"].get("compactionCheckpoint").is_some())
             });
-            if next.before.is_some()
+            if !next.recovered
+                && next.before.is_some()
                 && !checkpoint
                 && let Some(first) = next.messages.first()
                 && let Some(index) = current
@@ -173,6 +189,7 @@ impl Page {
                     .filter(|message| message["id"].as_str().is_some_and(|id| !ids.contains(id)))
                     .cloned()
                     .collect();
+                next.older_rows = prefix.len();
                 prefix.append(&mut next.messages);
                 next.messages = prefix;
                 next.before = current.before.clone();
@@ -212,6 +229,11 @@ impl Page {
             .iter()
             .filter_map(|message| message["id"].as_str().map(str::to_owned))
             .collect();
+        older.older_rows = self.older_rows
+            + ids
+                .iter()
+                .filter(|id| !current.contains_key(id.as_str()))
+                .count();
         older.messages.extend(
             self.messages
                 .iter()
@@ -243,6 +265,8 @@ mod tests {
                 .map(|id| json!({"id":id,"type":"user","text":id}))
                 .collect(),
             head: None,
+            recovered: false,
+            older_rows: 0,
         }
     }
 
@@ -268,6 +292,23 @@ mod tests {
         let mut foreign = page(&["m1"], None, 4);
         foreign.epoch = "other".into();
         assert!(current.older(foreign).is_err());
+    }
+
+    #[test]
+    fn recovered_coverage_does_not_merge_a_stale_prefix() {
+        let current = page(&["m3", "m4"], Some("c3"), 10);
+        let loaded = current
+            .older(page(&["removed", "m2"], Some("c1"), 10))
+            .unwrap();
+        assert_eq!(loaded.coverage("epoch").unwrap().oldest, "removed");
+        let mut recovered = page(&["m2", "m3", "m4"], Some("c1"), 11);
+        recovered.recovered = true;
+        recovered.older_rows = 1;
+        recovered.messages[0]["text"] = json!("new content");
+        let refreshed = Page::refresh(Some(&loaded), recovered).unwrap();
+        assert_eq!(refreshed.messages.len(), 3);
+        assert_eq!(refreshed.messages[0]["text"], "new content");
+        assert_eq!(refreshed.coverage("epoch").unwrap().oldest, "m2");
     }
 
     #[test]

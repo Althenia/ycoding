@@ -1,11 +1,12 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
+import { createStore, reconcile } from "solid-js/store"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import { parseUnifiedPatch } from "../file-change-diff"
 import { formatPartDuration } from "../projection"
 import { userMessageDisplay } from "../view-model"
 import { UserImage } from "./image"
-import { CANVAS, allWithin, canvasWires, gateSheet, neighborSheet, revealDelta, type BoardGate, type Canvas, type CanvasSheet, type CanvasWire, type Frame, type Rect } from "./board-model"
+import { CANVAS, allWithin, boardNeighbor, canvasWires, revealDelta, type Board, type BoardGate, type BoardGroup, type Canvas, type CanvasSheet, type CanvasWire, type Frame, type Rect } from "./board-model"
 import { wiresLive } from "./board-gates"
 import { River, SwimlaneGraph } from "./timeline"
 import { createDocumentVisibility } from "./visibility"
@@ -93,7 +94,7 @@ function PromptAttachments(props: { readonly attachments: PromptUnit["attachment
 const leaf = (path: string) => path.split("/").at(-1) ?? path
 
 /** The content of one sheet; every value shown is reported Session state. */
-function SheetBody(props: { readonly sheet: CanvasSheet; readonly canvas: Canvas; readonly handlers: SheetHandlers }): JSX.Element {
+function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: SheetHandlers }): JSX.Element {
   const sheet = props.sheet
   if (sheet.kind === "prompt") {
     const unit = sheet.unit
@@ -162,10 +163,10 @@ function sheetLabel(sheet: CanvasSheet): string {
 
 const unitOf = (sheet: CanvasSheet) => sheet.kind === "prompt" || sheet.kind === "agent" ? sheet.unit.id : sheet.unitID
 
-function activate(sheet: CanvasSheet, canvas: Canvas, handlers: SheetHandlers) {
+function activate(sheet: CanvasSheet, index: number, handlers: SheetHandlers) {
   if (sheet.kind === "subagent") { handlers.onOpenSession(sheet.task.sessionID); return }
   if (sheet.kind === "more") { handlers.onOpenTeam(); return }
-  handlers.onOpen(unitOf(sheet), canvas.index, sheet.id)
+  handlers.onOpen(unitOf(sheet), index, sheet.id)
 }
 
 const sheetElement = (root: HTMLElement | undefined, id: string) => root?.querySelector<HTMLElement>(`[data-sheet-id="${CSS.escape(id)}"]`) ?? undefined
@@ -180,12 +181,13 @@ function restoreSheet(root: HTMLElement | undefined, id: string, settled: () => 
 }
 
 /** One paper sheet; Enter or click opens its unit in Focus unless the press lands on a control inside it. */
-export function SheetView(props: { readonly sheet: CanvasSheet; readonly canvas: Canvas; readonly handlers: SheetHandlers; readonly onKey?: (event: KeyboardEvent, sheet: CanvasSheet) => void }): JSX.Element {
+export function SheetView(props: { readonly sheet: CanvasSheet; readonly index: number; readonly handlers: SheetHandlers; readonly onKey?: (event: KeyboardEvent, sheet: CanvasSheet) => void }): JSX.Element {
   const interactive = (target: EventTarget | null) => target instanceof Element && target.closest("button, a, input, textarea, select, [role='radio'], [contenteditable='true'], .request") !== null
   return <article class="board-sheet sheet" data-kind={props.sheet.kind} data-lane={props.sheet.lane} data-sheet-id={props.sheet.id} data-status={props.sheet.kind === "prompt" || props.sheet.kind === "agent" ? props.sheet.unit.status : props.sheet.kind === "subagent" ? props.sheet.task.state : undefined}
+    data-working={(props.sheet.kind === "agent" || props.sheet.kind === "subagent") && props.sheet.working ? "" : undefined}
     tabindex="0" aria-label={sheetLabel(props.sheet)} data-cursor={props.sheet.kind === "gate" ? "surface" : "action"}
     aria-description={props.sheet.kind === "gate" ? "When this gate is focused, y allows once, a allows for this Session and n denies, for the actions it offers." : undefined}
-    onClick={(event) => { if (props.sheet.kind !== "gate" && !interactive(event.target)) activate(props.sheet, props.canvas, props.handlers) }}
+    onClick={(event) => { if (props.sheet.kind !== "gate" && !interactive(event.target)) activate(props.sheet, props.index, props.handlers) }}
     onKeyDown={(event) => {
       if (props.sheet.kind === "gate" && !event.ctrlKey && !event.metaKey && !event.altKey && ["y", "a", "n"].includes(event.key) && !(event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable='true']"))) {
         const action = event.currentTarget.querySelector<HTMLButtonElement>(`[data-decision-key="${event.key}"]:not(:disabled)`)
@@ -193,17 +195,17 @@ export function SheetView(props: { readonly sheet: CanvasSheet; readonly canvas:
         return
       }
       if (event.target !== event.currentTarget) return
-      if (event.key === "Enter") { event.preventDefault(); activate(props.sheet, props.canvas, props.handlers); return }
+      if (event.key === "Enter") { event.preventDefault(); activate(props.sheet, props.index, props.handlers); return }
       props.onKey?.(event, props.sheet)
     }}>
-    <SheetBody sheet={props.sheet} canvas={props.canvas} handlers={props.handlers} />
+    <SheetBody sheet={props.sheet} handlers={props.handlers} />
   </article>
 }
 
 /** The part of the workspace a pending decision's actions must sit in: above the composer and inside the stage's edges. */
 function openRegion(target: HTMLElement): Frame {
   const scroll = target.closest<HTMLElement>(".workspace__scroll")?.getBoundingClientRect()
-  const bar = target.closest(".canvas, .timeline-view")?.querySelector(".canvas__pager, .board-bar")?.getBoundingClientRect()
+  const bar = target.closest(".canvas, .timeline-view")?.querySelector(".canvas__bar, .board-bar")?.getBoundingClientRect()
   const composer = document.querySelector(".composer")?.getBoundingClientRect()
   return {
     top: Math.max(scroll?.top ?? 0, bar?.bottom ?? 0),
@@ -281,135 +283,285 @@ function WireMark(props: { readonly wire: CanvasWire; readonly leaving?: () => v
 const staticMotion = () => document.documentElement.dataset.animations === "off" || matchMedia("(prefers-reduced-motion: reduce)").matches
 
 const ZOOM_STEPS = [0.5, 0.67, 0.85, 1, 1.15, 1.3] as const
+const ZOOM_MIN = ZOOM_STEPS[0]
+const ZOOM_MAX = ZOOM_STEPS.at(-1)!
+const MINIMAP_WIDTH = 136
+const MINIMAP_HEIGHT = 200
 
-const unitLabel = (canvas: Canvas) => canvas.ordinal === undefined ? "Prompt" : `Prompt ${canvas.ordinal} of ${canvas.total}`
+const groupLabel = (group: BoardGroup) => `${group.ordinal === undefined ? "Prompt" : `Prompt ${group.ordinal}`}: ${group.unit.prompt ?? "Continued work"}`
+const panTarget = (target: EventTarget | null) => target instanceof Element && target.closest(".board-sheet, button, a, input, textarea, select, .minimap, .board-zoom") === null
 
 /**
- * The Canvas: the displayed prompt unit as role lanes on the desk. Prompt, agents, artifacts and
- * the pending decision keep fixed horizontal bands relative to the viewport; below 1280px the
- * lanes reflow into two columns and below 768px into one stack, without wires. Older and newer
- * units are reached with the pager and the Timeline; the Canvas follows the newest unit until the
- * reader picks another. Zoom is view state of this Canvas only, kept by the Atelier view memory while the Canvas is not mounted.
+ * The Board: every resident prompt unit on one continuous desk, oldest at the top. Each unit keeps
+ * its role lanes (prompt, agents, artifacts, the pending decision); a chronological connector joins
+ * each prompt to the next, apart from the dependency wires. Below 1280px the lanes reflow into two
+ * columns and below 768px into one stack, keeping only the chronological connectors. The Board
+ * opens on the newest unit, keeps the reader's place while sheets change, and follows a new unit
+ * only while the reader is at the newest one. Older history loads only on request. The desk pans
+ * by dragging with a mouse and zooms with the zoom control or a pinch; zoom is view state of this
+ * Board only, kept by the Atelier view memory while the Board is not mounted.
  */
 export function CanvasView(props: {
-  readonly canvas: Canvas
+  readonly board: Board
+  readonly sessionID: string
   readonly handlers: SheetHandlers
-  readonly onPick: (index: number | undefined) => void
   readonly onLoadOlder: () => void
   readonly olderLoading: boolean
   readonly onReturned: () => void
   readonly returned?: string
+  readonly position: () => number | undefined
   readonly zoom: number
   readonly onZoom: (zoom: number) => void
 }): JSX.Element {
+  let root: HTMLDivElement | undefined
+  let stage: HTMLDivElement | undefined
   let plane: HTMLDivElement | undefined
+  let connectors: SVGSVGElement | undefined
+  const [board, setBoard] = createStore<{ value: Board }>({ value: props.board })
+  createEffect(on(() => props.board, (next) => setBoard("value", reconcile(next, { key: "id" })), { defer: true }))
   const [entering, setEntering] = createSignal(true)
   const zoom = () => props.zoom
   const [rects, setRects] = createSignal<ReadonlyMap<string, Rect>>(new Map())
-  const [size, setSize] = createSignal({ width: 0, height: 0 })
+  const [size, setSize] = createSignal({ width: 0, height: 0, stage: 0 })
+  const [view, setView] = createSignal({ top: 0, height: 0, newest: true })
+  const scroller = () => plane?.closest<HTMLElement>(".workspace__scroll") ?? undefined
   let observer: ResizeObserver | undefined
   let observed = new Set<HTMLElement>()
+  let anchor: { readonly id: string; readonly offset: number; readonly newest: boolean } | undefined
+  let positioned = false
+  /** Holds the newest unit in view until the reader scrolls, pans or zooms the desk themselves. */
+  let pinned = false
   const locate = (id: string) => sheetElement(plane, id)
+  const groupElement = (id: string) => plane?.querySelector<HTMLElement>(`[data-group-id="${CSS.escape(id)}"]`) ?? undefined
+  const viewportTop = () => {
+    const box = scroller()?.getBoundingClientRect()
+    const bar = root?.querySelector(".canvas__bar")?.getBoundingClientRect()
+    return Math.max(box?.top ?? 0, bar && bar.height > 0 ? bar.bottom : 0)
+  }
+  const revealGroup = (id: string | undefined) => {
+    const element = id === undefined ? undefined : groupElement(id)
+    const target = scroller()
+    if (element && target) target.scrollTop += element.getBoundingClientRect().top - viewportTop() - 12
+  }
+  const newestID = () => board.value.groups.at(-1)?.id
+  const track = () => {
+    const target = scroller()
+    if (!plane || !target || !positioned) return
+    const top = viewportTop()
+    const bottom = target.getBoundingClientRect().bottom
+    const groups = [...plane.querySelectorAll<HTMLElement>("[data-group-id]")]
+    const first = groups.find((element) => element.getBoundingClientRect().bottom > top)
+    const newest = groups.at(-1)
+    const newestBox = newest?.getBoundingClientRect()
+    anchor = first === undefined ? undefined : { id: first.dataset.groupId!, offset: first.getBoundingClientRect().top - top, newest: first === newest }
+    const origin = plane.getBoundingClientRect()
+    const scale = origin.height / Math.max(1, plane.offsetHeight)
+    setView({ top: (top - origin.top) / scale, height: (bottom - top) / scale, newest: newestBox === undefined || newestBox.top < bottom && newestBox.bottom > top })
+  }
+  /** After a layout change, holds the anchored unit where the reader left it. */
+  const hold = () => {
+    const target = scroller()
+    if (!target || anchor === undefined) return
+    const element = groupElement(anchor.id)
+    if (!element) return
+    const delta = element.getBoundingClientRect().top - viewportTop() - anchor.offset
+    if (Math.abs(delta) >= 1) target.scrollTop += delta
+  }
   const measure = () => {
     if (!plane) return
-    const origin = plane.getBoundingClientRect()
-    const scale = origin.width / Math.max(1, plane.offsetWidth)
-    const next = new Set(plane.querySelectorAll<HTMLElement>("[data-sheet-id]"))
+    if (pinned) revealGroup(newestID())
+    else hold()
+    const origin = connectors?.getBoundingClientRect() ?? plane.getBoundingClientRect()
+    const scale = plane.getBoundingClientRect().width / Math.max(1, plane.offsetWidth)
+    const next = new Set(plane.querySelectorAll<HTMLElement>("[data-sheet-id], [data-group-id]"))
     for (const element of observed) if (!next.has(element)) observer?.unobserve(element)
     for (const element of next) if (!observed.has(element)) observer?.observe(element)
     observed = next
-    setSize({ width: plane.offsetWidth, height: plane.offsetHeight })
-    setRects(new Map([...next].map((element) => {
+    setSize({ width: plane.offsetWidth, height: plane.offsetHeight, stage: stage?.clientWidth ?? plane.offsetWidth })
+    setRects(new Map([...plane.querySelectorAll<HTMLElement>("[data-sheet-id]")].map((element) => {
       const box = element.getBoundingClientRect()
       return [element.dataset.sheetId!, { x: (box.left - origin.left) / scale, y: (box.top - origin.top) / scale, width: box.width / scale, height: box.height / scale }] as const
     })))
+    if (!positioned) {
+      positioned = true
+      const top = props.position()
+      const target = scroller()
+      if (top !== undefined && target) target.scrollTop = top
+      else { pinned = true; revealGroup(newestID()) }
+    }
+    track()
   }
   let frame = 0
   const schedule = () => { if (frame === 0) frame = requestAnimationFrame(() => { frame = 0; measure() }) }
   onMount(() => {
     if (!plane) return
+    if (staticMotion()) setEntering(false)
     observer = new ResizeObserver(schedule)
     observer.observe(plane)
-    onCleanup(() => { observer?.disconnect(); cancelAnimationFrame(frame) })
+    if (stage) observer.observe(stage)
+    const target = scroller()
+    const release = () => { pinned = false }
+    const inputs = ["wheel", "touchstart", "keydown", "pointerdown"] as const
+    target?.addEventListener("scroll", track, { passive: true })
+    for (const type of inputs) target?.addEventListener(type, release, { passive: true })
+    stage?.addEventListener("wheel", pinch, { passive: false })
+    onCleanup(() => {
+      observer?.disconnect()
+      cancelAnimationFrame(frame)
+      target?.removeEventListener("scroll", track)
+      for (const type of inputs) target?.removeEventListener(type, release)
+      stage?.removeEventListener("wheel", pinch)
+    })
     measure()
     if (props.returned !== undefined) restoreSheet(plane, props.returned, props.onReturned)
   })
-  createEffect(on(() => [props.canvas, zoom()] as const, schedule))
-  const wires = createMemo(() => canvasWires(props.canvas, rects()))
+  const session = createMemo(() => props.sessionID)
+  createEffect(on(session, () => { positioned = false; pinned = false; anchor = undefined; schedule() }, { defer: true }))
+  createEffect(on(() => board.value.groups.length, () => {
+    if (anchor?.newest === true && anchor.id !== newestID()) pinned = true
+    schedule()
+  }, { defer: true }))
+  createEffect(on(() => [board.value, zoom()] as const, schedule))
+  const [wires, setWires] = createStore<{ value: readonly CanvasWire[] }>({ value: [] })
+  createEffect(() => setWires("value", reconcile(canvasWires(board.value, rects(), 16), { key: "id" })))
   const [leaving, setLeaving] = createSignal<readonly CanvasWire[]>([])
-  createEffect(on(wires, (next, previous) => {
-    const present = new Set(next.map((wire) => wire.id))
-    const gone = (previous ?? []).filter((wire) => wire.tone === "pending" && !present.has(wire.id))
-    setLeaving((current) => [...current.filter((wire) => !present.has(wire.id)), ...(staticMotion() ? [] : gone)])
-  }))
-  const [visible, setVisible] = createSignal(true)
+  let shown: readonly CanvasWire[] = []
   createEffect(() => {
-    if (!wires().some((wire) => wire.tone === "pending")) return
-    const sync = () => setVisible(document.visibilityState !== "hidden")
-    sync()
-    document.addEventListener("visibilitychange", sync)
-    onCleanup(() => document.removeEventListener("visibilitychange", sync))
+    const next = wires.value.map((wire): CanvasWire => ({ ...wire }))
+    const present = new Set(next.map((wire) => wire.id))
+    const gone = shown.filter((wire) => wire.tone === "pending" && !present.has(wire.id))
+    shown = next
+    setLeaving((current) => [...current.filter((wire) => !present.has(wire.id)), ...(staticMotion() ? [] : gone)])
   })
-  const live = () => wiresLive(wires(), visible())
-  const gateCount = () => props.canvas.lanes.find((lane) => lane.id === "gate")?.sheets.length ?? 0
+  const visible = createDocumentVisibility()
+  const live = () => wiresLive(wires.value, visible())
+  const latest = () => board.value.groups.at(-1)
+  const gateLane = () => latest()?.lanes.find((lane) => lane.id === "gate")
+  const gateCount = () => gateLane()?.sheets.length ?? 0
   const focusSheet = (id: string) => locate(id)?.focus({ preventScroll: false })
   const onKey = (event: KeyboardEvent, sheet: CanvasSheet) => {
     const direction = event.key === "ArrowLeft" ? "left" : event.key === "ArrowRight" ? "right" : event.key === "ArrowUp" ? "up" : event.key === "ArrowDown" ? "down" : undefined
     if (direction === undefined) return
     event.preventDefault()
-    const next = neighborSheet(props.canvas, sheet.id, direction)
+    const next = boardNeighbor(board.value, sheet.id, direction)
     if (next !== undefined) focusSheet(next)
   }
-  const step = (direction: 1 | -1) => {
-    const index = ZOOM_STEPS.findIndex((value) => value === zoom())
-    props.onZoom(ZOOM_STEPS[Math.min(ZOOM_STEPS.length - 1, Math.max(0, index + direction))]!)
+  /** Zooms keeping the desk point under the given client position where it is. */
+  const zoomTo = (value: number, at?: { readonly x: number; readonly y: number }) => {
+    const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(value * 100) / 100))
+    const target = scroller()
+    if (!plane || !stage || !target || next === zoom()) return
+    const box = stage.getBoundingClientRect()
+    const point = at ?? { x: box.left + box.width / 2, y: (Math.max(box.top, viewportTop()) + Math.min(box.bottom, target.getBoundingClientRect().bottom)) / 2 }
+    const before = plane.getBoundingClientRect()
+    const desk = { x: (point.x - before.left) / zoom(), y: (point.y - before.top) / zoom() }
+    props.onZoom(next)
+    const after = plane.getBoundingClientRect()
+    stage.scrollLeft += after.left + desk.x * next - point.x
+    target.scrollTop += after.top + desk.y * next - point.y
+    schedule()
   }
-  const pending = () => gateSheet(props.canvas)
-  const gateElements = () => props.canvas.lanes.find((lane) => lane.id === "gate")?.sheets.flatMap((sheet) => locate(sheet.id) ?? []) ?? []
-  const reach = createPendingReach(gateElements, () => [props.canvas, zoom(), size()])
+  const step = (direction: 1 | -1) => {
+    const next = direction === 1 ? ZOOM_STEPS.find((value) => value > zoom() + 0.001) : [...ZOOM_STEPS].reverse().find((value) => value < zoom() - 0.001)
+    if (next !== undefined) zoomTo(next)
+  }
+  function pinch(event: WheelEvent) {
+    if (!event.ctrlKey && !event.metaKey) return
+    event.preventDefault()
+    zoomTo(zoom() * Math.exp(-event.deltaY / 300), { x: event.clientX, y: event.clientY })
+  }
+  let pan: { readonly id: number; x: number; y: number } | undefined
+  const [panning, setPanning] = createSignal(false)
+  const onPointerDown = (event: PointerEvent) => {
+    if (event.pointerType !== "mouse" || event.button !== 0 || !panTarget(event.target)) return
+    pan = { id: event.pointerId, x: event.clientX, y: event.clientY }
+    stage?.setPointerCapture(event.pointerId)
+    setPanning(true)
+    event.preventDefault()
+  }
+  const onPointerMove = (event: PointerEvent) => {
+    if (pan === undefined || event.pointerId !== pan.id) return
+    const target = scroller()
+    if (stage) stage.scrollLeft -= event.clientX - pan.x
+    if (target) target.scrollTop -= event.clientY - pan.y
+    pan.x = event.clientX
+    pan.y = event.clientY
+  }
+  const endPan = (event: PointerEvent) => {
+    if (pan === undefined || event.pointerId !== pan.id) return
+    pan = undefined
+    setPanning(false)
+  }
+  const pending = () => gateLane()?.sheets.find((sheet): sheet is Extract<CanvasSheet, { kind: "gate" }> => sheet.kind === "gate")
+  const gateElements = () => gateLane()?.sheets.flatMap((sheet) => locate(sheet.id) ?? []) ?? []
+  const reach = createPendingReach(gateElements, () => [board.value, zoom(), size()])
   const revealGate = () => requestAnimationFrame(() => {
     const elements = gateElements()
     const next = elements.find((element) => !allWithin(actionBoxes(element), openRegion(element))) ?? elements[0]
     if (next) revealPending(next)
     reach.schedule()
   })
-  const go = (index: number) => props.onPick(index >= props.canvas.total - 1 ? undefined : index)
-  const scale = () => Math.min(136 / Math.max(1, size().width), 88 / Math.max(1, size().height))
-  return <div class="canvas" data-latest={props.canvas.latest ? "" : undefined} data-live={live() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={() => setEntering(false)}>
-    <div class="canvas__pager" role="group" aria-label="Prompt units">
-      <button type="button" class="canvas__step" aria-label="Previous prompt" disabled={props.canvas.index <= 0} onClick={() => go(props.canvas.index - 1)}><Icon name="arrow-left" size={16} /></button>
-      <span class="canvas__position" role="status" aria-live="polite">{unitLabel(props.canvas)}</span>
-      <button type="button" class="canvas__step" aria-label="Next prompt" disabled={props.canvas.latest} onClick={() => go(props.canvas.index + 1)}><Icon name="arrow-right" size={16} /></button>
-      <Show when={props.canvas.index === 0 && props.canvas.olderHistory}><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Loading older…" : "Load older history"}</button></Show>
-      <Show when={!props.canvas.latest}><button type="button" class="button button--ghost button--small canvas__follow" onClick={() => props.onPick(undefined)}>Follow latest</button></Show>
+  const scale = () => MINIMAP_WIDTH / Math.max(1, size().width)
+  const mapHeight = () => Math.min(MINIMAP_HEIGHT, size().height * scale())
+  /** The minimap shows a window of the desk that keeps the viewport in sight. */
+  const mapOffset = () => Math.max(0, Math.min(size().height * scale() - mapHeight(), (view().top + view().height / 2) * scale() - mapHeight() / 2))
+  const groupBoxes = createMemo(() => board.value.groups.flatMap((group) => {
+    const boxes = group.lanes.flatMap((lane) => lane.sheets.flatMap((sheet) => rects().get(sheet.id) ?? []))
+    if (boxes.length === 0) return []
+    const top = Math.min(...boxes.map((box) => box.y))
+    return [{ group, x: 0, y: top, width: size().width, height: Math.max(...boxes.map((box) => box.y + box.height)) - top }]
+  }))
+  const jumpMap = (event: MouseEvent & { readonly currentTarget: HTMLElement }) => {
+    if (event.target !== event.currentTarget) return
+    const target = scroller()
+    if (!plane || !target) return
+    const box = event.currentTarget.getBoundingClientRect()
+    const desk = (event.clientY - box.top + mapOffset()) / scale()
+    target.scrollTop += plane.getBoundingClientRect().top + desk * zoom() - viewportTop() - view().height * zoom() / 2
+  }
+  return <div ref={root} class="canvas" data-live={live() ? "" : undefined} data-visible={visible() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
+    <div class="canvas__bar" role="group" aria-label="Board">
+      <Show when={!view().newest && board.value.groups.length > 1}><button type="button" class="button button--ghost button--small canvas__newest" onClick={() => { pinned = true; revealGroup(newestID()); track() }}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
       <Show when={pending() !== undefined && !reach.clear() ? pending() : undefined}>{(sheet) => <NeedsYou gate={sheet().gate} count={gateCount()} onJump={revealGate} />}</Show>
     </div>
-    <div ref={plane} class="canvas__plane" role="region" aria-label="Board" style={{ transform: zoom() === 1 ? undefined : `scale(${zoom()})` }}>
-      <svg class="canvas__wires" width={size().width} height={size().height} aria-hidden="true">
-        <defs><marker id="canvas-arrowhead" class="canvas__arrowhead" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
-        <For each={wires()}>{(wire) => <WireMark wire={wire} />}</For>
-        <For each={leaving()}>{(wire) => <WireMark wire={wire} leaving={() => setLeaving((current) => current.filter((entry) => entry.id !== wire.id))} />}</For>
-      </svg>
-      <For each={props.canvas.lanes}>{(lane) => <div class="canvas__lane" data-lane={lane.id}>
-        <For each={lane.sheets}>{(sheet) => <SheetView sheet={sheet} canvas={props.canvas} handlers={props.handlers} onKey={onKey} />}</For>
-      </div>}</For>
+    <div ref={stage} class="canvas__stage" data-cursor={panning() ? "panning" : "pan"} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
+      <div class="canvas__sizer" style={zoom() === 1 ? undefined : { "inline-size": `${size().stage * zoom()}px`, "block-size": `${size().height * zoom()}px` }}>
+        <div ref={plane} class="canvas__plane" role="region" aria-label="Board" style={zoom() === 1 ? undefined : { transform: `scale(${zoom()})`, position: "absolute", "inline-size": `${size().stage}px` }}>
+          <Show when={board.value.olderHistory}>
+            <p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Loading older…" : "Load older history"}</button></p>
+          </Show>
+          <svg ref={connectors} class="canvas__wires" width={size().width} height={size().height} aria-hidden="true">
+            <defs><marker id="canvas-arrowhead" class="canvas__arrowhead" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
+            <For each={wires.value}>{(wire) => <WireMark wire={wire} />}</For>
+            <For each={leaving()}>{(wire) => <WireMark wire={wire} leaving={() => setLeaving((current) => current.filter((entry) => entry.id !== wire.id))} />}</For>
+          </svg>
+          <For each={board.value.groups}>{(group) =>
+            <section class="canvas__group" data-group-id={group.id} data-latest={group.latest ? "" : undefined} aria-label={groupLabel(group)}>
+              <For each={group.lanes}>{(lane) => <div class="canvas__lane" data-lane={lane.id}>
+                <For each={lane.sheets}>{(sheet) => <SheetView sheet={sheet} index={group.index} handlers={props.handlers} onKey={onKey} />}</For>
+              </div>}</For>
+            </section>
+          }</For>
+        </div>
+      </div>
     </div>
-    <Show when={props.canvas.index >= 0}>
+    <Show when={board.value.groups.length > 0}>
       <div class="canvas__dock">
-        <nav class="minimap" aria-label="Canvas minimap" style={{ "inline-size": `${size().width * scale()}px`, "block-size": `${size().height * scale()}px` }}>
-          <svg class="minimap__plan" width={size().width * scale()} height={size().height * scale()} viewBox={`0 0 ${Math.max(1, size().width)} ${Math.max(1, size().height)}`} aria-hidden="true">
-            <For each={[...rects()]}>{([id, box]) => <rect class="minimap__sheet" data-kind={id.slice(0, id.indexOf(":"))} x={box.x} y={box.y} width={box.width} height={box.height} rx="12" />}</For>
+        <nav class="minimap" data-cursor="action" aria-label="Board minimap" style={{ "inline-size": `${MINIMAP_WIDTH}px`, "block-size": `${mapHeight()}px` }} onClick={jumpMap}>
+          <svg class="minimap__plan" width={MINIMAP_WIDTH} height={mapHeight()} viewBox={`0 ${mapOffset() / scale()} ${Math.max(1, size().width)} ${Math.max(1, mapHeight() / scale())}`} aria-hidden="true">
+            <Index each={[...rects()]}>{(entry) => <rect class="minimap__sheet" data-kind={entry()[0].slice(0, entry()[0].indexOf(":"))} x={entry()[1].x} y={entry()[1].y} width={entry()[1].width} height={entry()[1].height} rx="12" />}</Index>
+            <rect class="minimap__view" x="0" y={view().top} width={Math.max(1, size().width)} height={view().height} rx="16" />
           </svg>
           <ol class="minimap__targets">
-            <For each={[...rects()]}>{([id, box]) => <li><button type="button" class="minimap__target" aria-label={`Go to ${locate(id)?.getAttribute("aria-label") ?? "sheet"}`}
-              style={{ "inset-inline-start": `${box.x * scale()}px`, "inset-block-start": `${box.y * scale()}px`, "inline-size": `${box.width * scale()}px`, "block-size": `${box.height * scale()}px` }}
-              onClick={() => focusSheet(id)} /></li>}</For>
+            <For each={groupBoxes()}>{(entry) => <li><button type="button" class="minimap__target" aria-label={`Go to ${groupLabel(entry.group)}`}
+              style={{ "inset-block-start": `${entry.y * scale() - mapOffset()}px`, "block-size": `${entry.height * scale()}px` }}
+              onClick={() => { revealGroup(entry.group.id); track(); locate(`prompt:${entry.group.id}`)?.focus({ preventScroll: true }) }} /></li>}</For>
           </ol>
         </nav>
         <div class="board-zoom" role="group" aria-label="Zoom">
-          <button type="button" class="board-zoom__step" aria-label="Zoom out" disabled={zoom() === ZOOM_STEPS[0]} onClick={() => step(-1)}><Icon name="minus" size={16} /></button>
-          <button type="button" class="board-zoom__value" aria-label={`Zoom ${Math.round(zoom() * 100)}%. Reset to 100%`} onClick={() => props.onZoom(1)}>{Math.round(zoom() * 100)}%</button>
-          <button type="button" class="board-zoom__step" aria-label="Zoom in" disabled={zoom() === ZOOM_STEPS.at(-1)} onClick={() => step(1)}><Icon name="plus" size={16} /></button>
+          <button type="button" class="board-zoom__step" aria-label="Zoom out" disabled={zoom() <= ZOOM_MIN} onClick={() => step(-1)}><Icon name="minus" size={16} /></button>
+          <button type="button" class="board-zoom__value" aria-label={`Zoom ${Math.round(zoom() * 100)}%. Reset to 100%`} onClick={() => zoomTo(1)}>{Math.round(zoom() * 100)}%</button>
+          <button type="button" class="board-zoom__step" aria-label="Zoom in" disabled={zoom() >= ZOOM_MAX} onClick={() => step(1)}><Icon name="plus" size={16} /></button>
         </div>
       </div>
     </Show>
@@ -435,7 +587,10 @@ export function TimelineView(props: {
 }): JSX.Element {
   let root: HTMLDivElement | undefined
   const [entering, setEntering] = createSignal(true)
-  onMount(() => { if (props.returned !== undefined) restoreSheet(root, props.returned, props.onReturned) })
+  onMount(() => {
+    if (staticMotion()) setEntering(false)
+    if (props.returned !== undefined) restoreSheet(root, props.returned, props.onReturned)
+  })
   const locate = () => root?.querySelector<HTMLElement>(".swimlanes__decision") ?? document.getElementById("pending-requests") ?? undefined
   const reach = createPendingReach(() => props.pending === undefined ? [] : [locate()].flatMap((element) => element ?? []), () => [props.canvas, props.pending?.key])
   const revealPendingDecision = () => {

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use gpui::{Bounds, Pixels, SharedString, Stateful, canvas as drawing, point};
 
 use super::*;
@@ -38,15 +40,16 @@ impl Desktop {
             .atelier_unit
             .as_deref()
             .and_then(|id| units.iter().position(|unit| unit.id == id));
+        let revision = state.connection.revision();
         let activity = state
             .companion
             .as_ref()
             .filter(|data| {
                 state.chat.selected_session.as_ref() == Some(&data.owner.session)
-                    && state
-                        .connection
-                        .revision()
-                        .is_none_or(|revision| revision == data.owner.revision)
+                    && revision.is_none_or(|revision| {
+                        revision == data.owner.revision
+                            && state.connection.generation == data.owner.generation
+                    })
             })
             .and_then(|data| match &data.activity {
                 Read::Ready(activity) => Some(
@@ -59,12 +62,15 @@ impl Desktop {
                 ),
                 _ => None,
             });
-        let children = activity
+        let (children, live_children) = activity
             .as_deref()
+            .map(|children| (children, revision.is_some()))
             .or_else(|| {
-                view::displayable(&state.team, &state.connection)
-                    .filter(|team| state.chat.selected_session.as_ref() == Some(&team.session_id))
-                    .map(|team| team.children.as_slice())
+                view::displayable_at(&state.team, &state.connection)
+                    .filter(|(team, _)| {
+                        state.chat.selected_session.as_ref() == Some(&team.session_id)
+                    })
+                    .map(|(team, revision)| (team.children.as_slice(), revision.is_some()))
             })
             .unwrap_or_default();
         let newest = self
@@ -86,9 +92,7 @@ impl Desktop {
                 && history.page.before.is_some()
                 && matches!(&state.chat.transcript, Read::Ready(read) if read.revision == history.revision)
         });
-        let mut pending = state
-            .connection
-            .revision()
+        let mut pending = revision
             .map(|revision| {
                 view::dockable_requests(state)
                     .into_iter()
@@ -108,7 +112,7 @@ impl Desktop {
             .iter()
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
-        let model = atelier::canvas(&atelier::Input {
+        let input = atelier::Input {
             session: state.chat.selected_session.as_deref(),
             units: &units,
             children,
@@ -124,8 +128,8 @@ impl Desktop {
                 .collect(),
             older_history: older.is_some(),
             picked,
-        });
-        let focused_keyed = newest.as_ref().is_some_and(|(_, item)| item.kind.is_gate());
+        };
+        let model = atelier::canvas(&input);
         let old_button = older.map(|history| {
             let enabled = state.connection.revision() == Some(history.revision)
                 && state.connection.generation == history.generation
@@ -176,7 +180,7 @@ impl Desktop {
                             .left_0()
                             .right_0()
                             .bottom_0()
-                            .bg(super::shell::scrim(palette)),
+                            .bg(super::shell::scrim(palette, live.is_some())),
                     )
                     .child(
                         drawing(
@@ -199,12 +203,31 @@ impl Desktop {
                         ),
                     )
             };
-        let spool = gpui_view::pending_inputs(state, submit.clone(), &self.transcript_ui)
+        let spool = gpui_view::pending_inputs(state, palette, submit.clone(), &self.transcript_ui)
             .into_any_element();
         let use_canvas = self.atelier_view == View::Canvas
             && model.unit.is_some()
             && state.chat.outbox.is_empty();
         let mut desk = column().relative().flex_1().min_h_0().min_w_0().gap_2();
+        let animate = self.appearance.animations && !cx.reduce_motion();
+        let transition = self.tab_slide.2;
+        let reveal = |surface: Stateful<Div>| {
+            if !animate || units.is_empty() {
+                return surface.into_any_element();
+            }
+            let session = state.chat.selected_session.as_deref().unwrap_or_default();
+            surface
+                .with_animation(
+                    gpui::ElementId::NamedInteger(
+                        format!("reading-{session}").into(),
+                        transition as u64,
+                    ),
+                    gpui::Animation::new(Duration::from_millis(220))
+                        .with_easing(gpui::ease_out_quint()),
+                    |surface, delta| surface.opacity(0.65 + 0.35 * delta),
+                )
+                .into_any_element()
+        };
         if use_canvas {
             let width = f32::from(window.viewport_size().width)
                 - if self.companion.docked && self.companion.state.open {
@@ -222,38 +245,118 @@ impl Desktop {
                 1.
             };
             let height = f32::from(window.viewport_size().height);
+            let board = atelier::board(&input);
+            let main_working = revision.is_some()
+                && state.chat.session.as_ref().is_some_and(|row| {
+                    row.status_known
+                        && row.running
+                        && !row.waiting
+                        && input.session == Some(row.id.as_str())
+                });
+            let working = working_agents(&board, &input, main_working, live_children);
             let jump = self.atelier_gate_jump(&gate_keys, palette);
-            let pager = self.atelier_pager(&model, &units, old_button, palette);
-            let active_gate = if model.latest && !focused_keyed {
-                self.canvas_decision(palette, window, cx)
+            let dock = if self.decision_dock_open() {
+                self.decision_dock(palette, window, cx)
+                    .map(IntoElement::into_any_element)
             } else {
                 None
             };
             let gate_key = newest.as_ref().map(|(key, _)| key);
-            let preview = model
-                .unit
-                .as_ref()
-                .and_then(|unit| self.atelier_image(state, unit, cx));
-            let (rows, geometry) = self.atelier_lanes(
-                &model,
-                columns,
-                (active_gate, gate_key),
-                palette,
-                preview,
-                cx,
-            );
+            let geometry: Geometry = Default::default();
+            self.atelier_sheets.retain(|id, _| {
+                board.groups.iter().any(|group| {
+                    group
+                        .lanes
+                        .iter()
+                        .any(|(_, entries)| entries.iter().any(|placed| &placed.id == id))
+                })
+            });
+            for placed in board
+                .groups
+                .iter()
+                .flat_map(|group| group.lanes.iter().flat_map(|(_, entries)| entries))
+            {
+                self.atelier_sheets
+                    .entry(placed.id.clone())
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+            }
+            let stage_width = ((width - 2. * gutter).max(1.)) * scale;
+            let last = board.groups.len().saturating_sub(1);
+            let mut dock = dock;
+            let mut groups = Vec::with_capacity(board.groups.len());
+            for (position, group) in board.groups.iter().enumerate() {
+                let Some(unit) = group.unit.as_ref() else {
+                    continue;
+                };
+                let newest_group = position == last;
+                let preview = newest_group
+                    .then(|| self.atelier_image(state, unit, cx))
+                    .flatten();
+                let rows = self.atelier_lanes(
+                    group,
+                    columns,
+                    (if newest_group { dock.take() } else { None }, gate_key),
+                    palette,
+                    preview,
+                    (&geometry, &working),
+                );
+                let heading = match group.ordinal {
+                    Some(ordinal) => format!("PROMPT {ordinal:02}"),
+                    None => "PROMPT".into(),
+                };
+                groups.push(
+                    column()
+                        .id(format!("atelier-group-{}", unit.id))
+                        .scene_probe(&format!("atelier-group-{}", unit.id))
+                        .flex_none()
+                        .w(px(stage_width))
+                        .mx_auto()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .font_family("Menlo")
+                                .text_size(px(11.))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(palette.accent_graphic))
+                                        .child(heading),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(status_color(unit.status, palette)))
+                                        .child(unit.status.label().to_uppercase()),
+                                )
+                                .child(div().flex_1().h(px(1.)).bg(rgb(palette.divider))),
+                        )
+                        .child(rows),
+                );
+            }
+            let groups_offset = usize::from(old_button.is_some());
+            // The newest prompt opens at the top of the viewport and stays anchored there
+            // while its cards settle and later prompts arrive, until the reader scrolls,
+            // zooms or jumps; the Board never moves the viewport on its own after that.
+            if self.atelier_board_newest
+                && let Some(unit) = board.groups.last().and_then(|group| group.unit.as_ref())
+            {
+                *self.atelier_board_anchor.borrow_mut() = Some(unit.id.clone());
+                self.atelier_board_newest = false;
+            }
+            let anchored = self.atelier_board_anchor.borrow().clone();
+            if let Some(index) = anchored.and_then(|anchor| {
+                board
+                    .groups
+                    .iter()
+                    .position(|group| group.unit.as_ref().is_some_and(|unit| unit.id == anchor))
+            }) {
+                self.atelier_scroll
+                    .scroll_to_top_of_item(groups_offset + index);
+            }
             let map = (wide && height >= 640.)
-                .then(|| self.atelier_map(&model, gate_keys, geometry, palette));
-            let stage = div()
-                .w(px(((width - 2. * gutter).max(1.)) * scale))
-                .mx_auto()
-                .pt(px(if wide {
-                    (height * 0.075).clamp(36., 74.)
-                } else {
-                    8.
-                }))
-                .pb(px(floating + 24.))
-                .child(rows);
+                .then(|| self.atelier_map(&board, gate_keys, geometry.clone(), palette));
             desk = desk.child(
                 div()
                     .flex()
@@ -262,14 +365,25 @@ impl Desktop {
                     .px(px(gutter))
                     .pt_1()
                     .flex_none()
+                    .min_h(px(28.))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(pager)
-                            .children(jump),
-                    ),
+                            .id("atelier-board-count")
+                            .scene_probe("atelier-board-count")
+                            .font_family("Menlo")
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(format!(
+                                "{} {}",
+                                board.groups.len(),
+                                if board.groups.len() == 1 {
+                                    "resident prompt"
+                                } else {
+                                    "resident prompts"
+                                }
+                            )),
+                    )
+                    .children(jump),
             );
             if let Some(error) = older.and_then(|history| history.error.as_ref()) {
                 desk = desk.child(
@@ -280,8 +394,21 @@ impl Desktop {
                         .child(view::safe_text(error)),
                 );
             }
+            let wires = wide.then(|| {
+                flowing_wires(
+                    geometry.clone(),
+                    board
+                        .groups
+                        .iter()
+                        .flat_map(|group| &group.links)
+                        .map(|link| Wire::new(link, &working))
+                        .collect(),
+                    palette,
+                    self.appearance.animations && !cx.reduce_motion(),
+                )
+            });
             return desk
-                .child(
+                .child(reveal(
                     div()
                         .id("atelier-desk")
                         .scene_probe("atelier-desk")
@@ -290,14 +417,46 @@ impl Desktop {
                         .min_h_0()
                         .child(
                             div()
+                                .absolute()
+                                .inset_0()
+                                .overflow_hidden()
+                                .children(wires)
+                                .child(chronology(geometry.clone(), board.sequence, palette)),
+                        )
+                        .child(
+                            div()
                                 .id("atelier-lanes-scroll")
                                 .relative()
                                 .size_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(56. * scale))
+                                .pt(px(if wide {
+                                    (height * 0.05).clamp(24., 48.)
+                                } else {
+                                    8.
+                                }))
                                 .overflow_scroll()
                                 .track_scroll(&self.atelier_scroll)
-                                .child(stage),
+                                .on_scroll({
+                                    let anchor = self.atelier_board_anchor.clone();
+                                    move |_, _, _| {
+                                        anchor.borrow_mut().take();
+                                    }
+                                })
+                                .children(old_button.map(|button| {
+                                    div()
+                                        .flex_none()
+                                        .w(px(stage_width))
+                                        .mx_auto()
+                                        .font_family("Menlo")
+                                        .text_size(px(12.))
+                                        .child(button)
+                                }))
+                                .children(groups)
+                                .child(div().flex_none().h(px(floating + 24.))),
                         ),
-                )
+                ))
                 .child(footer(composer, spool, live, (width - 2. * gutter).max(620.)).children(map))
                 .into_any_element();
         }
@@ -316,15 +475,14 @@ impl Desktop {
                 ),
             );
         }
-        if self.atelier_view == View::Timeline {
-            let animate = self.appearance.animations && !cx.reduce_motion();
+        if self.atelier_view == View::Timeline && !units.is_empty() {
             let line = crate::timeline::timeline(&model, &units);
             desk = desk.child(self.atelier_river(
                 &line, &model, &units, old_button, &gate_keys, palette, animate,
             ));
             if line.unit.is_some() && state.chat.outbox.is_empty() {
                 return desk
-                    .child(
+                    .child(reveal(
                         div()
                             .id("atelier-timeline-stack")
                             .scene_probe("atelier-timeline-stack")
@@ -343,7 +501,7 @@ impl Desktop {
                                     .pb(px(floating + 16.))
                                     .child(self.atelier_chronology(&line, palette, animate)),
                             ),
-                    )
+                    ))
                     .child(footer(composer, spool, live, f32::MAX))
                     .into_any_element();
             }
@@ -402,7 +560,7 @@ impl Desktop {
         let save = Rc::new(move |revision, session, message, digest| {
             let _ = tx.try_send(Action::Save(revision, session, message, digest));
         });
-        desk.child(
+        desk.child(reveal(
             column()
                 .id("atelier-focus-page")
                 .scene_probe("atelier-focus-page")
@@ -477,7 +635,7 @@ impl Desktop {
                         &self.transcript_ui,
                     )
                 }),
-        )
+        ))
         .child(footer(composer, spool, live, f32::MAX))
         .into_any_element()
     }
@@ -534,57 +692,9 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn atelier_pager(
-        &self,
-        model: &Canvas,
-        units: &[atelier::Unit],
-        older: Option<Stateful<Div>>,
-        palette: ShellPalette,
-    ) -> Stateful<Div> {
-        let step = |delta: isize, id: &str, label: &str, glyph: &str| {
-            if let Some(next) = atelier::step(model, delta) {
-                self.button(
-                    id,
-                    glyph,
-                    None,
-                    Action::AtelierUnit(next.map(|index| units[index].id.clone())),
-                )
-                .aria_label(label)
-                .hover(|style| style.bg(rgb(palette.hover)))
-            } else {
-                gpui_view::disabled_button(id.into(), glyph, label.into())
-            }
-        };
-        div()
-            .id("atelier-pager")
-            .scene_probe("atelier-pager")
-            .role(Role::Group)
-            .aria_label("Resident prompt navigation")
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_none()
-            .py_1()
-            .text_size(px(12.))
-            .font_family("Menlo")
-            .children(older)
-            .child(step(-1, "atelier-previous", "Previous prompt", "←"))
-            .child(
-                div()
-                    .min_w(px(102.))
-                    .text_center()
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(match model.ordinal {
-                        Some(index) => format!("Prompt {index} of {}", model.total),
-                        None => format!("{} resident prompts", model.total),
-                    }),
-            )
-            .child(step(1, "atelier-next", "Next prompt", "→"))
-    }
-
     fn atelier_map(
         &self,
-        model: &Canvas,
+        board: &atelier::Board,
         gates: Vec<RequestKey>,
         geometry: Geometry,
         palette: ShellPalette,
@@ -599,14 +709,18 @@ impl Desktop {
                 gpui_view::disabled_button(id.into(), text, label.into())
             }
         };
-        let points = model
-            .lanes
+        let points = board
+            .groups
             .iter()
+            .flat_map(|group| &group.lanes)
             .flat_map(|(lane, entries)| entries.iter().map(|entry| (entry.id.clone(), *lane)))
             .collect::<Vec<_>>();
         let hotspots: Geometry = Default::default();
         let shapes = hotspots.clone();
-        let unit = model.unit.as_ref().map(|unit| unit.id.clone());
+        let geometry_for_click = geometry.clone();
+        let viewport = self.atelier_scroll.clone();
+        let scroller = self.atelier_scroll.clone();
+        let anchor = self.atelier_board_anchor.clone();
         let tx = self.sender.clone();
         let map = drawing(
             |_, _, _| (),
@@ -660,10 +774,27 @@ impl Desktop {
                     ));
                     locations.insert(id.clone(), target);
                 }
+                let seen = viewport.bounds();
+                let top = (seen.top().max(y0) - y0) * factor;
+                let bottom = (seen.bottom().min(y1) - y0) * factor;
+                if bottom > top {
+                    let frame = Bounds::new(
+                        origin + point(px(0.), top),
+                        size((x1 - x0) * factor, bottom - top),
+                    );
+                    window.paint_quad(gpui::quad(
+                        frame,
+                        px(3.),
+                        gpui::transparent_black(),
+                        px(1.),
+                        rgb(palette.focus),
+                        gpui::BorderStyle::Solid,
+                    ));
+                }
             },
         )
         .w_full()
-        .h(px(68.));
+        .h(px(112.));
         column()
             .absolute()
             .right(px(24.))
@@ -692,20 +823,22 @@ impl Desktop {
                         if let Some((id, _)) =
                             shapes.iter().find(|(_, bounds)| bounds.contains(&location))
                         {
-                            let action = if let Some(gate) = id.strip_prefix("gate:") {
-                                gates
-                                    .iter()
-                                    .find(|key| key.id == gate)
-                                    .cloned()
-                                    .map(Action::AtelierGate)
-                            } else {
-                                unit.clone()
-                                    .map(|unit| Action::AtelierSheet(unit, id.clone()))
-                            };
-                            if let Some(action) = action {
-                                let _ = tx.try_send(action);
-                                cx.stop_propagation();
+                            if let Some(key) = id
+                                .strip_prefix("gate:")
+                                .and_then(|gate| gates.iter().find(|key| key.id == gate))
+                            {
+                                let _ = tx.try_send(Action::AtelierGate(key.clone()));
+                            } else if let Some(card) = geometry_for_click.borrow().get(id) {
+                                anchor.borrow_mut().take();
+                                let view = scroller.bounds();
+                                let mut offset = scroller.offset();
+                                let max = scroller.max_offset();
+                                offset.y = (offset.y + view.top() - card.top() + px(24.))
+                                    .clamp(-max.y, px(0.));
+                                scroller.set_offset(offset);
+                                cx.refresh_windows();
                             }
+                            cx.stop_propagation();
                         }
                     }),
             )
@@ -794,10 +927,10 @@ impl Desktop {
         gate: (Option<AnyElement>, Option<&RequestKey>),
         palette: ShellPalette,
         mut preview: Option<AnyElement>,
-        cx: &App,
-    ) -> (Div, Geometry) {
+        paint: (&Geometry, &HashSet<&str>),
+    ) -> Div {
         let (mut gate, key) = gate;
-        let geometry: Geometry = Default::default();
+        let (geometry, working) = paint;
         let wide = columns.wired();
         let scale = if wide {
             f32::from(self.atelier_zoom) / 100.
@@ -805,27 +938,8 @@ impl Desktop {
             1.
         };
         let mut rows = column().relative().w_full().min_w_0().gap_4();
-        if columns.wired() {
-            rows = rows.child(flowing_wires(
-                geometry.clone(),
-                model.links.clone(),
-                palette,
-                self.appearance.animations,
-            ));
-        }
-        self.atelier_sheets.retain(|id, _| {
-            model
-                .lanes
-                .iter()
-                .any(|(_, entries)| entries.iter().any(|placed| &placed.id == id))
-        });
-        for placed in model.lanes.iter().flat_map(|(_, entries)| entries) {
-            self.atelier_sheets
-                .entry(placed.id.clone())
-                .or_insert_with(|| cx.focus_handle().tab_stop(true));
-        }
         let Some(unit) = &model.unit else {
-            return (rows, geometry);
+            return rows;
         };
         let child_count = model
             .lanes
@@ -907,6 +1021,7 @@ impl Desktop {
                         && matches!(&placed.sheet, Sheet::Gate(raised)
                             if key.is_some_and(|key| key.id == raised.key && key.owner_session_id == raised.owner));
                     let gate_sheet = matches!(placed.sheet, Sheet::Gate(_));
+                    let is_working = working.contains(placed.id.as_str());
                     let hue = match &placed.sheet {
                         Sheet::Prompt { .. } => Some(palette.accent_graphic),
                         Sheet::Agent => Some(status_color(unit.status, palette)),
@@ -926,12 +1041,40 @@ impl Desktop {
                         .scene_probe(&selector)
                         .relative()
                         .min_w_0()
-                        .rounded(px(8.))
                         .when(!gate_sheet, |paper| {
+                            let shadows = move |mut layers: Vec<gpui::BoxShadow>| {
+                                if is_working {
+                                    layers.push(gpui::BoxShadow {
+                                        color: super::shell::alpha(palette.accent_graphic, 0.28),
+                                        offset: point(px(0.), px(0.)),
+                                        blur_radius: px(8.),
+                                        spread_radius: px(1.),
+                                        inset: false,
+                                    });
+                                }
+                                layers
+                            };
                             paper
+                                .rounded(px(8.))
                                 .bg(rgb(palette.sheet))
-                                .shadow(super::shell::soft(palette))
-                                .hover(move |style| style.shadow(super::shell::raised(palette)))
+                                .shadow(shadows(super::shell::soft(palette)))
+                                .hover(move |style| {
+                                    style.shadow(shadows(super::shell::raised(palette)))
+                                })
+                        })
+                        .when(gate_sheet, |paper| {
+                            paper
+                                .rounded(px(10.))
+                                .bg(rgb(palette.sheet))
+                                .border_1()
+                                .border_color(rgb(super::shell::gate_edge(
+                                    palette,
+                                    super::shell::GATE_REST_BREATH,
+                                )))
+                                .shadow(super::shell::gate_glow(
+                                    palette.danger_graphic,
+                                    super::shell::GATE_REST_BREATH,
+                                ))
                         })
                         .when_some(hue, |paper, hue| {
                             paper.child(
@@ -945,7 +1088,7 @@ impl Desktop {
                                     .bg(rgb(hue)),
                             )
                         });
-                    if columns.wired() {
+                    {
                         paper = paper.child(
                             drawing(
                                 move |bounds, _, _| {
@@ -971,7 +1114,9 @@ impl Desktop {
                         atelier::neighbor(model, &placed.id, direction).map(|id| (key, id))
                     })
                     .collect::<Vec<_>>();
-                    if let (Some((request, decisions)), Sheet::Gate(raised)) =
+                    if has_editor {
+                        paper = paper.children(gate.take());
+                    } else if let (Some((request, decisions)), Sheet::Gate(raised)) =
                         (keyed, &placed.sheet)
                     {
                         let shortcuts = decisions
@@ -984,7 +1129,7 @@ impl Desktop {
                         let tx = self.sender.clone();
                         let answer = request.clone();
                         let targets = self.atelier_sheets.clone();
-                        let mut row = div().flex().gap_1p5();
+                        let mut row = div().flex().flex_wrap().gap_x_3().gap_y_1().min_w_0();
                         for (label, decision) in decisions {
                             let hint = super::requests::decision_key(label).unwrap_or_default();
                             let (tx, answer) = (self.sender.clone(), request.clone());
@@ -1020,25 +1165,25 @@ impl Desktop {
                                     cx.stop_propagation();
                                 }
                             })
+                            .child(gate_header(raised, palette))
                             .child(
                                 column()
-                                    .gap_2()
-                                    .p_3()
-                                    .child(
-                                        kicker(
-                                            format!("▲ {} GATE", raised.kind.to_uppercase()),
-                                            palette,
-                                        )
-                                        .text_color(rgb(palette.danger_ink)),
-                                    )
+                                    .gap_3()
+                                    .px_4()
+                                    .py_3()
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .line_clamp(2)
+                                            .line_clamp(3)
                                             .text_ellipsis()
-                                            .font_family("Georgia")
-                                            .text_size(px(20.))
-                                            .line_height(px(26.))
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(6.))
+                                            .bg(rgb(palette.recess))
+                                            .font_family("Menlo")
+                                            .text_size(px(12.))
+                                            .line_height(px(18.))
+                                            .text_color(rgb(palette.ink))
                                             .child(view::safe_text(&raised.title)),
                                     )
                                     .child(row),
@@ -1075,8 +1220,6 @@ impl Desktop {
                             }
                         });
                         paper = paper.child(button);
-                    } else if has_editor {
-                        paper = paper.children(gate.take());
                     } else {
                         paper = paper.child(div().p_3().child(card));
                     }
@@ -1120,6 +1263,29 @@ impl Desktop {
                                 .child(attachments),
                         );
                     }
+                    if is_working {
+                        #[cfg(feature = "visual-fixture")]
+                        let selector = format!("atelier-working-edge-{}", placed.id);
+                        paper = paper.child(
+                            drawing(
+                                |_, _, _| (),
+                                move |bounds, (), window, _| {
+                                    #[cfg(feature = "visual-fixture")]
+                                    super::visual_fixture::record(&selector, bounds);
+                                    window.paint_quad(gpui::quad(
+                                        bounds,
+                                        px(8.),
+                                        gpui::transparent_black(),
+                                        px(1.),
+                                        rgb(palette.accent_graphic),
+                                        gpui::BorderStyle::Solid,
+                                    ));
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        );
+                    }
                     let sheet = if self.appearance.animations {
                         super::motion::rise(
                             paper,
@@ -1135,8 +1301,44 @@ impl Desktop {
             }
             rows = rows.child(row);
         }
-        (rows, geometry)
+        rows
     }
+}
+
+fn working_agents<'a>(
+    board: &'a atelier::Board,
+    input: &atelier::Input<'_>,
+    main_working: bool,
+    live_children: bool,
+) -> HashSet<&'a str> {
+    let blocked = |id: &str| input.gates.iter().any(|gate| gate.owner == id);
+    let main_working = main_working && input.session.is_some_and(|id| !blocked(id));
+    board
+        .groups
+        .iter()
+        .flat_map(|group| {
+            let main_working = main_working
+                && group
+                    .unit
+                    .as_ref()
+                    .is_some_and(|unit| unit.status == Status::Running);
+            group
+                .lanes
+                .iter()
+                .filter(|(lane, _)| *lane == Lane::Agents)
+                .flat_map(|(_, sheets)| sheets)
+                .filter(move |placed| match &placed.sheet {
+                    Sheet::Agent => main_working,
+                    Sheet::Subagent(child) => {
+                        live_children
+                            && child.status == "running"
+                            && !blocked(child.session_id.as_str())
+                    }
+                    _ => false,
+                })
+                .map(|placed| placed.id.as_str())
+        })
+        .collect()
 }
 
 fn status_color(status: Status, palette: ShellPalette) -> u32 {
@@ -1161,6 +1363,49 @@ fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
         Sheet::Shells { .. } => "Open shell details in Focus Sheet".into(),
         Sheet::Gate(gate) => format!("Review {}", view::safe_text(&gate.title)),
     }
+}
+
+/// The inset header of a Board gate card: the danger dot, the request kind and its summary,
+/// over a hairline divider.
+fn gate_header(gate: &Gate, palette: ShellPalette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .px_4()
+        .py_2p5()
+        .border_b_1()
+        .border_color(rgb(palette.divider))
+        .font_family("Menlo")
+        .text_size(px(12.))
+        .child(
+            div()
+                .flex_none()
+                .size(px(7.))
+                .rounded_full()
+                .bg(rgb(palette.danger_graphic)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(palette.danger_ink))
+                .child(gate.kind.to_lowercase()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(palette.tertiary_ink))
+                .child("·"),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(palette.secondary_ink))
+                .child(view::safe_text(&gate.title)),
+        )
 }
 
 fn kicker(label: impl Into<SharedString>, palette: ShellPalette) -> Div {
@@ -1436,11 +1681,16 @@ fn sheet_body(
         ),
         Sheet::Gate(gate) => card
             .child(
-                kicker(format!("▲ {} GATE", gate.kind.to_uppercase()), palette)
-                    .text_color(rgb(palette.danger_ink)),
+                gate_header(gate, palette)
+                    .mx(px(-16. * scale))
+                    .mt(px(-16. * scale)),
             )
-            .child(text(&gate.title))
-            .child(text("Review request")),
+            .child(text(&gate.title).text_color(rgb(palette.ink)))
+            .child(
+                kicker("Open to review", palette)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.accent_graphic)),
+            ),
     }
 }
 
@@ -1471,8 +1721,6 @@ const DASH: f32 = 6.;
 const GAP: f32 = 5.;
 const ARROW_LENGTH: f32 = 10.;
 const ARROW_HALF_WIDTH: f32 = 5.5;
-const FLOW_TOTAL: f32 = 4.;
-const DRAW_IN: f32 = 0.1;
 const MARCH_PERIODS: f32 = 5.;
 const RESTING_BREATH: f32 = 0.6;
 const BOW: f32 = 22.;
@@ -1683,14 +1931,23 @@ fn paint_pending(
         breath,
         cycle,
     } = motion;
+    if progress <= 0. {
+        return;
+    }
     let color = palette.danger_graphic;
     let total = length(curve);
     let visible = total * progress;
-    let shown = trace(curve, 0., visible);
+    let partial;
+    let shown = if progress < 1. {
+        partial = trace(curve, 0., visible);
+        &partial[..]
+    } else {
+        curve
+    };
     for (width, base, swing) in [(11., 0.07, 0.1), (5., 0.12, 0.16)] {
         stroke_line(
             window,
-            &shown,
+            shown,
             width,
             super::shell::alpha(color, base + swing * breath),
         );
@@ -1718,7 +1975,7 @@ fn paint_pending(
         let head = ((cycle + unit(key_hash(key), 24)).fract()) * total;
         for step in 0..COMET_DOTS {
             let behind = step as f32 * 5.;
-            if head < behind {
+            if head < behind || head - behind > visible {
                 continue;
             }
             let at = point_at(curve, head - behind);
@@ -1734,49 +1991,68 @@ fn paint_pending(
             }
         }
     }
-    if progress > 0. {
-        let origin = (curve[0].0 + 5., curve[0].1);
-        disc(
-            window,
-            origin,
-            7. + 5. * breath,
-            super::shell::alpha(color, 0.14 + 0.22 * breath),
-        );
-        window.paint_quad(gpui::quad(
-            Bounds::new(
-                point(px(origin.0 - 4.), px(origin.1 - 4.)),
-                size(px(8.), px(8.)),
-            ),
-            px(4.),
-            rgb(palette.sheet),
-            px(1.5),
-            rgb(color),
-            gpui::BorderStyle::Solid,
-        ));
+    let origin = (curve[0].0 + 5., curve[0].1);
+    disc(
+        window,
+        origin,
+        7. + 5. * breath,
+        super::shell::alpha(color, 0.14 + 0.22 * breath),
+    );
+    window.paint_quad(gpui::quad(
+        Bounds::new(
+            point(px(origin.0 - 4.), px(origin.1 - 4.)),
+            size(px(8.), px(8.)),
+        ),
+        px(4.),
+        rgb(palette.sheet),
+        px(1.5),
+        rgb(color),
+        gpui::BorderStyle::Solid,
+    ));
+    if progress < 1. {
+        return;
     }
-    if progress >= 1. {
-        let tip = curve[curve.len() - 1];
-        disc(
-            window,
-            tip,
-            9. + 6. * breath,
-            super::shell::alpha(color, 0.12 + 0.2 * breath),
-        );
-        let [tip, left, right] = arrowhead(curve);
-        let mut head = gpui::PathBuilder::fill();
-        head.move_to(point(px(tip.0), px(tip.1)));
-        head.line_to(point(px(left.0), px(left.1)));
-        head.line_to(point(px(right.0), px(right.1)));
-        head.close();
-        if let Ok(head) = head.build() {
-            window.paint_path(head, rgb(color));
+    let tip = curve[curve.len() - 1];
+    disc(
+        window,
+        tip,
+        9. + 6. * breath,
+        super::shell::alpha(color, 0.12 + 0.2 * breath),
+    );
+    let [tip, left, right] = arrowhead(curve);
+    let mut head = gpui::PathBuilder::fill();
+    head.move_to(point(px(tip.0), px(tip.1)));
+    head.line_to(point(px(left.0), px(left.1)));
+    head.line_to(point(px(right.0), px(right.1)));
+    head.close();
+    if let Ok(head) = head.build() {
+        window.paint_path(head, rgb(color));
+    }
+}
+
+struct Wire {
+    link: atelier::Link,
+    working: bool,
+}
+
+impl Wire {
+    fn new(link: &atelier::Link, working: &HashSet<&str>) -> Self {
+        Self {
+            link: link.clone(),
+            working: link.tone == atelier::Tone::Structure && working.contains(link.to.as_str()),
         }
     }
 }
 
+fn working_trace(curve: &[(f32, f32)], phase: f32) -> Vec<(f32, f32)> {
+    let total = length(curve);
+    let head = phase * (total + 18.);
+    trace(curve, (head - 18.).max(0.), head.min(total))
+}
+
 fn wires(
     geometry: Geometry,
-    links: Vec<atelier::Link>,
+    wires: Rc<[Wire]>,
     palette: ShellPalette,
     motion: Motion,
 ) -> gpui::Canvas<()> {
@@ -1785,8 +2061,11 @@ fn wires(
         move |_, (), window, _| {
             #[cfg(feature = "visual-fixture")]
             super::visual_fixture::record_paint("wires");
+            if motion.progress <= 0. {
+                return;
+            }
             let geometry = geometry.borrow();
-            for link in &links {
+            for Wire { link, working } in wires.iter() {
                 let Some((from, to)) = geometry.get(&link.from).zip(geometry.get(&link.to)) else {
                     continue;
                 };
@@ -1812,27 +2091,78 @@ fn wires(
                     (start, end, point(bend, start.y), point(bend, end.y))
                 };
                 let curve = bezier(start, end, a, b);
-                let visible = length(&curve) * motion.progress;
                 let color = match link.tone {
                     atelier::Tone::Structure => palette.accent_graphic,
                     atelier::Tone::Pending => palette.danger_graphic,
                     atelier::Tone::Settled => palette.success_graphic,
                 };
-                stroke_line(window, &trace(&curve, 0., visible), 1.8, rgb(color).into());
-                for (endpoint, reached) in
-                    [(start, motion.progress > 0.), (end, motion.progress >= 1.)]
-                {
-                    if reached {
-                        window.paint_quad(gpui::quad(
-                            Bounds::new(endpoint - point(px(4.), px(4.)), size(px(8.), px(8.))),
-                            px(4.),
-                            rgb(palette.sheet),
-                            px(1.5),
-                            rgb(color),
-                            gpui::BorderStyle::Solid,
-                        ));
-                    }
+                let partial;
+                let shown = if motion.progress < 1. {
+                    partial = trace(&curve, 0., length(&curve) * motion.progress);
+                    &partial[..]
+                } else {
+                    &curve
+                };
+                stroke_line(window, shown, 1.8, rgb(color).into());
+                if *working && let Some(cycle) = motion.cycle {
+                    let phase = (cycle + unit(key_hash(&link.to), 24)).fract();
+                    let highlight = working_trace(&curve, phase);
+                    stroke_line(window, &highlight, 6., super::shell::alpha(color, 0.28));
+                    stroke_line(window, &highlight, 3., rgb(color).into());
+                    #[cfg(feature = "visual-fixture")]
+                    super::visual_fixture::record_wire(
+                        &format!("working:{}>{}", link.from, link.to),
+                        &highlight,
+                    );
                 }
+                for endpoint in std::iter::once(start).chain((motion.progress >= 1.).then_some(end))
+                {
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(endpoint - point(px(4.), px(4.)), size(px(8.), px(8.))),
+                        px(4.),
+                        rgb(palette.sheet),
+                        px(1.5),
+                        rgb(color),
+                        gpui::BorderStyle::Solid,
+                    ));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The chronology of the Board: an elbow in the left gutter from each prompt sheet to the
+/// next one, drawn in a quiet solid line with a node at both ends so it never reads as a
+/// dependency wire.
+fn chronology(
+    geometry: Geometry,
+    sequence: Vec<(String, String)>,
+    palette: ShellPalette,
+) -> gpui::Canvas<()> {
+    drawing(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            let geometry = geometry.borrow();
+            for (from, to) in &sequence {
+                let Some((a, b)) = geometry.get(from).zip(geometry.get(to)) else {
+                    continue;
+                };
+                let rail = f32::from(a.left().min(b.left())) - 14.;
+                let (y0, y1) = (f32::from(a.top()) + 22., f32::from(b.top()) + 22.);
+                let points = [
+                    (f32::from(a.left()), y0),
+                    (rail, y0),
+                    (rail, y1),
+                    (f32::from(b.left()), y1),
+                ];
+                #[cfg(feature = "visual-fixture")]
+                super::visual_fixture::record_wire(&format!("sequence:{from}>{to}"), &points);
+                let color: gpui::Hsla = rgb(palette.subtle).into();
+                stroke_line(window, &points, 1.5, color);
+                disc(window, points[0], 3., color);
+                disc(window, points[3], 3.5, rgb(palette.accent_graphic).into());
             }
         },
     )
@@ -1879,67 +2209,55 @@ fn arrowhead(curve: &[(f32, f32)]) -> [(f32, f32); 3] {
     ]
 }
 
-fn pulses(links: &[atelier::Link], animate: bool) -> bool {
-    animate && links.iter().any(|link| link.tone == atelier::Tone::Pending)
+fn pulses(wires: &[Wire], animate: bool) -> bool {
+    animate
+        && wires
+            .iter()
+            .any(|wire| wire.working || wire.link.tone == atelier::Tone::Pending)
 }
 
 fn flowing_wires(
     geometry: Geometry,
-    links: Vec<atelier::Link>,
+    links: Rc<[Wire]>,
     palette: ShellPalette,
     animate: bool,
 ) -> AnyElement {
     if !animate || links.is_empty() {
         return wires(geometry, links, palette, CALM).into_any_element();
     }
-    let id = links
-        .iter()
-        .map(|link| format!("{}>{}", link.from, link.to))
-        .collect::<Vec<_>>()
-        .join(",");
-    if pulses(&links, animate) {
-        return super::motion::pulse(
-            wires(geometry.clone(), links.clone(), palette, CALM),
-            gpui::ElementId::Name(format!("atelier-pending-{id}").into()),
-            move |delta| {
-                wires(
-                    geometry.clone(),
-                    links.clone(),
-                    palette,
-                    Motion {
-                        progress: 1.,
-                        phase: delta * MARCH_PERIODS * (DASH + GAP),
-                        breath: super::motion::breath(delta),
-                        cycle: Some(delta),
-                    },
-                )
-            },
+    if !pulses(&links, animate) {
+        let id = links
+            .iter()
+            .map(|wire| format!("{}>{}", wire.link.from, wire.link.to))
+            .collect::<Vec<_>>()
+            .join(",");
+        let frame = move |progress| {
+            wires(
+                geometry.clone(),
+                links.clone(),
+                palette,
+                Motion { progress, ..CALM },
+            )
+        };
+        return super::motion::draw_in(
+            frame(0.),
+            gpui::ElementId::Name(format!("atelier-wires-{id}").into()),
+            frame,
         );
     }
-    super::motion::flow(
-        wires(
-            geometry.clone(),
-            links.clone(),
-            palette,
-            Motion {
-                progress: 0.,
-                phase: 0.,
-                breath: 0.,
-                cycle: None,
-            },
-        ),
-        gpui::ElementId::Name(format!("atelier-wires-{id}").into()),
-        Duration::from_secs_f32(FLOW_TOTAL),
+    super::motion::pulse(
+        wires(geometry.clone(), links.clone(), palette, CALM),
+        gpui::ElementId::Name("atelier-board-wires".into()),
         move |delta| {
             wires(
                 geometry.clone(),
                 links.clone(),
                 palette,
                 Motion {
-                    progress: (delta / DRAW_IN).min(1.),
-                    phase: delta * FLOW_TOTAL * 10.,
-                    breath: 0.,
-                    cycle: None,
+                    progress: 1.,
+                    phase: delta * MARCH_PERIODS * (DASH + GAP),
+                    breath: super::motion::breath(delta),
+                    cycle: Some(delta),
                 },
             )
         },
@@ -1950,22 +2268,133 @@ fn flowing_wires(
 mod tests {
     use super::*;
 
-    fn link(tone: atelier::Tone) -> atelier::Link {
-        atelier::Link {
-            from: "gate:a".into(),
-            to: "agent:u".into(),
-            tone,
-        }
-    }
-
     #[test]
-    fn wires_pulse_only_while_a_pending_wire_exists_and_animations_are_on() {
-        let pending = [link(atelier::Tone::Structure), link(atelier::Tone::Pending)];
-        let settled = [link(atelier::Tone::Structure), link(atelier::Tone::Settled)];
+    fn pending_wires_keep_their_loop_only_when_motion_is_allowed() {
+        let wire = |tone| {
+            Wire::new(
+                &atelier::Link {
+                    from: "gate:a".into(),
+                    to: "agent:u".into(),
+                    tone,
+                },
+                &HashSet::new(),
+            )
+        };
+        let pending = [wire(atelier::Tone::Structure), wire(atelier::Tone::Pending)];
+        let settled = [wire(atelier::Tone::Structure), wire(atelier::Tone::Settled)];
         assert!(pulses(&pending, true));
         assert!(!pulses(&pending, false));
         assert!(!pulses(&settled, true));
         assert!(!pulses(&[], true));
+    }
+
+    #[test]
+    fn board_wires_loop_for_reported_work_without_a_pending_gate() {
+        let units = atelier::units(
+            &[ui::Message {
+                id: "prompt".into(),
+                created: 1,
+                streaming: false,
+                author: "You".into(),
+                text: "Check the layout".into(),
+                from_user: true,
+                delivery: ui::DeliveryStatus::Read,
+                parts: Vec::new(),
+            }],
+            true,
+        );
+        let children = [
+            ("child", "running"),
+            ("starting", "starting"),
+            ("waiting", "waiting"),
+            ("completed", "completed"),
+        ]
+        .map(|(id, status)| ui::TeamChild {
+            session_id: id.into(),
+            status: status.into(),
+            created: Some(2),
+            ..Default::default()
+        });
+        let mut input = atelier::Input {
+            session: Some("root"),
+            units: &units,
+            children: &children,
+            origins: None,
+            gates: Vec::new(),
+            older_history: false,
+            picked: None,
+        };
+        let board = atelier::board(&input);
+        let links = &board.groups[0].links;
+        let working = working_agents(&board, &input, true, true);
+        let wires = links
+            .iter()
+            .map(|link| Wire::new(link, &working))
+            .collect::<Vec<_>>();
+        assert!(
+            pulses(&wires, true),
+            "working agents need moving links without a gate"
+        );
+        assert!(!pulses(&wires, false));
+        assert_eq!(working, HashSet::from(["agent:prompt", "subagent:child"]));
+        assert_eq!(
+            wires
+                .iter()
+                .filter(|wire| wire.working)
+                .map(|wire| (wire.link.from.as_str(), wire.link.to.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("prompt:prompt", "agent:prompt"),
+                ("agent:prompt", "subagent:child")
+            ],
+        );
+        assert_eq!(
+            working_agents(&board, &input, false, true),
+            HashSet::from(["subagent:child"])
+        );
+        assert_eq!(
+            working_agents(&board, &input, true, false),
+            HashSet::from(["agent:prompt"])
+        );
+        let inactive = working_agents(&board, &input, false, false);
+        assert!(!pulses(
+            &links
+                .iter()
+                .map(|link| Wire::new(link, &inactive))
+                .collect::<Vec<_>>(),
+            true
+        ));
+
+        input.gates.push(Gate {
+            key: "pending".into(),
+            kind: "Permission",
+            title: "Review a request".into(),
+            owner: "child".into(),
+        });
+        let gated = atelier::board(&input);
+        assert_eq!(
+            working_agents(&gated, &input, true, true),
+            HashSet::from(["agent:prompt"])
+        );
+        input.gates[0].owner = "root".into();
+        let gated = atelier::board(&input);
+        assert_eq!(
+            working_agents(&gated, &input, true, true),
+            HashSet::from(["subagent:child"])
+        );
+    }
+
+    #[test]
+    fn the_working_highlight_moves_toward_the_destination_without_changing_the_curve() {
+        let curve = [(0., 0.), (100., 0.)];
+        for (phase, expected) in [(0.25, [11.5, 29.5]), (0.75, [70.5, 88.5])] {
+            let highlight = working_trace(&curve, phase);
+            assert_eq!(highlight.len(), 2);
+            for ((x, y), expected_x) in highlight.into_iter().zip(expected) {
+                assert!((x - expected_x).abs() < 0.001);
+                assert_eq!(y, 0.);
+            }
+        }
     }
 
     fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {

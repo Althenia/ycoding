@@ -110,7 +110,7 @@ test("shared adapters render turn-scoped diffs, staged revert and compact detail
   expect(activity).toContain('class="rl-activity-row__body"')
   expect(activity).toContain("Load older subagents")
   const context = renderToString(() => createComponent(SharedContextBreakdownPanel, { used: "24K", capacity: "128K", remaining: 104000, label: "19% used", modelLabel: "model", providerLabel: "provider" }))
-  for (const text of ['class="companion__context-eyebrow rl-pane-kicker"', 'class="rl-context-total"', '<p class="rl-context-summary">104,000 remaining · 19% used</p>', '<p class="rl-context-meta">Provider: provider · Model: model</p>']) expect(context).toContain(text)
+  for (const text of ['class="companion__context-eyebrow companion__heading"', 'class="rl-context-total"', '<p class="rl-context-summary">104,000 remaining · 19% used</p>', '<p class="rl-context-meta">Provider: provider · Model: model</p>']) expect(context).toContain(text)
   expect(context).not.toContain("rl-draft-estimate")
   const draft = renderToString(() => createComponent(SharedContextBreakdownPanel, { used: "24K", draftTokens: 1200 }))
   expect(draft).toContain('<p class="rl-draft-estimate">Draft estimate · 1,200 tokens</p>')
@@ -173,8 +173,8 @@ test("companion tabs expose labels, selection and panel relationships", () => {
 
 test("context breakdown renders measured totals, remaining tokens and seven categories", () => {
   const html = renderToString(() => createComponent(SharedContextBreakdownPanel, { used: "24K", capacity: "128K", label: "19% used", remaining: 104000, modelLabel: "sample · model", breakdown: { system: 1, tools: 1, user: 1, assistant: 1, reasoning: 1, toolCalls: 1, other: 1 } }))
-  for (const text of ['<p class="companion__context-eyebrow rl-pane-kicker">Active window</p>', '<p class="rl-context-total"><strong class="companion__context-total">24K</strong><span class="companion__context-capacity">/ 128K tokens</span></p>', "104,000 remaining · 19% used", "Model: sample · model", "Tool calls", "Estimated input breakdown by category, separate from provider-reported window tokens and cumulative spend."]) expect(html).toContain(text)
-  for (const text of ["ACTIVE WINDOW", "<h2", "title="]) expect(html).not.toContain(text)
+  for (const text of ['<h2 class="companion__context-eyebrow companion__heading">Active window</h2>', '<p class="rl-context-total"><strong class="companion__context-total">24K</strong><span class="companion__context-capacity">/ 128K tokens</span></p>', "104,000 remaining · 19% used", "Model: sample · model", "Tool calls", "Estimated input breakdown by category, separate from provider-reported window tokens and cumulative spend."]) expect(html).toContain(text)
+  for (const text of ["ACTIVE WINDOW", "title="]) expect(html).not.toContain(text)
   expect(html.match(/class="companion__context-row"/g)?.length).toBe(7)
   expect(html.match(/class="companion__context-bar-segment"[^>]*aria-hidden="true"/g)?.length).toBe(7)
   expect(html).toContain('<dt><span class="companion__context-swatch" data-category="toolCalls" aria-hidden="true"></span>Tool calls</dt><dd class="companion__context-count">1</dd><dd class="companion__context-percent">14.3%</dd>')
@@ -298,7 +298,7 @@ test("changes scope is an owned select that filters the existing file set and re
   expect(bare).toContain("<strong>Session changes</strong>")
 })
 
-test("the full changes action is an outlined pill with a file icon and keeps its label and callback", () => {
+test("the full changes action keeps its file icon and configurable label", () => {
   const html = renderToString(() => createComponent(SharedChangesSurface, { files: [], onOpenFullChanges: () => {} }))
   expect(html).toMatch(/<button[^>]*class="rl-btn rl-changes-open-full"[^>]*><span class="rl-changes-open-full__icon" aria-hidden="true"><svg/)
   expect(html).toContain("<span>Open full changes page</span>")
@@ -308,7 +308,7 @@ test("the full changes action is an outlined pill with a file icon and keeps its
 
 test("the activity refresh keeps its button semantics and name and gains the refresh icon", () => {
   const html = renderToString(() => createComponent(SharedCompanionSurface, { active: "activity", onSelect: () => {}, onRefresh: () => {}, activityContent: "Activity", changesContent: "Changes" }))
-  expect(html).toMatch(/<button[^>]*class="button button--secondary button--small"[^>]*><svg[^>]*aria-hidden="true"[\s\S]*?<\/svg><span>Refresh<\/span><\/button>/)
+  expect(html).toMatch(/<button[^>]*class="companion__action"[^>]*><svg[^>]*aria-hidden="true"[\s\S]*?<\/svg><span>Refresh<\/span><\/button>/)
   expect(renderToString(() => createComponent(SharedCompanionSurface, { active: "activity", onSelect: () => {}, activityContent: "Activity", changesContent: "Changes" }))).not.toContain("Refresh")
 })
 
@@ -716,10 +716,6 @@ test("collapsed transcript disclosures and edited files stay one quiet row until
   for (const text of [
     ".rl-edited-card.file-change-card:not([data-panel]) .rl-edited-actions .rl-btn { min-block-size:24px; padding-inline:var(--yc-space-2); border-color:transparent; background:transparent;",
     ".rl-edited-card.file-change-card:not([data-panel]) .rl-edited-actions .rl-btn:hover { background:var(--yc-plane-hover); }",
-    ".rl-companion-head .rl-pane-policy button { display:inline-flex; align-items:center; white-space:nowrap; }",
-    ".rl-context-panel .rl-btn { display:inline-flex; align-items:center; justify-content:center; justify-self:start; gap:var(--yc-space-2); min-block-size:30px; padding-inline:var(--yc-space-3); border:1px solid var(--yc-line-field); border-radius:var(--yc-radius-pill); background:transparent;",
-    "@media (pointer: coarse) { .rl-context-panel .rl-btn { min-block-size:var(--yc-hit-min); } }",
-    "#companion-context .rl-context-panel .companion__context-eyebrow { color:var(--yc-ink-secondary); font-family:var(--yc-font-mono);",
     ".rl-page .ws-host .ws-location > svg { display:block; grid-row:1; grid-column:1; align-self:center; }",
     ".rl-page .rl-workspace-search .rl-input-icon input[type=\"search\"] { min-block-size:28px; }",
   ]) expect(css).toContain(text)

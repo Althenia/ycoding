@@ -108,10 +108,13 @@ enum Scene {
     AtelierFocus,
     AtelierFocusDetails,
     AtelierProcessing,
+    AtelierProcessingBoard,
     AtelierCompanionWindow,
     AtelierTimeline,
     AtelierTimelineV2,
+    AtelierRecovery,
     AtelierHome,
+    AtelierTools,
     AtelierHomeV2,
     AtelierSwitcher,
     AtelierSettings,
@@ -125,6 +128,8 @@ enum Scene {
     AtelierPalette,
     AtelierPaletteCalm,
     AtelierPaletteEmpty,
+    AtelierOffline,
+    AtelierSlash,
 }
 
 const PALETTE_QUERIES: [&str; 6] = ["", "v", "vi", "vie", "view", "viewz"];
@@ -162,6 +167,7 @@ impl Scene {
             Self::AtelierDefault | Self::AtelierTeam => Some(None),
             Self::AtelierCanvas
             | Self::AtelierDaylight
+            | Self::AtelierProcessingBoard
             | Self::AtelierSwitcher
             | Self::AtelierGates => Some(Some(crate::atelier::View::Canvas)),
             Self::AtelierFocus
@@ -170,8 +176,9 @@ impl Scene {
             | Self::AtelierCompanionWindow
             | Self::AtelierPalette
             | Self::AtelierPaletteCalm
-            | Self::AtelierPaletteEmpty => Some(Some(crate::atelier::View::Focus)),
-            Self::AtelierTimeline | Self::AtelierTimelineV2 => {
+            | Self::AtelierPaletteEmpty
+            | Self::AtelierSlash => Some(Some(crate::atelier::View::Focus)),
+            Self::AtelierTimeline | Self::AtelierTimelineV2 | Self::AtelierRecovery => {
                 Some(Some(crate::atelier::View::Timeline))
             }
             _ => None,
@@ -191,10 +198,13 @@ impl Scene {
             "atelier-focus" => Ok(Self::AtelierFocus),
             "atelier-focus-details" => Ok(Self::AtelierFocusDetails),
             "atelier-processing" => Ok(Self::AtelierProcessing),
+            "atelier-processing-board" => Ok(Self::AtelierProcessingBoard),
             "atelier-companion-window" => Ok(Self::AtelierCompanionWindow),
             "atelier-timeline" => Ok(Self::AtelierTimeline),
             "atelier-timeline-v2" => Ok(Self::AtelierTimelineV2),
+            "atelier-recovery" => Ok(Self::AtelierRecovery),
             "atelier-home" => Ok(Self::AtelierHome),
+            "atelier-tools" => Ok(Self::AtelierTools),
             "atelier-home-v2" => Ok(Self::AtelierHomeV2),
             "atelier-switcher" => Ok(Self::AtelierSwitcher),
             "atelier-settings" => Ok(Self::AtelierSettings),
@@ -208,6 +218,8 @@ impl Scene {
             "atelier-palette" => Ok(Self::AtelierPalette),
             "atelier-palette-calm" => Ok(Self::AtelierPaletteCalm),
             "atelier-palette-empty" => Ok(Self::AtelierPaletteEmpty),
+            "atelier-offline" => Ok(Self::AtelierOffline),
+            "atelier-slash" => Ok(Self::AtelierSlash),
             _ => Err("unknown visual scene".into()),
         }
     }
@@ -225,7 +237,8 @@ impl Scene {
 
     fn state(self) -> State {
         match self {
-            Self::AtelierHome => return pages::connected(Page::Chat),
+            Self::AtelierHome | Self::AtelierTools => return pages::connected(Page::Chat),
+            Self::AtelierOffline => return pages::offline(),
             Self::AtelierHomeV2 => return home_state(),
             Self::AtelierSettings => return pages::settings(),
             Self::AtelierUsage => return pages::usage(),
@@ -248,10 +261,13 @@ impl Scene {
         }
         if matches!(
             self,
-            Self::AtelierPaletteCalm | Self::AtelierPaletteEmpty | Self::AtelierProcessing
+            Self::AtelierPaletteCalm
+                | Self::AtelierPaletteEmpty
+                | Self::AtelierProcessing
+                | Self::AtelierProcessingBoard
         ) {
             let mut state = atelier_state();
-            if self == Self::AtelierProcessing {
+            if matches!(self, Self::AtelierProcessing | Self::AtelierProcessingBoard) {
                 if let Some(session) = state.chat.session.as_mut() {
                     session.waiting = false;
                 }
@@ -269,6 +285,36 @@ impl Scene {
         }
         if self == Self::AtelierTimelineV2 {
             return timeline_state();
+        }
+        if self == Self::AtelierRecovery {
+            let mut state = atelier_state();
+            let row = state.chat.session.as_mut().unwrap();
+            row.running = false;
+            row.waiting = false;
+            state.chat.requests = Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: Vec::new(),
+            });
+            state.chat.transcript = Read::Failed(
+                workspace::WorkspaceError::SnapshotUnavailable("Session store unavailable".into())
+                    .to_string(),
+            );
+            state.chat.pending_inputs = Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: vec![
+                    ui::PendingInput {
+                        id: "msg_first".into(),
+                        text: "Summarize the changes so far.".into(),
+                        delivery: ui::PendingDelivery::Steer,
+                    },
+                    ui::PendingInput {
+                        id: "msg_second".into(),
+                        text: "Check the remaining items.".into(),
+                        delivery: ui::PendingDelivery::Queue,
+                    },
+                ],
+            });
+            return state;
         }
         if self.atelier().is_some() {
             return atelier_state();
@@ -1018,6 +1064,9 @@ pub fn capture_frames(
                                 desktop.draft.directory = Some("/workspace/ycoding".into());
                             }
                             desktop.atelier_switcher = scene == Scene::AtelierSwitcher;
+                            if scene == Scene::AtelierTools {
+                                desktop.open_tools(palette::SessionTool::EditDraft, false, window, cx);
+                            }
                             if scene.palette_open() {
                                 desktop.palette.open();
                             }
@@ -1025,6 +1074,12 @@ pub fn capture_frames(
                                 desktop.palette.set_query("zzz".into());
                             }
                             desktop.atelier_details = scene == Scene::AtelierFocusDetails;
+                            if scene == Scene::AtelierSlash {
+                                desktop.draft.edit("/".into());
+                                desktop.caret = 1;
+                                desktop.draft_sync = true;
+                                desktop.update_inputs();
+                            }
                             if scene == Scene::Streaming {
                                 desktop.companion.state.open = true;
                                 desktop.companion.state.tab = model::Tab::Running;
@@ -1182,6 +1237,21 @@ pub fn capture_frames(
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
                     |(viewport, scale, docked, desktop_view, display, listing, image)| {
                         let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
+                        let halo_peak = geometry.as_ref().and_then(|items| {
+                            if scene != Scene::AtelierProcessing || light {
+                                return None;
+                            }
+                            let [left, top, width, height] = *items.get("processing-edge")?;
+                            let start = ((left + 18.) * scale).ceil() as u32;
+                            let end = ((left + width - 18.) * scale).floor() as u32;
+                            [top - 1., top + height + 0.5].into_iter().flat_map(|y| {
+                                let y = (y * scale).floor() as u32;
+                                (start..end).map(move |x| (x, y))
+                            }).filter_map(|(x, y)| {
+                                let [r, g, b, _] = image.get_pixel_checked(x, y)?.0;
+                                Some(r.max(g).max(b))
+                            }).max()
+                        });
                         if matches!(scene, Scene::ContextMeter | Scene::ContextBreakdown) {
                             let viewport = (f32::from(viewport.width), f32::from(viewport.height));
                             if viewport != (f32::from(width), f32::from(height)) {
@@ -1224,6 +1294,7 @@ pub fn capture_frames(
                             "atelierView": desktop_view,
                             "palette": listing.0,
                             "glow": listing.1,
+                            "haloPeak": halo_peak,
                             "appearance": if light { "light" } else { "dark" },
                             "nativeComposerMirrored": true,
                             "animations": animated,

@@ -10,6 +10,7 @@ pub mod monitoring;
 pub mod quota;
 pub mod recall;
 pub mod terminal;
+pub mod transcript;
 pub mod usage;
 mod wire;
 

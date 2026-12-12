@@ -1,8 +1,8 @@
 panel 0 0 80 24
-| ◆ ycoding   Palette keyboa…   BOARD   FOCUS   TIMELINE   ● ready   ● SANDBOXED
-~1:-/0d1320 1:ff876b/0d1320b 1:-/0d1320 1:ff8f66/0d1320b 1:ff9862/0d1320b 1:ffa160/0d1320b 1:fea95f/0d1320b 1:fcb261/0d1320b 1:f9bb65/0d1320b 1:f6c36b/0d1320b 3:-/0d1320 7:f2efe9/0d1320b 1:-/0d1320 7:f2efe9/0d1320b 3:-/0d1320 5:9aa6be/0d1320 3:-/0d1320 5:82b4ff/0d1320b 3:-/0d1320 8:9aa6be/0d1320 3:-/0d1320 1:b6c0d4/0d1320 1:-/0d1320 5:b6c0d4/0d1320 3:-/0d1320 1:6ee0a8/0d1320 1:-/0d1320 9:6ee0a8/0d1320 1:-/0d1320
-|                                       ▔▔▔▔▔
-~39:-/111622 5:82b4ff/111622 36:-/111622
+| YCoding   Palette keyboard   BOARD   FOCUS   TIMELINE    ● ready   ● SANDBOXED
+~1:-/0d1320 1:6ee0a8/0d1320b 1:ff876b/0d1320b 1:ff9364/0d1320b 1:ff9f60/0d1320b 1:feab60/0d1320b 1:fab763/0d1320b 1:f6c36b/0d1320b 3:-/0d1320 7:f2efe9/0d1320b 1:-/0d1320 8:f2efe9/0d1320b 3:-/0d1320 5:9aa6be/0d1320 3:-/0d1320 5:82b4ff/0d1320b 3:-/0d1320 8:9aa6be/0d1320 4:-/0d1320 1:b6c0d4/0d1320 1:-/0d1320 5:b6c0d4/0d1320 3:-/0d1320 1:6ee0a8/0d1320 1:-/0d1320 9:6ee0a8/0d1320 1:-/0d1320
+|                                      ▔▔▔▔▔
+~38:-/111622 5:82b4ff/111622 37:-/111622
 |
 ~80:-/111622
 |   --- a/src/a.ts

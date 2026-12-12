@@ -44,6 +44,7 @@ pub(crate) enum Command {
     VariantCycle,
     Help,
     Exit,
+    Update,
     Projects,
     Workspaces,
     Editor,
@@ -518,6 +519,14 @@ const ENTRIES: &[Entry] = &[
         "Open the YCoding documentation in your browser",
     ),
     entry(
+        Command::Update,
+        "Check for updates",
+        "System",
+        &["update"],
+        "",
+        Scope::Always,
+    ),
+    entry(
         Command::Exit,
         "Exit the app",
         "System",
@@ -655,7 +664,7 @@ const ENTRIES: &[Entry] = &[
     ),
     entry(
         Command::Find,
-        "Find in loaded history",
+        "Find in active history",
         "Session",
         &[],
         "",
@@ -1213,6 +1222,7 @@ pub(crate) fn pending_gate(app: &App) -> Option<(String, Vec<&'static str>)> {
 
 pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
     match command {
+        Command::Update => !matches!(app.updates, crate::updates::Updates::Unavailable),
         Command::Scrap => app.settings.builtin_enabled("ycoding.scrap"),
         Command::Diff => app.settings.builtin_enabled("diff-viewer"),
         _ => true,
@@ -1312,7 +1322,11 @@ pub(crate) fn options(app: &App) -> (Vec<SelectOption>, Vec<Command>) {
     let mut options: Vec<_> = entries
         .iter()
         .map(|entry| SelectOption {
-            title: if entry.command == Command::Sidebar && !crate::rail::visible(app) {
+            title: if entry.command == Command::Update
+                && let crate::updates::Updates::Available(version) = &app.updates
+            {
+                format!("Update YCoding to v{version}")
+            } else if entry.command == Command::Sidebar && !crate::rail::visible(app) {
                 "Show sidebar".into()
             } else if let Some(title) = crate::actions::title(app, entry.command)
                 .or_else(|| crate::history::title(app, entry.command))

@@ -394,6 +394,10 @@ impl Store {
         self.capability = capability;
     }
 
+    pub(crate) fn supports_kitty(&self) -> bool {
+        matches!(self.capability, Capability::Kitty { .. })
+    }
+
     pub(crate) fn begin_frame(&mut self) {
         self.now += 1;
         self.frame_terminal = 0;

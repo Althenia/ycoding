@@ -108,7 +108,7 @@ impl Service {
         &self,
         query: &InventoryQuery,
     ) -> Result<InventoryPage, Error> {
-        let projects = self.pipeline.projects().await?;
+        let projects = self.pipeline.inventory().await?;
         let page = inventory_page(
             &projects.inventory_candidates,
             Some(&projects.inventory_search),

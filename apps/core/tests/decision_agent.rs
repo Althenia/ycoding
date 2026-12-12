@@ -488,10 +488,11 @@ impl Drop for World {
     }
 }
 
-async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    ycoding_core::exec::timeout(Duration::from_secs(5), future)
-        .await
-        .expect("decision boundary did not settle")
+fn bounded<T>(
+    future: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    ycoding_core::exec::timeout(Duration::from_secs(5), Box::pin(future))
+        .map(|result| result.expect("decision boundary did not settle"))
 }
 
 fn assert_error(result: Result<JsonValue, decision::Error>, expected: &str) {

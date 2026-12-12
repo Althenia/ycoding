@@ -858,13 +858,14 @@ describe("remote store integration", () => {
 
   test("shows pagination loading only while a cursor page is pending and clears it on success or failure", async () => {
     for (const failed of [false, true]) {
+      let rejectPage = failed
       const gate = Promise.withResolvers<void>()
       const row = { id: "ses_a", title: "Alpha", time: { created: 1, updated: 1 } }
       const test = await harness({ handler: async (request) => {
         if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default"
         if (request.input.cursor === undefined) return { ok: true, value: { data: [row], cursor: { next: "next_page" } } }
         await gate.promise
-        return failed ? { ok: false, code: "internal_error", message: "Session page unavailable" }
+        return rejectPage ? { ok: false, code: "internal_error", message: "Session page unavailable" }
           : { ok: true, value: { data: [{ ...row, id: "ses_b", title: "Beta" }], cursor: {} } }
       } })
       try {
@@ -880,8 +881,18 @@ describe("remote store integration", () => {
         await pending
         expect(test.store.state().sessionPageLoading).toBe(false)
         expect(test.store.state().sessionPaginationLoading).toBe(false)
-        expect(test.store.state().sessionListStatus).toBe(failed ? "error" : "ready")
+        expect(test.store.state().connection.kind).toBe("connected")
+        expect(test.store.state().sessionListStatus).toBe("ready")
+        expect(test.store.state().sessionListNotice).toBe(failed ? "Session list: Session page unavailable" : undefined)
+        expect(test.store.state().sessionHasNext).toBe(failed)
         expect(test.store.state().sessions.map((session) => session.id)).toEqual(failed ? ["ses_a"] : ["ses_a", "ses_b"])
+        if (failed) {
+          rejectPage = false
+          await test.store.nextSessionsPage()
+          expect(test.store.state().sessions.map((session) => session.id)).toEqual(["ses_a", "ses_b"])
+          expect(test.store.state().sessionListNotice).toBeUndefined()
+          expect(test.store.state().sessionHasNext).toBe(false)
+        }
       } finally { gate.resolve(); await test.stop() }
     }
   })
@@ -1772,7 +1783,7 @@ describe("remote store integration", () => {
     }
   })
 
-  test("reports a failed session list instead of presenting a connected empty backend", async () => {
+  test("reports a failed initial Session list and retries without reconnecting", async () => {
     let lists = 0
     const test = await harness({
       handler: (request) => {
@@ -1783,17 +1794,16 @@ describe("remote store integration", () => {
     })
     try {
       await test.store.load()
-      await test.runUntil(() => test.store.state().transport.kind === "open")
-      await Bun.sleep(30)
-
-      expect(test.store.state().connection).toEqual({
-        kind: "error",
-        message: "Session list: the agent rejected this read",
-      })
+      await test.runUntil(() => test.store.state().sessionListStatus === "error")
+      expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
+      expect(test.store.state().sessionListNotice).toBe("Session list: the agent rejected this read")
       expect(test.store.state().sessions).toEqual([])
-
-      test.store.connect("dev_1")
+      const connections = test.relay.connections
+      test.store.refreshSessions()
       await test.runUntil(() => test.store.state().sessions.length === 2)
+      expect(test.store.state().sessionListStatus).toBe("ready")
+      expect(test.store.state().sessionListNotice).toBeUndefined()
+      expect(test.relay.connections).toBe(connections)
       expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
     } finally {
       await test.stop()

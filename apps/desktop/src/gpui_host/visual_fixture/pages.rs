@@ -123,6 +123,21 @@ pub(super) fn connected(page: Page) -> State {
     state
 }
 
+/// The landing after an explicit shared endpoint refused its health check: nothing was read,
+/// so no Session, repository or model is shown.
+pub(super) fn offline() -> State {
+    let mut state = State {
+        page: Page::Chat,
+        ..Default::default()
+    };
+    state.connection.mode = Some(ui::Mode::Shared);
+    state.connection.phase = ui::ConnectionPhase::Failed(
+        "Could not reach the backend: health connection refused. Check that it is running.".into(),
+    );
+    state.settings.shared_endpoint = Some("http://127.0.0.1:42189/".into());
+    state
+}
+
 /// A synthetic one-model catalog whose current choice carries an effort and a fast route, so
 /// the status footer has a reported model to show.
 pub(super) fn models(source: ui::ModelSource) -> Read<ui::AtRevision<ui::ModelCatalog>> {

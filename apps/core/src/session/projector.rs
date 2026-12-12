@@ -546,13 +546,17 @@ fn fold_decoded(
             SessionTable::put(tx, &row)?;
             super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
             tx.delete::<ycoding_store::session::InstructionStateTable>(&key(&event.aggregate_id))?;
+            super::transcript::epoch(tx, &event.aggregate_id, event.seq)?;
         }
-        Some("session.revert.committed.1") => super::revert::apply_committed(
-            tx,
-            &event.aggregate_id,
-            &object.field("to").map_err(record_error)?,
-            event.created,
-        )?,
+        Some("session.revert.committed.1") => {
+            super::revert::apply_committed(
+                tx,
+                &event.aggregate_id,
+                &object.field("to").map_err(record_error)?,
+                event.created,
+            )?;
+            super::transcript::epoch(tx, &event.aggregate_id, event.seq)?;
+        }
         Some("session.task.updated.1") => super::orchestration::apply(tx, event, &decoded.0)?,
         Some("session.deleted.2") => {
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
@@ -582,10 +586,17 @@ fn fold_decoded(
             super::provider_request::apply(tx, &object, &event.aggregate_id)?
         }
         Some("session.usage.recorded.1") => super::usage::apply(tx, &object, &event.aggregate_id)?,
+        Some("session.compaction.ended.1") => {
+            super::message_updater::fold(tx, event, &decoded.0)?;
+            super::instruction_state::advance_epoch(tx, event)?;
+        }
+        Some("session.compaction.ended.2") => {
+            super::compaction_job::fold(tx, event, &decoded.0)?;
+            super::instruction_state::advance_epoch(tx, event)?;
+        }
         Some(
             "session.compaction.admitted.2"
             | "session.compaction.started.2"
-            | "session.compaction.ended.2"
             | "session.compaction.failed.2",
         ) => super::compaction_job::fold(tx, event, &decoded.0)?,
         Some(

@@ -239,8 +239,8 @@ fn fold(
     id: &session::Id,
     events: &[Event],
     checkpoints: &[i64],
+    mut state: Option<InstructionState>,
 ) -> Result<Option<InstructionState>, Error> {
-    let mut state: Option<InstructionState> = None;
     let mut checkpoint = 0;
     let apply_checkpoint = |state: &mut Option<InstructionState>, seq: i64| {
         if let Some(state) = state {
@@ -347,7 +347,7 @@ fn read_in(
         Bound::Unbounded,
         None,
     )?;
-    fold(id, &rows, &checkpoints)
+    fold(id, &rows, &checkpoints, None)
 }
 
 pub fn notices(
@@ -382,41 +382,56 @@ pub fn notices(
         before,
     )?
     .into_iter()
-    .map(|event| {
-        let delta = delta(&event)?;
-        if delta.0.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Entry {
-            seq: event.seq,
-            message: session_message::Info::System(session_message::System {
-                id: session_message::Id::from_event(
-                    &ycoding_schema::event::Id::new(event.id).map_err(record_error)?,
-                ),
-                metadata: None,
-                text: format!(
-                    "Instructions updated: {}",
-                    delta
-                        .0
-                        .iter()
-                        .map(|(key, _)| String::from_utf16_lossy(
-                            &key.code_units().collect::<Vec<_>>()
-                        ))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-                .into(),
-                time: session_message::BaseTime {
-                    created: ycoding_schema::schema::DateTimeUtcFromMillis::new(
-                        event.created as f64,
-                    )
-                    .map_err(record_error)?,
-                },
-            }),
-        }))
-    })
+    .map(|event| notice(&event))
     .collect::<Result<Vec<_>, Error>>()
     .map(|entries| entries.into_iter().flatten().collect())
+}
+
+pub(super) fn notice(event: &Event) -> Result<Option<Entry>, Error> {
+    let delta = delta(event)?;
+    if delta.0.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Entry {
+        seq: event.seq,
+        message: session_message::Info::System(session_message::System {
+            id: session_message::Id::from_event(
+                &ycoding_schema::event::Id::new(event.id.clone()).map_err(record_error)?,
+            ),
+            metadata: None,
+            text: format!(
+                "Instructions updated: {}",
+                delta
+                    .0
+                    .iter()
+                    .map(|(key, _)| String::from_utf16_lossy(&key.code_units().collect::<Vec<_>>()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+            .into(),
+            time: session_message::BaseTime {
+                created: ycoding_schema::schema::DateTimeUtcFromMillis::new(event.created as f64)
+                    .map_err(record_error)?,
+            },
+        }),
+    }))
+}
+
+pub(super) fn updates_in(
+    tx: &mut Write<'_>,
+    id: &session::Id,
+    after: i64,
+) -> Result<Vec<Event>, Error> {
+    let mut reader = Reader::Transaction(tx);
+    let segments = lineage(&mut reader, id, None, &mut Vec::new())?;
+    events(
+        &mut reader,
+        &segments,
+        &[UPDATE],
+        Some(after),
+        Bound::Unbounded,
+        None,
+    )
 }
 
 pub(crate) fn updates(
@@ -438,10 +453,42 @@ pub(crate) fn updates(
 
 pub(crate) fn apply(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
     let id = session::Id::new(event.aggregate_id.clone()).map_err(record_error)?;
-    let Some(state) = current(tx, &id)? else {
+    let primary = key(id.as_lossless());
+    let state = match tx.get::<InstructionStateTable>(&primary)? {
+        Some(state) if state.through_seq < event.seq => {
+            fold(&id, std::slice::from_ref(event), &[], Some(state))?
+        }
+        None if tx
+            .get::<ycoding_store::session::TranscriptEpochTable>(&primary)?
+            .is_some() =>
+        {
+            fold(&id, std::slice::from_ref(event), &[], None)?
+        }
+        _ => current(tx, &id)?,
+    };
+    let Some(state) = state else {
         return Ok(());
     };
+    if event.seq > state.epoch_start {
+        super::transcript::notice(tx, event)?;
+    }
+    if tx
+        .get::<ycoding_store::session::TranscriptEpochTable>(&primary)?
+        .is_none_or(|old| old.start != state.epoch_start)
+    {
+        super::transcript::epoch(tx, id.as_lossless(), state.epoch_start)?;
+    }
     InstructionStateTable::put(tx, &state)
+}
+
+pub(super) fn advance_epoch(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
+    if let Some(mut state) = tx.get::<InstructionStateTable>(&key(&event.aggregate_id))? {
+        state.epoch_start = event.seq;
+        state.through_seq = event.seq;
+        state.initial_values = state.current_values.clone();
+        InstructionStateTable::put(tx, &state)?;
+    }
+    super::transcript::epoch(tx, &event.aggregate_id, event.seq)
 }
 
 pub(crate) fn current(
@@ -459,7 +506,7 @@ pub(crate) fn current(
         Bound::Unbounded,
         None,
     )?;
-    fold(id, &rows, &checkpoints)
+    fold(id, &rows, &checkpoints, None)
 }
 
 impl Service {

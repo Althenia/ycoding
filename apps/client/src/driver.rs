@@ -13,14 +13,15 @@ use std::{
     future::pending,
     rc::Rc,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use ycoding_moq::{
     Carrier, Incoming, Mapping, PublishDoneCode, PublishDoneStatus, REQUEST_ERROR_DOES_NOT_EXIST,
-    REQUEST_ERROR_NOT_SUPPORTED, REQUEST_ERROR_UNAUTHORIZED, TrackEvent, TrackReceiver,
+    REQUEST_ERROR_INTERNAL_ERROR, REQUEST_ERROR_NOT_SUPPORTED, REQUEST_ERROR_UNAUTHORIZED,
+    TrackEvent, TrackReceiver,
 };
 use ycoding_protocol::{
     OPERATIONS,
@@ -36,8 +37,75 @@ const SESSION_BUDGET_BYTES: usize = 1024 * 1024;
 const MIN_STREAM_BUDGET_BYTES: usize = 256 * 1024;
 const DELTA_BUDGET_BYTES: usize = 256 * 1024;
 
+const REQUESTS: usize = limits::PENDING_REQUESTS as usize;
+const SESSION_SHARE: usize = REQUESTS / 4;
+const LANE_CAPACITY: usize = REQUESTS - SESSION_SHARE;
+
+struct Lane {
+    slots: Arc<Semaphore>,
+    share: usize,
+    sessions: Mutex<HashMap<String, Weak<Semaphore>>>,
+}
+
+impl Lane {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(capacity)),
+            share: capacity / 4,
+            sessions: Mutex::default(),
+        }
+    }
+
+    async fn reserve(&self, request: &Request) -> Result<Reservation, Error> {
+        let mut lane = self
+            .slots
+            .acquire_owned(1)
+            .await
+            .map_err(|_| Error::Unsent)?;
+        let session = match &request.scope.target {
+            Some(v5::scope::Target::Session(id) | v5::scope::Target::Form(id)) => {
+                let slots = {
+                    let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                    sessions.retain(|_, slots| slots.strong_count() != 0);
+                    let entry = sessions.entry(id.clone()).or_default();
+                    entry.upgrade().unwrap_or_else(|| {
+                        let slots = Arc::new(Semaphore::new(self.share));
+                        *entry = Arc::downgrade(&slots);
+                        slots
+                    })
+                };
+                if let Ok(slot) = slots.try_acquire_owned(1) {
+                    Some(slot)
+                } else {
+                    drop(lane);
+                    let slot = slots.acquire_owned(1).await.map_err(|_| Error::Unsent)?;
+                    lane = self
+                        .slots
+                        .acquire_owned(1)
+                        .await
+                        .map_err(|_| Error::Unsent)?;
+                    Some(slot)
+                }
+            }
+            _ => None,
+        };
+        Ok(Reservation {
+            _lane: lane,
+            _session: session,
+        })
+    }
+}
+
+struct Reservation {
+    _lane: OwnedPermit,
+    _session: Option<OwnedPermit>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Owner {
+    reads: Arc<Lane>,
+    writes: Arc<Lane>,
+    waits: Arc<Lane>,
     read_commands: async_channel::Sender<DriverCommand>,
     write_commands: async_channel::Sender<DriverCommand>,
     pub(crate) wake: Arc<WaitQueue>,
@@ -138,13 +206,28 @@ impl Owner {
         }
         let _wake = WakeOnDrop(&self.wake);
         let sent = Arc::new(AtomicBool::new(false));
-        let commands = if request.operation.mutation == v5::MutationClass::Read as i32 {
-            &self.read_commands
+        let (commands, lane) = if request.operation.diagnostic_name == "session.wait" {
+            (&self.read_commands, &self.waits)
+        } else if request.operation.mutation == v5::MutationClass::Read as i32 {
+            (&self.read_commands, &self.reads)
         } else {
-            &self.write_commands
+            (&self.write_commands, &self.writes)
         };
+        let reservation = {
+            let reserve = lane.reserve(&request).fuse();
+            let closed = commands.closed().fuse();
+            pin_mut!(reserve, closed);
+            select_biased! {
+                _ = closed => return Err(Error::Unsent),
+                result = reserve => result?,
+            }
+        };
+        if self.stopping() {
+            return Err(Error::Unsent);
+        }
         commands
             .send(DriverCommand::Request(Command {
+                reservation: Some(reservation),
                 request,
                 reply,
                 sent: sent.clone(),
@@ -204,6 +287,7 @@ enum DriverCommand {
 }
 
 struct Command {
+    reservation: Option<Reservation>,
     request: Request,
     reply: Reply,
     sent: Arc<AtomicBool>,
@@ -242,6 +326,8 @@ impl Reply {
 }
 
 struct Pending {
+    read: bool,
+    _reservation: Option<Reservation>,
     sent: Arc<AtomicBool>,
     plan: Option<StreamPlan>,
     reply: Reply,
@@ -426,6 +512,9 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
     let stop = Arc::new(Stop::default());
     let (retire, retired) = watch::channel(false);
     let owner = Owner {
+        reads: Arc::new(Lane::new(LANE_CAPACITY - SESSION_SHARE)),
+        writes: Arc::new(Lane::new(REQUESTS)),
+        waits: Arc::new(Lane::new(SESSION_SHARE)),
         read_commands,
         write_commands,
         wake: wake.clone(),
@@ -556,7 +645,7 @@ impl Driver {
         self.connection.start(0).map_err(Error::Protocol)?;
         loop {
             loop {
-                while let Ok(command) = read_commands.try_recv() {
+                for command in std::iter::from_fn(|| read_commands.try_recv().ok()).take(REQUESTS) {
                     match command {
                         DriverCommand::Request(command) => self.admit(command),
                         DriverCommand::SubscribeTrack { track, kind, reply } => {
@@ -610,7 +699,7 @@ impl Driver {
                 }
                 .fuse();
                 pin_mut!(read_command, write_command, incoming, woken, deadline);
-                select_biased! {
+                futures_util::select! {
                     command = read_command => Event::Command(command),
                     incoming = incoming => Event::Incoming(incoming),
                     command = write_command => Event::Command(command),
@@ -685,11 +774,10 @@ impl Driver {
 
     fn drain_backlog(&mut self) -> bool {
         let mut admitted = false;
-        let max = limits::PENDING_REQUESTS as usize;
-        let reserve = if max >= 4 { (max / 4).clamp(1, 8) } else { 0 };
+
         loop {
             let read = !self.read_backlog.is_empty();
-            if !read && self.pending.len() >= max - reserve {
+            if !read && self.pending.values().filter(|item| !item.read).count() >= LANE_CAPACITY {
                 break;
             }
             let backlog = if read {
@@ -708,6 +796,8 @@ impl Driver {
                     self.pending.insert(
                         id,
                         Pending {
+                            read,
+                            _reservation: command.reservation,
                             sent: command.sent,
                             plan: command.request.stream.take(),
                             reply: command.reply,
@@ -890,6 +980,8 @@ impl Driver {
                     self.pending.insert(
                         request_id,
                         Pending {
+                            read: false,
+                            _reservation: None,
                             sent: Arc::new(AtomicBool::new(false)),
                             plan: None,
                             reply: Reply::Cleanup,
@@ -1740,6 +1832,7 @@ fn publish_done_reason(code: PublishDoneStatus, reason: &str) -> &'static str {
 
 fn track_rejected_reason(code: u64, _reason: &str) -> &'static str {
     match code {
+        REQUEST_ERROR_INTERNAL_ERROR => "track internal error",
         REQUEST_ERROR_UNAUTHORIZED => crate::TRACK_UNAUTHORIZED,
         REQUEST_ERROR_NOT_SUPPORTED => crate::TRACK_NOT_SUPPORTED,
         REQUEST_ERROR_DOES_NOT_EXIST => crate::TRACK_DOES_NOT_EXIST,
@@ -1835,6 +1928,7 @@ mod budget_tests {
         let (reply, answer) = oneshot::channel();
         (
             Command {
+                reservation: None,
                 request,
                 reply: Reply::Call(reply),
                 sent: Arc::new(AtomicBool::new(false)),
@@ -1922,6 +2016,8 @@ mod budget_tests {
         driver.pending.insert(
             id.clone(),
             Pending {
+                read: true,
+                _reservation: None,
                 sent: Arc::new(AtomicBool::new(true)),
                 plan: None,
                 reply: Reply::Call(reply),

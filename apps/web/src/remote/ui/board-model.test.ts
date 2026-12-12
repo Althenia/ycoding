@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { CANVAS, allWithin, canvasLayout, canvasWires, clampUnit, gateSheet, neighborSheet, revealDelta, type CanvasInput, type Rect } from "./board-model"
+import { CANVAS, allWithin, boardLayout, boardNeighbor, canvasLayout, canvasWires, clampUnit, gateSheet, neighborSheet, revealDelta, type CanvasInput, type Rect } from "./board-model"
 import type { PromptUnit } from "./prompt-units"
 
 const unit = (index: number, extra: Partial<PromptUnit> = {}): PromptUnit => ({
@@ -72,6 +72,35 @@ describe("canvas composition", () => {
 })
 
 describe("links", () => {
+  test("marks only the working agents and their incoming wires, independent of their parent", () => {
+    const children = [{ sessionID: "working" }, { sessionID: "waiting" }, { sessionID: "settled" }, { sessionID: "unreported" }]
+    const tasks = [{ sessionID: "working", state: "running" }, { sessionID: "waiting", state: "waiting" }, { sessionID: "settled", state: "completed" }]
+    const extra = { tasks, rootSessionID: "root" }
+    const state = (status: PromptUnit["status"], gates: CanvasInput["gates"] = []) => {
+      const board = boardLayout(input([unit(1, { status, children })], { ...extra, gates }))
+      return {
+        sheets: board.groups[0]?.lanes.find((lane) => lane.id === "agents")?.sheets,
+        links: board.links.map(({ from, to, tone }) => [from, to, tone]),
+      }
+    }
+    expect(state("running")).toMatchObject({
+      sheets: [{ working: true }, { working: true }, { working: false }, { working: false }, { working: false }],
+      links: [
+        ["prompt:u1", "agent:u1", "working"],
+        ["agent:u1", "subagent:working", "working"],
+        ["agent:u1", "subagent:waiting", "structure"],
+        ["agent:u1", "subagent:settled", "settled"],
+        ["agent:u1", "subagent:unreported", "structure"],
+      ],
+    })
+    expect(state("done").links.slice(0, 2)).toEqual([["prompt:u1", "agent:u1", "settled"], ["agent:u1", "subagent:working", "working"]])
+    const childGate = { key: "child", kind: "question", title: "Question", sessionID: "working" }
+    const rootGate = { key: "root", kind: "permission", title: "Permission", sessionID: "root" }
+    expect(state("running", [childGate]).links.slice(0, 2)).toEqual([["prompt:u1", "agent:u1", "working"], ["agent:u1", "subagent:working", "structure"]])
+    expect(state("running", [rootGate]).links.slice(0, 2)).toEqual([["prompt:u1", "agent:u1", "structure"], ["agent:u1", "subagent:working", "working"]])
+    expect(state("running", [childGate, rootGate]).links.slice(-2)).toEqual([["gate:child", "subagent:working", "pending"], ["gate:root", "agent:u1", "pending"]])
+  })
+
   test("join prompt to agent, agent to its subagents and artifacts, and the gate to whoever raised it", () => {
     const canvas = canvasLayout(input([unit(1, { status: "running", children: [{ sessionID: "ses_c" }], shells: [{ id: "sh", command: "make", status: "running" }] })], {
       gates: [{ key: "k", kind: "permission", title: "Permission", sessionID: "ses_c" }, { key: "j", kind: "permission", title: "Permission" }],
@@ -131,5 +160,63 @@ describe("pending decision reach", () => {
     expect(allWithin([{ top: 10, bottom: 40, left: 10, right: 90 }], region)).toBe(true)
     expect(allWithin([{ top: 10, bottom: 40, left: 10, right: 90 }, { top: 90, bottom: 120, left: 10, right: 90 }], region)).toBe(false)
     expect(allWithin([], region)).toBe(false)
+  })
+})
+
+describe("continuous board", () => {
+  const gates = [{ key: "live:req", kind: "permission", title: "Permission · shell" }]
+
+  test("lays every resident unit out oldest first, each with its own lanes, and places gates once on the newest", () => {
+    const board = boardLayout(input([unit(1), unit(2, { shells: [{ id: "sh", command: "make", status: "exited", exit: 0 }] }), unit(3, { status: "running" })], { gates }))
+    expect(board.groups.map((group) => [group.id, group.index, group.ordinal, group.latest])).toEqual([["u1", 0, 1, false], ["u2", 1, 2, false], ["u3", 2, 3, true]])
+    expect(board.groups[1]!.lanes.map((lane) => lane.id)).toEqual(["prompt", "agents", "artifacts"])
+    const gateSheets = board.groups.flatMap((group) => group.lanes.filter((lane) => lane.id === "gate").flatMap((lane) => lane.sheets.map((sheet) => sheet.id)))
+    expect(gateSheets).toEqual(["gate:live:req"])
+    expect(board.links.filter((link) => link.tone === "pending").map((link) => [link.from, link.to])).toEqual([["gate:live:req", "agent:u3"]])
+    const ids = board.groups.flatMap((group) => group.lanes.flatMap((lane) => lane.sheets.map((sheet) => sheet.id)))
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  test("joins each prompt to the next with a chronological link apart from the dependency links", () => {
+    const board = boardLayout(input([unit(1), unit(2), unit(3)]))
+    expect(board.links.filter((link) => link.tone === "chronology").map((link) => [link.from, link.to])).toEqual([["prompt:u1", "prompt:u2"], ["prompt:u2", "prompt:u3"]])
+    expect(boardLayout(input([unit(1)])).links.some((link) => link.tone === "chronology")).toBe(false)
+    expect(boardLayout(input([])).groups).toEqual([])
+  })
+
+  test("keeps the unit number only while the beginning of the Session is resident", () => {
+    expect(boardLayout(input([unit(1), unit(2)], { olderHistory: true })).groups.map((group) => group.ordinal)).toEqual([undefined, undefined])
+    expect(boardLayout(input([unit(1), unit(2)], { olderHistory: true })).olderHistory).toBe(true)
+  })
+
+  test("gives a child Session resumed in a later unit its own sheet in that unit", () => {
+    const board = boardLayout(input([unit(1, { children: [{ sessionID: "ses_c" }] }), unit(2, { children: [{ sessionID: "ses_c" }] })]))
+    expect(board.groups.map((group) => group.lanes[1]!.sheets.map((sheet) => sheet.id))).toEqual([["agent:u1", "subagent:ses_c"], ["agent:u2", "subagent:u2:ses_c"]])
+  })
+
+  test("the same input lays out identically, so live updates keep every key", () => {
+    const units = [unit(1), unit(2, { status: "running" })]
+    expect(boardLayout(input(units, { gates }))).toEqual(boardLayout(input(units, { gates })))
+  })
+
+  test("a chronological wire drops straight down when nothing stands between the prompts and bends through the gutter otherwise", () => {
+    const board = boardLayout(input([unit(1), unit(2)]))
+    const clear = new Map<string, Rect>([["prompt:u1", { x: 0, y: 0, width: 200, height: 100 }], ["prompt:u2", { x: 0, y: 300, width: 200, height: 100 }], ["agent:u1", { x: 260, y: 0, width: 200, height: 260 }]])
+    const straight = canvasWires(board, clear).find((wire) => wire.tone === "chronology")!
+    expect([straight.start, straight.end, straight.path]).toEqual([{ x: 100, y: 100 }, { x: 100, y: 300 }, "M 100 100 L 100 300"])
+    const stacked = new Map<string, Rect>([...clear, ["agent:u1", { x: 0, y: 120, width: 200, height: 150 }]])
+    const bent = canvasWires(board, stacked, 16).find((wire) => wire.tone === "chronology")!
+    expect([bent.start, bent.end, bent.path]).toEqual([{ x: 0, y: 40 }, { x: 0, y: 340 }, "M 0 40 C -16 40, -16 340, 0 340"])
+    expect(canvasWires(board, new Map([["prompt:u1", clear.get("prompt:u1")!]])).some((wire) => wire.tone === "chronology")).toBe(false)
+  })
+
+  test("arrow travel continues from one unit's lane into the neighbouring unit", () => {
+    const board = boardLayout(input([unit(1, { children: [{ sessionID: "a" }] }), unit(2)]))
+    expect(boardNeighbor(board, "subagent:a", "down")).toBe("agent:u2")
+    expect(boardNeighbor(board, "agent:u2", "up")).toBe("subagent:a")
+    expect(boardNeighbor(board, "prompt:u1", "down")).toBe("prompt:u2")
+    expect(boardNeighbor(board, "prompt:u1", "up")).toBeUndefined()
+    expect(boardNeighbor(board, "prompt:u2", "right")).toBe("agent:u2")
+    expect(boardNeighbor(board, "missing", "down")).toBeUndefined()
   })
 })

@@ -16,6 +16,15 @@ test("selected Session prose fills the same track as tools while user bubbles st
 
 const rulesFor = (sheet: ReturnType<typeof parseStylesheet>, header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
 
+test("Atelier transcript keeps plain tool state and a contained code and table recess", async () => {
+  const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
+  expect(rulesFor(sheet, ".transcript-tool--success .transcript-tool__status").color).toBe("var(--yc-success-ink)")
+  expect(rulesFor(sheet, ".transcript-tool--error .transcript-tool__status").color).toBe("var(--yc-danger-ink)")
+  for (const selector of [".transcript-md__code pre", ".transcript-md__table-scroll"]) {
+    expect(rulesFor(sheet, selector)["overscroll-behavior-x"]).toBe("contain")
+  }
+})
+
 test("a user prompt is a borderless mint capsule that stays right aligned and keeps its attachments", async () => {
   const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
   const bubble = rulesFor(sheet, ".transcript-message__bubble")
@@ -61,7 +70,7 @@ test("tool and reasoning rows sit flat on the canvas until opened, notices stay 
   for (const name of ["transcript.css", "transcript-nav.css", "file-change-card.css", "todo-panel.css", "subagent-bar.css"]) {
     const parsed = parseStylesheet(name, await Bun.file(new URL(`./${name}`, import.meta.url)).text())
     const ruled = parsed.rules.filter((rule) => Object.entries(rule.declarations).some(([property, value]) => /^border-block-(start|end)$/.test(property) && value !== "0" && value !== "none"))
-    expect(ruled.map((rule) => rule.header)).toEqual([])
+    expect(ruled.map((rule) => rule.header)).toEqual(name === "file-change-card.css" ? [".companion .file-change-card__file"] : [])
   }
   const card = parseStylesheet("file-change-card.css", await Bun.file(new URL("./file-change-card.css", import.meta.url)).text())
   expect(rulesFor(card, ".file-change-card")).toMatchObject({ border: "0", background: "var(--yc-plane-recess)", "border-radius": "var(--yc-radius-card)" })
@@ -71,7 +80,10 @@ test("tool and reasoning rows sit flat on the canvas until opened, notices stay 
   expect(opened).toMatchObject({ background: "var(--yc-plane-recess)", "border-radius": "var(--yc-radius-card)" })
   expect(opened.border).toBeUndefined()
   const nav = parseStylesheet("transcript-nav.css", await Bun.file(new URL("./transcript-nav.css", import.meta.url)).text())
-  expect(rulesFor(nav, ".transcript-navigation__rail")).toMatchObject({ "inline-size": "var(--focus-map, 16rem)", "inset-inline-start": "calc(100% + var(--yc-space-6))" })
+  expect(rulesFor(nav, ".transcript-navigation__rail")).toMatchObject({ position: "absolute", "inline-size": "var(--conversation-inset, var(--yc-gutter))", "inset-inline-start": "100%" })
+  expect(rulesFor(nav, ".transcript-navigation__rail:is(:hover, :focus-within)")).toMatchObject({ "inset-inline-end": "calc(-1 * var(--conversation-inset, var(--yc-gutter)))", "inline-size": "var(--focus-map, 16rem)", background: "var(--yc-plane-sheet)" })
+  const board = parseStylesheet("board.css", await Bun.file(new URL("./board.css", import.meta.url)).text())
+  expect(board.rules.some((rule) => rule.header.includes(".transcript-navigation") && Object.keys(rule.declarations).some((property) => property.startsWith("margin-inline")))).toBe(false)
   expect(rulesFor(nav, ".transcript-navigation__tick")).toMatchObject({ "inline-size": "100%", "min-block-size": "var(--yc-control-h-dense)" })
   expect(rulesFor(nav, ".transcript-navigation__tick-mark")["font-variant-numeric"]).toBe("tabular-nums")
   expect(rulesFor(nav, ".transcript-navigation__tick-title")).toMatchObject({ "text-overflow": "ellipsis", "white-space": "nowrap" })

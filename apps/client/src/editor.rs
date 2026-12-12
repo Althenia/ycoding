@@ -16,12 +16,24 @@ pub fn zed_selection(directory: &Path) -> Result<Option<Value>, String> {
                 home.join(".local/share/zed/db/0-stable/db.sqlite"),
             ]
         }));
+    zed_selection_from(candidates, directory)
+}
+
+fn zed_selection_from(
+    candidates: impl Iterator<Item = PathBuf>,
+    directory: &Path,
+) -> Result<Option<Value>, String> {
+    let mut found = false;
     for path in candidates.filter(|path| path.is_file()) {
+        found = true;
         if let Ok(result) = zed(&path, directory) {
             return Ok(result);
         }
     }
-    Err("Zed selection is unavailable".into())
+    if found {
+        return Err("Zed selection is unavailable".into());
+    }
+    Ok(None)
 }
 
 pub(crate) fn workspace_score(parent: &str, directory: &Path) -> usize {
@@ -130,7 +142,7 @@ fn query(db: &Connection, cwd: &Path) -> Result<Option<Value>, String> {
         return Ok(None);
     };
     if kind != "Editor" {
-        return Err("Active Zed item is not an editor".into());
+        return Ok(None);
     }
     let Some((id, path)) = id.zip(path) else {
         return Ok(None);
@@ -176,7 +188,10 @@ fn query(db: &Connection, cwd: &Path) -> Result<Option<Value>, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     ranges.sort();
-    if ranges.is_empty() || ranges.len() > 1024 {
+    if ranges.is_empty() {
+        return Ok(None);
+    }
+    if ranges.len() > 1024 {
         return Err("Zed selection is unavailable".into());
     }
     if ranges
@@ -220,6 +235,19 @@ fn position(text: &str, offset: usize) -> Value {
 mod tests {
     use super::*;
     #[test]
+    fn absent_zed_is_not_a_draft_error_but_invalid_databases_are() {
+        let project = Path::new("/project");
+        assert_eq!(zed_selection_from(std::iter::empty(), project), Ok(None));
+        assert!(
+            zed_selection_from(
+                std::iter::once(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")),
+                project
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn zed_reads_active_workspace_ranges_from_buffer() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("create table workspaces(workspace_id integer, paths text, timestamp text); create table panes(pane_id integer, workspace_id integer, active integer); create table items(pane_id integer, workspace_id integer, active integer, kind text, item_id integer); create table editors(item_id integer, workspace_id integer, buffer_path text, contents text); create table editor_selections(editor_id integer, workspace_id integer, start integer, end integer); insert into workspaces values(1,'[\"/project\"]','1'); insert into panes values(1,1,1); insert into items values(1,1,1,'Editor',2); insert into editors values(2,1,'/project/a.rs','hi\n😀abc'); insert into editor_selections values(2,1,3,7);").unwrap();
@@ -234,6 +262,8 @@ mod tests {
             json!({"line":2,"character":3})
         );
         assert_eq!(query(&db, Path::new("/other")).unwrap(), None);
+        db.execute("UPDATE items SET kind='Terminal'", []).unwrap();
+        assert_eq!(query(&db, Path::new("/project")).unwrap(), None);
         assert_eq!(
             context(&selection).unwrap(),
             "<system-reminder>Note: The user selected #2 from \"/project/a.rs\". ```😀```\n\n This may or may not be relevant to the current task.</system-reminder>\n"

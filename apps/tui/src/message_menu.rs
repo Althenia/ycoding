@@ -10,7 +10,6 @@ use unicode_width::UnicodeWidthStr as _;
 const MIN_WIDTH: usize = 10;
 const MAX_TARGETS: usize = 3;
 pub(crate) const NOTICE: &str = "Message actions: ";
-pub(crate) const COPY_ICON: &str = "⧉";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Item {

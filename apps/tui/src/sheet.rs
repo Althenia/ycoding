@@ -54,6 +54,9 @@ pub(crate) struct State {
     pub unit: Option<String>,
     pub pinned: bool,
     pub from_board: bool,
+    pub composing: bool,
+    pub event: Option<(String, usize)>,
+    pub top: Option<(String, usize)>,
     pub details: bool,
     pub chosen: bool,
     pub seen: Option<String>,
@@ -71,6 +74,9 @@ impl State {
         self.unit = None;
         self.pinned = false;
         self.from_board = false;
+        self.composing = false;
+        self.event = None;
+        self.top = None;
         if !self.chosen {
             self.view = if width >= BOARD_MIN_WIDTH {
                 View::Board
@@ -607,41 +613,6 @@ fn event(message: &str, created: Option<u64>, part: &Value, children: &[Child]) 
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Mark {
-    pub id: String,
-    pub number: usize,
-    pub title: Option<String>,
-    pub outcome: Outcome,
-}
-
-/// One cheap mark per resident unit for the Focus Sheet's folio map.
-pub(crate) fn marks(messages: &[Value], running: bool, waiting: bool) -> Vec<Mark> {
-    let messages = messages.iter().collect::<Vec<_>>();
-    let spans = spans(&messages);
-    let count = spans.len();
-    spans
-        .iter()
-        .enumerate()
-        .map(|(position, span)| {
-            let error = (span.start..span.end)
-                .rev()
-                .find(|index| messages[*index]["type"] == "assistant")
-                .map(|index| &messages[index]["error"]);
-            Mark {
-                id: span.id.clone(),
-                number: position + 1,
-                title: span
-                    .prompt
-                    .then(|| field(messages[span.start], "text"))
-                    .flatten()
-                    .and_then(first_line),
-                outcome: settle(error, running && position + 1 == count, waiting),
-            }
-        })
-        .collect()
-}
-
 pub(crate) fn units(input: &Input) -> Vec<Unit> {
     let messages = input.messages.iter().collect::<Vec<_>>();
     let spans = spans(&messages);
@@ -848,6 +819,7 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tone {
     Structure,
+    Running,
     Pending,
     Settled,
 }
@@ -987,7 +959,7 @@ pub(crate) fn board(input: Input) -> Board {
                 from: Key::Prompt(unit.id.clone()),
                 to: agent.clone(),
                 tone: if unit.outcome == Outcome::Running {
-                    Tone::Structure
+                    Tone::Running
                 } else {
                     Tone::Settled
                 },
@@ -998,10 +970,10 @@ pub(crate) fn board(input: Input) -> Board {
                 wires.push(Wire {
                     from: agent.clone(),
                     to: key.clone(),
-                    tone: if matches!(child.state.as_str(), "completed") {
-                        Tone::Settled
-                    } else {
-                        Tone::Structure
+                    tone: match child.state.as_str() {
+                        "completed" => Tone::Settled,
+                        "running" => Tone::Running,
+                        _ => Tone::Structure,
                     },
                 });
             }
@@ -1023,7 +995,11 @@ pub(crate) fn board(input: Input) -> Board {
                 wires.push(Wire {
                     from: agent.clone(),
                     to: Key::Shell(unit.id.clone()),
-                    tone: settled,
+                    tone: if unit.shells.iter().any(|shell| shell.status == "running") {
+                        Tone::Running
+                    } else {
+                        settled
+                    },
                 });
             }
             for gate in gates.iter().filter(|gate| {

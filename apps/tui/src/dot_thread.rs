@@ -2120,7 +2120,6 @@ fn render_transcript(
                 TurnItem::UserMessage { text, .. } => {
                     flush_other(&mut pending_other, &mut lines);
                     lines.extend(message::user(
-                        None,
                         text,
                         &[],
                         &[],
@@ -2206,7 +2205,6 @@ fn render_transcript(
     };
     for pending in &state.outbox {
         lines.extend(message::user(
-            None,
             &pending.text,
             &[],
             &[],

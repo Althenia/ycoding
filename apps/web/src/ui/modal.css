@@ -61,11 +61,17 @@
 }
 
 .overlay__title {
-  font-size: var(--yc-size-sm);
-  font-weight: var(--yc-weight-semibold);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--yc-font-serif);
+  font-size: var(--yc-size-xl);
+  font-weight: var(--yc-weight-medium);
+  line-height: var(--yc-leading-xl);
+  letter-spacing: var(--yc-tracking-tight);
 }
 
 .overlay__close {
+  flex: none;
   margin-inline-start: auto;
 }
 

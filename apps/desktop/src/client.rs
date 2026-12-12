@@ -562,7 +562,7 @@ fn connect_error(error: SharedError) -> ClientError {
 
 enum IndexState {
     Live {
-        stream: Subscription,
+        stream: Box<Subscription>,
         consecutive_resyncs: u32,
     },
     Backoff {
@@ -573,7 +573,7 @@ enum IndexState {
 
 enum SessionState {
     Live {
-        stream: Subscription,
+        stream: Box<Subscription>,
         consecutive_resyncs: u32,
     },
     Backoff {
@@ -680,7 +680,7 @@ impl NativeClient {
                 }
                 *events = Events::Active(Box::new(ActiveEvents {
                     index: IndexState::Live {
-                        stream: index,
+                        stream: Box::new(index),
                         consecutive_resyncs: 0,
                     },
                     sessions,
@@ -799,7 +799,7 @@ impl NativeClient {
                                             ));
                                         }
                                         *index = IndexState::Live {
-                                            stream,
+                                            stream: Box::new(stream),
                                             consecutive_resyncs: next_attempt,
                                         };
                                         *identity = new_identity;
@@ -838,7 +838,7 @@ impl NativeClient {
                                         break ActiveOutcome::End(Err(ClientError::Unavailable));
                                     }
                                     *index = IndexState::Live {
-                                        stream,
+                                        stream: Box::new(stream),
                                         consecutive_resyncs: attempt,
                                     };
                                     *identity = new_identity;
@@ -913,7 +913,7 @@ impl NativeClient {
                                             sessions.insert(
                                                 session_id.clone(),
                                                 SessionState::Live {
-                                                    stream,
+                                                    stream: Box::new(stream),
                                                     consecutive_resyncs: next_attempt,
                                                 },
                                             );
@@ -967,7 +967,7 @@ impl NativeClient {
                                         sessions.insert(
                                             session_id.clone(),
                                             SessionState::Live {
-                                                stream,
+                                                stream: Box::new(stream),
                                                 consecutive_resyncs: attempt,
                                             },
                                         );
@@ -1074,7 +1074,7 @@ impl NativeClient {
                     sessions.insert(
                         id.clone(),
                         SessionState::Live {
-                            stream,
+                            stream: Box::new(stream),
                             consecutive_resyncs: 0,
                         },
                     );
@@ -1404,6 +1404,17 @@ fn workspace_outcome(
             }))
         }
         Err(SharedError::Server { type_name, payload })
+            if operation.diagnostic_name == "session.snapshot" =>
+        {
+            let payload =
+                domain_json::encode(&type_name, &payload, limits::BULK_MESSAGE_BYTES as usize)
+                    .map_err(|_| ClientError::Protocol)?;
+            Ok(v5::result::Outcome::Error(v5::TypedPayload {
+                type_name,
+                payload,
+            }))
+        }
+        Err(SharedError::Server { type_name, payload })
             if operation.diagnostic_name == "dots.allow" && type_name == DOTS_ALLOW_ERROR =>
         {
             let payload = domain_json::encode(&type_name, &payload, DOTS_ALLOW_ERROR_BYTES)
@@ -1527,6 +1538,45 @@ mod native_events;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_refusal_keeps_the_runtime_reason() {
+        let operation = OPERATIONS
+            .iter()
+            .find(|op| op.diagnostic_name == "session.snapshot")
+            .unwrap();
+        let message = "The runtime could not complete the read in time";
+        let payload = Domain::Object(
+            [
+                ("_tag", "InvalidRequestError"),
+                ("kind", "unavailable"),
+                ("message", message),
+            ]
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.encode_utf16().collect(),
+                    Domain::Text(v.encode_utf16().collect()),
+                )
+            })
+            .collect(),
+        );
+        let outcome = workspace_outcome(
+            operation,
+            Err(SharedError::Server {
+                type_name: "ycoding.v5.InvalidRequestError".into(),
+                payload,
+            }),
+        );
+        let v5::result::Outcome::Error(error) = outcome.unwrap() else {
+            panic!("expected a refusal")
+        };
+        assert!(
+            crate::workspace::snapshot_error(error)
+                .to_string()
+                .contains(message)
+        );
+    }
+
     #[test]
     fn a_session_read_reports_backend_unavailability_without_a_protocol_failure() {
         let descriptor = OPERATIONS

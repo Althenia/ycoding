@@ -64,7 +64,7 @@ export function RunningExecution(props: { readonly data: () => TeamPanelData; re
     <section aria-label="Running shells"><h3>Running shells</h3>
       <Show when={running().shellNotice}>{(notice) => <p role="status">{notice()}</p>}</Show>
       <Show when={running().shells.length > 0} fallback={<Show when={!running().shellNotice}><p>No running shells.</p></Show>}>
-        <ul class="team-view__list"><For each={shellIDs()}>{(id) => <li class="team-view__shell" data-shell-id={id}><strong class="team-view__title team-view__title--code">{shell(id).command}</strong><p class="team-view__meta">{shellOwnerLabel(shell(id), props.data())}</p></li>}</For></ul>
+        <ul class="team-view__list"><For each={shellIDs()}>{(id) => <li class="team-view__shell" data-shell-id={id}><code class="team-view__title team-view__title--code">{shell(id).command}</code><p class="team-view__meta">{shellOwnerLabel(shell(id), props.data())}</p></li>}</For></ul>
       </Show>
     </section>
   </div>
@@ -284,7 +284,7 @@ export function TeamView(props: {
           <Show when={output()}>{(current) => <section class="team-view__output" aria-label="Shell output"><h3>Output</h3><p class="team-view__command"><span>Command</span><code>{teamShellCommand({ command: props.data().shells.find((entry) => entry.id === current().shellID)?.command ?? "" }, current().page)}</code></p><Show when={current().page?.text} fallback={current().loading ? <LoadingPlaceholder kind="output" label="Loading output…" /> : <pre tabindex="0">No output reported.</pre>}>{(text) => <pre tabindex="0">{text()}</pre>}</Show>
             <Show when={current().page && current().loading}><LoadingPlaceholder kind="history" label="Loading more output…" /></Show>
             <Show when={current().error}>{(error) => <><p role="status">{error()}</p><button type="button" class="team-view__button" data-action="retry-output" onClick={() => readOutput(current().ownerID, current().shellID, current().page?.cursor)}>Retry output</button></>}</Show>
-            <Show when={current().page && current().page!.cursor < current().page!.size}><button type="button" disabled={current().loading} onClick={() => readOutput(current().ownerID, current().shellID, current().page?.cursor)}>Load more output</button></Show>
+            <Show when={current().page && current().page!.cursor < current().page!.size}><button type="button" class="team-view__button" disabled={current().loading} onClick={() => readOutput(current().ownerID, current().shellID, current().page?.cursor)}>Load more output</button></Show>
             <Show when={current().page?.truncated}><p>Output was truncated on the device.</p></Show></section>}</Show>
         </Show>
     </section>
@@ -332,7 +332,7 @@ export function TeamView(props: {
   </section>
   return <>
     {panel}
-    <Show when={expanded()}>{(trigger) => <Modal class="overlay--team-overview" label="Team overview" returnFocus={trigger()} onClose={() => setExpanded(undefined)} header={<div class="team-overview__heading"><Icon name="team" size={20} /><h2>Team</h2><span>{teamActivityLabel(props.data())}</span></div>}>
+    <Show when={expanded()}>{(trigger) => <Modal class="overlay--team-overview" label="Team overview" returnFocus={trigger()} onClose={() => setExpanded(undefined)} header={<div class="team-overview__heading"><h2>Team</h2><span>{teamActivityLabel(props.data())}</span></div>}>
       <div class="team-overview" classList={{ "team-overview--inspecting": selectedTask() !== undefined }}>
         <section class="team-overview__master" aria-label="Master session"><h3>Master session</h3><code>{props.data().rootID}</code>
           <Show when={props.sessionSummary?.()}>{(summary) => <><Show when={summary().contextLabel}><p>{summary().contextLabel} · {summary().contextTokens}</p></Show><Show when={summary().autonomyLabel}><p>{summary().autonomyLabel}</p></Show><Show when={summary().goalText}><p>{summary().goalText}</p></Show></>}</Show>

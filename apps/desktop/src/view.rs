@@ -105,6 +105,18 @@ pub fn connection_status(connection: &Connection) -> String {
     }
 }
 
+/// The short phase word the top bar shows; the banner carries the full failure.
+pub fn connection_activity(connection: &Connection) -> &'static str {
+    match connection.phase {
+        ConnectionPhase::Idle => "not connected",
+        ConnectionPhase::Connecting => "connecting…",
+        ConnectionPhase::Reconnecting => "reconnecting…",
+        ConnectionPhase::Disconnecting => "disconnecting…",
+        ConnectionPhase::Failed(_) => "offline",
+        ConnectionPhase::Ready { .. } => "connected",
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ComposerAction {
     Send,
@@ -1986,7 +1998,9 @@ impl BannerAction {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Banner {
+    pub title: &'static str,
     pub message: String,
+    pub endpoint: Option<String>,
     pub own_backend: Option<&'static str>,
     pub actions: [BannerAction; 2],
 }
@@ -1994,7 +2008,23 @@ pub struct Banner {
 pub fn connection_banner(
     connection: &Connection,
     preferences_error: Option<&str>,
+    shared_endpoint: Option<&str>,
 ) -> Option<Banner> {
+    let failed = matches!(connection.phase, ConnectionPhase::Failed(_));
+    let title = match (failed, connection.mode) {
+        (false, _) => "Backend preferences unavailable",
+        (true, Some(Mode::Own)) => "Own backend unavailable",
+        (true, Some(Mode::Shared)) => "Shared backend unavailable",
+        (true, None) => "Backend unavailable",
+    };
+    let endpoint = shared_endpoint
+        .filter(|_| failed && connection.mode == Some(Mode::Shared))
+        .map(|origin| {
+            format!(
+                "Endpoint {} is set in Settings. Clear it there to use this Mac's managed service.",
+                safe_text(origin)
+            )
+        });
     let (message, own_backend) = match &connection.phase {
         ConnectionPhase::Failed(error) => (
             if error.is_empty() {
@@ -2009,7 +2039,9 @@ pub fn connection_banner(
         _ => (safe_text(preferences_error?), None),
     };
     Some(Banner {
+        title,
         message,
+        endpoint,
         own_backend,
         actions: [BannerAction::Retry, BannerAction::OpenSettings],
     })

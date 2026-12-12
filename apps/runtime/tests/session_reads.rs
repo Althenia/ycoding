@@ -33,6 +33,7 @@ fn snapshot_query(
             limit,
             before: before.map(text),
             known_head: known_head.map(text),
+            transcript: None,
         },
     }
     .encode_to_vec()
@@ -186,7 +187,7 @@ async fn snapshot_limit_one_preserves_instruction_notices_and_backward_wire_cove
 }
 
 #[compio::test]
-async fn conditional_snapshot_elides_only_the_matching_resident_head() {
+async fn conditional_snapshot_elides_only_the_matching_newest_window() {
     use ycoding_core::ycoding_schema::{model, provider_request, session as session_type};
     use ycoding_core::ycoding_store::session::{MessageTable, reserve_sequence};
 
@@ -302,8 +303,16 @@ async fn conditional_snapshot_elides_only_the_matching_resident_head() {
         assert_eq!(older.head_unchanged, None);
         let (wider, _) = snapshot_reply(&mut client, session, Some(101), None, Some(&token)).await;
         assert_eq!(wider.messages.items.len(), 3);
-        assert_eq!(wider.head_token, None);
+        let wider_token = units(wider.head_token.as_ref().unwrap());
+        assert!(!wider_token.is_empty());
+        assert_ne!(wider_token, token);
         assert_eq!(wider.head_unchanged, None);
+        let (wider_match, _) =
+            snapshot_reply(&mut client, session, Some(101), None, Some(&wider_token)).await;
+        assert_eq!(wider_match.head_token, wider.head_token);
+        assert_eq!(wider_match.head_unchanged, Some(true));
+        assert!(wider_match.messages.items.is_empty());
+        assert!(wider_match.before.is_none());
 
         let changed = message(
             session,
@@ -331,6 +340,86 @@ async fn conditional_snapshot_elides_only_the_matching_resident_head() {
         server.shutdown().await.unwrap();
     }))
     .await;
+}
+
+#[compio::test]
+async fn segmented_snapshot_reconnect_skips_unchanged_large_tool_output_at_the_same_watermark() {
+    use std::collections::HashMap;
+    use ycoding_core::ycoding_store::session::{MessageTable, reserve_sequence};
+    use ycoding_protocol::transcript::segment_revision;
+
+    bounded(Box::pin(async {
+        let session = "ses_segmented_snapshot";
+        insert_session(session, "/project", None).await;
+        let output = "tool response payload ".repeat(8_192);
+        let assistant = |answer| message(session, "msg_segmented_assistant", "assistant", 2,
+            &format!(r#"{{"time":{{"created":2,"completed":3}},"agent":"build","model":{{"id":"m1","providerID":"p1"}},"content":[{{"type":"tool","id":"call_1","name":"read","state":{{"status":"completed","input":{{"path":"synthetic"}},"structured":{{}},"content":[{{"type":"text","text":"{output}"}}]}},"time":{{"created":2,"ran":2,"completed":3}}}},{{"type":"text","text":"{answer}"}}]}}"#));
+        let first = assistant("first answer");
+        let updated = assistant("revised answer");
+        first.info().expect("valid completed tool and assistant text");
+        let older = message(session, "msg_segmented_older", "synthetic", 1, r#"{"text":"older","time":{"created":1}}"#);
+        world().store.submit(move |tx| {
+            MessageTable::insert(tx, &older)?;
+            MessageTable::insert(tx, &first)?;
+            reserve_sequence(tx, &session.into(), 3)?;
+            Ok(())
+        }).unwrap().await.unwrap();
+        let request = |known: v5::SnapshotTranscriptKnown| v5::SessionSnapshotRequest {
+            params: v5::SessionSnapshotRequestParams { session_id: text(session) },
+            query: v5::SessionSnapshotQuery { limit: Some(2), transcript: Some(known), ..Default::default() },
+        }.encode_to_vec();
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut initial = Client::open(server.address(), &[]).await.unwrap();
+        let first: v5::SessionSnapshotResult = success(initial.call("session.snapshot", session_scope(session), request(Default::default())).await);
+        let before = first.data.transcript.unwrap();
+        assert!(first.data.messages.items.is_empty());
+        assert_eq!(before.rows.len(), 2);
+        assert!(before.segments.iter().any(|part| part.data == output.as_bytes()));
+        let mut parts = before.segments.iter().map(|part| {
+            assert_eq!(segment_revision(&part.data), part.revision);
+            (part.revision.clone(), part.data.clone())
+        }).collect::<HashMap<_, _>>();
+        drop(initial);
+        world().store.submit(move |tx| MessageTable::put(tx, &updated)).unwrap().await.unwrap();
+        let full_start = std::time::Instant::now();
+        let mut full_client = Client::open(server.address(), &[]).await.unwrap();
+        let (full, full_bytes) = snapshot_reply(&mut full_client, session, Some(2), None, None).await;
+        let full_micros = full_start.elapsed().as_micros();
+        drop(full_client);
+        let claimed = v5::SnapshotTranscriptKnown {
+            source_epoch: Some(first.data.source_epoch),
+            rows: before.rows.iter().map(|entry| entry.row.clone()).collect(),
+            segments: parts.keys().cloned().collect(),
+        };
+        let delta_start = std::time::Instant::now();
+        let mut reconnected = Client::open(server.address(), &[]).await.unwrap();
+        let outcome = reconnected.call("session.snapshot", session_scope(session), request(claimed)).await;
+        let delta_bytes = match &outcome {
+            ycoding_protocol::connection::Outcome::Success { payload, .. } => payload.payload.len(),
+            ycoding_protocol::connection::Outcome::BulkSuccess { bytes, .. } => bytes.len(),
+            other => panic!("expected conditional snapshot success, got {other:?}"),
+        };
+        let delta: v5::SessionSnapshotResult = success(outcome);
+        assert_eq!(delta.data.watermark, full.watermark);
+        assert_eq!(delta.data.watermark, first.data.watermark);
+        let delta = delta.data.transcript.unwrap();
+        assert!(delta.rows[0].references.is_none());
+        assert_eq!(delta.rows[0].row, before.rows[0].row);
+        assert_ne!(delta.rows[1].row.revision, before.rows[1].row.revision);
+        assert!(!delta.segments.is_empty());
+        for part in delta.segments {
+            assert_eq!(segment_revision(&part.data), part.revision);
+            assert!(parts.insert(part.revision, part.data).is_none());
+        }
+        let merged = delta.rows[1].references.as_ref().unwrap().items.iter()
+            .flat_map(|revision| parts[revision].iter().copied()).collect::<Vec<_>>();
+        let decoded = v5::SessionMessageInfo::decode(merged.as_slice()).unwrap();
+        let delta_micros = delta_start.elapsed().as_micros();
+        assert_eq!(decoded, full.messages.items[1]);
+        assert!(delta_bytes < full_bytes / 10);
+        eprintln!("snapshot protobuf payload bytes: full={full_bytes}, reconnect={delta_bytes}; reconnect-to-decode us: full={full_micros}, segmented={delta_micros}");
+        server.shutdown().await.unwrap();
+    })).await;
 }
 
 #[compio::test]

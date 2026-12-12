@@ -27,9 +27,13 @@ sources:
   resource: repo:///docs/runtime.md#remote-relay-agent
 - id: runtime-forms
   resource: repo:///docs/runtime.md#question-and-form-lifetime
+- id: runtime-doc
+  resource: repo:///docs/runtime.md#rendering-guarantees
+- id: desktop-chat
+  resource: repo:///specs/desktop.md#chat-workspace
 generated:
   by: agent:ycoding
-  at: '2026-12-11T12:46:01Z'
+  at: '2026-12-12T05:04:29Z'
 verified: []
 ---
 
@@ -62,7 +66,9 @@ A YCoding `session.snapshot` defaults to up to 100 projected messages and caps a
 A YCoding gap is a feed overflow, a runtime-reported delivery gap or changed source, or a lost connection. After a gap the client opens a new subscription and reads a fresh snapshot because `event.subscribe` never replays missed items; a sequence skip alone does not prove loss.[^arch-doc]
 A YCoding client applies a snapshot and then only the durable events whose sequence is above its watermark, and sequence numbers can skip legitimately after a fork or retention pruning.[^arch-doc]
 
-A refreshed head retains paged history only on the same Session and source epoch with an overlapping message and no invalidating compaction checkpoint; otherwise clients use the fresh head and cursor. A newest-head request of at most 100 rows can opt in with `knownHead`: empty or mismatched input receives the requested head and only a complete resident head receives `headToken`. Nonresident, wire-shortened and omission-preview replies have no token; a match receives `headUnchanged` without messages or `before` and retains the client’s canonical rows and cursor. Ordinary, older and larger requests use full snapshots.[^spec-session][^arch-doc]
+An inventory-based snapshot binds resident row revisions and byte segments to the source and Session. Its ordered manifest reuses matching rows and transfers missing segments of changed rows. Clients revalidate older coverage rather than treating a head match as proof about a previously loaded page. Ordinary full pages and the newest-page `knownHead` validator remain available.[^spec-session][^arch-doc] The TUI and Desktop search older active-history pages one prepared cursor at a time while Find has a nonempty query; Find does not read canonical history.[^runtime-doc]
+
+Desktop shows a validated snapshot before pending messages and file changes arrive. For service unavailability it retries the same cursor once with a self-contained window of up to 12 messages. If a refresh fails, the last confirmed conversation stays visible with Retry.[^desktop-chat]
 
 The TUI and Desktop wait for selected-Session coverage before recovery reads. Web recovery accepts only a head snapshot fenced to the current connection, selection, and live subscription; inventory signals trigger coalesced watermark probes, not automatic head reloads.[^arch-doc]
 
@@ -95,6 +101,8 @@ YCoding stores each instruction hash body once in the machine-local `instruction
 [^arch-doc]: repo:///docs/architecture.md
 [^spec-session]: repo:///specs/session.md
 [^harness-doc]: repo:///docs/harness.md
+[^runtime-doc]: repo:///docs/runtime.md#rendering-guarantees
+[^desktop-chat]: repo:///specs/desktop.md#chat-workspace
 [^runtime-picker]: repo:///docs/runtime.md#pin-and-unpin
 [^runtime-remote]: repo:///docs/runtime.md#remote-relay-agent
 [^runtime-forms]: repo:///docs/runtime.md#question-and-form-lifetime

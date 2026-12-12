@@ -24,7 +24,7 @@
 .usage-filter-bar { display: flex; align-items: center; gap: var(--yc-space-3); min-width: 0; margin-block: var(--yc-space-3) var(--yc-space-4); }
 .usage-filter-bar__summary { flex: 1 1 auto; min-width: 0; margin: 0; color: var(--yc-ink-secondary); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); overflow-wrap: anywhere; }
 .usage-filter-bar__trigger { flex: none; }
-.usage-filter-bar__count { display: inline-grid; min-inline-size: var(--yc-space-5); padding-inline: var(--yc-space-1); place-items: center; border-radius: var(--yc-radius-pill); background: var(--yc-plane-hover); color: var(--yc-ink); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
+.usage-filter-bar__count { display: inline-grid; min-inline-size: var(--yc-space-5); place-items: center; color: var(--yc-ink); font: var(--yc-weight-semibold) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); font-variant-numeric: tabular-nums; }
 
 .overlay--usage-filters .overlay__body { padding: 0; }
 .usage-filter-sheet { display: flex; flex-direction: column; min-width: 0; }
@@ -35,16 +35,17 @@
 .usage-filter-sheet .input, .usage-filter-sheet .custom-select { inline-size: 100%; min-width: 0; }
 .usage-filter-sheet__ranges { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--yc-space-2); }
 .usage-filter-sheet__range {
-  display: inline-flex; align-items: center; justify-content: center; gap: var(--yc-space-2); min-block-size: var(--yc-hit-min); padding: 0 var(--yc-space-3);
-  border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-card); background: var(--yc-plane-recess); color: var(--yc-ink); font: inherit; font-size: var(--yc-size-xs); white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: var(--yc-space-2); min-block-size: var(--yc-hit-min); padding: 0 var(--yc-space-2);
+  border: 0; border-radius: var(--yc-radius-control); background: transparent; color: var(--yc-ink-secondary); font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); text-align: center;
 }
 .usage-filter-sheet__range > svg { flex: none; visibility: hidden; }
-.usage-filter-sheet__range[aria-pressed="true"] { background: var(--yc-accent-tonal); color: var(--yc-ink); font-weight: var(--yc-weight-semibold); }
+.usage-filter-sheet__range[aria-pressed="true"] { color: var(--yc-ink); font-weight: var(--yc-weight-semibold); box-shadow: inset 0 -1.5px 0 var(--yc-accent-graphic); }
 .usage-filter-sheet__range[aria-pressed="true"] > svg { visibility: visible; }
+@media (hover: hover) { .usage-filter-sheet__range:hover { color: var(--yc-ink); } }
 .usage-filter-sheet__error { color: var(--yc-danger-ink); }
 .usage-filter-sheet__actions {
   position: sticky; inset-block-end: 0; display: flex; gap: var(--yc-space-3); padding: var(--yc-space-3) var(--yc-space-4);
-  background: var(--yc-plane-recess);
+  border-block-start: var(--yc-border-width) solid var(--yc-line-divider); background: var(--yc-plane-sheet);
 }
 .usage-filter-sheet__actions > .button { flex: 1 1 0; min-width: 0; }
 

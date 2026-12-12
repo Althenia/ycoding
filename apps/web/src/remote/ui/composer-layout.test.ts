@@ -32,7 +32,13 @@ test("the speed trend uses the wide layout breakpoint", () => {
   expect(declarationsWhere(composer, rule => rule.header === ".composer__speed-trend" && rule.conditions.includes("@media (min-width:1280px)")).display).toBe("inline")
 })
 
-test("the expanded dock sits above the card at its end edge so the status footer stays last, and the collapsed handle is a raised floating pill in flow", () => {
+test("composer actions and attachment controls share the control radius", () => {
+  for (const selector of [".composer__mobile-trigger", ".composer__attachment", ".composer__attachment button", ".composer__upload button", ".composer__context-trigger", ".mini-picker__trigger,.model-control__trigger", ".mini-picker__option"]) {
+    expect(base(selector)["border-radius"]).toBe("var(--yc-radius-control)")
+  }
+})
+
+test("the expanded dock sits above the card at its end edge so the status footer stays last, and the collapsed handle floats in flow", () => {
   expect(base(".composer")).toMatchObject({ display: "flex", "flex-direction": "column" })
   expect(base(".composer__dock")).toMatchObject({ position: "static", order: "1", "align-self": "end" })
   expect(base(".composer:not(.composer--collapsed) .composer__dock")).toMatchObject({ order: "-1", margin: "0" })
@@ -114,7 +120,7 @@ test("in a selected conversation the composer floats over the transcript, which 
   expect(base(floating)).toMatchObject({ "z-index": "2", "pointer-events": "none" })
   expect(base(".composer-resident .composer > *")["pointer-events"]).toBe("auto")
   expect(base(`${floating} .composer`).background).toBeUndefined()
-  expect(base(`${floating} .composer:not(.composer--collapsed) .composer__dock-toggle`)).toMatchObject({ "border-radius": "var(--yc-radius-pill)", background: "var(--yc-plane-recess)" })
+  expect(base(`${floating} .composer:not(.composer--collapsed) .composer__dock-toggle`)).toMatchObject({ "border-radius": "var(--yc-radius-control)", background: "var(--yc-plane-recess)" })
   expect(source).toContain("--yc-composer-reserve")
   expect(base(".composer.composer--metadata-in-transcript")["padding-block"]).toBe("var(--yc-space-1) max(var(--yc-space-4), env(safe-area-inset-bottom))")
 })

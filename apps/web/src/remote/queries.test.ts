@@ -201,6 +201,16 @@ describe("incident queries", () => {
     await expect(old.client.fetchQuery(old.queries.incidentGuidance(scope, true, { provider: "p", model: "m" }))).rejects.toThrow("Unknown operation")
   })
 
+  test("only unknown incident read operations identify an older connector", async () => {
+    const old = incidents(() => ({ status: "failed", error: { code: "unknown_operation", message: "Unavailable" } }))
+    const model = { provider: "p", model: "m" }
+    expect(await old.client.fetchQuery(old.queries.incidentReport(scope, true, { group: "model" }))).toEqual({ status: "unsupported" })
+    expect(await old.client.fetchQuery(old.queries.incidentRecent(scope, true, model))).toEqual({ status: "unsupported" })
+    expect(await old.client.fetchQuery(old.queries.incidentGuidance(scope, true, model))).toEqual({ status: "unsupported" })
+    expect(old.calls.map((call) => call.operation)).toEqual(["incident.report", "incident.recent", "incident.guidance.get"])
+    old.client.clear()
+  })
+
   test("guidance reads address the optional Session at the frame, never in the input, and key on it", async () => {
     const { calls, client, queries } = incidents()
     expect(await client.fetchQuery(queries.incidentGuidance(scope, true, { provider: "p", model: "m" }))).toEqual({ status: "ready", data: note })

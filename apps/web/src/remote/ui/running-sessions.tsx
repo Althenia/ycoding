@@ -5,6 +5,7 @@ import { carouselSessionStatus, sessionActivityGroup } from "../view-model"
 import { Icon } from "../../ui/icon"
 import { LoadingPlaceholder } from "./loading"
 import { sessionOriginChip } from "./shell-model"
+import { createDocumentVisibility } from "./visibility"
 import "./running-sessions.css"
 
 export function RunningSessions(props: {
@@ -14,6 +15,7 @@ export function RunningSessions(props: {
 }): JSX.Element {
   const [active, setActive] = createSignal(0)
   const [overflow, setOverflow] = createSignal(false)
+  const visible = createDocumentVisibility()
   let track: HTMLUListElement | undefined
   let target: { readonly index: number; readonly left: number } | undefined
   const measure = () => {
@@ -85,7 +87,7 @@ export function RunningSessions(props: {
     onCleanup(() => { observer.disconnect(); window.removeEventListener("resize", pacedMeasure.maybeExecute); pacedMeasure.cancel() })
   })
   return <Show when={props.loading || props.sessions.length > 0}>
-    <section class={`running-sessions${props.loading ? " running-sessions--loading" : " running-sessions--ready"}`} aria-labelledby="running-sessions-title" aria-busy={props.loading === true}>
+    <section class={`running-sessions${props.loading ? " running-sessions--loading" : " running-sessions--ready"}`} data-visible={visible() ? "" : undefined} aria-labelledby="running-sessions-title" aria-busy={props.loading === true}>
       <h2 id="running-sessions-title">Running and recent</h2>
       <ul class="running-sessions__list" data-cursor="pan" ref={track} onScroll={pacedMeasure.maybeExecute} onWheel={() => { target = undefined }} onTouchStart={() => { target = undefined }}
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endDrag} onPointerCancel={endDrag} on:click={{ capture: true, handleEvent: onClickCapture }}>
@@ -93,10 +95,11 @@ export function RunningSessions(props: {
         <For each={props.sessions}>
           {(session, index) => {
             const lastActive = session.activeAt !== undefined ? new Date(session.activeAt) : undefined
+            const status = () => carouselSessionStatus(session)
             return <li role="group" aria-label={`${index() + 1} of ${props.sessions.length}`}>
-            <button type="button" class="running-sessions__item"
+            <button type="button" class="running-sessions__item" data-running={status() === "Running" ? "" : undefined}
               aria-label={`Open ${session.title} in ${session.workspaceName}`}
-              aria-description={carouselSessionStatus(session) ?? (lastActive === undefined ? "Last active not reported" : `Last active ${lastActive.toLocaleString()}`)}
+              aria-description={status() ?? (lastActive === undefined ? "Last active not reported" : `Last active ${lastActive.toLocaleString()}`)}
               onClick={() => props.onSelectSession(session.id)}>
               <span class="running-sessions__head">
                 <span class="running-sessions__title">{session.title}</span>
@@ -104,8 +107,8 @@ export function RunningSessions(props: {
               </span>
               <span class="running-sessions__workspace">{session.workspaceName}</span>
               <span class={`running-sessions__status${session.lost === true || sessionActivityGroup(session) === "waiting" ? " running-sessions__status--waiting" : ""}`}>
-                <Show when={carouselSessionStatus(session)} fallback={lastActive === undefined ? "Last active not reported" : <time dateTime={lastActive.toISOString()}>Last active {lastActive.toLocaleString()}</time>}>
-                  <span aria-hidden="true" class="running-sessions__dot" />{carouselSessionStatus(session)}
+                <Show when={status()} fallback={lastActive === undefined ? "Last active not reported" : <time dateTime={lastActive.toISOString()}>Last active {lastActive.toLocaleString()}</time>}>
+                  <span aria-hidden="true" class="running-sessions__dot" />{status()}
                 </Show>
               </span>
             </button>

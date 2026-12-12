@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "020c5a9b7ee306a24dac576ffefff0236e55189de59cb679632620fd627b3979"
+export const CONTRACT_DIGEST = "6917fab72c0eadcfa7a2382cff2b36a8958366cbcb403dec5f02ee0c3ae8893e"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -23264,6 +23264,188 @@ export const messages = {
           utf16Max: 256,
         },
       },
+      {
+        tag: 4,
+        name: "transcript",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SnapshotTranscriptKnown",
+      },
+    ],
+  },
+  "ycoding.v5.SnapshotTranscriptKnown": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sourceEpoch",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 256,
+        },
+      },
+      {
+        tag: 2,
+        name: "rows",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.SnapshotMessageRevision",
+        constraints: {
+          countMax: 100,
+        },
+      },
+      {
+        tag: 3,
+        name: "segments",
+        type: 9,
+        required: false,
+        repeated: true,
+        target: "",
+        constraints: {
+          utf8BytesMin: 64,
+          utf8BytesMax: 64,
+          countMax: 512,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.SnapshotMessageRevision": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "messageID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+        },
+      },
+      {
+        tag: 2,
+        name: "revision",
+        type: 9,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          utf8BytesMin: 1,
+          utf8BytesMax: 64,
+        },
+      },
+      {
+        tag: 3,
+        name: "encodedBytes",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "1",
+          integerMax: "67108864",
+        },
+      },
+    ],
+  },
+  "ycoding.v5.SnapshotTranscriptPage": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "rows",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.SnapshotTranscriptRow",
+        constraints: {
+          countMax: 200,
+        },
+      },
+      {
+        tag: 2,
+        name: "segments",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.SnapshotTranscriptSegment",
+        constraints: {
+          countMax: 4096,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.SnapshotTranscriptRow": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "row",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SnapshotMessageRevision",
+      },
+      {
+        tag: 2,
+        name: "references",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SnapshotTranscriptReferences",
+      },
+    ],
+  },
+  "ycoding.v5.SnapshotTranscriptReferences": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "items",
+        type: 9,
+        required: false,
+        repeated: true,
+        target: "",
+        constraints: {
+          utf8BytesMin: 64,
+          utf8BytesMax: 64,
+          countMin: 1,
+          countMax: 4096,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.SnapshotTranscriptSegment": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "revision",
+        type: 9,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          utf8BytesMin: 64,
+          utf8BytesMax: 64,
+        },
+      },
+      {
+        tag: 2,
+        name: "data",
+        type: 12,
+        required: true,
+        repeated: false,
+        target: "",
+      },
     ],
   },
   "ycoding.v5.session_snapshot_Request": {
@@ -23374,6 +23556,14 @@ export const messages = {
         required: false,
         repeated: false,
         target: "",
+      },
+      {
+        tag: 10,
+        name: "transcript",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SnapshotTranscriptPage",
       },
     ],
   },
@@ -73634,6 +73824,14 @@ export const messages = {
           utf16Min: 1,
           utf16Max: 128,
         },
+      },
+      {
+        tag: 12,
+        name: "p99",
+        type: 1,
+        required: false,
+        repeated: false,
+        target: "",
       },
     ],
   },

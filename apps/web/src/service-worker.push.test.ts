@@ -32,7 +32,7 @@ test("service worker shows one notification per push including malformed and foc
   })
   try {
     await import("./service-worker")
-    expect([...listeners.keys()].sort()).toEqual(["activate", "fetch", "install", "notificationclick", "push", "pushsubscriptionchange"])
+    expect([...listeners.keys()].sort()).toEqual(["activate", "fetch", "install", "message", "notificationclick", "push", "pushsubscriptionchange"])
     const intercepted = (url: string, method: string, mode: string, destination: string) => {
       const responses: unknown[] = []
       listeners.get("fetch")?.({ request: { url, method, mode, destination }, respondWith: (response: Promise<unknown>) => responses.push(response.catch(() => undefined)) })

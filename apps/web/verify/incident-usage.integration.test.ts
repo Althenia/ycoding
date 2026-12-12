@@ -144,7 +144,7 @@ test("details load the newest 20 incidents and the exact guidance preview with a
     await wait(page, `document.querySelectorAll('.incidents__recent li').length === 20 && !!document.querySelector('.incidents__preview')`)
     expect(await page.evaluate(`document.querySelector('[data-incident-details]').getAttribute('aria-expanded')`)).toBe("true")
     expect(await requests(page, "incident.recent")).toEqual([{ provider: "openai", model: "gpt-6-sol", limit: 20 }])
-    expect(await requests(page, "incident.guidance")).toEqual([{ provider: "openai", model: "gpt-6-sol" }])
+    expect(await requests(page, "incident.guidance.get")).toEqual([{ provider: "openai", model: "gpt-6-sol" }])
     expect(await page.evaluate(`document.querySelector('.incidents__preview').textContent`)).toBe(guidanceText)
     expect(await text(page, ".incidents__indicator")).toBe("Guidance enabled")
     const items = await page.evaluate(`[...document.querySelectorAll('.incidents__recent li')].map((item) => item.textContent.replace(/\\s+/g, ' ').trim())`, decodeArray(decodeString))
@@ -168,7 +168,7 @@ test("agent detail narrows recent incidents to its agent while guidance stays on
     await click(page, "[data-incident-details]")
     await wait(page, `document.querySelectorAll('.incidents__recent li').length === 20`)
     expect(await requests(page, "incident.recent")).toEqual([{ provider: "openai", model: "gpt-6-sol", agent: "build", limit: 20 }])
-    expect(await requests(page, "incident.guidance")).toEqual([{ provider: "openai", model: "gpt-6-sol" }])
+    expect(await requests(page, "incident.guidance.get")).toEqual([{ provider: "openai", model: "gpt-6-sol" }])
   } finally { await page.close() }
 }, 30_000)
 

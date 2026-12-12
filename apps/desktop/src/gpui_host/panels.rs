@@ -1,4 +1,4 @@
-use gpui::{FontWeight, Stateful, point};
+use gpui::{FontWeight, Stateful};
 
 use super::*;
 use presentation::ShellPalette;
@@ -84,6 +84,7 @@ impl Desktop {
             });
             let mut row = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_3()
                 .w_full()
@@ -96,26 +97,15 @@ impl Desktop {
                 })
                 .child(identity);
             if selected {
-                row = row.child(
-                    if !matches!(phase, ui::ConnectionPhase::Disconnecting) && (!pending || changed)
-                    {
-                        secondary(
+                if !matches!(phase, ui::ConnectionPhase::Disconnecting) && (!pending || changed) {
+                    row = row.child(
+                        primary(
                             self.button("connect", connect, None, Action::Connect),
                             palette,
                         )
-                        .h(px(44.))
-                        .into_any_element()
-                    } else {
-                        let shown = if matches!(phase, ui::ConnectionPhase::Ready { .. }) {
-                            "Connected"
-                        } else {
-                            connect
-                        };
-                        unavailable_control(format!("disabled-{connect}"), shown, connect, palette)
-                            .h(px(44.))
-                            .into_any_element()
-                    },
-                );
+                        .h(px(44.)),
+                    );
+                }
                 if !matches!(
                     phase,
                     ui::ConnectionPhase::Idle | ui::ConnectionPhase::Disconnecting
@@ -168,12 +158,44 @@ impl Desktop {
         let backend = self.backend_settings_sections(&state, palette);
         machine = machine.child(backend.machine);
 
-        let mut page = column().child(settings_section(
-            "settings-machine",
-            "Machine",
+        let machine = settings_section("settings-machine", "Machine", palette, machine);
+        let updates = settings_section(
+            "settings-updates",
+            "Updates",
             palette,
-            machine,
-        ));
+            desktop_update_panel(
+                &state.desktop_update,
+                &state.connection.phase,
+                (
+                    self.update_relaunch_blocked(),
+                    self.update_relaunch.attempted(),
+                ),
+                &self.updates_focus,
+                self.sender.clone(),
+                palette,
+            ),
+        )
+        .anchor_scroll(Some(self.updates_anchor.clone()));
+        let wide = window.viewport_size().width >= px(1280.);
+        let mut page = column().gap_0().child(
+            div()
+                .flex()
+                .items_start()
+                .min_w_0()
+                .when(wide, |row| row.gap_6())
+                .when(!wide, |row| row.flex_col())
+                .child(
+                    machine
+                        .when(wide, |section| section.flex_1())
+                        .when(!wide, |section| section.w_full())
+                        .border_t_0(),
+                )
+                .child(
+                    updates
+                        .when(wide, |section| section.flex_1().border_t_0())
+                        .when(!wide, |section| section.w_full()),
+                ),
+        );
 
         let mut appearance = column()
             .gap(px(12.))
@@ -445,24 +467,7 @@ impl Desktop {
         if let Some(permissions) = backend.permissions {
             page = page.child(permissions);
         }
-        let updates = settings_section(
-            "settings-updates",
-            "Updates",
-            palette,
-            desktop_update_panel(
-                &state.desktop_update,
-                &state.connection.phase,
-                (
-                    self.update_relaunch_blocked(),
-                    self.update_relaunch.attempted(),
-                ),
-                &self.updates_focus,
-                self.sender.clone(),
-                palette,
-            ),
-        )
-        .anchor_scroll(Some(self.updates_anchor.clone()));
-        let page = page.child(updates).child(settings_section(
+        let page = page.child(settings_section(
             "settings-system",
             management::TITLE,
             palette,
@@ -1423,7 +1428,7 @@ impl Desktop {
                             .border_color(rgb(palette.accent_graphic))
                     })
                     .when(!cursor, |row| {
-                        row.hover(move |style| style.bg(rgb(palette.sheet)))
+                        row.hover(move |style| style.bg(rgb(palette.hover)))
                     }),
                 );
             }
@@ -2455,8 +2460,6 @@ fn sessions_panel_view(
                                 .items_center()
                                 .justify_center()
                                 .size(px(22.))
-                                .rounded_full()
-                                .bg(rgb(palette.recess))
                                 .child(icons::icon(icons::Icon::Pin, 16., palette.secondary_ink)),
                         )
                     })
@@ -2630,6 +2633,24 @@ fn desktop_update_panel(
             );
         } else if let Some(reason) = updates.install_blocker(phase) {
             panel = panel.child(hint(reason, palette));
+            if release.desktop_artifacts_listed
+                && crate::updates::supported()
+                && !matches!(phase, ui::ConnectionPhase::Idle)
+            {
+                let disconnect = sender.clone();
+                panel = panel.child(div().flex().child(secondary(
+                    gpui_view::action_button(
+                        "update-disconnect".into(),
+                        "Disconnect backend".into(),
+                        "Disconnect backend to install the update".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = disconnect.try_send(Action::Intent(Intent::Disconnect));
+                        }),
+                    ),
+                    palette,
+                )));
+            }
         } else if release.available && !checking && relaunch_blocked {
             panel = panel.child(hint(
                 "Finish or stash unsaved work before installing the update.",
@@ -2826,29 +2847,10 @@ struct BackendSections {
     permissions: Option<Stateful<Div>>,
 }
 
-fn dark_palette(palette: ShellPalette) -> bool {
-    (palette.canvas >> 16) & 0xff < 0x80
-}
-
-fn card_shadow(palette: ShellPalette, lifted: bool) -> Vec<gpui::BoxShadow> {
-    let mut shadows = if lifted {
-        shell::lifted(palette)
-    } else {
-        shell::raised(palette)
-    };
-    shadows.push(gpui::BoxShadow {
-        color: shell::alpha(0xffffff, if dark_palette(palette) { 0.07 } else { 0.7 }),
-        offset: point(px(0.), px(1.)),
-        blur_radius: px(0.),
-        spread_radius: px(0.),
-        inset: true,
-    });
-    shadows
-}
-
 #[derive(Clone, Copy)]
 enum Tone {
     Accent,
+    Success,
     Warning,
     Danger,
     Neutral,
@@ -2858,24 +2860,15 @@ enum Tone {
 fn state_text(label: impl Into<gpui::SharedString>, tone: Tone, palette: ShellPalette) -> Div {
     let (ink, dot) = match tone {
         Tone::Accent => (palette.current_ink, palette.accent_graphic),
+        Tone::Success => (palette.success_ink, palette.success_graphic),
         Tone::Warning => (palette.warning_ink, palette.warning_graphic),
         Tone::Danger => (palette.danger_ink, palette.danger_graphic),
         Tone::Neutral => (palette.secondary_ink, palette.tertiary_ink),
     };
-    shell::mono()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1p5()
-        .h(px(20.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(11.))
-        .text_color(rgb(ink))
-        .child(div().size(px(6.)).rounded_full().bg(rgb(dot)))
-        .child(label.into())
+    shell::state_mark(label, ink, dot)
 }
 
-fn caps(text: &str, palette: ShellPalette) -> Div {
+pub(super) fn caps(text: &str, palette: ShellPalette) -> Div {
     div()
         .font_family(MONO)
         .text_size(px(11.))
@@ -2928,7 +2921,7 @@ fn segment(button: Stateful<Div>, active: bool, palette: ShellPalette) -> AnyEle
 
 fn backend_status(phase: &ui::ConnectionPhase) -> (&'static str, Tone) {
     match phase {
-        ui::ConnectionPhase::Ready { .. } => ("Connected", Tone::Accent),
+        ui::ConnectionPhase::Ready { .. } => ("Connected", Tone::Success),
         ui::ConnectionPhase::Connecting => ("Connecting", Tone::Warning),
         ui::ConnectionPhase::Reconnecting => ("Reconnecting", Tone::Warning),
         ui::ConnectionPhase::Disconnecting => ("Disconnecting", Tone::Warning),
@@ -2948,15 +2941,10 @@ fn hint(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
 
 /// An opaque paper sheet that groups a page's rows.
 fn paper(palette: ShellPalette) -> Div {
-    column()
+    shell::paper(column(), palette)
         .min_w_0()
         .px(px(28.))
         .py(px(20.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .bg(rgb(palette.sheet))
-        .shadow(card_shadow(palette, false))
 }
 
 /// One reported fact: the label in secondary ink, the value in mono ink.
@@ -3005,7 +2993,7 @@ fn page_column(_palette: ShellPalette) -> Div {
         .pb(px(64.))
 }
 
-fn page_title(text: &'static str, palette: ShellPalette) -> Div {
+pub(super) fn page_title(text: &'static str, palette: ShellPalette) -> Div {
     div()
         .font_family("Georgia")
         .text_size(px(24.))
@@ -3015,7 +3003,7 @@ fn page_title(text: &'static str, palette: ShellPalette) -> Div {
 }
 
 /// A management page head: a spaced mono kicker over the serif page title.
-fn page_head(kicker: &str, heading: &'static str, palette: ShellPalette) -> Div {
+pub(super) fn page_head(kicker: &str, heading: &'static str, palette: ShellPalette) -> Div {
     column()
         .gap_1()
         .pb_2()
@@ -3035,17 +3023,11 @@ fn settings_page(heading: &'static str, card: Div, palette: ShellPalette) -> Div
         .gap(px(16.))
         .child(page_head("Preferences · Runtime", heading, palette))
         .child(
-            column()
+            shell::paper(column(), palette)
                 .id("settings-card")
+                .scene_probe("settings-card")
                 .px(px(28.))
                 .pb_2()
-                .rounded(px(8.))
-                .border_l_1()
-                .border_r_1()
-                .border_b_1()
-                .border_color(rgb(palette.divider))
-                .bg(rgb(palette.sheet))
-                .shadow(card_shadow(palette, false))
                 .child(card),
         )
 }
@@ -3100,14 +3082,12 @@ fn control_text(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
 
 /// An action as accent text with no frame or fill; hover tints the hit area.
 fn secondary(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
-    control_text(button, palette)
+    shell::text_action(button, palette)
+        .flex_none()
+        .justify_center()
+        .whitespace_nowrap()
+        .font_weight(FontWeight::MEDIUM)
         .h(px(32.))
-        .px_2()
-        .py_0()
-        .rounded(px(6.))
-        .border_color(gpui::transparent_black())
-        .text_color(rgb(palette.accent_graphic))
-        .hover(|style| style.bg(rgb(palette.hover)))
 }
 
 /// The leading action of a group: bold accent text with no frame or fill.
@@ -3127,7 +3107,7 @@ fn ghost(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
 }
 
 /// A choice among siblings as plain text: the active one in bold accent ink, never a filled chip.
-fn choice(button: Stateful<Div>, active: bool, palette: ShellPalette) -> Stateful<Div> {
+pub(super) fn choice(button: Stateful<Div>, active: bool, palette: ShellPalette) -> Stateful<Div> {
     control_text(button, palette)
         .h(px(28.))
         .px_2()
@@ -3169,7 +3149,7 @@ fn unavailable_control(
     .text_color(rgb(palette.tertiary_ink))
 }
 
-fn field_frame(field: AnyElement, palette: ShellPalette) -> Div {
+pub(super) fn field_frame(field: AnyElement, palette: ShellPalette) -> Div {
     div()
         .w_full()
         .max_w(px(584.))
@@ -3177,7 +3157,7 @@ fn field_frame(field: AnyElement, palette: ShellPalette) -> Div {
         .px_3()
         .flex()
         .items_center()
-        .rounded(px(8.))
+        .rounded(px(6.))
         .border_1()
         .border_color(rgb(palette.field_edge))
         .bg(rgb(palette.recess))
@@ -3265,7 +3245,7 @@ fn list_row(
             style
                 .bg(rgb(palette.hover))
                 .border_color(rgb(palette.subtle))
-                .shadow(card_shadow(palette, false))
+                .shadow(shell::paper_shadow(palette))
         })
         .focus_visible(|style| {
             style
@@ -3961,6 +3941,62 @@ mod appearance_tests {
             sent.try_recv(),
             Ok(Action::Intent(Intent::CheckForUpdates))
         ));
+    }
+
+    #[gpui::test]
+    fn a_connected_update_offers_an_explicit_disconnect_and_never_installs_by_itself(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture {
+            focus: FocusHandle,
+            actions: Sender<Action>,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                desktop_update_panel(
+                    &ui::DesktopUpdates {
+                        latest: Some(ui::DesktopUpdate {
+                            version: "8.0.0".into(),
+                            available: true,
+                            release_url: "https://example.test/release".into(),
+                            notes: String::new(),
+                            desktop_artifacts_listed: true,
+                        }),
+                        ..Default::default()
+                    },
+                    &ui::ConnectionPhase::Ready {
+                        revision: 1,
+                        version: "synthetic".into(),
+                        pid: 7,
+                    },
+                    (false, false),
+                    &self.focus,
+                    self.actions.clone(),
+                    presentation::shell_palette("dark", true),
+                )
+            }
+        }
+        let (actions, sent) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, cx| Fixture {
+            focus: cx.focus_handle().tab_stop(true),
+            actions,
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("install-desktop-update").is_none());
+        assert!(sent.try_recv().is_err(), "rendering sends nothing");
+        if crate::updates::supported() {
+            let disconnect = cx
+                .debug_bounds("update-disconnect")
+                .expect("disconnect control");
+            cx.simulate_click(disconnect.center(), Default::default());
+            assert!(matches!(
+                sent.try_recv(),
+                Ok(Action::Intent(Intent::Disconnect))
+            ));
+        } else {
+            assert!(cx.debug_bounds("update-disconnect").is_none());
+        }
+        assert!(sent.try_recv().is_err(), "no install was requested");
     }
 
     #[gpui::test]

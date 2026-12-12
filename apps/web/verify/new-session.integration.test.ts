@@ -461,20 +461,25 @@ test("phone Sessions drawer stays full-height at the left with search, selection
   } finally { await page.close() }
 }, 30000)
 
-test("phone Sessions drawer enters from the left and keeps its closing surface inert", async () => {
+for (const width of [390, 1440]) test(`${width}px Sessions switcher enters from above and keeps its closing surface inert`, async () => {
   const page = await browser!.openPage()
   try {
-    await page.setViewport(390, 844)
-    await page.setCoarsePointer(true)
+    await page.setViewport(width, 844)
+    await page.setCoarsePointer(width < 768)
     await page.setReducedMotion(false)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=dark`)
     await wait(page, `document.querySelector('.composer__input')!==null`)
     await page.setAnimationPlaybackRate(0)
     await page.evaluate(`(()=>{window.sessionsOpener=document.querySelector('.top-bar__switcher');window.sessionsOpener.focus();window.sessionsOpener.click()})()`)
     await wait(page, `document.querySelector('.overlay--sessions-sheet[open]')!==null`)
-    expect(await page.evaluate(`(()=>{const s=document.querySelector('.overlay--sessions-sheet .overlay__surface'),css=getComputedStyle(s);return parseFloat(css.translate)<0&&s.getBoundingClientRect().y===0})()`)).toBe(true)
+    const surface = `document.querySelector('.overlay--sessions-sheet .overlay__surface')`
+    const position = `(() => { const box = ${surface}.getBoundingClientRect(); return [box.x, box.y] })()`
+    const start = await page.evaluate(position, decodeArray(decodeNumber))
     await page.setAnimationPlaybackRate(1)
-    await page.evaluate(`Promise.all(document.querySelector('.overlay--sessions-sheet .overlay__surface').getAnimations().map(a=>a.finished))`)
+    await page.evaluate(`Promise.all(${surface}.getAnimations().map(a=>a.finished))`)
+    const end = await page.evaluate(position, decodeArray(decodeNumber))
+    expect(start[0]).toBe(end[0])
+    expect(start[1]!).toBeLessThan(end[1]!)
     await page.evaluate(`document.querySelector('.overlay--sessions-sheet .overlay__close').click()`)
     expect(await page.evaluate(`(()=>{const d=document.querySelector('.overlay--sessions-sheet');return !!d&&!d.open&&d.inert&&d.getAttribute('aria-hidden')==='true'&&document.activeElement===window.sessionsOpener})()`)).toBe(true)
     await wait(page, `document.querySelector('.overlay--sessions-sheet')===null`)

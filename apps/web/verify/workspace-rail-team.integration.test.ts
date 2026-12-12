@@ -292,8 +292,8 @@ test("Ledger Changes shows four captured files and an expanded unified patch ins
     for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelectorAll('.companion .file-change-card__file-toggle').length`) !== 4; attempt++) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelectorAll('.companion .file-change-card__file-toggle').length`)).toBe(4)
     await page.evaluate(`document.querySelector('.companion .file-change-card__file-toggle').click()`)
-    const patch = await page.evaluate(`(()=>{const panel=document.querySelector('.companion'),diff=panel.querySelector('.file-change-card__diff'),unified=diff.querySelector('.file-change-card__unified'),split=diff.querySelector('.file-change-card__split');return {unified:!!unified.getClientRects().length,split:!!split.getClientRects().length,content:unified.textContent.includes('align-items: baseline'),scrolls:diff.scrollHeight>diff.clientHeight,contained:diff.getBoundingClientRect().right<=panel.getBoundingClientRect().right,overflow:document.documentElement.scrollWidth>innerWidth}})()`)
-    expect(patch).toEqual({ unified: true, split: false, content: true, scrolls: true, contained: true, overflow: false })
+    const patch = await page.evaluate(`(()=>{const panel=document.querySelector('.companion'),diff=panel.querySelector('.file-change-card__diff'),unified=diff.querySelector('.file-change-card__unified'),split=diff.querySelector('.file-change-card__split');return {unified:!!unified.getClientRects().length,split:!!split.getClientRects().length,content:unified.textContent.includes('align-items: baseline'),diffScrollsVertically:diff.scrollHeight>diff.clientHeight,companionScrollsVertically:panel.parentElement.scrollHeight>panel.parentElement.clientHeight,contained:diff.getBoundingClientRect().right<=panel.getBoundingClientRect().right,overflow:document.documentElement.scrollWidth>innerWidth}})()`)
+    expect(patch).toEqual({ unified: true, split: false, content: true, diffScrollsVertically: false, companionScrollsVertically: true, contained: true, overflow: false })
   } finally { await page.close() }
 }, 20000)
 

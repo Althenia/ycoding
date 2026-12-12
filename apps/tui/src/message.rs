@@ -107,7 +107,10 @@ impl MarkdownCache {
             .as_ref()
             .is_none_or(|(source, _)| source != text)
         {
-            self.parts[index] = Some((text.to_owned(), markdown_rows(text, width, theme)));
+            self.parts[index] = Some((
+                text.to_owned(),
+                layout_markdown(text, width.min(140), theme, Some(width)),
+            ));
             #[cfg(test)]
             {
                 self.rebuilds += 1;
@@ -841,7 +844,12 @@ fn quote_parts(text: &str) -> Vec<QuotePart<'_>> {
     parts
 }
 
-fn render_quote(text: &str, width: usize, tables: &mut usize) -> Vec<MarkdownRow> {
+fn render_quote(
+    text: &str,
+    width: usize,
+    tables: &mut usize,
+    table_width: Option<usize>,
+) -> Vec<MarkdownRow> {
     let mut rows = Vec::new();
     for part in quote_parts(text) {
         match part {
@@ -853,7 +861,11 @@ fn render_quote(text: &str, width: usize, tables: &mut usize) -> Vec<MarkdownRow
             QuotePart::Table(depth, table) => {
                 let prefix = glyphs(&"│ ".repeat(depth), TEXT, false);
                 let shift = glyph_width(&prefix);
-                for row in render_table(&table, width.saturating_sub(shift)) {
+                for row in render_table(
+                    &table,
+                    table_width.unwrap_or(width).saturating_sub(shift),
+                    table_width.is_some(),
+                ) {
                     rows.push(MarkdownRow {
                         glyphs: [prefix.as_slice(), row.glyphs.as_slice()].concat(),
                         table: Some(*tables),
@@ -1353,7 +1365,7 @@ fn render_quote_segment(text: &str, width: usize) -> Vec<Vec<Glyph>> {
         .collect()
 }
 
-fn render_table(table: &Table, width: usize) -> Vec<MarkdownRow> {
+fn render_table(table: &Table, width: usize, expand: bool) -> Vec<MarkdownRow> {
     use pulldown_cmark::Alignment;
     let alignments = &table.alignments;
     let rows = &table.rows;
@@ -1402,6 +1414,12 @@ fn render_table(table: &Table, width: usize) -> Vec<MarkdownRow> {
             .unwrap()
             .0;
         widths[index] -= 1;
+    }
+    if expand {
+        let spare = available - widths.iter().sum::<usize>();
+        for (index, width) in widths.iter_mut().enumerate() {
+            *width += spare / columns + usize::from(index < spare % columns);
+        }
     }
     let border = |left: &str, middle: &str, right: &str| {
         glyphs(
@@ -1656,6 +1674,15 @@ fn blocks(text: &str) -> Vec<Block> {
 }
 
 fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
+    layout_markdown(text, width, theme, None)
+}
+
+fn layout_markdown(
+    text: &str,
+    width: usize,
+    theme: &str,
+    table_width: Option<usize>,
+) -> Vec<MarkdownRow> {
     let mut rows = Vec::new();
     let plain_row = MarkdownRow::plain;
     let mut tables = 0;
@@ -1676,14 +1703,16 @@ fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
                     rows.extend(wrap_linked(&line, width));
                 }
             }
-            Block::Quote(quote) => rows.extend(render_quote(&quote, width, &mut tables)),
+            Block::Quote(quote) => {
+                rows.extend(render_quote(&quote, width, &mut tables, table_width))
+            }
             Block::Rule => rows.push(MarkdownRow {
                 decoration: true,
                 ..plain_row(glyphs(&"─".repeat(width), RULE, false))
             }),
             Block::Table(table) => {
                 rows.extend(
-                    render_table(&table, width)
+                    render_table(&table, table_width.unwrap_or(width), table_width.is_some())
                         .into_iter()
                         .map(|row| MarkdownRow {
                             table: Some(tables),
@@ -2160,7 +2189,6 @@ pub(crate) fn dot_activity(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn user(
-    message_id: Option<&str>,
     text: &str,
     files: &[Value],
     skills: &[Value],
@@ -2171,7 +2199,7 @@ pub(crate) fn user(
     still: bool,
 ) -> Vec<Line> {
     user_as(
-        false, message_id, text, files, skills, receipt, width, theme, now, still,
+        false, text, files, skills, receipt, width, theme, now, still,
     )
 }
 
@@ -2183,7 +2211,6 @@ pub(crate) const QUOTE_MIN_WIDTH: usize = 90;
 /// ink, with no box, and its receipt sits under it; otherwise it is the right-aligned bubble.
 pub(crate) fn user_as(
     quote: bool,
-    message_id: Option<&str>,
     text: &str,
     files: &[Value],
     skills: &[Value],
@@ -2215,7 +2242,7 @@ pub(crate) fn user_as(
         frame.blank();
     }
     let cap = if quote {
-        width.saturating_sub(10).clamp(20, 100)
+        frame.span().saturating_sub(2).max(1)
     } else {
         ((width * 6 / 10).saturating_sub(4)).max(20)
     };
@@ -2384,7 +2411,7 @@ pub(crate) fn user_as(
     let inline = quote
         && rows
             .first()
-            .is_some_and(|row| 2 + glyph_width(&row.glyphs) + 4 + tail <= right + 1);
+            .is_some_and(|row| 2 + glyph_width(&row.glyphs) + 2 + tail <= right + 1);
     let (label, label_start, action_start) = if inline {
         let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
         let label_start = action_start.saturating_sub(terminal::cell_width(&full));
@@ -2401,27 +2428,11 @@ pub(crate) fn user_as(
         let label_start = action_start.saturating_sub(terminal::cell_width(&label));
         (label, label_start, action_start)
     };
-    let copy_col = message_id
-        .filter(|_| !text.trim().is_empty())
-        .and_then(|_| {
-            label_start
-                .checked_sub(2)
-                .map(|max| if inline { max } else { left.min(max) })
-        });
     let status = |canvas: &mut Canvas| {
-        if let Some(col) = copy_col {
-            canvas.put(col, crate::message_menu::COPY_ICON, SUBDUED, false);
-        }
         canvas.put(label_start, &label, receipt.color, false);
         if receipt.retry {
             canvas.put(action_start, action, INFO, false);
         }
-    };
-    let copy_hit = || {
-        copy_col.map(|col| Hit::CopyMessage {
-            message: message_id.unwrap_or_default().to_owned(),
-            col: col + ORIGIN,
-        })
     };
     let mut in_skill = false;
     for (index, row) in rows.into_iter().enumerate() {
@@ -2464,9 +2475,6 @@ pub(crate) fn user_as(
             status(&mut canvas);
         }
         let mut line = canvas.line();
-        if header {
-            line.hit = copy_hit();
-        }
         let start = left + 2 + ORIGIN;
         line.selectable = if row.decoration {
             terminal::SelectionArea::None
@@ -2567,7 +2575,6 @@ pub(crate) fn user_as(
         let mut canvas = frame.canvas();
         status(&mut canvas);
         let mut line = canvas.line();
-        line.hit = copy_hit();
         line.selectable = terminal::SelectionArea::None;
         frame.lines.push(line);
     }
@@ -4916,7 +4923,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                 if !headed {
                     headed = true;
                     let (label, color) = if context.root {
-                        ("YCODING".to_owned(), SUCCESS)
+                        ("YCoding".to_owned(), SUCCESS)
                     } else {
                         (
                             format!(
@@ -4930,28 +4937,17 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                     };
                     let mut heading = frame.canvas();
                     heading.put(0, &label, color, true);
-                    let copy_col =
-                        Some(terminal::cell_width(&label) + 1).filter(|col| *col < frame.span());
-                    if let Some(col) = copy_col {
-                        heading.put(col, crate::message_menu::COPY_ICON, SUBDUED, false);
-                    }
                     let mut line = heading.line();
-                    if let Some(col) = copy_col {
-                        line.hit = Some(Hit::CopyMessage {
-                            message: frame.message.to_owned(),
-                            col: col + ORIGIN,
-                        });
-                        line.selectable = terminal::SelectionArea::Text(ORIGIN..col + ORIGIN);
-                    }
+                    line.selectable = terminal::SelectionArea::Text(
+                        ORIGIN..ORIGIN + terminal::cell_width(&label).min(frame.span()),
+                    );
                     frame.lines.push(line);
                     frame.blank();
                 }
                 for row in context.markdown_cache.rows(
                     index,
                     field(part, "text").unwrap_or_default(),
-                    frame
-                        .span()
-                        .min(crate::folio::prose(context.app, frame.width)),
+                    frame.width.saturating_sub(2).max(1),
                     crate::history::theme(context.app),
                 ) {
                     frame.linked_row(0, row);
@@ -5535,17 +5531,7 @@ mod tests {
             retry: false,
         };
         let skills = [json!({"id":"review","name":"Review"})];
-        let rows = super::user(
-            Some("user"),
-            text,
-            &[],
-            &skills,
-            &receipt,
-            100,
-            "ycoding",
-            0,
-            true,
-        );
+        let rows = super::user(text, &[], &skills, &receipt, 100, "ycoding", 0, true);
         let (row, line) = rows
             .iter()
             .enumerate()
@@ -5571,17 +5557,7 @@ mod tests {
         let mut selected = crate::text_selection::Selection::new(frame, row, col, false);
         selected.update(row, col + 6);
         assert_eq!(selected.text(), "$review");
-        let plain = super::user(
-            Some("user"),
-            text,
-            &[],
-            &[],
-            &receipt,
-            100,
-            "ycoding",
-            0,
-            true,
-        );
+        let plain = super::user(text, &[], &[], &receipt, 100, "ycoding", 0, true);
         assert!(plain.iter().all(|line| line.skill_dollars.is_empty()));
     }
 
@@ -5600,7 +5576,6 @@ mod tests {
                 retry: false,
             };
             let rows = super::user(
-                Some("user"),
                 "Long wrapped message before the skill $daedalus and more text",
                 &[],
                 &[json!({"id":"daedalus", "name":"daedalus"})],
@@ -5721,17 +5696,7 @@ mod tests {
             color: super::INFO,
             retry: false,
         };
-        let rows = super::user(
-            Some("user"),
-            text,
-            &files,
-            &[],
-            &receipt,
-            100,
-            "ycoding",
-            0,
-            true,
-        );
+        let rows = super::user(text, &files, &[], &receipt, 100, "ycoding", 0, true);
         let line = rows.iter().find(|line| line.text.contains("bold")).unwrap();
         assert!(!line.text.contains("**"));
         let highlights = line
@@ -5780,17 +5745,7 @@ mod tests {
                 color: super::INFO,
                 retry: false,
             };
-            let rows = super::user(
-                Some("user"),
-                text,
-                &files,
-                &[],
-                &receipt,
-                50,
-                "ycoding",
-                0,
-                true,
-            );
+            let rows = super::user(text, &files, &[], &receipt, 50, "ycoding", 0, true);
             let highlighted = rows
                 .iter()
                 .flat_map(|line| super::terminal::cells(line, 80))
@@ -5803,71 +5758,18 @@ mod tests {
     }
 
     #[test]
-    fn copy_icons_use_message_identity_and_exclude_selection() {
+    fn user_receipts_are_not_copy_targets() {
         let receipt = super::Receipt {
             label: "✓".into(),
             color: super::INFO,
             retry: false,
         };
-        let render =
-            |id, text, width| super::user(id, text, &[], &[], &receipt, width, "ycoding", 0, true);
-        let rows = render(Some("user-id"), "hello", 80);
-        let row = rows
-            .iter()
-            .find(|line| matches!(line.hit, Some(super::Hit::CopyMessage { .. })))
-            .unwrap();
-        let Some(super::Hit::CopyMessage { message, col }) = &row.hit else {
-            unreachable!()
-        };
-        assert_eq!(message, "user-id");
-        assert_eq!(
-            super::terminal::cells(row, row.text.chars().count())[*col].1,
-            crate::message_menu::COPY_ICON
-        );
-        assert_eq!(row.selectable, super::terminal::SelectionArea::None);
-        assert!(
-            render(None, "hello", 80)
-                .iter()
-                .all(|line| line.hit.is_none())
-        );
-        assert!(
-            render(Some("user-id"), "", 80)
-                .iter()
-                .all(|line| line.hit.is_none())
-        );
-        let _ = render(Some("user-id"), "hello", 1);
-
-        let app = app(
-            json!([{"id":"assistant-id", "type":"assistant", "content":[{"type":"text", "text":""}, {"type":"text", "text":"answer"}]}]),
-        );
-        let mut cache = super::MarkdownCache::default();
-        let mut context = super::Assistant {
-            app: &app,
-            active_find: None,
-            markdown_cache: &mut cache,
-            root: true,
-            latest_todo: None,
-            closing: false,
-            now: 0,
-            still: true,
-        };
-        let rows = super::assistant(&mut context, &app.transcript.messages[0], 80);
-        let row = rows
-            .iter()
-            .find(|line| line.text.contains("YCODING"))
-            .unwrap();
-        let Some(super::Hit::CopyMessage { message, col }) = &row.hit else {
-            panic!("missing assistant copy icon")
-        };
-        assert_eq!(message, "assistant-id");
-        assert_eq!(
-            super::terminal::cells(row, 84)[*col].1,
-            crate::message_menu::COPY_ICON
-        );
-        assert_eq!(
-            row.selectable,
-            super::terminal::SelectionArea::Text(super::ORIGIN..*col)
-        );
+        for width in [1, 80] {
+            let rows = super::user("hello", &[], &[], &receipt, width, "ycoding", 0, true);
+            let receipt_row = rows.last().unwrap();
+            assert!(receipt_row.hit.is_none());
+            assert_eq!(receipt_row.selectable, super::terminal::SelectionArea::None);
+        }
     }
 
     #[test]

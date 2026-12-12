@@ -73,10 +73,6 @@ pub(crate) enum Ink {
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Hit {
-    CopyMessage {
-        message: String,
-        col: usize,
-    },
     Change {
         message: String,
         path: Option<String>,
@@ -168,6 +164,7 @@ pub(crate) struct Line {
     pub selectable: SelectionArea,
     pub copy: CopyMeta,
     pub images: Vec<crate::graphics::Slice>,
+    pub mark: Option<&'static crate::graphics::Slice>,
 }
 
 impl Line {
@@ -183,6 +180,7 @@ impl Line {
             selectable: SelectionArea::All,
             copy: CopyMeta::Normal,
             images: Vec::new(),
+            mark: None,
         }
     }
     pub(crate) fn blank(&self) -> bool {

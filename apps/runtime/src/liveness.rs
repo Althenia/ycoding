@@ -360,6 +360,24 @@ impl Supervisor {
                         suspected = false;
                         continue;
                     }
+                    for (metric, age) in [
+                        (
+                            Metric::CoreReactorHeartbeatAgeMicros,
+                            pool.as_deref().and_then(CorePool::active_heartbeat_age),
+                        ),
+                        (
+                            Metric::ReadReactorHeartbeatAgeMicros,
+                            ReadPool::global().and_then(|pool| pool.active_heartbeat_age()),
+                        ),
+                    ] {
+                        if let Some(age) = age {
+                            operations::record(
+                                metric,
+                                age.as_micros().try_into().unwrap_or(u64::MAX),
+                                Outcome::Ok,
+                            );
+                        }
+                    }
                     if probed >= bounds.stall {
                         tracing::error!(
                             probe_ms = probed.as_millis() as u64,
