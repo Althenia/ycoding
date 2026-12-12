@@ -182,44 +182,54 @@ extern "C" fn command(_: &AnyObject, _: Sel, editor: *mut AnyObject, selector: S
     }))
 }
 
-extern "C" fn paste(editor: &AnyObject, _: Sel, sender: *mut AnyObject) {
-    let editable: Bool = unsafe { msg_send![editor, isEditable] };
-    let composing: Bool = unsafe { msg_send![editor, hasMarkedText] };
-    if editable.as_bool() && !composing.as_bool() {
-        let handler = HANDLERS.with(|handlers| {
-            handlers
-                .borrow()
-                .get(&(editor as *const AnyObject as usize))
-                .cloned()
-        });
-        if let Some(handler) = handler {
-            if let Some(image) = pasteboard_image()
-                && handler(InputEvent::ImagePasted(image))
-            {
-                return;
-            }
-            if let Some(text) = pasteboard_text()
-                && handler(InputEvent::TextPasted(text))
-            {
-                return;
-            }
-        }
-    }
+extern "C" fn readable_types(editor: &AnyObject, _: Sel) -> *mut AnyObject {
     unsafe {
-        let _: () = msg_send![super(editor, class!(NSTextView)), paste: sender];
+        let types: *mut AnyObject =
+            msg_send![super(editor, class!(NSTextView)), readablePasteboardTypes];
+        let png = native_string("public.png");
+        let tiff = native_string("public.tiff");
+        let images: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: &*png];
+        let images: *mut AnyObject = msg_send![images, arrayByAddingObject: &*tiff];
+        msg_send![images, arrayByAddingObjectsFromArray: types]
     }
 }
 
-fn pasteboard_text() -> Option<String> {
-    unsafe {
-        let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
-        if board.is_null() {
-            return None;
+extern "C" fn read_selection(
+    editor: &AnyObject,
+    _: Sel,
+    board: *mut AnyObject,
+    kind: *mut AnyObject,
+) -> Bool {
+    let editable: Bool = unsafe { msg_send![editor, isEditable] };
+    let composing: Bool = unsafe { msg_send![editor, hasMarkedText] };
+    if !editable.as_bool() {
+        return Bool::NO;
+    }
+    if !composing.as_bool() {
+        let event = match string(kind).as_str() {
+            "public.png" | "public.tiff" => {
+                unsafe { pasteboard_image_from(board) }.map(InputEvent::ImagePasted)
+            }
+            "public.utf8-plain-text" | "NSStringPboardType" => {
+                let value: *mut AnyObject = unsafe { msg_send![board, stringForType: kind] };
+                (!value.is_null()).then(|| InputEvent::TextPasted(string(value)))
+            }
+            _ => None,
+        };
+        if let Some(event) = event
+            && let Some(handler) = HANDLERS.with(|handlers| {
+                handlers
+                    .borrow()
+                    .get(&(editor as *const AnyObject as usize))
+                    .cloned()
+            })
+            && handler(event)
+        {
+            return Bool::YES;
         }
-        let kind: *mut AnyObject =
-            msg_send![class!(NSString), stringWithUTF8String: c"public.utf8-plain-text".as_ptr()];
-        let value: *mut AnyObject = msg_send![board, stringForType: kind];
-        (!value.is_null()).then(|| string(value))
+    }
+    unsafe {
+        msg_send![super(editor, class!(NSTextView)), readSelectionFromPasteboard: board, type: kind]
     }
 }
 
@@ -265,13 +275,6 @@ extern "C" fn cut(editor: &AnyObject, _: Sel, sender: *mut AnyObject) {
         unsafe {
             let _: () = msg_send![super(editor, class!(NSTextView)), cut: sender];
         }
-    }
-}
-
-fn pasteboard_image() -> Option<Result<std::sync::Arc<[u8]>, &'static str>> {
-    unsafe {
-        let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
-        pasteboard_image_from(board)
     }
 }
 
@@ -344,7 +347,14 @@ fn composer_class() -> &'static AnyClass {
         let mut class = ClassBuilder::new(c"YCodingGPUIComposer", class!(NSTextView))
             .expect("unique composer class");
         unsafe {
-            class.add_method(sel!(paste:), paste as extern "C" fn(_, Sel, *mut AnyObject));
+            class.add_method(
+                sel!(readablePasteboardTypes),
+                readable_types as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            class.add_method(
+                sel!(readSelectionFromPasteboard:type:),
+                read_selection as extern "C" fn(_, Sel, *mut AnyObject, *mut AnyObject) -> Bool,
+            );
             class.add_method(sel!(copy:), copy as extern "C" fn(_, Sel, *mut AnyObject));
             class.add_method(sel!(cut:), cut as extern "C" fn(_, Sel, *mut AnyObject));
         }

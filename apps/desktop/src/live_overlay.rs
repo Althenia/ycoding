@@ -490,7 +490,15 @@ fn apply_tool_input(
     executed: Option<bool>,
     content: &str,
 ) {
-    let safe = crate::view::safe_text(content);
+    let safe = if matches!(name, "shell" | "bash") {
+        serde_json::from_str::<Value>(content)
+            .ok()
+            .filter(Value::is_object)
+            .map(|value| crate::workspace::display_tool_input(name, &value))
+            .unwrap_or_default()
+    } else {
+        crate::view::safe_text(content)
+    };
     for part in parts.iter_mut() {
         if let ui::MessagePart::Tool {
             id,
@@ -603,6 +611,21 @@ fn tool_progress_text(payload: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn shell_activity_is_safe_before_and_after_the_input_finishes_streaming() {
+        let mut parts = Vec::new();
+        for input in [
+            r#"{"command":"bun run build private_"#,
+            r#"{"command":"bun run build private_path"}"#,
+        ] {
+            apply_tool_input(&mut parts, "call_1", "shell", None, input);
+            assert!(!format!("{parts:?}").contains("private_"));
+        }
+        assert!(
+            matches!(&parts[..], [ui::MessagePart::Tool { input, .. }] if input.contains("Build project"))
+        );
+    }
 
     #[test]
     fn deltas_project_text_reasoning_tool_input_and_progress_into_messages() {

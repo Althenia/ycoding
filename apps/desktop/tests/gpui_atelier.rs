@@ -885,6 +885,16 @@ fn the_timeline_forks_subagent_lanes_off_the_root_thread_and_merges_finished_one
         .collect::<Vec<_>>();
     assert!(rows.len() >= 8, "one row per event: {}", rows.len());
     assert!(rows.windows(2).all(|pair| top(pair[1]) > top(pair[0])));
+    for (index, row) in rows.iter().enumerate() {
+        let card = scene.rect(&format!("atelier-tl-card-{index}"));
+        let border = top(card) - top(*row);
+        assert_eq!(border, 1.);
+        assert_eq!(
+            right(card) + border,
+            right(*row),
+            "card {index} must fill its track"
+        );
+    }
     let gate = rows[rows.len() - 1];
     assert!(
         bottom(gate) <= top(scene.rect("composer-dock")),
@@ -1467,16 +1477,30 @@ fn board_gates_are_framed_cards_whose_actions_stay_inside() {
 
 #[test]
 fn the_focus_prompt_map_floats_and_reserves_no_column() {
-    for name in ["atelier-focus-details", "atelier-focus-details-daylight"] {
-        let scene = capture(name, (1440, 900));
+    for (name, viewport) in [
+        ("atelier-focus-details", (1440, 900)),
+        ("atelier-focus-details-daylight", (1440, 900)),
+        ("atelier-focus-details", (1000, 1000)),
+        ("atelier-focus-details-daylight", (2000, 1100)),
+    ] {
+        let scene = capture(name, viewport);
         let page = scene.rect("atelier-focus-page");
         let manuscript = scene.rect("focus-manuscript");
         let map = scene.rect("focus-folio-map");
         let chip = scene.rect("focus-tool-chip");
+        assert!(top(scene.rect("focus-prompt-text")) >= top(scene.rect("transcript-scroll")));
         assert!(
-            left(map) < right(manuscript) && right(map) <= right(page) + 1.,
-            "{name}: the map floats over the reading area: {map:?} {manuscript:?}"
+            left(map) >= right(manuscript) && right(map) <= right(page) + 1.,
+            "{name}: the resting map stays in the gutter: {map:?} {manuscript:?}"
         );
+        for selector in ["focus-prompt-text", "focus-reply-text"] {
+            let text = scene.rect(selector);
+            assert!(
+                (left(text) - left(manuscript)).abs() <= 1.
+                    && (right(text) - right(manuscript)).abs() <= 1.,
+                "{name}: {selector} shares both page edges: {text:?} {manuscript:?}"
+            );
+        }
         assert!(
             right(chip) >= right(manuscript) - 2.,
             "{name}: tool rows run to the manuscript's edge, nothing is reserved for the map: {chip:?} {manuscript:?}"

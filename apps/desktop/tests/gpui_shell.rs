@@ -288,6 +288,12 @@ fn run_journey(flag: &str) {
 
 #[cfg(feature = "visual-fixture")]
 #[test]
+fn composer_accepts_private_pasteboard_text_and_images_at_selection() {
+    run_journey("--composer-paste");
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
 fn a_timeline_event_opens_its_unit_in_the_focus_sheet_at_that_event() {
     run_journey("--timeline-click");
 }

@@ -1668,7 +1668,7 @@ fn sheet_body(
                         .items_center()
                         .min_w_0()
                         .gap_2()
-                        .child(code(&shell.command))
+                        .child(code(&shell.title))
                         .child(
                             code(&shell.status)
                                 .flex_none()

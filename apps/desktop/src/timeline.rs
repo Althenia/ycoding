@@ -84,7 +84,7 @@ fn state_of(status: Status) -> State {
 
 fn child_state(status: &str) -> State {
     match status {
-        "running" | "active" | "busy" | "pending" | "queued" => State::Running,
+        "running" | "streaming" | "active" | "busy" | "pending" | "queued" => State::Running,
         "failed" | "error" | "errored" => State::Failed,
         "interrupted" | "cancelled" | "canceled" | "stopped" => State::Interrupted,
         _ => State::Done,
@@ -287,12 +287,13 @@ pub fn timeline(canvas: &Canvas, units: &[Unit]) -> Timeline {
             relative(shell.started),
             Row {
                 state: Some(child_state(&shell.status)),
+                summary: shell.summary.clone(),
                 ..base(
                     format!("shell:{}:{index}", unit.id),
                     0,
                     Event::Tool,
-                    "Shell",
-                    first_line(&shell.command, 72),
+                    &format!("Shell {:02}", index + 1),
+                    shell.title.clone(),
                 )
             },
         );
@@ -392,7 +393,13 @@ pub fn timeline(canvas: &Canvas, units: &[Unit]) -> Timeline {
             &mut rows,
             relative(unit.ended),
             Row {
-                summary: Some(format!("{} steps · {} tools", unit.steps, unit.tools)),
+                summary: Some(format!(
+                    "{} step{} · {} tool{}",
+                    unit.steps,
+                    if unit.steps == 1 { "" } else { "s" },
+                    unit.tools,
+                    if unit.tools == 1 { "" } else { "s" }
+                )),
                 state: Some(state_of(unit.status)),
                 ..base(
                     format!("agent:{}", unit.id),
@@ -519,7 +526,10 @@ mod tests {
             id: format!("part_{command}"),
             name: "shell".into(),
             status: "completed".into(),
-            input: format!(r#"{{"command":"{command}"}}"#),
+            input: crate::workspace::display_tool_input(
+                "shell",
+                &serde_json::json!({"command":command}),
+            ),
             content: Vec::new(),
             executed: None,
             time: ToolTime {
@@ -645,6 +655,7 @@ mod tests {
             .find(|row| row.event == Event::Tool)
             .unwrap();
         assert_eq!(shell.offset, Some(30_000));
+        assert_eq!(shell.title, "Run tests");
         assert_eq!(line.rows.last().unwrap().event, Event::Reply);
         let (untimed, _) = compose(
             Vec::new(),

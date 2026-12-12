@@ -1,4 +1,5 @@
-import { toolSummary, toolTone, type AssistantPart, type RemoteMessageView } from "../projection"
+import { formatPartDuration, toolElapsed, toolTone, type AssistantPart, type RemoteMessageView } from "../projection"
+import { toolDisplayName } from "../presentation/tool-display"
 import type { BoardChanges, BoardGate, BoardTask } from "./board-model"
 import { isProcessPart, type PromptUnit } from "./prompt-units"
 
@@ -117,6 +118,35 @@ const firstLine = (text: string) => {
   return line.length > 110 ? `${line.slice(0, 107)}…` : line
 }
 
+function shellAction(command: string) {
+  const start = command.trimStart()
+  if (/^(?:(?:cargo|go|bun|npm|yarn|pnpm)\s+(?:run\s+)?test|pytest|vitest|jest)(?:\s|$)/.test(start)) return "Run tests"
+  if (/^(?:cargo|go|bun|npm|yarn|pnpm)\s+(?:run\s+)?build(?:\s|$)/.test(start)) return "Build project"
+  if (/^git\s+status(?:\s|$)/.test(start)) return "Check working tree"
+  if (/^git\s+diff(?:\s|$)/.test(start)) return "Compare changes"
+  if (/^(?:cat|head|tail|sed|less)(?:\s|$)/.test(start)) return "Inspect files"
+  if (/^(?:rg|grep|find|ls)(?:\s|$)/.test(start)) return "Search files"
+  return "Run command"
+}
+
+function toolAction(part: ToolPart) {
+  switch (part.name.toLowerCase()) {
+    case "bash":
+    case "shell": return shellAction(field(part, "command") ?? "")
+    case "edit": return "Edit file"
+    case "write": return "Write file"
+    case "patch":
+    case "apply_patch": return "Apply patch"
+    default: return toolDisplayName(part.name, part.structured).trim() || "Tool"
+  }
+}
+
+function shellOutcome(duration: string | undefined, exit: unknown, timeout = false, memoryLimit = false) {
+  const code = typeof exit === "number" && Number.isSafeInteger(exit) ? exit : undefined
+  const summary = ["Shell", duration, timeout && "timed out", memoryLimit && "memory limit", code === undefined ? undefined : `exit ${code}`].filter(Boolean).join(" · ")
+  return { summary, failed: timeout || memoryLimit || code !== undefined && code !== 0 }
+}
+
 function rawEvents(input: SwimlaneInput): readonly Raw[] {
   const byID = new Map(input.messages.map((message) => [message.id, message] as const))
   const messages = input.unit.messageIDs.flatMap((id) => byID.get(id) ?? [])
@@ -126,13 +156,25 @@ function rawEvents(input: SwimlaneInput): readonly Raw[] {
       const deletions = change.files.reduce((sum, file) => sum + file.deletions, 0)
       return { id: `artifact:${message.id}:${index}`, kind: "artifact", label: `${change.files.length} ${change.files.length === 1 ? "file" : "files"} changed`, summary: `+${additions} −${deletions}`, state: "done", messageID: message.id, ...(message.kind === "assistant" && message.completed !== undefined ? { time: message.completed } : {}) }
     })
-    if (message.kind === "shell") return [{ id: `shell:${message.id}`, kind: "tool", label: message.command, summary: message.exit === undefined ? message.status : `exit ${message.exit}`, state: message.status === "running" ? "running" : message.exit !== undefined && message.exit !== 0 ? "failed" : "done", messageID: message.id, time: message.created }, ...artifacts]
+    if (message.kind === "shell") {
+      const duration = message.completed !== undefined && message.completed >= message.created ? formatPartDuration(message.completed - message.created) : undefined
+      const outcome = shellOutcome(duration, message.exit)
+      const failed = message.status === "failed" || outcome.failed
+      return [{ id: `shell:${message.id}`, kind: "tool", label: shellAction(message.command), summary: outcome.summary, state: failed ? "failed" : message.status === "running" ? "running" : "done", messageID: message.id, time: message.created }, ...artifacts]
+    }
     if (message.kind !== "assistant") return artifacts
     const parts = message.parts.flatMap((part): readonly Raw[] => {
       if (part.kind === "text") return part.text.trim() === "" ? [] : [{ id: `reply:${message.id}:${part.ordinal}`, kind: "reply", label: message.agent ?? "Reply", summary: firstLine(part.text), state: "done", messageID: message.id, ...(message.completed === undefined ? {} : { time: message.completed }) }]
       if (part.kind !== "tool" || isProcessPart(part)) return []
       const child = childOf(part)
-      if (child === undefined) return [{ id: `tool:${part.callID}`, kind: "tool", label: toolSummary(part), state: toneState(toolTone(part)), messageID: message.id, time: part.started ?? message.created }]
+      if (child === undefined) {
+        const elapsed = toolElapsed(part)
+        const duration = elapsed === undefined ? undefined : formatPartDuration(elapsed)
+        const output = part.structured
+        const outcome = /^(shell|bash)$/i.test(part.name) ? shellOutcome(duration, output?.exit, output?.timeout === true, output?.memoryLimit === true) : undefined
+        const time = part.started ?? part.ran
+        return [{ id: `tool:${part.callID}`, kind: "tool", label: toolAction(part), summary: outcome?.summary ?? duration ?? "", state: outcome?.failed ? "failed" : toneState(toolTone(part)), messageID: message.id, ...(time === undefined ? {} : { time }) }]
+      }
       const task = input.tasks.find((entry) => entry.sessionID === child)
       const state = taskState(task?.state, toneState(toolTone(part)))
       const agent = task?.agent ?? field(part, "agent") ?? "subagent"
@@ -158,6 +200,7 @@ export function swimlanes(input: SwimlaneInput): Swimlanes {
   const events = [...ordered, ...gates]
   const last = Math.max(events.length - 1, 0)
   const lanes: { id: string; column: number; label: string; state: LaneState; from: number; to: number; merged: boolean }[] = []
+  let toolNumber = 0
   const nodes = events.map((event, row): TimelineNode => {
     const open = lanes.filter((lane) => !lane.merged || lane.to >= row)
     if (event.kind === "fork" && event.child !== undefined) {
@@ -169,7 +212,8 @@ export function swimlanes(input: SwimlaneInput): Swimlanes {
     if (event.kind === "merge" && lane !== undefined) Object.assign(lane, { to: row, merged: true })
     const column = event.kind === "gate" && lane !== undefined && !lane.merged ? lane.column : 0
     const at = event.time !== undefined && input.unit.started !== undefined && event.time >= input.unit.started ? event.time - input.unit.started : undefined
-    return { id: event.id, kind: event.kind, column, label: event.label, state: event.state, ...(event.summary === undefined ? {} : { summary: event.summary }), ...(at === undefined ? {} : { at }), ...(event.messageID === undefined ? {} : { messageID: event.messageID }), ...(event.gateKey === undefined ? {} : { gateKey: event.gateKey }), ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }) }
+    const summary = event.kind === "tool" ? [`Tool ${++toolNumber}`, event.summary].filter(Boolean).join(" · ") : event.summary
+    return { id: event.id, kind: event.kind, column, label: event.label, state: event.state, ...(summary === undefined ? {} : { summary }), ...(at === undefined ? {} : { at }), ...(event.messageID === undefined ? {} : { messageID: event.messageID }), ...(event.gateKey === undefined ? {} : { gateKey: event.gateKey }), ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }) }
   })
   return {
     nodes,

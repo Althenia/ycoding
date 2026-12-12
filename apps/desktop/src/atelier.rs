@@ -81,7 +81,8 @@ impl Attachment {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shell {
-    pub command: String,
+    pub title: String,
+    pub summary: Option<String>,
     pub status: String,
     pub started: Option<u64>,
 }
@@ -229,11 +230,46 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                                 unit.tool_children.push(id);
                             }
                         }
-                        "shell" | "bash" => unit.shells.push(Shell {
-                            command: tool_field(input, "command").unwrap_or_default(),
-                            status: status.clone(),
-                            started: time.created,
-                        }),
+                        "shell" | "bash" => {
+                            let result = structured
+                                .as_deref()
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                .unwrap_or_default();
+                            let exit = result["exit"].as_i64();
+                            let limit = if result["timeout"] == true {
+                                Some("Timed out")
+                            } else if result["memoryLimit"] == true {
+                                Some("Memory limit")
+                            } else {
+                                None
+                            };
+                            let failed = error.is_some()
+                                || limit.is_some()
+                                || exit.is_some_and(|code| code != 0);
+                            let outcome = limit
+                                .map(str::to_owned)
+                                .or_else(|| exit.map(|code| format!("exit {code}")));
+                            let duration = crate::view::format_tool_duration(*time);
+                            let summary = [outcome, duration]
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            unit.shells.push(Shell {
+                                title: tool_field(input, "description")
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        format!("Command {:02}", unit.shells.len() + 1)
+                                    }),
+                                summary: (!summary.is_empty()).then_some(summary),
+                                status: if failed {
+                                    "failed".into()
+                                } else {
+                                    status.clone()
+                                },
+                                started: time.created.or(time.ran),
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -847,7 +883,7 @@ mod tests {
                 "{}",
                 Some(r#"{"sessionID":"ses_child"}"#),
             ),
-            tool("shell", "completed", r#"{"command":"cargo test"}"#, None),
+            tool("shell", "completed", r#"{"description":"Run tests"}"#, None),
         ];
         vec![
             message("u1", true, "Fix the parser", 10),
@@ -866,7 +902,8 @@ mod tests {
         assert_eq!(
             units[0].shells,
             [Shell {
-                command: "cargo test".into(),
+                title: "Run tests".into(),
+                summary: None,
                 status: "completed".into(),
                 started: None
             }]

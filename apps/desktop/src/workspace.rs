@@ -1082,13 +1082,12 @@ impl Workspace {
                                     }
                                     _ => None,
                                 });
+                                let name = text(item, "name")?;
                                 parts.push(MessagePart::Tool {
                                     id: text(item, "id")?.into(),
-                                    name: text(item, "name")?.into(),
+                                    name: name.into(),
                                     status: text(state, "status")?.into(),
-                                    input: crate::view::safe_text(
-                                        &sanitize(field(state, "input")?).to_string(),
-                                    ),
+                                    input: display_tool_input(name, field(state, "input")?),
                                     content,
                                     executed,
                                     time,
@@ -3123,6 +3122,40 @@ fn dots_allow_remediation(error: &v5::TypedPayload) -> Option<&'static str> {
 
 pub(crate) fn not_confirmed(_: WorkspaceError) -> WorkspaceError {
     WorkspaceError::NotConfirmed("The backend returned invalid workspace data.")
+}
+
+pub(crate) fn display_tool_input(name: &str, input: &Value) -> String {
+    let mut display = sanitize(input);
+    if matches!(name, "shell" | "bash")
+        && let Some(fields) = display.as_object_mut()
+    {
+        fields.remove("description");
+        let mut words = input["command"]
+            .as_str()
+            .unwrap_or_default()
+            .split_whitespace();
+        let program = words.next().unwrap_or_default();
+        let verb = match words.next() {
+            Some("run") => words.next(),
+            other => other,
+        };
+        let action = match (program, verb) {
+            ("cargo" | "go" | "bun" | "npm" | "yarn" | "pnpm", Some("test"))
+            | ("pytest" | "vitest" | "jest", _) => Some("Run tests"),
+            ("cargo" | "go" | "bun" | "npm" | "yarn" | "pnpm", Some("build")) => {
+                Some("Build project")
+            }
+            ("git", Some("status")) => Some("Check working tree"),
+            ("git", Some("diff")) => Some("Compare changes"),
+            ("cat" | "head" | "tail" | "sed" | "less", _) => Some("Inspect files"),
+            ("rg" | "grep" | "find" | "ls", _) => Some("Search files"),
+            _ => None,
+        };
+        if let Some(action) = action {
+            fields.insert("description".into(), action.into());
+        }
+    }
+    crate::view::safe_text(&display.to_string())
 }
 
 pub(crate) fn sanitize(value: &Value) -> Value {

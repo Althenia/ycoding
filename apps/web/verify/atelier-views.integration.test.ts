@@ -179,6 +179,9 @@ test("the Timeline forks a lane per subagent, merges the finished one, and a car
     const kinds = await page.evaluate(`[...document.querySelectorAll('.swimlanes__card')].map((card) => card.dataset.kind)`, decodeArray(decodeString))
     expect(kinds.filter((kind) => kind === "fork")).toHaveLength(2)
     expect(kinds.filter((kind) => kind === "merge")).toHaveLength(1)
+    const tool = `.swimlanes__card[data-sheet-id="event:shell:msg_board_audit_shell"]`
+    expect(await page.evaluate(`document.querySelector('${tool} .swimlanes__title')?.textContent`)).toBe("Run tests")
+    expect(await page.evaluate(`document.querySelector('${tool} .swimlanes__summary')?.textContent`)).toMatch(/^Tool \d+ · Shell · .*exit 0$/)
     expect(await page.evaluate(`(() => { const rows = [...document.querySelectorAll('.swimlanes__row')]; const last = rows.at(-1); return last.dataset.kind === 'gate' && last.classList.contains('swimlanes__row--gate') && last.querySelectorAll('.request [data-decision-key]').length > 0 && document.querySelectorAll('#pending-requests .request').length === 0 })()`), "the gate row opens into its decision card").toBe(true)
     const gateAlign = await page.evaluate(`(() => { const diamond = document.querySelector('.swimlanes__gate').getBoundingClientRect(), kicker = document.querySelector('.swimlanes__row--gate .request__header').getBoundingClientRect(); return Math.abs((diamond.top + diamond.bottom) / 2 - (kicker.top + kicker.bottom) / 2) })()`, decodeNumber)
     expect(gateAlign, "the gate diamond sits level with the decision kicker").toBeLessThanOrEqual(4)

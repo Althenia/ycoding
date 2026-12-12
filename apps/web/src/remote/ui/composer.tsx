@@ -59,7 +59,8 @@ export function MiniComposer(props: {
   const [drafts, setDrafts] = createSignal<Record<string, { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }>>({})
   const emptyAttachments: readonly ComposerAttachment[] = []
   const emptyParts: readonly MentionPart[] = []
-  const draftKey = () => props.allowEmpty ? "landing" : targetKey() === undefined ? undefined : JSON.stringify([targetKey(), remote.state().activeDeviceID ?? null])
+  const targetKey = createMemo(() => props.target ? catalogKey(props.target) : undefined)
+  const draftKey = createMemo(() => props.allowEmpty ? "landing" : targetKey() === undefined ? undefined : JSON.stringify([targetKey(), remote.state().activeDeviceID ?? null]))
   const draft = () => drafts()[draftKey() ?? ""]
   const updateDraft = (update: (current: { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }) => { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }) => {
     const key = draftKey()
@@ -109,7 +110,6 @@ export function MiniComposer(props: {
   let request = 0
   let attachmentGeneration = 0
 
-  const targetKey = createMemo(() => props.target ? catalogKey(props.target) : undefined)
   const modelKey = createMemo(() => modelSelectionKey(props.target, remote.state().activeDeviceID, remote.state().generation))
   const model = () => modelKey() ? modelsByTarget()[modelKey()!] : undefined
   const setModel = (selected: ModelRefView | undefined) => {
@@ -185,6 +185,7 @@ export function MiniComposer(props: {
     setForcedModelSwitches({})
     if (deviceID !== observedDeviceID) {
       observedDeviceID = deviceID
+      attachmentGeneration++
       setDrafts({})
     }
   })
@@ -502,6 +503,49 @@ export function MiniComposer(props: {
       setReading((count) => Math.max(0, count - 1))
     }
   }
+  onMount(() => {
+    const field = input
+    const form = field?.form
+    if (!field || !form) return
+    const focus = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.matches(".composer__body, .composer__body-inner, .mini-composer__input-wrap")) field.focus({ preventScroll: true })
+    }
+    const paste = (event: ClipboardEvent) => {
+      const data = event.clipboardData
+      const target = event.target
+      if (!data || event.defaultPrevented || field.disabled || collapsed()) return
+      const pageTarget = target === document || target === document.body || target === document.documentElement
+      const origin = pageTarget ? document.activeElement : target
+      if (!(origin instanceof Element) || !form.contains(origin) || field.closest("[inert]") || !field.getClientRects().length) return
+      if (origin !== field && origin.closest("input, textarea, select, [contenteditable], [role=textbox]")) return
+      const items = Array.from(data.items).filter((item) => item.kind === "file")
+      const files = data.files.length ? Array.from(data.files) : items.flatMap((item) => item.getAsFile() ?? [])
+      if (files.length < items.length) {
+        event.preventDefault()
+        setAttachmentError("Could not read the clipboard files. Try Attach files instead.")
+        return
+      }
+      if (files.length) {
+        event.preventDefault()
+        field.focus({ preventScroll: true })
+        void addFiles(files)
+        return
+      }
+      if (target === field) return
+      const text = data.getData("text/plain")
+      if (!text) return
+      event.preventDefault()
+      field.focus({ preventScroll: true })
+      field.setRangeText(text.replace(/\r\n?/g, "\n"), field.selectionStart, field.selectionEnd, "end")
+      edit(field.value, field.selectionStart)
+    }
+    form.addEventListener("click", focus)
+    document.addEventListener("paste", paste)
+    onCleanup(() => {
+      form.removeEventListener("click", focus)
+      document.removeEventListener("paste", paste)
+    })
+  })
   const send = async () => {
     if (props.disabled || sendUnavailable()) return
     const chosenAgent = selectedAgent()
@@ -614,7 +658,6 @@ export function MiniComposer(props: {
         <textarea ref={input} class="composer__input" rows={1} wrap="off" aria-label="Message your agent" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={suggesting()} aria-controls={suggesting() ? "composer-autocomplete" : undefined} aria-activedescendant={options().length ? `composer-option-${active()}` : undefined}
           placeholder={prediction()?.text ?? "Ask YCoding…"} disabled={props.disabled} value={props.text}
           onInput={(event) => edit(event.currentTarget.value, event.currentTarget.selectionStart)}
-          onPaste={(event) => { const files = Array.from(event.clipboardData?.files ?? []); if (!files.length) return; event.preventDefault(); void addFiles(files) }}
           onClick={(event) => setCursor(event.currentTarget.selectionStart)}
           onKeyUp={(event) => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) setCursor(event.currentTarget.selectionStart) }} onKeyDown={keyDown} />
         <Show when={queuedPromptIndicator(props.text, queuedDraft())}>{(label) => <p class="composer__queue-indicator" role="status">{label()}</p>}</Show>

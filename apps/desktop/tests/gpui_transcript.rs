@@ -814,6 +814,67 @@ impl Render for FocusSheet {
 }
 
 #[gpui::test]
+fn focus_long_prompts_and_reply_text_use_the_same_page_edges(cx: &mut TestAppContext) {
+    let prompt = "Review the changes in the paging controls and check how the table responds to a narrow window. ".repeat(6);
+    let session = vec![
+        message("question", true, &prompt),
+        message(
+            "answer",
+            false,
+            &"The first page keeps its offset while additional records load. ".repeat(6),
+        ),
+    ];
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session.clone()),
+        session,
+        opened: Default::default(),
+        interaction: Default::default(),
+    });
+    for width in [1760., 1000.] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1000.)));
+        let prompt = cx.debug_bounds("transcript-4-question-0").unwrap();
+        let reply = cx.debug_bounds("transcript-4-answer-0-0").unwrap();
+        assert!(
+            prompt.size.height <= gpui::px(if width > 1000. { 150. } else { 240. }),
+            "long prompt is not a display headline: {prompt:?}"
+        );
+        assert_eq!(reply.left(), prompt.left());
+        assert_eq!(
+            reply.right(),
+            prompt.right(),
+            "reply text must fill the prompt's track"
+        );
+        assert!(reply.size.width > gpui::px(width - 100.));
+    }
+}
+
+#[gpui::test]
+fn focus_map_keeps_the_current_prompt_in_view_in_a_long_session(cx: &mut TestAppContext) {
+    let session: Vec<_> = (0..36)
+        .map(|index| message(&format!("question-{index}"), true, "Review paging"))
+        .collect();
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session[35..].to_vec()),
+        session,
+        opened: Default::default(),
+        interaction: Default::default(),
+    });
+    let rail = cx.debug_bounds("focus-folio-map").unwrap();
+    let current = cx.debug_bounds("focus-folio-35").unwrap();
+    assert!(
+        current.top() >= rail.top() && current.bottom() <= rail.bottom(),
+        "{current:?} outside {rail:?}"
+    );
+    cx.update(|window, cx| window.focus_next(cx));
+    cx.simulate_keystrokes("right");
+    let first = cx.debug_bounds("focus-folio-0").unwrap();
+    assert!(
+        first.top() >= rail.top(),
+        "keyboard focus above the map: {first:?}"
+    );
+}
+
+#[gpui::test]
 fn focus_folio_numbers_its_prompt_in_a_kicker_over_a_serif_headline_without_a_spine(
     cx: &mut TestAppContext,
 ) {
@@ -887,6 +948,29 @@ fn focus_folio_numbers_its_prompt_in_a_kicker_over_a_serif_headline_without_a_sp
     }
     assert!(cx.debug_bounds("focus-gate-card-req_build").is_some());
     let first_unit = cx.debug_bounds("focus-folio-0").expect("folio map tick");
+    let resting = cx.debug_bounds("focus-folio-map").unwrap();
+    assert!(
+        resting.left() >= headline.right(),
+        "map obscures the prompt: {resting:?} {headline:?}"
+    );
+    cx.simulate_mouse_move(first_unit.center(), None, Default::default());
+    let expanded = cx.debug_bounds("focus-folio-map").unwrap();
+    assert_eq!(expanded.size.width, gpui::px(236.));
+    assert_eq!(expanded.right(), resting.right());
+    assert_eq!(
+        cx.debug_bounds("focus-prompt-msg_prompt").unwrap(),
+        headline
+    );
+    let title = cx.debug_bounds("focus-folio-0").unwrap().center();
+    cx.simulate_mouse_move(title, None, Default::default());
+    assert_eq!(cx.debug_bounds("focus-folio-map").unwrap(), expanded);
+    cx.simulate_mouse_move(headline.center(), None, Default::default());
+    assert_eq!(cx.debug_bounds("focus-folio-map").unwrap(), resting);
     cx.simulate_click(first_unit.center(), Default::default());
     assert_eq!(&opened.borrow()[..], ["msg_first".to_owned()]);
+    cx.simulate_mouse_move(headline.center(), None, Default::default());
+    cx.update(|window, cx| window.focus_next(cx));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(cx.debug_bounds("focus-folio-map").unwrap(), expanded);
+    assert_eq!(&opened.borrow()[..], ["msg_first", "msg_prompt"]);
 }

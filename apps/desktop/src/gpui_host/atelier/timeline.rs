@@ -42,14 +42,6 @@ fn color_of(state: Phase, palette: ShellPalette) -> u32 {
     }
 }
 
-fn tone_of(state: Phase) -> shell::Tone {
-    match state {
-        Phase::Running => shell::Tone::Running,
-        Phase::Waiting | Phase::Failed => shell::Tone::Waiting,
-        Phase::Done | Phase::Interrupted => shell::Tone::Idle,
-    }
-}
-
 struct Tip {
     text: SharedString,
     palette: ShellPalette,
@@ -583,16 +575,26 @@ impl Desktop {
         for (index, row) in line.rows.iter().enumerate() {
             let tx = self.sender.clone();
             let (unit, key) = (unit.clone(), row.key.clone());
-            let label = format!("{}, {}. Open in Focus Sheet", row.kicker, row.title);
+            let label = [
+                Some(row.kicker.as_str()),
+                Some(&row.title),
+                row.summary.as_deref(),
+                row.state.map(model::pill_label),
+                Some("Open in Focus Sheet"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ");
             let color = kicker_color(row.event, row.state, palette);
             let card = div()
+                .scene_probe(&format!("atelier-tl-card-{index}"))
                 .flex()
                 .flex_col()
                 .justify_center()
                 .gap(px(2.))
                 .flex_1()
                 .min_w_0()
-                .max_w(px(540.))
                 .h(px(CARD_HEIGHT))
                 .px_3()
                 .rounded(px(9.))
@@ -618,12 +620,22 @@ impl Desktop {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.ink))
                                 .when(row.event == Event::Tool, |title| {
-                                    title.font_family("Menlo").text_size(px(12.))
+                                    title.font_weight(FontWeight::SEMIBOLD).text_size(px(14.))
                                 })
                                 .child(view::safe_text(&row.title)),
                         )
                         .children(row.state.filter(|_| row.event != Event::Gate).map(|state| {
-                            shell::state_label(model::pill_label(state), tone_of(state), palette)
+                            let ink = match state {
+                                Phase::Running => palette.current_ink,
+                                Phase::Done => palette.success_ink,
+                                Phase::Failed | Phase::Waiting => palette.danger_ink,
+                                Phase::Interrupted => palette.secondary_ink,
+                            };
+                            shell::state_mark(
+                                model::pill_label(state),
+                                ink,
+                                color_of(state, palette),
+                            )
                         })),
                 )
                 .child(
@@ -648,13 +660,7 @@ impl Desktop {
                 );
             let card = if row.event == Event::Gate {
                 let edge = palette;
-                let wrap = div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(px(540.))
-                    .rounded(px(9.))
-                    .child(card.max_w_full());
+                let wrap = div().flex().flex_1().min_w_0().rounded(px(9.)).child(card);
                 if animate {
                     motion::pulse_sheet(
                         wrap,
@@ -678,7 +684,7 @@ impl Desktop {
                     .id(format!("atelier-tl-row-{index}"))
                     .scene_probe(&format!("atelier-tl-row-{index}"))
                     .role(Role::Button)
-                    .aria_label(label)
+                    .aria_label(view::safe_text(&label))
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()

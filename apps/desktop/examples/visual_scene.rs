@@ -2,7 +2,7 @@
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
-        "usage: visual_scene <streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-recovery|atelier-home|atelier-tools|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots|atelier-gates|atelier-palette|atelier-palette-calm|atelier-palette-empty|atelier-offline|atelier-slash> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--timeline-click|--landing-click [WIDTHxHEIGHT]",
+        "usage: visual_scene <streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-recovery|atelier-home|atelier-tools|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots|atelier-gates|atelier-palette|atelier-palette-calm|atelier-palette-empty|atelier-offline|atelier-slash> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--composer-paste|--timeline-click|--landing-click [WIDTHxHEIGHT]",
     )?;
     if scene == "--review-journey" {
         if args.next().is_some() {
@@ -32,6 +32,7 @@ fn main() -> Result<(), String> {
             | "--view-keys"
             | "--needs-you"
             | "--floating"
+            | "--composer-paste"
             | "--timeline-click"
             | "--landing-click"
     ) {
@@ -43,14 +44,15 @@ fn main() -> Result<(), String> {
             return Err("unexpected argument".into());
         }
         use ycoding_desktop::gpui_host::visual_fixture::{
-            editor_focus, floating_journey, landing_click_journey, needs_you_journey,
-            plugins_recovery, timeline_click_journey, usage_journey, view_keys,
+            composer_paste, editor_focus, floating_journey, landing_click_journey,
+            needs_you_journey, plugins_recovery, timeline_click_journey, usage_journey, view_keys,
         };
         return match scene.as_str() {
             "--plugins-recovery" => plugins_recovery(viewport.as_deref()),
             "--usage-journey" => usage_journey(viewport.as_deref()),
             "--view-keys" => view_keys(viewport.as_deref()),
             "--needs-you" => needs_you_journey(viewport.as_deref()),
+            "--composer-paste" => composer_paste(viewport.as_deref()),
             "--floating" => floating_journey(viewport.as_deref()),
             "--timeline-click" => timeline_click_journey(viewport.as_deref()),
             "--landing-click" => landing_click_journey(viewport.as_deref()),

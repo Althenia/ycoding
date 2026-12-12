@@ -12956,6 +12956,59 @@ mod workspace_page_tests {
     }
 
     #[test]
+    fn timeline_shells_from_a_snapshot_have_safe_distinct_activity_and_outcomes() {
+        use crate::{atelier, timeline};
+        let envelope = transcript_snapshot(
+            json!([{
+                "id":"msg_tools", "type":"assistant", "agent":"build", "time":{"created":100,"completed":4000},
+                "content":[
+                    {"type":"tool","id":"one","name":"shell","time":{"created":110,"ran":200,"completed":1450},
+                        "state":{"status":"completed","input":{"command":"cargo test --locked private_argument", "env":{"KEY":"private_value"}},"structured":{"exit":0}}},
+                    {"type":"tool","id":"two","name":"shell","time":{"created":1500},
+                        "state":{"status":"completed","input":{"command":"git diff -- private_path"},"structured":{"exit":1}}},
+                    {"type":"tool","id":"three","name":"shell","time":{"created":2000},
+                        "state":{"status":"running","input":{}}}
+                ]
+            }]),
+            None,
+        );
+        let page =
+            workspace::transcript_paging::Page::parse(&envelope["data"], "ses_example").unwrap();
+        let messages: Vec<_> = Workspace::project_transcript(page)
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(ui_transcript_message)
+            .collect();
+        assert!(!format!("{messages:?}").contains("private_"));
+        let units = atelier::units(&messages, true);
+        let canvas = atelier::canvas(&atelier::Input {
+            session: Some("ses_example"),
+            units: &units,
+            children: &[],
+            origins: None,
+            gates: Vec::new(),
+            older_history: false,
+            picked: None,
+        });
+        let line = timeline::timeline(&canvas, &units);
+        let tools: Vec<_> = line
+            .rows
+            .iter()
+            .filter(|row| row.event == timeline::Event::Tool)
+            .collect();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].title, "Run tests");
+        assert_eq!(tools[0].summary.as_deref(), Some("exit 0 · 1.2s"));
+        assert_eq!(tools[1].title, "Compare changes");
+        assert_eq!(tools[1].summary.as_deref(), Some("exit 1"));
+        assert_eq!(tools[1].state, Some(timeline::State::Failed));
+        assert_eq!(tools[2].title, "Command 03");
+        assert_eq!(tools[2].state, Some(timeline::State::Running));
+        assert!(tools[2].summary.is_none());
+    }
+
+    #[test]
     fn transcript_rendering_bounds_and_redacts_content() {
         let message = ui::Message {
             id: "msg_example".into(),

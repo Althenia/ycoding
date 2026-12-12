@@ -24,6 +24,41 @@ const messages: readonly RemoteMessageView[] = [
 const unit = () => promptUnits(messages, "running")[0]!
 
 describe("Timeline swimlanes", () => {
+  test("tool actions are distinct without exposing command arguments, paths or unreported timings", () => {
+    const events: readonly RemoteMessageView[] = [messages[0]!, { kind: "assistant", id: "work", created: t0, parts: [
+      tool("a", "shell", "completed", t0, { input: { command: "cargo test --token PRIVATE" }, ran: t0 + 3000 }),
+      tool("b", "shell", "running", t0 + 6000, { input: { command: "PRIVATE=abcd custom" } }),
+      tool("c", "edit", "failed", t0 + 7000, { input: { path: "PRIVATE" }, error: "PRIVATE" }),
+    ] }, { kind: "shell", id: "d", shellID: "d", created: t0 + 13000, command: "git status PRIVATE", status: "exited", exit: 1 }]
+    const result = swimlanes({ unit: promptUnits(events, "idle")[0]!, messages: events, tasks: [], changes: [], gates: [] })
+    expect(result.nodes.map((node) => [node.label, node.summary, node.state])).toEqual([
+      ["Run tests", "Tool 1 · Shell · 2s", "done"],
+      ["Run command", "Tool 2 · Shell", "running"],
+      ["Edit file", "Tool 3 · 5s", "failed"],
+      ["Check working tree", "Tool 4 · Shell · exit 1", "failed"],
+    ])
+  })
+
+  test("completed shell calls report real process outcomes without accepting unrelated or malformed metadata", () => {
+    const events: readonly RemoteMessageView[] = [messages[0]!, { kind: "assistant", id: "work", created: t0, parts: [
+      tool("a", "shell", "completed", t0, { structured: { exit: 0 } }),
+      tool("b", "shell", "completed", t0, { structured: { exit: 2 } }),
+      tool("c", "shell", "completed", t0, { structured: { timeout: true } }),
+      tool("d", "shell", "completed", t0, { structured: { memoryLimit: true, exit: 137 } }),
+      tool("e", "edit", "completed", t0, { structured: { exit: 1, timeout: true } }),
+      tool("f", "shell", "completed", t0, { structured: { exit: "PRIVATE", memoryLimit: "false", timeout: false } }),
+    ] }]
+    const result = swimlanes({ unit: promptUnits(events, "idle")[0]!, messages: events, tasks: [], changes: [], gates: [] })
+    expect(result.nodes.map((node) => [node.summary, node.state])).toEqual([
+      ["Tool 1 · Shell · 5s · exit 0", "done"],
+      ["Tool 2 · Shell · 5s · exit 2", "failed"],
+      ["Tool 3 · Shell · 5s · timed out", "failed"],
+      ["Tool 4 · Shell · 5s · memory limit · exit 137", "failed"],
+      ["Tool 5 · 5s", "done"],
+      ["Tool 6 · Shell · 5s", "done"],
+    ])
+  })
+
   const lanes = () => swimlanes({
     unit: unit(),
     messages,

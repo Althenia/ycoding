@@ -40,6 +40,77 @@ async function click(page: Page, selector: string) {
 async function type(page: Page, text: string) {
   for (const character of text) await page.pressKey(character, "Key", character.charCodeAt(0), character)
 }
+test("expanded Session and landing capsules route paste to their own selection and attachment tray", async () => {
+  const page = await browser!.openPage()
+  try {
+    for (const landing of [false, true]) {
+      await page.navigate(shell(landing ? "&noSelection=1" : ""))
+      const owner = landing ? ".route-panel:not([inert]) .new-session-composer" : ".composer-resident:not([inert])"
+      await wait(page, `document.querySelector('${owner} .composer__input:not(:disabled)')?.offsetWidth > 0`)
+      if (!landing) {
+        expect(await page.evaluate(`(() => {
+          const toggle = document.querySelector('${owner} .composer__dock-toggle')
+          const field = document.querySelector('${owner} .composer__input')
+          toggle.click()
+          const data = new DataTransfer()
+          data.setData('text/plain', 'hidden')
+          const ignored = toggle.dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:data}))
+          toggle.click()
+          return ignored && field.value === ''
+        })()`)).toBe(true)
+        await wait(page, `document.activeElement === document.querySelector('${owner} .composer__input')`)
+      }
+      expect(await page.evaluate(`(() => {
+        const field = document.querySelector('${owner} .composer__input')
+        const wrap = field.closest('.mini-composer__input-wrap')
+        field.value = 'keep OLD end'
+        field.dispatchEvent(new Event('input', { bubbles: true }))
+        field.setSelectionRange(5, 8)
+        field.blur()
+        wrap.click()
+        const focused = document.activeElement === field
+        const data = new DataTransfer()
+        data.setData('text/plain', 'first\\nsecond')
+        const paste = target => target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }))
+        const native = paste(field)
+        const redirected = !paste(wrap)
+        const other = document.createElement('textarea')
+        wrap.append(other)
+        const untouched = paste(other)
+        other.remove()
+        return { focused, native, redirected, untouched, text: field.value, cursor: field.selectionStart }
+      })()`)).toEqual({ focused: true, native: true, redirected: true, untouched: true, text: "keep first\nsecond end", cursor: 17 })
+      await page.evaluate(`(() => {
+        const field = document.querySelector('${owner} .composer__input')
+        const data = new DataTransfer()
+        data.items.add(new File([Uint8Array.from(atob('${png}'), c => c.charCodeAt(0))], 'screen.png', {type:'image/png'}))
+        data.items.add(new File(['text'], 'notes.txt', {type:'text/plain'}))
+        Object.defineProperty(data, 'files', { value: [] })
+        field.closest('.composer__body').dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:data}))
+        document.execCommand('insertText', false, '!')
+      })()`)
+      await wait(page, `document.querySelectorAll('${owner} .composer__attachment').length === 2`)
+      expect(await page.evaluate(`document.querySelector('${owner} .composer__input').value`)).toBe("keep first\nsecond! end")
+      expect(await page.evaluate(`(() => {
+        const field = document.querySelector('${owner} .composer__input')
+        field.setSelectionRange(5, 17)
+        const data = new DataTransfer()
+        data.setData('text/plain', 'new')
+        document.body.dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:data}))
+        return field.value
+      })()`)).toBe("keep new! end")
+      expect(await page.evaluate(`(() => {
+        const field = document.querySelector('${owner} .composer__input')
+        const data = new DataTransfer()
+        Object.defineProperty(data, 'items', { value: [{kind:'file', getAsFile: () => null}] })
+        field.dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:data}))
+        const form = field.form
+        return { draft: field.value, count: form.querySelectorAll('.composer__attachment').length, error: form.querySelector('.composer__attachment-error')?.textContent }
+      })()`)).toEqual({ draft: "keep new! end", count: 2, error: "Could not read the clipboard files. Try Attach files instead." })
+    }
+  } finally { await page.close() }
+}, 30_000)
+
 const cobaltDominant = (color: string) => {
   const [red, green, blue] = (color.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number)
   return blue! > red! && blue! > green!
@@ -77,7 +148,25 @@ describe("composer", () => {
     const scope = `.composer-resident:not([inert])`
     const field = `document.querySelector('${scope} textarea')`
     const toggle = `document.querySelector('${scope} button[aria-label="More composer controls"]')`
-    const row = `(() => { const bar = document.querySelector('${scope} .composer__controls'), send = bar.querySelector('.mini-composer__send'), s = send.getBoundingClientRect(), b = bar.getBoundingClientRect(); const buttons = [...bar.querySelectorAll('button')].filter(e => e.checkVisibility() && !e.closest('[inert]')); return buttons.length >= 3 && buttons.every(e => { const r = e.getBoundingClientRect(); return Math.abs(r.top + r.height / 2 - s.top - s.height / 2) < 1 && r.left >= b.left && r.right <= b.right + 1 }) && Math.abs(s.right - b.right) < 1 && document.elementFromPoint(s.x + s.width / 2, s.y + s.height / 2)?.closest('button') === send; })()`
+    const checkRows = async () => {
+      expect(await page.evaluate(`(() => {
+        const bar = document.querySelector('${scope} .composer__controls .composer-toolbar__items')
+        const bounds = bar.getBoundingClientRect()
+        const buttons = [...bar.querySelectorAll('button')].filter(e => e.checkVisibility() && !e.closest('[inert]'))
+        return buttons.length >= 3 && buttons.every(button => {
+          const rect = button.getBoundingClientRect()
+          return Math.abs(rect.top + rect.height / 2 - bounds.top - bounds.height / 2) < 1 && rect.left >= bounds.left && rect.right <= bounds.right + 1
+        })
+      })()`), "footer controls fit one row").toBe(true)
+      expect(await page.evaluate(`(() => {
+        const actions = document.querySelector('${scope} .composer__body .composer__actions')
+        const send = actions.querySelector('.mini-composer__send')
+        const rect = send.getBoundingClientRect(), bounds = actions.getBoundingClientRect(), card = actions.closest('.composer__body').getBoundingClientRect()
+        return bounds.left >= card.left && bounds.right <= card.right && bounds.bottom <= card.bottom && bounds.top >= card.top &&
+          Math.abs(rect.right - bounds.right) < 1 && Math.abs(rect.top + rect.height / 2 - bounds.top - bounds.height / 2) < 1 &&
+          document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)?.closest('button') === send
+      })()`), "Send is reachable at the end of the draft actions").toBe(true)
+    }
     try {
       await page.setViewport(1440, 900)
       await page.navigate(shell())
@@ -85,11 +174,11 @@ describe("composer", () => {
       await click(page, `${scope} textarea`)
       await type(page, "Synthetic toolbar draft")
       await page.evaluate(`${field}.setSelectionRange(2, 7); window.toolbarField = ${field}`)
-      expect(await page.evaluate(row)).toBe(true)
+      await checkRows()
       await page.setCoarsePointer(true)
       await page.setViewport(390, 844)
       await wait(page, `${toggle}?.checkVisibility()`)
-      expect(await page.evaluate(row)).toBe(true)
+      await checkRows()
       expect(await page.evaluate(`${field} === window.toolbarField && ${field}.selectionStart === 2 && ${field}.selectionEnd === 7 && document.activeElement === ${field}`)).toBe(true)
       await page.evaluate(`${toggle}.focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
@@ -99,6 +188,9 @@ describe("composer", () => {
       await page.pressKey("ArrowDown", "ArrowDown", 40)
       expect(await page.evaluate(`document.activeElement.textContent`)).not.toEqual(first)
       await page.pressKey("Tab", "Tab", 9)
+      expect(await page.evaluate(`document.activeElement.matches('.session-status__goal-trigger') && document.getElementById(${toggle}.getAttribute('aria-controls')).contains(document.activeElement)`)).toBe(true)
+      await page.pressKey("Tab", "Tab", 9, undefined, 8)
+      expect(await page.evaluate(`document.activeElement.matches('.session-status__execution-trigger')`)).toBe(true)
       await wait(page, `document.querySelector('[role="tooltip"]') !== null`)
       await page.pressEscape()
       await wait(page, `document.querySelector('[role="tooltip"]') === null`)
@@ -108,7 +200,7 @@ describe("composer", () => {
       await page.setCoarsePointer(false)
       await page.setViewport(1440, 900)
       await wait(page, `!${toggle}.checkVisibility()`)
-      expect(await page.evaluate(row)).toBe(true)
+      await checkRows()
       expect(await page.evaluate(`${field} === window.toolbarField && ${field}.value === 'Synthetic toolbar draft' && ${field}.selectionStart === 2 && ${field}.selectionEnd === 7`)).toBe(true)
     } finally { await page.close() }
   }, 30_000)

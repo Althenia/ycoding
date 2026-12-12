@@ -629,7 +629,10 @@ fn atelier_state() -> State {
         id: id.into(),
         name: "shell".into(),
         status: status.into(),
-        input: format!(r#"{{"command":"{command}"}}"#),
+        input: crate::workspace::display_tool_input(
+            "shell",
+            &serde_json::json!({"command":command}),
+        ),
         content: Vec::new(),
         executed: None,
         time: ui::ToolTime::default(),
@@ -795,6 +798,19 @@ fn atelier_state() -> State {
 fn focus_details_state() -> State {
     let mut state = atelier_state();
     if let Read::Ready(transcript) = &mut state.chat.transcript {
+        for message in &mut transcript.value {
+            let prefix = match message.id.as_str() {
+                "msg_atelier_prompt_2" => ATELIER_FIRST_PROMPT,
+                "msg_atelier_reply_2" => ATELIER_FIRST_ANSWER,
+                _ => continue,
+            };
+            message.text = format!("{prefix} {}", message.text);
+            for part in &mut message.parts {
+                if let ui::MessagePart::Text(text) = part {
+                    text.clone_from(&message.text);
+                }
+            }
+        }
         for part in transcript
             .value
             .iter_mut()
@@ -863,7 +879,13 @@ fn timeline_state() -> State {
                 _ => 190,
             });
             for part in &mut message.parts {
-                if let ui::MessagePart::Tool { id, time, .. } = part {
+                if let ui::MessagePart::Tool {
+                    id,
+                    time,
+                    structured,
+                    ..
+                } = part
+                {
                     let started = match id.as_str() {
                         "part_read" => 128,
                         "part_suite" => 160,
@@ -871,6 +893,10 @@ fn timeline_state() -> State {
                         _ => continue,
                     };
                     time.created = Some(at(started));
+                    if id == "part_suite" {
+                        time.completed = Some(at(174));
+                        *structured = Some(r#"{"exit":0}"#.into());
+                    }
                 }
             }
         }
@@ -1130,8 +1156,7 @@ pub fn capture_frames(
             if scene == Scene::AtelierFocusDetails {
                 let _ = window.update(cx, |root, window, _| {
                     if let Some(desktop) = root.0.as_ref() {
-                        let end = desktop.scroll.max_offset().y;
-                        desktop.scroll.set_offset(gpui::point(px(0.), -end));
+                        desktop.scroll.set_offset(gpui::point(px(0.), px(0.)));
                     }
                     window.refresh();
                 });
@@ -2296,6 +2321,85 @@ fn run_click_journey(
         .detach();
     });
     outcome.replace(Ok(()))
+}
+
+pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
+    use objc2::{
+        class, msg_send,
+        runtime::{AnyObject, Bool},
+    };
+    let mut phase = 0;
+    run_click_journey(
+        viewport,
+        Scene::AtelierDefault.state(),
+        "The native composer accepted text and an image from private pasteboards.",
+        |desktop| {
+            MIRROR_COMPOSER.set(false);
+            desktop.appearance.compact_paste = true;
+        },
+        move |desktop, window, cx| {
+            let editor = &desktop.composer;
+            if !editor.is_native_first_responder() {
+                window.focus(&editor.focus_handle(cx), cx);
+                return None;
+            }
+            if phase == 0 && !(editor.set_text("🧪replace!") && editor.set_selection(2, 7)) {
+                return Some(Err("Cannot seed selection".into()));
+            }
+            if phase == 1 && (editor.text() != "🧪hi!" || editor.selection() != (4, 0)) {
+                return Some(Err("Paste did not replace just the selection".into()));
+            }
+            if (2..=3).contains(&phase)
+                && (editor.text() != "🧪hi[Image 1] !"
+                    || !desktop.draft.has_images()
+                    || desktop.draft.text() != editor.text())
+            {
+                return Some(Err("Image not retained in native draft".into()));
+            }
+            if phase == 3 && desktop.notice.is_none() {
+                return Some(Err("Invalid PNG was not reported".into()));
+            }
+            if phase == 4 {
+                let expanded = crate::paste::Expanded::new(&editor.text(), desktop.draft.pastes());
+                return Some(
+                    if editor.text() == "🧪hi[Image 1] [Pasted ~3 lines]!"
+                        && expanded.text == "🧪hi[Image 1] a\nb\nc!"
+                    {
+                        Ok(())
+                    } else {
+                        Err("Multiline paste did not preserve the draft and caret".into())
+                    },
+                );
+            }
+            let ok: Bool = unsafe {
+                let board: *mut AnyObject =
+                    msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+                let _: isize = msg_send![board, clearContents];
+                let (kind, data) = match phase {
+                    0 => (c"public.utf8-plain-text", b"hi".to_vec()),
+                    1 => (c"public.png", fixture_png()),
+                    2 => (c"public.png", b"bad".to_vec()),
+                    _ => (c"public.utf8-plain-text", b"a\r\nb\nc".to_vec()),
+                };
+                let kind: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: kind.as_ptr()];
+                let bytes: *mut AnyObject = msg_send![class!(NSData), dataWithBytes: data.as_ptr().cast::<std::ffi::c_void>(), length: data.len()];
+                let stored: Bool = msg_send![board, setData: bytes, forType: kind];
+                let native = editor.native_window().cast::<AnyObject>();
+                let responder: *mut AnyObject = msg_send![native, firstResponder];
+                let read: Bool = msg_send![responder, readSelectionFromPasteboard: board];
+                let _: () = msg_send![board, releaseGlobally];
+                Bool::new(stored.as_bool() && read.as_bool())
+            };
+            if !ok.as_bool() {
+                return Some(Err(format!(
+                    "AppKit refused clipboard format in phase {phase}"
+                )));
+            }
+            phase += 1;
+            None
+        },
+    )
 }
 
 fn probe(name: &str) -> Option<[f32; 4]> {

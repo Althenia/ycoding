@@ -19,10 +19,8 @@ use crate::{
     view::{ToolItem, TranscriptBlock},
 };
 
-/// The reading column fills the page and stops this far from its trailing edge, where the
-/// floating prompt map sits.
 const MAP_WIDTH: f32 = 236.;
-const MAP_INSET: f32 = 24.;
+const MAP_RAIL: f32 = 32.;
 const DASH: f32 = 6.;
 const GAP: f32 = 5.;
 const MARCH: f32 = 4.;
@@ -999,8 +997,18 @@ pub fn focus_sheet(
         match entry {
             Entry::Prompt(message) => {
                 let scoper = Scoper::new(interaction, message.id.clone());
+                let texts = prompt_texts(message);
+                let (font_size, line_height) = match texts.as_slice() {
+                    [(_, text)]
+                        if text.chars().nth(160).is_none() && !text.contains(['\n', '\r']) =>
+                    {
+                        (30., 40.)
+                    }
+                    _ => (19., 30.),
+                };
                 let mut quote = div()
                     .id(format!("bubble-{}", message.id))
+                    .scene_probe("focus-prompt-text")
                     .debug_selector({
                         let id = format!("focus-prompt-{}", message.id);
                         move || id
@@ -1011,10 +1019,10 @@ pub fn focus_sheet(
                     .gap_2()
                     .min_w_0()
                     .font_family(desk::SERIF)
-                    .text_size(px(30.))
-                    .line_height(px(40.))
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
                     .text_color(rgb(palette.ink));
-                for (index, text) in prompt_texts(message) {
+                for (index, text) in texts {
                     let id = format!("transcript-{revision}-{}-{index}", message.id);
                     let (markdown, links) = crate::reasoning_markdown::plain_text_links(&text);
                     let key = index.to_string();
@@ -1180,7 +1188,8 @@ pub fn focus_sheet(
                             .child(
                                 div()
                                     .min_w_0()
-                                    .max_w(px(680.))
+                                    .w_full()
+                                    .scene_probe("focus-reply-text")
                                     .text_size(px(15.))
                                     .line_height(px(26.))
                                     .text_color(rgb(palette.ink))
@@ -1406,37 +1415,86 @@ impl Render for FolioTip {
     }
 }
 
-/// The prompt map floats over the top-right corner of the Focus page on a glass sheet and
-/// reserves no column: one right-aligned row per resident prompt, title then number, the
-/// current one in accent ink.
-fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<Stateful<Div>> {
+#[derive(IntoElement)]
+struct FolioMap {
+    rows: Vec<(SharedString, Stateful<Div>)>,
+    palette: ShellPalette,
+    selected: usize,
+    older: bool,
+}
+
+impl RenderOnce for FolioMap {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let palette = self.palette;
+        let offset = usize::from(self.older);
+        let selected = self.selected + offset;
+        let scroll = window.use_keyed_state(("folio-map-scroll", selected), cx, |_, _| {
+            let scroll = gpui::ScrollHandle::new();
+            scroll.scroll_to_item(selected);
+            scroll
+        });
+        let scroll = scroll.read(cx).clone();
+        let mut group = div()
+            .absolute()
+            .top(px(16.))
+            .right_0()
+            .w(px(MAP_RAIL))
+            .max_h(relative(0.5))
+            .py_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .occlude()
+            .debug_selector(|| "focus-folio-map".into())
+            .id("focus-folio-map")
+            .overflow_y_scroll()
+            .role(Role::Group)
+            .aria_label("Prompt map")
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(2.));
+        if self.older {
+            group = group.child(
+                div()
+                    .pr(px(6.))
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.tertiary_ink))
+                    .child("⋯"),
+            );
+        }
+        let mut keyboard = false;
+        for (index, (key, row)) in self.rows.into_iter().enumerate() {
+            let focus = window.use_keyed_state(key, cx, |_, cx| cx.focus_handle().tab_stop(true));
+            let focus = focus.read(cx);
+            if window.last_input_was_keyboard() && focus.is_focused(window) {
+                keyboard = true;
+                scroll.scroll_to_item(index + offset);
+            }
+            group = group.child(row.track_focus(focus));
+        }
+        let expand = |style: gpui::StyleRefinement| {
+            style
+                .w(px(MAP_WIDTH))
+                .bg(shell::alpha(palette.sheet, 0.92))
+                .border_color(rgb(palette.divider))
+                .shadow(desk::raised(palette))
+        };
+        group
+            .scene_probe("focus-folio-map")
+            .track_scroll(&scroll)
+            .when(keyboard, |mut group| {
+                group.style().refine(&expand(Default::default()));
+                group
+            })
+            .hover(expand)
+    }
+}
+
+fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<FolioMap> {
     let last = folio.units.len().checked_sub(1)?;
-    let current = folio.model.index;
-    let mut group = div()
-        .absolute()
-        .top(px(16.))
-        .right(px(MAP_INSET))
-        .w(px(MAP_WIDTH))
-        .p_2()
-        .rounded(px(8.))
-        .bg({
-            let mut glass: gpui::Hsla = rgb(palette.sheet).into();
-            glass.a = 0.92;
-            glass
-        })
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .shadow(desk::raised(palette))
-        .occlude()
-        .debug_selector(|| "focus-folio-map".into())
-        .scene_probe("focus-folio-map")
-        .id("focus-folio-map")
-        .role(Role::Group)
-        .aria_label("Prompt map")
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(2.));
+    let current = folio.model.index?;
+    let mut rows = Vec::with_capacity(folio.units.len());
     for tick in &folio.model.ticks {
         let Tick::Unit {
             index,
@@ -1445,19 +1503,12 @@ fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<S
             ..
         } = tick
         else {
-            group = group.child(
-                div()
-                    .pr(px(6.))
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.tertiary_ink))
-                    .child("⋯"),
-            );
             continue;
         };
         let Some(unit) = folio.units.get(*index) else {
             continue;
         };
-        let selected = current == Some(*index);
+        let selected = current == *index;
         let tone = if selected {
             palette.current_ink
         } else if (*index == last && gates > 0) || *status == Status::Failed {
@@ -1474,15 +1525,15 @@ fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<S
         let open = folio.open.clone();
         let id = unit.id.clone();
         let tip = title.clone();
-        group = group.child(
+        rows.push((
+            format!("focus-map-{}", unit.id).into(),
             super::action_button_with_body(
                 format!("focus-folio-{index}"),
                 div()
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(10.))
-                    .h(px(22.))
+                    .h(px(24.))
                     .min_w_0()
                     .text_color(rgb(tone))
                     .font_weight(if selected {
@@ -1491,19 +1542,22 @@ fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<S
                         FontWeight::NORMAL
                     })
                     .child(div().min_w_0().truncate().text_size(px(13.)).child(title))
-                    .children(number.map(|number| {
+                    .child(
                         div()
                             .flex_none()
+                            .w(px(MAP_RAIL - 2.))
+                            .text_center()
                             .font_family(desk::MONO)
                             .text_size(px(12.))
-                            .child(number)
-                    })),
+                            .child(number.unwrap_or_else(|| "–".into())),
+                    ),
                 name,
                 Some(selected),
                 Rc::new(move || open(id.clone())),
             )
-            .max_w_full()
-            .px(px(6.))
+            .w_full()
+            .flex_none()
+            .px_0()
             .py_0()
             .rounded(px(4.))
             .hover(move |style| style.bg(rgb(palette.hover)))
@@ -1511,9 +1565,14 @@ fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<S
                 let title = tip.clone();
                 cx.new(|_| FolioTip { title, palette }).into()
             }),
-        );
+        ));
     }
-    Some(group)
+    Some(FolioMap {
+        rows,
+        palette,
+        selected: current,
+        older: matches!(folio.model.ticks.first(), Some(Tick::Older)),
+    })
 }
 
 #[cfg(test)]
