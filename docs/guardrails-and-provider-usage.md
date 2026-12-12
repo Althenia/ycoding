@@ -55,17 +55,6 @@ The same fields can be configured in `ycoding.json` or `ycoding.jsonc`:
 }
 ```
 
-Managed project-artifact agents preserve their stored permission rules. An empty managed-agent permission list resolves to these safe defaults:
-
-| Action | Default |
-| --- | --- |
-| `read`, `glob`, `grep` | allow |
-| `webfetch`, `websearch` | allow |
-| `edit`, `write`, `patch`, `shell` | ask |
-| `question` | allow |
-| `subagent` | deny |
-| all other actions | deny |
-
 A child Session also inherits deny rules from its parent permission ceiling. Child configuration cannot widen a parent denial.
 
 Child model requests materialize the same Location-registered tool catalog as primary requests, filtered by the child's ordered permissions and inherited ceiling. Subagents always receive final deny rules for `subagent` and `subagent_control`, so permissive child rules can enable shell and other registered tools without enabling nested orchestration.
@@ -119,7 +108,7 @@ The code-owned standard profile:
 - requires ordinary review, which the root family's awake guardrails `auto` mode auto-approves deterministically, only for work outside the repository: edits, writes, and patches outside it, and shell commands whose working directory, `cd` target, file operand, file-valued option, embedded file operation, or redirection resolves outside it (API routes, URLs, and other non-file argument values are not file operands); every checkout of this repository (the main checkout and every linked worktree sharing its Git common directory) and temporary roots count as inside, and recognized read-only shell commands and read tools are exempt. Paths under YCoding's global config, data, cache, state, temporary, bin, log, and repos directories, including descendants, are also inside. A path whose effective `external_directory` permission is `allow` for the calling Session is inside too, using the same directory-glob resource and `~` expansion as other path permissions from global and project `permissions` and from the agent; `ask` and `deny` do not exempt it. A shell command that also names a non-exempt outside path stays reviewed. Hard reviews and catastrophic denies are not exempted by these paths or by an `external_directory` allow;
 - has no standard rule for package publication, production deployment, security-policy changes, or MCP execution; tool permissions still govern them;
 - fails closed with a review for mutation actions when an enabled custom guardrail file is malformed;
-- evaluates shell, direct Session shell, edit, write, patch, subagent launch, mutation-capable MCP tools, and project-artifact mutation at their side-effect boundary.
+- evaluates shell, direct Session shell, edit, write, patch, subagent launch, and mutation-capable MCP tools at their side-effect boundary.
 
 The matcher is conservative rather than a complete shell-language interpreter. It tracks possible working directories across supported compound commands; `cd ... &&` establishes relocation only on success, while unconditional, fallback, pipeline and background execution cannot assume relocation succeeded. Aliases, functions, command substitution, `xargs`/`find` deletion, and symlink identity remain outside broad-deletion recognition. Approval does not make a denied agent permission valid, and a permission approval does not bypass a guardrail review.
 
@@ -232,7 +221,7 @@ Weekly        ███░░░░░░░ 31% used
 Spark weekly  █░░░░░░░░░ 7% used
 ```
 
-Percentage windows show stable ten-cell progress bars, reset times, freshness, and source stability. Claude Pro/Max and ChatGPT Plus/Pro are included in the safe provider label only when the account source reports the tier; YCoding does not infer a tier from missing quota categories. Claude session, all-model, model-specific, and extra-usage windows and Codex weekly, Spark, credit, and additional named windows render only when reported. Percentages below 70% use normal styling, 70–89% use warning styling, and 90% or above use error styling. Providers without a supported quota path or usable credential are hidden. Muse remains visible before its first quota observation with a next-response message and no numeric quota. Unauthorized and failed providers remain visible with their status and safe message. A failed request retains a prior snapshot as stale and surfaces a partial-refresh warning.
+Percentage windows show stable ten-cell progress bars, reset times, freshness, and source stability. Claude Pro/Max and ChatGPT Plus/Pro are included in the safe provider label only when the account source reports the tier; YCoding does not infer a tier from missing quota categories. Claude session, all-model, model-specific, and extra-usage windows and Codex weekly, Spark, credit, and additional named windows render only when reported. Percentages below 70% use normal styling, 70–89% use warning styling, and 90% or above use error styling. Providers without a supported quota path or usable credential are hidden. Unauthorized and failed providers remain visible with their status and safe message. A failed request retains a prior snapshot as stale and surfaces a partial-refresh warning.
 
 Named quota profiles remain visible even when only one profile is configured. Local quota alerts name the provider, profile, and affected window; remote notifications keep generic copy. The Usage view lists accounts independently of the Session's selected model. The single-provider usage API defaults to the provider's active profile, not the Session's bound profile. Compare the named account and each relevant window: an exhausted Claude subscription or model window blocks requests even when another account or window has capacity. A rejected unified response remains exhausted until its reported reset or a later response for that window; a best-effort OAuth poll cannot clear it.
 
@@ -242,14 +231,12 @@ For Meta Model API credentials, YCoding sums the USD cost buckets reported for t
 
 ### Sources
 
-Muse ordinary quota reads use in-memory observations without minting keys. Explicit refresh of a stored OAuth account mints at most once every 60 seconds; direct keys never mint. The safe provider label uses `subs_tier_name`, not `subscription.tier`.
 
 | Provider | Source | Stability |
 | --- | --- | --- |
 | OpenRouter | Current-key spend, optional account credits and balance with the configured key, capped-key limit | stable provider API |
 | OpenAI API | Organization usage and cost endpoints for an explicitly marked admin credential | stable provider API |
 | Meta Model API | Organization usage and USD cost buckets for the current-bill and weekly/monthly request and token views | stable provider API |
-| Muse subscription | Key-mint `subs_usage` windows and `subs_tier_name`, followed by trailing response subscription-usage events; window and weekly percentages, including overages above 100%, and reset times | observed key mint and response stream |
 | Claude subscription | Unified response headers from normal Claude Code requests | observed live state |
 | Claude subscription | OAuth usage snapshot for cold start and model-specific buckets | best-effort provider-internal API |
 | Codex / Spark | Configured Codex app-server `account/rateLimits/read` | official local client contract |

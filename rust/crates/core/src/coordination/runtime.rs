@@ -1,4 +1,6 @@
+mod board;
 mod types;
+pub use board::TaskOptions;
 pub use types::{
     AnswerInput, AssignInput, AttachInput, AttachResult, AuthorizeLocation, CreateContext,
     CreateDirectory, CreateInput, CreatePrompt, CreateProvider, CreateResult, CreateTarget,
@@ -38,7 +40,7 @@ use ycoding_schema::{
     session_pending, stringify_json,
 };
 use ycoding_store::{
-    IndexOrder, IndexQuery, Snapshot,
+    IndexCursor, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot,
     coordination::MemberTable,
     project::ProjectTable,
     resources::{Kv, KvTable},
@@ -46,22 +48,77 @@ use ycoding_store::{
         Document, Event, EventTable, MessageTable, NewEvent, NotificationTable, PendingTable,
         SessionTable, TaskTable,
     },
+    tuple_key,
 };
 
 pub const NOTICE: &str = "project_notification";
 pub const ESCALATION: &str = "project_escalation";
 pub const INACTIVE_MESSAGE: &str =
     "Project is inactive; send a message in the master chat to resume";
+
+pub fn subagent_launch_block(
+    coordination: &super::Service,
+    session_id: &session::Id,
+) -> Option<String> {
+    coordination
+        .access_of(session_id)
+        .ok()
+        .flatten()
+        .filter(|access| !access.scope.active)
+        .map(|_| INACTIVE_MESSAGE.to_owned())
+}
+const MEMBERSHIP_EVENTS: [&str; 2] = [
+    "coordination.group.created.2",
+    "coordination.group.changed.1",
+];
+const HELD_EVENTS: [&str; 4] = [
+    "session.execution.started.1",
+    "session.step.ended.1",
+    "session.execution.succeeded.1",
+    "session.execution.interrupted.1",
+];
+const RECOVERED_EVENTS: [&str; 5] = [
+    HELD_EVENTS[0],
+    HELD_EVENTS[1],
+    HELD_EVENTS[2],
+    HELD_EVENTS[3],
+    "session.execution.failed.1",
+];
 pub const HANDLED_EVENTS: &[&str] = &[
     "session.input.admitted.1",
+    "session.input.promoted.1",
+    "session.input.consumed.1",
+    "session.idle",
+    "session.renamed.1",
+    "session.model.selected.1",
+    "session.unarchived.2",
+    "session.revert.cleared.1",
+    "session.review.deferred.1",
+    "session.review.decided.1",
+    "session.review.withdrawn.1",
+    "session.review.consumed.1",
     "session.execution.started.1",
     "session.step.ended.1",
     "session.execution.interrupted.1",
     "session.execution.succeeded.1",
     "session.execution.failed.1",
     "form.created",
+    "form.replied",
+    "form.cancelled",
+    "form.timed_out",
+    "form.deferred",
     "permission.asked",
+    "permission.replied",
+    "permission.deferred",
     "guardrail.asked",
+    "guardrail.replied",
+    "guardrail.cancelled",
+    "guardrail.deferred",
+    "question.asked",
+    "question.replied",
+    "question.rejected",
+    "question.timed_out",
+    "question.deferred",
     "coordination.member.owner.changed.1",
     "coordination.group.changed.1",
     "coordination.group.deleted.1",
@@ -223,9 +280,14 @@ impl Runtime {
         }
         let scope = self.member_scope(caller, &input.session_id)?;
         let message_id = match input.message_id {
-            Some(id) => id,
+            Some(ref id) => id.clone(),
             None => session_message::Id::from_event(&random_event_id()?),
         };
+        if self.registered_task(&message_id)? {
+            return Err(Error::refused(
+                "Message identity belongs to a tracked Project task",
+            ));
+        }
         match self.lookup(&input.session_id, &message_id)? {
             Lookup::Used {
                 session_id,
@@ -278,29 +340,60 @@ impl Runtime {
         if !current.active {
             return Err(Error::refused(INACTIVE_MESSAGE));
         }
-        let waiting = self.pending(&current, caller, &input.session_id).await?;
-        if !waiting.is_empty() {
-            return Err(Error::refused(waiting_message(&input.session_id, &waiting)));
+        if let Some(reason) = self.send_gate(&current, caller, &input.session_id).await? {
+            return Err(Error::refused(reason));
         }
-        let running = self.running()?;
+        if let Some(model) = &input.model {
+            (self.0.validate_model)(input.session_id.clone(), model.clone()).await?;
+        }
+        let event_id = random_event_id()?;
+        let target = input.session_id.clone();
+        self.admit_send(&current, caller, input, message_id.clone(), event_id)
+            .await?;
+        Ok(SendResult {
+            session_id: target.clone(),
+            message_id,
+            state: self.state_of(&scope, &target).await?,
+            reconciled: false,
+        })
+    }
+
+    async fn send_gate(
+        &self,
+        current: &Scope,
+        caller: &session::Id,
+        target: &session::Id,
+    ) -> Result<Option<String>, Error> {
+        let waiting = self.pending(current, caller, target).await?;
+        if !waiting.is_empty() {
+            return Ok(Some(waiting_message(target, &waiting)));
+        }
         if let Nullable::Value(limit) = current.settings.concurrency {
+            let running = self.running()?;
             let mut busy = BTreeSet::new();
             for id in &current.member_session_ids {
                 if running.contains(id.as_lossless()) || self.0.sessions.has_pending(id)? {
                     busy.insert(id);
                 }
             }
-            if !busy.contains(&input.session_id) && busy.len() >= limit.get() as usize {
-                return Err(Error::refused(format!(
+            if !busy.contains(target) && busy.len() >= limit.get() as usize {
+                return Ok(Some(format!(
                     "Project concurrency limit {} reached",
                     limit.get()
                 )));
             }
         }
-        if let Some(model) = &input.model {
-            (self.0.validate_model)(input.session_id.clone(), model.clone()).await?;
-        }
-        let event_id = random_event_id()?;
+        Ok(None)
+    }
+
+    async fn admit_send(
+        &self,
+        current: &Scope,
+        caller: &session::Id,
+        input: SendInput,
+        message_id: session_message::Id,
+        event_id: ycoding_schema::event::Id,
+    ) -> Result<(), Error> {
         let admission = Admission {
             group_id: current.group_id.clone(),
             master_session_id: current.master_session_id.clone(),
@@ -333,12 +426,7 @@ impl Runtime {
             .unwrap_or_else(|error| error.into_inner())
             .insert(input.session_id.clone(), caller.clone());
         self.0.execution.wake(&input.session_id)?;
-        Ok(SendResult {
-            session_id: input.session_id.clone(),
-            message_id,
-            state: self.state_of(&scope, &input.session_id).await?,
-            reconciled: false,
-        })
+        Ok(())
     }
     pub async fn answer(
         &self,
@@ -493,7 +581,8 @@ impl Runtime {
                 )));
             }
             if self.0.execution.active().contains(&input.session_id)
-                || self.work_remains(&input.session_id)?
+                || self.background_work(&input.session_id)?
+                || self.has_detach_blocking_input(&input.session_id)?
                 || !self
                     .family_pending(&scope, caller, &input.session_id)
                     .await?
@@ -1609,14 +1698,19 @@ impl Runtime {
         let family = if descendants.is_empty() {
             own.clone()
         } else {
-            self.pending_of(scope, &scope.master_session_id, id, descendants)
+            self.pending_of(scope, &scope.master_session_id, id, descendants.clone())
                 .await?
         };
-        let pending = family
+        let mut pending = family
             .into_iter()
             .take(c::MAX_PENDING)
             .map(|pending| pending.summary)
             .collect::<Vec<_>>();
+        pending.extend(
+            self.child_questions(&descendants, c::MAX_PENDING - pending.len())?
+                .into_iter()
+                .map(|(question, _)| question),
+        );
         let state = if !own.is_empty() {
             c::MemberState::Waiting
         } else if running.contains(id.as_lossless()) {
@@ -1732,33 +1826,32 @@ impl Runtime {
     }
     fn last_failed(&self, id: &session::Id) -> Result<bool, Error> {
         let snapshot = self.0.coordination.client().snapshot()?;
-        let mut after = None;
-        loop {
-            let page = events(
+        let types = [
+            "session.execution.started.1",
+            "session.execution.succeeded.1",
+            "session.execution.failed.1",
+            "session.execution.interrupted.1",
+        ];
+        let mut latest = None::<Event>;
+        for kind in types {
+            let event = event_page(
                 &snapshot,
-                id.as_lossless(),
+                &event_prefix(id.as_lossless(), kind),
                 IndexOrder::Descending,
-                after.as_ref(),
-                128,
-            )?;
-            for event in &page {
-                if matches!(
-                    event.record.type_.as_str(),
-                    Some(
-                        "session.execution.started.1"
-                            | "session.execution.succeeded.1"
-                            | "session.execution.failed.1"
-                            | "session.execution.interrupted.1"
-                    )
-                ) {
-                    return Ok(event.record.type_.as_str() == Some("session.execution.failed.1"));
-                }
+                None,
+                None,
+                1,
+            )?
+            .pop();
+            if let Some(entry) = event
+                && latest
+                    .as_ref()
+                    .is_none_or(|latest| entry.record.seq > latest.seq)
+            {
+                latest = Some(entry.record);
             }
-            let Some(last) = page.last() else {
-                return Ok(false);
-            };
-            after = Some(last.cursor.clone());
         }
+        Ok(latest.is_some_and(|event| event.type_.as_str() == Some("session.execution.failed.1")))
     }
     fn lookup(&self, target: &session::Id, id: &session_message::Id) -> Result<Lookup, Error> {
         let snapshot = self.0.coordination.client().snapshot()?;
@@ -1827,78 +1920,119 @@ impl Runtime {
         })
     }
     pub async fn handle(&self, payload: &Payload) -> Result<(), Error> {
-        match payload {
+        let (id, advance) = match payload {
             Payload::Durable(event) => {
-                if !HANDLED_EVENTS.contains(&event.type_.as_str().unwrap_or("")) {
+                let kind = event.type_.as_str().unwrap_or("");
+                if !HANDLED_EVENTS.contains(&kind) {
                     return Ok(());
                 }
                 let path = JsonPath::default();
                 let object = ObjectDecoder::new(&event.data, &path)?;
                 if matches!(
-                    event.type_.as_str(),
-                    Some("coordination.group.changed.1" | "coordination.group.deleted.1")
+                    kind,
+                    "coordination.group.changed.1" | "coordination.group.deleted.1"
                 ) {
                     let group: c::GroupId = object.field("groupID")?;
                     return self
                         .0
                         .coordination
-                        .with_ownership(&group, self.complete_unowned_supervisors())
+                        .with_ownership(
+                            &group,
+                            Box::pin(async {
+                                self.complete_unowned_supervisors().await?;
+                                if kind == "coordination.group.changed.1" {
+                                    self.advance_tasks(&group).await?;
+                                    self.0.coordination.invalidate(&group)?;
+                                }
+                                Ok(())
+                            }),
+                        )
                         .await;
                 }
-                if event.type_.as_str() == Some("session.task.updated.1") {
+                let board_only = if kind == "session.task.updated.1" {
                     let change: Change = object.field("change")?;
-                    if !matches!(
+                    (!matches!(
                         change,
                         Change::Cancelled
                             | Change::Failed { .. }
                             | Change::Lost { .. }
                             | Change::QuestionAsked { .. }
-                    ) {
-                        return Ok(());
-                    }
-                }
-                let id = if event.type_.as_str() == Some("coordination.member.owner.changed.1") {
+                    ))
+                    .then_some(matches!(change, Change::Completed { .. }))
+                } else {
+                    None
+                };
+                let id = if kind == "coordination.member.owner.changed.1" {
                     c::OwnerChangedData::decode(&event.data)?.session_id
                 } else {
                     object.field("sessionID")?
                 };
-                self.under_ownership(&id, self.handle_durable(event, &id))
-                    .await
+                let advance = if let Some(advance) = board_only {
+                    advance
+                } else {
+                    self.under_ownership(&id, Box::pin(self.handle_durable(event, &id)))
+                        .await?;
+                    matches!(
+                        kind,
+                        "session.execution.succeeded.1"
+                            | "session.execution.failed.1"
+                            | "session.execution.interrupted.1"
+                            | "session.review.decided.1"
+                            | "session.review.withdrawn.1"
+                            | "session.review.consumed.1"
+                            | "session.input.admitted.1"
+                            | "session.input.consumed.1"
+                            | "session.revert.cleared.1"
+                            | "coordination.member.owner.changed.1"
+                            | "session.archived.2"
+                            | "session.unarchived.2"
+                    )
+                };
+                (id, advance)
             }
-            Payload::Ephemeral(event) => match &event.data {
-                event_feed::Data::FormCreated(data) => {
-                    let Ok(id) = session::Id::new(data.form.session_id.clone()) else {
-                        return Ok(());
-                    };
-                    let request = string_value(&data.form.id)?;
-                    self.request_event(&id, c::RequestKind::Question, request)
-                        .await
-                }
-                event_feed::Data::PermissionAsked(data) => {
-                    self.request_event(
-                        &data.session_id,
+            Payload::Ephemeral(event) => {
+                let request = match &event.data {
+                    event_feed::Data::FormCreated(data) => {
+                        let Ok(id) = session::Id::new(data.form.session_id.clone()) else {
+                            return Ok(());
+                        };
+                        Some((id, c::RequestKind::Question, string_value(&data.form.id)?))
+                    }
+                    event_feed::Data::PermissionAsked(data) => Some((
+                        data.session_id.clone(),
                         c::RequestKind::Permission,
                         data.id.as_lossless().clone(),
-                    )
-                    .await
-                }
-                event_feed::Data::GuardrailAsked(data) => {
-                    self.request_event(
-                        &data.session_id,
+                    )),
+                    event_feed::Data::GuardrailAsked(data) => Some((
+                        data.session_id.clone(),
                         c::RequestKind::Review,
                         string_value(&data.id)?,
-                    )
-                    .await
+                    )),
+                    _ => None,
+                };
+                if let Some((id, kind, request)) = request {
+                    self.request_event(&id, kind, request).await?;
                 }
-                _ => Ok(()),
-            },
-        }
+                let Some(id) = event.data.session().map_err(Error::refused)? else {
+                    return Ok(());
+                };
+                let advance = !matches!(
+                    &event.data,
+                    event_feed::Data::FormCreated(_)
+                        | event_feed::Data::PermissionAsked(_)
+                        | event_feed::Data::GuardrailAsked(_)
+                        | event_feed::Data::QuestionAsked(_)
+                );
+                (id, advance)
+            }
+        };
+        self.board_changed(&id, advance).await
     }
     async fn handle_durable(&self, event: &Event, id: &session::Id) -> Result<(), Error> {
         let path = JsonPath::default();
         let object = ObjectDecoder::new(&event.data, &path)?;
-        match event.type_.as_str() {
-            Some("session.deleted.2") => self.complete_unowned_supervisors().await,
+        let (notice, detail) = match event.type_.as_str() {
+            Some("session.deleted.2") => return self.complete_unowned_supervisors().await,
             Some("session.archived.2") => {
                 if let Some(scope) = self.0.coordination.member_of(id)?
                     && self.owner_of(&scope, id)?.is_some()
@@ -1920,7 +2054,7 @@ impl Runtime {
                         self.release_stale(&access.scope, &member, true).await?;
                     }
                 }
-                self.complete_unowned_supervisors().await
+                return self.complete_unowned_supervisors().await;
             }
             Some("session.task.updated.1") => {
                 let change: Change = object.field("change")?;
@@ -1942,7 +2076,7 @@ impl Runtime {
                 for member in access.owned_session_ids.clone() {
                     self.release_stale(&access.scope, &member, true).await?;
                 }
-                Ok(())
+                return Ok(());
             }
             Some("coordination.member.owner.changed.1") => {
                 self.complete_unowned_supervisors().await?;
@@ -1961,8 +2095,9 @@ impl Runtime {
                     self.supervise_attached(receiver).await?;
                     self.deliver_held(&scope, id, receiver, true).await?;
                 }
-                self.handoff(&scope, id, receiver.as_ref(), true, "unowned")
-                    .await
+                return self
+                    .handoff(&scope, id, receiver.as_ref(), true, "unowned")
+                    .await;
             }
             Some("session.input.admitted.1") => {
                 let input: session_pending::Message = object.field("input")?;
@@ -1976,76 +2111,48 @@ impl Runtime {
                 {
                     self.0.coordination.activate(&scope.group_id)?;
                 }
-                Ok(())
+                return Ok(());
             }
             Some("session.execution.interrupted.1") => {
                 let reason: LosslessString = object.field("reason")?;
                 if reason.as_str() == Some("user") {
                     self.0.coordination.pause_master(id)?;
                 }
-                self.member_notice(
-                    id,
+                (
                     Notice::Interrupted,
-                    &event.id,
                     ObjectEncoder::new()
                         .field(
                             "excerpt",
                             format!("Interrupted ({})", readable(&reason)).as_str(),
                         )
                         .finish(),
-                    true,
                 )
-                .await
             }
-            Some("session.execution.started.1") => {
-                self.member_notice(
-                    id,
-                    Notice::Started,
-                    &event.id,
-                    ObjectEncoder::new().finish(),
-                    true,
-                )
-                .await
-            }
-            Some("session.step.ended.1") => {
-                self.member_notice(
-                    id,
-                    Notice::Progress,
-                    &event.id,
-                    ObjectEncoder::new().finish(),
-                    true,
-                )
-                .await
-            }
+            Some("session.execution.started.1") => (Notice::Started, ObjectEncoder::new().finish()),
+            Some("session.step.ended.1") => (Notice::Progress, ObjectEncoder::new().finish()),
             Some("session.execution.failed.1") => {
                 let error: ycoding_schema::session_error::Error = object.field("error")?;
-                self.member_notice(
-                    id,
+                (
                     Notice::Failed,
-                    &event.id,
                     ObjectEncoder::new()
                         .field("excerpt", &clip(&error.message))
                         .finish(),
-                    true,
                 )
-                .await
             }
             Some("session.execution.succeeded.1") => {
                 if self.work_remains(id)? {
                     return Ok(());
                 }
                 let excerpt = self.excerpt(id)?;
-                self.member_notice(
-                    id,
+                (
                     Notice::Completed,
-                    &event.id,
                     ObjectEncoder::new().optional("excerpt", &excerpt).finish(),
-                    true,
                 )
-                .await
             }
-            _ => Ok(()),
-        }
+            _ => return Ok(()),
+        };
+        self.member_notice(id, notice, &event.id, detail, true)
+            .await
     }
     async fn request_event(
         &self,
@@ -2231,45 +2338,20 @@ impl Runtime {
             )
             .await?;
         }
-        let snapshot = self.0.coordination.client().snapshot()?;
-        let family = family::members(
-            &mut family::Reader::Snapshot(&snapshot),
-            member.as_lossless(),
-        )?
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-        let mut children = snapshot
-            .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
-            .into_iter()
-            .filter(|task| {
-                family.contains(&task.session_id)
-                    && task.state.as_str() == Some("waiting")
-                    && task.question_id.is_some()
-                    && task.question.is_some()
-                    && task.question_time.is_some()
-                    && snapshot
-                        .get::<SessionTable>(&key(&task.session_id))
-                        .is_ok_and(|row| row.is_some_and(|row| row.time_archived.is_none()))
-            })
-            .collect::<Vec<_>>();
-        children.sort_by(|left, right| left.session_id.cmp(&right.session_id));
-        for task in children {
-            let fingerprint: LosslessString = prompt_cache::sha256(&prompt_cache::canonical_json(
-                &ObjectEncoder::new()
-                    .field("sessionID", &task.session_id)
-                    .field("questionID", &task.question_id.clone().unwrap_or_default())
-                    .field("revision", &(task.revision as f64))
-                    .finish(),
-            ))
-            .as_str()
-            .into();
-            let identity = join(&[&"child-question".into(), target.as_lossless(), &fingerprint]);
+        for (question, revision) in
+            self.child_questions(&self.descendants_of(member)?, usize::MAX)?
+        {
+            let identity = join(&[
+                &"child-question".into(),
+                target.as_lossless(),
+                &question.fingerprint,
+            ]);
             let detail = ObjectEncoder::new()
                 .field("kind", &c::RequestKind::Question)
-                .field("requestID", &task.question_id.clone().unwrap_or_default())
-                .field("requestSessionID", &task.session_id)
-                .field("revision", &(task.revision as f64))
-                .field("fingerprint", &fingerprint)
+                .field("requestID", &question.request_id)
+                .optional("requestSessionID", &question.request_session_id)
+                .field("revision", &(revision as f64))
+                .field("fingerprint", &question.fingerprint)
                 .finish();
             self.deliver(
                 scope,
@@ -2283,6 +2365,49 @@ impl Runtime {
         }
         Ok(())
     }
+    fn child_questions(
+        &self,
+        descendants: &[session::Id],
+        limit: usize,
+    ) -> Result<Vec<(c::PendingRequest, i64)>, Error> {
+        let snapshot = self.0.coordination.client().snapshot()?;
+        let mut questions = Vec::new();
+        for id in descendants {
+            if questions.len() == limit {
+                break;
+            }
+            let Some(task) = snapshot.get::<TaskTable>(&key(id.as_lossless()))? else {
+                continue;
+            };
+            let Some(request_id) = task.question_id else {
+                continue;
+            };
+            if task.state.as_str() != Some("waiting")
+                || task.question.is_none()
+                || task.question_time.is_none()
+            {
+                continue;
+            }
+            let fingerprint = prompt_cache::sha256(&prompt_cache::canonical_json(
+                &ObjectEncoder::new()
+                    .field("sessionID", id)
+                    .field("questionID", &request_id)
+                    .field("revision", &(task.revision as f64))
+                    .finish(),
+            ));
+            questions.push((
+                c::PendingRequest {
+                    kind: c::RequestKind::Question,
+                    request_id,
+                    request_session_id: Some(id.clone()),
+                    fingerprint: fingerprint.as_str().into(),
+                    summary: "Managed child question; the parent Session owns the reply".into(),
+                },
+                task.revision,
+            ));
+        }
+        Ok(questions)
+    }
     fn delivered_sequence(
         &self,
         scope: &Scope,
@@ -2291,77 +2416,56 @@ impl Runtime {
     ) -> Result<i64, Error> {
         let snapshot = self.0.coordination.client().snapshot()?;
         let mut receivers = BTreeSet::from([receiver.as_lossless().clone()]);
-        let mut after = None;
-        loop {
-            let page = events(
-                &snapshot,
-                scope.group_id.as_lossless(),
-                IndexOrder::Ascending,
-                after.as_ref(),
-                100,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            for event in &page {
-                if event.record.type_.as_str() != Some("coordination.member.owner.changed.1") {
-                    continue;
-                }
-                let change = c::OwnerChangedData::decode(&event.record.data)?;
-                if &change.session_id == member
-                    && let Some(owner) = change.owner_session_id
-                {
-                    receivers.insert(owner.as_lossless().clone());
-                }
+        let mut owners = IndexedEvents::new(
+            &snapshot,
+            scope.group_id.as_lossless(),
+            &["coordination.member.owner.changed.1"],
+            IndexOrder::Ascending,
+            |_| None,
+        );
+        while let Some(event) = owners.next()? {
+            let change = c::OwnerChangedData::decode(&event.data)?;
+            if &change.session_id == member
+                && let Some(owner) = change.owner_session_id
+            {
+                receivers.insert(owner.as_lossless().clone());
             }
-            after = Some(last.cursor.clone());
         }
         let mut sequence = -1i64;
         for aggregate in &receivers {
-            let mut after = None;
-            loop {
-                let page = events(
-                    &snapshot,
-                    aggregate,
-                    IndexOrder::Ascending,
-                    after.as_ref(),
-                    100,
-                )?;
-                let Some(last) = page.last() else {
-                    break;
+            let mut admissions = IndexedEvents::new(
+                &snapshot,
+                aggregate,
+                &["session.input.admitted.1"],
+                IndexOrder::Ascending,
+                |_| None,
+            );
+            while let Some(row) = admissions.next()? {
+                let JsonValue::Object(data) = &row.data else {
+                    continue;
                 };
-                for event in &page {
-                    let row = &event.record;
-                    if row.type_.as_str() != Some("session.input.admitted.1") {
-                        continue;
-                    }
-                    let JsonValue::Object(data) = &row.data else {
-                        continue;
-                    };
-                    let Some(JsonValue::Object(input)) = data.get(&"input".into()) else {
-                        continue;
-                    };
-                    let Some(JsonValue::Object(input)) = input.get(&"data".into()) else {
-                        continue;
-                    };
-                    let Some(JsonValue::Object(metadata)) = input.get(&"metadata".into()) else {
-                        continue;
-                    };
-                    let text = |field: &str| match metadata.get(&field.into()) {
-                        Some(JsonValue::String(value)) => value.as_str(),
-                        _ => None,
-                    };
-                    if text("source") != Some(NOTICE)
-                        || text("groupID") != scope.group_id.as_lossless().as_str()
-                        || text("memberSessionID") != member.as_lossless().as_str()
-                    {
-                        continue;
-                    }
-                    if let Some(JsonValue::Number(value)) = metadata.get(&"memberSequence".into()) {
-                        sequence = sequence.max(*value as i64);
-                    }
+                let Some(JsonValue::Object(input)) = data.get(&"input".into()) else {
+                    continue;
+                };
+                let Some(JsonValue::Object(input)) = input.get(&"data".into()) else {
+                    continue;
+                };
+                let Some(JsonValue::Object(metadata)) = input.get(&"metadata".into()) else {
+                    continue;
+                };
+                let text = |field: &str| match metadata.get(&field.into()) {
+                    Some(JsonValue::String(value)) => value.as_str(),
+                    _ => None,
+                };
+                if text("source") != Some(NOTICE)
+                    || text("groupID") != scope.group_id.as_lossless().as_str()
+                    || text("memberSessionID") != member.as_lossless().as_str()
+                {
+                    continue;
                 }
-                after = Some(last.cursor.clone());
+                if let Some(JsonValue::Number(value)) = metadata.get(&"memberSequence".into()) {
+                    sequence = sequence.max(*value as i64);
+                }
             }
         }
         Ok(sequence)
@@ -2372,70 +2476,44 @@ impl Runtime {
         member: &session::Id,
         receiver: &session::Id,
         wake: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<(i64, bool), Error> {
         let snapshot = self.0.coordination.client().snapshot()?;
         let mut joined: Option<i64> = None;
-        let mut boundary = false;
-        let mut after = None;
-        while !boundary {
-            let history = events(
-                &snapshot,
-                scope.group_id.as_lossless(),
-                IndexOrder::Descending,
-                after.as_ref(),
-                100,
-            )?;
-            if history.is_empty() {
+        let mut membership = IndexedEvents::new(
+            &snapshot,
+            scope.group_id.as_lossless(),
+            &MEMBERSHIP_EVENTS,
+            IndexOrder::Descending,
+            |_| None,
+        );
+        while let Some(event) = membership.next()? {
+            let current = c::Snapshot::decode(&event.data)?;
+            if !current.member_session_ids.contains(member) {
                 break;
             }
-            for event in &history {
-                if !matches!(
-                    event.record.type_.as_str(),
-                    Some("coordination.group.created.2" | "coordination.group.changed.1")
-                ) {
-                    continue;
-                }
-                let current = c::Snapshot::decode(&event.record.data)?;
-                if !current.member_session_ids.contains(member) {
-                    boundary = true;
-                    break;
-                }
-                joined = Some(event.record.created);
-            }
-            after = history.last().map(|entry| entry.cursor.clone());
+            joined = Some(event.created);
         }
         let Some(joined) = joined else {
-            return Ok(());
+            return Ok((-1, false));
         };
         let delivered = self.delivered_sequence(scope, member, receiver)?;
-        let types = [
-            "session.execution.started.1",
-            "session.step.ended.1",
-            "session.execution.succeeded.1",
-            "session.execution.interrupted.1",
-        ];
-        let mut held = Vec::new();
-        let mut after = None;
-        loop {
-            let page = events(
-                &snapshot,
-                member.as_lossless(),
-                IndexOrder::Ascending,
-                after.as_ref(),
-                100,
-            )?;
-            if page.is_empty() {
-                break;
+        let mut pending = IndexedEvents::new(
+            &snapshot,
+            member.as_lossless(),
+            &HELD_EVENTS,
+            IndexOrder::Ascending,
+            |_| Some(delivered),
+        );
+        let mut count = 0usize;
+        let mut latest = None;
+        while let Some(event) = pending.next()? {
+            if event.created >= joined {
+                count += 1;
+                latest = Some(event);
             }
-            after = page.last().map(|entry| entry.cursor.clone());
-            held.extend(page.into_iter().map(|entry| entry.record).filter(|event| {
-                event.created >= joined
-                    && event.seq > delivered
-                    && types.contains(&event.type_.as_str().unwrap_or_default())
-            }));
         }
-        let Some(latest) = held.last() else {
-            return Ok(());
+        let Some(latest) = latest else {
+            return Ok((delivered, false));
         };
         let event = match latest.type_.as_str() {
             Some("session.execution.started.1") => Notice::Started,
@@ -2444,7 +2522,7 @@ impl Runtime {
             _ => Notice::Interrupted,
         };
         if event == Notice::Completed && self.work_remains(member)? {
-            return Ok(());
+            return Ok((delivered, false));
         }
         let identity = join(&[&"held".into(), receiver.as_lossless(), &latest.id]);
         let detail = ObjectEncoder::new()
@@ -2452,7 +2530,7 @@ impl Runtime {
             .field(
                 "held",
                 &ObjectEncoder::new()
-                    .field("count", &(held.len() as f64))
+                    .field("count", &(count as f64))
                     .finish(),
             )
             .finish();
@@ -2465,7 +2543,7 @@ impl Runtime {
             (detail, None),
         )
         .await?;
-        Ok(())
+        Ok((delivered, true))
     }
     async fn notify(
         &self,
@@ -2701,6 +2779,45 @@ impl Runtime {
         }
         Ok(session::Id::new(root)?)
     }
+    fn has_detach_blocking_input(&self, id: &session::Id) -> Result<bool, Error> {
+        let snapshot = self.0.coordination.client().snapshot()?;
+        for row in self.0.sessions.pending_list(id)? {
+            if row.type_.as_str() == Some("synthetic")
+                && let JsonValue::Object(data) = &row.data
+                && let Some(metadata @ JsonValue::Object(fields)) = data.get(&"metadata".into())
+                && detail_text(metadata, "source")
+                    .as_ref()
+                    .and_then(LosslessString::as_str)
+                    == Some("subagent_notification")
+                && let Some(child) = detail_text(metadata, "childID")
+                && let Some(JsonValue::Number(revision)) = fields.get(&"revision".into())
+                && let Some(kind) = fields.get(&"type".into()).and_then(|kind| {
+                    ycoding_schema::session_orchestration::NotificationType::decode(kind).ok()
+                })
+                && let Some(task) = snapshot.get::<TaskTable>(&key(&child))?
+                && task.parent_id == *id.as_lossless()
+                && matches!(
+                    task.state.as_str(),
+                    Some("completed" | "failed" | "lost" | "cancelled")
+                )
+                && *revision <= task.revision as f64
+                && *revision >= 0.0
+                && revision.fract() == 0.0
+                && orchestration::Launch::new(
+                    id,
+                    &session_message::Id::new(task.parent_assistant_message_id)?,
+                    &readable(&task.tool_call_id),
+                )
+                .notification(*revision as i64, &kind)
+                .as_lossless()
+                    == &row.id
+            {
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
     fn work_remains(&self, id: &session::Id) -> Result<bool, Error> {
         Ok(self.background_work(id)? || self.0.sessions.has_pending(id)?)
     }
@@ -2801,6 +2918,10 @@ impl Runtime {
     }
     pub async fn resume_admitted(&self) -> Result<(), Error> {
         for group in self.0.coordination.list()? {
+            self.0
+                .coordination
+                .with_ownership(&group.id, self.advance_tasks(&group.id))
+                .await?;
             for member in &group.member_session_ids {
                 self.0
                     .coordination
@@ -3003,35 +3124,22 @@ impl Runtime {
         for group in self.0.coordination.list()? {
             let snapshot = self.0.coordination.client().snapshot()?;
             let mut joined = BTreeMap::new();
-            let mut after = None;
-            loop {
-                let changes = events(
-                    &snapshot,
-                    group.id.as_lossless(),
-                    IndexOrder::Ascending,
-                    after.as_ref(),
-                    100,
-                )?;
-                for change in &changes {
-                    if !matches!(
-                        change.record.type_.as_str(),
-                        Some("coordination.group.created.2" | "coordination.group.changed.1")
-                    ) {
-                        continue;
-                    }
-                    let snapshot = c::Snapshot::decode(&change.record.data)?;
-                    joined.retain(|member, _| snapshot.member_session_ids.contains(member));
-                    for member in snapshot.member_session_ids {
-                        joined.entry(member).or_insert(change.record.created);
-                    }
+            let mut membership = IndexedEvents::new(
+                &snapshot,
+                group.id.as_lossless(),
+                &MEMBERSHIP_EVENTS,
+                IndexOrder::Ascending,
+                |_| None,
+            );
+            while let Some(change) = membership.next()? {
+                let state = c::Snapshot::decode(&change.data)?;
+                joined.retain(|member, _| state.member_session_ids.contains(member));
+                for member in state.member_session_ids {
+                    joined.entry(member).or_insert(change.created);
                 }
-                let Some(last) = changes.last() else {
-                    break;
-                };
-                after = Some(last.cursor.clone());
             }
             for member in group.member_session_ids {
-                let Some(since) = joined.get(&member) else {
+                let Some(&since) = joined.get(&member) else {
                     continue;
                 };
                 self.0
@@ -3043,7 +3151,7 @@ impl Runtime {
                         if scope.group_id != group.id {
                             return Ok(());
                         }
-                        if self
+                        let delivered = if self
                             .0
                             .sessions
                             .get(&member)?
@@ -3062,93 +3170,78 @@ impl Runtime {
                                     )
                                     .await?;
                             }
-                            return Ok(());
+                            i64::MAX
+                        } else {
+                            let receiver = self.receiver_of(&scope, &member, false).await?;
+                            let mut delivered = i64::MAX;
+                            if let Some(receiver) = &receiver {
+                                let (previous, attempted) =
+                                    self.deliver_held(&scope, &member, receiver, false).await?;
+                                delivered = if attempted {
+                                    self.delivered_sequence(&scope, &member, receiver)?
+                                } else {
+                                    previous
+                                };
+                            }
+                            self.handoff(&scope, &member, receiver.as_ref(), false, "unowned")
+                                .await?;
+                            delivered
+                        };
+                        let mut retained = IndexedEvents::new(
+                            &snapshot,
+                            member.as_lossless(),
+                            &RECOVERED_EVENTS,
+                            IndexOrder::Ascending,
+                            |kind| (kind != "session.execution.failed.1").then_some(delivered),
+                        );
+                        while let Some(event) = retained.next()? {
+                            if event.created < since {
+                                continue;
+                            }
+                            let notice = match event.type_.as_str() {
+                                Some("session.execution.started.1") => Notice::Started,
+                                Some("session.step.ended.1") => Notice::Progress,
+                                Some("session.execution.succeeded.1") => Notice::Completed,
+                                Some("session.execution.failed.1") => Notice::Failed,
+                                Some("session.execution.interrupted.1") => Notice::Interrupted,
+                                _ => continue,
+                            };
+                            if notice == Notice::Completed && self.work_remains(&member)? {
+                                continue;
+                            }
+                            let path = JsonPath::default();
+                            let object = ObjectDecoder::new(&event.data, &path)?;
+                            let detail = match notice {
+                                Notice::Failed => ObjectEncoder::new()
+                                    .field(
+                                        "excerpt",
+                                        &clip(
+                                            &object
+                                                .field::<ycoding_schema::session_error::Error>(
+                                                    "error",
+                                                )?
+                                                .message,
+                                        ),
+                                    )
+                                    .finish(),
+                                Notice::Interrupted => ObjectEncoder::new()
+                                    .field(
+                                        "excerpt",
+                                        format!(
+                                            "Interrupted ({})",
+                                            readable(&object.field("reason")?)
+                                        )
+                                        .as_str(),
+                                    )
+                                    .finish(),
+                                _ => ObjectEncoder::new().finish(),
+                            };
+                            self.notify(&scope, &member, notice, &event.id, detail, false)
+                                .await?;
                         }
-                        let receiver = self.receiver_of(&scope, &member, false).await?;
-                        if let Some(receiver) = &receiver {
-                            self.deliver_held(&scope, &member, receiver, false).await?;
-                        }
-                        self.handoff(&scope, &member, receiver.as_ref(), false, "unowned")
-                            .await
+                        Ok(())
                     })
                     .await?;
-                let mut after = None;
-                loop {
-                    let retained = events(
-                        &snapshot,
-                        member.as_lossless(),
-                        IndexOrder::Ascending,
-                        after.as_ref(),
-                        100,
-                    )?;
-                    for event in &retained {
-                        if event.record.created < *since {
-                            continue;
-                        }
-                        let notice = match event.record.type_.as_str() {
-                            Some("session.execution.started.1") => Notice::Started,
-                            Some("session.step.ended.1") => Notice::Progress,
-                            Some("session.execution.succeeded.1") => Notice::Completed,
-                            Some("session.execution.failed.1") => Notice::Failed,
-                            Some("session.execution.interrupted.1") => Notice::Interrupted,
-                            _ => continue,
-                        };
-                        self.0
-                            .coordination
-                            .with_ownership(&group.id, async {
-                                let Some(scope) = self.0.coordination.member_of(&member)? else {
-                                    return Ok::<(), Error>(());
-                                };
-                                if scope.group_id != group.id {
-                                    return Ok(());
-                                }
-                                if notice == Notice::Completed && self.work_remains(&member)? {
-                                    return Ok(());
-                                }
-                                let path = JsonPath::default();
-                                let object = ObjectDecoder::new(&event.record.data, &path)?;
-                                let detail = match notice {
-                                    Notice::Failed => ObjectEncoder::new()
-                                        .field(
-                                            "excerpt",
-                                            &clip(
-                                                &object
-                                                    .field::<ycoding_schema::session_error::Error>(
-                                                        "error",
-                                                    )?
-                                                    .message,
-                                            ),
-                                        )
-                                        .finish(),
-                                    Notice::Interrupted => ObjectEncoder::new()
-                                        .field(
-                                            "excerpt",
-                                            format!(
-                                                "Interrupted ({})",
-                                                readable(&object.field("reason")?)
-                                            )
-                                            .as_str(),
-                                        )
-                                        .finish(),
-                                    _ => ObjectEncoder::new().finish(),
-                                };
-                                self.notify(
-                                    &scope,
-                                    &member,
-                                    notice,
-                                    &event.record.id,
-                                    detail,
-                                    false,
-                                )
-                                .await
-                            })
-                            .await?;
-                    }
-                    let Some(last) = retained.last() else {
-                        break;
-                    };
-                    after = Some(last.cursor.clone());
-                }
             }
         }
         Ok(())
@@ -3311,23 +3404,103 @@ fn delivery(row: &ycoding_store::session::Pending) -> Result<Delivery, Error> {
             .encode(),
     )?)
 }
-fn events(
+fn event_prefix(aggregate: &LosslessString, kind: &str) -> Vec<u8> {
+    tuple_key(&[KeyPart::String(aggregate), KeyPart::String(&kind.into())])
+}
+
+fn event_page(
     snapshot: &Snapshot,
-    aggregate: &LosslessString,
+    prefix: &[u8],
     order: IndexOrder,
-    after: Option<&ycoding_store::IndexCursor>,
+    after: Option<&IndexCursor>,
+    min: Option<&[u8]>,
     limit: usize,
-) -> Result<Vec<ycoding_store::IndexEntry<Event>>, ycoding_store::Error> {
-    let prefix = key(aggregate);
+) -> Result<Vec<IndexEntry<Event>>, ycoding_store::Error> {
     snapshot.index_range::<EventTable>(
-        "event_aggregate_seq_idx",
+        "event_aggregate_type_seq_idx",
         IndexQuery {
-            lower: Bound::Unbounded,
+            lower: min.map_or(Bound::Unbounded, Bound::Excluded),
             upper: Bound::Unbounded,
-            prefix: Some(&prefix),
+            prefix: Some(prefix),
             order,
             after,
             limit,
         },
     )
+}
+
+struct EventStream {
+    prefix: Vec<u8>,
+    min: Option<Vec<u8>>,
+    after: Option<IndexCursor>,
+    page: std::iter::Peekable<std::vec::IntoIter<IndexEntry<Event>>>,
+    exhausted: bool,
+}
+
+struct IndexedEvents<'a> {
+    snapshot: &'a Snapshot,
+    order: IndexOrder,
+    streams: Vec<EventStream>,
+}
+
+impl<'a> IndexedEvents<'a> {
+    fn new(
+        snapshot: &'a Snapshot,
+        aggregate: &LosslessString,
+        kinds: &[&str],
+        order: IndexOrder,
+        since: impl Fn(&str) -> Option<i64>,
+    ) -> Self {
+        let streams = kinds
+            .iter()
+            .map(|kind| EventStream {
+                prefix: event_prefix(aggregate, kind),
+                min: since(kind).map(|seq| {
+                    tuple_key(&[
+                        KeyPart::String(aggregate),
+                        KeyPart::String(&(*kind).into()),
+                        KeyPart::I64(seq),
+                    ])
+                }),
+                after: None,
+                page: Vec::new().into_iter().peekable(),
+                exhausted: false,
+            })
+            .collect();
+        Self {
+            snapshot,
+            order,
+            streams,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<Event>, ycoding_store::Error> {
+        const PAGE: usize = 32;
+        let mut head = None::<(usize, i64)>;
+        for (index, stream) in self.streams.iter_mut().enumerate() {
+            if stream.page.peek().is_none() && !stream.exhausted {
+                let page = event_page(
+                    self.snapshot,
+                    &stream.prefix,
+                    self.order,
+                    stream.after.as_ref(),
+                    stream.min.as_deref(),
+                    PAGE,
+                )?;
+                stream.exhausted = page.len() < PAGE;
+                stream.after = page.last().map(|entry| entry.cursor.clone());
+                stream.page = page.into_iter().peekable();
+            }
+            if let Some(entry) = stream.page.peek() {
+                let seq = entry.record.seq;
+                if head.is_none_or(|(_, selected)| match self.order {
+                    IndexOrder::Ascending => seq < selected,
+                    IndexOrder::Descending => seq > selected,
+                }) {
+                    head = Some((index, seq));
+                }
+            }
+        }
+        Ok(head.and_then(|(index, _)| self.streams[index].page.next().map(|entry| entry.record)))
+    }
 }

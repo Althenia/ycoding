@@ -52,7 +52,10 @@ impl Cipher for noise::Transport {
 pub type Authorize = Box<dyn FnOnce(noise::PublicKey, String) -> Boxed<Result<(), ()>> + Send>;
 pub type Authorizer =
     Arc<dyn Fn(noise::PublicKey, String, String) -> Boxed<Result<(), ()>> + Send + Sync>;
-pub type Accepted = (Vec<u8>, Arc<dyn Cipher>);
+pub struct Accepted {
+    pub response: Vec<u8>,
+    pub cipher: Arc<dyn Cipher>,
+}
 
 pub trait Acceptor: Send + Sync {
     fn accept(
@@ -93,10 +96,10 @@ impl Acceptor for NoiseAcceptor {
             )
             .await
             .map_err(|_| ())?;
-            Ok((
-                accepted.response,
-                Arc::new(accepted.transport) as Arc<dyn Cipher>,
-            ))
+            Ok(Accepted {
+                response: accepted.response,
+                cipher: Arc::new(accepted.transport),
+            })
         })
     }
 }
@@ -589,7 +592,7 @@ impl Inner {
             .acceptor
             .accept(stream_id, request, authorize)
             .await;
-        let (response, cipher) = match completed {
+        let Accepted { response, cipher } = match completed {
             Ok(completed) => completed,
             Err(()) => {
                 let current = {

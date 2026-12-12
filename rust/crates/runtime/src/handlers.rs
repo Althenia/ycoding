@@ -1,5 +1,5 @@
 use crate::{
-    artifact, browser, convert, credential,
+    browser, convert, credential,
     dispatch::{Dispatcher, Failure, Invocation, RegistrationError},
     event_subscribe, form, guardrail, health, ids, isolated_browser, message, permission, project,
     provider_usage, question, session_autonomy, session_create, session_helpers, session_list,
@@ -50,7 +50,8 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("telemetry.consent.set", crate::telemetry::consent_set)?;
     dispatcher.handle("keepAwake.get", crate::keep_awake::get)?;
     dispatcher.handle("keepAwake.set", crate::keep_awake::set)?;
-    artifact::register(&mut dispatcher)?;
+    dispatcher.handle("autonomyDefaults.get", crate::autonomy_defaults::get)?;
+    dispatcher.handle("autonomyDefaults.set", crate::autonomy_defaults::set)?;
     crate::connector::operations::register(&mut dispatcher)?;
     dispatcher.handle("decision.list", crate::decision::list)?;
     dispatcher.handle("dots.attach", crate::dots::attach)?;
@@ -294,11 +295,14 @@ async fn session_prompt(
             .message(&id)
             .map_err(|error| store_failure(error, &session_id))?
             .is_some();
-    let files = match payload.files {
-        Some(files) if !admitted_before && !files.items.is_empty() => Some(
-            crate::prompt_attachments::materialize(&invocation, &session_id, &files.items).await?,
-        ),
-        files => files.map(|_| Vec::new()),
+    let (files, paths) = match payload.files {
+        Some(files) if !admitted_before && !files.items.is_empty() => {
+            let materialized =
+                crate::prompt_attachments::materialize(&invocation, &session_id, &files.items)
+                    .await?;
+            (Some(materialized.files), materialized.paths)
+        }
+        files => (files.map(|_| Vec::new()), Vec::new()),
     };
     let data = session_pending::UserData {
         text: convert::domain(&payload.text)?,
@@ -320,7 +324,7 @@ async fn session_prompt(
     };
     let admitted = core
         .execution
-        .prompt(
+        .prompt_with_paths(
             pending::Request {
                 id,
                 session_id,
@@ -335,6 +339,7 @@ async fn session_prompt(
                 created: ids::now_millis(),
             },
             payload.resume,
+            paths,
         )
         .await
         .map_err(prompt_failure)?;

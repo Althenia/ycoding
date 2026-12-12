@@ -5,7 +5,7 @@ use crate::session::{
     compaction_gate, compaction_job,
     compaction_policy::Resolved,
     compaction_summary::{Generate, SUMMARY_TEMPLATE},
-    context_pressure::{self, Capabilities, Usage},
+    context_pressure::{self, Capabilities},
     live_state, projector, prompt_cache,
     run_coordinator::{Error, Outcome},
     usage_attribution::Attribution,
@@ -14,14 +14,13 @@ use crate::tools::policy::helper::{CompactionScope, Role};
 use std::{future::Future, ops::Bound, pin::Pin};
 use ycoding_ai::llm;
 use ycoding_schema::{
-    JsonValue, ObjectEncoder, model, session, session_compaction, session_event, session_message,
+    DomainEncode, JsonValue, ObjectEncoder, model, session, session_compaction, session_event,
+    session_message,
 };
 use ycoding_store::{
     IndexOrder,
-    session::{ContextStateTable, Job, NewEvent},
+    session::{ContextStateTable, Job, MessageTable, NewEvent},
 };
-
-const MAXIMUM_GATE_ADMISSIONS: u8 = 2;
 
 pub(super) struct Helper {
     pub model: llm::Model,
@@ -35,6 +34,7 @@ pub(super) struct Helper {
 pub(super) enum Gate {
     Proceed,
     Restart,
+    Exceeded(Error),
 }
 
 pub(super) struct GateInput<'a> {
@@ -46,7 +46,6 @@ pub(super) struct GateInput<'a> {
     pub history: &'a [session_message::Info],
     pub output_limit: i64,
     pub force: bool,
-    pub admissions: &'a mut u8,
 }
 
 impl Local {
@@ -60,29 +59,27 @@ impl Local {
         let policy = &services.compaction;
         let capabilities = Capabilities {
             context_window_tokens: input.context_window,
-            max_output_tokens: input.output_limit,
+            max_output_tokens: input
+                .request
+                .generation
+                .max_tokens
+                .map_or(input.output_limit, |tokens| tokens as i64),
             context_safety_margin_tokens: policy.context_safety_margin_tokens,
         };
         let cap = context_pressure::hard_input_cap_tokens(&capabilities);
         if cap <= 0 {
-            return Ok(Gate::Proceed);
+            return Ok(Gate::Exceeded(budget_error(0, cap)));
         }
         let estimate = compaction_gate::estimated_provider_input_tokens(input.request);
-        let raw = context_pressure::estimated_input_tokens(Usage {
-            system: &input.request.system,
-            tools: &input.request.tools,
-            messages: &input.request.messages,
-        });
-        let (provider_input, provider_total) = if estimate < raw {
-            (None, None)
-        } else {
-            latest_provider_totals(input.history)
+        let pressure = estimate;
+        let blocked = || {
+            Ok(if pressure < cap {
+                Gate::Proceed
+            } else {
+                Gate::Exceeded(budget_error(pressure, cap))
+            })
         };
-        if !input.force
-            && estimate < cap
-            && provider_input.is_none_or(|total| total < cap)
-            && provider_total.is_none_or(|total| total < cap)
-        {
+        if !input.force && pressure < cap {
             if let Some(tools) = &services.session_tools {
                 let admitted = tools
                     .conversation_compact
@@ -150,39 +147,29 @@ impl Local {
             }
             return Ok(Gate::Proceed);
         }
-        if *input.admissions >= MAXIMUM_GATE_ADMISSIONS {
-            return Ok(Gate::Proceed);
-        }
-        let Some((boundary, seq)) = self.latest_complete_boundary(&input.session.id)? else {
-            return Ok(Gate::Proceed);
-        };
-        let Some(revision) = services
+        let (revision, restored) = services
             .store
-            .client
-            .snapshot()?
-            .get::<ContextStateTable>(&crate::session::key(input.session.id.as_lossless()))?
-            .map(|state| state.revision)
-        else {
-            return Ok(Gate::Proceed);
-        };
+            .ensure_compaction_revision(&input.session.id, services.clock.now())
+            .await?;
+        if restored {
+            return Ok(Gate::Restart);
+        }
         let pending = services.store.compaction_pending(&input.session.id).await?;
         if let Some(existing) = pending.first() {
             self.settle(&input, existing).await?;
             return Ok(Gate::Restart);
         }
-        let target = compaction_gate::target_input_tokens(input.context_window, policy);
-        if !compaction_gate::can_reduce(input.request, input.history, target) {
-            return Ok(Gate::Proceed);
+        let boundaries = self.mandatory_boundaries(&input, cap, revision)?;
+        if boundaries.is_empty() {
+            return blocked();
         }
-        let pressure = estimate
-            .max(provider_input.unwrap_or(0))
-            .max(provider_total.unwrap_or(0));
-        let admission = || compaction_job::AdmitInput {
+        let target = compaction_gate::target_input_tokens(input.context_window, policy).min(cap);
+        let admission = |(boundary, seq): &(session_message::Id, i64)| compaction_job::AdmitInput {
             id: None,
             session: input.session.id.clone(),
             trigger: session_compaction::Trigger::Mandatory,
             requested_through_message: boundary.clone(),
-            requested_through_seq: seq,
+            requested_through_seq: *seq,
             base_context_revision: revision,
             target_max_input_tokens: target,
             config_digest: crate::session::compaction_policy::admission_digest(policy),
@@ -192,21 +179,166 @@ impl Local {
             }),
         };
         let now = services.clock.now();
-        if services
-            .store
-            .compaction_has_unchanged_deterministic_failure(admission())
-            .await?
-        {
-            return Ok(Gate::Proceed);
+        let mut boundary = None;
+        for candidate in boundaries {
+            if !services
+                .store
+                .compaction_has_unchanged_deterministic_failure(admission(&candidate))
+                .await?
+            {
+                boundary = Some(candidate);
+                break;
+            }
         }
-        let admitted = match services.store.compaction_admit(admission(), now).await {
+        let Some(boundary) = boundary else {
+            return blocked();
+        };
+        let admitted = match services
+            .store
+            .compaction_admit(admission(&boundary), now)
+            .await
+        {
             Ok(job) => job,
             Err(compaction_job::CompactionError::Store(failure)) => return Err(failure.into()),
-            Err(_) => return Ok(Gate::Proceed),
+            Err(failure) => return Err(error("compaction.admission", &failure.to_string())),
         };
-        *input.admissions += 1;
         self.settle(&input, &admitted).await?;
         Ok(Gate::Restart)
+    }
+
+    fn mandatory_boundaries(
+        &self,
+        input: &GateInput<'_>,
+        cap: i64,
+        revision: i64,
+    ) -> Result<Vec<(session_message::Id, i64)>, Error> {
+        let last_user = input
+            .history
+            .iter()
+            .rposition(|message| matches!(message, session_message::Info::User(_)));
+        let current_user = last_user.filter(|index| {
+            let later = &input.history[index + 1..];
+            !later.iter().any(|message| matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_some()))
+                || later.iter().any(|message| matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_none()))
+        });
+        let snapshot = self.0.services.store.client.snapshot()?;
+        let mut candidates = Vec::new();
+        let mut failed = Vec::new();
+        for (index, message) in input.history.iter().enumerate() {
+            if Some(index) == current_user
+                || matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_none())
+            {
+                break;
+            }
+            if let session_message::Info::User(user) = message
+                && user.time.consumed.is_none()
+                && self.0.services.store.pending(&user.id)?.is_some()
+            {
+                break;
+            }
+            if let session_message::Info::Compaction(session_message::Compaction::Failed(marker)) =
+                message
+            {
+                if let Some(job) = self.0.services.store.compaction_job(&marker.job_id)?
+                    && job.base_context_revision == revision
+                    && matches!(
+                        marker.code,
+                        session_compaction::FailureCode::ContextLimitUnresolved
+                            | session_compaction::FailureCode::InvalidManifest
+                    )
+                {
+                    failed.push((job.requested_through_message_id, job.requested_through_seq));
+                }
+                continue;
+            }
+            let JsonValue::Object(encoded) = message.encode() else {
+                continue;
+            };
+            let Some(JsonValue::String(id)) = encoded.get(&"id".into()) else {
+                continue;
+            };
+            let row = match snapshot.get::<MessageTable>(&crate::session::key(id))? {
+                Some(row) => row,
+                None => {
+                    let Some(state) = snapshot.get::<ContextStateTable>(&crate::session::key(
+                        input.session.id.as_lossless(),
+                    ))?
+                    else {
+                        continue;
+                    };
+                    if state.status.as_str() != Some("active")
+                        || state.covered_through_seq.is_none()
+                    {
+                        continue;
+                    }
+                    let Some(summary) = crate::session::model_history::summary(
+                        &snapshot,
+                        &input.session.id,
+                        &state,
+                    )?
+                    else {
+                        continue;
+                    };
+                    if crate::session::compaction_summary::checkpoint_memory(
+                        summary.sequence,
+                        message,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    let rows = ycoding_store::session::messages(
+                        &snapshot,
+                        input.session.id.as_lossless(),
+                        Bound::Included(summary.sequence),
+                        Bound::Included(summary.sequence),
+                        IndexOrder::Ascending,
+                        None,
+                        1,
+                    )?;
+                    let Some(row) = rows.into_iter().next() else {
+                        continue;
+                    };
+                    row.record
+                }
+            };
+            let id = session_message::Id::new(row.id.to_utf8().unwrap_or_default())
+                .map_err(|_| error("unknown", "Stored message identity is invalid"))?;
+            candidates.push((index, (id, row.seq)));
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut lower = 0;
+        let mut upper = candidates.len();
+        while lower < upper {
+            let middle = (lower + upper) / 2;
+            if compaction_gate::can_reduce(
+                input.request,
+                &input.history[..=candidates[middle].0],
+                cap,
+            ) {
+                upper = middle;
+            } else {
+                lower = middle + 1;
+            }
+        }
+        let start = lower.min(candidates.len() - 1);
+        let mut boundaries = candidates[start..]
+            .iter()
+            .chain(
+                candidates[..if lower == candidates.len() { start } else { 0 }]
+                    .iter()
+                    .rev(),
+            )
+            .map(|(_, boundary)| boundary.clone())
+            .collect::<Vec<_>>();
+        boundaries.sort_by_key(|(id, seq)| {
+            failed
+                .iter()
+                .any(|(failed_id, failed_seq)| failed_id == id.as_lossless() && failed_seq == seq)
+        });
+        Ok(boundaries)
     }
 
     async fn settle(&self, input: &GateInput<'_>, job: &Job) -> Outcome {
@@ -217,7 +349,7 @@ impl Local {
         {
             Ok(settled) => settled,
             Err(compaction_job::CompactionError::Store(failure)) => return Err(failure.into()),
-            Err(_) => return Ok(()),
+            Err(failure) => return Err(error("compaction.execution", &failure.to_string())),
         };
         if settled.status.as_str() == Some("ended") {
             services
@@ -436,6 +568,20 @@ impl Local {
         prompt: String,
         attribution: Attribution,
     ) -> Option<String> {
+        let mut request = llm::Request::new(helper.model.clone());
+        request.system = vec![SUMMARY_TEMPLATE.into()];
+        request.messages = vec![llm::Message::user(prompt.as_str())];
+        request.generation.max_tokens = request.model.defaults.output_limit;
+        let capabilities = Capabilities {
+            context_window_tokens: helper.context_window,
+            max_output_tokens: request.generation.max_tokens.unwrap_or(0.0) as i64,
+            context_safety_margin_tokens: self.0.services.compaction.context_safety_margin_tokens,
+        };
+        if compaction_gate::estimated_provider_input_tokens(&request)
+            >= context_pressure::hard_input_cap_tokens(&capabilities)
+        {
+            return None;
+        }
         let streamed = self
             .stream_helper(StreamInput {
                 helper,
@@ -458,6 +604,14 @@ impl Local {
         &self,
         id: &session::Id,
     ) -> Result<Option<(session_message::Id, i64)>, Error> {
+        self.complete_boundary(id, Bound::Unbounded)
+    }
+
+    fn complete_boundary(
+        &self,
+        id: &session::Id,
+        upper: Bound<i64>,
+    ) -> Result<Option<(session_message::Id, i64)>, Error> {
         let snapshot = self.0.services.store.client.snapshot()?;
         let mut after = None;
         loop {
@@ -465,7 +619,7 @@ impl Local {
                 &snapshot,
                 id.as_lossless(),
                 Bound::Unbounded,
-                Bound::Unbounded,
+                upper,
                 IndexOrder::Descending,
                 after.as_ref(),
                 128,
@@ -507,17 +661,10 @@ fn complete(row: &ycoding_store::session::Message) -> bool {
     }
 }
 
-fn latest_provider_totals(history: &[session_message::Info]) -> (Option<i64>, Option<i64>) {
-    let Some(tokens) = history.iter().rev().find_map(|message| match message {
-        session_message::Info::Assistant(assistant) => assistant.tokens.as_ref(),
-        _ => None,
-    }) else {
-        return (None, None);
-    };
-    let input = tokens.input.get() + tokens.cache.read.get() + tokens.cache.write.get();
-    (
-        Some(input as i64),
-        Some((input + tokens.output.get() + tokens.reasoning.get()) as i64),
+fn budget_error(pressure: i64, cap: i64) -> Error {
+    error(
+        "context.limit",
+        &format!("The request exceeds the input budget of {pressure}/{cap} tokens"),
     )
 }
 

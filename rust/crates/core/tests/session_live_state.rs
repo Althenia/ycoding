@@ -168,11 +168,6 @@ fn renders_canonical_protected_state_and_returns_every_required_content_free_sou
             "orchestration"
         ]
     );
-    assert!(
-        protected
-            .iter()
-            .all(|entry| entry.source != ProtectedStateSource::ProjectArtifacts)
-    );
     let permissions = protected
         .iter()
         .find(|entry| entry.source == ProtectedStateSource::Permissions)
@@ -562,6 +557,11 @@ fn orchestration_source_tracks_child_task_revisions_and_exposes_the_team_view() 
         team_view
             .text
             .starts_with("Internal orchestration context (JSON).")
+    );
+    assert!(
+        team_view
+            .text
+            .contains("Do not surface subagent status unless explicitly requested")
     );
     assert!(team_view.text.contains(r#""description":"child work""#));
 

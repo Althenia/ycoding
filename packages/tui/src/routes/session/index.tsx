@@ -72,9 +72,10 @@ import { useDialog } from "../../ui/dialog"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import { DialogSessionGoal } from "../../component/dialog-session-goal"
 import { DialogSessionSkills } from "../../component/dialog-session-skills"
+import { SessionRecallRow } from "./recall-row"
+import { SessionLifecycleRow } from "./lifecycle-row"
 import { DialogSessionTerminals } from "../../component/dialog-session-terminals"
 import { SessionIsolatedBrowserCommand } from "../../component/dialog-session-browser"
-import { DialogProjectArtifacts } from "../../component/dialog-project-artifacts"
 import { DialogMessage } from "./dialog-message"
 import { DialogFork } from "./dialog-fork"
 import { DialogTimeline } from "./dialog-timeline"
@@ -97,6 +98,7 @@ import { SubagentTodos } from "./subagent-todos"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
+import { isRecord } from "../../util/record"
 import { useToast } from "../../ui/toast"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
@@ -295,7 +297,14 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const forms = createMemo(() => {
     const global = data.session.form.list("global", location()) ?? []
     return [route.sessionID, ...descendantSessionIDs()]
-      .flatMap((sessionID) => data.session.form.list(sessionID) ?? [])
+      .flatMap((sessionID) => (data.session.form.list(sessionID) ?? []).filter((form) => {
+        const tool = form.metadata?.tool
+        if (form.metadata?.kind !== "question" || !isRecord(tool) || typeof tool.messageID !== "string" || typeof tool.callID !== "string") return true
+        const message = data.session.message.list(sessionID).find((item) => item.id === tool.messageID)
+        if (message?.type !== "assistant") return true
+        const part = message.content.find((item) => item.type === "tool" && item.id === tool.callID)
+        return part?.type !== "tool" || part.state.status !== "error"
+      }))
       .concat(global)
   })
   const reviewItems = createMemo(() => data.session.review.list(route.sessionID))
@@ -401,6 +410,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   const toast = useToast()
   const client = useClient()
+  const [storeUnavailable, setStoreUnavailable] = createSignal(false)
   let skillReadRevision = 0
   createEffect(on([() => client.connection.status(), () => {
     const history = data.session.message.history(route.sessionID)
@@ -440,44 +450,17 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     skillReadRevision++
     setCurrentSkillIDs(new Set<string>())
   }))
-  const [sessionMessagesSynced, setSessionMessagesSynced] = createSignal(false)
-  const [sessionMessagesRefreshing, setSessionMessagesRefreshing] = createSignal(true)
   const sessionScope = createMemo(() =>
     JSON.stringify([route.sessionID, location()?.directory, location()?.workspaceID]),
   )
-  createEffect(
-    on([sessionScope, () => client.connection.status()], ([scope, status], previous) => {
-      const sid = route.sessionID
-      if (scope !== previous?.[0]) setSessionMessagesSynced(false)
-      setSessionMessagesRefreshing(true)
-      if (status !== "connected") return
-      let active = true
-      onCleanup(() => {
-        active = false
-      })
-      void data.session.message
-        .sync(sid)
-        .then(() => {
-          if (!active || sessionScope() !== scope || client.connection.status() !== "connected") return
-          setSessionMessagesSynced(true)
-          setSessionMessagesRefreshing(false)
-        })
-        .catch(() => undefined)
-    }),
-  )
+  createEffect(on([sessionScope, () => client.connection.status()], ([, status]) => {
+    if (status === "connected") void data.session.message.sync(route.sessionID).catch(() => undefined)
+  }))
   const sessionReady = createMemo(() => {
-    const s = data.session.get(route.sessionID)
-    if (!s) return false
-    const msgs = data.session.message.list(route.sessionID)
-    if (msgs === undefined) return false
-    if (!sessionMessagesSynced()) return false
-    if (sessionMessagesRefreshing()) return false
+    const current = session()
     const history = data.session.message.history(route.sessionID)
-    if (history?.status === "error" && history.sourceEpoch === undefined) return false
-    const locReady = !!data.location.info(s.location)
-    if (!locReady) return false
-    if (client.connection.status() !== "connected") return false
-    return true
+    return !!current && !!data.location.info(current.location) && client.connection.status() === "connected" &&
+      !!history?.sourceEpoch && history.status !== "loading" && history.failedRead !== "latest"
   })
   const contextReady = createMemo(() => {
     const current = session()
@@ -485,11 +468,12 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   })
   const connectionNotice = createMemo(() => {
     const status = client.connection.status()
+    if (storeUnavailable()) return "Session store unavailable"
     if (status === "reconnecting") return "Reconnecting…"
     if (status === "connecting") return "Connecting…"
     const history = data.session.message.history(route.sessionID)
     if (history?.status === "error" && history.failedRead !== "older") return "History unavailable"
-    return sessionMessagesSynced() ? undefined : "Loading session…"
+    return history?.sourceEpoch ? undefined : "Loading session…"
   })
   const [branch, setBranch] = createSignal<string>()
   createEffect(
@@ -871,20 +855,24 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     }),
   )
 
+  let sessionSyncRevision = 0
   createEffect(() => {
+    const revision = ++sessionSyncRevision
     if (client.connection.status() !== "connected") return
     const sessionID = route.sessionID
     void data.session.todo.sync(sessionID).catch(() => undefined)
     void data.session.usage.sync(sessionID).catch(() => undefined)
     void (async () => {
       await Promise.all([
-        data.session.message.sync(sessionID),
+        data.session.message.sync(sessionID).then(() => {
+          if (!disposed && revision === sessionSyncRevision && route.sessionID === sessionID) setStoreUnavailable(false)
+        }),
         data.session.permission.sync(sessionID),
         data.session.guardrail.sync(sessionID),
         data.session.review.sync(sessionID),
         data.session.form.sync(sessionID),
       ])
-      if (disposed || route.sessionID !== sessionID) return
+      if (disposed || revision !== sessionSyncRevision || route.sessionID !== sessionID) return
       const info = data.session.get(sessionID)
       if (!info) {
         toast.show({
@@ -898,7 +886,13 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       editor.reconnect(info.location.directory)
       if (!positioned) restoreViewport(sessionID)
     })().catch((error) => {
-      if (route.sessionID !== sessionID) return
+      if (disposed || revision !== sessionSyncRevision || route.sessionID !== sessionID) return
+      if (isRecord(error) && error.message === "Session store unavailable" &&
+        (error._tag === "ServiceUnavailableError" || error._tag === "UnknownError" ||
+          (error._tag === "InvalidRequestError" && error.kind === "unavailable"))) {
+        setStoreUnavailable(true)
+        return
+      }
       toast.show({
         message: errorMessage(error),
         variant: "error",
@@ -1369,15 +1363,6 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       group: "Session",
       run: () => {
         dialog.replace(() => <DialogSessionSkills sessionID={route.sessionID} location={location()} />)
-      },
-    },
-    {
-      title: "Project artifacts",
-      id: "project.artifacts",
-      group: "Session",
-      slash: { name: "artifacts" },
-      run: () => {
-        dialog.replace(() => <DialogProjectArtifacts location={location()} />)
       },
     },
     {
@@ -2390,6 +2375,12 @@ export function SessionRowView(props: {
               </Show>
             )}
           </Match>
+          <Match when={props.row.type === "recall" ? props.row : undefined}>
+            {(row) => <SessionRecallRow entry={row().entry} width={props.width} />}
+          </Match>
+          <Match when={props.row.type === "lifecycle" ? props.row : undefined}>
+            {(row) => <SessionLifecycleRow entry={row().entry} width={props.width} />}
+          </Match>
           <Match
             when={
               props.row.type === "guardrail" || props.row.type === "subagent" || props.row.type === "task"
@@ -3331,7 +3322,9 @@ function UserMessage(props: { message: SessionMessageUser; findActive?: boolean 
         retry: true,
         sending: false,
         label: undefined,
-        reason: current.phase.startsWith("Attachment rejected") ? current.error : undefined,
+        reason: current.phase.startsWith("Attachment rejected") || current.phase.startsWith("Attachment upload failed")
+          ? current.error
+          : undefined,
       }
     if (current && !current.admitted && !current.consumed) return { glyph: "", read: false, retry: false, sending: true, label: undefined, reason: undefined }
     if (current?.consumed || props.message.time.consumed !== undefined) return { glyph: "✓✓", read: true, retry: false, sending: false, label: undefined, reason: undefined }

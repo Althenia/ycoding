@@ -4,12 +4,38 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
-use ycoding_core::resources::config::{Configuration, LoadOptions, Roots};
+use ycoding_core::resources::config::{Configuration, LoadOptions, Roots, decode_document};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 const WORK: &str = r#"{"dots":{"enabled":true,"profile":"work"}}"#;
 const DISABLED: &str = r#"{"dots":{"enabled":false}}"#;
+
+#[test]
+fn unknown_dots_key_produces_a_diagnostic_and_is_discarded() {
+    let input = r#"{"dots":{"enabled":true,"profile":"work","unknown":true}}"#;
+    let decoded = decode_document(input, "fixture.json");
+    assert_eq!(decoded.diagnostics.len(), 1);
+    assert_eq!(
+        decoded.diagnostics[0].reason.0.as_str(),
+        Some("removed-keys")
+    );
+    assert_eq!(decoded.diagnostics[0].fail_closed, None);
+    assert_eq!(
+        decoded.diagnostics[0]
+            .json_path
+            .as_ref()
+            .and_then(|path| path.as_str()),
+        Some("$.dots.unknown")
+    );
+    assert_eq!(
+        decoded.info,
+        Some(ycoding_schema::parse_json(WORK).unwrap())
+    );
+    let fixture = Fixture::new();
+    fixture.global(Some(input), None);
+    assert_eq!(fixture.profile(), None);
+}
 
 struct Fixture(PathBuf);
 

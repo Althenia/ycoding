@@ -25,7 +25,6 @@ export interface Interface {
 const requiredTool: Partial<Record<ConfigCapabilities.BuiltinInstruction, string>> = {
   "subagent-reuse": "subagent",
   "shell-memory": "shell",
-  "project-artifact-authoring": "project_artifact",
   "decision-input": "question",
   "decision-use": "decision",
   "task-completion": "task_complete",
@@ -107,18 +106,10 @@ const layer = Layer.effect(
               },
             }),
             Instructions.make({
-              key: Instructions.Key.make("core/project-artifact-authoring"),
-              codec: Schema.toCodecJson(Schema.String),
-              read: Effect.succeed(
-                "At a safe boundary after the primary task is complete and validated, create or update at most one Project Artifact for each newly learned reusable insight. The insight must be repeated, durable, repository-specific, and useful in future work. Never persist transient task state, current todos, user preferences, prompts, logs, secrets, credentials, private paths/URLs, customer data, or speculation. Search existing artifacts first and update the owned project version rather than duplicating it. Prefer a skill; use a command only for an invokable instruction-only template; use a least-privilege agent only for a genuine reusable role. Workflows are not a first-class artifact. Never create or enable a plugin automatically. Do not interrupt the primary task to author an artifact.",
-              ),
-              render: { initial: (instruction) => instruction, changed: (_previous, instruction) => instruction },
-            }),
-            Instructions.make({
               key: Instructions.Key.make("core/git-worktree"),
               codec: Schema.toCodecJson(Schema.String),
               read: Effect.succeed(
-                `When working with a Git worktree, create it at \`${worktrees}/<repo-key>/<name>\`, where \`<repo-key>\` is \`repo_\` followed by the SHA-256 hex digest of the real path of the repository's Git common directory. Give every worktree a named branch identical to its worktree name, for example \`git worktree add -b <name> ${worktrees}/<repo-key>/<name>\`; never create a detached HEAD worktree. During authorized integration, use \`git diff --name-only\` between the previous and latest target heads to compare intermediate target changes against lane files. Automatically rebase linearly onto the latest target head when files are disjoint; ask only for overlapping file conflicts or failing checks. Complete consolidated checks, a single commit, linear rebase onto the latest target head, \`git merge --ff-only --autostash <name>\` from the target branch checkout, and safe non-force worktree removal in one continuous pass without ceremony, handoffs, or slots. Preserve unrelated work, existing Git identity, and permission boundaries; never create a merge commit. As part of authorized completion or integration, leave nothing behind: remove unused temporary files, remove completed or merged worktrees with \`git worktree remove <path>\` (never \`--force\`) and prune dead registrations with \`git worktree prune\`, and delete completed or merged local branches with \`git branch -d\` (never force-delete unmerged unique work); preserve dirty, active or unmerged unique work. Never stage, commit, integrate, or remove a worktree without authorization; this policy grants none.`,
+                `When working with a Git worktree, create it at \`${worktrees}/<repo-key>/<name>\`, where \`<repo-key>\` is \`repo_\` followed by the SHA-256 hex digest of the real path of the repository's Git common directory. Give every worktree a named branch identical to its worktree name, for example \`git worktree add -b <name> ${worktrees}/<repo-key>/<name>\`; never create a detached HEAD worktree. During authorized integration, use \`git diff --name-only\` between the previous and latest target heads to compare intermediate target changes against lane files. Automatically rebase linearly onto the latest target head when files are disjoint; ask only for overlapping file conflicts or failing checks. Complete consolidated checks, a single commit, linear rebase onto the latest target head, \`git merge --ff-only --autostash <name>\` from the target branch checkout, and safe non-force worktree removal in one continuous pass without ceremony, handoffs, or slots. Preserve unrelated work, existing Git identity, and permission boundaries; never create a merge commit. Prune stale registrations after verified worktree removal. Never stage, commit, integrate, or remove a worktree without authorization; this policy grants none.`,
               ),
               render: { initial: (instruction) => instruction, changed: (_previous, instruction) => instruction },
             }),

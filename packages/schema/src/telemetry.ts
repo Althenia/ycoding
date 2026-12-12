@@ -51,6 +51,7 @@ export const Operation = Schema.Literals([
   "coordination.delete",
   "coordination.attach",
   "coordination.detach",
+  "coordination.board",
   "workspace.list",
   "session.list",
   "session.active",
@@ -140,6 +141,8 @@ export const Operation = Schema.Literals([
   "incident.guidance.clear",
   "machine.keepAwake.get",
   "machine.keepAwake.set",
+  "machine.autonomyDefaults.get",
+  "machine.autonomyDefaults.set",
 ]).check(Schema.isMaxLength(64))
 
 export const RequestSample = Schema.Struct({

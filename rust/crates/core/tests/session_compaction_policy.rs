@@ -64,6 +64,7 @@ fn the_admission_digest_hashes_the_revision_and_ordered_policy() {
 
 #[test]
 fn constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice() {
+    assert_eq!(compaction_constraints::DEFAULT_MAX_BYTES, 32 * 1024);
     let parts = [Some("alpha"), None, Some("  "), Some("beta"), Some("gamma")];
     assert_eq!(
         compaction_constraints::assemble(&parts, 1_000),
@@ -79,6 +80,11 @@ fn constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice
     };
     let result = compaction_constraints::assemble(&[Some("keep"), Some(long.as_str())], 250);
     assert_eq!(result, vec!["keep".to_string(), notice(1, 300, &long)]);
+    let changed = "y".repeat(300);
+    assert_ne!(
+        result,
+        compaction_constraints::assemble(&[Some("keep"), Some(changed.as_str())], 250)
+    );
     let both = notice(2, 304, &format!("{long}\0tail"));
     let displaced =
         compaction_constraints::assemble(&[Some(long.as_str()), Some("tail")], both.len() + 2);
@@ -90,7 +96,7 @@ fn constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice
 fn pressure_levels_follow_the_advisory_thresholds_and_the_hard_input_cap() {
     let capabilities = Capabilities {
         context_window_tokens: 1000,
-        max_output_tokens: 100,
+        max_output_tokens: 0,
         context_safety_margin_tokens: 50,
     };
     let policy = resolve(&[]);
@@ -126,6 +132,60 @@ fn pressure_levels_follow_the_advisory_thresholds_and_the_hard_input_cap() {
         context_pressure::level(&no_room, &policy, 0),
         Level::Mandatory
     );
+}
+
+#[test]
+fn the_hard_input_cap_does_not_reserve_output_tokens() {
+    let capabilities = |max_output_tokens| Capabilities {
+        context_window_tokens: 1000,
+        max_output_tokens,
+        context_safety_margin_tokens: 50,
+    };
+    assert_eq!(
+        context_pressure::hard_input_cap_tokens(&capabilities(100)),
+        950
+    );
+    assert_eq!(
+        context_pressure::hard_input_cap_tokens(&capabilities(800)),
+        950
+    );
+    assert_eq!(
+        context_pressure::hard_input_cap_tokens(&capabilities(-5)),
+        950
+    );
+    assert_eq!(
+        context_pressure::level(&capabilities(100), &resolve(&[]), 950),
+        Level::Mandatory
+    );
+}
+
+#[test]
+fn input_budget_regression_uses_the_window_less_the_safety_margin() {
+    let capabilities = Capabilities {
+        context_window_tokens: 500_000,
+        max_output_tokens: 128_000,
+        context_safety_margin_tokens: 4_096,
+    };
+    assert_eq!(
+        context_pressure::hard_input_cap_tokens(&capabilities),
+        495_904
+    );
+    let policy =
+        resolve(&[
+            info(r#"{"advisory":{"consider_percent":80,"strongly_advised_percent":95}}"#).unwrap(),
+        ]);
+    for (pressure, expected) in [
+        (399_999, Level::Normal),
+        (400_000, Level::Consider),
+        (475_000, Level::Advised),
+        (495_903, Level::Advised),
+        (495_904, Level::Mandatory),
+    ] {
+        assert_eq!(
+            context_pressure::level(&capabilities, &policy, pressure),
+            expected
+        );
+    }
 }
 
 #[test]

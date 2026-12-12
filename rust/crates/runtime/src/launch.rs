@@ -6,7 +6,7 @@ use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -119,15 +119,22 @@ impl fmt::Display for LaunchError {
             Self::Usage(message) | Self::Message(message) => formatter.write_str(message),
             Self::Io(error) => write!(formatter, "{error}"),
             Self::Owner(_) => formatter.write_str("production owner shutdown failed"),
-            Self::Production(crate::Failure::ServiceUnavailable { service, message })
-                if *service == crate::production::GLOBAL_CONFIGURATION =>
-            {
+            Self::Production(failure) => {
                 write!(
                     formatter,
-                    "production composition failed: {service}: {message}"
-                )
+                    "production composition failed: {}",
+                    production_stage(failure)
+                )?;
+                if let crate::Failure::ServiceUnavailable {
+                    service:
+                        crate::production::GLOBAL_CONFIGURATION | crate::production::TELEMETRY_PRUNING,
+                    message,
+                } = failure
+                {
+                    write!(formatter, ": {message}")?;
+                }
+                Ok(())
             }
-            Self::Production(_) => formatter.write_str("production composition failed"),
             Self::CoreShutdown(_) => formatter.write_str("production shutdown failed"),
             Self::Shutdown { first, later } => {
                 write!(formatter, "{first}")?;
@@ -137,6 +144,80 @@ impl fmt::Display for LaunchError {
                 Ok(())
             }
         }
+    }
+}
+
+fn production_stage(failure: &crate::Failure) -> &str {
+    let message = match failure {
+        crate::Failure::ServiceUnavailable { service, .. } => return service,
+        crate::Failure::Unavailable(message) => message,
+        _ => return "production",
+    };
+    let primary = message
+        .split_once("; cleanup failure: ")
+        .map_or(message.as_str(), |(primary, _)| primary);
+    match primary {
+        "production owner admission is closed" => "production owner",
+        "Location guardrail directory is unavailable" | "stored Location is not representable" => {
+            "Location guardrail directories"
+        }
+        "Pending Form checkpoint is invalid"
+        | "Pending Form owner is invalid"
+        | "Pending Form restoration failed" => "Pending Form restoration",
+        "Native Dots services are unavailable" => "Native Dots",
+        "Relay MCP is unavailable" | "Relay MCP authorization already has a backend owner" => {
+            "Relay MCP"
+        }
+        "MCP Events already has a backend owner" => "MCP Events",
+        _ => match primary.strip_suffix(" unavailable") {
+            Some(
+                stage @ ("account catalog"
+                | "agent configuration"
+                | "built-in agent catalog"
+                | "Claude account source"
+                | "Claude account store"
+                | "composition runtime"
+                | "computer Electron bridge"
+                | "Cursor account store"
+                | "Goal decision subscription"
+                | "Interaction attachments"
+                | "Interaction helper"
+                | "Interaction helper discovery"
+                | "Interaction platforms"
+                | "interrupted steps"
+                | "managed attachments"
+                | "managed task recovery"
+                | "MCP Events authorization"
+                | "MCP Events capture"
+                | "model catalog"
+                | "model catalog events"
+                | "native account methods"
+                | "notification outbox"
+                | "process-global Session execution"
+                | "Project admitted input resumption"
+                | "Project notification recovery"
+                | "Project notification subscription"
+                | "Project runtime"
+                | "provider context"
+                | "provider execution"
+                | "provider usage"
+                | "remote control"
+                | "review reconciliation"
+                | "ripgrep acquisition"
+                | "runtime directories"
+                | "session cleanup startup"
+                | "Session status feed"
+                | "Session store"
+                | "shell ledger"
+                | "shell process reconciliation"
+                | "sleep keep-awake holds"
+                | "stale tasks"
+                | "stored autonomy"
+                | "task notifications subscription"
+                | "wellknown source"),
+            ) => stage,
+            _ => "production",
+        },
     }
 }
 
@@ -388,7 +469,7 @@ pub async fn build_production_services(
     config: &LaunchConfig,
     client: ycoding_core::ycoding_store::Client,
 ) -> Result<Services, LaunchError> {
-    build_services(owner, config, client, process_identity(config)?).await
+    build_services(owner, config, client, process_identity(config)?, None).await
 }
 
 fn process_identity(config: &LaunchConfig) -> Result<Identity, LaunchError> {
@@ -404,6 +485,7 @@ async fn build_services(
     config: &LaunchConfig,
     client: ycoding_core::ycoding_store::Client,
     identity: Identity,
+    ready: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Services, LaunchError> {
     let core = crate::Core::production_with_recovery(
         owner,
@@ -450,28 +532,10 @@ async fn build_services(
             analytics: config.storage.analytics().to_path_buf(),
         },
         config.mode == Mode::Service,
+        ready,
     )
     .await
-    .map_err(|failure| {
-        if !matches!(
-            failure,
-            crate::dispatch::Failure::Unavailable(_)
-                | crate::dispatch::Failure::ServiceUnavailable {
-                    service: crate::production::GLOBAL_CONFIGURATION,
-                    ..
-                }
-        ) {
-            let category = match failure {
-                crate::dispatch::Failure::Invalid(_)
-                | crate::dispatch::Failure::InvalidField { .. } => "invalid",
-                crate::dispatch::Failure::Unknown { .. } => "unknown",
-                crate::dispatch::Failure::ServiceUnavailable { .. } => "unavailable",
-                _ => "other",
-            };
-            eprintln!("production composition diagnostic: stage=production; category={category}");
-        }
-        LaunchError::Production(failure)
-    })?;
+    .map_err(LaunchError::Production)?;
     Ok(Services {
         identity,
         auth: LocalAuth::with_password(config.password.clone()),
@@ -589,6 +653,7 @@ fn run_started(
     runtime: &tokio::runtime::Runtime,
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
 ) -> Result<(), LaunchError> {
+    let started = Instant::now();
     let mut managed = if config.mode == Mode::Service {
         match runtime.block_on(ManagedLaunch::admit(&config))? {
             Some(managed) => Some(managed),
@@ -597,7 +662,7 @@ fn run_started(
     } else {
         None
     };
-    let body = run_bootstrap(&config, runtime, &mut managed, parent);
+    let body = run_bootstrap(&config, runtime, &mut managed, parent, started);
     let cleanup = match managed.as_mut() {
         Some(managed) => runtime.block_on(managed.finish()),
         None => Ok(()),
@@ -610,6 +675,7 @@ fn run_bootstrap(
     runtime: &tokio::runtime::Runtime,
     managed: &mut Option<ManagedLaunch>,
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
+    started: Instant,
 ) -> Result<(), LaunchError> {
     if managed
         .as_ref()
@@ -694,6 +760,8 @@ fn run_bootstrap(
             return launch_results([body, diagnostics.close().map_err(message)]);
         }
     };
+    startup_stage("launch_admission", started);
+    let prepare_started = Instant::now();
     if let Err(error) = prepare_store(config) {
         let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
         return launch_results([
@@ -702,6 +770,8 @@ fn run_bootstrap(
             diagnostics.close().map_err(message),
         ]);
     }
+    startup_stage("store_prepare", prepare_started);
+    let open_started = Instant::now();
     let store = match open_store(config) {
         Ok(store) => store,
         Err(error) => {
@@ -713,13 +783,20 @@ fn run_bootstrap(
             ]);
         }
     };
+    startup_stage("store_open", open_started);
     let attached = diagnostics
         .attach_events(ycoding_core::event_feed::Feed::attach(&store.client()))
         .map_err(message);
     let (body, cleanup) = match attached {
         Ok(()) => {
             let joined = crate::ProductionOwner::scope_with_parent(runtime, parent, |owner| {
-                runtime.block_on(run_hosted(&owner, config, &store, managed.as_mut()))
+                runtime.block_on(run_hosted(
+                    &owner,
+                    config,
+                    &store,
+                    managed.as_mut(),
+                    started,
+                ))
             });
             let body = joined
                 .body
@@ -752,11 +829,26 @@ fn run_bootstrap(
     ])
 }
 
+pub(crate) fn startup_stage(stage: &'static str, started: Instant) {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let memory = ycoding_core::observability::memory::Scalar::sample();
+    tracing::info!(
+        stage,
+        duration_ms,
+        rss_bytes = memory.rss_bytes,
+        rss_status = memory.rss_status,
+        peak_rss_bytes = memory.peak_rss_bytes,
+        peak_rss_status = memory.peak_rss_status,
+        "server startup"
+    );
+}
+
 async fn run_hosted(
     owner: &crate::Handle,
     config: &LaunchConfig,
     store: &Store,
     managed: Option<&mut ManagedLaunch>,
+    started: Instant,
 ) -> Result<(), LaunchError> {
     if managed
         .as_ref()
@@ -764,12 +856,14 @@ async fn run_hosted(
     {
         return Ok(());
     }
-    let built = match managed.as_ref() {
-        Some(managed) => {
-            build_services(owner, config, store.client(), managed.identity.clone()).await
-        }
-        None => build_production_services(owner, config, store.client()).await,
+    let composition_started = Instant::now();
+    let identity = match managed.as_ref() {
+        Some(managed) => managed.identity.clone(),
+        None => process_identity(config)?,
     };
+    let (announce, ready) = tokio::sync::watch::channel(false);
+    let built = build_services(owner, config, store.client(), identity, Some(ready)).await;
+    startup_stage("service_composition", composition_started);
     let services = match built {
         Ok(services) => services,
         Err(error) => {
@@ -781,8 +875,8 @@ async fn run_hosted(
     };
     let core = services.core.clone();
     let result = match managed {
-        Some(managed) => managed.serve(config, services).await,
-        None => serve_until_stopped(config, services).await,
+        Some(managed) => managed.serve(config, services, started, announce).await,
+        None => serve_until_stopped(config, services, started, announce).await,
     };
     let suspended = match (&core, config.mode) {
         (Some(core), Mode::Service) => core
@@ -991,6 +1085,8 @@ impl ManagedLaunch {
         &mut self,
         config: &LaunchConfig,
         services: Services,
+        started: Instant,
+        announce: tokio::sync::watch::Sender<bool>,
     ) -> Result<(), LaunchError> {
         if *self.stopped.borrow() {
             return self.close_http().await;
@@ -1002,6 +1098,7 @@ impl ManagedLaunch {
                 .ok_or_else(|| LaunchError::Message("managed listener already closed".into()))?
                 .address()
         );
+        let publication_started = Instant::now();
         let mut announced = Ok(());
         let mut installed = false;
         if let Err(error) = self.state.ready(services.clone(), || {
@@ -1015,6 +1112,11 @@ impl ManagedLaunch {
         if let Err(error) = announced {
             let local = self.close_http().await;
             return launch_results([Err(error.into()), local]);
+        }
+        if installed {
+            startup_stage("listener_publication", publication_started);
+            startup_stage("ready", started);
+            announce.send_replace(true);
         }
         if !installed || *self.stopped.borrow() {
             return self.close_http().await;
@@ -1092,7 +1194,13 @@ fn followed_by(first: LaunchError, later: Result<(), LaunchError>) -> LaunchErro
     }
 }
 
-async fn serve_until_stopped(config: &LaunchConfig, services: Services) -> Result<(), LaunchError> {
+async fn serve_until_stopped(
+    config: &LaunchConfig,
+    services: Services,
+    started: Instant,
+    announce: tokio::sync::watch::Sender<bool>,
+) -> Result<(), LaunchError> {
+    let publication_started = Instant::now();
     let identity = services.identity.clone();
     let listener = bind(config).await?;
     let signals = shutdown_signals()?;
@@ -1116,6 +1224,9 @@ async fn serve_until_stopped(config: &LaunchConfig, services: Services) -> Resul
         return launch_results([Err(error.into()), local]);
     }
 
+    startup_stage("listener_publication", publication_started);
+    startup_stage("ready", started);
+    announce.send_replace(true);
     let shutdown = wait_for_shutdown(config.mode, stop, signals);
     tokio::pin!(shutdown);
     let started = tokio::select! {
@@ -1602,7 +1713,10 @@ fn prepare_store(config: &LaunchConfig) -> Result<(), BootFailure> {
             Options::core(),
             ycoding_core::session::history_pruning::free_bytes,
         )
-        .map_err(|_| BootFailure::Refused(unsupported_store()))?;
+        .map_err(|error| {
+            tracing::error!(%error, "Store upgrade failed");
+            BootFailure::Refused(unsupported_store())
+        })?;
     }
     Ok(())
 }
@@ -1614,8 +1728,10 @@ fn open_store(config: &LaunchConfig) -> Result<Store, BootFailure> {
             .map_err(|error| BootFailure::Retained(message(error)));
     };
     if storage.file.try_exists()? {
-        return Store::open(&storage.file, Options::core(), catalog)
-            .map_err(|_| BootFailure::Refused(unsupported_store()));
+        return Store::open(&storage.file, Options::core(), catalog).map_err(|error| {
+            tracing::error!(%error, "Store open failed");
+            BootFailure::Refused(unsupported_store())
+        });
     }
     let store =
         Store::initialize(&storage.file, Options::core(), catalog, metadata()?).map_err(message)?;
@@ -1904,6 +2020,38 @@ fn sha1(input: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod frontend_launch_tests {
     use super::{LaunchError, Parsed, parse_launch, production_environment};
+
+    #[test]
+    fn composition_error_reports_the_stage_without_internal_details() {
+        let failure = crate::production::bootstrap_failure(
+            crate::Failure::Unavailable("shell ledger unavailable".into()),
+            Err(crate::Failure::Unavailable(
+                "synthetic private details".into(),
+            )),
+        );
+        assert_eq!(
+            LaunchError::Production(failure).to_string(),
+            "production composition failed: shell ledger"
+        );
+        let failure = crate::Failure::Unavailable("synthetic private contents unavailable".into());
+        assert_eq!(
+            LaunchError::Production(failure).to_string(),
+            "production composition failed: production"
+        );
+        let failure = crate::production::bootstrap_failure(
+            crate::Failure::ServiceUnavailable {
+                service: crate::production::TELEMETRY_PRUNING,
+                message: "storage request queue full".into(),
+            },
+            Err(crate::Failure::Unavailable(
+                "synthetic private details".into(),
+            )),
+        );
+        assert_eq!(
+            LaunchError::Production(failure).to_string(),
+            "production composition failed: telemetry pruning: storage request queue full"
+        );
+    }
 
     #[test]
     fn shutdown_errors_retain_the_owner_report_and_later_host_failures() {

@@ -94,7 +94,10 @@ struct Harness {
 }
 
 fn harness() -> Harness {
-    let store = support::store();
+    harness_with(support::store())
+}
+
+fn harness_with(store: Store) -> Harness {
     let sessions = store::Service::new(store.client());
     let recorder = Arc::new(Recorder::default());
     let orchestration = Orchestration::new(sessions.clone(), recorder.clone());
@@ -107,6 +110,18 @@ fn harness() -> Harness {
         orchestration,
         recorder,
     }
+}
+
+#[allow(dead_code)]
+pub(crate) async fn resumed_store(store: Store) -> (Store, session::Id) {
+    let harness = harness_with(store);
+    let child = running(&harness, "call_provider_recovery").await;
+    crash(&harness).await;
+    dead_owner(&harness, &child).await;
+    assert_eq!(recover(&harness).await, 1);
+    assert_eq!(harness.recorder.resumed(), [text(child.as_lossless())]);
+    assert!(harness.sessions.pending_list(&child).unwrap().is_empty());
+    (harness.store, child)
 }
 
 fn id(value: &str) -> session::Id {
@@ -470,6 +485,15 @@ async fn an_interrupted_child_without_uncertain_tools_resumes_once_from_projecte
         .filter(|(_, data)| string(field(data, &["change", "type"])).as_deref() == Some("resumed"))
         .collect::<Vec<_>>();
     assert_eq!(resumed.len(), 1);
+    let cue_key: LosslessString = format!(
+        "skill-automatic:{}:cue:session.recovered",
+        ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(&child))
+    )
+    .into();
+    let cue = ycoding_store::resources::get_kv(&harness.store.snapshot().unwrap(), &cue_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cue.value(), &JsonValue::String(resumed[0].0.clone()));
     assert_eq!(
         text(&resumed[0].0),
         format!(
@@ -596,7 +620,7 @@ async fn streaming_tool_inputs_fail_unexecuted_before_the_child_resumes() {
 }
 
 #[tokio::test]
-async fn uncertain_dispatched_tools_hold_the_child_for_a_human_only_recovery_decision() {
+async fn uncertain_dispatched_tools_hold_the_child_for_a_review_box_recovery_decision() {
     let harness = harness();
     let child = running(&harness, "call_uncertain").await;
     finished_tool(&harness, &child, "call_done").await;
@@ -648,7 +672,7 @@ async fn uncertain_dispatched_tools_hold_the_child_for_a_human_only_recovery_dec
     assert!(text(&question).starts_with("qst_"));
     let asked = text(row.question.as_ref().unwrap());
     assert!(asked.contains("write, bash"), "{asked}");
-    assert!(asked.contains("The user must choose Continue or Stop"));
+    assert!(asked.contains("Await a Continue or Stop decision through the review box"));
 
     let open = items(&harness, &child);
     assert_eq!(open.len(), 1);
@@ -692,7 +716,7 @@ async fn uncertain_dispatched_tools_hold_the_child_for_a_human_only_recovery_dec
         .await;
     assert!(
         answered.is_err(),
-        "the parent answered a human-only recovery"
+        "the parent answered a recovery held in the review box"
     );
     assert_eq!(state(&harness, &child), State::Waiting);
 
@@ -759,6 +783,11 @@ async fn continue_on_the_open_hold_answers_once_with_a_provenance_input_and_no_t
             .unwrap()
             .contains("they were not retried")
     );
+    assert!(
+        string(field(input, &["input", "data", "text"]))
+            .unwrap()
+            .contains("Recovery review decision: Continue")
+    );
     assert_eq!(
         string(field(
             input,
@@ -810,10 +839,12 @@ async fn stop_loses_the_child_and_only_one_later_human_continue_restarts_it() {
     assert_eq!(lost.len(), 1);
     let excerpt = lost[0].excerpt.as_ref().map(text).unwrap();
     assert!(
-        excerpt.contains("The user stopped this subagent"),
+        excerpt.contains("The recovery decision stopped this subagent"),
         "{excerpt}"
     );
-    assert!(excerpt.contains("Only the user can continue it"));
+    assert!(
+        excerpt.contains("Continue requires an explicit recovery decision through the review box")
+    );
 
     let sent = harness
         .orchestration
@@ -825,7 +856,10 @@ async fn stop_loses_the_child_and_only_one_later_human_continue_restarts_it() {
             "steer",
         )
         .await;
-    assert!(sent.is_err(), "the parent restarted a user-stopped child");
+    assert_eq!(
+        sent.unwrap_err().to_string(),
+        "Continue the stopped recovery through its native control."
+    );
     assert!(harness.sessions.pending_list(&child).unwrap().is_empty());
     assert_eq!(recover(&harness).await, 0);
     assert!(harness.recorder.woken().is_empty() && harness.recorder.resumed().is_empty());

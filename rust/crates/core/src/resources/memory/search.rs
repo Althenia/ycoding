@@ -1,17 +1,24 @@
 use super::{
     Concept, Error, SearchHit,
-    format::{compare, text_value, tokens},
+    format::{text_value, tokens},
+    recall::Cache,
 };
 use crate::resources::discovery;
+use crate::resources::recall::{
+    candidate::{Method, Query as RecallQuery, Reason},
+    document::{Document, Fields, Kind, Lifecycle, Scope, Source},
+    hybrid::Calibration,
+    index::Entry,
+};
 use icu_properties::{
     CodePointMapData,
     props::{GeneralCategory, GeneralCategoryGroup},
 };
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::{Duration, Instant},
+};
 
-const K1: f64 = 1.2;
-const B: f64 = 0.75;
-const WEIGHTS: [f64; 3] = [4.0, 2.0, 1.0];
 const SNIPPET_LENGTH: usize = 320;
 const SNIPPET_LEAD: usize = 60;
 
@@ -20,11 +27,6 @@ struct Span {
     start: usize,
     end: usize,
 }
-struct Field {
-    length: usize,
-    counts: HashMap<String, usize>,
-}
-
 pub(super) struct Query<'a> {
     pub text: &'a str,
     pub limit: usize,
@@ -32,130 +34,126 @@ pub(super) struct Query<'a> {
     pub tag: Option<&'a str>,
 }
 
-pub(super) fn rank(concepts: Vec<Concept>, query: &Query<'_>) -> Result<Vec<SearchHit>, Error> {
-    let matching = tokens(query.text)?.into_iter().collect::<BTreeSet<_>>();
-    let mut terms = matching.iter().cloned().collect::<Vec<_>>();
-    terms.sort_by(|a, b| compare(a, b));
-    let mut documents = Vec::with_capacity(concepts.len());
-    for concept in concepts {
-        let summary = &concept.summary;
-        let texts = [
-            format!(
-                "{} {}",
-                summary.title.as_ref().map(text_value).unwrap_or_default(),
-                summary.id
-            ),
-            format!(
-                "{} {} {}",
-                text_value(&summary.type_),
-                summary
-                    .tags
-                    .as_ref()
-                    .map(|tags| tags.iter().map(text_value).collect::<Vec<_>>().join(" "))
-                    .unwrap_or_default(),
-                summary
-                    .description
-                    .as_ref()
-                    .map(text_value)
-                    .unwrap_or_default()
-            ),
-            concept.body.clone(),
-        ];
-        let fields = [
-            frequencies(&texts[0])?,
-            frequencies(&texts[1])?,
-            frequencies(&texts[2])?,
-        ];
-        documents.push((concept, fields));
+pub(super) fn rank(
+    cache: &mut Cache,
+    cache_path: &std::path::Path,
+    concepts: Vec<Concept>,
+    query: &Query<'_>,
+) -> Result<Vec<SearchHit>, Error> {
+    if concepts.is_empty() {
+        return Ok(Vec::new());
     }
-    let count = documents.len() as f64;
-    let averages = [0, 1, 2].map(|index| {
-        documents
-            .iter()
-            .map(|(_, fields)| fields[index].length)
-            .sum::<usize>() as f64
-            / count.max(1.0)
-    });
-    let idf = terms
+    let words = tokens(query.text)?;
+    let matching = words.iter().cloned().collect::<BTreeSet<_>>();
+    let documents: HashMap<&str, Document> = concepts
         .iter()
-        .map(|term| {
-            let frequency = documents
-                .iter()
-                .filter(|(_, fields)| fields.iter().any(|field| field.counts.contains_key(term)))
-                .count() as f64;
-            (
-                term,
-                (1.0 + (count - frequency + 0.5) / (frequency + 0.5)).ln(),
-            )
+        .map(|c| (c.summary.id.as_str(), document(c)))
+        .collect();
+    let manifest: Vec<Entry> = documents
+        .values()
+        .map(|d| Entry {
+            scope: d.scope,
+            kind: d.kind,
+            id: d.id.clone(),
+            hash: d.source.content_hash.clone(),
         })
-        .collect::<Vec<_>>();
-    let mut hits = Vec::new();
-    for (concept, fields) in documents {
-        let summary = &concept.summary;
-        if query
+        .collect();
+    let retriever = cache.retriever(cache_path);
+    retriever
+        .sync(
+            &manifest,
+            |entry| documents.get(entry.id.as_str()).cloned(),
+            Instant::now() + Duration::from_secs(60),
+        )
+        .map_err(|_| Error::Unavailable)?;
+    let request = RecallQuery {
+        text: query.text.trim().to_owned(),
+        kinds: vec![Kind::Concept],
+        tags: query
+            .tag
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+        types: query
             .type_
-            .is_some_and(|value| !value.is_empty() && summary.type_.as_str() != Some(value))
-            || query.tag.is_some_and(|value| {
-                !value.is_empty()
-                    && !summary
-                        .tags
-                        .as_ref()
-                        .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(value)))
-            })
-        {
-            continue;
-        }
-        let mut score = 0.0;
-        for (term, idf) in &idf {
-            let mut sum = 0.0;
-            for (index, field) in fields.iter().enumerate() {
-                sum += WEIGHTS[index]
-                    * saturation(
-                        field.counts.get(*term).copied().unwrap_or(0) as f64,
-                        field.length as f64,
-                        averages[index],
-                    );
-            }
-            score += idf * sum;
-        }
-        if score > 0.0 {
-            hits.push((concept, score));
-        }
-    }
-    hits.sort_by(|(left, left_score), (right, right_score)| {
-        right_score
-            .total_cmp(left_score)
-            .then_with(|| compare(&left.summary.id, &right.summary.id))
-    });
-    hits.truncate(query.limit);
-    hits.into_iter()
-        .map(|(concept, score)| {
-            Ok(SearchHit {
-                snippet: snippet(&concept.body, &matching)?,
-                summary: concept.summary,
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+        limit: query.limit,
+        ..RecallQuery::default()
+    };
+    let ranked = retriever.search_with(
+        &request,
+        &Calibration {
+            bm25_floor: 0.0,
+            ..Calibration::default()
+        },
+    );
+    let automatic: HashMap<String, Reason> = retriever
+        .search(&RecallQuery {
+            limit: 50,
+            ..request
+        })
+        .candidates
+        .into_iter()
+        .map(|c| (c.id, c.reason))
+        .collect();
+    let by_id: HashMap<&str, &Concept> = concepts
+        .iter()
+        .map(|c| (c.summary.id.as_str(), c))
+        .collect();
+    ranked
+        .candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let concept = by_id.get(candidate.id.as_str())?;
+            let score = [Method::Bm25, Method::Exact]
+                .into_iter()
+                .find_map(|m| candidate.score(m))
+                .map_or(0.0, |s| s.score);
+            Some((
+                concept,
                 score,
+                automatic.get(&candidate.id).map(|r| r.as_str()),
+            ))
+        })
+        .map(|(concept, score, automatic_reason)| {
+            Ok(SearchHit {
+                summary: concept.summary.clone(),
+                score,
+                snippet: snippet(&concept.body, &matching)?,
+                automatic_reason,
             })
         })
         .collect()
 }
 
-fn frequencies(text: &str) -> Result<Field, Error> {
-    let tokens = tokens(text)?;
-    let mut counts = HashMap::new();
-    for token in &tokens {
-        *counts.entry(token.clone()).or_insert(0) += 1;
+fn document(concept: &Concept) -> Document {
+    let summary = &concept.summary;
+    let text = |value: &Option<ycoding_schema::LosslessString>| {
+        value.as_ref().map(text_value).unwrap_or_default()
+    };
+    Document {
+        id: summary.id.clone(),
+        kind: Kind::Concept,
+        scope: Scope::Knowledge,
+        source: Source {
+            path: format!("{}.md", summary.id),
+            revision: summary.digest.clone(),
+            content_hash: summary.digest.clone(),
+        },
+        fields: Fields {
+            doc_type: text_value(&summary.type_),
+            title: text(&summary.title),
+            description: text(&summary.description),
+            body: concept.body.clone(),
+            tags: summary.tags.iter().flatten().map(text_value).collect(),
+            ..Fields::default()
+        },
+        lifecycle: Lifecycle::default(),
     }
-    Ok(Field {
-        length: tokens.len(),
-        counts,
-    })
-}
-
-fn saturation(frequency: f64, length: f64, average: f64) -> f64 {
-    if frequency == 0.0 {
-        return 0.0;
-    }
-    (frequency * (K1 + 1.0)) / (frequency + K1 * (1.0 - B + (B * length) / average))
 }
 
 fn snippet(body: &str, terms: &BTreeSet<String>) -> Result<ycoding_schema::LosslessString, Error> {

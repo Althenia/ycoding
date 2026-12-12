@@ -170,15 +170,17 @@ async fn command(
             .message(&message_id)
             .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
             .is_some();
-    let files = match payload.files {
+    let (files, paths) = match payload.files {
         Some(files) if !admitted_before && !files.items.is_empty() => {
-            Some(crate::prompt_attachments::materialize(&invocation, &id, &files.items).await?)
+            let materialized =
+                crate::prompt_attachments::materialize(&invocation, &id, &files.items).await?;
+            (Some(materialized.files), materialized.paths)
         }
-        files => files.map(|_| Vec::new()),
+        files => (files.map(|_| Vec::new()), Vec::new()),
     };
     let admitted = services
         .runner
-        .command(
+        .command_with_paths(
             core.execution,
             &commands,
             mcp.as_deref(),
@@ -218,6 +220,7 @@ async fn command(
                 model: payload.model.as_ref().map(model_ref).transpose()?,
                 resume: payload.resume,
             },
+            paths,
         )
         .await
         .map_err(failure)?;
@@ -732,31 +735,9 @@ async fn move_session(
             .await
             .map_err(Failure::Unavailable)?;
     }
-    let destination_agent = if held.info.project.id != info.project.id {
-        let destination_location = core.locations.move_location(&info)?;
-        destination_location
-            .agents
-            .snapshot()
-            .default()
-            .map(|agent| agent.id.clone())
-    } else {
-        None
-    };
-    let artifacts = core
-        .artifacts
-        .as_ref()
-        .and_then(|artifacts| artifacts(&held.info));
     services
         .runner
-        .move_to(
-            core.execution.coordinator(),
-            &id,
-            &info,
-            artifacts
-                .as_ref()
-                .and_then(|artifacts| artifacts.store.accounting()),
-            destination_agent.as_ref(),
-        )
+        .move_to(core.execution.coordinator(), &id, &info)
         .await
         .map_err(failure)?;
     core.locations.cancel_session(&id).await?;

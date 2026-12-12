@@ -2,79 +2,71 @@ use crate::resources::{
     config::Entry,
     discovery::{self, Error},
 };
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 use ycoding_schema::{
-    JsonValue, LosslessString,
-    schema::AbsolutePath,
-    skill::{EmbeddedSource, Info, Source},
+    JsonObject, JsonValue, LosslessString,
+    skill::{EmbeddedSource, Source},
 };
+
+const DOCUMENTS: [&str; 5] = [
+    include_str!("../../../../../../packages/core/src/plugin/skill/ycoding/SKILL.md"),
+    include_str!("../../../../../../packages/core/src/plugin/skill/chatgpt-connectors/SKILL.md"),
+    include_str!("../../../../../../packages/core/src/plugin/skill/browser-use/SKILL.md"),
+    include_str!("../../../../../../packages/core/src/plugin/skill/computer-use/SKILL.md"),
+    include_str!("../../../../../../packages/core/src/plugin/skill/report/SKILL.md"),
+];
+
+pub fn metadata() -> Result<BTreeMap<LosslessString, JsonObject>, Error> {
+    DOCUMENTS
+        .into_iter()
+        .map(|source| {
+            let doc = discovery::markdown::parse(source)
+                .map_err(|_| Error::Rejected("Invalid bundled skill document"))?;
+            let id = match doc.data.get("name") {
+                Some(discovery::markdown::Value::String(id)) => id.clone(),
+                _ => return Err(Error::Rejected("Missing bundled skill ID")),
+            };
+            let metadata = doc
+                .data
+                .get("metadata")
+                .map(super::metadata_projection)
+                .unwrap_or_default();
+            Ok((id, metadata))
+        })
+        .collect()
+}
 
 pub fn sources(
     entries: &[Entry],
     directory: &Path,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<Source>, Error> {
-    Ok(vec![
-        embedded(
-            "ycoding",
-            "YCoding",
-            "Use this skill for questions about YCoding behavior, configuration, troubleshooting, plugins, hooks, Clients, Server, API, agents, commands, skills, tools, permissions, MCP, providers, models, themes, keymaps, the CLI, the TUI, and contributing to this repository.",
-            None,
-            include_str!("ycoding.md").into(),
-        )?,
-        embedded(
-            "chatgpt-connectors",
-            "ChatGPT connectors",
-            "Use when a YCoding Session needs ChatGPT account connector tools (tools.chatgpt.*): finding which connectors are available, calling them in Code Mode, handling their permissions and failures, or moving files through ChatGPT Library. Do not use for ChatGPT tasks that operate YCoding or for local YCoding operations.",
-            None,
-            include_str!("chatgpt-connectors.md").into(),
-        )?,
-        embedded(
-            "browser-use",
-            "Browser use",
-            "Use when a task needs the interaction tool to operate a Chrome tab: clicking, typing, or navigating a live page the user authorized, or working in a new YCoding-owned tab. Do not use for fetching or searching web content, or for coding tasks.",
-            None,
-            include_str!("browser-use.md").into(),
-        )?,
-        embedded(
-            "computer-use",
-            "Computer use",
-            "Use when a task needs the interaction tool to operate a macOS application window in the background: reading or clicking its controls on the user's Mac. Do not use for web pages in Chrome, shell work, or coding tasks.",
-            None,
-            include_str!("computer-use.md").into(),
-        )?,
-        embedded(
-            "report",
-            "Report",
-            "Use when the user wants to report a YCoding issue or bug. Collect standard diagnostics, add reproduction context, and publish the issue with the GitHub CLI.",
-            Some(true),
-            report(entries, directory, env),
-        )?,
-    ])
-}
-
-fn embedded(
-    id: &str,
-    name: &str,
-    description: &str,
-    slash: Option<bool>,
-    content: LosslessString,
-) -> Result<Source, Error> {
-    Ok(Source::Embedded(EmbeddedSource {
-        skill: Info {
-            id: id.into(),
-            name: name.into(),
-            description: Some(description.into()),
-            slash,
-            autoinvoke: None,
-            conflicts: None,
-            location: AbsolutePath::new(format!("/builtin/{id}.md"))?,
-            content,
-        },
-    }))
+    DOCUMENTS
+        .into_iter()
+        .map(|source| {
+            let doc = discovery::markdown::parse(source)
+                .map_err(|_| Error::Rejected("Invalid bundled skill document"))?;
+            let data = doc
+                .data
+                .json()
+                .map_err(|_| Error::Rejected("Invalid bundled skill metadata"))?;
+            let id = match doc.data.get("name") {
+                Some(discovery::markdown::Value::String(id)) => id.as_str(),
+                _ => None,
+            }
+            .ok_or(Error::Rejected("Missing bundled skill ID"))?;
+            let path = format!("/builtin/{id}/SKILL.md");
+            let mut skill = super::from_frontmatter(Path::new(&path), &data, &doc.content)?;
+            if id == "report" {
+                skill.content = report(skill.content, entries, directory, &env);
+            }
+            Ok(Source::Embedded(EmbeddedSource { skill }))
+        })
+        .collect()
 }
 
 fn report(
+    content: LosslessString,
     entries: &[Entry],
     directory: &Path,
     env: impl Fn(&str) -> Option<String>,
@@ -108,7 +100,7 @@ fn report(
     };
     discovery::join(
         &[
-            include_str!("report.md").into(),
+            content,
             "".into(),
             "## Runtime Diagnostics Snapshot".into(),
             "".into(),

@@ -3,6 +3,9 @@
 // navigation. Reconnect invalidates cached reads; active UI owners decide what to sync again.
 
 import { ToolInvocation } from "@ycoding-ai/schema/tool-invocation"
+import { emptyRecall, foldRecallEvent, foldRecallEvents, type RecallState } from "@ycoding-ai/client/cue-recall"
+import { emptyLifecycle, foldLifecycleEvent, foldLifecycleEvents, lifecycleEventType, type LifecycleState } from "@ycoding-ai/client/lifecycle"
+import { V5ClientError } from "@ycoding-ai/client/v5"
 import { GuardrailEscalation } from "../guardrail-escalation"
 import type {
   AgentInfo,
@@ -45,10 +48,12 @@ import type { Plugin } from "@ycoding-ai/plugin/tui"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { createSimpleContext } from "./helper"
 import { useClient } from "./client"
+import { useLog } from "./log"
 import { batch, createEffect, createSignal, onCleanup, untrack } from "solid-js"
 import { createPromptSubmissions } from "../prompt/submission"
 import { errorMessage } from "../util/error"
 import { isCompactionCheckpoint, sessionShellFamily } from "../util/session"
+import { listScopedRecentSessions, resolveRecentSessionScope, type ScopeLocation } from "../util/session-scope"
 
 export type DataSessionHistory = {
   status: "loading" | "paging" | "ready" | "error"
@@ -206,6 +211,8 @@ type Store = {
     history: Record<string, DataSessionHistory>
     compaction: Record<string, Record<string, DataSessionCompactionLifecycle>>
     compactionHistory: Record<string, SessionCompactionListOutput>
+    recall: Record<string, RecallState>
+    lifecycle: Record<string, LifecycleState>
     pending: Record<string, SessionPendingInfo[]>
     subagent: Record<string, SubagentPage>
     todo: Record<string, SessionTodoInfo[]>
@@ -732,6 +739,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         history: {},
         compaction: {},
         compactionHistory: {},
+        recall: {},
+        lifecycle: {},
         pending: {},
         subagent: {},
         todo: {},
@@ -749,6 +758,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     })
 
     const client = useClient()
+    const submissionLog = useLog({ component: "prompt" })
     const submissions = createPromptSubmissions({
       api: () => client.api,
       upload: (sessionID, piece, signal) => client.api.transport.call(
@@ -758,6 +768,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         { signal },
       ),
       promptAdmitted: (durationMs) => props.recordTelemetry?.("prompt.admit", durationMs),
+      warn: submissionLog.warn,
       created: (session) => {
         setStore("session", "info", session.id, session)
         registerSession(session.id)
@@ -921,6 +932,10 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
         props.recordTelemetry?.("transcript.load", performance.now() - started)
       } catch (error) {
+        if (error instanceof V5ClientError && error.status === "unknown" && client.api.transport.state === "closed") {
+          sync.pause()
+          throw error
+        }
         if (current() && messageSyncLoad.get(sessionID) === token) setStore("session", "history", sessionID, { status: "error", error: errorMessage(error), failedRead: "latest" })
         throw error
       } finally {
@@ -1287,6 +1302,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       sync.forget(`session.subagent:${sessionID}`)
       sync.forget(`session.message:${sessionID}`)
       sync.forget(`session.compaction:${sessionID}`)
+      sync.forget(`session.recall:${sessionID}`)
+      sync.forget(`session.lifecycle:${sessionID}`)
       sync.forget(`session.diagnostics:${sessionID}`)
       sync.forget(`session.usage:${sessionID}`)
       sync.forget(`session.taskCosts:${sessionID}`)
@@ -1305,6 +1322,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           delete draft.history[sessionID]
           delete draft.compaction[sessionID]
           delete draft.compactionHistory[sessionID]
+          delete draft.recall[sessionID]
+          delete draft.lifecycle[sessionID]
           delete draft.diagnostics[sessionID]
           delete draft.prediction[sessionID]
           delete draft.predictionDismissed[sessionID]
@@ -1797,11 +1816,22 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
               name: event.data.name,
               text: event.data.text,
               conflicts: event.data.conflicts ?? { skills: [], instructions: [] },
-              artifact: event.data.artifact,
               metadata: event.metadata,
               time: { created: event.created },
             })
           })
+          break
+        case "session.cue.detected":
+        case "session.recall.recorded":
+          result.session.recall.apply(event.data.sessionID, event)
+          break
+        case "session.lifecycle.recorded":
+        case "session.harness.evaluated":
+        case "session.harness.probed":
+        case "session.harness.adopted":
+        case "session.harness.rolled-back":
+        case "session.harness.reflected":
+          result.session.lifecycle.apply(event.data.sessionID, event)
           break
         case "session.skill.deactivated":
           message.update(event.data.sessionID, (draft, index) => {
@@ -2096,6 +2126,10 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           message.update(event.data.sessionID, (draft, index) => {
             const currentAssistant = message.assistant(draft, index, event.data.assistantMessageID)
             if (!currentAssistant) return
+            currentAssistant.content = currentAssistant.content.filter((part) =>
+              part.type === "tool" && part.time.ran !== undefined &&
+              (part.state.status === "completed" || part.state.status === "error"),
+            )
             currentAssistant.retry = {
               attempt: event.data.attempt,
               at: event.data.at,
@@ -2563,11 +2597,12 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             pruneMetadata()
           }
         },
-        syncRoots(projectID?: string) {
+        syncRoots(location?: ScopeLocation) {
           return sync.run(
             "session.roots",
             async (current, signal) => {
-              const targetProjectID = projectID ?? store.location[locationKey(defaultLocation())]?.info?.project.id
+              const target = location ?? store.location[locationKey(defaultLocation())]?.info
+              const scope = target ? resolveRecentSessionScope(target) : undefined
               const pinned: SessionInfo[] = []
               const listPinned = async () => {
                 let cursor: string | undefined
@@ -2590,15 +2625,17 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
               }
               const [, recent] = await Promise.all([
                 listPinned(),
-                targetProjectID === undefined
+                scope === undefined
                   ? undefined
-                  : client.api.session.list(
-                      { project: targetProjectID, pinned: false, parentID: null, background: "exclude", limit: 50, order: "desc" },
-                      { signal },
-                    ),
+                  : listScopedRecentSessions({
+                      list: client.api.session.list,
+                      scope,
+                      limit: 50,
+                      signal,
+                    }),
               ])
               if (!current()) return
-              const found = [...pinned, ...(recent?.data ?? [])]
+              const found = [...pinned, ...(recent ?? [])]
               const pinnedIDs = new Set(pinned.map((session) => session.id))
               const stale = Object.values(store.session.info).filter(
                 (session) => !session.parentID && session.time.pinned !== undefined && !pinnedIDs.has(session.id),
@@ -2780,6 +2817,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
                 delete draft.history[sessionID]
                 delete draft.compaction[sessionID]
                 delete draft.compactionHistory[sessionID]
+                delete draft.recall[sessionID]
+                delete draft.lifecycle[sessionID]
               }),
             )
             pruneMetadata()
@@ -2801,6 +2840,42 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             return store.session.compactionHistory[sessionID]
           },
           sync: syncCompactionHistory,
+        },
+        recall: {
+          list(sessionID: string) {
+            return store.session.recall[sessionID]?.entries ?? []
+          },
+          apply(sessionID: string, event: unknown) {
+            setStore("session", "recall", sessionID, (current = emptyRecall) => foldRecallEvent(current, event))
+          },
+          sync(sessionID: string) {
+            return sync.run(`session.recall:${sessionID}`, async (current, signal) => {
+              const events: unknown[] = []
+              for await (const event of client.api.session.log({ sessionID, follow: false }, { signal })) {
+                if (event.type === "session.cue.detected" || event.type === "session.recall.recorded") events.push(event)
+              }
+              if (!current()) return
+              setStore("session", "recall", sessionID, (existing = emptyRecall) => foldRecallEvents(events, existing))
+            })
+          },
+        },
+        lifecycle: {
+          list(sessionID: string) {
+            return store.session.lifecycle[sessionID]?.entries ?? []
+          },
+          apply(sessionID: string, event: unknown) {
+            setStore("session", "lifecycle", sessionID, (current = emptyLifecycle) => foldLifecycleEvent(current, event))
+          },
+          sync(sessionID: string) {
+            return sync.run(`session.lifecycle:${sessionID}`, async (current, signal) => {
+              const events: unknown[] = []
+              for await (const event of client.api.session.log({ sessionID, follow: false }, { signal })) {
+                if (lifecycleEventType(event.type)) events.push(event)
+              }
+              if (!current()) return
+              setStore("session", "lifecycle", sessionID, (existing = emptyLifecycle) => foldLifecycleEvents(events, existing))
+            })
+          },
         },
         permission: {
           list(sessionID: string) {
@@ -3350,7 +3425,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
 
     onCleanup(
       client.event.listen(({ details }) => {
-        if (["session.input.admitted", "session.execution.started", "session.step.started", "session.moved", "session.deleted", "session.archived", "session.agent.selected", "session.model.selected"].includes(details.type) && "sessionID" in details.data)
+        if (["session.input.admitted", "session.execution.started", "session.step.started", "session.moved", "session.deleted", "session.archived", "session.agent.selected", "session.model.selected"].includes(details.type) && "sessionID" in details.data && typeof details.data.sessionID === "string")
           result.session.prediction.dismiss(details.data.sessionID)
         if (details.type === "session.text.delta" || details.type === "session.reasoning.delta" || details.type === "session.tool.input.delta")
           props.recordTelemetry?.("stream.delay", Date.now() - details.created, Date.now())
@@ -3409,13 +3484,13 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
                 ...store.location[key],
                 info: location,
               })
-              return location.project.id
+              return location
             })
             .catch((error) => {
               console.error("Failed to resolve location", error)
               return undefined
             })
-            .then((projectID) => result.session.syncRoots(projectID))
+            .then((location) => result.session.syncRoots(location))
             .catch((error) => console.error("Failed to preload sessions", error))
           return
         }

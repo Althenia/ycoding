@@ -41,6 +41,9 @@ mod checkpoint;
 #[path = "session_support/coordination_model.rs"]
 mod coordination_model;
 
+#[path = "orchestration_restart_recovery.rs"]
+mod restart_fixture;
+
 #[tokio::test]
 async fn pruning_changes_neither_next_provider_request_nor_live_state() {
     let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
@@ -159,6 +162,17 @@ async fn server_headers(
     mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
     tokio::task::JoinHandle<()>,
 ) {
+    server_headers_gated(replies, None).await
+}
+
+async fn server_headers_gated(
+    replies: Vec<(u16, &'static str, &'static str)>,
+    mut gate: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> (
+    String,
+    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (send, receive) = mpsc::unbounded_channel();
@@ -233,9 +247,12 @@ async fn server_headers(
                 } else {
                     "application/json"
                 },
-                reply.len()
+                reply.len() + usize::from(extra.contains("x-fixture-truncate: true"))
             );
             stream.write_all(response.as_bytes()).await.unwrap();
+            if let Some(gate) = gate.take() {
+                gate.await.unwrap();
+            }
         }
     });
     (address, receive, task)
@@ -699,6 +716,1380 @@ impl Resolver for FixtureSkills {
     }
 }
 
+struct AutomaticSkills(Vec<skill::Info>);
+
+struct RecoverySkills(Vec<skill::Info>, bool);
+impl Resolver for RecoverySkills {
+    fn list(&self) -> SkillsFuture<'_> {
+        Box::pin(async move { Ok(self.0.clone()) })
+    }
+    fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+        Box::pin(async move { Ok(info.content.clone()) })
+    }
+    fn activation_metadata<'a>(
+        &'a self,
+        info: &'a skill::Info,
+    ) -> ycoding_core::session::skill::ActivationFuture<'a> {
+        Box::pin(async move {
+            let text = if info.id.as_str() == Some("recovery-only") {
+                r#"{"activation":"auto","events":"session.recovered"}"#
+            } else if info.id.as_str() == Some("compaction-only") {
+                r#"{"activation":"auto","events":"session.compacted"}"#
+            } else if info.id.as_str() == Some("command-only")
+                || info.id.as_str().is_some_and(|id| id.starts_with("manual-"))
+            {
+                r#"{"activation":"auto","commands":"cargo check"}"#
+            } else if self.1 {
+                r#"{"activation":"auto","events":"skill.updated"}"#
+            } else {
+                r#"{"activation":"auto","events":"session.input.promoted"}"#
+            };
+            Some(ycoding_schema::JsonObject::decode(&parse_json(text).unwrap()).unwrap())
+        })
+    }
+}
+
+fn recovery_services(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    root: &std::path::Path,
+    skills: Vec<skill::Info>,
+    deny: bool,
+    tools: Arc<Registry>,
+) -> Services {
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let mut agent = agent::empty("build".into());
+    if deny {
+        agent.permissions.extend(
+            ycoding_schema::permission::Ruleset::decode(
+                &parse_json(r#"[{"action":"skill","resource":"denied","effect":"deny"},{"action":"skill","resource":"manual-denied","effect":"deny"}]"#).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    let mut services = fixture_services(
+        store,
+        catalog,
+        vec![agent],
+        tools,
+        Arc::new(WallClock),
+        Vec::new(),
+    );
+    services.location = ycoding_schema::location::Ref::decode(
+        &parse_json(&format!(r#"{{"directory":"{}"}}"#, root.display())).unwrap(),
+    )
+    .unwrap();
+    services.skill_resolver = Some(Arc::new(RecoverySkills(skills, deny)));
+    services
+}
+
+fn recovery_recall(
+    store: &ycoding_store::Store,
+    memory: Arc<ycoding_core::resources::memory::Service>,
+    rules: Arc<std::sync::Mutex<ycoding_schema::permission::Ruleset>>,
+) -> ycoding_core::session::recall::Context {
+    let authority = ycoding_core::tools::policy::Authority {
+        store: store.client(),
+        agents: Arc::new(move |_| Some(("build".into(), rules.lock().unwrap().clone()))),
+    };
+    ycoding_core::session::recall::Context {
+        memory,
+        permissions: ycoding_core::tools::policy::permissions::Permissions::new(
+            authority,
+            ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
+            Arc::new(|_| Ok(())),
+        ),
+    }
+}
+
+async fn recovery_boundary(restart: bool) {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-skill-recovery-{}-{}-{restart}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let git = root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let memory = Arc::new(
+        ycoding_core::resources::memory::Service::new(ycoding_core::resources::memory::Options {
+            home: root.clone(),
+            data: root.join("data"),
+            directory: root.clone(),
+            repository: Some(ycoding_core::resources::memory::Repository {
+                directory: root.clone(),
+                common_directory: git,
+                worktrees: vec![root.clone()],
+            }),
+            limits: Default::default(),
+        })
+        .unwrap(),
+    );
+    memory
+        .write(
+            ycoding_core::resources::memory::Scope::Repository,
+            "checks/cobalt",
+            "---\ntype: Decision\n---\nThe cobalt canary gate is ready.\n",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let rules = Arc::new(std::sync::Mutex::new(ycoding_schema::permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap()));
+    let fixture = ToolFixture::new();
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "memory".to_owned(),
+                Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                    service: memory.clone(),
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let db = root.join("store.redb");
+    let seed = support::store();
+    let catalog = seed.catalog();
+    let project = seed
+        .snapshot()
+        .unwrap()
+        .get::<ycoding_store::project::ProjectTable>(&checkpoint::key("prj_one"))
+        .unwrap()
+        .unwrap();
+    let mut store = ycoding_store::Store::initialize(
+        &db,
+        ycoding_store::Options::core(),
+        catalog,
+        ycoding_store::Metadata::new([7; 16], 1),
+    )
+    .unwrap();
+    let mut record = support::record("ses_recovery");
+    record.directory = root.to_str().unwrap().into();
+    store
+        .submit(move |tx| {
+            ycoding_store::project::ProjectTable::insert(tx, &project)?;
+            ycoding_store::session::SessionTable::insert(tx, &record)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    drop(seed);
+    checkpoint::session(&store.client(), "ses_recovery");
+    let service = Service::new(store.client());
+    let skills = [("kept", "AUTO-KEPT-GUIDANCE"), ("removed", "REMOVED-GUIDANCE"), ("denied", "AUTO-DENIED-GUIDANCE"), ("command-only", "COMMAND-ONLY-GUIDANCE"), ("compaction-only", "COMPACTION-ONLY-GUIDANCE"), ("manual-kept", "MANUAL-KEPT-GUIDANCE"), ("manual-denied", "MANUAL-DENIED-GUIDANCE"), ("manual-unverified", "MANUAL-UNVERIFIED-GUIDANCE"), ("manual-shadow", "MANUAL-SHADOW-GUIDANCE")].into_iter().map(|(id, text)| {
+        let dir = root.join(id);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("SKILL.md");
+        std::fs::write(&path, text).unwrap();
+        skill::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","name":"{id}","location":"{}","content":"{text}","autoinvoke":true}}"#, path.display())).unwrap()).unwrap()
+    }).collect::<Vec<_>>();
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
+    checkpoint::admit(
+        &service,
+        "ses_recovery",
+        "msg_recovery_before",
+        "initial input cargo check",
+        1,
+    )
+    .await;
+    let coordinator = Coordinator::new(Arc::new(
+        Local::new(recovery_services(
+            &store,
+            &endpoint,
+            &root,
+            skills.clone(),
+            false,
+            tools.clone(),
+        ))
+        .with_recall(recovery_recall(&store, memory.clone(), rules.clone())),
+    ));
+    coordinator
+        .run(&checkpoint::id("ses_recovery"))
+        .await
+        .unwrap();
+    let first = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    for text in [
+        "AUTO-KEPT-GUIDANCE",
+        "REMOVED-GUIDANCE",
+        "AUTO-DENIED-GUIDANCE",
+    ] {
+        assert!(first.contains(text), "{first}");
+    }
+    assert!(!first.contains("COMMAND-ONLY-GUIDANCE"));
+    assert!(!first.contains("COMPACTION-ONLY-GUIDANCE"));
+    service.admit(ycoding_core::session::pending::Request {
+        id: session_message::Id::new("msg_recovery_manual").unwrap(),
+        session_id: checkpoint::id("ses_recovery"),
+        input: session_pending::Message::decode(&parse_json(r#"{"type":"user","data":{"text":"select procedures","metadata":{"skills":[{"id":"manual-kept"},{"id":"manual-denied"},{"id":"manual-unverified"},{"id":"manual-shadow"}]}},"delivery":"steer"}"#).unwrap()).unwrap(),
+        event_id: ycoding_schema::event::Id::new("evt_recovery_manual").unwrap(), created: 2,
+    }).await.unwrap();
+    coordinator
+        .run(&checkpoint::id("ses_recovery"))
+        .await
+        .unwrap();
+    let explicit = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(explicit.contains("MANUAL-KEPT-GUIDANCE"));
+    assert!(explicit.contains("MANUAL-DENIED-GUIDANCE"));
+    assert!(explicit.contains("MANUAL-UNVERIFIED-GUIDANCE"));
+    assert!(explicit.contains("MANUAL-SHADOW-GUIDANCE"));
+    let unverified = service
+        .context(&checkpoint::id("ses_recovery"))
+        .unwrap()
+        .into_iter()
+        .find_map(|message| match message {
+            session_message::Info::Skill(item)
+                if item.skill.as_str() == Some("manual-unverified") =>
+            {
+                Some(item.id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let key: ycoding_schema::LosslessString = format!(
+        "skill-automatic:{}:{}",
+        ycoding_schema::stringify_json(&checkpoint::id("ses_recovery").encode()),
+        ycoding_schema::stringify_json(&unverified.encode())
+    )
+    .into();
+    store
+        .submit(move |tx| ycoding_store::resources::remove_kv(tx, &key))
+        .unwrap()
+        .wait()
+        .unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    if restart {
+        drop(service);
+        store.shutdown().unwrap();
+        store = ycoding_store::Store::open(&db, ycoding_store::Options::core(), catalog).unwrap();
+    } else {
+        let boundary = service
+            .context(&checkpoint::id("ses_recovery"))
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find_map(|item| match item {
+                session_message::Info::Assistant(item) if item.time.completed.is_some() => {
+                    Some(item.id.as_lossless().to_utf8().unwrap())
+                }
+                _ => None,
+            })
+            .unwrap();
+        checkpoint::compaction(
+            &store.client(),
+            &service,
+            "ses_recovery",
+            &boundary,
+            checkpoint::Compaction::Ended,
+            2,
+        )
+        .await;
+    }
+    let service = Service::new(store.client());
+    checkpoint::admit(
+        &service,
+        "ses_recovery",
+        "msg_recovery_after",
+        "cobalt canary",
+        3,
+    )
+    .await;
+    let shadow = root.join("different-source");
+    std::fs::create_dir(&shadow).unwrap();
+    let shadow = shadow.join("SKILL.md");
+    std::fs::write(&shadow, "MANUAL-SHADOW-GUIDANCE").unwrap();
+    let filtered = skills
+        .into_iter()
+        .filter(|info| info.id.as_str() != Some("removed"))
+        .map(|mut info| {
+            if info.id.as_str() == Some("manual-shadow") {
+                info.location = DomainDecode::decode(&ycoding_schema::JsonValue::String(
+                    shadow.to_str().unwrap().into(),
+                ))
+                .unwrap();
+            }
+            info
+        })
+        .collect();
+    let coordinator = Coordinator::new(Arc::new(
+        Local::new(recovery_services(
+            &store,
+            &endpoint,
+            &root,
+            filtered,
+            true,
+            tools.clone(),
+        ))
+        .with_recall(recovery_recall(&store, memory.clone(), rules.clone())),
+    ));
+    coordinator
+        .run(&checkpoint::id("ses_recovery"))
+        .await
+        .unwrap();
+    let next = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(next.contains("\"name\":\"memory\""), "memory tool missing");
+    assert_eq!(next.matches("AUTO-KEPT-GUIDANCE").count(), 1);
+    assert_eq!(next.matches("MANUAL-KEPT-GUIDANCE").count(), 1);
+    assert_eq!(next.matches("The cobalt canary gate is ready.").count(), 1);
+    assert_eq!(
+        next.matches("COMPACTION-ONLY-GUIDANCE").count(),
+        usize::from(!restart)
+    );
+    for text in [
+        "REMOVED-GUIDANCE",
+        "AUTO-DENIED-GUIDANCE",
+        "COMMAND-ONLY-GUIDANCE",
+        "MANUAL-DENIED-GUIDANCE",
+        "MANUAL-UNVERIFIED-GUIDANCE",
+        "MANUAL-SHADOW-GUIDANCE",
+    ] {
+        assert!(!next.contains(text), "unexpected {text}");
+    }
+    if restart {
+        let read = memory
+            .read(
+                ycoding_core::resources::memory::Scope::Repository,
+                "checks/cobalt",
+            )
+            .unwrap();
+        memory
+            .delete(
+                ycoding_core::resources::memory::Scope::Repository,
+                "checks/cobalt",
+                &read.digest,
+            )
+            .await
+            .unwrap();
+    } else {
+        rules
+            .lock()
+            .unwrap()
+            .push(ycoding_schema::permission::Rule {
+                action: "memory_read".into(),
+                resource: "*".into(),
+                effect: ycoding_schema::permission::Effect("deny".into()),
+            });
+    }
+    checkpoint::admit(
+        &service,
+        "ses_recovery",
+        "msg_recovery_recall_blocked",
+        "cobalt canary",
+        4,
+    )
+    .await;
+    coordinator
+        .run(&checkpoint::id("ses_recovery"))
+        .await
+        .unwrap();
+    let blocked = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(!blocked.contains("The cobalt canary gate is ready."));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    drop(service);
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn reopened_session_revalidates_automatic_skills_in_first_provider_request() {
+    recovery_boundary(true).await;
+}
+
+#[tokio::test]
+async fn compacted_session_revalidates_automatic_skills_in_first_provider_request() {
+    recovery_boundary(false).await;
+}
+
+#[tokio::test]
+async fn resumed_task_cue_activates_before_first_provider_request_without_new_input() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-resumed-cue-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("SKILL.md");
+    std::fs::write(&file, "RECOVERED-CUE-GUIDANCE").unwrap();
+    let (store, child) = restart_fixture::resumed_store(support::store()).await;
+    let key = checkpoint::key(child.as_lossless().as_str().unwrap());
+    let directory: ycoding_schema::LosslessString = root.to_str().unwrap().into();
+    store
+        .submit(move |tx| {
+            let mut record = tx
+                .get::<ycoding_store::session::SessionTable>(&key)?
+                .unwrap();
+            record.directory = directory;
+            record.agent = Some("build".into());
+            record.model = Some(ycoding_store::session::Document::new(
+                parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap(),
+            )?);
+            ycoding_store::session::SessionTable::put(tx, &record)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let skill = skill::Info::decode(&parse_json(&format!(r#"{{"id":"recovery-only","name":"Recovery","location":"{}","content":"RECOVERED-CUE-GUIDANCE","autoinvoke":true}}"#, file.display())).unwrap()).unwrap();
+    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let service = Service::new(store.client());
+    assert!(service.pending_list(&child).unwrap().is_empty());
+    let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
+        &store,
+        &endpoint,
+        &root,
+        vec![skill],
+        true,
+        registry(),
+    ))));
+    coordinator.run(&child).await.unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert_eq!(request.matches("RECOVERED-CUE-GUIDANCE").count(), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn compaction_cue_activates_before_a_resumed_request_without_new_input() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-skill-cue-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("SKILL.md");
+    std::fs::write(&file, "COMPACTION-RESUME-GUIDANCE").unwrap();
+    let store = support::store();
+    let mut record = support::record("ses_compaction_cue");
+    record.directory = root.to_str().unwrap().into();
+    store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+        .unwrap()
+        .wait()
+        .unwrap();
+    checkpoint::session(&store.client(), "ses_compaction_cue");
+    let service = Service::new(store.client());
+    let skill = skill::Info::decode(&parse_json(&format!(r#"{{"id":"compaction-only","name":"Compaction","location":"{}","content":"COMPACTION-RESUME-GUIDANCE","autoinvoke":true}}"#, file.display())).unwrap()).unwrap();
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
+        &store,
+        &endpoint,
+        &root,
+        vec![skill],
+        true,
+        registry(),
+    ))));
+    checkpoint::admit(
+        &service,
+        "ses_compaction_cue",
+        "msg_compaction_cue",
+        "ordinary input",
+        1,
+    )
+    .await;
+    let id = checkpoint::id("ses_compaction_cue");
+    coordinator.run(&id).await.unwrap();
+    assert!(
+        !ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+            .contains("COMPACTION-RESUME-GUIDANCE")
+    );
+    let boundary = service
+        .context(&id)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find_map(|item| match item {
+            session_message::Info::Assistant(item) if item.time.completed.is_some() => {
+                Some(item.id.as_lossless().to_utf8().unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    checkpoint::compaction(
+        &store.client(),
+        &service,
+        "ses_compaction_cue",
+        &boundary,
+        checkpoint::Compaction::Ended,
+        2,
+    )
+    .await;
+    assert!(service.pending_list(&id).unwrap().is_empty());
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(
+        ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+            .matches("COMPACTION-RESUME-GUIDANCE")
+            .count(),
+        1
+    );
+    let events = cue_recall_events(&service, "ses_compaction_cue");
+    assert!(
+        events
+            .iter()
+            .any(|(kind, data)| kind == "session.cue.detected"
+                && data.contains(r#""kind":"compaction""#)),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(kind, data)| kind == "session.recall.recorded"
+                && data.contains(r#""stage":"restored""#)),
+        "{events:?}"
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn promoted_cue_survives_interruption_until_explicit_activation_is_durable() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-cue-interruption-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let store = support::store();
+    let mut record = support::record("ses_cue_interruption");
+    record.directory = root.to_str().unwrap().into();
+    store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+        .unwrap()
+        .wait()
+        .unwrap();
+    checkpoint::session(&store.client(), "ses_cue_interruption");
+    let service = Service::new(store.client());
+    let skills = [("manual-kept", "EXPLICIT-RECOVERED-GUIDANCE"), ("compaction-only", "UNREQUESTED-COMPACTION-GUIDANCE")].into_iter().map(|(id, content)| {
+        let file = root.join(format!("{id}.md"));
+        std::fs::write(&file, content).unwrap();
+        skill::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","name":"{id}","location":"{}","content":"{content}","autoinvoke":true}}"#, file.display())).unwrap()).unwrap()
+    }).collect::<Vec<_>>();
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
+        &store,
+        &endpoint,
+        &root,
+        skills.clone(),
+        true,
+        registry(),
+    ))));
+    let id = checkpoint::id("ses_cue_interruption");
+    checkpoint::admit(
+        &service,
+        "ses_cue_interruption",
+        "msg_cue_initial",
+        "ordinary input",
+        1,
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    let _ = requests.recv().await.unwrap();
+    let boundary = service
+        .context(&id)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find_map(|item| match item {
+            session_message::Info::Assistant(item) if item.time.completed.is_some() => {
+                Some(item.id.as_lossless().to_utf8().unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    checkpoint::compaction(
+        &store.client(),
+        &service,
+        "ses_cue_interruption",
+        &boundary,
+        checkpoint::Compaction::Ended,
+        2,
+    )
+    .await;
+    service.admit(ycoding_core::session::pending::Request {
+        id: session_message::Id::new("msg_cue_explicit").unwrap(), session_id: id.clone(),
+        input: session_pending::Message::decode(&parse_json(r#"{"type":"user","data":{"text":"select procedure","metadata":{"skills":[{"id":"manual-kept"}]}},"delivery":"steer"}"#).unwrap()).unwrap(),
+        event_id: ycoding_schema::event::Id::new("evt_cue_explicit").unwrap(), created: 3,
+    }).await.unwrap();
+    service
+        .promote_input(&id, &"msg_cue_explicit".into(), 3)
+        .await
+        .unwrap();
+    let key: ycoding_schema::LosslessString = format!(
+        "skill-automatic:{}:cue:session.compacted",
+        ycoding_schema::stringify_json(&id.encode())
+    )
+    .into();
+    let identity = ycoding_store::resources::get_kv(&store.snapshot().unwrap(), &key)
+        .unwrap()
+        .unwrap()
+        .value()
+        .clone();
+    let saved_key = key.clone();
+    store
+        .submit(move |tx| {
+            ycoding_store::resources::set_kv(
+                tx,
+                &saved_key,
+                &ycoding_store::session::Document::new(
+                    ycoding_schema::ObjectEncoder::new()
+                        .field("identity", &identity)
+                        .field("inputID", "msg_cue_explicit")
+                        .field(
+                            "explicit",
+                            &vec![ycoding_schema::LosslessString::from("manual-kept")],
+                        )
+                        .finish(),
+                )?,
+                3,
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(service.pending_list(&id).unwrap().is_empty());
+    coordinator.shutdown().await.unwrap();
+    let unavailable = Coordinator::new(Arc::new(Local::new(recovery_services(
+        &store,
+        &endpoint,
+        &root,
+        Vec::new(),
+        true,
+        registry(),
+    ))));
+    assert!(unavailable.run(&id).await.is_err());
+    assert!(
+        ycoding_store::resources::get_kv(&store.snapshot().unwrap(), &key)
+            .unwrap()
+            .is_some()
+    );
+    unavailable.shutdown().await.unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
+        &store,
+        &endpoint,
+        &root,
+        skills,
+        true,
+        registry(),
+    ))));
+    coordinator.run(&id).await.unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert_eq!(request.matches("EXPLICIT-RECOVERED-GUIDANCE").count(), 1);
+    assert!(!request.contains("UNREQUESTED-COMPACTION-GUIDANCE"));
+    assert!(
+        ycoding_store::resources::get_kv(&store.snapshot().unwrap(), &key)
+            .unwrap()
+            .is_none()
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+struct PathSkills(skill::Info);
+
+struct KeywordSkills(Vec<skill::Info>);
+struct TagSkills(Vec<skill::Info>, std::sync::RwLock<&'static str>);
+impl Resolver for TagSkills {
+    fn list(&self) -> SkillsFuture<'_> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+    fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+        Box::pin(async { Ok(info.content.clone()) })
+    }
+    fn activation_metadata<'a>(
+        &'a self,
+        _: &'a skill::Info,
+    ) -> ycoding_core::session::skill::ActivationFuture<'a> {
+        Box::pin(async move {
+            let tags = *self.1.read().unwrap();
+            Some(
+                ycoding_schema::JsonObject::decode(
+                    &parse_json(&format!(r#"{{"activation":"auto","tags":"{tags}"}}"#)).unwrap(),
+                )
+                .unwrap(),
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn tagged_recall_selects_only_allowed_automatic_skills_and_records_the_match() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-tag-skill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let store = support::store();
+    for id in ["ses_tag_match", "ses_tag_old", "ses_tag_new"] {
+        let mut record = support::record(id);
+        record.directory = root.to_str().unwrap().into();
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    let skills = [("allowed", "ALLOWED-TAG-SKILL", true), ("denied", "DENIED-TAG-SKILL", true), ("manual", "MANUAL-TAG-SKILL", false)].into_iter().map(|(id, content, automatic)| {
+        let file = root.join(format!("{id}.md"));
+        std::fs::write(&file, content).unwrap();
+        skill::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","name":"guide","location":"{}","content":"{content}","autoinvoke":{automatic}}}"#, file.display())).unwrap()).unwrap()
+    }).collect();
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let mut services = recovery_services(&store, &endpoint, &root, Vec::new(), true, registry());
+    let resolver = Arc::new(TagSkills(skills, std::sync::RwLock::new("zirconium")));
+    services.skill_resolver = Some(resolver.clone());
+    let service = Service::new(store.client());
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    for (id, text, expected) in [
+        ("ses_tag_match", "zirconium", true),
+        ("ses_tag_old", "zirconium", false),
+        ("ses_tag_new", "heliotrope", true),
+    ] {
+        if id == "ses_tag_old" {
+            *resolver.1.write().unwrap() = "heliotrope";
+        }
+        checkpoint::admit(&service, id, &format!("msg_{id}"), text, 1).await;
+        coordinator
+            .run(&session::Id::new(id).unwrap())
+            .await
+            .unwrap();
+        let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+        assert_eq!(request.contains("ALLOWED-TAG-SKILL"), expected, "{id}");
+        assert!(!request.contains("DENIED-TAG-SKILL"));
+        assert!(!request.contains("MANUAL-TAG-SKILL"));
+        let events = cue_recall_events(&service, id);
+        let recorded = events.iter().any(|(kind, data)| {
+            kind == "session.recall.recorded"
+                && data.contains(r#""id":"allowed""#)
+                && data.contains(r#""method":"exact""#)
+                && data.contains(r#""reason":"exact-tag""#)
+                && data.contains(r#""stage":"injected""#)
+        });
+        assert_eq!(recorded, expected, "{id}: {events:?}");
+    }
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+impl Resolver for KeywordSkills {
+    fn list(&self) -> SkillsFuture<'_> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+    fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+        Box::pin(async { Ok(info.content.clone()) })
+    }
+    fn activation_metadata<'a>(
+        &'a self,
+        info: &'a skill::Info,
+    ) -> ycoding_core::session::skill::ActivationFuture<'a> {
+        Box::pin(async move {
+            Some(
+                ycoding_schema::JsonObject::decode(
+                    &parse_json(if info.id.as_str() == Some("manual") {
+                        r#"{"activation":"manual","keywords":"cargo build"}"#
+                    } else if info.id.as_str() == Some("weak") {
+                        r#"{"activation":"auto","keywords":"cargo"}"#
+                    } else {
+                        r#"{"activation":"auto","keywords":"cargo build"}"#
+                    })
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+        })
+    }
+}
+
+fn cue_recall_events(service: &Service, id: &str) -> Vec<(String, String)> {
+    service
+        .log(&session::Id::new(id).unwrap(), None, 200)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter_map(|entry| {
+            let kind = entry.event.0.event_type.as_str()?.to_owned();
+            (kind == "session.cue.detected" || kind == "session.recall.recorded").then(|| {
+                (
+                    kind,
+                    ycoding_schema::stringify_json(&ycoding_schema::JsonValue::Object(
+                        entry.event.0.data.0,
+                    )),
+                )
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn concurrent_sessions_record_their_own_selection_once() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-concurrent-skill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let store = support::store();
+    let ids = ["ses_concurrent_a", "ses_concurrent_b"];
+    for id in ids {
+        let mut record = support::record(id);
+        record.directory = root.to_str().unwrap().into();
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    let file = root.join("build.md");
+    std::fs::write(&file, "CONCURRENT-KEYWORD-SKILL").unwrap();
+    let skills = vec![skill::Info::decode(&parse_json(&format!(r#"{{"id":"build","name":"build","location":"{}","content":"CONCURRENT-KEYWORD-SKILL","autoinvoke":true}}"#, file.display())).unwrap()).unwrap()];
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let mut services = fixture_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        Vec::new(),
+    );
+    services.location = ycoding_schema::location::Ref::decode(
+        &parse_json(&format!(r#"{{"directory":"{}"}}"#, root.display())).unwrap(),
+    )
+    .unwrap();
+    services.skill_resolver = Some(Arc::new(KeywordSkills(skills)));
+    let service = Service::new(store.client());
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    for id in ids {
+        checkpoint::admit(
+            &service,
+            id,
+            &format!("msg_{id}"),
+            "diagnose cargo build failure",
+            1,
+        )
+        .await;
+    }
+    let first_id = session::Id::new(ids[0]).unwrap();
+    let second_id = session::Id::new(ids[1]).unwrap();
+    let (first, second) = tokio::join!(coordinator.run(&first_id), coordinator.run(&second_id));
+    first.unwrap();
+    second.unwrap();
+    for _ in 0..2 {
+        assert!(
+            ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+                .contains("CONCURRENT-KEYWORD-SKILL")
+        );
+    }
+    for id in ids {
+        let events = cue_recall_events(&service, id);
+        let recorded = events
+            .iter()
+            .filter(|(kind, _)| kind == "session.recall.recorded")
+            .collect::<Vec<_>>();
+        assert_eq!(recorded.len(), 1, "{id}: {events:?}");
+        assert!(recorded[0].1.contains(&format!(r#""sessionID":"{id}""#)));
+        assert!(recorded[0].1.contains(r#""stage":"injected""#));
+    }
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn keyword_relevance_activates_only_strong_eligible_skills() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-keyword-skill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let store = support::store();
+    for id in ["ses_keyword_match", "ses_keyword_miss"] {
+        let mut record = support::record(id);
+        record.directory = root.to_str().unwrap().into();
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    let skills = [("build", "MATCHED-KEYWORD-SKILL"), ("manual", "MANUAL-KEYWORD-SKILL"), ("weak", "WEAK-KEYWORD-SKILL")].into_iter().map(|(id, content)| {
+        let file = root.join(format!("{id}.md"));
+        std::fs::write(&file, content).unwrap();
+        skill::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","name":"{id}","location":"{}","content":"{content}","autoinvoke":true}}"#, file.display())).unwrap()).unwrap()
+    }).collect();
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let mut services = fixture_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        Vec::new(),
+    );
+    services.location = ycoding_schema::location::Ref::decode(
+        &parse_json(&format!(r#"{{"directory":"{}"}}"#, root.display())).unwrap(),
+    )
+    .unwrap();
+    services.skill_resolver = Some(Arc::new(KeywordSkills(skills)));
+    let service = Service::new(store.client());
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    for (id, text, expected) in [
+        ("ses_keyword_match", "diagnose cargo build failure", true),
+        ("ses_keyword_miss", "paint a fence", false),
+    ] {
+        checkpoint::admit(&service, id, &format!("msg_{id}"), text, 1).await;
+        coordinator
+            .run(&session::Id::new(id).unwrap())
+            .await
+            .unwrap();
+        let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+        assert_eq!(request.contains("MATCHED-KEYWORD-SKILL"), expected);
+        assert!(!request.contains("MANUAL-KEYWORD-SKILL"));
+        assert!(!request.contains("WEAK-KEYWORD-SKILL"));
+        let recorded = service
+            .log(&session::Id::new(id).unwrap(), None, 200)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|entry| entry.event.0.event_type.as_str() == Some("session.recall.recorded"))
+            .map(|entry| {
+                ycoding_schema::stringify_json(&ycoding_schema::JsonValue::Object(
+                    entry.event.0.data.0,
+                ))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(recorded.len(), usize::from(expected));
+        if expected {
+            assert!(recorded[0].contains(r#""id":"build""#));
+            assert!(recorded[0].contains(r#""method":"bm25""#));
+            assert!(recorded[0].contains(r#""stage":"injected""#));
+        }
+    }
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+impl Resolver for PathSkills {
+    fn list(&self) -> SkillsFuture<'_> {
+        Box::pin(async move { Ok(vec![self.0.clone()]) })
+    }
+    fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+        Box::pin(async move { Ok(info.content.clone()) })
+    }
+    fn activation_metadata<'a>(
+        &'a self,
+        _: &'a skill::Info,
+    ) -> ycoding_core::session::skill::ActivationFuture<'a> {
+        Box::pin(async {
+            Some(
+                ycoding_schema::JsonObject::decode(
+                    &parse_json(r#"{"version":"1","activation":"auto","paths":"rust/**/*.rs"}"#)
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+        })
+    }
+}
+
+struct PathLocations(Arc<Local>);
+impl ycoding_core::session::execution::Locations for PathLocations {
+    fn get(
+        &self,
+        _: &session::Info,
+    ) -> Result<Arc<dyn Runner>, ycoding_core::session::run_coordinator::Error> {
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn materialized_workspace_path_activates_only_matching_skill() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-path-runner-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("rust/src")).unwrap();
+    std::fs::write(root.join("SKILL.md"), "path guidance").unwrap();
+    std::fs::write(root.join("rust/src/match.rs"), "match").unwrap();
+    std::fs::write(root.join("rust/src/miss.rs.bak"), "miss").unwrap();
+    let store = support::store();
+    for id in ["ses_path_match", "ses_path_miss"] {
+        let mut record = support::record(id);
+        record.directory = root.to_str().unwrap().into();
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    let service = Service::new(store.client());
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let info = skill::Info::decode(&parse_json(&format!(r#"{{"id":"path-auto","name":"Path","location":"{}/SKILL.md","content":"PATH-AUTO-GUIDANCE","autoinvoke":true}}"#, root.display())).unwrap()).unwrap();
+    let mut services = fixture_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        Vec::new(),
+    );
+    services.location = ycoding_schema::location::Ref::decode(
+        &parse_json(&format!(r#"{{"directory":"{}"}}"#, root.display())).unwrap(),
+    )
+    .unwrap();
+    services.skill_resolver = Some(Arc::new(PathSkills(info)));
+    let local = Arc::new(Local::new(services));
+    let execution = ycoding_core::session::execution::Execution::install(
+        service.clone(),
+        Arc::new(PathLocations(local.clone())),
+        ycoding_core::job::Jobs::new(),
+        None,
+    )
+    .unwrap();
+    let coordinator = Coordinator::new(local);
+    let attachments = attachment_store::Store::new(root.join("attachments")).unwrap();
+    for (id, name, expected) in [
+        ("ses_path_match", "match.rs", true),
+        ("ses_path_miss", "miss.rs.bak", false),
+    ] {
+        let uri = url::Url::from_file_path(root.join("rust/src").join(name)).unwrap();
+        let (_, path) = service
+            .materialize_scoped_attachment(
+                &attachments,
+                ycoding_core::resources::image::Limits::default(),
+                ycoding_core::session::attachment_admission::Input {
+                    uri: uri.to_string().into(),
+                    name: None,
+                    description: None,
+                    mention: None,
+                },
+                &root,
+            )
+            .unwrap();
+        execution.prompt_with_paths(ycoding_core::session::pending::Request { id: session_message::Id::new(format!("msg_{id}")).unwrap(), session_id: session::Id::new(id).unwrap(), input: session_pending::Message::decode(&parse_json(r#"{"type":"user","data":{"text":"ordinary input"},"delivery":"steer"}"#).unwrap()).unwrap(), event_id: ycoding_schema::event::Id::new(format!("evt_{id}")).unwrap(), created: 10 }, Some(false), path.into_iter().collect()).await.unwrap();
+        coordinator
+            .run(&session::Id::new(id).unwrap())
+            .await
+            .unwrap();
+        let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+        assert_eq!(request.contains("PATH-AUTO-GUIDANCE"), expected);
+    }
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    execution.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+impl Resolver for AutomaticSkills {
+    fn list(&self) -> SkillsFuture<'_> {
+        Box::pin(async move { Ok(self.0.clone()) })
+    }
+
+    fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+        Box::pin(async move { Ok(info.content.clone()) })
+    }
+
+    fn activation_metadata<'a>(
+        &'a self,
+        _: &'a skill::Info,
+    ) -> ycoding_core::session::skill::ActivationFuture<'a> {
+        Box::pin(async {
+            Some(
+                ycoding_schema::JsonObject::decode(
+                    &parse_json(
+                        r#"{"version":"1","activation":"auto","events":"session.input.promoted"}"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn promoted_input_activates_matching_skill_in_first_request() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-auto-skill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("SKILL.md"), "automatic guidance").unwrap();
+    let store = support::store();
+    let mut record = support::record("ses_auto");
+    record.directory = root.to_str().unwrap().into();
+    store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let service = Service::new(store.client());
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let info = skill::Info::decode(&parse_json(&format!(r#"{{"id":"auto","name":"Auto","location":"{}/SKILL.md","content":"AUTO-SKILL-INSTRUCTIONS","autoinvoke":true}}"#, root.display())).unwrap()).unwrap();
+    let mut services = fixture_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        Vec::new(),
+    );
+    services.location = ycoding_schema::location::Ref::decode(
+        &parse_json(&format!(r#"{{"directory":"{}"}}"#, root.display())).unwrap(),
+    )
+    .unwrap();
+    let mut info = info;
+    info.content = format!("AUTO-SKILL-INSTRUCTIONS{}", "x".repeat(1300)).into();
+    let mut second = info.clone();
+    second.id = "auto-two".into();
+    second.name = "Auto Two".into();
+    second.content = format!("SECOND-AUTO-INSTRUCTIONS{}", "y".repeat(1300)).into();
+    services.skill_resolver = Some(Arc::new(AutomaticSkills(vec![info, second])));
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: session_message::Id::new("msg_auto").unwrap(),
+            session_id: session::Id::new("ses_auto").unwrap(),
+            input: session_pending::Message::decode(
+                &parse_json(
+                    r#"{"type":"user","data":{"text":"ordinary input"},"delivery":"steer"}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_auto").unwrap(),
+            created: 10,
+        })
+        .await
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    coordinator
+        .run(&session::Id::new("ses_auto").unwrap())
+        .await
+        .unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(request.contains("AUTO-SKILL-INSTRUCTIONS"));
+    assert!(service.context(&session::Id::new("ses_auto").unwrap()).unwrap().iter().any(|message| {
+        matches!(message, session_message::Info::Skill(item) if item.skill.as_str() == Some("auto"))
+    }));
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: session_message::Id::new("msg_auto_again").unwrap(),
+            session_id: session::Id::new("ses_auto").unwrap(),
+            input: session_pending::Message::decode(
+                &parse_json(r#"{"type":"user","data":{"text":"next input"},"delivery":"steer"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_auto_again").unwrap(),
+            created: 20,
+        })
+        .await
+        .unwrap();
+    coordinator
+        .run(&session::Id::new("ses_auto").unwrap())
+        .await
+        .unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(request.contains("AUTO-SKILL-INSTRUCTIONS"));
+    assert!(!request.contains("SECOND-AUTO-INSTRUCTIONS"));
+    assert!(service.context(&session::Id::new("ses_auto").unwrap()).unwrap().iter().any(|message| matches!(message, session_message::Info::Skill(item) if item.skill.as_str() == Some("auto-two"))));
+    service.admit(ycoding_core::session::pending::Request {
+        id: session_message::Id::new("msg_auto_explicit").unwrap(),
+        session_id: session::Id::new("ses_auto").unwrap(),
+        input: session_pending::Message::decode(&parse_json(r#"{"type":"user","data":{"text":"use second","metadata":{"skills":[{"id":"auto-two"}]}},"delivery":"steer"}"#).unwrap()).unwrap(),
+        event_id: ycoding_schema::event::Id::new("evt_auto_explicit").unwrap(),
+        created: 25,
+    }).await.unwrap();
+    coordinator
+        .run(&session::Id::new("ses_auto").unwrap())
+        .await
+        .unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(request.contains("AUTO-SKILL-INSTRUCTIONS"));
+    assert!(request.contains("SECOND-AUTO-INSTRUCTIONS"));
+    std::fs::remove_file(root.join("SKILL.md")).unwrap();
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: session_message::Id::new("msg_auto_source_gone").unwrap(),
+            session_id: session::Id::new("ses_auto").unwrap(),
+            input: session_pending::Message::decode(
+                &parse_json(r#"{"type":"user","data":{"text":"continue"},"delivery":"steer"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_auto_source_gone").unwrap(),
+            created: 26,
+        })
+        .await
+        .unwrap();
+    coordinator
+        .run(&session::Id::new("ses_auto").unwrap())
+        .await
+        .unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(!request.contains("AUTO-SKILL-INSTRUCTIONS"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    let session_id = session::Id::new("ses_auto").unwrap();
+    let keys = service
+        .context(&session_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|message| match message {
+            session_message::Info::Skill(item) => Some(
+                format!(
+                    "skill-automatic:{}:{}",
+                    ycoding_schema::stringify_json(&session_id.encode()),
+                    ycoding_schema::stringify_json(&item.id.encode())
+                )
+                .into(),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<ycoding_schema::LosslessString>>();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(
+        keys.iter()
+            .filter(|key| {
+                ycoding_store::resources::get_kv(&store.client().snapshot().unwrap(), key)
+                    .unwrap()
+                    .is_some_and(|value| value.value() == &ycoding_schema::JsonValue::Bool(true))
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        keys.iter()
+            .filter(|key| ycoding_store::resources::get_kv(
+                &store.client().snapshot().unwrap(),
+                key
+            )
+            .unwrap()
+            .is_some_and(|value| value.value() == &ycoding_schema::JsonValue::Bool(false)))
+            .count(),
+        1
+    );
+    store
+        .client()
+        .submit(|tx| {
+            ycoding_store::resources::set_kv(
+                tx,
+                &"unrelated".into(),
+                &ycoding_store::session::Document::new(ycoding_schema::JsonValue::Bool(true))?,
+                1,
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    service
+        .publish(ycoding_store::session::NewEvent {
+            id: "evt_delete_auto".into(),
+            aggregate_id: "ses_auto".into(),
+            type_: "session.deleted.2".into(),
+            data: parse_json(r#"{"sessionID":"ses_auto"}"#).unwrap(),
+            created: 30,
+        })
+        .await
+        .unwrap();
+    assert!(keys.iter().all(|key| {
+        ycoding_store::resources::get_kv(&store.client().snapshot().unwrap(), key)
+            .unwrap()
+            .is_none()
+    }));
+    assert!(
+        ycoding_store::resources::get_kv(&store.client().snapshot().unwrap(), &"unrelated".into())
+            .unwrap()
+            .is_some()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn fixture_skill(id: &str, name: &str, content: &str) -> skill::Info {
     skill::Info::decode(
         &parse_json(&format!(
@@ -953,6 +2344,13 @@ async fn steer_batch_promotes_and_activates_each_input_in_admission_order_before
         promotion_skill_order(&event_types(&store)),
         ["user", "skill", "user", "skill"]
     );
+    let types = event_types(&store);
+    assert!(types.iter().any(|event| event == "session.cue.detected.1"));
+    assert!(
+        types
+            .iter()
+            .any(|event| event == "session.recall.recorded.1")
+    );
     assert_eq!(
         skill_history_order(
             &service
@@ -1182,6 +2580,11 @@ async fn denied_selected_skills_remain_pending_without_activation_or_provider_re
         !event_types(&store)
             .iter()
             .any(|event| event == "session.skill.activated.1")
+    );
+    assert!(
+        !event_types(&store)
+            .iter()
+            .any(|event| event == "session.recall.recorded.1" || event == "session.cue.detected.1")
     );
     coordinator.shutdown().await.unwrap();
 }
@@ -2430,6 +3833,303 @@ async fn one_hour_cache_writes_bill_at_twice_input_and_impossible_metadata_keeps
 }
 
 #[tokio::test]
+async fn dropped_response_body_retries_and_replaces_partial_text() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, mut requests, server) = server_headers(vec![
+        (200, "x-fixture-truncate: true\r\n", PARTIAL_TEXT),
+        (200, "", TEXT),
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
+    let result = coordinator.run(&session::Id::new("ses_one").unwrap()).await;
+    if let Err(error) = &result {
+        server.abort();
+        panic!("interrupted provider response did not recover: {error:?}");
+    }
+    assert_eq!(*delays.lock().unwrap(), vec![2000]);
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.retry.scheduled"), 1);
+    assert_eq!(count(&types, "session.step.ended"), 1);
+    assert_eq!(count(&types, "session.step.failed"), 0);
+    assert_eq!(count(&types, "session.execution.failed"), 0);
+    let assistant = last_assistant(&service);
+    assert!(assistant.error.is_none());
+    assert!(
+        matches!(&assistant.content[..], [session_message::AssistantContent::Text(text)] if text.text.as_str() == Some("Answer"))
+    );
+    assert_eq!(
+        requests.recv().await.unwrap(),
+        requests.recv().await.unwrap()
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+const PARTIAL_TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Abandoned answer\"},\"finish_reason\":null}]}\n\n";
+const PARTIAL_REASONING: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Abandoned thought\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"reply\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5}}\n\n";
+const FINAL_PARTIAL_TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final partial answer\"},\"finish_reason\":null}]}\n\n";
+
+#[tokio::test]
+async fn dropped_response_body_retries_and_replaces_partial_reasoning() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, mut requests, server) = server_headers(vec![
+        (200, "x-fixture-truncate: true\r\n", PARTIAL_REASONING),
+        (200, "", TEXT),
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
+    let result = coordinator.run(&session::Id::new("ses_one").unwrap()).await;
+    if let Err(error) = result {
+        server.abort();
+        panic!("interrupted reasoning did not recover: {error:?}");
+    }
+    assert_eq!(*delays.lock().unwrap(), vec![2000]);
+    assert_eq!(
+        requests.recv().await.unwrap(),
+        requests.recv().await.unwrap()
+    );
+    let assistant = last_assistant(&service);
+    assert!(assistant.error.is_none());
+    assert!(
+        matches!(&assistant.content[..], [session_message::AssistantContent::Text(text)] if text.text.as_str() == Some("Answer"))
+    );
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.retry.scheduled"), 1);
+    assert_eq!(count(&types, "session.step.ended"), 1);
+    assert_eq!(count(&types, "session.step.failed"), 0);
+    let tokens = assistant.tokens.as_ref().unwrap();
+    assert_eq!(tokens.input.get(), 10.0);
+    assert_eq!(tokens.output.get(), 7.0);
+    let records = provider_requests(&store);
+    assert_eq!(records.len(), 1);
+    let recorded = records[0].tokens.domain().unwrap();
+    assert_eq!(recorded.input.get(), 10.0);
+    assert_eq!(recorded.output.get(), 7.0);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropped_response_body_exhausts_retries_and_keeps_last_partial_text() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let mut replies = vec![(200, "x-fixture-truncate: true\r\n", PARTIAL_TEXT); 9];
+    replies.push((200, "x-fixture-truncate: true\r\n", FINAL_PARTIAL_TEXT));
+    replies.push((200, "", TEXT));
+    let (endpoint, mut requests, server) = server_headers(replies).await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    let result = coordinator.run(&id).await;
+    if delays.lock().unwrap().len() != 9 {
+        server.abort();
+        panic!("stream recovery did not reach retry ceiling: {result:?}");
+    }
+    assert!(result.is_err());
+    assert_eq!(
+        *delays.lock().unwrap(),
+        vec![
+            2000, 4000, 8000, 16000, 32000, 64000, 120000, 120000, 120000
+        ]
+    );
+    for _ in 0..10 {
+        requests.recv().await.unwrap();
+    }
+    assert!(requests.try_recv().is_err());
+    let assistant = last_assistant(&service);
+    let failure = assistant.error.as_ref().unwrap();
+    assert_eq!(failure.r#type.as_str(), Some("provider.transport"));
+    assert_eq!(
+        failure.message.as_str(),
+        Some("Provider HTTP response body closed before completion")
+    );
+    assert!(
+        matches!(&assistant.content[..], [session_message::AssistantContent::Text(text)] if text.text.as_str() == Some("Final partial answer"))
+    );
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.retry.scheduled"), 9);
+    assert_eq!(count(&types, "session.step.failed"), 1);
+    assert_eq!(count(&types, "session.step.ended"), 0);
+    admit_input(&service, "next", "Try the next prompt", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    assert!(last_assistant(&service).error.is_none());
+    requests.recv().await.unwrap();
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropped_response_body_backoff_is_promptly_interrupted() {
+    struct Stalled(mpsc::UnboundedSender<u64>);
+    impl ycoding_core::session::runner::Clock for Stalled {
+        fn now(&self) -> i64 {
+            10
+        }
+        fn sleep(
+            &self,
+            milliseconds: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            self.0.send(milliseconds).unwrap();
+            Box::pin(std::future::pending())
+        }
+    }
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, mut requests, server) =
+        server_headers(vec![(200, "x-fixture-truncate: true\r\n", PARTIAL_TEXT)]).await;
+    let (slept, mut backoff) = mpsc::unbounded_channel();
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(Stalled(slept)),
+    )));
+    let running = coordinator.clone();
+    let task =
+        tokio::spawn(async move { running.run(&session::Id::new("ses_one").unwrap()).await });
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), backoff.recv())
+            .await
+            .unwrap(),
+        Some(2000)
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        coordinator.interrupt(
+            &session::Id::new("ses_one").unwrap(),
+            ycoding_core::session::run_coordinator::InterruptReason::User,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(ycoding_core::session::run_coordinator::Error::Interrupted(
+            _
+        ))
+    ));
+    requests.recv().await.unwrap();
+    assert!(requests.try_recv().is_err());
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.retry.scheduled"), 1);
+    assert_eq!(count(&types, "session.step.failed"), 1);
+    assert_eq!(
+        last_assistant(&service).error.unwrap().r#type.as_str(),
+        Some("aborted")
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropped_messages_stream_after_tool_execution_continues_without_reexecution() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let registry = registry();
+    let (released, gate) = tokio::sync::oneshot::channel();
+    let released = Arc::new(std::sync::Mutex::new(Some(released)));
+    let called = calls.clone();
+    let _registration = registry.register(vec![("echo".into(), Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+        "Echo input", parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(), None, None,
+        move |input, _| {
+            let called = called.clone();
+            let released = released.clone();
+            Box::pin(async move {
+                called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(released) = released.lock().unwrap().take() { released.send(()).unwrap(); }
+                Ok(ycoding_ai::llm::ToolOutput { structured: input, content: Vec::new() })
+            })
+        },
+    )))], ycoding_core::tools::registry::Options::direct()).unwrap();
+    let partial = concat!(
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_recovery\",\"name\":\"echo\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"settled-once\\\"}\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    );
+    let (endpoint, mut requests, server) = server_headers_gated(
+        vec![
+            (200, "x-fixture-truncate: true\r\n", partial),
+            (200, "", THINKING),
+        ],
+        Some(gate),
+    )
+    .await;
+    let coordinator = Coordinator::new(Arc::new(anthropic_local(
+        &store, &endpoint, "fixture", registry,
+    )));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        coordinator.run(&session::Id::new("ses_one").unwrap()),
+    )
+    .await;
+    if !matches!(&result, Ok(Ok(()))) {
+        server.abort();
+        panic!(
+            "executed tool was not safely continued after disconnect: {result:?}; calls={}",
+            calls.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    requests.recv().await.unwrap();
+    let continuation = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(continuation.contains("call_recovery"), "{continuation}");
+    assert!(continuation.contains("settled-once"), "{continuation}");
+    assert!(continuation.contains("tool_result"), "{continuation}");
+    assert!(
+        !continuation.contains("previous_response_id"),
+        "{continuation}"
+    );
+    assert!(!continuation.contains("\"tools\""), "{continuation}");
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.retry.scheduled"), 1);
+    assert_eq!(count(&types, "session.step.ended"), 2);
+    assert_eq!(count(&types, "session.step.failed"), 0);
+    assert_eq!(count(&types, "session.execution.failed"), 0);
+    assert!(requests.try_recv().is_err());
+    let history = ycoding_schema::stringify_json(&ycoding_schema::JsonValue::Array(
+        service
+            .context(&session::Id::new("ses_one").unwrap())
+            .unwrap()
+            .iter()
+            .map(DomainEncode::encode)
+            .collect(),
+    ));
+    assert!(history.contains("settled-once"), "{history}");
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_malformed_provider_stream_after_output_publishes_exactly_one_terminal_step_failure() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2891,7 +4591,12 @@ async fn a_step_that_fails_before_settlement_records_a_not_reported_zero_usage_r
 
 const THINKING: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan the answer\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_fixture\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Answer\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
-fn anthropic_local(store: &ycoding_store::Store, endpoint: &str, api_key: &str) -> Local {
+fn anthropic_local(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    api_key: &str,
+    registry: Arc<Registry>,
+) -> Local {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(r#"{"anthropic":{"id":"anthropic","name":"Anthropic","env":["ANTHROPIC_API_KEY"],"npm":"@ai-sdk/anthropic","api":"https://api.anthropic.com/v1","models":{"claude-priced":{"id":"claude-priced","name":"Claude Priced","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":200000,"output":8192}}}}}"#).unwrap(),
@@ -2903,7 +4608,7 @@ fn anthropic_local(store: &ycoding_store::Store, endpoint: &str, api_key: &str) 
         store,
         catalog,
         vec![agent::empty("build".into())],
-        registry(),
+        registry,
         Arc::new(WallClock),
         Vec::new(),
     )
@@ -2924,7 +4629,12 @@ async fn provider_executed_error_result_settles_the_tool_and_step_and_replays() 
     let service = Service::new(store.client());
     admit(&service).await;
     let (endpoint, mut requests, server) = server(vec![ERROR, ONE_HOUR]).await;
-    let coordinator = Coordinator::new(Arc::new(anthropic_local(&store, &endpoint, "fixture")));
+    let coordinator = Coordinator::new(Arc::new(anthropic_local(
+        &store,
+        &endpoint,
+        "fixture",
+        registry(),
+    )));
     let id = session::Id::new("ses_one").unwrap();
     let result = coordinator.run(&id).await;
     assert!(
@@ -3016,7 +4726,12 @@ async fn captured_reasoning_state_replays_only_for_the_same_model_and_account() 
     admit(&service).await;
     let (endpoint, mut requests, server) = server(vec![THINKING, ONE_HOUR, ONE_HOUR]).await;
     let id = session::Id::new("ses_one").unwrap();
-    let same = Coordinator::new(Arc::new(anthropic_local(&store, &endpoint, "fixture")));
+    let same = Coordinator::new(Arc::new(anthropic_local(
+        &store,
+        &endpoint,
+        "fixture",
+        registry(),
+    )));
     same.run(&id).await.unwrap();
     let assistant = last_assistant(&service);
     let ycoding_schema::session_message::AssistantContent::Reasoning(reasoning) =
@@ -3036,7 +4751,12 @@ async fn captured_reasoning_state_replays_only_for_the_same_model_and_account() 
     assert!(replayed.contains("\"signature\":\"sig_fixture\""));
     same.shutdown().await.unwrap();
 
-    let other = Coordinator::new(Arc::new(anthropic_local(&store, &endpoint, "rotated")));
+    let other = Coordinator::new(Arc::new(anthropic_local(
+        &store,
+        &endpoint,
+        "rotated",
+        registry(),
+    )));
     admit_input(&service, "third", "Once more", "steer").await;
     other.run(&id).await.unwrap();
     let refused = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
@@ -3384,7 +5104,12 @@ async fn prompt_cache_options_follow_the_model_family_and_anthropic_policy() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let anthropic = Coordinator::new(Arc::new(anthropic_local(&store, &endpoint, "fixture")));
+    let anthropic = Coordinator::new(Arc::new(anthropic_local(
+        &store,
+        &endpoint,
+        "fixture",
+        registry(),
+    )));
     anthropic
         .run(&session::Id::new("ses_one").unwrap())
         .await

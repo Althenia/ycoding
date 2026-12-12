@@ -131,6 +131,26 @@ fn owned(test: impl FnOnce(Context) -> Pin<Box<dyn Future<Output = ()>>>) {
 }
 
 #[test]
+fn native_preparation_does_not_read_proxy_certificate_files() {
+    let directory = Directory::new();
+    let ca = directory.0.join("invalid-ca.pem");
+    std::fs::write(&ca, "not a certificate").unwrap();
+    let prepared = ycoding_core::cca::executor::prepare_native_dots_executor(
+        &directory.0,
+        &directory.0,
+        &BTreeMap::from([("SSL_CERT_FILE".to_owned(), ca.to_str().unwrap().to_owned())]),
+    )
+    .unwrap();
+    assert!(
+        prepared
+            .environment_info()
+            .capabilities
+            .credential_masking
+            .is_none()
+    );
+}
+
+#[test]
 fn advertised_metadata_is_the_frozen_core_snapshot_without_scope_effects() {
     owned(|context| {
         Box::pin(async move {

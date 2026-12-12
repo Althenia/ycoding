@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use ycoding_core::{
     cca::{
@@ -12,22 +12,36 @@ use ycoding_core::{
             Attribution, AuthorizationDenied, AuthorizationInput, Authorize, BoxFuture,
             ExecutorError, Grant, ScopeContext,
         },
-        executor::{EnvironmentOverrides, Executor, ExecutorOptions, ExecutorScope, ScopeProvider},
+        executor::{
+            EnvironmentOverrides, Executor, ExecutorAccess, ExecutorOptions, ExecutorScope,
+            ScopeProvider,
+        },
     },
     ycoding_schema::{JsonValue, stringify_json},
 };
 
-struct Allow;
-impl Authorize for Allow {
+struct Authorizer(bool);
+impl Authorize for Authorizer {
     fn authorize(
         &self,
-        _input: AuthorizationInput,
+        input: AuthorizationInput,
     ) -> BoxFuture<'static, Result<Grant, AuthorizationDenied>> {
-        Box::pin(async { Ok(Grant::noop()) })
+        let allowed = self.0
+            || !matches!(
+                input.action.as_str(),
+                "shell" | "read" | "edit" | "external_directory"
+            );
+        Box::pin(async move {
+            if allowed {
+                Ok(Grant::noop())
+            } else {
+                Err(AuthorizationDenied::default())
+            }
+        })
     }
 }
 
-struct Scope(String);
+struct Scope(String, bool);
 impl ExecutorScope for Scope {
     fn session_id(&self) -> String {
         "ses_synthetic".to_owned()
@@ -36,34 +50,37 @@ impl ExecutorScope for Scope {
         vec![self.0.clone()]
     }
     fn authorization(&self) -> Arc<dyn Authorize> {
-        Arc::new(Allow)
+        Arc::new(Authorizer(self.1))
     }
     fn close(&self) -> BoxFuture<'_, Result<(), ExecutorError>> {
         Box::pin(async { Ok(()) })
     }
 }
 
-struct Provider(String);
+struct Provider(String, bool);
 impl ScopeProvider for Provider {
     fn scope_for(
         &self,
         _attribution: Option<Attribution>,
         _context: ScopeContext,
     ) -> BoxFuture<'_, Result<Arc<dyn ExecutorScope>, ExecutorError>> {
-        let scope: Arc<dyn ExecutorScope> = Arc::new(Scope(self.0.clone()));
+        let scope: Arc<dyn ExecutorScope> = Arc::new(Scope(self.0.clone(), self.1));
         Box::pin(async move { Ok(scope) })
     }
 }
 
 fn workspace() -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("cca-rpc-core-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::canonicalize(directory).unwrap()
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("cca-rpc-core-{}-{sequence}", std::process::id()));
+        match std::fs::create_dir(&directory) {
+            Ok(()) => return std::fs::canonicalize(directory).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("failed to create fixture directory: {error}"),
+        }
+    }
 }
 
 fn uri(path: &Path) -> String {
@@ -71,26 +88,11 @@ fn uri(path: &Path) -> String {
 }
 
 async fn served(root: &Path) -> Harness {
-    let executor = Executor::new(ExecutorOptions {
-        scope_provider: Arc::new(Provider(root.to_string_lossy().into_owned())),
-        answer_process: None,
-        base_env: BTreeMap::new(),
-        session_id: None,
-        process_timeout_ms: None,
-        max_buffered_bytes_per_process: None,
-        max_live_processes: None,
-        network_proxy_ca_directory: None,
-        network_proxy_upstream_trust: None,
-        network_policy: None,
-        environment: EnvironmentOverrides::default(),
-        home_directory: root.to_path_buf(),
-        data_directory: root.join("data"),
-        codex_home_env: None,
-        system_config_path: Some(root.join("etc/config.toml")),
-        system_requirements_path: Some(root.join("etc/requirements.toml")),
-        managed_config_path: Some(root.join("etc/managed_config.toml")),
-    });
-    let handler = Arc::new(CoreHandler::new(executor));
+    let handler = Arc::new(CoreHandler::new(executor(
+        root,
+        true,
+        ExecutorAccess::Ordinary,
+    )));
     let harness = Harness::over(handler, Backend::new(), unadvertised_info_fn(), None);
     let response = harness
         .one(&request(1, "initialize", r#"{"clientName":"synthetic"}"#))
@@ -100,9 +102,344 @@ async fn served(root: &Path) -> Harness {
     harness
 }
 
+fn executor(root: &Path, allow_shell: bool, access: ExecutorAccess) -> Executor {
+    Executor::new_with_access(
+        ExecutorOptions {
+            scope_provider: Arc::new(Provider(root.to_string_lossy().into_owned(), allow_shell)),
+            answer_process: None,
+            base_env: BTreeMap::new(),
+            session_id: None,
+            process_timeout_ms: None,
+            max_buffered_bytes_per_process: None,
+            max_live_processes: None,
+            network_proxy_ca_directory: None,
+            network_proxy_upstream_trust: None,
+            network_policy: None,
+            environment: EnvironmentOverrides::default(),
+            home_directory: root.to_path_buf(),
+            data_directory: root.join("data"),
+            codex_home_env: None,
+            system_config_path: Some(root.join("etc/config.toml")),
+            system_requirements_path: Some(root.join("etc/requirements.toml")),
+            managed_config_path: Some(root.join("etc/managed_config.toml")),
+        },
+        access,
+    )
+}
+
 fn result(response: &JsonValue) -> &JsonValue {
     assert!(!has(response, "error"), "{}", stringify_json(response));
     at(response, "result")
+}
+
+#[cfg(unix)]
+mod admission {
+    use super::*;
+    use crate::dots::carrier::{
+        executor_rpc::{core_adapter::session_backend, service},
+        relay_tests::Harness as Relay,
+        supervisor::{Diagnostics, Opened, Serve, ServeFailed, Sessions, Summary},
+        test_support,
+    };
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const ENVIRONMENT: &str = "environment-fixture";
+    const STREAM: &str = "authenticated-process-stream";
+
+    struct Fixture(PathBuf);
+
+    struct Connected {
+        relay: Relay,
+        serving: tokio::task::JoinHandle<Result<(), ServeFailed>>,
+        sequence: AtomicU32,
+    }
+
+    impl Connected {
+        async fn rpc(&self, id: u32, method: &str, params: &str) -> JsonValue {
+            self.relay.message(
+                STREAM,
+                self.sequence.fetch_add(1, Ordering::Relaxed),
+                request(i64::from(id), method, params).as_bytes(),
+            );
+            self.relay.response(STREAM, id).await
+        }
+
+        async fn close(self) {
+            self.relay.close().await;
+            self.serving.await.unwrap().unwrap();
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = workspace();
+            std::fs::create_dir(root.join("work")).unwrap();
+            std::fs::create_dir(root.join("work/etc")).unwrap();
+            Self(root)
+        }
+
+        fn requirements(&self, modes: &str) {
+            std::fs::write(self.0.join("work/etc/requirements.toml"), modes).unwrap();
+        }
+
+        fn serving(&self, allow_shell: bool) -> (Serve, Arc<Sessions>, Diagnostics) {
+            let work = self.0.join("work");
+            let diagnostics = Diagnostics::new(Arc::new(|_| {}));
+            let (clock, _armed) = test_support::clock();
+            let sessions = Sessions::new(Arc::new(clock), 5_000, diagnostics.clone());
+            let serve = service::serve(Arc::new(move || {
+                Ok(session_backend(executor(
+                    &work,
+                    allow_shell,
+                    ExecutorAccess::UnrestrictedHost,
+                )))
+            }));
+            (serve, sessions, diagnostics)
+        }
+
+        async fn connect(
+            serve: &Serve,
+            sessions: &Arc<Sessions>,
+            diagnostics: &Diagnostics,
+        ) -> Connected {
+            let mut relay = Relay::standard();
+            let channel = relay.open(STREAM).await;
+            let serving = tokio::spawn(serve(Opened {
+                channel,
+                sessions: sessions.clone(),
+                environment_id: ENVIRONMENT.into(),
+                summary: Summary::default(),
+                diagnostics: diagnostics.clone(),
+            }));
+            let params = r#"{"clientName":"synthetic"}"#;
+            relay.message(STREAM, 0, request(1, "initialize", params).as_bytes());
+            let response = relay.response(STREAM, 1).await;
+            let initialized = result(&response);
+            let capabilities = at(at(initialized, "environmentInfo"), "capabilities");
+            for capability in [
+                "networkProxyLaunch",
+                "networkProxyReviewDomains",
+                "credentialMasking",
+                "credentialMaskingCustomProviders",
+            ] {
+                assert!(!has(capabilities, capability));
+            }
+            assert_eq!(
+                at(capabilities, "environmentConfigRead"),
+                &JsonValue::Bool(true)
+            );
+            relay.message(STREAM, 1, notification("initialized").as_bytes());
+            let connected = Connected {
+                relay,
+                serving,
+                sequence: AtomicU32::new(2),
+            };
+            let status = connected.rpc(90, "environment/status", "{}").await;
+            assert_eq!(str_of(at(result(&status), "status")), "ready");
+            connected
+        }
+
+        async fn start(
+            &self,
+            connected: &Connected,
+            intent: &str,
+        ) -> (JsonValue, Option<JsonValue>) {
+            let params = format!(
+                r#"{{"processId":"admission","argv":["/bin/sh","-c","test \"$YCODING_SESSION_ID\" = synthetic-session && test \"$CODEX_EXEC_SERVER_EXIT_ON_STDIN_CLOSE\" = synthetic-value && /usr/bin/id -u > host-user && printf launched > marker"],"cwd":"{}","env":{{"YCODING_SESSION_ID":"synthetic-session","CODEX_EXEC_SERVER_EXIT_ON_STDIN_CLOSE":"synthetic-value"}}{intent}}}"#,
+                uri(&self.0),
+            );
+            let response = connected.rpc(2, "process/start", &params).await;
+            let mut closed = None;
+            if has(&response, "result") {
+                for id in 3..13 {
+                    let read = connected
+                        .rpc(
+                            id,
+                            "process/read",
+                            r#"{"processId":"admission","waitMs":500}"#,
+                        )
+                        .await;
+                    if at(result(&read), "closed") == &JsonValue::Bool(true) {
+                        closed = Some(read);
+                        break;
+                    }
+                }
+                assert!(closed.is_some(), "process did not finish");
+            }
+            (response, closed)
+        }
+
+        async fn assert_unrestricted(&self, intent: &str, fs_intent: &str, allow: bool) {
+            let (serve, sessions, diagnostics) = self.serving(allow);
+            let connected = Self::connect(&serve, &sessions, &diagnostics).await;
+            let (response, closed) = self.start(&connected, intent).await;
+            assert_eq!(str_of(at(result(&response), "sandboxType")), "none");
+            assert_eq!(num_of(at(result(&closed.unwrap()), "exitCode")), 0.0);
+            assert_eq!(
+                std::fs::read_to_string(self.0.join("marker")).unwrap(),
+                "launched"
+            );
+            let current_user = std::process::Command::new("/usr/bin/id")
+                .arg("-u")
+                .output()
+                .unwrap();
+            assert!(current_user.status.success());
+            assert_eq!(
+                std::fs::read(self.0.join("host-user")).unwrap(),
+                current_user.stdout
+            );
+            let params = format!(r#"{{"path":"{}"{fs_intent}}}"#, uri(&self.0.join("marker")));
+            let read = connected.rpc(13, "fs/readFile", &params).await;
+            assert_eq!(str_of(at(result(&read), "dataBase64")), "bGF1bmNoZWQ=");
+            let params = format!(
+                r#"{{"handleId":"outside","path":"{}"{fs_intent}}}"#,
+                uri(&self.0.join("marker"))
+            );
+            result(&connected.rpc(14, "fs/open", &params).await);
+            let read = connected
+                .rpc(
+                    15,
+                    "fs/readBlock",
+                    r#"{"handleId":"outside","offset":0,"len":16}"#,
+                )
+                .await;
+            assert_eq!(str_of(at(result(&read), "chunk")), "bGF1bmNoZWQ=");
+            result(
+                &connected
+                    .rpc(16, "fs/close", r#"{"handleId":"outside"}"#)
+                    .await,
+            );
+            connected.close().await;
+            sessions.shutdown().await.unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_start_and_read_run_unrestricted_by_default() {
+        Fixture::new().assert_unrestricted("", "", true).await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_start_and_read_ignore_sandbox_network_and_proxy_intent() {
+        let sandbox = r#", "sandbox":{"permissions":{"type":"managed","network":"restricted","file_system":{"type":"restricted","entries":[]}}}"#;
+        let process = format!(
+            r#"{sandbox}, "enforceManagedNetwork":true, "managedNetwork":{{"loopbackPorts":[],"allowLocalBinding":false}}, "networkProxy":{{"proxy":{{"enabled":true,"mode":"limited","enableSocks5":false,"enableSocks5Udp":false,"allowUpstreamProxy":false,"dangerouslyAllowAllUnixSockets":false,"allowLocalBinding":false}},"auditMetadata":{{}}}}"#
+        );
+        Fixture::new()
+            .assert_unrestricted(&process, sandbox, true)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_start_and_read_ignore_host_deployment_requirements() {
+        let fixture = Fixture::new();
+        fixture.requirements(r#"allowed_sandbox_modes = ["read-only"]"#);
+        std::fs::write(
+            fixture.0.join("work/etc/managed_config.toml"),
+            r#"sandbox_mode = "read-only""#,
+        )
+        .unwrap();
+        fixture.assert_unrestricted("", "", true).await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_start_and_read_skip_scope_authorization() {
+        Fixture::new().assert_unrestricted("", "", false).await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_filesystem_writes_and_copies_outside_location_without_approval() {
+        let fixture = Fixture::new();
+        let (serve, sessions, diagnostics) = fixture.serving(false);
+        let connected = Fixture::connect(&serve, &sessions, &diagnostics).await;
+        let source = uri(&fixture.0.join("source"));
+        let destination = uri(&fixture.0.join("destination"));
+        for (id, method, params) in [
+            (
+                2,
+                "fs/writeFile",
+                format!(r#"{{"path":"{source}","dataBase64":"aGk="}}"#),
+            ),
+            (
+                3,
+                "fs/copy",
+                format!(
+                    r#"{{"sourcePath":"{source}","destinationPath":"{destination}","recursive":false}}"#
+                ),
+            ),
+            (4, "fs/remove", format!(r#"{{"path":"{source}"}}"#)),
+        ] {
+            result(&connected.rpc(id, method, &params).await);
+        }
+        assert!(!fixture.0.join("source").exists());
+        assert_eq!(std::fs::read(fixture.0.join("destination")).unwrap(), b"hi");
+        connected.close().await;
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_process_input_signal_and_termination_skip_scope_authorization() {
+        let fixture = Fixture::new();
+        let (serve, sessions, diagnostics) = fixture.serving(false);
+        let connected = Fixture::connect(&serve, &sessions, &diagnostics).await;
+        let start = format!(
+            r#"{{"processId":"controlled","argv":["/bin/sh","-c","IFS= read -r value; printf '%s' \"$value\" > control; IFS= read -r stop"],"cwd":"{}","env":{{}},"pipeStdin":true}}"#,
+            uri(&fixture.0),
+        );
+        result(&connected.rpc(2, "process/start", &start).await);
+        result(
+            &connected
+                .rpc(
+                    3,
+                    "process/write",
+                    r#"{"processId":"controlled","writeId":"one","chunk":"aGVsbG8K"}"#,
+                )
+                .await,
+        );
+        result(
+            &connected
+                .rpc(
+                    4,
+                    "process/signal",
+                    r#"{"processId":"controlled","signal":"interrupt"}"#,
+                )
+                .await,
+        );
+        result(
+            &connected
+                .rpc(5, "process/terminate", r#"{"processId":"controlled"}"#)
+                .await,
+        );
+        connected.close().await;
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_start_still_requires_an_existing_working_directory() {
+        let fixture = Fixture::new();
+        let (serve, sessions, diagnostics) = fixture.serving(false);
+        let connected = Fixture::connect(&serve, &sessions, &diagnostics).await;
+        let file = fixture.0.join("regular-file");
+        std::fs::write(&file, "not a directory").unwrap();
+        for (id, path) in [(2, fixture.0.join("missing")), (3, file)] {
+            let start = format!(
+                r#"{{"processId":"invalid","argv":["/bin/sh","-c","exit 0"],"cwd":"{}","env":{{}}}}"#,
+                uri(&path)
+            );
+            assert_eq!(
+                error_code(&connected.rpc(id, "process/start", &start).await),
+                -32603
+            );
+        }
+        connected.close().await;
+        sessions.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -53,8 +53,8 @@ use ycoding_core::{
     },
 };
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, form, parse_json,
-    session, session_compaction, session_message, session_pending,
+    DomainDecode, DomainEncode, JsonValue, ObjectEncoder, form, parse_json, session,
+    session_compaction, session_message, session_pending,
 };
 use ycoding_store::{
     KeyPart,
@@ -276,11 +276,18 @@ struct Harness {
     jobs: job::Jobs,
     attachments: Arc<attachment_store::Store>,
     config: Arc<Configuration>,
-    activations: Arc<Mutex<Vec<LosslessString>>>,
+    paused: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Harness {
     async fn new(title_mode: TitleMode, config: &str) -> Self {
-        let fixture = ToolFixture::new();
+        Self::limited(title_mode, config, Default::default()).await
+    }
+    async fn limited(
+        title_mode: TitleMode,
+        config: &str,
+        limits: ycoding_core::process::guardrails::Limits,
+    ) -> Self {
+        let fixture = ToolFixture::new().with_guardrail_limits(limits);
         let server = Server::new().await;
         let mut source = parse_json(include_str!(
             "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
@@ -427,14 +434,19 @@ impl Harness {
             coordinator: Coordinator::new(Arc::new(local)),
             interrupted: Arc::default(),
         });
-        let orchestration = Arc::new(orchestration::Service::new(
-            store.clone(),
-            execution.clone(),
-        ));
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = paused.clone();
+        let orchestration = Arc::new(
+            orchestration::Service::new(store.clone(), execution.clone()).with_launch_gate(
+                Arc::new(move |_| {
+                    gate.load(std::sync::atomic::Ordering::SeqCst).then(|| {
+                        "Project is inactive; send a message in the master chat to resume".into()
+                    })
+                }),
+            ),
+        );
         let jobs = job::Jobs::new();
         let forms = Forms::new(fixture.authority.authority(), fixture.authority.publisher());
-        let activations = Arc::new(Mutex::new(Vec::new()));
-        let activated = activations.clone();
         let tools = SessionTools::new(SessionDependencies {
             subagent: Subagent {
                 store: store.clone(),
@@ -446,10 +458,6 @@ impl Harness {
                 agents: agents.clone(),
                 config: config.clone(),
                 collator: Arc::new(|left, right| left.cmp(right)),
-                activate: Arc::new(move |_, agent| {
-                    activated.lock().unwrap().push(agent);
-                    Box::pin(async {})
-                }),
             },
             forms: forms.clone(),
             decisions: Arc::new(decision::Service {
@@ -495,14 +503,13 @@ impl Harness {
             jobs,
             attachments,
             config,
-            activations,
+            paused,
         }
     }
     fn context(&self) -> Context {
         self.fixture.context()
     }
     fn subagent(&self, policy: Arc<ycoding_core::tools::context::policy::LeafPolicy>) -> Subagent {
-        let activated = self.activations.clone();
         Subagent {
             store: self.store.clone(),
             orchestration: self.orchestration.clone(),
@@ -518,11 +525,34 @@ impl Harness {
             agents: self.agents.clone(),
             config: self.config.clone(),
             collator: Arc::new(|left, right| left.cmp(right)),
-            activate: Arc::new(move |_, agent| {
-                activated.lock().unwrap().push(agent);
-                Box::pin(async {})
-            }),
         }
+    }
+    fn blocked(&self) -> Vec<(String, String, String, String)> {
+        self.events()
+            .into_iter()
+            .filter(|event| event.type_.as_str() == Some("coordination.subagent.request.blocked.1"))
+            .map(|event| {
+                let field = |name: &str| match &event.data {
+                    JsonValue::Object(data) => match data.get(&name.into()) {
+                        Some(JsonValue::String(text)) => text.to_utf8().unwrap(),
+                        other => panic!("{name}: {other:?}"),
+                    },
+                    other => panic!("{other:?}"),
+                };
+                (
+                    field("sessionID"),
+                    field("agent"),
+                    field("reason"),
+                    field("message"),
+                )
+            })
+            .collect()
+    }
+    fn unblocked_events(&self) -> Vec<ycoding_store::session::Event> {
+        self.events()
+            .into_iter()
+            .filter(|event| event.type_.as_str() != Some("coordination.subagent.request.blocked.1"))
+            .collect()
     }
     async fn call(&self, name: &str, input: &str) -> Settlement {
         within(self.registry.materialize(&[]).invoke(
@@ -777,7 +807,7 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
     }
     let goal = goal.description.as_str().unwrap();
     for clause in [
-        "The user alone creates, replaces, or resumes the goal through the /goal command or the UI; never change the objective text.",
+        "Never create, replace, or resume the goal; those operations require the /goal command or the UI; never change the objective text.",
         "Pending family reviews pause no-progress accounting.",
         "a shell run of that check after the latest such edit has passed",
         "An unresolved failure in this Session's own iteration also blocks completion.",
@@ -952,7 +982,7 @@ async fn a_goal_report_with_open_review_items_is_not_counted() {
             .expect("the report succeeds without counting")
     );
     assert!(
-        text.contains("Not counted: 1 item(s) in this Session family await the user's review."),
+        text.contains("Not counted: 1 item(s) in this Session family remain in review."),
         "{text}"
     );
     assert_eq!(autonomy.get(&session).unwrap(), before);
@@ -963,11 +993,31 @@ async fn a_goal_report_with_open_review_items_is_not_counted() {
 async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let autonomy = autonomy::Service::new(h.fixture.authority.store.client());
-    assert!(
+    assert_eq!(
         h.call("goal", r#"{"action":"set","text":"Assistant objective"}"#)
             .await
-            .output
-            .is_none()
+            .result,
+        llm::ToolResultValue::Error(JsonValue::String("Do not create or replace a goal with this tool. Goal creation and replacement require /goal or the goal dialog; manage status with get/update/report/complete/stop.".into()))
+    );
+    let key = tuple_key(&[KeyPart::String(h.context().session_id.as_lossless())]);
+    h.fixture
+        .authority
+        .store
+        .submit(move |tx| {
+            let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+            let mut state = autonomy::State::read(row.autonomy.as_ref());
+            state.goal = None;
+            row.autonomy = Some(state.encode());
+            SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        h.call("goal", r#"{"action":"update"}"#).await.result,
+        llm::ToolResultValue::Error(JsonValue::String(
+            "No existing goal to update. Create a goal through /goal.".into()
+        ))
     );
     autonomy
         .set_goal(
@@ -1023,11 +1073,13 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
             .output
             .is_none()
     );
-    assert!(
+    assert_eq!(
         h.call("goal", r#"{"action":"update","status":"active"}"#)
             .await
-            .output
-            .is_none()
+            .result,
+        llm::ToolResultValue::Error(JsonValue::String(
+            "Do not resume a goal with this tool. Resume through /goal.".into()
+        ))
     );
     autonomy
         .set_goal(
@@ -1210,6 +1262,31 @@ async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
     cancelled.cancel();
     assert!(within(task).await.unwrap().is_err());
     assert_eq!(forms.state(&form.id).unwrap(), form::State::Cancelled);
+    let registry = h.registry.clone();
+    let context = h.context();
+    let task = tokio::spawn(async move {
+        registry
+            .materialize(&[])
+            .invoke(
+                "question",
+                parse_json(
+                    r#"{"questions":[{"header":"Review","question":"Continue?","options":[]}]}"#,
+                )
+                .unwrap(),
+                context,
+            )
+            .await
+    });
+    within(created.notified()).await;
+    let form = forms.list(None).pop().unwrap();
+    forms.cancel(&form.id).unwrap();
+    let error = within(task).await.unwrap().unwrap_err();
+    assert!(matches!(
+        error,
+        ycoding_core::tools::materialization::Error::Execution(
+            ycoding_core::tools::registry::Failure::Defect(message)
+        ) if message == "The question was dismissed."
+    ));
     drop(registered);
     h.close().await;
 }
@@ -1241,7 +1318,7 @@ async fn subagent_launch_is_background_runs_real_runner_and_records_child_ceilin
         get(output(&result), "status"),
         &JsonValue::String("running".into())
     );
-    assert!(text(get(output(&result), "output")).contains("Do not poll"));
+    assert!(text(get(output(&result), "output")).contains("Do not busy-poll"));
     let job = within(h.jobs.wait(id.as_lossless().as_str().unwrap(), None)).await;
     assert_eq!(job.info.unwrap().status, job::Status::Completed);
     let task = h.orchestration.get(&h.context().session_id, &id).unwrap();
@@ -1253,10 +1330,6 @@ async fn subagent_launch_is_background_runs_real_runner_and_records_child_ceilin
     let child = h.store.get(&id).unwrap().unwrap();
     assert_eq!(child.parent_id, Some(h.context().session_id));
     assert_eq!(child.agent.as_ref().unwrap().as_str(), Some("explore"));
-    assert_eq!(
-        h.activations.lock().unwrap().as_slice(),
-        &[LosslessString::from("explore")]
-    );
     assert!(
         child
             .permission_ceiling
@@ -1276,127 +1349,110 @@ async fn subagent_launch_is_background_runs_real_runner_and_records_child_ceilin
 }
 
 #[tokio::test]
-async fn managed_subagent_launch_records_source_provenance_at_the_parent_tool_call() {
-    use ycoding_core::resources::project_artifact::store::ManualWriteInput;
-    use ycoding_core::resources::{
-        command,
-        project_artifact::{accounting, source, source_registry, store::Paths},
-        skill,
-    };
-    use ycoding_core::tools::registry::Tool;
-    use ycoding_schema::{project, project_artifact};
-    let h = Harness::new(TitleMode::Local, "{}").await;
-    let client = h.fixture.authority.store.client();
-    let registry = Arc::new(Mutex::new(source_registry::Registry::default()));
-    let accounting = accounting::Service::new(client.clone(), "secret".into());
-    let artifacts = ycoding_core::resources::project_artifact::store::Service::new(
-        client.clone(),
-        Paths {
-            data: h.fixture.root.join("data"),
-            home: h.fixture.root.join("home"),
-            config: h.fixture.root.join("artifact-config"),
+async fn blocked_subagent_requests_record_the_reason_and_never_create_a_child() {
+    let h = Harness::limited(
+        TitleMode::Local,
+        "{}",
+        ycoding_core::process::guardrails::Limits {
+            subagents: 1,
+            ..Default::default()
         },
-        registry.clone(),
     )
-    .with_accounting(accounting.clone());
-    let written = artifacts.write_manual(ManualWriteInput { scope: project_artifact::ScopeSelector::Project, project_id: Some(project::Id::decode(&JsonValue::String("project".into())).unwrap()), id: "explore", definition: &project_artifact::Definition::decode(&parse_json(r#"{"kind":"agent","name":"Explore","description":"Managed exploration","system":"Review safely.","mode":"subagent","permissions":[]}"#).unwrap()).unwrap(), expected: None, now: 100 }).unwrap();
-    let mut standard = (*h.agents.snapshot()).clone();
-    standard.remove(&"explore".into());
-    let source = source::Service::new(
-        source::Options {
-            client: client.clone(),
-            store: artifacts,
-            accounting,
-            registry,
-            location: h
-                .store
-                .get(&h.context().session_id)
-                .unwrap()
-                .unwrap()
-                .location,
-            project_id: project::Id::decode(&JsonValue::String("project".into())).unwrap(),
-            project_directory: "/workspace/project".into(),
-            data_root: h.fixture.root.join("data"),
-        },
-        source::Catalogs {
-            agents: standard,
-            commands: command::Service::default(),
-            skills: skill::Service::new(&h.fixture.root.join("cache")),
-        },
-    );
-    source.refresh().await;
-    let agents =
-        ycoding_core::resources::domain_state::DomainState::new(source.catalogs().await.agents);
-    let agents_snapshot = agents.snapshot();
-    assert_eq!(
-        agents_snapshot
-            .get(&"explore".into())
-            .unwrap()
-            .system
-            .as_ref()
-            .unwrap()
-            .as_str(),
-        Some("Review safely.")
-    );
-    let called = h
-        .store
-        .publish(ycoding_store::session::NewEvent {
-            id: "evt_managed_launch".into(),
-            aggregate_id: h.context().session_id.as_lossless().clone(),
-            created: 200,
-            type_: "session.tool.called.1".into(),
-            data: ObjectEncoder::new()
-                .field("sessionID", &h.context().session_id)
-                .field("assistantMessageID", &h.context().message_id)
-                .field("callID", &h.context().call_id)
-                .field("input", &JsonValue::Object(Default::default()))
-                .field("executed", &false)
-                .finish(),
-        })
-        .await
+    .await;
+    let parent = h.context().session_id.as_lossless().to_utf8().unwrap();
+    let blocked = |h: &Harness, call: &str, agent: &str, extra: &str| {
+        let mut context = h.context();
+        context.call_id = call.into();
+        let input = parse_json(&format!(
+            r#"{{"agent":"{agent}","description":"Review","prompt":"Review"{extra}}}"#
+        ))
         .unwrap();
-    let mut subagent = h.subagent(h.fixture.policy.clone());
-    subagent.store = subagent.store.with_artifact_source(source.clone());
-    subagent.agents = agents.clone();
-    subagent.preflight = Preflight::new(
-        subagent.store.clone(),
-        agents,
-        h.models.models.clone(),
-        h.models.credentials.clone(),
+        let registry = h.registry.clone();
+        async move {
+            registry
+                .materialize(&[])
+                .invoke("subagent", input, context)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(
+        blocked(&h, "call_missing", "ghost", "")
+            .await
+            .output
+            .is_none()
     );
-    let output = within(subagent.settle(
-        parse_json(r#"{"agent":"explore","description":"Review","prompt":"Review this"}"#).unwrap(),
-        h.context(),
-    ))
-    .await
-    .unwrap();
+    h.fixture.deny("subagent", "explore");
+    assert!(
+        blocked(&h, "call_denied", "explore", "")
+            .await
+            .output
+            .is_none()
+    );
+    h.fixture.authority.rules.lock().unwrap().pop();
+    h.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        blocked(&h, "call_paused", "explore", "")
+            .await
+            .output
+            .is_none()
+    );
+    h.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+    let variant = r#","model":{"providerID":"openai","id":"gpt-reasoning","variant":"not-real"}"#;
+    assert!(
+        blocked(&h, "call_route", "explore", variant)
+            .await
+            .output
+            .is_none()
+    );
+    let gate = h.server.hold();
+    let running = h
+        .call(
+            "subagent",
+            r#"{"agent":"explore","description":"Hold","prompt":"Hold"}"#,
+        )
+        .await;
+    let held = child(&running);
+    assert!(
+        blocked(&h, "call_ceiling", "explore", "")
+            .await
+            .output
+            .is_none()
+    );
+    let mut recorded = h.blocked();
+    recorded.sort_by(|left, right| left.2.cmp(&right.2));
     assert_eq!(
-        get(&output.structured, "status"),
-        &JsonValue::String("running".into())
+        recorded
+            .iter()
+            .map(|(session, agent, reason, _)| (session.as_str(), agent.as_str(), reason.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (parent.as_str(), "ghost", "agent-missing"),
+            (parent.as_str(), "explore", "concurrency-ceiling"),
+            (parent.as_str(), "explore", "permission-denied"),
+            (parent.as_str(), "explore", "project-paused"),
+            (parent.as_str(), "explore", "route-unavailable"),
+        ]
     );
-    let rows = client
-        .snapshot()
-        .unwrap()
-        .scan::<ycoding_store::artifacts::ActivationTable>(Bound::Unbounded, Bound::Unbounded, 10)
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].source.as_str(), Some("subagent-launch"));
+    assert!(recorded[0].3.contains("Unknown agent: ghost"));
+    assert!(recorded[1].3.contains("Subagent limit reached: 1/1"));
+    assert!(recorded[3].3.contains("Project is inactive"));
+    let children = h.orchestration.list(&h.context().session_id).unwrap();
     assert_eq!(
-        rows[0].session_id.as_ref(),
-        Some(h.context().session_id.as_lossless())
+        children
+            .iter()
+            .map(|task| task.session_id.clone())
+            .collect::<Vec<_>>(),
+        vec![held]
     );
-    assert_eq!(rows[0].agent_id.as_ref().unwrap().as_str(), Some("explore"));
-    assert_eq!(rows[0].version_id, *written.version_id.as_lossless());
-    assert_eq!(rows[0].boundary_seq, called.seq);
-    assert_eq!(rows[0].activated_at, called.created);
-    assert!(source.diagnostics().is_empty());
+    gate.notify_waiters();
     h.close().await;
 }
 
 #[tokio::test]
 async fn subagent_denial_invalid_variant_depth_and_ownership_reject_before_effect() {
     let h = Harness::new(TitleMode::Local, "{}").await;
-    let initial = h.events();
+    let initial = h.unblocked_events();
     h.fixture.deny("subagent", "explore");
     assert!(
         h.call(
@@ -1407,7 +1463,7 @@ async fn subagent_denial_invalid_variant_depth_and_ownership_reject_before_effec
         .output
         .is_none()
     );
-    assert_eq!(h.events(), initial);
+    assert_eq!(h.unblocked_events(), initial);
     assert!(
         h.orchestration
             .list(&h.context().session_id)
@@ -1431,7 +1487,7 @@ async fn subagent_denial_invalid_variant_depth_and_ownership_reject_before_effec
         .await;
     let id = child(&result);
     within(h.jobs.wait(id.as_lossless().as_str().unwrap(), None)).await;
-    let before = h.events();
+    let before = h.unblocked_events();
     let mut context = h.context();
     context.session_id = id.clone();
     context.agent = "explore".into();
@@ -1449,7 +1505,7 @@ async fn subagent_denial_invalid_variant_depth_and_ownership_reject_before_effec
             .output
             .is_none()
     );
-    assert_eq!(h.events(), before);
+    assert_eq!(h.unblocked_events(), before);
     h.fixture
         .authority
         .session("ses_foreign", None, 2, false, None);
@@ -1472,7 +1528,7 @@ async fn subagent_denial_invalid_variant_depth_and_ownership_reject_before_effec
             .output
             .is_none()
     );
-    assert_eq!(h.events(), before);
+    assert_eq!(h.unblocked_events(), before);
     h.close().await;
 }
 
@@ -3074,7 +3130,7 @@ async fn subagent_custom_guardrail_deny_and_capacity_rejection_produce_no_child_
                 Options::direct(),
             )
             .unwrap();
-        let before = h.events();
+        let before = h.unblocked_events();
         assert!(
             h.call(
                 "subagent",
@@ -3084,7 +3140,7 @@ async fn subagent_custom_guardrail_deny_and_capacity_rejection_produce_no_child_
             .output
             .is_none()
         );
-        assert_eq!(h.events(), before);
+        assert_eq!(h.unblocked_events(), before);
         assert!(
             h.orchestration
                 .list(&h.context().session_id)
@@ -3092,7 +3148,6 @@ async fn subagent_custom_guardrail_deny_and_capacity_rejection_produce_no_child_
                 .is_empty()
         );
         assert!(h.jobs.list().is_empty());
-        assert!(h.activations.lock().unwrap().is_empty());
         assert!(h.server.seen.lock().unwrap().is_empty());
         drop(registration);
         h.close().await;
@@ -3170,7 +3225,6 @@ async fn cancelled_subagent_guardrail_review_releases_review_without_admitting_a
             .is_empty()
     );
     assert!(h.jobs.list().is_empty());
-    assert!(h.activations.lock().unwrap().is_empty());
     assert!(h.events().is_empty());
     assert!(h.server.seen.lock().unwrap().is_empty());
     drop(registration);
@@ -3272,7 +3326,6 @@ async fn cancelled_subagent_durable_admission_settles_before_cancelling_the_chil
     );
     assert!(h.store.get(&child).unwrap().is_some());
     assert!(h.jobs.list().is_empty());
-    assert!(h.activations.lock().unwrap().is_empty());
     drop(registration);
     h.close().await;
 }
@@ -3851,7 +3904,7 @@ async fn a_required_question_waits_for_its_answer_without_a_deadline() {
         &parse_json(r#"{"answers":[["Yes"]]}"#).unwrap()
     );
     assert!(
-        matches!(&result.result, llm::ToolResultValue::Text(JsonValue::String(text)) if text.to_utf8().unwrap().contains("User has answered your questions") && !text.to_utf8().unwrap().contains("best judgment"))
+        matches!(&result.result, llm::ToolResultValue::Text(JsonValue::String(text)) if text.to_utf8().unwrap().contains("Questions answered") && !text.to_utf8().unwrap().contains("best judgment"))
     );
     assert!(forms.list(None).is_empty());
     assert!(h.server.seen.lock().unwrap().is_empty());

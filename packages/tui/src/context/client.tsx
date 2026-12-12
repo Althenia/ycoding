@@ -1,4 +1,4 @@
-import type { V5Client, EventSubscribeOutput } from "@ycoding-ai/client/v5"
+import { resendUnsent, V5ClientError, type V5Client, type EventSubscribeOutput } from "@ycoding-ai/client/v5"
 import { createGlobalEmitter } from "@solid-primitives/event-bus"
 import { onCleanup, onMount } from "solid-js"
 import { createStore } from "solid-js/store"
@@ -45,6 +45,37 @@ export const { use: useClient, provider: ClientProvider } = createSimpleContext(
       attempt: 0,
     })
     let stream: AbortController | undefined
+    const reconnectWaiters = new Set<() => void>()
+    const usable = () => connection.status === "connected" && api.transport.state !== "closed"
+    const reconnected = (signal?: AbortSignal, next = false) =>
+      !next && usable()
+        ? Promise.resolve()
+        : new Promise<void>((resolve, reject) => {
+            const lifetime = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal
+            const settle = (done: () => void) => {
+              lifetime.removeEventListener("abort", cancel)
+              reconnectWaiters.delete(check)
+              done()
+            }
+            const check = () => {
+              if (usable()) settle(resolve)
+            }
+            const cancel = () => settle(() => reject(lifetime.reason))
+            if (lifetime.aborted) return cancel()
+            lifetime.addEventListener("abort", cancel, { once: true })
+            reconnectWaiters.add(check)
+          })
+    const resilient = resendUnsent(() => api, {
+      reconnected: (signal) => reconnected(signal),
+      waitForChange: (signal) => reconnected(signal, true),
+      revision: (client) => client.transport.sourceEpoch,
+      admit: ({ issuedRevision, issuedOn, target, error }) => {
+        const sourceEpoch = issuedRevision ?? error?.sourceEpoch
+        return target === api && usable() && (sourceEpoch === undefined
+          ? error?.status === "unsent" && issuedOn === target
+          : target.transport.sourceEpoch === sourceEpoch)
+      },
+    })
 
     function record(status: ClientConnectionEvent["data"]["status"], attempt: number, error?: string) {
       history.push({ type: "client.connection", created: Date.now(), data: { status, attempt, error } })
@@ -81,6 +112,7 @@ export const { use: useClient, provider: ClientProvider } = createSimpleContext(
             log.info("event stream connected")
             events.emit(first.value.type, first.value)
             setConnection({ status: "connected", attempt: 0, error: undefined })
+            reconnectWaiters.forEach((check) => check())
             while (!abort.signal.aborted && !controller.signal.aborted) {
               const event = await iterator.next()
               if (abort.signal.aborted || controller.signal.aborted) return undefined
@@ -111,6 +143,10 @@ export const { use: useClient, provider: ClientProvider } = createSimpleContext(
             error: message,
           })
           setConnection({ status: "reconnecting", attempt, error: message })
+          if (error instanceof V5ClientError && error.status === "resync") {
+            if (attempt > 1) await wait(1_000, controller.signal)
+            continue
+          }
           let replaced = false
           if (props.service) {
             const next = await props.service.reconnect(controller.signal).catch((error) => {
@@ -151,7 +187,7 @@ export const { use: useClient, provider: ClientProvider } = createSimpleContext(
 
     return {
       get api() {
-        return api
+        return resilient
       },
       baseUrl() {
         return baseUrl

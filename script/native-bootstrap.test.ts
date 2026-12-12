@@ -166,7 +166,7 @@ test("only the default-branch Apple Silicon runtime producer writes the release 
   const save = workflow.split("- name: Save Apple Silicon release dependencies\n")[1]?.split("\n      - name: ")[0] ?? ""
   const build = workflow.split("\n  build-desktop-runtime:\n")[1]?.split("\n  finalize-release:\n")[0] ?? ""
   const [producer, packagers] = build.split("\n      - name: Import macOS signing identity\n")
-  expect(packagers).toBeDefined()
+  if (producer === undefined || packagers === undefined) throw new Error("Missing Apple Silicon runtime or signing steps")
   expect(restore).toContain("uses: actions/cache/restore@")
   expect(restore).toContain("rust/Cargo.lock")
   expect(restore).not.toContain("**/*.rs")
@@ -179,20 +179,18 @@ test("only the default-branch Apple Silicon runtime producer writes the release 
   expect(producer).toContain("- name: Save Apple Silicon release dependencies")
   expect(producer).toContain("release-cache: writer")
   const stage = producer.split("- name: Stage Apple Silicon release runtime\n")[1]?.split("\n      - name: ")[0] ?? ""
-  const oauth = ["YCODING_ANTIGRAVITY_CLIENT_ID", "YCODING_ANTIGRAVITY_CLIENT_SECRET", "YCODING_MUSE_CLIENT_ID", "YCODING_MUSE_CLIENT_SECRET"]
-  expect([...producer.matchAll(/secrets\.([A-Z_]+)/g)].map((match) => match[1])).toEqual(oauth)
-  for (const name of oauth) expect(stage).toContain(`${name}: \${{ secrets.${name} }}`)
+  expect(build).not.toMatch(/YCODING_(?:ANTIGRAVITY|MUSE)_(?:CLIENT_ID|CLIENT_SECRET)/)
+  expect(producer).not.toContain("secrets.")
   for (const name of ["YCODING_MACOS_SIGNING_P12", "YCODING_MACOS_SIGNING_PASSWORD"]) {
     expect([...build.matchAll(new RegExp(`secrets\\.${name}`, "g"))]).toHaveLength(1)
     expect(packagers.split("\n      - name: ")[0]).toContain(`secrets.${name}`)
   }
-  const check = "for name in YCODING_ANTIGRAVITY_CLIENT_ID YCODING_ANTIGRAVITY_CLIENT_SECRET YCODING_MUSE_CLIENT_ID; do"
-  expect(stage.split(check)).toHaveLength(3)
-  expect(stage).toContain('test -n "${!name}" || { echo "Missing $name Actions secret" >&2; exit 1; }')
-  expect(stage).toContain('LC_ALL=C grep -qaF -- "${!name}" "$RUNNER_TEMP/release-runtime/ycoding-runtime" || { echo "The release runtime does not embed $name" >&2; exit 1; }')
-  const buildIndex = stage.indexOf('bun packages/cli/script/runtime.ts stage-release')
-  expect(buildIndex).toBeGreaterThan(stage.indexOf(check))
-  expect(buildIndex).toBeLessThan(stage.lastIndexOf(check))
+  expect(stage).not.toContain("Missing $name Actions secret")
+  expect(stage).not.toContain("The release runtime does not embed")
+  expect(stage).not.toContain("A provider client value is present in the release cache path")
+  expect(stage).toContain('bun packages/cli/script/runtime.ts stage-release "$RUNNER_TEMP/release-runtime"')
+  expect(stage).toContain('if [ "$SAVES_RELEASE_CACHES" = true ]; then')
+  expect(stage).toContain('rm -f "$release/ycoding-runtime" "$release/ycoding-runtime.d"')
   expect(packagers).not.toContain("release-cache:")
   expect(packagers).not.toContain("actions/cache/save@")
 })
@@ -213,14 +211,19 @@ test("source verification selects native wire and autonomy contracts", () => {
 
 test("native contract runtime is built and verified before test feature unification", () => {
   const workflow = Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")) as {
-    jobs: { "verify-source": { steps: { name: string; run?: string }[] } }
+    jobs: { "verify-source": { steps: { name: string; if?: string; run?: string }[] } }
   }
   const steps = workflow.jobs["verify-source"].steps
-  const receipt = steps.findIndex((step) => step.name === "Build and verify native runtime receipt")
+  const build = steps.findIndex((step) => step.name === "Build native runtime")
+  const receipt = steps.findIndex((step) => step.name === "Verify native runtime receipt")
   const contracts = steps.findIndex((step) => step.name === "Verify native contract boundaries")
-  expect(receipt).toBeGreaterThanOrEqual(0)
+  const subagent = steps.findIndex((step) => step.name === "Verify subagent model selection boundaries")
+  expect(build).toBeGreaterThanOrEqual(0)
+  expect(build).toBeLessThan(receipt)
   expect(receipt).toBeLessThan(contracts)
-  expect(steps[receipt]?.run).toContain("cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --bin ycoding-runtime")
+  expect(build).toBeLessThan(subagent)
+  expect(steps[build]?.if).toBe("matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'")
+  expect(steps[build]?.run).toContain("cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --bin ycoding-runtime")
   expect(steps[receipt]?.run).toContain("script/runtime-receipt.sh write")
   expect(steps[receipt]?.run).toContain("script/runtime-receipt.sh verify")
 })

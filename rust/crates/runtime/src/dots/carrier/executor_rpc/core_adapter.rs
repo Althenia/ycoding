@@ -564,9 +564,10 @@ impl ExecutorHandler for CoreHandler {
     ) -> Boxed<'a, Result<ExecResult, HandlerError>> {
         Box::pin(async move {
             let (context, _bridge) = core_context(&ctx);
+            let params = core_exec(params);
             let result = self
                 .executor
-                .start_process(core_exec(params), &context)
+                .start_process(params, &context)
                 .await
                 .map_err(failure)?;
             Ok(ExecResult {

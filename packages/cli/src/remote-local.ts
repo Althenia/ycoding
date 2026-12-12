@@ -20,6 +20,8 @@ import {
   type UsageDashboardInput,
   type UsageDashboardOutput,
   type KeepAwakeStatus,
+  type AutonomyDefaultsInfo,
+  type AutonomyDefaultsSetInput,
   type Project,
   type ProjectDirectory,
   type SessionInfo,
@@ -111,6 +113,8 @@ export type LocalServer = {
   readonly telemetryConsentSet: (input: { readonly enabled: boolean; readonly noticeVersion: 1 }) => Promise<RemoteTelemetryConsent>
   readonly keepAwakeGet: () => Promise<KeepAwakeStatus>
   readonly keepAwakeSet: (enabled: boolean) => Promise<KeepAwakeStatus>
+  readonly autonomyDefaultsGet: () => Promise<AutonomyDefaultsInfo>
+  readonly autonomyDefaultsSet: (input: AutonomyDefaultsSetInput) => Promise<AutonomyDefaultsInfo>
   readonly listPage: (input: { limit: number; cursor?: string }) => Promise<{
     readonly data: readonly SessionInfo[]
     readonly next?: string
@@ -141,6 +145,7 @@ export type LocalServer = {
   readonly coordinationList: () => ReturnType<YCodingClient["coordination"]["list"]>
   readonly coordinationCreate: (input: Parameters<YCodingClient["coordination"]["create"]>[0]) => ReturnType<YCodingClient["coordination"]["create"]>
   readonly coordinationGet: (input: Parameters<YCodingClient["coordination"]["get"]>[0]) => ReturnType<YCodingClient["coordination"]["get"]>
+  readonly coordinationBoard: (input: Parameters<YCodingClient["coordination"]["board"]>[0]) => ReturnType<YCodingClient["coordination"]["board"]>
   readonly coordinationUpdate: (input: Parameters<YCodingClient["coordination"]["update"]>[0]) => ReturnType<YCodingClient["coordination"]["update"]>
   readonly coordinationDelete: (input: Parameters<YCodingClient["coordination"]["delete"]>[0]) => ReturnType<YCodingClient["coordination"]["delete"]>
   readonly coordinationAttach: (input: Parameters<YCodingClient["coordination"]["attach"]>[0]) => ReturnType<YCodingClient["coordination"]["attach"]>
@@ -157,6 +162,7 @@ export type LocalServer = {
   readonly snapshot: (sessionID: string, location: LocalLocation, options?: { readonly limit?: number; readonly before?: string }, signal?: AbortSignal) => Promise<unknown>
   readonly pendingList: (sessionID: string, location: LocalLocation) => Promise<unknown>
   readonly attachmentRead: (sessionID: string, location: LocalLocation, digest: string) => Promise<{ readonly mime: string; readonly bytes: number; readonly data: string }>
+  readonly mcpAppView: (sessionID: string, messageID: string, callID: string) => ReturnType<YCodingClient["mcp"]["app"]["view"]>
   readonly interactionStatus: (sessionID: string, signal?: AbortSignal) => ReturnType<YCodingClient["sessionInteraction"]["status"]>
   readonly interactionPreview: (sessionID: string, generation: string, signal?: AbortSignal) => ReturnType<YCodingClient["sessionInteraction"]["preview"]>
   readonly interactionStop: (sessionID: string, generation: string) => ReturnType<YCodingClient["sessionInteraction"]["stop"]>
@@ -342,6 +348,7 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     coordinationList: () => call(() => client.coordination.list({ signal: AbortSignal.timeout(timeoutMs) })),
     coordinationCreate: (input) => call(() => client.coordination.create(input, { signal: AbortSignal.timeout(timeoutMs) })),
     coordinationGet: (input) => call(() => client.coordination.get(input, { signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationBoard: (input) => call(() => client.coordination.board(input, { signal: AbortSignal.timeout(timeoutMs) })),
     coordinationUpdate: (input) => call(() => client.coordination.update(input, { signal: AbortSignal.timeout(timeoutMs) })),
     coordinationDelete: (input) => call(() => client.coordination.delete(input, { signal: AbortSignal.timeout(timeoutMs) })),
     coordinationAttach: (input) => call(() => client.coordination.attach(input, { signal: AbortSignal.timeout(timeoutMs) })),
@@ -361,6 +368,8 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
       call(() => client.session.pending.list({ sessionID }, request(location, timeoutMs))),
     attachmentRead: (sessionID, location, digest) =>
       call(() => client.session.attachment.read({ sessionID, digest }, request(location, timeoutMs))),
+    mcpAppView: (sessionID, messageID, callID) =>
+      call(() => client.mcp.app.view({ sessionID, messageID, callID }, { signal: AbortSignal.timeout(timeoutMs) })),
     interactionStatus: (sessionID, signal) => call(() => client.sessionInteraction.status({ sessionID }, {
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     })),
@@ -562,6 +571,8 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     integrationCommandCancel: (location, integrationID, attemptID) => call(async () => { await client.integration.command.cancel({ integrationID, attemptID }, request(location, timeoutMs)) }),
     keepAwakeGet: () => call(() => client.keepAwake.get({ signal: AbortSignal.timeout(timeoutMs) })),
     keepAwakeSet: (enabled) => call(() => client.keepAwake.set({ enabled }, { signal: AbortSignal.timeout(timeoutMs) })),
+    autonomyDefaultsGet: () => call(() => client.autonomyDefaults.get({ signal: AbortSignal.timeout(timeoutMs) })),
+    autonomyDefaultsSet: (input) => call(() => client.autonomyDefaults.set(input, { signal: AbortSignal.timeout(timeoutMs) })),
     autonomySet: (sessionID, location, payload) => {
       const deadline = "goal" in payload && typeof payload.goal === "string" ? RemoteLimits.goalSetTimeoutMs : timeoutMs
       return call(() =>

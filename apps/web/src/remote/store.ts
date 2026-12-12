@@ -2,10 +2,11 @@ import { replaceEqualDeep } from "@tanstack/solid-query"
 import { RemoteLimits, isRemoteLatencySample, isRemoteReviewItemID, noticeSequence, type CreateEnrollmentResponse, type RemoteDeviceInfo, type RemoteFamilyActivity, type RemoteTelemetryConsent, type RemoteTelemetryConsentState, parseNoticePage, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import type { OperationName as RemoteOperation } from "./wire-views"
 import { SessionEvent } from "../../../../packages/schema/src/session-event"
+import { Mcp } from "../../../../packages/schema/src/mcp"
 import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
 import type { DeviceAliasResponse } from "@ycoding-ai/remote"
 import { displayDeviceName } from "./device-alias"
-import { externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
+import { boardUpdateGroup, externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
 import { readTaskCosts } from "./usage-read"
 import { isConversationRoot } from "./session-collection"
 import { readTeamTask, type TeamTaskView } from "./team-read"
@@ -37,6 +38,8 @@ import {
   readAggregateID,
   readAutonomy,
   readCompactionHistory,
+  applyRecallEvent,
+  applyLifecycleEvent,
   readCapturedChangesPage,
   readEventSequence,
   readModelRef,
@@ -73,6 +76,7 @@ import { assertRemoteRequestSize, uploadAttachments } from "./attachment-upload"
 import type {
   RemoteRequestOutcome,
   RemoteTransport,
+  RemoteTransportFence,
   RemoteTransportHandlers,
   RemoteTransportStatus,
 } from "./transport"
@@ -265,7 +269,7 @@ export type NoticeSyncState = {
 export type RemoteStoreOptions = {
   readonly http: RemoteHttp
   readonly fetch?: (input: string, init?: RequestInit) => Promise<Response>
-  readonly createTransport: (deviceID: string, handlers: RemoteTransportHandlers) => RemoteTransport
+  readonly createTransport: (deviceID: string, handlers: RemoteTransportHandlers, fence: RemoteTransportFence) => RemoteTransport
   readonly schedule?: (callback: () => void, ms: number) => () => void
   readonly now?: () => number
   readonly monotonicNow?: () => number
@@ -342,6 +346,7 @@ export type RemoteStore = {
   readonly loadOlderMessages: () => Promise<void>
   readonly loadOversizedMessage: (messageID: string) => Promise<void>
   readonly loadImageSource: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string }) => Promise<string>
+  readonly loadMcpApp: (sessionID: string, messageID: string, callID: string) => Promise<Mcp.AppView | undefined>
   readonly loadShellOutputPage: (shellID: string) => Promise<void>
   readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
   readonly runCommand: (input: { readonly command: string; readonly arguments?: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
@@ -791,6 +796,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (scope === undefined) return
     void queryClient.invalidateQueries({ queryKey: remoteKeys.usage(scope) }, { cancelRefetch: false })
     void queryClient.invalidateQueries({ queryKey: remoteKeys.keepAwake(scope) }, { cancelRefetch: false })
+    void queryClient.invalidateQueries({ queryKey: remoteKeys.autonomyDefaults(scope) }, { cancelRefetch: false })
     void queryClient.invalidateQueries({ queryKey: remoteKeys.dots(scope) }, { cancelRefetch: false })
   }
 
@@ -1096,7 +1102,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           if (read.sessionID === item.sessionID) read.live.push({ event: item.event, at })
         }
       }
-      if (hydration !== undefined && hydration.sessionID === item.sessionID && key !== undefined) {
+      if (hydration !== undefined && hydration.sessionID === item.sessionID && (key !== undefined || type === "session.retry.scheduled")) {
         hydration.events.push(item.event)
       }
     }
@@ -1765,10 +1771,23 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       ...snapshot.coveredAssistantIDs,
       ...combined.flatMap((message) => message.kind === "assistant" && !view.messages.some((retained) => retained.id === message.id) ? [message.id] : []),
     ]) }
-    let hydrated: SessionView = { ...view, messages: carryStreamedText(view.messages, owned.streamed) }
-    let watermark = snapshot.watermark
-    for (const event of owned.events) {
+    const streamed = new Map(owned.streamed)
+    const coveredRetries = new Map<string, number>()
+    for (const [index, event] of owned.events.entries()) {
+      if (typeof event !== "object" || event === null || Reflect.get(event, "type") !== "session.retry.scheduled") continue
+      const data = Reflect.get(event, "data")
+      const id = typeof data === "object" && data !== null ? Reflect.get(data, "assistantMessageID") : undefined
+      if (typeof id !== "string") continue
+      for (const key of streamed.keys()) if (key.startsWith(`${id}:`)) streamed.delete(key)
       const { seq } = readEventSequence(event)
+      if (seq !== undefined && seq <= snapshot.watermark) coveredRetries.set(id, index)
+    }
+    let hydrated: SessionView = { ...view, messages: carryStreamedText(view.messages, streamed) }
+    let watermark = snapshot.watermark
+    for (const [index, event] of owned.events.entries()) {
+      const { seq } = readEventSequence(event)
+      const assistantID = ephemeralAssistantID(event)
+      if (assistantID !== undefined && index < (coveredRetries.get(assistantID) ?? -1)) continue
       if (seq !== undefined && seq <= watermark || !acceptsPartEvent(sessionID, event, ephemeralPartKey(event))) continue
       hydrated = applySessionEvent(hydrated, event, now())
       if (seq !== undefined) watermark = seq
@@ -2138,6 +2157,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           latency.recordClient("transcript.load", monotonicNow() - transcriptStarted)
       }))
       void loadCompactionHistory(sessionID, token)
+      if (transport !== undefined) void loadRecall(transport, sessionID, token)
       view.messages.filter((message) => message.kind === "oversized" && message.state === "pending").forEach((message) => { void loadOversizedMessage(message.id) })
       const owner = transport
       if (teamWatching && owner !== undefined && container.state.team !== undefined) void loadTeam(owner, token, container.state.team.rootID, undefined, true)
@@ -2711,6 +2731,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const watermark = view.watermark
     if (watermark !== undefined && logged.every((event) => event.seq < watermark)) return
     setState({ view: applySessionEvent(view, newest.event, now()) })
+  }
+
+  const loadRecall = async (owner: RemoteTransport, sessionID: string, token: number) => {
+    const outcome = await owner.request("session.log", { sessionID, input: { after: 0, follow: false } })
+    if (outcome.status !== "ok" || token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
+    const recall = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "recall") : undefined
+    const lifecycle = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "lifecycle") : undefined
+    const view = container.state.view
+    if (view?.id !== sessionID) return
+    const recalled = Array.isArray(recall) ? recall.reduce<SessionView>((next, event) => applyRecallEvent(next, event), view) : view
+    const folded = Array.isArray(lifecycle) ? lifecycle.reduce<SessionView>((next, event) => applyLifecycleEvent(next, event), recalled) : recalled
+    if (folded !== view) setState({ view: folded })
   }
 
   const reconcileLogAfter = async (owner: RemoteTransport, sessionID: string, token: number, after: number) => {
@@ -3379,6 +3411,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         onEvents: (sessionID, events) => {
           if (!isCurrentConnection(created)) return
           for (const event of events) {
+            if (typeof event === "object" && event !== null && Reflect.get(event, "type") === "coordination.updated") {
+              const scope = currentScope()
+              const groupID = boardUpdateGroup(event, sessionID)
+              if (scope && sessionID === container.state.activeSessionID && groupID !== undefined) {
+                void queryClient.invalidateQueries({ queryKey: remoteKeys.swarmBoard(scope, sessionID, groupID), exact: true })
+              }
+              continue
+            }
             if (typeof event === "object" && event !== null && Reflect.get(event, "type") === "session.interaction.changed") {
               const generation = interactionEventGeneration(event, sessionID)
               if (sessionID === container.state.activeSessionID && generation !== undefined) interaction.change(generation)
@@ -3392,6 +3432,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         onReconnect: () => {
           if (!isCurrentConnection(created)) return
           void reloadAfterReconnect(created)
+        },
+      }, {
+        revision: () => ({ deviceID: container.state.activeDeviceID, generation: container.state.generation, sessionID: container.state.activeSessionID }),
+        admit: (request) => {
+          const issued = request.issuedRevision as { readonly deviceID?: string; readonly generation: number; readonly sessionID?: string }
+          return isCurrentConnection(created) && created.status().kind === "open" && container.state.activeDeviceID === issued.deviceID &&
+            container.state.generation === issued.generation && container.state.activeSessionID === issued.sessionID
         },
       })
       transport = created
@@ -3750,6 +3797,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     reloadMessages,
     loadOlderMessages,
     loadOversizedMessage,
+    loadMcpApp: async (sessionID, messageID, callID) => {
+      const owner = transport
+      const token = selectionToken
+      if (!owner || owner.status().kind !== "open" || container.state.activeSessionID !== sessionID) return undefined
+      const outcome = await owner.request("mcp.app.view", { sessionID, input: { messageID, callID }, timeoutMs: 10_000 })
+      if (transport !== owner || owner.status().kind !== "open" || selectionToken !== token || container.state.activeSessionID !== sessionID || outcome.status !== "ok") return undefined
+      const value = outcome.value
+      if (!value || typeof value !== "object" || !("data" in value)) return undefined
+      return Mcp.isAppView(value.data) ? value.data : undefined
+    },
     loadImageSource: (input) => {
       const owner = transport
       if (!owner || owner.status().kind !== "open" || input.deviceID !== container.state.activeDeviceID)

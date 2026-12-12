@@ -64,6 +64,7 @@ import {
   restoreSessionSubmission,
   retainSessionSubmission,
   type AutonomyChange,
+  type AutonomyDefaultsServer,
   type AutonomyState,
   type SessionSubmissionRetry,
 } from "../../util/session-autonomy"
@@ -73,6 +74,10 @@ import { modelVariantIDs } from "../../util/model"
 import { openBtwSession, steerBtwConclusion } from "../../util/session"
 import { establishLandingSession, landingAutonomyOf, landingAutonomyPayloads } from "../../util/landing-session"
 import type { ModelDaybreak, ModelRef, SessionAutonomyView } from "@ycoding-ai/client"
+import { V5ClientError } from "@ycoding-ai/client/v5"
+
+const interruptConfirmationMs = 5_000
+const interruptReplyMs = 5_000
 
 registerYCodingSpinner()
 
@@ -307,6 +312,10 @@ export function Prompt(props: PromptProps) {
     const result = await client.api.session.autonomy.set({ sessionID, payload })
     props.onAutonomyUpdated?.(sessionID, result)
   }
+  const autonomyDefaults: AutonomyDefaultsServer = {
+    get: () => client.api.autonomyDefaults.get(),
+    set: (change) => client.api.autonomyDefaults.set(change),
+  }
   const renderer = useRenderer()
   const exit = useExit()
   const { theme, syntax } = useTheme()
@@ -469,7 +478,15 @@ export function Prompt(props: PromptProps) {
     extmarkToPart: new Map(),
   })
   let interruptDeadline = 0
-  createEffect(on([() => props.sessionID, status], () => { interruptDeadline = 0 }))
+  let interruptAttempt: AbortSignal | undefined
+  const resetInterrupt = () => {
+    interruptDeadline = 0
+    interruptAttempt = undefined
+  }
+  createEffect(on([() => props.sessionID, status], resetInterrupt))
+  onCleanup(data.on("session.execution.started", (event) => {
+    if (event.data.sessionID === props.sessionID) resetInterrupt()
+  }))
   const temporaryAttachments = new Map<string, ClipboardTemporary>()
   const predictionShortcut = Keymap.useShortcut("prompt.prediction.accept")
   const predictionEligible = createMemo(() => {
@@ -665,26 +682,40 @@ export function Prompt(props: PromptProps) {
         enabled: status() === "running" || automationOrGoalActive(),
         run: (_input: string | undefined, event?: KeyEvent) => {
           const sessionID = props.sessionID
-          if (!sessionID) return
+          if (!sessionID || interruptAttempt) return
           if (event) {
-            if (auto()?.visible || !input.focused) return
+            if (event.eventType === "repeat" || auto()?.visible || !input.focused) return
             if (store.mode === "shell") {
               setStore("mode", "normal")
               return
             }
             const now = performance.now()
             if (interruptDeadline <= now) {
-              interruptDeadline = now + 5000
-              dialog.clear()
+              interruptDeadline = now + interruptConfirmationMs
+              toast.show({ variant: "info", message: "Press again to interrupt the Session", duration: interruptConfirmationMs })
               return
             }
           }
           interruptDeadline = 0
-          void client.api.session.interrupt({ sessionID }).catch((error) => {
-            if (!disposed && props.sessionID === sessionID)
+          const signal = AbortSignal.timeout(interruptReplyMs)
+          interruptAttempt = signal
+          toast.show({ message: "Interrupt requested", variant: "info" })
+          void client.api.session.interrupt({ sessionID }, { signal }).then(() => {
+            if (interruptAttempt === signal && status() === "idle") interruptAttempt = undefined
+          }).catch((error) => {
+            if (disposed || props.sessionID !== sessionID || interruptAttempt !== signal) return
+            if (signal.aborted || (error instanceof V5ClientError && error.status === "unknown")) {
+              toast.show({
+                title: "Interrupt not confirmed",
+                message: signal.aborted ? "No reply within 5 seconds. Check the Session’s activity." : errorMessage(error),
+                variant: "error",
+              })
+            } else {
+              interruptAttempt = undefined
               toast.show({ title: "Failed to interrupt", message: errorMessage(error), variant: "error" })
+            }
           })
-          dialog.clear()
+          if (!event) dialog.clear()
         },
       },
       {
@@ -877,7 +908,7 @@ export function Prompt(props: PromptProps) {
         palette: true,
         slash: { name: "autonomous" },
         run: async () => {
-          dialog.replace(() => <DialogAutonomous autonomy={() => props.autonomy} save={saveAutonomy} />)
+          dialog.replace(() => <DialogAutonomous autonomy={() => props.autonomy} save={saveAutonomy} defaults={autonomyDefaults} />)
         },
       },
       {
@@ -2197,8 +2228,8 @@ export function Prompt(props: PromptProps) {
         return
       }
       // If not all candidates are valid files, fall through to text handling.
-    } else {
-      const filepath = pastedFilepath(pastedContent, terminalEnvironment.platform)
+    } else if (candidates.length === 1) {
+      const filepath = candidates[0]
       const isUrl = /^(https?):\/\//.test(filepath)
       if (!isUrl) {
         const attachment = await readLocalAttachment(filepath)
@@ -2536,11 +2567,10 @@ export function Prompt(props: PromptProps) {
                 // Windows ConPTY/Terminal often sends CR-only newlines in bracketed paste
                 // Replace CRLF first, then any remaining CR
                 const normalizedText = decodePasteBytes(event.bytes).replace(/\r\n/g, "\n").replace(/\r/g, "\n")
-                const pastedContent = normalizedText.trim()
 
                 // Windows Terminal <1.25 can surface image-only clipboard as an
                 // empty bracketed paste. Windows Terminal 1.25+ does not.
-                if (!pastedContent) {
+                if (!normalizedText) {
                   keymap.dispatch("prompt.paste")
                   return
                 }

@@ -1,3 +1,5 @@
+mod common;
+
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -5,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use ycoding_schema::{JsonValue, LosslessString, parse_json};
 use ycoding_store::{
-    Catalog, KeyPart, Metadata, Options, Store, TableDeclaration, TableSpec, artifacts, backup,
-    mcp_events, model_incident,
+    Catalog, KeyPart, Metadata, Options, Store, TableDeclaration, TableSpec, backup,
+    database_format, mcp_events, model_incident,
     native::{self, DatabaseKind},
     project, resources, session,
     session::Document,
@@ -119,10 +121,8 @@ fn target() -> Catalog {
 }
 
 fn without(names: &[&str]) -> Catalog {
-    let tables = target()
-        .tables()
-        .iter()
-        .copied()
+    let tables = common::with_removed(target().tables())
+        .into_iter()
         .filter(|table| !names.contains(&table.name) && !ADDED_SINCE_USAGE.contains(&table.name))
         .collect::<Vec<_>>();
     Catalog::new(1, Box::leak(tables.into_boxed_slice()))
@@ -468,7 +468,7 @@ fn strip_origin(path: &Path) {
 fn the_current_catalog_registers_seven_new_tables_only_in_core() {
     let current = target();
     assert_eq!(current.version, 5);
-    assert_eq!(current.tables().len(), 65);
+    assert_eq!(current.tables().len(), 52);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -505,8 +505,8 @@ fn the_current_catalog_registers_seven_new_tables_only_in_core() {
         .collect::<Vec<_>>();
     bootstrap.sort();
     let mut expected = vec![
-        artifacts::MigrationTable::NAME,
-        artifacts::DatabaseFormatTable::NAME,
+        database_format::MigrationTable::NAME,
+        database_format::DatabaseFormatTable::NAME,
         native::ProvenanceTable::NAME,
     ];
     expected.sort();
@@ -602,6 +602,10 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
         );
     }
     for (name, rows) in &before {
+        if common::removed(name) {
+            assert!(!after.contains_key(name), "{name}");
+            continue;
+        }
         if name == "session" {
             let current = rows
                 .iter()
@@ -674,6 +678,10 @@ fn head_store(directory: &Directory) -> PathBuf {
 
 fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
     for (name, rows) in before {
+        if common::removed(name) {
+            assert!(!after.contains_key(name), "{name}");
+            continue;
+        }
         if name == "storage_metadata" {
             for key in [
                 "physical_format",
@@ -752,6 +760,49 @@ fn a_sealed_current_pruning_backup_allows_startup_without_any_write_or_copy() {
 }
 
 #[test]
+fn three_starts_preserve_the_first_pruning_backup_and_marker() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = Store::initialize(&path, Options::core(), target(), identity()).unwrap();
+    store
+        .submit(|tx| tx.put::<session::SessionTable>(&session_row("ses_root", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.shutdown().unwrap();
+
+    let backup = backup::path(&path);
+    let marker = backup::marker(&path);
+    assert!(!backup.exists() && !marker.exists());
+    let start = || {
+        assert_eq!(run(&path).unwrap(), Outcome::Current);
+        let store = open(&path);
+        let status = store.prepare_pruning(NOW, plenty).unwrap();
+        store.shutdown().unwrap();
+        status
+    };
+    assert_eq!(start(), backup::Status::Ready);
+    let sealed = std::fs::read(&backup).unwrap();
+    let completion = std::fs::read(&marker).unwrap();
+    let second = start();
+    let after_second = std::fs::read(&backup).unwrap();
+    assert_eq!(start(), backup::Status::Ready);
+    assert_eq!(second, backup::Status::Ready);
+    assert!(sealed == after_second && std::fs::read(&backup).unwrap() == sealed);
+    assert_eq!(std::fs::read(&marker).unwrap(), completion);
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&backup)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    assert!(run(&path).is_err());
+    assert_eq!(std::fs::metadata(backup).unwrap().len(), 0);
+    assert_eq!(std::fs::read(marker).unwrap(), completion);
+}
+
+#[test]
 fn an_unclean_store_recovers_committed_rows_at_startup() {
     let directory = Directory::new();
     let path = directory.database();
@@ -765,9 +816,26 @@ fn an_unclean_store_recovers_committed_rows_at_startup() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(17));
+    assert!(matches!(
+        redb::ReadOnlyDatabase::open(&path),
+        Err(redb::DatabaseError::RepairAborted)
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
 
     assert_eq!(run(&path).unwrap(), Outcome::Current);
     drop(redb::ReadOnlyDatabase::open(&path).unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let store = open(&path);
     assert!(
         store
@@ -783,12 +851,145 @@ fn an_unclean_store_recovers_committed_rows_at_startup() {
 }
 
 #[test]
+fn an_unclean_store_is_not_replaced_if_its_sealed_backup_fails_validation() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = Store::initialize(&path, Options::core(), target(), identity()).unwrap();
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "seed_unclean_store", "--ignored"])
+        .env("YCODING_UNCLEAN_STORE", &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+    assert!(matches!(
+        redb::ReadOnlyDatabase::open(&path),
+        Err(redb::DatabaseError::RepairAborted)
+    ));
+
+    let backup = backup::path(&path);
+    let marker = backup::marker(&path);
+    let corrupt = vec![
+        0;
+        std::fs::metadata(&backup)
+            .unwrap()
+            .len()
+            .try_into()
+            .unwrap()
+    ];
+    std::fs::remove_file(&backup).unwrap();
+    std::fs::write(&backup, corrupt).unwrap();
+    let files = [path.clone(), backup, marker];
+    let before = files.each_ref().map(|file| std::fs::read(file).unwrap());
+    assert!(run(&path).is_err());
+    assert_eq!(
+        files.each_ref().map(|file| std::fs::read(file).unwrap()),
+        before
+    );
+    assert_eq!(
+        std::fs::read_dir(&directory.0).unwrap().count(),
+        files.len()
+    );
+}
+
+#[test]
 #[ignore = "subprocess-only abrupt-exit fixture"]
 fn seed_unclean_store() {
     let path = PathBuf::from(std::env::var_os("YCODING_UNCLEAN_STORE").unwrap());
     let store = open(&path);
     seed(&store);
+    store.shutdown().unwrap();
+    let database = redb::Database::open(&path).unwrap();
+    database.begin_write().unwrap().commit().unwrap();
     std::process::exit(17);
+}
+
+#[test]
+fn killed_writer_reopens_without_repair_or_uncommitted_rows() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = Directory::new();
+    let path = directory.database();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "hold_uncommitted_write",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("YCODING_UNCOMMITTED_STORE", &path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::scope(|scope| {
+        let (ready, writing) = mpsc::sync_channel(1);
+        scope.spawn(move || {
+            let reached = BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line == "UNCOMMITTED-WRITE");
+            ready.send(reached).unwrap();
+        });
+        let reached = writing.recv_timeout(Duration::from_secs(30));
+        let killed = child.kill();
+        assert!(!child.wait().unwrap().success());
+        assert!(reached.unwrap());
+        killed.unwrap();
+    });
+
+    let probe = directory.0.join("reopen-probe.redb");
+    std::fs::copy(&path, &probe).unwrap();
+    drop(
+        redb::Database::builder()
+            .set_repair_callback(redb::RepairSession::abort)
+            .open(probe)
+            .expect("reopen without full allocator repair"),
+    );
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    let store = open(&path);
+    let snapshot = store.snapshot().unwrap();
+    for (id, exists) in [("ses_root", true), ("ses_uncommitted", false)] {
+        let key = tuple_key(&[KeyPart::String(&s(id))]);
+        assert_eq!(
+            snapshot
+                .get::<session::SessionTable>(&key)
+                .unwrap()
+                .is_some(),
+            exists
+        );
+    }
+    drop(snapshot);
+    store.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "subprocess-only fixture killed during a write"]
+fn hold_uncommitted_write() {
+    use std::io::Write;
+
+    let path = PathBuf::from(std::env::var_os("YCODING_UNCOMMITTED_STORE").unwrap());
+    let store = Store::initialize(&path, Options::core(), target(), identity()).unwrap();
+    seed(&store);
+    store
+        .submit::<(), _>(|tx| {
+            session::SessionTable::insert(tx, &session_row("ses_uncommitted", None))?;
+            println!("UNCOMMITTED-WRITE");
+            std::io::stdout().flush().unwrap();
+            loop {
+                std::thread::park();
+            }
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
 }
 
 #[test]
@@ -1276,7 +1477,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 65);
+    assert_eq!(names.len(), 52);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

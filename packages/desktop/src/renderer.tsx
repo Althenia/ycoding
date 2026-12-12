@@ -6,7 +6,7 @@ import { browserScriptPermission } from "@ycoding-ai/client/tool-display"
 import { batch, createContext, createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, useContext, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { ComposerToolbar, revealComposerControls } from "../../../apps/web/src/remote/ui/composer-toolbar"
-import type { ConnectionState, FormAnswer, FormRequest, Messages, PendingRequests, PermissionRequest, ComposerCatalog, PromptAgent, PromptFile, RequestReply, SessionItem, ModelSelection, ShellOutput, UsageRange, RevertInput, SetAutonomyInput, SettingsMutationInput, ProjectMutationInput, WorkspaceMutationInput, PinRequest } from "./contract"
+import type { ConnectionState, FormAnswer, FormRequest, Messages, PendingRequests, PermissionRequest, ComposerCatalog, AutonomyCategory, AutonomyDefaultsSnapshot, SetAutonomyDefaultsInput, PromptAgent, PromptFile, RequestReply, SessionItem, ModelSelection, ShellOutput, UsageRange, RevertInput, SetAutonomyInput, SettingsMutationInput, ProjectMutationInput, WorkspaceMutationInput, PinRequest } from "./contract"
 import { desktop as api } from "./bridge"
 import { createEventRefresh, eventSessionID } from "./event-refresh"
 import { createPromptVisibility } from "./prompt-visibility"
@@ -14,6 +14,7 @@ import { createClientTelemetry } from "./client-telemetry"
 import { createDesktopAttention, createDesktopAudio } from "./attention"
 import { ActiveQuestionCard } from "./active-questions"
 import { DesktopDiffView } from "./diff-view"
+import { IntelligentUiTurnCards } from "./intelligent-ui"
 import { Keyed } from "./keyed"
 import { KEYBOARD_ACTIONS, desktopShortcut, keyboardBindings, parseKeyboardOverrides, shortcutLabel, type KeyboardOverrides } from "./keyboard"
 import { KeyboardSettings } from "./keyboard-settings"
@@ -26,15 +27,24 @@ import { TerminalInspector } from "./terminal-inspector"
 import { createEditorContext, EditorContextControl, type EditorAdmission } from "./editor-context"
 import { PASTE_STORAGE_KEY, expandPastedPrompt, expandPastedText, livePasted, parsePasteMode, placePaste, type PasteMode } from "./paste"
 import { composerByteLimit, composerFileLimit, hasTransferFiles, inlineFileSize, transferredFiles } from "./composer-files"
-import type { DesktopAPI, DesktopSource, IntegrationMutationInput, IntegrationAttempt, McpMutationInput, SessionManageInput, SystemManageInput, DisplayValue, Selection, UpdateCheckResult, ArtifactInput, ArtifactMutationInput, ArtifactMutationResult, ArtifactPreviewKind, ArtifactScope, SessionSnapshot, MemoryScope } from "./contract"
+import type { DesktopAPI, DesktopSource, IntegrationMutationInput, IntegrationAttempt, McpMutationInput, SessionManageInput, SystemManageInput, DisplayValue, Selection, UpdateCheckResult, SessionSnapshot, MemoryScope } from "./contract"
 import { schemeStylesheet } from "../../../apps/web/src/theme/schemes"
 import { Icon as WebIcon, type IconName as WebIconName } from "../../../apps/web/src/ui/icon"
 import { PendingPreview } from "../../../apps/web/src/remote/ui/pending-preview"
 import { MessageDelete } from "../../../apps/web/src/remote/ui/message-delete"
 import { ordinarySession } from "./sessions"
 import { Markdown, MarkdownClipboard } from "../../../apps/web/src/remote/ui/markdown"
+import { LifecycleEntryView, RecallEntryView } from "../../../apps/web/src/remote/ui/recall-entry"
+import { recordPlacements, transcriptRecords, type TranscriptRecord } from "./recall"
+import { foldRecallEvents } from "@ycoding-ai/client/cue-recall"
+import { foldLifecycleEvents } from "@ycoding-ai/client/lifecycle"
 import { createInteractionControl, interactionControlVisible, interactionEventGeneration, readInteractionStatus, type InteractionView } from "../../../apps/web/src/remote/interaction-control"
 import { InteractionControl, InteractionPreview } from "../../../apps/web/src/remote/ui/interaction-control"
+import { McpApp } from "../../../apps/web/src/remote/ui/mcp-app"
+import { McpAppResult, type OpenMcpApp } from "../../../apps/web/src/remote/ui/mcp-app-result"
+import { SwarmBoard, swarmBoardView } from "../../../apps/web/src/remote/ui/swarm-board"
+import { boardUpdateGroup } from "../../../apps/web/src/remote/coordination"
+import { railGroupPartitions } from "./form-rules"
 import { chromeInteractionURL } from "./interaction-request"
 import { WORKSPACE_DESTINATIONS, SharedActivityBar, SharedTrace, SharedListColumn, SharedSessionGroups, clampListWidth, type SharedActivityItem, type SharedSessionGroup, SharedCompanionSurface, SharedCompanionTabs, SharedConversationHeader, SharedMessageTurn, SharedContextRingButton, SharedContextBreakdownPanel, SharedTurnHead, SharedRadioGroup, SharedCompactionDivider, SharedEditedFilesCard, SharedActivitySurface, SharedPageSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface, SharedLoadingSkeleton } from "../../../apps/web/src/remote/ui/shared-workspace"
 import { DESKTOP_THEMES, isDesktopThemeID, resolveDesktopTheme, DESKTOP_BUILT_IN_SLASH_COMMANDS, desktopSlashCommand, userDeliveryStates, userPendingInputs, assistantReplyText, validateFolderSegment, parsePromptStashes, pushPromptStash, formatQuotaProviders, formatCount, formatCompactCount, formatDurationMs, formatUsd, type DesktopThemeID, activeFields, appendPage, buildAnswer, chooseModel, chooseProfile, choiceFor, choiceProblem, composerTrigger, initialValues, insertCompletion, invalidIndexes, restoredPrompt, modelLabel, pagedItems, pagingFor, problemOf, profileLabel, railGroups, restoresFocus, sameSelection, samePaging, searchTerm, selectionFor, composerSlash, valueFor, variantsFor, visibleModels, withValue, workspaceBase, classifyDesktopSynthetic, dotSteerDisplay, visibleDesktopMessages, turnEditPlacements, groupAssistantParts, toolDisplaySummary, effortStopsFor, effortStopIndex, effortStopFraction, insertTextAtSelection, isEditableKeyboardTarget, isStandardEditShortcut, sessionState, type PastedText, type StashedPrompt, type Activity, type Field, type FocusAt, type MentionPick, type ModelChoice, type SlashAction, type Paging, type Value, railGroupLabels, railGroupOrder } from "./form-rules"
@@ -47,6 +57,7 @@ import "../../../apps/web/src/styles/tokens.css"
 import "../../../apps/web/src/styles/workspace-shell.css"
 import "./tokens.css"
 import "./style.css"
+import "./intelligent-ui.css"
 import "./compact.css"
 import { containDialogFocus, ResponsiveLayer, swipeDismiss, watchDesktopViewport } from "./responsive-layer"
 
@@ -352,6 +363,29 @@ function ProjectCoordination(props: { readonly group: import("./contract").Proje
   const model = (id: string) => { const value = record(id)?.model; return value ? `${value.providerID}/${value.id}` : "Model not reported" }
   const canonical = (directory: string) => props.repositories.find(repository => repository.directory === directory)?.projectWorktree ?? "Canonical path not reported"
   return <div class="desktop-coordination" data-project-coordination><div class="desktop-coordination-main"><details class="desktop-project-ownership" aria-label="Ownership & drivers"><summary>Ownership &amp; Driver Representation <span>{formatCount(members().length)} members</span></summary><p>Master Session · {props.group.master.title} · {props.group.master.sessionID}</p><ul class="desktop-ownership"><For each={members()}>{member => <li><strong>{member.title}</strong><span>Owner: {member.owner ? `${member.owner.title} · ${member.owner.sessionID}` : "Not reported"}</span><span>Driven by: {member.drivenBy ? `${member.drivenBy.title} · ${member.drivenBy.sessionID}` : "Not reported"}</span></li>}</For></ul></details><div class="desktop-table-scroll"><table aria-label="Member Sessions" class="desktop-coordination-table"><thead><tr><th>Member Title &amp; ID</th><th>State</th><th>Location</th><th>Model</th><th>Pending</th><th>Actions</th></tr></thead><tbody><For each={members()}>{member => <tr aria-selected={selected()?.sessionID === member.sessionID}><td><button type="button" class="desktop-row-select" onClick={() => setSelectedID(member.sessionID)}><strong>{member.title}</strong><small>{member.sessionID}</small></button></td><td>{member.state}</td><td><code>{member.location.directory}</code><small>Canonical: {canonical(member.location.directory)}</small></td><td>{model(member.sessionID)}</td><td>{formatCount(member.pending.length)}</td><td><button type="button" class="rl-btn" onClick={() => props.onOpen(member.sessionID)}>Open</button></td></tr>}</For></tbody></table></div><Show when={!members().length}><p>No member Sessions reported.</p></Show><details aria-label="Pending requests & escalations" class="desktop-blockers"><summary>Pending Requests &amp; Escalations <span>{formatCount(members().reduce((total, member) => total + member.pending.length, 0))}</span></summary><For each={members().flatMap(member => member.pending.map(request => ({ member, request })))} fallback={<p>No pending requests reported by this Project.</p>}>{entry => <article><div><strong>{entry.member.title} · {entry.request.kind}</strong><p>{entry.request.summary}</p><small>{entry.request.requestID}</small></div><button type="button" class="rl-btn" onClick={() => props.onOpen(entry.member.sessionID)}>Review in Session</button></article>}</For></details></div><aside class="desktop-selected-inspector" aria-label="Selected member"><Show when={selected()} fallback={<p>Select a member Session to inspect it.</p>}>{member => <><h2>{member().title}</h2><p>{member().sessionID} · {member().state}</p><dl><dt>Owner</dt><dd>{member().owner?.title ?? "Not reported"}</dd><dt>Driver</dt><dd>{member().drivenBy?.title ?? "Not reported"}</dd><dt>Working folder</dt><dd>{member().location.directory}</dd><dt>Canonical path</dt><dd>{canonical(member().location.directory)}</dd><dt>Model</dt><dd>{model(member().sessionID)}</dd><dt>Pending requests</dt><dd>{formatCount(member().pending.length)}</dd><dt>Last activity</dt><dd>{new Date(member().lastActivity).toLocaleString()}</dd></dl><button type="button" class="rl-btn" onClick={() => props.onOpen(member().sessionID)}>Open member Session</button><button type="button" class="rl-btn" onClick={() => props.onOpen(props.group.master.sessionID)}>Open Master</button></>}</Show></aside></div>
+}
+
+function DesktopSwarmBoard(props: { readonly groupID: string; readonly masterSessionID: string; readonly onOpen: (id: string) => void }) {
+  const [open, setOpen] = createSignal(false)
+  const board = observe(() => {
+    const revision = connection().revision
+    return {
+      queryKey: ["swarm-board", ...scope(), props.groupID, props.masterSessionID] as const,
+      queryFn: () => revision === undefined ? Promise.reject(new Error("Choose the current Project."))
+        : api.swarmBoard({ groupID: props.groupID, masterSessionID: props.masterSessionID, revision }),
+      enabled: reading() && revision !== undefined && open(),
+    }
+  })
+  onCleanup(api.onEvent((event) => {
+    if (open() && reading() && boardUpdateGroup(event, props.masterSessionID) === props.groupID) board.refetch()
+  }))
+  return <details class="st-section" aria-label="Swarm Board" onToggle={(event) => setOpen(event.currentTarget.open)}><summary>Swarm Board</summary>
+    <Show when={open()}>
+      <Show when={board.result().isPending}><p role="status">Reading Swarm Board…</p></Show>
+      <Show when={board.result().isError}><p role="alert">{failure(board.result().error, "Swarm Board could not be read.")}</p><button type="button" class="rl-btn" onClick={board.refetch}>Refresh Board</button></Show>
+      <Show when={reading() && !board.result().isError ? board.result().data : undefined}>{(value) => <SwarmBoard view={() => swarmBoardView(value())} onOpenSession={props.onOpen} />}</Show>
+    </Show>
+  </details>
 }
 
 function WorkspaceTargetPicker(props: { readonly directory: string; readonly locked: boolean; readonly onApply: (directory: string) => void; readonly onBrowse: () => void; readonly onClose: () => void }) {
@@ -710,10 +744,10 @@ function FolderExplorerDialog(props: { options: FolderOptions }) {
   </DesktopDialog>
 }
 
-type UtilityKind = "connect" | "mcp" | "diff" | "status" | "debug" | "agents" | "skills" | "browser" | "pair" | "remote" | "artifacts" | "plugins" | "dots" | "help" | "themes"
+type UtilityKind = "connect" | "mcp" | "diff" | "status" | "debug" | "agents" | "skills" | "browser" | "pair" | "remote" | "plugins" | "dots" | "help" | "themes"
 type UtilityOptions = { readonly kind: UtilityKind; readonly source?: DesktopSource; readonly sessionID?: string; readonly directory?: string; readonly diffMode?: "git" | "branch"; readonly insert?: (value: string) => void; readonly chooseAgent?: (agent: { readonly id: string; readonly name: string }) => void }
 const [utilityDialog, setUtilityDialog] = createSignal<UtilityOptions>()
-const utilityKinds: readonly string[] = ["connect", "mcp", "diff", "status", "debug", "agents", "skills", "browser", "pair", "remote", "artifacts", "plugins", "dots", "help"]
+const utilityKinds: readonly string[] = ["connect", "mcp", "diff", "status", "debug", "agents", "skills", "browser", "pair", "remote", "plugins", "dots", "help"]
 const [commandOwner, setCommandOwner] = createSignal<{ sessionID?: string; canSendToParent?: () => boolean; interactionActions?: () => readonly PaletteAction[]; run: (name: string, args: string) => Promise<boolean> }>()
 const sessionCommands = new Set(["compact", "autonomous", "goal", "daybreak", "rename", "fork", "move", "undo", "redo", "terminals", "session-actions", "processes", "background", "variants", "find", "timeline", "copy", "export", "archive", "unarchive", "delete", "share", "unshare", "parent", "next-child", "previous-child", "btw", "btw-send", "suggest", "cd", "sleep", "wake"])
 type StashOptions = { readonly draft: () => StashedPrompt; readonly update: (draft: StashedPrompt) => void; readonly directory?: string }
@@ -1130,21 +1164,15 @@ function UsageTools() {
   </section>
 }
 
-export function artifactReferenceOf(value: unknown, source?: DesktopSource): ArtifactInput | undefined {
-  const scope = field(value, "scope"), kind = field(value, "kind"), id = word(field(value, "id"))
-  if ((scope !== "project" && scope !== "global") || (kind !== "skill" && kind !== "command" && kind !== "agent" && kind !== "plugin") || !id) return undefined
-  return { scope, kind, id, ...(source === undefined ? {} : { source }) }
-}
-
 function SystemDialog(props: { options: UtilityOptions }) {
-  const tabs = ["Status & Debug", "Agents & Skills", "Browser", "Remote & Pairing", "Artifacts & Plugins", "Dots"] as const
-  const initial = props.options.kind === "agents" || props.options.kind === "skills" ? tabs[1] : props.options.kind === "browser" ? tabs[2] : props.options.kind === "remote" || props.options.kind === "pair" ? tabs[3] : props.options.kind === "artifacts" || props.options.kind === "plugins" ? tabs[4] : props.options.kind === "dots" ? tabs[5] : tabs[0]
+  const tabs = ["Status & Debug", "Agents & Skills", "Browser", "Remote & Pairing", "Plugins", "Dots"] as const
+  const initial = props.options.kind === "agents" || props.options.kind === "skills" ? tabs[1] : props.options.kind === "browser" ? tabs[2] : props.options.kind === "remote" || props.options.kind === "pair" ? tabs[3] : props.options.kind === "plugins" ? tabs[4] : props.options.kind === "dots" ? tabs[5] : tabs[0]
   const [tab, setTab] = createSignal<(typeof tabs)[number]>(initial)
   const [actionTab, setActionTab] = createSignal<(typeof tabs)[number]>()
   const noticeTabs: Record<string, (typeof tabs)[number]> = {
     Skills: tabs[1], "Session skills": tabs[1],
     Browser: tabs[2], "Browser tabs": tabs[2], "Isolated browser": tabs[2], "Isolated browser tabs": tabs[2],
-    Remote: tabs[3], Artifacts: tabs[4], Plugins: tabs[4], Dots: tabs[5],
+    Remote: tabs[3], Plugins: tabs[4], Dots: tabs[5],
   }
   const input = () => ({ sessionID: props.options.sessionID, directory: props.options.directory })
   const snapshot = observe(() => ({ queryKey: ["system", ...scope(), input()] as const, queryFn: () => api.systemSnapshot(input()), enabled: reading() }))
@@ -1198,7 +1226,7 @@ function SystemDialog(props: { options: UtilityOptions }) {
   return <DesktopDialog title="System and Session tools" kind={tab() === "Agents & Skills" ? "agents" : tab() === "Browser" ? "browser" : "system"} navigation={<div class="desktop-dialog__tabs" role="tablist" aria-label="System tools"><For each={tabs}>{(label, index) => <button type="button" role="tab" aria-selected={tab() === label} tabindex={tab() === label ? 0 : -1} onClick={() => setTab(label)} onKeyDown={(event) => { const next = event.key === "ArrowRight" ? (index() + 1) % tabs.length : event.key === "ArrowLeft" ? (index() + tabs.length - 1) % tabs.length : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : undefined; if (next !== undefined) { event.preventDefault(); setTab(tabs[next]!); event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('button[role="tab"]')[next]?.focus() } }}>{label}</button>}</For></div>} onClose={() => setUtilityDialog(undefined)}>
     <div class="desktop-dialog__toolbar"><button type="button" class="rl-btn" disabled={actions.busy()} onClick={() => { actions.reset(); setChanged(undefined); snapshot.refetch(); if (tab() === tabs[1]) catalog.refetch() }}><Icon name="refresh" />Refresh status</button></div>
     <Show when={tab() !== tabs[1] && snapshot.result().isPending}><p role="status">Reading status…</p></Show><Show when={tab() !== tabs[1] && snapshot.result().isError}><p role="alert">{failure(snapshot.result().error, "Status could not be read.")}</p></Show><Show when={actionTab() === tab() && actions.error()}><p role="alert">{actions.error()}</p></Show>
-    <For each={Object.entries(data()?.notices ?? {}).filter(([name]) => (noticeTabs[name] ?? tabs[0]) === tab() && name !== "Artifacts")}>{([, notice]) => <p role="status">{notice}</p>}</For>
+    <For each={Object.entries(data()?.notices ?? {}).filter(([name]) => (noticeTabs[name] ?? tabs[0]) === tab())}>{([, notice]) => <p role="status">{notice}</p>}</For>
     <section role="tabpanel" aria-label={tab()}><Show when={tab() === "Status & Debug"}><section class="st-section" aria-label="Backend connection"><h3>Backend connection</h3><dl class="rl-meta"><For each={Object.entries(data()?.connection ?? connection())}>{([name, value]) => <><dt>{name}</dt><dd>{String(value)}</dd></>}</For><dt>Session</dt><dd>{props.options.sessionID ?? "No Session"}</dd><dt>Directory</dt><dd>{data()?.directory ?? props.options.directory ?? "Standalone"}</dd></dl><For each={data()?.server?.urls ?? []}>{(url) => <p><code>{url}</code></p>}</For></section></Show>
     <Show when={tab() === "Status & Debug"}><section class="st-section"><h3>Configuration diagnostics</h3><DisplaySnapshot value={data()?.configDiagnostics} /></section><section class="st-section"><h3>Configured providers</h3><DisplaySnapshot value={data()?.providers} /></section><section class="st-section"><h3>References</h3><DisplaySnapshot value={data()?.references} /></section></Show>
     <Show when={tab() === "Agents & Skills"}>
@@ -1228,7 +1256,7 @@ function SystemDialog(props: { options: UtilityOptions }) {
       <section class="st-section" aria-label="Isolated browser"><h3>Isolated browser</h3><DisplaySnapshot value={data()?.isolatedBrowser} /><h4>Tabs</h4><DisplaySnapshot value={data()?.isolatedBrowserTabs} /><label class="rl-field"><span>Start URL</span><input type="url" value={url()} onInput={(event) => setURL(event.currentTarget.value)} /></label><div class="ws-row"><button type="button" class="rl-btn" disabled={actions.blocked() || !props.options.sessionID || !data()} onClick={() => void manage({ ...base(), kind: "isolated-browser-start", url: url() })}>Start isolated browser</button><button type="button" class="rl-btn" disabled={actions.blocked() || !props.options.sessionID || !data()} onClick={() => void manage({ ...base(), kind: "isolated-browser-stop" })}>Stop isolated browser</button></div></section>
     </div></Show>
     <Show when={tab() === "Remote & Pairing"}><section class="st-section" aria-label="Browser pairing"><h3>Pairing</h3><Show when={data()?.pairing} fallback={<p>No pairing secret has been issued in this dialog.</p>}>{(pairing) => <><code aria-label="Pairing secret">{pairingRevealed() ? pairing().secret : "••••••••••••••••"}</code><p>Expires {new Date(pairing().expiresAt).toLocaleString()}</p><div class="desktop-dialog__toolbar"><button type="button" class="rl-btn" aria-pressed={pairingRevealed()} onClick={() => setPairingRevealed(!pairingRevealed())}>{pairingRevealed() ? "Hide pairing secret" : "Reveal pairing secret"}</button><button type="button" class="rl-btn" onClick={() => { setPairingCopy(undefined); setPairingCopyError(undefined); void copyTextToClipboard(pairing().secret).then(() => setPairingCopy("Pairing secret copied"), cause => setPairingCopyError(failure(cause, "The pairing secret could not be copied."))) }}>Copy pairing secret</button></div><Show when={pairingCopy()}><p role="status">{pairingCopy()}</p></Show><Show when={pairingCopyError()}><p role="alert">{pairingCopyError()}</p></Show></>}</Show><button type="button" class="rl-btn" disabled={actions.blocked() || !props.options.sessionID || !data()} onClick={() => { setPairingRevealed(false); setPairingCopy(undefined); setPairingCopyError(undefined); void manage({ ...base(), kind: "browser-start" }) }}>Pair browser</button></section><section class="st-section" aria-label="Remote Session relay"><h3>Remote relay</h3><DisplaySnapshot value={data()?.remote} /><div class="desktop-dialog__toolbar"><For each={[true, false]}>{(enabled) => <button type="button" class="rl-btn" disabled={actions.blocked() || !data()} onClick={() => void manage({ ...base(), kind: "remote-set", enabled })}>{enabled ? "Enable remote access" : "Disable remote access"}</button>}</For></div></section></Show>
-    <Show when={tab() === "Artifacts & Plugins"}><ArtifactsPanel options={props.options} /><details class="st-section" aria-label="Plugins"><summary>Plugins</summary><DisplaySnapshot value={data()?.plugins} /><p>Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.</p></details></Show>
+    <Show when={tab() === "Plugins"}><section class="st-section" aria-label="Plugins"><h3>Plugins</h3><DisplaySnapshot value={data()?.plugins} /><p>Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.</p></section></Show>
     <Show when={tab() === "Browser"}><div class="desktop-dialog__actions"><button type="button" class="rl-btn" disabled={actions.blocked() || !props.options.sessionID || !data() || field(data()?.isolatedBrowser, "state") !== "ready"} onClick={() => void manage({ ...base(), kind: "isolated-browser-pause" })}>Pause isolated browser</button><button type="button" class="rl-btn" disabled={actions.blocked() || !props.options.sessionID || !data() || field(data()?.isolatedBrowser, "state") !== "paused"} onClick={() => void manage({ ...base(), kind: "isolated-browser-resume" })}>Resume isolated browser</button></div></Show>
     <Show when={tab() === "Dots"}>
       <section class="st-section" aria-label="Dots computer access"><h3>Dots computer access</h3><DisplaySnapshot value={data()?.dots} />
@@ -1240,72 +1268,6 @@ function SystemDialog(props: { options: UtilityOptions }) {
       </section>
     </Show></section>
   </DesktopDialog>
-}
-
-function ArtifactsPanel(props: { options: UtilityOptions }) {
-  const [artifactScope, setArtifactScope] = createSignal<ArtifactScope | "trash">("project")
-  const [selected, setSelected] = createSignal<ArtifactInput>()
-  const [version, setVersion] = createSignal("")
-  const [preview, setPreview] = createSignal<ArtifactMutationResult["preview"]>()
-  const [notice, setNotice] = createSignal<string>()
-  const actions = dialogActions()
-  const list = observe(() => ({ queryKey: ["artifacts", ...scope(), props.options.source, artifactScope()] as const, queryFn: () => api.artifacts({ source: props.options.source, scope: artifactScope() }), enabled: reading() }))
-  const detail = observe(() => ({ queryKey: ["artifact", ...scope(), selected()] as const, queryFn: () => api.artifact(selected()!), enabled: reading() && !!selected() }))
-  const listData = () => list.result().isError ? undefined : currentSnapshot(list.result().data, connection().revision)
-  const detailData = () => detail.result().isError ? undefined : currentSnapshot(detail.result().data, connection().revision)
-  createEffect(() => { void detailData()?.identity; setPreview(undefined); setVersion("") })
-  const reload = () => { actions.reset(); setPreview(undefined); list.refetch(); if (selected()) detail.refetch() }
-  const mutate = async (input: ArtifactMutationInput, prompt?: string) => {
-    const result = await actions.run(() => api.manageArtifact(input), prompt)
-    if (!result) return
-    if (result.preview) { setPreview(result.preview); return }
-    setPreview(undefined); setNotice("Artifact change confirmed."); list.refetch(); if (selected()) detail.refetch()
-  }
-  const previewChange = (kind: ArtifactPreviewKind) => {
-    const current = detailData()
-    if (current) void mutate({ kind: "preview", preview: kind, source: props.options.source, revision: current.revision, artifact: current.identity })
-  }
-  const confirmPreview = () => {
-    const current = detailData(), proposed = preview()
-    if (!current || !proposed || !proposed.confirmable || proposed.expiresAt <= Date.now()) { setPreview(undefined); setNotice("The preview is unavailable or expired. Preview this change again."); return }
-    void mutate({ kind: "confirm", preview: proposed.kind, source: props.options.source, revision: current.revision, artifact: current.identity, token: proposed.token }, `Apply the ${proposed.kind} preview for ${current.identity.scope}/${current.identity.kind}/${current.identity.id}?`)
-  }
-  const toggle = async (kind: "artifact-enable" | "artifact-disable") => {
-    const current = detailData()
-    if (!current) return
-    const result = await actions.run(() => api.manageSystem({ kind, revision: current.revision, sessionID: props.options.sessionID, directory: props.options.directory, artifact: current.identity }), `${kind === "artifact-enable" ? "Enable" : "Disable"} ${current.identity.scope}/${current.identity.kind}/${current.identity.id}?`)
-    if (result) { setNotice("Artifact state confirmed."); reload() }
-  }
-  return <section class="desktop-artifact-browser" aria-label="Managed artifacts"><section class="desktop-artifact-list" aria-label="Artifact list">
-    <h3>Managed artifacts</h3>
-    <SharedRadioGroup label="Artifact scope" value={artifactScope()} options={[{ value: "project", label: "Project" }, { value: "global", label: "Global" }, { value: "trash", label: "Trash" }]} disabled={actions.busy()} onChange={(value) => { if (value !== "project" && value !== "global" && value !== "trash") return; setArtifactScope(value); setSelected(undefined); setPreview(undefined); setNotice(undefined) }} />
-    <button type="button" class="rl-btn" disabled={actions.busy() || !reading()} onClick={reload}>Refresh artifacts</button>
-    <Show when={list.result().isPending}><SharedLoadingSkeleton kind="list" label="Reading managed artifacts…" /></Show>
-    <Show when={list.result().isError}><p role="alert">{failure(list.result().error, "Artifacts could not be read.")}</p></Show>
-    <Show when={actions.error()}><p role="alert">{actions.error()}</p></Show><Show when={notice()}><p role="status">{notice()}</p></Show>
-    <Show when={listData()}>{(current) => <For each={current().items} fallback={<p>No artifacts in this scope.</p>}>{(item) => {
-      const reference = artifactReferenceOf(item, props.options.source), deletionID = word(field(item, "deletionID"))
-      return <section class="st-section"><p>{word(field(item, "name")) ?? word(field(item, "id"))} · {word(field(item, "kind"))} · {word(field(item, "stage")) ?? word(field(item, "priorStage"))}</p>
-        <Show when={artifactScope() !== "trash" && reference}><button type="button" class="rl-btn" disabled={actions.blocked()} onClick={() => setSelected(reference)}>Details, metrics and history</button></Show>
-        <Show when={artifactScope() === "trash" && deletionID}><button type="button" class="rl-btn" disabled={actions.blocked()} onClick={() => void mutate({ kind: "restore", revision: current().revision, source: props.options.source, deletionID: deletionID! }, `Restore ${reference ? `${reference.scope}/${reference.kind}/${reference.id}` : deletionID} from trash?`)}>Restore artifact</button></Show>
-      </section>
-    }}</For>}</Show>
-    </section><div class="desktop-artifact-detail"><Show when={selected()} fallback={<p class="st-muted">Select an artifact to inspect its definition and reported history.</p>}>
-      <Show when={detail.result().isPending}><SharedLoadingSkeleton kind="list" label="Reading artifact details…" /></Show>
-      <Show when={detail.result().isError}><p role="alert">{failure(detail.result().error, "Artifact details could not be read.")}</p></Show>
-      <Show when={detailData()}>{(current) => <section class="st-section" aria-label="Artifact details">
-        <h3>{current().identity.scope}/{current().identity.kind}/{current().identity.id}</h3>
-        <p>{current().stage} · revision {current().identity.expectedRevision} · version {current().identity.expectedVersionID}</p>
-        <h4>Definition and history</h4><DisplaySnapshot value={current().details} /><h4>Metrics</h4><DisplaySnapshot value={current().metrics} />
-        <div class="desktop-dialog__actions"><button type="button" class="rl-btn" disabled={actions.blocked()} onClick={() => void toggle("artifact-enable")}>Enable</button><button type="button" class="rl-btn" disabled={actions.blocked()} onClick={() => void toggle("artifact-disable")}>Disable</button>
-          <button type="button" class="rl-btn" disabled={actions.blocked()} onClick={() => void mutate({ kind: "remove", source: props.options.source, revision: current().revision, artifact: current().identity }, `Move ${current().identity.scope}/${current().identity.kind}/${current().identity.id} to managed artifact trash?`)}>Move to trash</button></div>
-        <DesktopSelect label="Earlier artifact version" value={version()} options={[{ value: "", label: "Choose a version" }, ...current().versionIDs.filter((id) => id !== current().identity.expectedVersionID).map((id) => ({ value: id, label: id }))]} disabled={actions.blocked()} onChange={setVersion} />
-        <button type="button" class="rl-btn" disabled={actions.blocked() || !version()} onClick={() => void mutate({ kind: "revert", source: props.options.source, revision: current().revision, artifact: current().identity, targetVersionID: version() }, `Revert ${current().identity.id} to ${version()}?`)}>Revert version</button>
-        <div class="desktop-dialog__actions"><For each={current().identity.scope === "project" ? ["promotion", "shadow"] as const : ["fork"] as const}>{(kind) => <button type="button" class="rl-btn" disabled={actions.blocked()} onClick={() => previewChange(kind)}>Preview {kind === "shadow" ? "shadow removal" : kind}</button>}</For></div>
-        <Show when={preview()}>{(proposed) => <section class="st-section" aria-label="Artifact change preview"><h4>{proposed().kind} preview</h4><DisplaySnapshot value={proposed().details} /><p>Expires {new Date(proposed().expiresAt).toLocaleString()}.</p><Show when={!proposed().confirmable}><p role="alert">This preview cannot be applied. Resolve the reported conflict first.</p></Show><button type="button" class="rl-btn" disabled={actions.blocked() || !proposed().confirmable} onClick={confirmPreview}>Confirm preview</button></section>}</Show>
-      </section>}</Show>
-    </Show></div>
-  </section>
 }
 
 type SessionTool = "shell" | "editor" | "sidechat" | "steer-parent" | "assist" | "terminals"
@@ -1455,7 +1417,7 @@ function Palette() {
       run: () => applyThemePreference(theme.id) })),
     ...DESKTOP_BUILT_IN_SLASH_COMMANDS.filter((command) => command.name !== "new" && (!sessionCommands.has(command.name) || !!commandOwner()?.sessionID) && (!["models", "editor", "prompt", "stash"].includes(command.name) || !!commandOwner()) && (command.name !== "btw-send" || commandOwner()?.canSendToParent?.())).map((command): PaletteAction => ({
       id: `command-${command.name}`, group: ["models", "variants", "agents", "skills"].includes(command.name) ? "Model & Agent" : ["diff", "workspaces", "move"].includes(command.name) ? "Workspace & Git" : ["connect", "mcp"].includes(command.name) ? "Providers & MCP" : ["settings", "keep-awake"].includes(command.name) ? "Settings" : sessionCommands.has(command.name) ? "Session" : "System",
-      label: command.name === "connect" ? "Connect providers" : command.name === "diff" ? "Git working-tree diff" : command.description, detail: `/${command.name}`, icon: command.name === "mcp" ? "server" : command.name === "diff" ? "file" : command.name === "connect" ? "plug" : command.name === "models" || command.name === "variants" ? "cpu" : command.name === "agents" ? "user" : command.name === "skills" || command.name === "compact" || command.name === "toggle-thinking" ? "sparkles" : command.name === "autonomous" ? "shield" : command.name === "goal" ? "target" : command.name === "daybreak" ? "sun" : command.name === "timeline" ? "list" : command.name === "rename" ? "chat" : command.name === "fork" ? "git-fork" : command.name === "undo" ? "undo" : command.name === "redo" ? "redo" : command.name === "stash" ? "bookmark" : command.name === "find" ? "search" : command.name === "copy" ? "copy" : command.name === "export" ? "download" : command.name === "workspaces" || command.name === "move" ? "folder" : command.name === "projects" ? "team" : command.name === "sessions" ? "sessions" : command.name === "usage" || command.name === "status" ? "usage" : command.name === "settings" ? "settings" : command.name === "keep-awake" ? "zap" : command.name === "themes" ? "sun" : command.name === "browser" || command.name === "remote" ? "globe" : command.name === "artifacts" || command.name === "plugins" ? "package" : command.name === "pair" ? "devices" : command.name === "help" ? "help" : "terminal", keywords: `${command.name} ${command.aliases?.join(" ") ?? ""}`,
+      label: command.name === "connect" ? "Connect providers" : command.name === "diff" ? "Git working-tree diff" : command.description, detail: `/${command.name}`, icon: command.name === "mcp" ? "server" : command.name === "diff" ? "file" : command.name === "connect" ? "plug" : command.name === "models" || command.name === "variants" ? "cpu" : command.name === "agents" ? "user" : command.name === "skills" || command.name === "compact" || command.name === "toggle-thinking" ? "sparkles" : command.name === "autonomous" ? "shield" : command.name === "goal" ? "target" : command.name === "daybreak" ? "sun" : command.name === "timeline" ? "list" : command.name === "rename" ? "chat" : command.name === "fork" ? "git-fork" : command.name === "undo" ? "undo" : command.name === "redo" ? "redo" : command.name === "stash" ? "bookmark" : command.name === "find" ? "search" : command.name === "copy" ? "copy" : command.name === "export" ? "download" : command.name === "workspaces" || command.name === "move" ? "folder" : command.name === "projects" ? "team" : command.name === "sessions" ? "sessions" : command.name === "usage" || command.name === "status" ? "usage" : command.name === "settings" ? "settings" : command.name === "keep-awake" ? "zap" : command.name === "themes" ? "sun" : command.name === "browser" || command.name === "remote" ? "globe" : command.name === "plugins" ? "package" : command.name === "pair" ? "devices" : command.name === "help" ? "help" : "terminal", keywords: `${command.name} ${command.aliases?.join(" ") ?? ""}`,
       run: () => { const owner = commandOwner(); void (owner ? owner.run(command.name === "themes" ? "theme" : command.name, "") : commonCommand(command.name, "", {}, (to) => void navigate({ to }))).catch((cause) => setDesktopNotice(failure(cause, "The command was not confirmed."))) } })),
     { id: "branch-diff", group: "Workspace & Git", label: "Branch diff", icon: "git-branch", keywords: "git branch changes compare", run: () => { const owner = commandOwner(); void (owner ? owner.run("branch-diff", "") : commonCommand("branch-diff", "", {}, (to) => void navigate({ to }))).catch((cause) => setDesktopNotice(failure(cause, "Diff could not be opened."))) } },
     ...(commandOwner()?.sessionID ? (["archive", "unarchive", "delete"] as const).map((kind): PaletteAction => ({ id: `session-${kind}`, group: "Session", label: kind === "archive" ? "Archive Session" : kind === "unarchive" ? "Unarchive Session" : "Delete Session", icon: "sessions", keywords: kind, run: () => { void commandOwner()?.run(kind, "").catch((cause) => setDesktopNotice(failure(cause, "The Session change was not confirmed."))) } })) : []),
@@ -1531,6 +1493,12 @@ function Workspace() {
   const items = createMemo(() => { const first = sessions.result().data; const current = state(); return first && current ? pagedItems(first, current) : [] })
   const statusSnapshot = () => currentSnapshot(sessions.result().data, connection().revision)
   const grouped = createMemo(() => railGroups(items(), activity(), statusSnapshot(), executionStates()))
+  const railProjects = observe(() => ({ queryKey: ["projects", ...scope()] as const, queryFn: () => api.projects(), enabled: reading() && items().length > 0 && typeof api.projects === "function" }))
+  const railMembership = createMemo(() => {
+    const result = railProjects.result().data
+    if (!result || result.revision !== connection().revision) return new Map()
+    return new Map(result.groups.flatMap((group) => [group.master, ...group.members].map((entry) => [entry.sessionID, group] as const)))
+  })
   const [railFilter, setRailFilter] = createSignal<RailFilter>("all")
   const railRows = createMemo(() => grouped().groups.flatMap((group) => group.rows.map((session) => ({ session, state: railStateOf(group.key, session.id, statusSnapshot()) }))))
   const railCount = (filter: RailFilter) => railRows().filter((row) => railMatches(filter, row.state)).length
@@ -1586,8 +1554,10 @@ function Workspace() {
   const saveListWidth = (width: number) => { setListWidth(width); try { localStorage.setItem(LIST_WIDTH_KEY, String(width)) } catch { setDesktopNotice("The Session list width applies to this window but could not be saved.") } }
   const groupRows = (key: string) => grouped().groups.find((group) => group.key === key)?.rows.length ?? 0
   const railEntries = createMemo(() => new Map(railRows().map((row) => [row.session.id, row] as const)))
-  const groupItems = createMemo(() => new Map(grouped().groups.map((group) => [group.key, group.rows.flatMap((session) => { const entry = railEntries().get(session.id); return entry && railMatches(railFilter(), entry.state) ? [session.id] : [] })] as const)))
-  const visibleGroups: readonly SharedSessionGroup<string>[] = railGroupOrder.map((key) => ({ id: key, label: railGroupLabels[key], icon: railGroupIcons[key], hue: railGroupHues[key], get items() { return groupItems().get(key) ?? [] } }))
+  const visibleGroups = createMemo<readonly SharedSessionGroup<string>[]>(() => railGroupPartitions(grouped().groups, scope(), (id) => railMembership().get(id)).map((group) => ({
+    id: group.id, label: group.label, icon: railGroupIcons[group.key], hue: railGroupHues[group.key],
+    items: group.rows.flatMap((session) => { const entry = railEntries().get(session.id); return entry && railMatches(railFilter(), entry.state) ? [session.id] : [] }),
+  })))
   const conversationRoute = () => { const path = location().pathname; return path === "/chat" || path === "/sessions" || path.startsWith("/sessions/") }
   const activeSession = () => selected() ?? lastSession()
   const needsCount = () => groupRows("needs")
@@ -1631,8 +1601,8 @@ function Workspace() {
       <Show when={pinNote()}>{(result) => <p role={result().failed ? "alert" : "status"} class={result().failed ? "desktop__error" : "desktop__muted"}>{result().text}</p>}</Show></Show>}>
       <div class="rl-nav-scroll"><Show when={!sessions.result().isPending} fallback={<SharedLoadingSkeleton kind="list" label="Loading Sessions…" />}><Show when={!sessions.result().isError} fallback={<p role="alert" class="desktop__error">Sessions could not be read. Check the connection and refresh.</p>}>
         <Show when={railRows().length > 0 || grouped().archived > 0} fallback={<p role="status">{applied() ? "No Sessions match your search." : "No Sessions in this backend."}</p>}>
-          <Show when={visibleGroups.some((group) => group.items.length)} fallback={<p role="status">{railFilter() === "all" ? "No Sessions to show." : "No Sessions match this filter."}</p>}>
-            <SharedSessionGroups label="Sessions by state" idPrefix="rail-group" groups={visibleGroups} row={(id) => <Show when={railEntries().get(id)}>{(row) => <div class="workspace__row"><Link to="/sessions/$sessionID" params={{ sessionID: row().session.id }} class="workspace__session rl-session-row" data-state={row().state} data-pinned={row().session.time.pinned !== undefined ? "true" : undefined} aria-label={`${row().session.title}, ${workspaceBase(row().session.location.directory)}, ${railStatusLabels[row().state]}`} aria-current={selected() === row().session.id ? "page" : undefined}><RailStatusIcon state={row().state} /><span class="rl-session-row-text"><span class="rl-session-row-title">{row().session.title}</span><span class="rl-session-row-meta">{workspaceBase(row().session.location.directory)}</span></span></Link>
+          <Show when={visibleGroups().some((group) => group.items.length)} fallback={<p role="status">{railFilter() === "all" ? "No Sessions to show." : "No Sessions match this filter."}</p>}>
+            <SharedSessionGroups label="Sessions by state" idPrefix="rail-group" groups={visibleGroups()} row={(id) => <Show when={railEntries().get(id)}>{(row) => <div class="workspace__row"><Link to="/sessions/$sessionID" params={{ sessionID: row().session.id }} class="workspace__session rl-session-row" data-state={row().state} data-pinned={row().session.time.pinned !== undefined ? "true" : undefined} aria-label={`${row().session.title}, ${workspaceBase(row().session.location.directory)}, ${railStatusLabels[row().state]}`} aria-current={selected() === row().session.id ? "page" : undefined}><RailStatusIcon state={row().state} /><span class="rl-session-row-text"><span class="rl-session-row-title">{row().session.title}</span><span class="rl-session-row-meta">{workspaceBase(row().session.location.directory)}</span></span></Link>
               <button type="button" class="workspace__pin rl-icon-button" data-pinned={row().session.time.pinned !== undefined ? "true" : undefined} disabled={!reading() || pinning() !== undefined} aria-label={`${row().session.time.pinned === undefined ? "Pin" : "Unpin"} ${row().session.title}`} onClick={() => void togglePin(row().session)}><Icon name="pin" /></button></div>}</Show>} />
           </Show>
           <Show when={grouped().archived}><p class="desktop__muted">{grouped().archived} archived {grouped().archived === 1 ? "Session is" : "Sessions are"} hidden.</p></Show>
@@ -1888,7 +1858,10 @@ function ComposerField(props: { label: string; value: string; locked: boolean; o
     setCaret(next.caret)
     queueMicrotask(() => { area?.focus(); area?.setSelectionRange(next.caret, next.caret) })
   }
-  return <div class="composer-field"><label class="desktop__field"><span class="desktop__sr">{props.label}</span><textarea ref={area} rows={1} wrap="off" value={props.value} readOnly={props.locked} role="combobox" aria-expanded={open()} aria-controls={open() ? listID : undefined} aria-activedescendant={open() && items()[active()] ? `${listID}-${active()}` : undefined} aria-autocomplete="list" aria-describedby="message-hint" placeholder="Message YCoding" onInput={(event) => { const value = event.currentTarget.value; if (props.pasted.length) props.onPasted(livePasted(value, props.pasted)); props.onInput(value); at(event) }} onKeyUp={at} onClick={at} onPaste={paste} onCopy={copy} onCut={copy}
+  return <div class="composer-field" onFocusOut={(event) => {
+    const next = event.relatedTarget
+    if (open() && (!(next instanceof Node) || !event.currentTarget.contains(next))) setDismissed(token())
+  }}><label class="desktop__field"><span class="desktop__sr">{props.label}</span><textarea ref={area} rows={1} wrap="off" value={props.value} readOnly={props.locked} role="combobox" aria-expanded={open()} aria-controls={open() ? listID : undefined} aria-activedescendant={open() && items()[active()] ? `${listID}-${active()}` : undefined} aria-autocomplete="list" aria-describedby="message-hint" placeholder="Message YCoding" onInput={(event) => { const value = event.currentTarget.value; if (props.pasted.length) props.onPasted(livePasted(value, props.pasted)); props.onInput(value); at(event) }} onKeyUp={at} onClick={at} onPaste={paste} onCopy={copy} onCut={copy}
     onKeyDown={(event) => {
       if (isStandardEditShortcut(event)) return
       if (open() && items().length && (event.key === "ArrowDown" || event.key === "ArrowUp")) { event.preventDefault(); setActive((index) => (index + (event.key === "ArrowDown" ? 1 : items().length - 1)) % items().length); return }
@@ -2204,9 +2177,25 @@ function NewChat() {
   </section>
 }
 
+const yoloRisk = "YOLO approves every request in each selected YOLO category, bypassing permission limits, hard policies and custom rules. Answers settle automatically. Actions can modify or delete data, send messages, spend money or affect real systems. You accept all resulting risks and assume full responsibility. Accept these risks and enable YOLO?"
+const autonomyDecisionLabels = { manual: "Manual", auto: "Auto", yolo: "YOLO" } as const
+const autonomyCategoryLabels = { permissions: "Permissions", guardrails: "Guardrails", answers: "Answers" } as const
+export const yoloDefaultAcceptLabel = "Accept risk & save YOLO default"
+
 export function autonomyPrompt(payload: SetAutonomyInput["payload"], prompt: string) {
   if (![payload.permissions, payload.guardrails, payload.answers].includes("yolo")) return prompt
-  return `${prompt} YOLO approves every request in each selected YOLO category, bypassing permission limits, hard policies and custom rules. Answers settle automatically. Actions can modify or delete data, send messages, spend money or affect real systems. You accept all resulting risks and assume full responsibility. Accept these risks and enable YOLO?`
+  return `${prompt} ${yoloRisk}`
+}
+
+export function autonomyDefaultLabel(defaults: AutonomyDefaultsSnapshot["defaults"] | undefined, category: AutonomyCategory) {
+  return defaults ? `Saved default: ${autonomyDecisionLabels[defaults[category]]}` : "Saved default: Unknown"
+}
+
+export async function changeAutonomyDefault(category: AutonomyCategory, mode: "manual" | "auto" | "yolo", revision: number, deps: { readonly confirm: (prompt: string, accept?: string) => Promise<boolean>; readonly set: (input: SetAutonomyDefaultsInput) => Promise<AutonomyDefaultsSnapshot> }) {
+  if (mode === "yolo" && !(await deps.confirm(`Save YOLO as the default ${autonomyCategoryLabels[category].toLowerCase()} mode for new Sessions? ${yoloRisk}`, yoloDefaultAcceptLabel))) return undefined
+  const result = await deps.set({ revision, payload: { [category]: mode, ...(mode === "yolo" ? { acceptYolo: true } : {}) } })
+  if (result.revision !== revision || result.defaults[category] !== mode) throw new Error("The autonomy default was not confirmed. Refresh the defaults before retrying.")
+  return result
 }
 
 export function autonomyLabels(view: { readonly goal?: { readonly text: string; readonly status: string } | null; readonly effective: { readonly permissions: string; readonly guardrails: string; readonly answers: string; readonly deferred: boolean } } | undefined) {
@@ -2241,18 +2230,18 @@ export function lastOpenedSessionOf<T extends { readonly id: string }>(items: re
   return sessionID ? items.find((item) => item.id === sessionID) : undefined
 }
 
-type ConfirmRequest = { readonly prompt: string; readonly resolve: (value: boolean) => void }
-let confirmOpener: ((prompt: string) => Promise<boolean>) | undefined
-export function confirmInPage(prompt: string): Promise<boolean> {
-  return confirmOpener ? confirmOpener(prompt) : Promise.resolve(false)
+type ConfirmRequest = { readonly prompt: string; readonly accept: string; readonly resolve: (value: boolean) => void }
+let confirmOpener: ((prompt: string, accept: string) => Promise<boolean>) | undefined
+export function confirmInPage(prompt: string, accept = "Confirm"): Promise<boolean> {
+  return confirmOpener ? confirmOpener(prompt, accept) : Promise.resolve(false)
 }
 
 function ConfirmDialog() {
   const [request, setRequest] = createSignal<ConfirmRequest>()
   let dialog: HTMLDialogElement | undefined
-  confirmOpener = (prompt) => new Promise<boolean>((resolve) => {
+  confirmOpener = (prompt, accept) => new Promise<boolean>((resolve) => {
     if (request() || !dialog) { resolve(false); return }
-    setRequest({ prompt, resolve })
+    setRequest({ prompt, accept, resolve })
     dialog.showModal()
   })
   const finish = (value: boolean) => {
@@ -2265,7 +2254,7 @@ function ConfirmDialog() {
   return <dialog ref={dialog} class="confirm" aria-labelledby="confirm-title" onClose={() => finish(false)} onCancel={(event) => { event.preventDefault(); finish(false) }}>
     <h2 id="confirm-title">Confirm</h2>
     <p>{request()?.prompt}</p>
-    <div class="confirm__actions"><button type="button" class="rl-btn" onClick={() => finish(false)}>Cancel</button><button type="button" class="rl-btn" data-primary="true" onClick={() => finish(true)}>Confirm</button></div>
+    <div class="confirm__actions"><button type="button" class="rl-btn" onClick={() => finish(false)}>Cancel</button><button type="button" class="rl-btn" data-primary="true" onClick={() => finish(true)}>{request()?.accept ?? "Confirm"}</button></div>
   </dialog>
 }
 
@@ -2427,11 +2416,13 @@ function DesktopToolEvidence(props: { readonly label: string; readonly text: str
   return <section class="desktop-tool-evidence"><header><strong>{props.label}</strong><button type="button" class="rl-icon-button" aria-label={`Copy ${props.label.toLowerCase()}`} data-tooltip={`Copy ${props.label.toLowerCase()}`} onClick={() => void copy()}><Icon name="copy" /></button></header><Show when={props.markdown} fallback={<pre><code>{props.text}</code></pre>}><Markdown text={props.text} /></Show><Show when={notice()}>{text => <p role="status">{text()}</p>}</Show><Show when={error()}>{text => <p role="alert">{text()}</p>}</Show></section>
 }
 
-function DesktopToolDisclosure(props: { readonly tools: ReturnType<typeof toolSteps>; readonly lastSummary?: string; readonly streaming: boolean; readonly durationLabel?: string }) {
+function DesktopToolDisclosure(props: { readonly tools: ReturnType<typeof toolSteps>; readonly lastSummary?: string; readonly streaming: boolean; readonly durationLabel?: string; readonly app?: (callID: string, text: string) => JSX.Element }) {
   const disclosure = createDesktopDisclosure(false)
   const id = `desktop-tools-${createUniqueId()}`
   const failed = () => props.tools.filter(tool => tool.status === "failed").length
-  return <section class="transcript-tools rl-tools" data-desktop-activity="tools"><button type="button" class="transcript-tools__button rl-disclosure-head" aria-expanded={disclosure.expanded()} aria-controls={id} onClick={event => disclosure.toggle(event.currentTarget)}><span class="rl-disclosure-icon"><Icon name="terminal" /></span><span class="rl-disclosure-label">{props.streaming ? "Running" : "Ran"} {formatCount(props.tools.length)} tool{props.tools.length === 1 ? "" : "s"}<Show when={failed()}> · {formatCount(failed())} failed</Show></span><span class="rl-disclosure-summary">{props.lastSummary}</span><span class="rl-disclosure-time">{props.durationLabel}</span><span class="rl-disclosure-chev"><Icon name="chevron-right" /></span></button><Show when={disclosure.present()}><div id={id} ref={disclosure.ref} class="rl-disclosure-body" inert={!disclosure.expanded()} aria-hidden={!disclosure.expanded()}><div class="rl-tools-card"><Keyed each={props.tools} by={tool => tool.id}>{tool => <article class="rl-step-card" data-status={tool().status}><header class="rl-step-head"><span class="rl-step-icon"><DesktopStateIndicator state={tool().status === "completed" ? "idle" : tool().status === "failed" ? "failed" : "running"} /></span><strong>{tool().name}</strong><span class="rl-step-summary">{tool().summary}</span><span class="rl-step-meta">{tool().status}{tool().duration ? ` · ${tool().duration}` : ""}</span></header><Show when={tool().inputText}>{text => <DesktopToolEvidence label="Input" text={text()} />}</Show><Show when={tool().outputText}>{text => <DesktopToolEvidence label="Output" text={text()} markdown={tool().markdown} />}</Show><Show when={tool().errorText}>{text => <div class="rl-step-error" role="alert"><DesktopToolEvidence label="Error" text={text()} /></div>}</Show></article>}</Keyed></div></div></Show></section>
+  return <section class="transcript-tools rl-tools" data-desktop-activity="tools"><button type="button" class="transcript-tools__button rl-disclosure-head" aria-expanded={disclosure.expanded()} aria-controls={id} onClick={event => disclosure.toggle(event.currentTarget)}><span class="rl-disclosure-icon"><Icon name="terminal" /></span><span class="rl-disclosure-label">{props.streaming ? "Running" : "Ran"} {formatCount(props.tools.length)} tool{props.tools.length === 1 ? "" : "s"}<Show when={failed()}> · {formatCount(failed())} failed</Show></span><span class="rl-disclosure-summary">{props.lastSummary}</span><span class="rl-disclosure-time">{props.durationLabel}</span><span class="rl-disclosure-chev"><Icon name="chevron-right" /></span></button><Show when={disclosure.present()}><div id={id} ref={disclosure.ref} class="rl-disclosure-body" inert={!disclosure.expanded()} aria-hidden={!disclosure.expanded()}><div class="rl-tools-card"><Keyed each={props.tools} by={tool => tool.id}>{tool => <article class="rl-step-card" data-status={tool().status}><header class="rl-step-head"><span class="rl-step-icon"><DesktopStateIndicator state={tool().status === "completed" ? "idle" : tool().status === "failed" ? "failed" : "running"} /></span><strong>{tool().name}</strong><span class="rl-step-summary">{tool().summary}</span><span class="rl-step-meta">{tool().status}{tool().duration ? ` · ${tool().duration}` : ""}</span></header><Show when={tool().inputText}>{text => <DesktopToolEvidence label="Input" text={text()} />}</Show><Show when={tool().outputText}>{text => <DesktopToolEvidence label="Output" text={text()} markdown={tool().markdown} />}</Show>
+    <Show when={tool().status === "completed" && disclosure.expanded()}>{props.app?.(tool().id, tool().outputText ?? "")}</Show>
+    <Show when={tool().errorText}>{text => <div class="rl-step-error" role="alert"><DesktopToolEvidence label="Error" text={text()} /></div>}</Show></article>}</Keyed></div></div></Show></section>
 }
 
 function DesktopReasoningDisclosure(props: { readonly defaultOpen: boolean; readonly text: string; readonly streaming: boolean; readonly durationLabel?: string }) {
@@ -2498,7 +2489,12 @@ function intermediateAssistant(message: Messages[number] | undefined): message i
   return !message.content.some(part => part.type === "text" && part.text.length > 0)
 }
 
-function TurnView(props: { sessionID: string; message: Messages[number]; continuation?: boolean; delivery?: keyof typeof deliveryLabels; onDelete: (id: string) => Promise<string | undefined> }) {
+function RecallTurn(props: { record: TranscriptRecord }) {
+  const view = () => { const record = props.record; return record.kind === "recall" ? <RecallEntryView entry={record.entry} /> : <LifecycleEntryView entry={record.entry} /> }
+  return <li class="transcript__turn rl-sys" data-speaker="recall" data-layout="block"><SharedMessageTurn kind="recall" recall={view()} /></li>
+}
+
+function TurnView(props: { sessionID: string; message: Messages[number]; continuation?: boolean; delivery?: keyof typeof deliveryLabels; onDelete: (id: string) => Promise<string | undefined>; onOpenApp?: (app: OpenMcpApp) => void }) {
   const duration = (start: number, end?: number) => end === undefined ? undefined : `${Math.max(0, Math.round((end - start) / 1000))}s`
   const role = () => props.message.type
   const externalPeer = () => dotsPeerLabel(props.message.metadata)
@@ -2538,7 +2534,13 @@ function TurnView(props: { sessionID: string; message: Messages[number]; continu
           return <>
             <Show when={reasoning()}>{(value) => <For each={[thinkingExpanded()]}>{() => <DesktopReasoningDisclosure defaultOpen={thinkingExpanded()} text={value().text} streaming={!message().time.completed} durationLabel={value().created !== undefined ? duration(value().created!, value().completed) : undefined} />}</For>}</Show>
             <Show when={text()}>{(value) => <div class="transcript-message__text rl-bubble"><Markdown text={value().text} /></div>}</Show>
-            <Keyed each={tools()} by={(parts) => parts[0]!.id}>{(parts) => <DesktopToolDisclosure tools={toolSteps(parts())} lastSummary={parts().at(-1) ? toolDisplaySummary(parts().at(-1)!.name, parts().at(-1)!.state.input) : undefined} streaming={parts().some((part) => part.state.status === "running" || part.state.status === "streaming")} durationLabel={presentation().grouping === "auto" ? duration(message().time.created, message().time.completed) : undefined} />}</Keyed>
+            <Keyed each={tools()} by={(parts) => parts[0]!.id}>{(parts) => <><DesktopToolDisclosure tools={toolSteps(parts())} lastSummary={parts().at(-1) ? toolDisplaySummary(parts().at(-1)!.name, parts().at(-1)!.state.input) : undefined} streaming={parts().some((part) => part.state.status === "running" || part.state.status === "streaming")} durationLabel={presentation().grouping === "auto" ? duration(message().time.created, message().time.completed) : undefined}
+              app={(callID, text) => <Show when={reading() && props.onOpenApp}><McpAppResult scope={JSON.stringify([connection().revision, props.sessionID])} text={text}
+                  load={async () => {
+                    const revision = connection().revision
+                    return revision === undefined ? undefined : api.mcpAppView({ revision, sessionID: props.sessionID, messageID: message().id, callID })
+                  }}
+                onOpen={(app) => props.onOpenApp?.(app)} /></Show>} /><IntelligentUiTurnCards parts={parts()} /></>}</Keyed>
           </>
         }}</Keyed>
         <Show when={message().time.completed !== undefined ? assistantReplyText(message().content) : undefined}>{(reply) => <div class="transcript-message__meta"><CopyMessageButton text={reply()} /></div>}</Show>
@@ -2773,7 +2775,8 @@ function Requests(props: { data: PendingRequests; updatedAt: number; refetch: ()
   const [held, setHeld] = createSignal<ReadonlyMap<string, { readonly message?: string; readonly at: number }>>(new Map())
   const [lost, setLost] = createSignal<string>()
   const [closed, setClosed] = createSignal<string>()
-  let answered: string | undefined
+  let section: HTMLElement | undefined
+  let answered: { id: string; card?: Element } | undefined
   let shownGuardrails = new Set<string>()
   createEffect(() => {
     const current = new Set((props.data.guardrails ?? []).map((item) => item.id))
@@ -2791,17 +2794,22 @@ function Requests(props: { data: PendingRequests; updatedAt: number; refetch: ()
   }
   createEffect(() => {
     const pending = new Set(pendingRequestIDs(props.data))
-    const id = answered
-    if (id === undefined || pending.has(id)) return
+    const settled = answered
+    if (settled === undefined || pending.has(settled.id)) return
     answered = undefined
+    const { id, card } = settled
     if (held().get(id)?.message !== undefined) setLost("A reply was not confirmed and that request is no longer pending. Check the transcript to see whether it was applied.")
     setHeld((current) => new Map([...current].filter(([key]) => key !== id)))
-    queueMicrotask(() => document.getElementById("conversation-title")?.focus({ preventScroll: true }))
+    if (card) queueMicrotask(() => {
+      const active = document.activeElement
+      if (active === document.body || card.contains(active)) document.getElementById("conversation-title")?.focus({ preventScroll: true })
+    })
   })
   const answer = async (id: string, input: RequestReply) => {
     if (working()) return
     const generation = connection().generation
-    answered = id
+    const card = document.activeElement?.closest(".request")
+    answered = { id, card: card && section?.contains(card) ? card : undefined }
     setLost(undefined)
     setHeld((current) => new Map([...current].filter(([key]) => key !== id)))
     setWorking(true)
@@ -2816,7 +2824,7 @@ function Requests(props: { data: PendingRequests; updatedAt: number; refetch: ()
       }
     }
   }
-  return <section class="requests" aria-label="Requests waiting for you">
+  return <section ref={section} class="requests" aria-label="Requests waiting for you">
     <Show when={lost()}>{(message) => <p role="status" class="desktop__error">{message()}</p>}</Show>
     <For each={props.data.permissions}>{(request) => <PermissionCard request={request} locked={locked(request.id)} notice={notice(request.id)}
       onReply={(reply, message) => void answer(request.id, { kind: "permission", sessionID: props.data.sessionID, revision: props.data.revision, requestID: request.id, reply, ...(message === undefined ? {} : { message }) })} />}</For>
@@ -3024,6 +3032,26 @@ function Conversation(props: { sessionID: string }) {
     else if (result.status === "unconfirmed") { setPolicyUncertain(true); setPolicyError(failure(result.error, "The autonomy change was not confirmed. Reopen the Session and review its state.")); autonomyRead.refetch() }
     setPolicyBusy(false)
   }
+  const defaultsRead = observe(() => ({ queryKey: ["autonomyDefaults", ...scope()] as const, queryFn: () => api.autonomyDefaults(), enabled: reading() && typeof api.autonomyDefaults === "function" }))
+  const autonomyDefaults = () => defaultsRead.result().isError || defaultsRead.result().data?.revision !== connection().revision ? undefined : defaultsRead.result().data?.defaults
+  const [defaultsBusy, setDefaultsBusy] = createSignal(false)
+  const saveDefault = async (category: AutonomyCategory, mode: "manual" | "auto" | "yolo") => {
+    const revision = connection().revision
+    if (revision === undefined || !reading() || defaultsBusy() || typeof api.setAutonomyDefaults !== "function") return
+    setDefaultsBusy(true); setPolicyError(undefined)
+    try { if (await changeAutonomyDefault(category, mode, revision, { confirm: confirmInPage, set: api.setAutonomyDefaults })) defaultsRead.refetch() }
+    catch (cause) { setPolicyError(failure(cause, "The autonomy default could not be saved.")); defaultsRead.refetch() }
+    setDefaultsBusy(false)
+  }
+  const defaultRow = (category: AutonomyCategory, title: string, value: () => "manual" | "auto" | "yolo", change: (mode: "manual" | "auto" | "yolo") => void) => <>
+    <p class="model-popover__label">{title}</p>
+    <SharedRadioGroup label={title} options={decisionModes} value={value()} disabled={policyBusy() || policyUncertain()} onChange={(mode) => change(mode as "manual" | "auto" | "yolo")} />
+    <div class="rl-policy-default" data-part={`autonomy-default-${category}`}>
+      <span class="st-muted">{autonomyDefaultLabel(autonomyDefaults(), category)}</span>
+      <button type="button" class="rl-btn" disabled={defaultsBusy() || !reading() || !autonomy() || typeof api.setAutonomyDefaults !== "function"} onClick={() => void saveDefault(category, autonomy()![category])} aria-label={`Save ${title} as default`}>Save as default</button>
+      <button type="button" class="rl-btn" disabled={defaultsBusy() || !reading() || typeof api.setAutonomyDefaults !== "function"} onClick={() => void saveDefault(category, "manual")} aria-label={`Reset ${title} default`}>Reset default</button>
+    </div>
+  </>
   const policyButtons = () => <><button type="button" onClick={openPolicy}>{policyLabels().goal}</button><button type="button" onClick={openPolicy}>{policyLabels().autonomy}</button></>
   const [selectedTurn, setSelectedTurn] = createSignal<string>()
   const [linkNote, setLinkNote] = createSignal<string>()
@@ -3111,6 +3139,15 @@ function Conversation(props: { sessionID: string }) {
   const [selectedFile, setSelectedFile] = createSignal<string>()
   const navigate = useNavigate()
   const openChanges = (path?: string) => { setSelectedFile(path); setCompanionTab("Changes"); setCompanionOpen(true) }
+  const appScope = createMemo(() => reading() ? JSON.stringify([connection().revision, props.sessionID]) : undefined)
+  const [companionApp, setCompanionApp] = createSignal<OpenMcpApp>()
+  createEffect(() => { void appScope(); setCompanionApp(undefined) })
+  const openCompanionApp = (app: OpenMcpApp) => {
+    if (app.scope !== appScope()) return
+    setCompanionApp(app)
+    setCompanionTab("Activity")
+    setCompanionOpen(true)
+  }
   const pendingRequests = () => { const data = requests.result().data; return data?.sessionID === props.sessionID && data.revision === connection().revision ? data : undefined }
   const requestCount = () => { const data = pendingRequests(); return data ? pendingRequestIDs(data).length : 0 }
   const unanswerable = () => {
@@ -3128,6 +3165,9 @@ function Conversation(props: { sessionID: string }) {
   const editPlacements = createMemo(() => turnEditPlacements(visibleDesktopMessages(history()?.messages ?? []), changeData()?.turns))
   const visibleHistory = () => visibleDesktopMessages(history()?.messages ?? []).filter((message) => !activeRevert() || message.id < activeRevert()!.messageID)
   const turns = () => visibleHistory().filter((message) => !findQuery().trim() || transcriptText(message).toLowerCase().includes(findQuery().trim().toLowerCase()))
+  const recallRead = observe(() => ({ queryKey: ["sessionRecall", ...scope(), props.sessionID] as const, queryFn: () => api.sessionRecall(props.sessionID), enabled: reading() }))
+  const recalls = () => { const data = recallRead.result().isError ? undefined : currentSnapshot(recallRead.result().data, connection().revision, props.sessionID); return data ? transcriptRecords(foldRecallEvents(data.events).entries, foldLifecycleEvents(data.events).entries) : [] }
+  const recallRows = createMemo(() => recordPlacements(turns(), findQuery().trim() ? [] : recalls()))
   const continuations = createMemo(() => {
     const ids = new Set<string>()
     let previous: Messages[number] | undefined
@@ -3614,8 +3654,9 @@ function Conversation(props: { sessionID: string }) {
       <Show when={historyError()}><p role="alert">{historyError()}</p></Show>
       <Show when={!messages.result().isPending} fallback={<SharedLoadingSkeleton kind="conversation" label="Loading the transcript…" />}><Show when={!messages.result().isError} fallback={<div role="alert" class="desktop__error"><p>{failure(messages.result().error, "The transcript could not be read. Check the connection and refresh.")}</p><button type="button" onClick={messages.refetch} disabled={!reading()}>Refresh transcript</button></div>}>
         <Show when={turns().length} fallback={<div class="desktop-empty-transcript" role="status" aria-label="Empty transcript"><Icon name="chat" /><p>No messages in this Session yet.</p></div>}><ol class="transcript rl-thread" aria-label="Transcript"><Keyed each={turns()} by={(item) => item.id}>{(item) => <>
-          <TurnView sessionID={props.sessionID} message={item()} continuation={!findQuery().trim() && continuations().has(item().id)} delivery={deliveries().get(item().id)} onDelete={deleteMessage} />
-          <Show when={editPlacements().get(item().id)}>{(edit) => <li class="transcript__turn transcript__edits"><SharedEditedFilesCard files={edit().files} onViewChanges={(path) => { setSelectedTurn(edit().turnID); openChanges(path) }} onUndo={() => { setSelectedTurn(edit().turnID); openChanges(); void doRevert("stage") }} undoDisabled={revertBusy() || revertUncertain() || running()} footerNote={activeRevert() ? "Staged revert · preview and confirmation required" : undefined} /></li>}</Show></>}</Keyed></ol></Show>
+          <For each={recallRows().before.get(item().id) ?? []}>{(record) => <RecallTurn record={record} />}</For>
+          <TurnView sessionID={props.sessionID} message={item()} continuation={!findQuery().trim() && continuations().has(item().id)} delivery={deliveries().get(item().id)} onDelete={deleteMessage} onOpenApp={openCompanionApp} />
+          <Show when={editPlacements().get(item().id)}>{(edit) => <li class="transcript__turn transcript__edits"><SharedEditedFilesCard files={edit().files} onViewChanges={(path) => { setSelectedTurn(edit().turnID); openChanges(path) }} onUndo={() => { setSelectedTurn(edit().turnID); openChanges(); void doRevert("stage") }} undoDisabled={revertBusy() || revertUncertain() || running()} footerNote={activeRevert() ? "Staged revert · preview and confirmation required" : undefined} /></li>}</Show></>}</Keyed><For each={recallRows().tail}>{(record) => <RecallTurn record={record} />}</For></ol></Show>
       </Show></Show>
       <Show when={requests.result().isError}><div role="alert" class="desktop__error"><p>Pending requests could not be read. Refresh to retry.</p><button type="button" onClick={requests.refetch} disabled={!reading()}>Refresh requests</button></div></Show>
       <Show when={requests.result().data && !pendingRequests()}><p role="status">Refreshing requests after a connection change…</p></Show>
@@ -3645,7 +3686,7 @@ function Conversation(props: { sessionID: string }) {
       <Show when={(unsure() && !sending()) || (pending() && !sending() && !unsure()) || stopNote()}><div class="desktop__actions">
         <Show when={unsure() && !sending()}><button type="button" onClick={() => { update(pending()?.text ?? text()); hold(undefined); promptGuard.reset(); unconfirmed.delete(props.sessionID); setUnsure(false); setRevertUncertain(false); setError(undefined); sessionRead.refetch() }}>I reviewed the Session</button></Show><Show when={pending() && !sending() && !unsure()}><button type="button" onClick={() => { update(pending()?.text ?? ""); hold(undefined); setError(undefined) }}>Edit as a new message</button></Show>
         <Show when={stopNote()}>{(note) => <span role="status" class="desktop__muted">{note()}</span>}</Show></div></Show></>} />
-    <Show when={policyOpen()}><ResponsiveLayer class="desktop-popover rl-policy-panel" role="dialog" label="Goal and autonomy" onClose={() => closePolicy(true)} onKeyDown={(event) => { if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); closePolicy(true) } }}><div class="rl-pane-section-heading"><strong>Goal and autonomy</strong><button type="button" class="rl-btn" onClick={() => closePolicy(true)}>Close</button></div><Show when={!autonomy()}><p role="status">Goal and autonomy are unavailable until the Session state is read.</p><Show when={autonomyRead.result().isError}><button type="button" class="rl-btn" onClick={autonomyRead.refetch}>Refresh</button></Show></Show><Show when={autonomy()}><p class="model-popover__label">Permissions</p><SharedRadioGroup label="Permissions" options={decisionModes} value={permissions()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setPermissions(value as "manual" | "auto" | "yolo")} /><p class="model-popover__label">Guardrails</p><SharedRadioGroup label="Guardrails" options={decisionModes} value={guardrails()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setGuardrails(value as "manual" | "auto" | "yolo")} /><p class="model-popover__label">Answers</p><SharedRadioGroup label="Answers" options={decisionModes} value={answers()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setAnswers(value as "manual" | "auto" | "yolo")} /><div class="rl-policy-actions"><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading()} onClick={() => void setPolicy({ permissions: permissions(), guardrails: guardrails(), answers: answers() }, `Change autonomy decisions to ${permissions()}/${guardrails()}/${answers()}?`)}>Apply autonomy</button><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading()} aria-pressed={!!autonomy()?.effective.deferred} onClick={() => void setPolicy({ defer: !autonomy()?.effective.deferred }, autonomy()?.effective.deferred ? "Disable deferral of unresolved decisions?" : "Enable persistent deferral of unresolved decisions?")}>{autonomy()?.effective.deferred ? "Defer on" : "Defer off"}</button></div><label class="desktop__field">Goal<textarea value={policyGoal()} disabled={policyBusy() || policyUncertain()} onInput={(event) => setPolicyGoal(event.currentTarget.value)} /></label><div class="rl-policy-actions"><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading() || !policyGoal().trim()} onClick={() => void setPolicy({ goal: policyGoal().trim() }, "Replace the Session goal with this text?")}>Set goal</button><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading() || (!autonomy()?.goal || autonomy()?.goal?.status === "stopped")} onClick={() => void setPolicy({ goal: null }, "Stop the Session goal? Its text will be retained.")}>Stop goal</button></div></Show><Show when={policyError()}>{(error) => <p role="alert">{error()}</p>}</Show></ResponsiveLayer></Show></div></div>
+    <Show when={policyOpen()}><ResponsiveLayer class="desktop-popover rl-policy-panel" role="dialog" label="Goal and autonomy" onClose={() => closePolicy(true)} onKeyDown={(event) => { if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); closePolicy(true) } }}><div class="rl-pane-section-heading"><strong>Goal and autonomy</strong><button type="button" class="rl-btn" onClick={() => closePolicy(true)}>Close</button></div><Show when={!autonomy()}><p role="status">Goal and autonomy are unavailable until the Session state is read.</p><Show when={autonomyRead.result().isError}><button type="button" class="rl-btn" onClick={autonomyRead.refetch}>Refresh</button></Show></Show><Show when={autonomy()}>{defaultRow("permissions", "Permissions", permissions, setPermissions)}{defaultRow("guardrails", "Guardrails", guardrails, setGuardrails)}{defaultRow("answers", "Answers", answers, setAnswers)}<div class="rl-policy-actions"><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading()} onClick={() => void setPolicy({ permissions: permissions(), guardrails: guardrails(), answers: answers() }, `Change autonomy decisions to ${permissions()}/${guardrails()}/${answers()}?`)}>Apply autonomy</button><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading()} aria-pressed={!!autonomy()?.effective.deferred} onClick={() => void setPolicy({ defer: !autonomy()?.effective.deferred }, autonomy()?.effective.deferred ? "Disable deferral of unresolved decisions?" : "Enable persistent deferral of unresolved decisions?")}>{autonomy()?.effective.deferred ? "Defer on" : "Defer off"}</button></div><label class="desktop__field">Goal<textarea value={policyGoal()} disabled={policyBusy() || policyUncertain()} onInput={(event) => setPolicyGoal(event.currentTarget.value)} /></label><div class="rl-policy-actions"><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading() || !policyGoal().trim()} onClick={() => void setPolicy({ goal: policyGoal().trim() }, "Replace the Session goal with this text?")}>Set goal</button><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading() || (!autonomy()?.goal || autonomy()?.goal?.status === "stopped")} onClick={() => void setPolicy({ goal: null }, "Stop the Session goal? Its text will be retained.")}>Stop goal</button></div></Show><Show when={policyError()}>{(error) => <p role="alert">{error()}</p>}</Show></ResponsiveLayer></Show></div></div>
     <Show when={companionOpen()}><aside class="rl-companion" aria-label="Session companion" data-full={fullChangesOpen() && companionTab() === "Changes" ? "true" : undefined}>
       <DesktopCompanion
         runningContent={<RunningActivity sessionID={props.sessionID} data={activityView()} loading={activityRead.result().isPending} error={activityRead.result().isError ? failure(activityRead.result().error, "Running work could not be read.") : undefined} onRefresh={activityRead.refetch} onMore={() => void loadMoreSubagents()} loadingMore={activityMoreBusy()} moreError={activityMoreError()} onOpen={(id) => void navigate({ to: "/sessions/$sessionID", params: { sessionID: id } })} onShell={(id) => { setCompanionTab("Activity"); selectShell(id) }} />}
@@ -3654,6 +3695,7 @@ function Conversation(props: { sessionID: string }) {
         headerActions={<button type="button" class="rl-icon" aria-label="Close companion" onClick={() => setCompanionOpen(false)}><Icon name="close" /></button>}
         onRefresh={() => { if (reading()) { activityRead.refetch(); sessions.refetch(); if (reportedTaskIDs().length) childSessionsRead.refetch(); messages.refetch(); requests.refetch(); pendingRead.refetch(); insightsRead.refetch() } }}
         activityContent={<div class="rl-pane-body">
+          <Show when={companionApp()?.scope === appScope() ? companionApp() : undefined}>{(app) => <section aria-label="MCP App in companion"><button type="button" class="rl-btn" onClick={() => setCompanionApp(undefined)}>Close App</button><McpApp view={app().view} fallback={<pre><code>{app().text}</code></pre>} /></section>}</Show>
           <Show when={interactionDocked() && companionTab() === "Activity" && interactionView()?.revealed ? interactionView() : undefined}>{(view) => <InteractionPreview view={view()} />}</Show>
           <Show when={activityRead.result().isPending}><SharedLoadingSkeleton kind="list" label="Reading activity…" /></Show>
           <Show when={activityRead.result().isError}><p role="alert">{failure(activityRead.result().error, "Activity could not be read. Refresh to retry.")}</p></Show>
@@ -3868,6 +3910,7 @@ function Destination(props: { name: "Projects" | "Sessions" | "Workspaces" | "Us
         <Show when={projects.result().isError}><p role="alert">{failure(projects.result().error, "Project coordination could not be read.")}</p><button type="button" class="rl-btn" onClick={projects.refetch}>Refresh coordination</button></Show>
         <Show when={selectedGroup()}>{group => <>
           <ProjectCoordination group={group()} sessions={sessionRows()} repositories={projectView()?.repositories ?? []} onOpen={id => void navigate({ to: "/sessions/$sessionID", params: { sessionID: id } })} />
+          <DesktopSwarmBoard groupID={group().id} masterSessionID={group().master.sessionID} onOpen={id => void navigate({ to: "/sessions/$sessionID", params: { sessionID: id } })} />
           <details class="st-section"><summary>Manage members</summary><DesktopProjectMembers group={group()} revision={projectView()!.revision} sessions={sessionRows()} disabled={!reading() || actionBusy() || actionUncertain() || projects.result().isFetching} onChange={performProject} onBrowseFolder={(initialDirectory, choose) => openFolderPicker({ title: "Choose folder for new member Session", mode: "directory", initialDirectory, onPick: choose })} /></details>
         </>}</Show>
       </Show>

@@ -215,6 +215,8 @@ export function createDesktopRPC(controller: BackendController, preferences: {
     manageSystem: (input: Parameters<DesktopAPI["manageSystem"]>[0]) => controller.manageSystem(input),
     interactionStatus: (input: Parameters<DesktopAPI["interactionStatus"]>[0]) => controller.interactionStatus(input),
     interactionPreview: (input: Parameters<DesktopAPI["interactionPreview"]>[0]) => controller.interactionPreview(input),
+    mcpAppView: (input: Parameters<DesktopAPI["mcpAppView"]>[0]) => controller.mcpAppView(input),
+    swarmBoard: (input: Parameters<DesktopAPI["swarmBoard"]>[0]) => controller.swarmBoard(input),
     interactionStop: (input: Parameters<DesktopAPI["interactionStop"]>[0]) => controller.interactionStop(input),
     interactionResume: (input: Parameters<DesktopAPI["interactionResume"]>[0]) => controller.interactionResume(input),
     interactionRequest: (input: Parameters<DesktopAPI["interactionRequest"]>[0]) => controller.interactionRequest(input),
@@ -229,8 +231,9 @@ export function createDesktopRPC(controller: BackendController, preferences: {
         notice = undefined
         try { await preferences.save(preferences.path, selection) } catch { notice = "Backend choice was not saved. This connection is for this launch only." }
         if (attempt !== generation) throw new DesktopError("Backend connection was cancelled.")
-        return { ...await controller.connect(selection), ...(notice ? { notice } : {}) }
-      } finally { starting = false }
+      } catch (error) { starting = false; throw error }
+      void controller.connect(selection).catch(() => undefined).finally(() => { starting = false })
+      return { ...controller.state(), ...(notice ? { notice } : {}) }
     },
     disconnect: () => { generation++; return controller.disconnect() },
     restartBackend: (input: Parameters<DesktopAPI["restartBackend"]>[0]) => controller.restartBackend(input),
@@ -240,6 +243,8 @@ export function createDesktopRPC(controller: BackendController, preferences: {
     session: (input: Parameters<DesktopAPI["session"]>[0]) => controller.session(input),
     autonomy: (input: Parameters<DesktopAPI["autonomy"]>[0]) => controller.autonomy(input),
     setAutonomy: (input: Parameters<DesktopAPI["setAutonomy"]>[0]) => controller.setAutonomy(input),
+    autonomyDefaults: () => controller.autonomyDefaults(),
+    setAutonomyDefaults: (input: Parameters<DesktopAPI["setAutonomyDefaults"]>[0]) => controller.setAutonomyDefaults(input),
     fileChanges: (input: Parameters<DesktopAPI["fileChanges"]>[0]) => controller.fileChanges(input),
     activity: (input: Parameters<DesktopAPI["activity"]>[0]) => controller.activity(input),
     shellOutput: (input: Parameters<DesktopAPI["shellOutput"]>[0]) => controller.shellOutput(input),
@@ -272,6 +277,7 @@ export function createDesktopRPC(controller: BackendController, preferences: {
     switchModel: async (input: Parameters<DesktopAPI["switchModel"]>[0]) => { await controller.switchModel(input) },
     sessionSnapshot: (input: Parameters<DesktopAPI["sessionSnapshot"]>[0]) => controller.sessionSnapshot(input),
     pendingInputs: (input: Parameters<DesktopAPI["pendingInputs"]>[0]) => controller.pendingInputs(input),
+    sessionRecall: (input: Parameters<DesktopAPI["sessionRecall"]>[0]) => controller.sessionRecall(input),
     removePending: async (input: Parameters<DesktopAPI["removePending"]>[0]) => { await controller.removePending(input) },
     steerPending: async (input: Parameters<DesktopAPI["steerPending"]>[0]) => { await controller.steerPending(input) },
     deleteMessage: async (input: Parameters<DesktopAPI["deleteMessage"]>[0]) => { await controller.deleteMessage(input) },
@@ -303,9 +309,6 @@ export function createDesktopRPC(controller: BackendController, preferences: {
       const current = () => { const state = controller.state(); return state.status === "connected" && state.generation === started.generation && state.revision === exported.revision }
       return host.saveExport(exported, current)
     },
-    artifacts: (input: Parameters<DesktopAPI["artifacts"]>[0]) => controller.artifacts(input),
-    artifact: (input: Parameters<DesktopAPI["artifact"]>[0]) => controller.artifact(input),
-    manageArtifact: (input: Parameters<DesktopAPI["manageArtifact"]>[0]) => controller.manageArtifact(input),
   }
   return new Proxy(handlers, {
     get(target, key, receiver) {

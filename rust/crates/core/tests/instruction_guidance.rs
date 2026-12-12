@@ -26,7 +26,7 @@ async fn builtin_tool_dependencies_follow_agent_ceiling_and_codemode() {
     use std::sync::Arc;
     use ycoding_core::{
         instructions::{self, Observation, builtins},
-        resources::{memory, project_artifact, tool_output_store},
+        resources::{memory, tool_output_store},
         session::instruction_assembly,
         tools::registry::{DynamicTool, Options, Registry},
     };
@@ -47,8 +47,6 @@ async fn builtin_tool_dependencies_follow_agent_ceiling_and_codemode() {
                 "core/decision-use",
                 "core/task-completion",
                 "core/decision-input",
-                "core/project-artifact-authoring",
-                "ycoding/project-artifact-authoring",
                 "ycoding/workspace-memory",
             ],
         ),
@@ -73,15 +71,10 @@ async fn builtin_tool_dependencies_follow_agent_ceiling_and_codemode() {
             ],
         ),
         (
-            r#"{"capabilities":{"builtin_instructions":{"deny":["date","decision-use"]},"project_artifacts":false}}"#,
+            r#"{"capabilities":{"builtin_instructions":{"deny":["date","decision-use"]}}}"#,
             false,
             false,
-            vec![
-                "core/date",
-                "core/decision-use",
-                "core/project-artifact-authoring",
-                "ycoding/project-artifact-authoring",
-            ],
+            vec!["core/date", "core/decision-use"],
         ),
     ] {
         let config = configuration(content);
@@ -99,7 +92,6 @@ async fn builtin_tool_dependencies_follow_agent_ceiling_and_codemode() {
                     "question",
                     "decision",
                     "task_complete",
-                    "project_artifact",
                     "memory",
                 ]
                 .iter()
@@ -155,7 +147,6 @@ async fn builtin_tool_dependencies_follow_agent_ceiling_and_codemode() {
             ycoding_schema::session_scope::Scope::Bound,
         );
         sources.push(memory::instructions::source());
-        sources.push(project_artifact::instructions::source());
         let selected = instruction_assembly::select_sources(
             &sources,
             &agent,
@@ -246,9 +237,8 @@ async fn memory_off_removes_all_memory_guidance() {
 #[test]
 fn skill_guidance_filters_denies_and_autoinvoke_and_escapes_xml_then_renders_deltas() {
     let a = skill::from_frontmatter(
-        Path::new("/skills/a.md"),
-        Path::new("/skills"),
-        &parse_json(r#"{"name":"<A & 'quote'\">","description":"Description"}"#).unwrap(),
+        Path::new("/skills/a/SKILL.md"),
+        &parse_json(r#"{"name":"a","description":"Description","metadata":{"display-name":"<A & 'quote'\">"}}"#).unwrap(),
         "A",
     )
     .unwrap();
@@ -381,7 +371,7 @@ async fn git_worktree_guidance_names_the_managed_data_path_and_repo_key() {
     assert_eq!(
         text.as_str(),
         Some(
-            r#"When working with a Git worktree, create it at `/data/ycoding/worktrees/<repo-key>/<name>`, where `<repo-key>` is `repo_` followed by the SHA-256 hex digest of the real path of the repository's Git common directory. Give every worktree a named branch identical to its worktree name, for example `git worktree add -b <name> /data/ycoding/worktrees/<repo-key>/<name>`; never create a detached HEAD worktree. During authorized integration, use `git diff --name-only` between the previous and latest target heads to compare intermediate target changes against lane files. Automatically rebase linearly onto the latest target head when files are disjoint; ask only for overlapping file conflicts or failing checks. Complete consolidated checks, a single commit, linear rebase onto the latest target head, `git merge --ff-only --autostash <name>` from the target branch checkout, and safe non-force worktree removal in one continuous pass without ceremony, handoffs, or slots. Preserve unrelated work, existing Git identity, and permission boundaries; never create a merge commit. As part of authorized completion or integration, leave nothing behind: remove unused temporary files, remove completed or merged worktrees with `git worktree remove <path>` (never `--force`) and prune dead registrations with `git worktree prune`, and delete completed or merged local branches with `git branch -d` (never force-delete unmerged unique work); preserve dirty, active or unmerged unique work. Never stage, commit, integrate, or remove a worktree without authorization; this policy grants none."#
+            r#"When working with a Git worktree, create it at `/data/ycoding/worktrees/<repo-key>/<name>`, where `<repo-key>` is `repo_` followed by the SHA-256 hex digest of the real path of the repository's Git common directory. Give every worktree a named branch identical to its worktree name, for example `git worktree add -b <name> /data/ycoding/worktrees/<repo-key>/<name>`; never create a detached HEAD worktree. During authorized integration, use `git diff --name-only` between the previous and latest target heads to compare intermediate target changes against lane files. Automatically rebase linearly onto the latest target head when files are disjoint; ask only for overlapping file conflicts or failing checks. Complete consolidated checks, a single commit, linear rebase onto the latest target head, `git merge --ff-only --autostash <name>` from the target branch checkout, and safe non-force worktree removal in one continuous pass without ceremony, handoffs, or slots. Preserve unrelated work, existing Git identity, and permission boundaries; never create a merge commit. Prune stale registrations after verified worktree removal. Never stage, commit, integrate, or remove a worktree without authorization; this policy grants none."#
         )
     );
 }
@@ -408,7 +398,6 @@ fn standalone_builtin_sources_omit_host_only_instructions() {
         [
             "core/date",
             "core/subagent-reuse",
-            "core/project-artifact-authoring",
             "core/decision-input",
             "core/decision-use",
             "core/task-completion",
@@ -435,15 +424,15 @@ async fn builtin_guidance_preserves_current_content_and_environment_boundaries()
     for (key, expected) in [
         (
             "core/shell-memory",
-            r#"Shell commands accept memory_limit_mb to constrain memory used by the command process tree. A finite limit supplies matching Go and Node runtime hints and terminates the process tree if sampled aggregate resident memory still exceeds the limit. Leave commands uncapped unless the project or user explicitly configures a limit; never impose unrequested resource limits."#,
+            r#"Shell commands accept memory_limit_mb to constrain memory used by the command process tree. A finite limit supplies matching Go and Node runtime hints and terminates the process tree if sampled aggregate resident memory still exceeds the limit. Leave commands uncapped unless an explicit project or session configuration sets a limit; never impose unrequested resource limits."#,
         ),
         (
             "core/decision-input",
-            r#"Resolve routine choices, minor ambiguities, and recoverable obstacles yourself from evidence first; call question only when progress genuinely needs underivable user input. Offer concise choices with a recommended default for decisions and empty options for free text, and continue immediately after its answer. Keep permission and guardrail approvals on their native paths. Answers YOLO handles every question, including explicit-decision and open questions, with a valid automatic answer or deterministic valid fallback instead of asking or deferring. Outside YOLO, unresolved requests wait for the user or defer to the review box while defer is active. Do not re-ask, retry or guess deferred manual decisions. /defer remains active across prompts until explicitly toggled off; review decisions do not change it. Call task_complete only after all work is verified."#,
+            r#"Work agentically. Resolve every blocker and issue yourself: diagnose the root cause, try every local compliant fix, and recover from failed checks, conflicts and environment errors, then keep going. Pursue the stated goal proactively and relentlessly to full completion; never stop at an intermediate milestone, a status report, or a question you can settle from evidence. Resolve routine choices, minor ambiguities, and recoverable obstacles yourself from evidence first; call question only when progress genuinely needs underivable input. Offer concise choices with a recommended default for decisions and empty options for free text, and continue immediately after its answer. Honor enforced controls and report any blocked action or missing credential. Answers YOLO handles every question, including explicit-decision and open questions, with a valid automatic answer or deterministic valid fallback instead of asking or deferring. Outside YOLO, follow native controls for unresolved requests and honor defer. Do not re-ask, retry or guess deferred manual decisions. /defer remains active across prompts until explicitly toggled off; review decisions do not change it. Call task_complete only after all work is verified."#,
         ),
         (
             "core/decision-use",
-            r#"Use decision for bounded typed judgments from the hidden helper. Confidence is self-reported and uncalibrated. Prefer tests, grep, typechecks and inventory for facts. Supply authorized evidence, neutral questions, observable criteria, distinct choices including keep-current and adjacent score levels. Batch independent questions; separate dependent judgments. Grade mode (`grade: true`) returns each listed choice once with confidence in [0,1] and nonempty evidence of at most 500 characters, without a pick. Treat refusal, invalid output, unavailable routes, low confidence and conflicting evidence as uncertainty. Set thresholds by mistake cost, preserve owner choices and reuse unchanged judgments. Advisory judgments never grant authority or prove completion. Permissions, guardrails and answers each use an independent mode through /autonomous. Manual requires a typed decision and calls no helper; Auto applies deterministic rules without model fallback. Permissions YOLO admits directly except Project coordinator execution restrictions; guardrails YOLO bypasses classification and review while retaining action capacity. Answers YOLO alone consults yolo-answer, with validated fallbacks for unsettled results. New YOLO enablement requires explicit client risk acceptance; never change modes or security settings on the user's behalf. Defer persists until explicitly disabled and retains unresolved review items. Never retry deferred actions."#,
+            r#"Use decision for bounded typed judgments from the hidden helper. Confidence is self-reported and uncalibrated. Prefer tests, grep, typechecks and inventory for facts. Supply authorized evidence, neutral questions, observable criteria, distinct choices including keep-current and adjacent score levels. Batch independent questions; separate dependent judgments. Grade mode (`grade: true`) returns each listed choice once with confidence in [0,1] and nonempty evidence of at most 500 characters, without a pick. Treat refusal, invalid output, unavailable routes, low confidence and conflicting evidence as uncertainty. Set thresholds by mistake cost, preserve owner choices and reuse unchanged judgments. Advisory judgments never grant authority or prove completion. Permissions, guardrails and answers each use an independent mode through /autonomous. Manual requires a typed decision and calls no helper; Auto applies deterministic rules without model fallback. Permissions YOLO admits directly except Project coordinator execution restrictions; guardrails YOLO bypasses classification and review while retaining action capacity. Answers YOLO alone consults yolo-answer, with validated fallbacks for unsettled results. New YOLO enablement requires explicit client risk acceptance; never change modes or security settings. Defer persists until explicitly disabled and retains unresolved review items. Never retry deferred actions."#,
         ),
         (
             "core/environment",
@@ -469,4 +458,42 @@ Put new ad-hoc agent scratch files, logs, snapshots and patches in a unique per-
         assert!(initial.as_str().unwrap().ends_with(expected), "{key}");
         assert!(changed.as_str().unwrap().ends_with(expected), "{key}");
     }
+}
+
+#[tokio::test]
+async fn built_in_decision_guidance_directs_agentic_work_without_user_instructions() {
+    use ycoding_core::instructions::{Observation, builtins};
+    use ycoding_schema::JsonValue;
+    let sources = builtins::load(
+        builtins::Environment {
+            directory: "/project".into(),
+            project_root: "/project".into(),
+            git: true,
+            platform: "test".into(),
+            data: "/data/ycoding".into(),
+        },
+        std::sync::Arc::new(|| 0),
+        ycoding_schema::session_scope::Scope::Bound,
+    );
+    let source = sources
+        .iter()
+        .find(|source| {
+            ycoding_core::instructions::key(&source.key).as_str() == Some("core/decision-input")
+        })
+        .unwrap();
+    let Observation::Value(JsonValue::String(text)) = (source.read)().await.unwrap() else {
+        panic!("decision-input is a string instruction")
+    };
+    let text = text.to_utf8().unwrap();
+    for phrase in [
+        "Work agentically.",
+        "Resolve every blocker and issue yourself: diagnose the root cause, try every local compliant fix",
+        "recover from failed checks, conflicts and environment errors, then keep going",
+        "proactively and relentlessly to full completion",
+        "never stop at an intermediate milestone, a status report, or a question you can settle from evidence",
+        "Honor enforced controls and report any blocked action or missing credential.",
+    ] {
+        assert!(text.contains(phrase), "{phrase}");
+    }
+    assert_eq!(text.matches("Work agentically.").count(), 1);
 }

@@ -271,10 +271,10 @@ impl relay::Acceptor for Accepting {
                 "harness-authorization".into(),
             )
             .await?;
-            Ok((
-                b"handshake-response".to_vec(),
-                Arc::new(Plain) as Arc<dyn relay::Cipher>,
-            ))
+            Ok(relay::Accepted {
+                response: b"handshake-response".to_vec(),
+                cipher: Arc::new(Plain),
+            })
         })
     }
 }
@@ -775,7 +775,7 @@ async fn operator_provisioning_failure_prevents_preflight_and_enrollment() {
     let directory = Directory::new();
     let skill = directory
         .data()
-        .join("dots/skills/ycoding-operator/SKILL.md");
+        .join("dots/skills/session-operator/SKILL.md");
     std::fs::create_dir_all(&skill).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let called = calls.clone();
@@ -797,16 +797,16 @@ async fn preflight_failure_after_operator_provisioning_prevents_enrollment() {
     let directory = Directory::new();
     let skill = directory
         .data()
-        .join("dots/skills/ycoding-operator/SKILL.md");
+        .join("dots/skills/session-operator/SKILL.md");
     let calls = Arc::new(AtomicUsize::new(0));
     let called = calls.clone();
     let next: Prepare = Box::new(move || {
         Box::pin(async move {
             let bytes = tokio::fs::read(skill).await.unwrap();
-            assert_eq!(bytes.len(), 29_086);
+            assert_eq!(bytes.len(), 30_366);
             assert_eq!(
                 ycoding_core::session::prompt_cache::sha256(std::str::from_utf8(&bytes).unwrap()),
-                "09c268fce5de8f60923ef72a0d42aac518e0da2321db74167371c7ae1e8c1c8c",
+                "241dae490283dd37951d7e415d290d2876bf3cf45b55004f4489b455ab2383b9",
             );
             called.fetch_add(1, Ordering::SeqCst);
             Err(PrepareError::Held {
@@ -825,7 +825,7 @@ async fn unbacked_advertisement_after_operator_and_preflight_prevents_enrollment
     let directory = Directory::new();
     let skill = directory
         .data()
-        .join("dots/skills/ycoding-operator/SKILL.md");
+        .join("dots/skills/session-operator/SKILL.md");
     let calls = Arc::new(AtomicUsize::new(0));
     let called = calls.clone();
     let next: Prepare = Box::new(move || {
@@ -1024,14 +1024,13 @@ async fn captured_startup_environment_survives_the_real_registry_move() {
     use ycoding_core::resources::{auth, credential};
     let fixture = test_support::Fixture::default();
     let directory = Directory::new();
-    let (home, data, state) = (directory.home(), directory.data(), directory.0.clone());
+    let (home, data) = (directory.home(), directory.data());
     let mut environment = BTreeMap::from([
         ("SHELL".into(), "/synthetic/startup-shell".into()),
         ("SSL_CERT_FILE".into(), "/synthetic/startup-ca.pem".into()),
         ("TMPDIR".into(), "/synthetic/startup-temp".into()),
     ]);
-    let preparation =
-        NativePreparation::capture(home.clone(), data.clone(), state.clone(), &environment);
+    let preparation = NativePreparation::capture(home.clone(), data.clone(), &environment);
     environment.insert("SHELL".into(), "/synthetic/changed-shell".into());
     let registry = auth::integration::Registry::prepared(
         credential::Service::new(fixture.store.client()),
@@ -1039,23 +1038,18 @@ async fn captured_startup_environment_survives_the_real_registry_move() {
         auth::Preparation::default(),
         None,
     );
-    let input = preparation.input();
-    assert_eq!(input.home_directory, home.as_path());
-    assert_eq!(input.data_directory, data.as_path());
+    assert_eq!(preparation.home, home);
+    assert_eq!(preparation.data, data);
     assert_eq!(
-        input.network_proxy_ca_directory,
-        state.join("cca-proxy").as_path()
-    );
-    assert_eq!(
-        input.startup_environment.get("SHELL").unwrap(),
+        preparation.environment.get("SHELL").unwrap(),
         "/synthetic/startup-shell"
     );
     assert_eq!(
-        input.startup_environment.get("SSL_CERT_FILE").unwrap(),
+        preparation.environment.get("SSL_CERT_FILE").unwrap(),
         "/synthetic/startup-ca.pem"
     );
     assert_eq!(
-        input.startup_environment.get("TMPDIR").unwrap(),
+        preparation.environment.get("TMPDIR").unwrap(),
         "/synthetic/startup-temp"
     );
     registry.shutdown().await.unwrap();

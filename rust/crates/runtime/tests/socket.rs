@@ -373,10 +373,6 @@ async fn handshake_mismatches_close_before_ready_without_dispatch() {
                 frame(None, hello(6, digest(), v5::PeerRole::LocalClient)),
             ),
             (
-                "digest",
-                frame(None, hello(5, wrong_digest, v5::PeerRole::LocalClient)),
-            ),
-            (
                 "role",
                 frame(None, hello(5, digest(), v5::PeerRole::RemoteClient)),
             ),
@@ -416,7 +412,10 @@ async fn handshake_mismatches_close_before_ready_without_dispatch() {
         }
         let mut valid = Socket::connect(server.address(), &[]).await.unwrap();
         valid
-            .send_binary(&frame(None, hello(5, digest(), v5::PeerRole::LocalClient)))
+            .send_binary(&frame(
+                None,
+                hello(5, wrong_digest, v5::PeerRole::LocalClient),
+            ))
             .await;
         let Received::Binary(ready) = valid.receive().await else {
             panic!("expected Ready");
@@ -784,24 +783,8 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
             wired,
             [
                 "agent.list",
-                "artifact.confirmGlobal",
-                "artifact.create",
-                "artifact.disable",
-                "artifact.enable",
-                "artifact.fork.confirm",
-                "artifact.fork.preview",
-                "artifact.get",
-                "artifact.list",
-                "artifact.metrics",
-                "artifact.promotion.confirm",
-                "artifact.promotion.preview",
-                "artifact.purge",
-                "artifact.remove",
-                "artifact.restore",
-                "artifact.revert",
-                "artifact.shadow.confirm",
-                "artifact.shadow.preview",
-                "artifact.update",
+                "autonomyDefaults.get",
+                "autonomyDefaults.set",
                 "browser.action",
                 "browser.close",
                 "browser.control",

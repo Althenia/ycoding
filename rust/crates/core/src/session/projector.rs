@@ -477,7 +477,12 @@ fn fold_decoded(
             event.created,
         )?,
         Some("session.task.updated.1") => super::orchestration::apply(tx, event, &decoded.0)?,
-        Some("session.deleted.2") => super::orchestration::delete_session(tx, &event.aggregate_id)?,
+        Some("session.deleted.2") => {
+            let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
+                .map_err(record_error)?;
+            super::skill::remove_automatic(tx, &id)?;
+            super::orchestration::delete_session(tx, &event.aggregate_id)?
+        }
         Some("session.step.started.1" | "session.step.ended.1" | "session.step.failed.1") => {
             super::message_updater::fold(tx, event, &decoded.0)?;
             super::orchestration::mark_attempt(
@@ -492,46 +497,6 @@ fn fold_decoded(
         Some("session.shell.started.1" | "session.shell.ended.1") => {
             super::shell::apply(tx, event, &decoded.0)?
         }
-        Some("session.project-artifacts-ended.1") => insert_message(
-            tx,
-            event,
-            &session_message::Info::Synthetic(session_message::Synthetic {
-                id: session_message::Id::from_event(&decoded.0.id),
-                metadata: Some(
-                    match ObjectEncoder::new()
-                        .field(
-                            "projectArtifactsEnded",
-                            &ObjectEncoder::new()
-                                .field(
-                                    "oldProjectID",
-                                    &object
-                                        .field::<LosslessString>("oldProjectID")
-                                        .map_err(record_error)?,
-                                )
-                                .field(
-                                    "newProjectID",
-                                    &object
-                                        .field::<LosslessString>("newProjectID")
-                                        .map_err(record_error)?,
-                                )
-                                .finish(),
-                        )
-                        .finish()
-                    {
-                        JsonValue::Object(metadata) => metadata,
-                        _ => unreachable!("object encoder"),
-                    },
-                ),
-                text: "".into(),
-                description: None,
-                time: session_message::BaseTime {
-                    created: ycoding_schema::schema::DateTimeUtcFromMillis::new(
-                        event.created as f64,
-                    )
-                    .map_err(record_error)?,
-                },
-            }),
-        )?,
         Some("session.provider.request.recorded.1") => {
             super::provider_request::apply(tx, &object, &event.aggregate_id)?
         }

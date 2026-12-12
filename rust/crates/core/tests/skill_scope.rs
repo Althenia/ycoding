@@ -1,11 +1,10 @@
 use std::{collections::BTreeMap, fs, path::Path};
 use ycoding_core::resources::{
     config::{Entry, Roots},
-    project_artifact::adapter,
     skill::{self, Scope},
 };
 use ycoding_schema::{
-    DomainDecode, JsonValue, parse_json, project_artifact,
+    DomainDecode, parse_json,
     skill::{EmbeddedSource, Info, Source},
 };
 
@@ -18,34 +17,43 @@ fn write_skill(directory: &Path, id: &str) {
     .unwrap();
 }
 
-fn activate_artifact(skills: &mut skill::Service, root: &Path, id: &str) {
-    let definition = project_artifact::Definition::decode(
-        &parse_json(&format!(
-            r#"{{"kind":"skill","name":"{id}","description":"Artifact skill","content":"Artifact body."}}"#
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    let path = adapter::project_path(&adapter::kind(&definition), root, id);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, adapter::render(&definition).to_utf8().unwrap()).unwrap();
-    adapter::activate(
-        &adapter::VersionIndex {
-            scope_id: project_artifact::ScopeId::decode(&JsonValue::String("pas_scope".into()))
-                .unwrap(),
-            version_id: project_artifact::VersionId::decode(&JsonValue::String("pav_scope".into()))
-                .unwrap(),
-            id: project_artifact::Id::decode(&JsonValue::String(id.into())).unwrap(),
-            content_path: path,
-            definition,
-        },
-        adapter::RuntimeDraft {
-            skill: Some(skills),
-            command: None,
-            agent: None,
-        },
-    )
-    .unwrap();
+#[tokio::test]
+async fn manual_activation_keeps_the_file_discoverable_but_out_of_implicit_guidance() {
+    let root = std::env::temp_dir().join(format!("ycoding-activation-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    for (id, metadata) in [
+        ("explicit", "metadata: {activation: manual}"),
+        ("malformed", "metadata: {activation: [auto]}"),
+        ("standard", ""),
+        (
+            "triggered",
+            "metadata: {activation: auto, events: session.input.promoted}",
+        ),
+    ] {
+        fs::create_dir(root.join(id)).unwrap();
+        fs::write(
+            root.join(id).join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: fixture\n{metadata}\n---\nbody"),
+        )
+        .unwrap();
+    }
+    let mut service = skill::Service::new(&root);
+    service.source(Source::Directory(ycoding_schema::skill::DirectorySource {
+        path: ycoding_core::resources::discovery::absolute_path(&root).unwrap(),
+    }));
+    let discovered = service.list().await.unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(discovered.len(), 4);
+    let offered =
+        skill::instructions::summaries_by(&discovered.iter().collect::<Vec<_>>(), Ord::cmp);
+    assert_eq!(
+        offered
+            .iter()
+            .map(|s| s.id.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["standard", "triggered"]
+    );
 }
 
 #[tokio::test]
@@ -95,16 +103,6 @@ async fn skill_scope_follows_project_then_global_root_containment_of_the_skill_l
         )
         .unwrap(),
     }));
-    activate_artifact(
-        &mut service,
-        &project.join(".artifacts"),
-        "artifact-in-project",
-    );
-    activate_artifact(
-        &mut service,
-        &roots.data.join("artifacts"),
-        "artifact-outside",
-    );
     let scopes = service
         .list()
         .await
@@ -121,6 +119,9 @@ async fn skill_scope_follows_project_then_global_root_containment_of_the_skill_l
         scopes,
         BTreeMap::from([
             ("ycoding".into(), None),
+            ("chatgpt-connectors".into(), None),
+            ("browser-use".into(), None),
+            ("computer-use".into(), None),
             ("report".into(), None),
             ("project-claude".into(), Some(Scope::Project)),
             ("nested-agents".into(), Some(Scope::Project)),
@@ -132,8 +133,6 @@ async fn skill_scope_follows_project_then_global_root_containment_of_the_skill_l
             ("config-singular".into(), None),
             ("embedded".into(), None),
             ("embedded-in-project".into(), Some(Scope::Project)),
-            ("artifact-in-project".into(), Some(Scope::Project)),
-            ("artifact-outside".into(), None),
         ])
     );
     fs::remove_dir_all(base).unwrap();

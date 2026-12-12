@@ -721,17 +721,17 @@ async fn outbound_connector_authenticates_negotiates_and_dispatches_without_a_lo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn revision_and_digest_rejections_are_terminal_without_a_legacy_fallback() {
-    for (revision, corrupt) in [(4, false), (5, true)] {
+async fn remote_version_gate_rejects_wrong_ready_revision_but_accepts_digest_skew() {
+    for (revision, corrupt, expected) in [(4, false, State::Error), (5, true, State::On)] {
         let mut relay = Relay::start(revision, corrupt, Budgets::default()).await;
         let access = access(&relay, None);
         let (control, connector, saved) = setup(test_dispatcher(), access.clone()).await;
         let opening = relay.opening().await;
-        wait_state(&control, State::Error).await;
-        relay.closed(opening.generation).await;
+        wait_state(&control, expected).await;
         assert_eq!(access.calls.load(Ordering::Acquire), 1);
         assert!(saved.load(Ordering::Acquire));
         connector.shutdown().await.unwrap();
+        relay.closed(opening.generation).await;
         relay.shutdown().await;
     }
 }
@@ -795,6 +795,54 @@ async fn relay_credential_expiry_reconnects_but_device_revocation_stops() {
     assert!(saved.load(Ordering::Acquire));
     connector.shutdown().await.unwrap();
     relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_close_before_ready_reports_handshake_failure_and_reconnects() {
+    assert_eq!(
+        relay_retry_message(FirstConnection::CloseBeforeReady(1012)).await,
+        "The relay closed the connection before Remote became ready; retrying."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_upgrade_refusal_reports_unavailable_and_reconnects() {
+    assert_eq!(
+        relay_retry_message(FirstConnection::RefuseUpgrade).await,
+        "The relay declined the WebSocket upgrade; retrying."
+    );
+}
+
+async fn relay_retry_message(first: FirstConnection) -> &'static str {
+    let relay = Relay::spawn(5, false, Budgets::default(), first).await;
+    let saved = Arc::new(AtomicBool::new(false));
+    let control = Control::load(Arc::new(Saved(saved.clone())), unenrolled()).await;
+    let mut status = control.observe();
+    let mut settings = Settings::new(access(&relay, None));
+    settings.reconnect_initial = Duration::from_millis(500);
+    let connector = Connector::start(
+        control.clone(),
+        settings,
+        environment(Some(control.clone())),
+        Arc::new(test_dispatcher()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+    let message = tokio::time::timeout(
+        connector_support::WAIT,
+        status.wait_for(|(_, value)| value.state == State::Connecting && value.message.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .1
+    .message;
+    wait_state(&control, State::On).await;
+    assert_eq!(relay.upgrades(), 2);
+    assert!(saved.load(Ordering::Acquire));
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
+    message.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1474,6 +1522,16 @@ async fn local_control_socket_owns_enable_disable_and_server_lifetime_cleanup() 
         support::success(local.call("remote.get", machine(), Vec::new()).await);
     assert_eq!(online.data.state, 3);
     assert_eq!(online.data.device, None);
+    opening.commands.send(Command::Close(4403)).await.unwrap();
+    wait_state(&control, State::Error).await;
+    let rejected: v5::RemoteGetResult =
+        support::success(local.call("remote.get", machine(), Vec::new()).await);
+    assert_eq!(rejected.data.state, 4);
+    assert_eq!(
+        rejected.data.message.as_ref().map(units).as_deref(),
+        Some("The relay rejected this device. Enroll it again, then turn Remote connection on.")
+    );
+    assert!(saved.load(Ordering::Acquire));
     let disabled: v5::RemoteSetResult = support::success(
         local
             .call(

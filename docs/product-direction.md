@@ -24,7 +24,7 @@ Sessions and subagents can select named profiles independently for the same prov
 | Autonomy                   | Explicit control over automatic answers, approvals, and goal continuation.                                              | [Runtime](./runtime.md)                              |
 | Permission and guardrail   | Tool authority and family-wide review of high-impact actions.                                                           | [Operator guide](./guardrails-and-provider-usage.md) |
 | Interaction                 | One locally approved Chrome tab or macOS window per Session grant, with independent Stop. Browser and IsolatedBrowser HTTP and SDK operations stay separate. | [Runtime](./runtime.md#session-interaction)         |
-| Skill and project artifact | Loadable guidance and managed reusable agent customization.                                                             | [Repository resources](./repository-resources.md)    |
+| Skill                      | Loadable guidance for agents.                                                                                           | [Repository resources](./repository-resources.md)    |
 | Workspace memory           | Explicit linked knowledge, separate from transcripts and prompt caches.                                                 | [Memory](./memory.md)                                |
 | Provider cache and quota   | Provider-owned reuse telemetry and read-only usage reporting.                                                           | [Provider efficiency](./provider-efficiency.md)      |
 | Native Dots access         | Profile-pinned native control with global opt-in, connection information, and exact typed decisions.                     | [Runtime](./runtime.md#native-dots-access)            |
@@ -39,7 +39,9 @@ Next-message prediction runs on request with `/suggest [hint]` in the TUI and we
 
 Native Dots requires trusted global enablement and an explicitly selected OpenAI OAuth profile pinned to its credential, account, and account generation. A separate backend-wide access preference defaults Off and covers every existing and future eligible Session when On. Session creation and historical family preferences grant no access. The TUI and web **Dots connection** command works from landing, root, and child views and separates configuration, profile, machine, access, and actual transport state. Access changes use an exact global revision. Native task admission and typed decisions use private server-process Channels, not the browser relay or an HTTP fallback. Exact candidates, sources, and revisions preserve explicit denies, ceilings, ownership, archive state, and one-shot settlement for permissions, hard/custom guardrails, Forms, Questions, managed-child questions, deferred reviews, and recovery. Off retires native authority without stopping admitted work or consuming pending decisions. Prompt text grants no decision authority. A native client can create a root Session in any existing local directory and rename, archive, unarchive, or delete eligible roots; pending decisions are delivered to it immediately. Historical events, tables, and external attribution remain readable. See [Native Dots access](./runtime.md#native-dots-access).
 
-Changes that affect sessions, prompts, tools, permissions, subagents, skills, project artifacts, cache diagnostics, or transcript history must be proven through the CLI/TUI path.
+The authenticated native Rust executor uses host-user authority for its admitted operations. The profile and access preference gate the channel. Per-operation Session decisions do not gate executor requests.
+
+Changes that affect sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.
 
 Supported presentation surfaces are the terminal application and the SolidJS remote web client. A macOS Electrobun desktop window, published as the Apple silicon release asset `YCoding-Desktop-v<version>-darwin-arm64.zip`, signed with a self-signed certificate and not notarized, and buildable from source with `bun run build:desktop`, connects directly to a private bundled backend or an existing shared local backend and lists, reads, starts and continues that backend's native Sessions. The public site and remote client share `ycoding.althenia.app`. The public site publishes its documentation both as pages and as Markdown for AI agents (`/llms.txt`, `/llms-full.txt`, `/docs/<slug>.md`). Opening the remote client while signed out shows only an OAuth sign-in screen; Google is the supported provider. The browser and relay own no repository, shell, tool, model, or Session execution authority. There is no hosted-agent runtime, Electron shell, or native office client in the current product.
 
@@ -53,7 +55,7 @@ New changes extend current contracts; there is one current runtime. Changing sto
 
 Sessions preserve user intent and execution state across ordinary process lifecycle boundaries.
 
-Durable state owns prompt admission, session history, instructions, compaction results, orchestration records, autonomy state, and project artifacts. Process-local coordinators may optimize execution but cannot become the sole owner of user-visible state.
+Durable state owns prompt admission, session history, instructions, compaction results, orchestration records, and autonomy state. Process-local coordinators may optimize execution but cannot become the sole owner of user-visible state.
 
 ### 4. Explicit autonomy
 
@@ -90,12 +92,9 @@ Customization is a product capability. Supported domains include:
 - hooks and plugins;
 - TUI slots;
 - MCP servers and tools;
-- project and global artifacts;
 - model providers;
 - opt-in local meeting capture and intelligence through `ycoding meeting`, its page-owned consent-led audio capture, and its runtime and TUI plugins;
 - Session guardrails and provider-usage sources.
-
-Project artifacts provide managed scope, lifecycle, validation, provenance, and rollback for reusable agent behavior.
 
 ### 7. Provider efficiency and correctness
 
@@ -109,7 +108,7 @@ The hidden decision agent serves explicit agent judgments and the runtime evalua
 
 ### 8. Documentation and distribution
 
-YCoding packages the CLI and Desktop app for Apple Silicon (`darwin-arm64`). v0.13.1 and earlier historical releases have platform-specific archives; any verified v0.13.0 replacement publishes only the Apple Silicon pair. GitHub Releases provides source archives as well. A manual staging run verifies source, stages the signed CLI, Desktop and Web artifacts, and checks the release archives. Its SHA-256 checksum file covers the archives and the separate `LICENSE` and `NOTICE` assets. An annotated `v<version>` tag publishes those verified assets without rebuilding. Replacing an existing release from protected `main` requires approval and the original artifacts from a successful staging run on the exact commit. The historical tag stays on its original source; the published notes identify the commit that built the replacement. Web deployment uses the verified Web build from the same staging run and requires a `CLOUDFLARE_API_TOKEN` GitHub Actions secret. Each release uses the note in `docs/releases/v<version>.md`.
+YCoding packages the CLI and Desktop app for Apple Silicon (`darwin-arm64`). Historical releases through v0.13.1 have platform-specific archives; a verified v0.13.0 replacement publishes only the Apple Silicon pair. GitHub Releases also provides source archives. A `v<version>` tag runs all seven source suites, builds the CLI archive and Desktop zip, finalizes `ycoding-<version>-checksums.txt` over both archives and the separate `LICENSE` and `NOTICE` assets, publishes the release with `docs/releases/v<version>.md` and a comparison link, then deploys the verified Web build using the `CLOUDFLARE_API_TOKEN` GitHub Actions secret. Replacing an existing combined release uploads staged assets, swaps their public names with checksums last, and retains replaced assets as `prior-<run>-<name>`. A `desktop-v<version>` tag runs all source suites except Web, builds Desktop without the CLI archive, finalizes `ycoding-desktop-<version>-checksums.txt` over the Desktop zip and license texts, and publishes `docs/releases/desktop/v<version>.md` as a new non-Latest GitHub release without overwriting an existing release. A `web-v<version>` tag runs the types and Web suites and deploys the verified Web build after a provenance check; its notes are in `docs/releases/web/v<version>.md`, and it creates no GitHub release or Desktop artifacts. Manual runs select a target and resolve their version from shared notes without publishing or deploying. Native-layout Desktop checks the 20 most recent releases for stable, non-draft `v<semver>` and `desktop-v<semver>` tags, picks the newest with combined releases winning ties, and downloads that release's zip and matching checksums. Bun-era Desktop uses `releases/latest`; the CLI updater and installer consider only `v*` releases.
 
 The public web build publishes a landing page, curated user documentation, a changelog, the generated configuration JSON Schema, an example `ycoding.jsonc`, and the shell installer. Public content contains usage, configuration, and troubleshooting guidance, not engineering architecture, internal infrastructure, database schemas, or implementation plans.
 

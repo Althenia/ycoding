@@ -1,10 +1,28 @@
 import { expect, test } from "bun:test"
-import { WireLimit } from "@ycoding-ai/remote"
+import { decodeStrict, encodeStrict, FrameSchema, WireLimit } from "@ycoding-ai/remote"
 import { fillWindow, transportFixture, type BinarySocket } from "../../test/wire-peer"
 
 const probe = { pingIntervalMs: 50, pongTimeoutMs: 10 }
 const pings = (socket: BinarySocket) =>
   socket.sent.filter((frame) => frame.body.case === "control" && frame.body.value.kind.case === "ping").length
+
+test("a mismatched Ready revision reports both versions and does not open the browser connection", () => {
+  const f = transportFixture({ open: false })
+  try {
+    const socket = f.sockets[0]!
+    const receive = socket.message.bind(socket)
+    socket.message = (data) => {
+      if (typeof data === "string") throw new Error("Expected binary Ready")
+      const frame = decodeStrict(FrameSchema, new Uint8Array(data))
+      if (frame.body.case !== "ready") throw new Error("Expected Ready")
+      frame.body.value.revision = 6
+      receive(encodeStrict(FrameSchema, frame).slice().buffer)
+    }
+    socket.open()
+    expect(f.statuses.some((status) => status.kind === "open")).toBe(false)
+    expect(socket.closes).toEqual([{ code: 1008, reason: "Contract version mismatch: local v5, peer v6" }])
+  } finally { f.transport.close() }
+})
 
 test("an unresponsive browser upgrade expires and reconnects without a close event", () => {
   const f = transportFixture({ open: false })
@@ -41,10 +59,10 @@ test("a silent OPEN socket recovers without awaiting close or replaying sent and
     expect(first.closes).toEqual([{ code: 4000, reason: "Relay heartbeat timed out" }])
     expect(f.transport.status().kind).toBe("reconnecting")
     expect(await mutations[0]).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
-    expect(await mutations[1]).toEqual({ status: "unavailable", reason: "not-connected" })
     f.advance(1)
     f.sockets[1]!.open()
     expect(f.transport.status().kind).toBe("open")
+    expect(await mutations[1]).toEqual({ status: "unavailable", reason: "connection-changed" })
     expect(f.sockets[1]!.requests()).toEqual([])
   } finally { f.transport.close() }
 })

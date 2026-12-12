@@ -40,6 +40,78 @@ async fn assert_no_sessions(client: &mut Client) {
     assert!(listed.data.data.items.is_empty());
 }
 
+#[tokio::test]
+async fn startup_reports_readiness_and_recovery_durations_at_info() {
+    let directory = Directory::new();
+    let (runtime, client) = open(&directory).await;
+    stop(runtime, client);
+    let log = fs::read_to_string(directory.0.join("data/ycoding/log/ycoding.log")).unwrap();
+    for stage in [
+        "launch_admission",
+        "store_prepare",
+        "store_open",
+        "model_catalog",
+        "interrupted_steps",
+        "shell_ledger",
+        "managed_tasks",
+        "project_notification_recovery",
+        "project_admitted_inputs",
+        "pending_forms",
+        "service_composition",
+        "listener_publication",
+        "maintenance",
+        "ready",
+    ] {
+        let field = format!("stage={stage}");
+        assert!(
+            log.lines().any(|line| {
+                let fields = line.split_ascii_whitespace();
+                fields.clone().any(|value| value == "level=INFO")
+                    && fields.clone().any(|value| value == field)
+                    && fields.clone().any(|value| value.starts_with("rss_status="))
+                    && fields
+                        .clone()
+                        .any(|value| value.starts_with("peak_rss_status="))
+                    && (!cfg!(target_os = "macos")
+                        || fields
+                            .clone()
+                            .filter_map(|value| value.strip_prefix("rss_bytes="))
+                            .any(|value| value.parse::<u64>().is_ok_and(|rss| rss > 0)))
+                    && fields
+                        .filter_map(|value| value.strip_prefix("duration_ms="))
+                        .any(|value| value.parse::<u64>().is_ok())
+            }),
+            "missing INFO duration or memory sample for {stage}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ready_runtime_serves_session_inventory_before_optional_maintenance() {
+    let directory = Directory::new();
+    let (runtime, mut client) = open(&directory).await;
+    assert_no_sessions(&mut client).await;
+    stop(runtime, client);
+    let log = fs::read_to_string(directory.0.join("data/ycoding/log/ycoding.log")).unwrap();
+    let stage = |name| {
+        log.lines()
+            .position(|line| {
+                line.split_ascii_whitespace()
+                    .any(|field| field.strip_prefix("stage=") == Some(name))
+            })
+            .unwrap_or_else(|| panic!("missing {name} stage"))
+    };
+    let ready = stage("ready");
+    assert!(stage("store_prepare") < stage("store_open"));
+    assert!(stage("store_open") < ready);
+    assert!(ready < stage("maintenance"));
+    assert!(
+        !log.lines()
+            .take(ready)
+            .any(|line| line.contains("location services booted"))
+    );
+}
+
 fn bun_source(source: &Path) -> Child {
     stable_sources::source_fixture(
         source,

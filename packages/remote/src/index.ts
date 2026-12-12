@@ -37,6 +37,7 @@ export const remoteOperations = [
   "session.interaction.preview",
   "session.interaction.stop",
   "session.interaction.resume",
+  "mcp.app.view",
   "session.message.stream",
   "session.todo.list",
   "session.subagent.list",
@@ -110,8 +111,11 @@ export const remoteOperations = [
   "coordination.delete",
   "coordination.attach",
   "coordination.detach",
+  "coordination.board",
   "machine.keepAwake.get",
   "machine.keepAwake.set",
+  "machine.autonomyDefaults.get",
+  "machine.autonomyDefaults.set",
   "machine.telemetry.consent.get",
   "machine.telemetry.consent.set",
   "machine.latency.append",
@@ -137,6 +141,7 @@ export const remoteSessionOperations = [
   "session.interaction.preview",
   "session.interaction.stop",
   "session.interaction.resume",
+  "mcp.app.view",
   "session.message.stream",
   "session.todo.list",
   "session.subagent.list",
@@ -320,6 +325,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.interaction.preview": "read",
   "session.interaction.stop": "mutation",
   "session.interaction.resume": "mutation",
+  "mcp.app.view": "read",
   "session.message.stream": "read",
   "session.todo.list": "read",
   "session.subagent.list": "read",
@@ -393,8 +399,11 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "coordination.delete": "mutation",
   "coordination.attach": "mutation",
   "coordination.detach": "mutation",
+  "coordination.board": "read",
   "machine.keepAwake.get": "read",
   "machine.keepAwake.set": "mutation",
+  "machine.autonomyDefaults.get": "read",
+  "machine.autonomyDefaults.set": "mutation",
   "machine.telemetry.consent.get": "read",
   "machine.telemetry.consent.set": "mutation",
   "machine.latency.append": "mutation",
@@ -402,7 +411,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
 }
 
 export type RemoteLatencySample =
-  | { readonly kind: "request"; readonly at: string; readonly operation: Exclude<RemoteOperation, "machine.latency.append" | "machine.latency.list" | "machine.telemetry.consent.get" | "machine.telemetry.consent.set">; readonly outcome: "ok" | "failed" | "unknown" | "unavailable";
+  | { readonly kind: "request"; readonly at: string; readonly operation: Exclude<RemoteOperation, "machine.latency.append" | "machine.latency.list" | "machine.telemetry.consent.get" | "machine.telemetry.consent.set" | "mcp.app.view">; readonly outcome: "ok" | "failed" | "unknown" | "unavailable";
     readonly reason?: "not-connected" | "in-flight-limit" | "request-limit" | "cancelled"; readonly queueMs: number; readonly settlementMs?: number; readonly totalMs: number }
   | { readonly kind: "long-task"; readonly at: string; readonly durationMs: number }
   | { readonly kind: "client"; readonly at: string; readonly surface: "web"; readonly metric: "prompt.admit" | "stream.delay" | "transcript.load"; readonly durationMs: number }
@@ -953,6 +962,7 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
     operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report" || operation === "usage.dashboard" ||
     operation === "incident.report" || operation === "incident.recent" ||
     operation === "machine.keepAwake.get" || operation === "machine.keepAwake.set" ||
+    operation === "machine.autonomyDefaults.get" || operation === "machine.autonomyDefaults.set" ||
     operation === "machine.telemetry.consent.get" || operation === "machine.telemetry.consent.set" ||
     operation === "machine.latency.append" || operation === "machine.latency.list") && frame.sessionID !== undefined)
     return failRequest("invalid_message", "Global operation does not accept a session")
@@ -990,6 +1000,9 @@ function validUsageReportInput(input: unknown): boolean {
 }
 
 function validOperationInput(operation: RemoteOperation, input: unknown): boolean {
+  if (operation === "mcp.app.view") return isRecord(input) && Object.keys(input).length === 2 &&
+    typeof input.messageID === "string" && input.messageID.length <= 128 && /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) &&
+    typeof input.callID === "string" && input.callID.length >= 1 && input.callID.length <= 256 && !/[\u0000-\u001f\u007f]/.test(input.callID)
   if (operation === "session.interaction.status") return input === undefined
   if (operation === "session.interaction.preview" || operation === "session.interaction.stop" || operation === "session.interaction.resume")
     return isRecord(input) && Object.keys(input).length === 1 && isInteractionGeneration(input.generation)
@@ -1022,6 +1035,12 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     (input.before === undefined || typeof input.before === "string" && input.before.length > 0 && input.before.length <= 256)
   if (operation === "machine.keepAwake.get") return input === undefined
   if (operation === "machine.keepAwake.set") return isRecord(input) && typeof input.enabled === "boolean" && Object.keys(input).length === 1
+  if (operation === "machine.autonomyDefaults.get") return input === undefined
+  if (operation === "machine.autonomyDefaults.set") return isRecord(input) &&
+    Object.keys(input).every((key) => ["permissions", "guardrails", "answers", "acceptYolo"].includes(key)) &&
+    ["permissions", "guardrails", "answers"].some((key) => input[key] !== undefined) &&
+    ["permissions", "guardrails", "answers"].every((key) => input[key] === undefined || ["manual", "auto", "yolo"].includes(input[key] as string)) &&
+    (input.acceptYolo === undefined || typeof input.acceptYolo === "boolean")
   if (operation === "machine.telemetry.consent.get") return input === undefined
   if (operation === "machine.telemetry.consent.set") return isRecord(input) && typeof input.enabled === "boolean" && input.noticeVersion === 1 && Object.keys(input).length === 2
   if (operation === "session.capturedChanges.list") return input === undefined || isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 256 && Object.keys(input).length === 1
@@ -1182,7 +1201,7 @@ function validCoordinationInput(operation: RemoteOperation, input: unknown): boo
     return coordinationKeys(input, ["name", "masterSessionID", "memberSessionIDs"]) && coordinationText(input.name, 120) &&
       isSessionID(input.masterSessionID) && validMemberSessionIDs(input.memberSessionIDs)
   if (!coordinationID(input.groupID, "cgrp_")) return false
-  if (operation === "coordination.get" || operation === "coordination.delete")
+  if (operation === "coordination.get" || operation === "coordination.delete" || operation === "coordination.board")
     return coordinationKeys(input, ["groupID"])
   if (operation === "coordination.attach")
     return coordinationKeys(input, ["groupID", "sessionID", "ownerSessionID"]) && isSessionID(input.sessionID) &&
@@ -1217,6 +1236,7 @@ export function isRemoteLatencySample(value: unknown): value is RemoteLatencySam
   if (value.kind === "client") return Object.keys(value).every((key) => key === "kind" || key === "at" || key === "surface" || key === "metric" || key === "durationMs") &&
     value.surface === "web" && ["prompt.admit", "stream.delay", "transcript.load"].includes(value.metric as string) && duration(value.durationMs)
   if (value.kind !== "request" || typeof value.operation !== "string" || !isOperation(value.operation) ||
+    value.operation === "mcp.app.view" ||
     value.operation === "machine.latency.append" || value.operation === "machine.latency.list" ||
     value.operation === "machine.telemetry.consent.get" || value.operation === "machine.telemetry.consent.set" ||
     (typeof value.outcome !== "string" || !["ok", "failed", "unknown", "unavailable"].includes(value.outcome)) ||

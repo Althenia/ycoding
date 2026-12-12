@@ -74,7 +74,7 @@ pub struct InitializeContext {
     pub caller: Caller,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HandlerContext {
     pub signal: Signal,
     pub session_id: String,

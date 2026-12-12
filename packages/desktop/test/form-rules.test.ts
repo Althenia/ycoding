@@ -250,6 +250,19 @@ test("rail groups place a Session in the first matching group and use time.pinne
   expect(railGroups(rows.slice(0, 2), idle).groups.map((group) => group.key)).toEqual(["pinned", "recent"])
 })
 
+test("the Session rail separates Projects, environments and backend connections", async () => {
+  const rules = await import("../src/form-rules")
+  const location = { directory: "/work/same" }
+  const rows = [row("same-1", { location }), row("same-2", { location }), row("copy", { location: { ...location, workspaceID: "copy" } }), row("other", { location }), row("unknown", { location })]
+  const project = (id: string) => id === "unknown" ? undefined : { id: id === "other" ? "p2" : "p1", name: "Project" }
+  const grouped = railGroups(rows, { busy: new Set(), waiting: new Map() }).groups
+  const groups = rules.railGroupPartitions(grouped, [1, 4], project)
+  expect(groups.map((group) => group.rows.map((entry) => entry.id))).toEqual([["copy"], ["other"], ["same-1", "same-2"], ["unknown"]])
+  expect(groups[0]?.label).toContain("Environment unreported")
+  expect(groups[3]?.label).toContain("Project unreported")
+  expect(rules.railGroupPartitions(grouped, [2, 4], project).map((group) => group.id)).not.toEqual(groups.map((group) => group.id))
+})
+
 test("a subagent shows under its root and orders by activity then ID", () => {
   const rows = [row("root", { time: { updated: 1, active: 5 } }), row("child", { parentID: "root", time: { updated: 9 } }), row("b", { time: { updated: 5 } }), row("a", { time: { updated: 5 } })]
   const grouped = railGroups(rows, { busy: new Set(["child"]), waiting: new Map() })
@@ -673,7 +686,7 @@ test("desktopSlashCommand recognizes every built-in command and alias case-insen
     ["/status", "status"], ["/debug", "debug"], ["/models", "models"], ["/mo", "models"], ["/variants", "variants"], ["/variant", "variants"],
     ["/agents", "agents"], ["/agent", "agents"], ["/skills", "skills"], ["/skill", "skills"], ["/themes", "themes"], ["/theme", "themes"],
     ["/autonomous", "autonomous"], ["/fork", "fork"], ["/move", "move"], ["/undo", "undo"], ["/redo", "redo"], ["/diff", "diff"],
-    ["/terminals", "terminals"], ["/terminal", "terminals"], ["/browser", "browser"], ["/chrome", "browser"], ["/artifacts", "artifacts"],
+    ["/terminals", "terminals"], ["/terminal", "terminals"], ["/browser", "browser"], ["/chrome", "browser"],
     ["/plugins", "plugins"], ["/pair", "pair"], ["/remote", "remote"], ["/dots", "dots"], ["/keep-awake", "keep-awake"], ["/stash", "stash"],
     ["/timeline", "timeline"], ["/copy", "copy"], ["/export", "export"], ["/help", "help"], ["/shortcuts", "help"], ["/keys", "help"],
     ["/workspaces", "workspaces"], ["/projects", "projects"], ["/project-settings", "projects"], ["/sessions", "sessions"], ["/resume", "sessions"],
@@ -911,17 +924,17 @@ test("quota providers with no distinguishing data are numbered and tones follow 
 })
 
 test("quota windows repeating a label are disambiguated by group then id then position", () => {
-  const [provider] = formatQuotaProviders([{ label: "Antigravity", status: "available", windows: [
-    { id: "a", label: "Weekly limit", group: "Claude", used: 10, limit: 100, unit: "requests" },
-    { id: "b", label: "Weekly limit", group: "Gemini Pro", used: 90, limit: 100, unit: "requests" },
-    { id: "claude_weekly", label: "Daily limit", used: 1, limit: 100, unit: "requests" },
-    { id: "gemini_weekly", label: "Daily limit", used: 1, limit: 100, unit: "requests" },
+  const [provider] = formatQuotaProviders([{ label: "Claude", status: "available", windows: [
+    { id: "a", label: "Weekly limit", group: "Opus", used: 10, limit: 100, unit: "requests" },
+    { id: "b", label: "Weekly limit", group: "Sonnet", used: 90, limit: 100, unit: "requests" },
+    { id: "opus_weekly", label: "Daily limit", used: 1, limit: 100, unit: "requests" },
+    { id: "sonnet_weekly", label: "Daily limit", used: 1, limit: 100, unit: "requests" },
     { id: "x", label: "Hourly", used: 1, limit: 100, unit: "requests" },
     { id: "x", label: "Hourly", used: 1, limit: 100, unit: "requests" },
   ] }])
-  expect(provider?.windows.map((window) => window.label)).toEqual(["Claude · Weekly limit", "Gemini Pro · Weekly limit", "Daily limit · claude weekly", "Daily limit · gemini weekly", "Hourly · x #1", "Hourly · x #2"])
-  expect(provider?.windows[0]).toMatchObject({ group: "Claude", level: "ok" })
-  expect(provider?.windows[1]).toMatchObject({ group: "Gemini Pro", level: "danger" })
+  expect(provider?.windows.map((window) => window.label)).toEqual(["Opus · Weekly limit", "Sonnet · Weekly limit", "Daily limit · opus weekly", "Daily limit · sonnet weekly", "Hourly · x #1", "Hourly · x #2"])
+  expect(provider?.windows[0]).toMatchObject({ group: "Opus", level: "ok" })
+  expect(provider?.windows[1]).toMatchObject({ group: "Sonnet", level: "danger" })
 })
 
 test("USD amounts group thousands and always show two decimals", () => {

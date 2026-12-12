@@ -9,13 +9,14 @@ use ycoding_schema::{
     skill::{Info, Source},
 };
 
-const YCODING: &str = include_str!("../src/resources/skill/ycoding.md");
-const REPORT: &str = include_str!("../../../../packages/core/src/plugin/skill/report.md");
+const YCODING: &str = include_str!("../../../../packages/core/src/plugin/skill/ycoding/SKILL.md");
 const CHATGPT_CONNECTORS: &str =
-    include_str!("../../../../packages/core/src/plugin/skill/chatgpt-connectors.md");
-const BROWSER_USE: &str = include_str!("../../../../packages/core/src/plugin/skill/browser-use.md");
+    include_str!("../../../../packages/core/src/plugin/skill/chatgpt-connectors/SKILL.md");
+const BROWSER_USE: &str =
+    include_str!("../../../../packages/core/src/plugin/skill/browser-use/SKILL.md");
 const COMPUTER_USE: &str =
-    include_str!("../../../../packages/core/src/plugin/skill/computer-use.md");
+    include_str!("../../../../packages/core/src/plugin/skill/computer-use/SKILL.md");
+const REPORT: &str = include_str!("../../../../packages/core/src/plugin/skill/report/SKILL.md");
 const BUNDLED_IDS: [&str; 5] = [
     "ycoding",
     "chatgpt-connectors",
@@ -23,8 +24,71 @@ const BUNDLED_IDS: [&str; 5] = [
     "computer-use",
     "report",
 ];
-const PLUGIN: &str = include_str!("../../../../packages/core/src/plugin/skill.ts");
 const SNAPSHOT: &str = "\n\n## Runtime Diagnostics Snapshot\n\nThese values were captured when the built-in report skill was registered. Verify them before publishing.\n\n";
+
+#[tokio::test]
+async fn catalog_refreshes_activation_metadata_and_removes_deleted_sources() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-skill-refresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let directory = root.join("example");
+    fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("SKILL.md");
+    fs::write(&file, "---\nname: example\ndescription: example\nmetadata:\n  activation: auto\n  keywords: old phrase\n  tags: release\n---\nold content\n").unwrap();
+    let mut service = Service::new(&root);
+    service.source(Source::Directory(ycoding_schema::skill::DirectorySource {
+        path: AbsolutePath::new(root.to_str().unwrap()).unwrap(),
+    }));
+    let first = service.list().await.unwrap();
+    assert_eq!(first.len(), 1);
+    let metadata = service.activation_metadata(&first[0]).unwrap();
+    assert_eq!(
+        metadata.get(&"tags".into()),
+        Some(&ycoding_schema::JsonValue::String("release".into()))
+    );
+    assert_eq!(
+        metadata.get(&"keywords".into()),
+        Some(&ycoding_schema::JsonValue::String("old phrase".into()))
+    );
+    fs::write(&file, "---\nname: example\ndescription: example\nmetadata:\n  activation: auto\n  keywords: new phrase\n  tags: release\n---\nnew content\n").unwrap();
+    assert!(service.changed(&file));
+    let second = service.list().await.unwrap();
+    let metadata = service.activation_metadata(&second[0]).unwrap();
+    assert_eq!(
+        metadata.get(&"activation".into()),
+        Some(&ycoding_schema::JsonValue::String("auto".into()))
+    );
+    assert_eq!(
+        metadata.get(&"tags".into()),
+        Some(&ycoding_schema::JsonValue::String("release".into()))
+    );
+    assert_eq!(
+        metadata.get(&"keywords".into()),
+        Some(&ycoding_schema::JsonValue::String("new phrase".into()))
+    );
+    assert!(second[0].content.as_str().unwrap().contains("new content"));
+    fs::write(&file, "---\nname: example\ndescription: example\nmetadata:\n  activation: auto\n  keywords: new phrase\n  tags: deploy\n---\nnew content\n").unwrap();
+    assert!(service.changed(&file));
+    let third = service.list().await.unwrap();
+    let metadata = service.activation_metadata(&third[0]).unwrap();
+    assert_eq!(
+        metadata.get(&"activation".into()),
+        Some(&ycoding_schema::JsonValue::String("auto".into()))
+    );
+    assert_eq!(
+        metadata.get(&"tags".into()),
+        Some(&ycoding_schema::JsonValue::String("deploy".into()))
+    );
+    fs::remove_file(&file).unwrap();
+    assert!(service.changed(&file));
+    assert!(service.list().await.unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
 
 #[test]
 fn skill_sources_keep_bundled_then_ecosystem_then_ycoding_then_configured_order_and_dedupe() {
@@ -67,17 +131,11 @@ fn skill_sources_keep_bundled_then_ecosystem_then_ycoding_then_configured_order_
 }
 
 #[test]
-fn skill_decoded_frontmatter_normalizes_metadata_conflicts_and_retains_content() {
-    let data = parse_json(r#"{"name":"display","description":"desc","slash":false,"metadata":{"ycoding/slash":" TRUE ","ycoding/autoinvoke":false,"ycoding/conflicts":{"skills":[" other ","other"],"instructions":[" core/instructions ","core/instructions"]}}}"#).unwrap();
-    let info = skill::from_frontmatter(
-        Path::new("/skills/z.md"),
-        Path::new("/skills"),
-        &data,
-        "Body\n",
-    )
-    .unwrap();
+fn skill_decoded_frontmatter_reads_unprefixed_string_metadata_and_retains_content() {
+    let data = parse_json(r#"{"name":"z","description":"desc","metadata":{"display-name":"Display","slash":" TRUE ","activation":"manual","conflicts":" other , other","instruction-conflicts":" core/instructions "}}"#).unwrap();
+    let info = skill::from_frontmatter(Path::new("/skills/z/SKILL.md"), &data, "Body\n").unwrap();
     assert_eq!(info.id, "z".into());
-    assert_eq!(info.name, "display".into());
+    assert_eq!(info.name, "Display".into());
     assert_eq!(info.slash, Some(true));
     assert_eq!(info.autoinvoke, Some(false));
     assert_eq!(info.content, "Body\n".into());
@@ -88,42 +146,32 @@ fn skill_decoded_frontmatter_normalizes_metadata_conflicts_and_retains_content()
     assert_eq!(info.conflicts.as_ref().unwrap().instructions.len(), 1);
     let plain = skill::from_frontmatter(
         Path::new("/skills/team/SKILL.md"),
-        Path::new("/skills"),
-        &parse_json("{}").unwrap(),
+        &parse_json(r#"{"name":"team","description":"Does work. Use when needed."}"#).unwrap(),
         "",
     )
     .unwrap();
     assert_eq!(plain.id, "team".into());
     assert_eq!(plain.name, "team".into());
-    assert_eq!(plain.description, None);
     assert_eq!(plain.conflicts, None);
-    assert_eq!(
-        skill::from_frontmatter(
-            Path::new("/skills/SKILL.md"),
-            Path::new("/skills"),
-            &parse_json("{}").unwrap(),
-            ""
-        )
-        .unwrap()
-        .id,
-        "SKILL".into()
-    );
+    assert_eq!(plain.slash, None);
+    assert_eq!(plain.autoinvoke, None);
 }
 
 #[test]
-fn skill_decoded_frontmatter_rejects_malformed_required_conflict_shapes_and_invalid_flags() {
+fn skill_decoded_frontmatter_rejects_specification_violations_and_malformed_extensions() {
     for input in [
-        r#"{"slash":"true"}"#,
-        r#"{"name":null}"#,
-        r#"{"metadata":{"ycoding/conflicts":[]}}"#,
-        r#"{"metadata":{"ycoding/conflicts":{"skills":[" "]}}}"#,
-        r#"{"metadata":{"ycoding/conflicts":{"instructions":["Bad"]}}}"#,
-        r#"{"metadata":{"ycoding/conflicts":{"skills":[1]}}}"#,
+        r#"{}"#,
+        r#"{"name":"x"}"#,
+        r#"{"name":null,"description":"d"}"#,
+        r#"{"name":"other","description":"d"}"#,
+        r#"{"name":"x","description":"d","metadata":"plain"}"#,
+        r#"{"name":"x","description":"d","metadata":{"conflicts":" "}}"#,
+        r#"{"name":"x","description":"d","metadata":{"conflicts":["a"]}}"#,
+        r#"{"name":"x","description":"d","metadata":{"instruction-conflicts":"Bad"}}"#,
     ] {
         assert!(
             skill::from_frontmatter(
-                Path::new("/skills/x.md"),
-                Path::new("/skills"),
+                Path::new("/skills/x/SKILL.md"),
                 &parse_json(input).unwrap(),
                 "Body"
             )
@@ -131,114 +179,37 @@ fn skill_decoded_frontmatter_rejects_malformed_required_conflict_shapes_and_inva
             "{input}"
         );
     }
-    let data =
-        parse_json(r#"{"metadata":{"ycoding/slash":"maybe","ycoding/conflicts":{"extra":1}}}"#)
-            .unwrap();
-    let info = skill::from_frontmatter(
-        Path::new("/skills/x.md"),
-        Path::new("/skills"),
-        &data,
-        "Body",
-    )
-    .unwrap();
+    let data = parse_json(r#"{"name":"x","description":"d","metadata":{"slash":"maybe","ycoding/conflicts":{"extra":1}}}"#).unwrap();
+    let info = skill::from_frontmatter(Path::new("/skills/x/SKILL.md"), &data, "Body").unwrap();
     assert_eq!(info.slash, None);
-    assert_eq!(info.conflicts.as_ref().unwrap().skills.len(), 0);
-    let source = ycoding_schema::skill::Source::decode(&parse_json(r#"{"type":"embedded","skill":{"id":"one","name":"One","location":"/builtin/one.md","content":"body"}}"#).unwrap()).unwrap();
+    assert_eq!(info.conflicts, None);
+    let source = ycoding_schema::skill::Source::decode(&parse_json(r#"{"type":"embedded","skill":{"id":"one","name":"One","location":"/builtin/one/SKILL.md","content":"body"}}"#).unwrap()).unwrap();
     let mut service = Service::new(Path::new("/fixture/cache"));
     service.source(source.clone());
     service.source(source);
     assert_eq!(service.sources().len(), 1);
     assert_eq!(service.embedded().len(), 1);
     assert_eq!(service.embedded()[0].content, "body".into());
-    assert!(!service.changed(Path::new("/builtin/one.md")));
+    assert!(!service.changed(Path::new("/builtin/one/SKILL.md")));
     assert_eq!(service.revision(), 0);
-}
-
-#[test]
-fn skill_conflict_ids_preserve_utf16_and_trim_ecmascript_whitespace() {
-    let data = parse_json(
-        r#"{"metadata":{"ycoding/conflicts":{"skills":["\ufeff\ud800\ufeff","\ud800"]}}}"#,
-    )
-    .unwrap();
-    let info = skill::from_frontmatter(
-        Path::new("/skills/x.md"),
-        Path::new("/skills"),
-        &data,
-        "Body",
-    )
-    .unwrap();
-    assert_eq!(
-        info.conflicts.unwrap().skills,
-        vec![ycoding_schema::LosslessString::from_utf16(vec![0xd800])]
-    );
 }
 
 #[tokio::test]
 async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
-    let block = |id: &str| {
-        PLUGIN
-            .split_once(&format!("Skill.ID.make(\"{id}\")"))
-            .unwrap()
-            .1
-            .split_once("content:")
-            .unwrap()
-            .0
-    };
-    for literal in [
-        "Skill.Name.make(\"YCoding\")",
-        "description: YCodingDescription",
-        "AbsolutePath.make(\"/builtin/ycoding.md\")",
-    ] {
-        assert!(block("ycoding").contains(literal), "{literal}");
-    }
-    assert!(!block("ycoding").contains("slash"));
-    for literal in [
-        "Skill.Name.make(\"Report\")",
-        "description: REPORT_DESCRIPTION",
-        "slash: true",
-        "AbsolutePath.make(\"/builtin/report.md\")",
-    ] {
-        assert!(block("report").contains(literal), "{literal}");
-    }
-    for literal in [
-        "Skill.Name.make(\"ChatGPT connectors\")",
-        "description: CHATGPT_CONNECTORS_DESCRIPTION",
-        "AbsolutePath.make(\"/builtin/chatgpt-connectors.md\")",
-    ] {
-        assert!(block("chatgpt-connectors").contains(literal), "{literal}");
-    }
-    assert!(!block("chatgpt-connectors").contains("slash"));
     let interaction = [
         (
             "browser-use",
             "Browser use",
-            "BROWSER_USE_DESCRIPTION",
-            "/builtin/browser-use.md",
             BROWSER_USE,
+            "/builtin/browser-use/SKILL.md",
         ),
         (
             "computer-use",
             "Computer use",
-            "COMPUTER_USE_DESCRIPTION",
-            "/builtin/computer-use.md",
             COMPUTER_USE,
+            "/builtin/computer-use/SKILL.md",
         ),
     ];
-    for (id, name, description, path, _) in interaction {
-        let definition = block(id);
-        assert!(definition.contains(&format!("Skill.Name.make(\"{name}\")")));
-        assert!(definition.contains(&format!("description: {description}")));
-        assert!(definition.contains(&format!("AbsolutePath.make(\"{path}\")")));
-        assert!(!definition.contains("slash"));
-    }
-    assert_eq!(
-        PLUGIN
-            .split("id: Skill.ID.make(\"")
-            .skip(1)
-            .map(|source| source.split_once('"').unwrap().0)
-            .collect::<Vec<_>>(),
-        BUNDLED_IDS
-    );
     let mut service = Service::from_entries(
         &[],
         Path::new("/fixture/repo"),
@@ -253,12 +224,12 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
         Info {
             id: "ycoding".into(),
             name: "YCoding".into(),
-            description: Some(reference_constant("YCodingDescription").into()),
+            description: Some(description(YCODING).into()),
             slash: None,
             autoinvoke: None,
             conflicts: None,
-            location: AbsolutePath::new("/builtin/ycoding.md").unwrap(),
-            content: YCODING.into(),
+            location: AbsolutePath::new("/builtin/ycoding/SKILL.md").unwrap(),
+            content: body(YCODING).into(),
         }
     );
     let ycoding = skills[0].content.to_utf8().unwrap();
@@ -284,17 +255,17 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
         Info {
             id: "report".into(),
             name: "Report".into(),
-            description: Some(reference_constant("REPORT_DESCRIPTION").into()),
+            description: Some(description(REPORT).into()),
             slash: Some(true),
             autoinvoke: None,
             conflicts: None,
-            location: AbsolutePath::new("/builtin/report.md").unwrap(),
+            location: AbsolutePath::new("/builtin/report/SKILL.md").unwrap(),
             content: "".into(),
         }
     );
     let content = skills[4].content.to_utf8().unwrap();
     let diagnostics = content
-        .strip_prefix(REPORT)
+        .strip_prefix(body(REPORT))
         .unwrap()
         .strip_prefix(SNAPSHOT)
         .unwrap();
@@ -318,12 +289,12 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
         Info {
             id: "chatgpt-connectors".into(),
             name: "ChatGPT connectors".into(),
-            description: Some(reference_constant("CHATGPT_CONNECTORS_DESCRIPTION").into()),
+            description: Some(description(CHATGPT_CONNECTORS).into()),
             slash: None,
             autoinvoke: None,
             conflicts: None,
-            location: AbsolutePath::new("/builtin/chatgpt-connectors.md").unwrap(),
-            content: CHATGPT_CONNECTORS.into(),
+            location: AbsolutePath::new("/builtin/chatgpt-connectors/SKILL.md").unwrap(),
+            content: body(CHATGPT_CONNECTORS).into(),
         }
     );
     let connectors = skills[1].content.to_utf8().unwrap();
@@ -347,18 +318,18 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
     ] {
         assert!(connectors.contains(literal), "{literal}");
     }
-    for (actual, (id, name, description, path, content)) in skills[2..4].iter().zip(interaction) {
+    for (actual, (id, name, source, path)) in skills[2..4].iter().zip(interaction) {
         assert_eq!(
             *actual,
             Info {
                 id: id.into(),
                 name: name.into(),
-                description: Some(reference_constant(description).into()),
+                description: Some(description(source).into()),
                 slash: None,
                 autoinvoke: None,
                 conflicts: None,
                 location: AbsolutePath::new(path).unwrap(),
-                content: content.into(),
+                content: body(source).into(),
             }
         );
     }
@@ -375,10 +346,15 @@ async fn configured_skills_replace_bundled_skills_in_their_catalog_position() {
     fs::create_dir_all(root.join("skills/ycoding")).unwrap();
     let root = fs::canonicalize(root).unwrap();
     let guide = root.join("skills/ycoding/SKILL.md");
-    fs::write(&guide, "---\nname: Project YCoding\n---\nProject guide").unwrap();
     fs::write(
-        root.join("skills/report.md"),
-        "---\ndescription: Local report\n---\nLocal report body",
+        &guide,
+        "---\nname: ycoding\ndescription: Project guide. Use when working here.\nmetadata:\n  display-name: Project YCoding\n---\nProject guide",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("skills/report")).unwrap();
+    fs::write(
+        root.join("skills/report/SKILL.md"),
+        "---\nname: report\ndescription: Local report\n---\nLocal report body",
     )
     .unwrap();
     let mut service = Service::from_entries(
@@ -444,6 +420,7 @@ async fn skill_capability_selection_filters_bundled_skills() {
 #[cfg(unix)]
 #[test]
 fn report_diagnostics_follow_the_reference_snapshot() {
+    const PLUGIN: &str = include_str!("../../../../packages/core/src/plugin/skill.ts");
     for literal in [
         "\"## Runtime Diagnostics Snapshot\"",
         "\"These values were captured when the built-in report skill was registered. Verify them before publishing.\"",
@@ -587,7 +564,7 @@ fn diagnostics(entries: &[Entry], location: &Path, variables: &[(&str, &str)]) -
         .content
         .to_utf8()
         .unwrap()
-        .strip_prefix(REPORT)
+        .strip_prefix(body(REPORT))
         .unwrap()
         .strip_prefix(SNAPSHOT)
         .unwrap()
@@ -601,12 +578,15 @@ fn ids(skills: &[Info]) -> Vec<String> {
         .collect()
 }
 
-fn reference_constant(name: &str) -> &'static str {
-    PLUGIN
-        .split_once(&format!("{name} =\n  \""))
-        .unwrap()
-        .1
-        .split_once('"')
-        .unwrap()
-        .0
+fn body(source: &str) -> &str {
+    source.split_once("\n---\n").unwrap().1
+}
+fn description(source: &str) -> String {
+    serde_json::from_str(
+        source
+            .lines()
+            .find_map(|l| l.strip_prefix("description: "))
+            .unwrap(),
+    )
+    .unwrap()
 }

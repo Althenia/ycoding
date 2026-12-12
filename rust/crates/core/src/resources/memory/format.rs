@@ -1,10 +1,14 @@
-use super::Error;
+use super::{
+    Error,
+    okf::{self, Diagnostic, Doc, Meta, Parsed, Signals},
+};
 use crate::{
     regexp::{Budget, RegExp},
-    resources::discovery::{markdown, trim, whitespace},
+    resources::discovery::{trim, whitespace},
 };
 use ring::digest;
 use std::collections::{BTreeMap, BTreeSet};
+use yaml_rust2::Yaml;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Warning {
@@ -19,6 +23,8 @@ pub struct Summary {
     pub description: Option<ycoding_schema::LosslessString>,
     pub tags: Option<Vec<ycoding_schema::LosslessString>>,
     pub digest: String,
+    pub meta: Meta,
+    pub signals: Signals,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Concept {
@@ -26,6 +32,7 @@ pub struct Concept {
     pub content: String,
     pub body: String,
     pub links: Vec<String>,
+    pub doc: Doc,
 }
 
 pub fn sha256(bytes: impl AsRef<[u8]>) -> String {
@@ -35,10 +42,13 @@ pub fn sha256(bytes: impl AsRef<[u8]>) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+fn segment_is_reserved(part: &str) -> bool {
+    matches!(part, "index" | "log")
+}
 pub fn require_id(id: &str) -> Result<(), Error> {
     if id.is_empty()
         || id.split('/').any(|part| {
-            matches!(part, "index" | "log" | "trash")
+            segment_is_reserved(part)
                 || part.is_empty()
                 || !part.as_bytes()[0].is_ascii_lowercase() && !part.as_bytes()[0].is_ascii_digit()
                 || !part.bytes().all(|b| {
@@ -50,79 +60,86 @@ pub fn require_id(id: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-pub fn parse(id: &str, content: &str) -> Result<Concept, Error> {
-    require_id(id)?;
-    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
-    if !text.starts_with("---\n") && !text.starts_with("---\r\n") {
-        return Err(Error::InvalidConcept);
+pub fn require_readable_id(id: &str) -> Result<(), Error> {
+    if id.is_empty()
+        || id.split('/').any(|part| {
+            segment_is_reserved(part)
+                || part.is_empty()
+                || part.starts_with('.')
+                || part.chars().any(|c| c.is_control() || c == '\\')
+        })
+    {
+        return Err(Error::UnsafePath);
     }
-    let parsed = markdown::parse(text).map_err(|_| Error::InvalidConcept)?;
-    let type_ = string(parsed.data.get("type"))?.ok_or(Error::InvalidConcept)?;
-    if trim(&text_value(&type_)).is_empty() {
-        return Err(Error::InvalidConcept);
-    }
-    let tags = match parsed.data.get("tags") {
-        None => None,
-        Some(markdown::Value::Array(tags)) => Some(
-            tags.iter()
-                .map(|value| string(Some(value))?.ok_or(Error::InvalidConcept))
-                .collect::<Result<_, _>>()?,
-        ),
-        Some(_) => return Err(Error::InvalidConcept),
+    Ok(())
+}
+pub fn parse(
+    id: &str,
+    content: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Concept, Error> {
+    require_readable_id(id)?;
+    let doc = match okf::parse(content) {
+        Parsed::Concept(doc) => *doc,
+        Parsed::NotConcept(_) => return Err(Error::InvalidConcept),
+        Parsed::Unterminated(_) => return Err(Error::UnterminatedFrontmatter),
+        Parsed::Invalid(_) => return Err(Error::InvalidYaml),
     };
-    let mut declared = BTreeSet::new();
-    if let Some(sources) = parsed.data.get("sources") {
-        let markdown::Value::Array(sources) = sources else {
-            return Err(Error::InvalidConcept);
-        };
-        for source in sources {
-            if !matches!(source, markdown::Value::Object(_))
-                || string(source.get("resource"))?.is_none_or(|s| trim(&text_value(&s)).is_empty())
-            {
-                return Err(Error::InvalidConcept);
-            }
-            if let Some(id) = string(source.get("id"))? {
-                let id = id.as_str().ok_or(Error::InvalidConcept)?;
-                if id.is_empty()
-                    || !id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                    || !declared.insert(id.to_owned())
-                {
-                    return Err(Error::InvalidConcept);
-                }
-            }
-        }
-    }
-    let (links, unresolved) = markdown_links(&parsed.content)?;
-    for reference in matches(&unresolved, r"\[\^([A-Za-z0-9_-]+)\]", "g")? {
-        if !declared.contains(&reference[1]) {
-            return Err(Error::InvalidConcept);
-        }
-    }
+    let (links, _) = markdown_links(&doc.body)?;
+    let lossless = |key: &str| match &doc.yaml {
+        Yaml::Hash(map) => map
+            .get(&Yaml::String(key.into()))
+            .and_then(okf::scalar)
+            .filter(|text| !text.is_empty())
+            .map(ycoding_schema::LosslessString::from),
+        _ => None,
+    };
+    let tags = match &doc.yaml {
+        Yaml::Hash(map) => map
+            .get(&Yaml::String("tags".into()))
+            .filter(|value| !okf::blank(value))
+            .map(|value| {
+                okf::items(value)
+                    .into_iter()
+                    .filter_map(okf::scalar)
+                    .filter(|tag| !tag.trim().is_empty())
+                    .map(ycoding_schema::LosslessString::from)
+                    .collect()
+            }),
+        _ => None,
+    };
+    let summary = Summary {
+        id: id.into(),
+        type_: doc.meta.type_.as_str().into(),
+        title: lossless("title"),
+        description: lossless("description"),
+        tags,
+        digest: sha256(content),
+        meta: doc.meta.clone(),
+        signals: okf::signals(&doc, None, now),
+    };
     Ok(Concept {
-        summary: Summary {
-            id: id.into(),
-            type_,
-            title: string(parsed.data.get("title"))?,
-            description: string(parsed.data.get("description"))?,
-            tags,
-            digest: sha256(content),
-        },
+        summary,
         content: content.into(),
-        body: parsed.content,
+        body: doc.body.clone(),
         links,
+        doc,
     })
 }
-fn string(
-    value: Option<&markdown::Value>,
-) -> Result<Option<ycoding_schema::LosslessString>, Error> {
-    match value {
-        None => Ok(None),
-        Some(markdown::Value::String(s)) => Ok(Some(s.clone())),
-        _ => Err(Error::InvalidConcept),
+impl Concept {
+    pub fn without_legacy_timestamp(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        if self.summary.meta.legacy_timestamp.is_none() {
+            return;
+        }
+        self.summary.meta.legacy_timestamp = None;
+        self.doc.meta.legacy_timestamp = None;
+        self.summary.signals = okf::signals(&self.doc, None, now);
     }
 }
+pub fn diagnostics(concept: &Concept) -> &[Diagnostic] {
+    &concept.doc.diagnostics
+}
+
 pub fn tokens(value: &str) -> Result<Vec<String>, Error> {
     let lowered = value.to_lowercase();
     let normalized = icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&lowered);
@@ -296,7 +313,7 @@ fn markdown_links(body: &str) -> Result<(Vec<String>, String), Error> {
         }
         if indent <= 3 {
             let found = matches(stripped, r"^\[([^\]]+)\]:\s*(?:<([^>]+)>|(\S+))", "g")?;
-            if let Some(value) = found.first() {
+            if let Some(value) = found.first().filter(|value| !value[1].starts_with('^')) {
                 definitions.entry(label(&value[1])).or_insert_with(|| {
                     if value[2].is_empty() {
                         value[3].clone()

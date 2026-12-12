@@ -3,6 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { json, sessionSnapshot } from "../fixture/tui-client"
+import { InputRenderable } from "@opentui/core"
+import { DialogModel, type DialogModelResult } from "../../src/component/dialog-model"
+import { useDialog } from "../../src/ui/dialog"
+import { saveScreenCapture } from "../fixture/screen-capture"
 import { renderScreen } from "./harness"
 import type { useData } from "../../src/context/data"
 
@@ -200,4 +204,77 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, label: strin
     await new Promise<void>((resolve) => setImmediate(resolve))
   }
   throw new Error(`Timed out waiting for ${label}${frame ? `:\n${frame()}` : ""}`)
+}
+
+const standard = "claude-opus-5"
+const newer = "claude-opus-5-5"
+
+function catalogRow(id: string, name: string, context: number, efforts: string[] = []) {
+  return { ...model, id, modelID: id, name, limit: { context, output: 65_536 },
+    profiles: [{ name: "Lab", active: true, variants: efforts }], variants: efforts.map(id => ({ id })) }
+}
+
+for (const choice of ["saved favorite", "search"] as const) {
+  test(`same-name model routes remain distinct through ${choice}`, async () => {
+    const state = await mkdtemp(path.join(os.tmpdir(), "ycoding-model-routes-"))
+    const providerID = "anthropic"
+    const favorite = { providerID, modelID: newer, profile: "Lab" }
+    await Bun.write(path.join(state, "model.json"), JSON.stringify({ favorite: [favorite], recent: [], variant: { [`${providerID}/${newer}#profile=Lab`]: "high" } }))
+    const catalog = [
+      catalogRow("claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
+      catalogRow(standard, "Claude Opus", 200_000, ["low", "medium", "high", "xhigh"]),
+      catalogRow(newer, "Claude Opus", 1_000_000, ["high", "xhigh"]),
+    ]
+    let open!: () => void
+    let result: DialogModelResult | undefined
+    const fallback = route({ requests: [], integrationWrites: [] })
+    const screen = await renderScreen({ width: 120, height: 42, state, settle: "Message YCoding…",
+      data: () => { const dialog = useDialog(); open = () => dialog.replace(() => DialogModel({ onComplete: value => { result = value } })) },
+      route: (url, request) => url.pathname === "/api/model" ? json({ location, data: catalog })
+        : url.pathname === "/api/provider" ? json({ location, data: [{ id: providerID, name: "Claude" }] })
+        : url.pathname === "/api/integration" ? json({ location, data: [{ id: providerID, name: "Claude", methods: [], connections: [{ type: "credential", id: "cred_lab", label: "Lab", active: true }] }] })
+        : fallback(url, request),
+    })
+    const visible = (text: string) => waitFor(async () => { await screen.renderOnce(); return screen.frame().includes(text) }, text, screen.frame)
+    const click = async (text: string) => {
+      const rows = screen.lines()
+      const y = rows.findIndex(line => line.includes(text))
+      expect(y).toBeGreaterThanOrEqual(0)
+      await screen.mouse.click(rows[y].indexOf(text) + 1, y)
+    }
+    try {
+      open()
+      await visible("Favorites")
+      await visible("Claude Haiku 4.5")
+      expect(screen.frame()).toMatch(new RegExp(`\\b${standard}(?![\\w-])`))
+      const saved = screen.lines().find(line => line.includes(newer))!
+      expect(saved).toContain("Lab")
+      expect(saved).toContain("1m")
+      expect(screen.lines().find(line => line.includes("Claude Opus · claude-opus-5 "))).toContain("200k")
+      if (choice === "saved favorite") {
+        await saveScreenCapture("same-name-model-routes", screen)
+        await click(newer)
+        await visible("Provider profile")
+        await click("Lab")
+        await waitFor(() => result !== undefined, "saved model selection")
+        expect(result).toEqual({ type: "selected", selection: { ...favorite, variant: "high" } })
+      } else {
+        await waitFor(() => screen.renderer.currentFocusedEditor instanceof InputRenderable, "picker search focus")
+        await screen.input.typeText(standard)
+        await visible(newer)
+        await waitFor(async () => { await screen.renderOnce(); return !screen.frame().includes("Favorites") && !screen.frame().includes("Claude Haiku 4.5") }, "filtered routes", screen.frame)
+        expect(screen.lines().filter(line => line.includes("Claude Opus ·"))).toHaveLength(2)
+        await click(`Claude Opus · ${standard} `)
+        await visible("Provider profile")
+        await click("Lab")
+        await visible("Select variant")
+        await click("medium")
+        await waitFor(() => result !== undefined, "standard route selection")
+        expect(result).toEqual({ type: "selected", selection: { providerID, modelID: standard, profile: "Lab", variant: "medium" } })
+      }
+    } finally {
+      await screen.dispose()
+      await rm(state, { recursive: true, force: true })
+    }
+  }, 30_000)
 }

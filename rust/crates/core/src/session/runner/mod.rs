@@ -1,23 +1,27 @@
 mod auth_refresh;
 mod compaction;
 mod diagnostics;
+pub mod harness_hooks;
 mod helper;
 mod ingress;
 mod max_steps;
 pub(crate) mod messages;
 mod notifier;
 mod publisher;
+pub mod react;
 mod stall;
 mod title;
 pub mod unfinished_ending;
 
+use crate::resources::recall::candidate::{Method as RecallMethod, Reason as RecallReason};
 pub use ingress::{CommandInput, IngressError, ShellInput};
 pub use notifier::mcp_notifier;
 pub use ycoding_ai::route::Executor;
+use ycoding_schema::recall as recall_schema;
 
 use super::{
-    cache_diagnostics, compaction_gate, continuation, execution, history, live_state,
-    orchestration, projector, prompt_cache, provider_request,
+    cache_diagnostics, compaction_gate, context_pressure, continuation, execution, history,
+    live_state, orchestration, projector, prompt_cache, provider_request,
     run_coordinator::{Drain, DrainRequest, Error, Outcome, RunFuture},
     skill,
     store::Service,
@@ -104,7 +108,11 @@ struct Work {
     cancellation: code_mode::Cancellation,
     progress_error: Mutex<Option<Error>>,
     usage: Mutex<Option<JsonValue>>,
+    latest_usage: Mutex<Option<llm::Usage>>,
+    abandoned_usage: Mutex<AttemptUsage>,
+    prior_route_usage: AttemptUsage,
     attempts: std::sync::atomic::AtomicU32,
+    tool_recovery_attempts: u32,
     timing: Mutex<Timing>,
     meter: Mutex<Option<super::generation_meter::Meter>>,
     recording: Mutex<Option<Recording>>,
@@ -132,7 +140,11 @@ impl Work {
             cancellation: code_mode::Cancellation::default(),
             progress_error: Mutex::new(None),
             usage: Mutex::new(None),
+            latest_usage: Mutex::new(None),
+            abandoned_usage: Mutex::new(AttemptUsage::default()),
+            prior_route_usage: AttemptUsage::default(),
             attempts: std::sync::atomic::AtomicU32::new(attempts),
+            tool_recovery_attempts: 0,
             timing: Mutex::new(Timing {
                 started: std::time::Instant::now(),
                 first_output: None,
@@ -156,6 +168,7 @@ struct Restart {
     assistant: session_message::Id,
     attempts: u32,
     pending: Option<provider_request::Pending>,
+    usage: AttemptUsage,
 }
 #[derive(Default)]
 struct Route {
@@ -224,12 +237,25 @@ struct Inner {
     services: Services,
     refresh: Option<Refresh>,
     instructions: Option<super::instruction_assembly::Context>,
+    recall: Option<super::recall::Context>,
+    harness: std::sync::OnceLock<harness_hooks::Hooks>,
     title: Option<Arc<super::title::Service>>,
     titles: Mutex<BTreeMap<session::Id, TitleTask>>,
     providers: Result<Option<model::ProviderContext>, model::Error>,
     standalone: Option<Arc<super::standalone::State>>,
     active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
     ingress: Mutex<BTreeMap<ycoding_schema::LosslessString, Arc<tokio::sync::Mutex<()>>>>,
+}
+pub(crate) struct CommandCue(pub(crate) Vec<String>);
+#[derive(Default)]
+pub(crate) struct InputCue {
+    pub command: Option<CommandCue>,
+    pub paths: Vec<super::attachment_admission::VerifiedPath>,
+}
+type CommandCues = Mutex<BTreeMap<(session::Id, session_message::Id, i64, i64), InputCue>>;
+pub(crate) fn command_cues() -> &'static CommandCues {
+    static CUES: std::sync::OnceLock<CommandCues> = std::sync::OnceLock::new();
+    CUES.get_or_init(Default::default)
 }
 struct TitleTask {
     cancellation: code_mode::Cancellation,
@@ -248,8 +274,100 @@ pub type Refresh =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Refreshed, Error>> + Send>> + Send + Sync>;
 
 enum AttemptError {
-    Provider(ycoding_ai::Error),
+    Provider {
+        failure: ycoding_ai::Error,
+        stream: bool,
+    },
     Local(Error),
+}
+impl AttemptError {
+    fn opening(failure: ycoding_ai::Error) -> Self {
+        Self::Provider {
+            failure,
+            stream: false,
+        }
+    }
+}
+
+enum AttemptEnd {
+    Finished,
+    RetainedTools { attempts: u32 },
+}
+
+#[derive(Clone, Copy, Default)]
+struct AttemptUsage {
+    counts: [f64; 5],
+    cost: Option<f64>,
+}
+impl AttemptUsage {
+    fn reported(report: &llm::Usage, costs: &[ycoding_schema::model::Cost]) -> Self {
+        let tokens = usage::tokens(Some(report));
+        let normalized = ycoding_schema::token_usage::Info::decode(&tokens)
+            .expect("normalized usage encodes tokens");
+        Self {
+            counts: [
+                normalized.input.get(),
+                normalized.output.get(),
+                normalized.reasoning.get(),
+                normalized.cache.read.get(),
+                normalized.cache.write.get(),
+            ],
+            cost: usage::estimated_cost(costs, &tokens, usage::one_hour_cache_writes(Some(report))),
+        }
+    }
+    fn add(self, next: Self) -> Self {
+        Self {
+            counts: std::array::from_fn(|index| self.counts[index] + next.counts[index]),
+            cost: match (self.cost, next.cost) {
+                (Some(left), Some(right)) => Some(left + right),
+                (left, right) => left.or(right),
+            },
+        }
+    }
+    fn tokens(self) -> JsonValue {
+        let [input, output, reasoning, read, write] = self.counts;
+        ObjectEncoder::new()
+            .field("input", &input)
+            .field("output", &output)
+            .field("reasoning", &reasoning)
+            .field(
+                "cache",
+                &ObjectEncoder::new()
+                    .field("read", &read)
+                    .field("write", &write)
+                    .finish(),
+            )
+            .finish()
+    }
+    fn fields(self, encoder: ObjectEncoder) -> ObjectEncoder {
+        encoder
+            .field("cost", &self.cost.unwrap_or_default())
+            .field("tokens", &self.tokens())
+    }
+}
+
+impl Work {
+    fn request_usage(
+        &self,
+        current: Option<&llm::Usage>,
+        costs: &[ycoding_schema::model::Cost],
+    ) -> AttemptUsage {
+        let latest = self
+            .latest_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let prior = *self
+            .abandoned_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        prior.add(
+            current
+                .or(latest.as_ref())
+                .map_or_else(AttemptUsage::default, |report| {
+                    AttemptUsage::reported(report, costs)
+                }),
+        )
+    }
 }
 impl From<Error> for AttemptError {
     fn from(error: Error) -> Self {
@@ -318,6 +436,8 @@ impl Local {
             services,
             refresh: None,
             instructions: None,
+            recall: None,
+            harness: std::sync::OnceLock::new(),
             title: None,
             titles: Mutex::new(BTreeMap::new()),
             providers: providers.map(Some),
@@ -337,6 +457,8 @@ impl Local {
             services,
             refresh: None,
             instructions: None,
+            recall: None,
+            harness: std::sync::OnceLock::new(),
             title: None,
             titles: Mutex::new(BTreeMap::new()),
             providers: Ok(None),
@@ -351,6 +473,15 @@ impl Local {
             .expect("unshared runner")
             .instructions = Some(context);
         self
+    }
+
+    pub fn with_recall(mut self, context: super::recall::Context) -> Self {
+        Arc::get_mut(&mut self.0).expect("unshared runner").recall = Some(context);
+        self
+    }
+
+    pub fn install_harness(&self, hooks: harness_hooks::Hooks) -> bool {
+        self.0.harness.set(hooks).is_ok()
     }
 
     pub fn with_title(mut self, title: Arc<super::title::Service>) -> Self {
@@ -374,6 +505,13 @@ impl Local {
         saved: &[credential::Info],
         saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
     ) -> Result<SelectedModel, Unresolved> {
+        if selection.provider_id.is_retired() {
+            return Err(Unresolved::model(
+                selection,
+                model::Error::ProviderRetired,
+                None,
+            ));
+        }
         let services = &self.0.services;
         if let Some(state) = &self.0.standalone {
             let selected = state
@@ -444,7 +582,19 @@ impl Local {
             })?
         };
         let resolved = model::resolve_catalog(&catalog, selection, saved, connection.as_ref())
-            .map_err(|cause| Unresolved::model(selection, cause, None))?;
+            .map_err(|cause| {
+                let selected = catalog.get(
+                    &selection.provider_id,
+                    &selection.id,
+                    selection.profile.as_ref(),
+                    saved,
+                );
+                Unresolved::model(
+                    selection,
+                    cause,
+                    selected.as_ref().and_then(|model| model.package.as_ref()),
+                )
+            })?;
         let account_identity =
             account_identity_digest(connection.as_ref(), &resolved.info, integration);
         let binding = binding
@@ -594,11 +744,13 @@ impl Local {
         &self,
         session: &session::Info,
         agent: &ycoding_schema::agent::Info,
+        ceiling: &super::instruction_assembly::Ceiling,
         inputs: &[ycoding_store::session::Pending],
-    ) -> Result<Vec<(skill_schema::Info, ycoding_schema::LosslessString)>, Error> {
+        lifecycle: &[skill::LifecycleCue],
+        trace: &mut super::activation::Trace,
+    ) -> Result<Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)>, Error> {
         let services = &self.0.services;
         let mut requested = Vec::new();
-        let mut has_mentions = false;
         for input in inputs
             .iter()
             .filter(|input| input.type_.as_str() == Some("user"))
@@ -606,9 +758,13 @@ impl Local {
             let data = session_pending::UserData::decode(&input.data)
                 .map_err(|_| error("skill.unavailable", "Pending skill metadata is invalid"))?;
             requested.extend(skill::selected(data.metadata.as_ref()));
-            has_mentions |= super::shared_context::task_text(&data.text, data.metadata.as_ref())
-                .code_units()
-                .any(|unit| unit == u16::from(b'$'));
+        }
+        if inputs.is_empty() {
+            requested.extend(
+                lifecycle
+                    .iter()
+                    .flat_map(|cue| cue.explicit.iter().cloned()),
+            );
         }
         let Some(resolver) = &services.skill_resolver else {
             if requested.is_empty() {
@@ -619,13 +775,11 @@ impl Local {
                 "Session skill catalog is unavailable",
             ));
         };
-        if requested.is_empty() && !has_mentions {
-            return Ok(Vec::new());
-        }
-        let catalog = resolver
+        let mut catalog = resolver
             .list()
             .await
             .map_err(|_| error("skill.unavailable", "Session skills could not be listed"))?;
+        catalog.sort_by(|a, b| a.id.cmp(&b.id));
         let available = catalog
             .iter()
             .map(|skill| skill.id.clone())
@@ -641,6 +795,149 @@ impl Local {
                 &super::shared_context::task_text(&data.text, data.metadata.as_ref()),
                 &available,
             ));
+        }
+        if requested.is_empty() {
+            requested.extend(
+                lifecycle
+                    .iter()
+                    .flat_map(|cue| cue.explicit.iter().cloned()),
+            );
+        }
+        if requested.is_empty() {
+            let permissions = super::instruction_assembly::tool_permissions(agent, ceiling);
+            let active = services.store.skills(&session.id, &[])?;
+            let mut automatic = Vec::new();
+            let mut automatic_bytes = 0usize;
+            let mut candidates = Vec::new();
+            for info in &catalog {
+                let in_location = skill::in_scope(info, session, services.configuration.as_deref());
+                if info.autoinvoke != Some(true)
+                    || !in_location
+                    || crate::tools::policy::evaluate(&"skill".into(), &info.id, &permissions)
+                        .effect
+                        .0
+                        .as_str()
+                        != Some("allow")
+                {
+                    continue;
+                }
+                let Some(metadata) = resolver.activation_metadata(info).await else {
+                    continue;
+                };
+                if !skill::valid_automatic(&metadata) {
+                    continue;
+                }
+                let matched = cue_match(session, inputs, lifecycle, &metadata);
+                candidates.push((info, metadata, matched));
+            }
+            let query = inputs
+                .iter()
+                .filter(|input| input.type_.as_str() == Some("user"))
+                .filter_map(|input| session_pending::UserData::decode(&input.data).ok())
+                .map(|data| {
+                    super::shared_context::task_text(&data.text, data.metadata.as_ref())
+                        .to_utf8()
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let implicit = candidates
+                .iter()
+                .map(|(info, metadata, _)| (*info, metadata))
+                .collect::<Vec<_>>();
+            let mut ordered = Vec::new();
+            for (index, (info, _, matched)) in candidates.iter().enumerate() {
+                if let Some((reason, kind, subject)) = matched {
+                    trace.cue(*kind, subject.clone());
+                    ordered.push((
+                        super::activation::candidate(
+                            info.id.as_str().unwrap_or_default(),
+                            RecallMethod::Cue,
+                            *reason,
+                            1.0,
+                            &info.content.to_utf8().unwrap_or_default(),
+                        ),
+                        index,
+                    ));
+                }
+            }
+            for (index, method, reason, score) in skill::ranked_implicit(&implicit, &query) {
+                if !ordered.iter().any(|(_, existing)| *existing == index) {
+                    ordered.push((
+                        super::activation::candidate(
+                            candidates[index].0.id.as_str().unwrap_or_default(),
+                            method,
+                            reason,
+                            score,
+                            &candidates[index].0.content.to_utf8().unwrap_or_default(),
+                        ),
+                        index,
+                    ));
+                }
+            }
+            super::activation::order(&mut ordered);
+            for (candidate, index) in ordered {
+                let info = candidates[index].0;
+                let text = info.content.to_utf8().unwrap_or_default();
+                let source = super::activation::source(&candidate.id, &text);
+                let tokens = super::context_pressure::estimate(&text);
+                let is_active = |id: &skill_schema::Id| {
+                    active.iter().any(|status| {
+                        status.id == *id
+                            && status.state == ycoding_schema::session_skill_status::State::Active
+                    })
+                };
+                let mut rejection = if is_active(&info.id) {
+                    Some(recall_schema::Rejection::Duplicate)
+                } else if info.conflicts.as_ref().is_some_and(|conflicts| {
+                    !conflicts.instructions.is_empty()
+                        || conflicts.skills.iter().any(|id| {
+                            is_active(id)
+                                || automatic.iter().any(
+                                    |(other, _, _): &(skill_schema::Info, LosslessString, bool)| {
+                                        other.id == *id
+                                    },
+                                )
+                        })
+                }) || active.iter().any(|status| {
+                    status.state == ycoding_schema::session_skill_status::State::Active
+                        && status.declarations.skills.contains(&info.id)
+                }) || automatic.iter().any(
+                    |(other, _, _): &(skill_schema::Info, LosslessString, bool)| {
+                        other
+                            .conflicts
+                            .as_ref()
+                            .is_some_and(|conflicts| conflicts.skills.contains(&info.id))
+                    },
+                ) {
+                    Some(recall_schema::Rejection::Conflict)
+                } else {
+                    None
+                };
+                let mut loaded = None;
+                if rejection.is_none() {
+                    let content = resolver.instructions(info).await.map_err(|_| {
+                        error(
+                            "skill.unavailable",
+                            "Skill instructions could not be loaded",
+                        )
+                    })?;
+                    let size = content.to_utf8().map_or(usize::MAX, |text| text.len());
+                    if automatic_bytes.saturating_add(size) > 2048 {
+                        rejection = Some(recall_schema::Rejection::OverBudget);
+                    } else {
+                        automatic_bytes += size;
+                        loaded = Some(content);
+                    }
+                }
+                trace.items.push(super::activation::item(
+                    &candidate, source, rejection, tokens,
+                ));
+                if let Some(content) = loaded {
+                    automatic.push((info.clone(), content, true));
+                }
+            }
+            return Ok(automatic);
         }
         let mut ids = Vec::new();
         for id in requested {
@@ -688,7 +985,24 @@ impl Local {
                     "Skill instructions could not be loaded",
                 )
             })?;
-            resolved.push((info.clone(), content));
+            let text = info.content.to_utf8().unwrap_or_default();
+            trace.cue(
+                recall_schema::CueKind::Explicit,
+                id.to_utf8().ok().map(|id| id.to_string()),
+            );
+            trace.items.push(super::activation::item(
+                &super::activation::candidate(
+                    info.id.as_str().unwrap_or_default(),
+                    RecallMethod::Explicit,
+                    RecallReason::ExplicitId,
+                    1.0,
+                    &text,
+                ),
+                super::activation::source(info.id.as_str().unwrap_or_default(), &text),
+                None,
+                super::context_pressure::estimate(&text),
+            ));
+            resolved.push((info.clone(), content, false));
         }
         Ok(resolved)
     }
@@ -697,7 +1011,7 @@ impl Local {
         &self,
         session: &session::Info,
         assembly: &super::instruction_assembly::Assembly,
-        skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString)>,
+        skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)>,
     ) -> Outcome {
         let services = &self.0.services;
         let lock = self.ingress_lock(crate::instructions::join(
@@ -710,16 +1024,32 @@ impl Local {
             .iter()
             .filter_map(|(key, _)| instruction::Key::decode(&JsonValue::String(key.clone())).ok())
             .collect::<Vec<_>>();
-        for (info, content) in skills {
-            if services
+        for (info, content, automatic) in skills {
+            if let Some(active) = services
                 .store
                 .skills(&session.id, &instruction_keys)?
                 .iter()
-                .any(|status| {
+                .find(|status| {
                     status.id == info.id
                         && status.state == ycoding_schema::session_skill_status::State::Active
                 })
             {
+                if !automatic {
+                    let key = skill::automatic_key(&session.id, &active.activation_message_id);
+                    let now = services.clock.now();
+                    services
+                        .store
+                        .client
+                        .submit(move |tx| {
+                            ycoding_store::resources::set_kv(
+                                tx,
+                                &key,
+                                &ycoding_store::session::Document::new(JsonValue::Bool(false))?,
+                                now,
+                            )
+                        })?
+                        .await?;
+                }
                 continue;
             }
             let directory =
@@ -727,7 +1057,7 @@ impl Local {
                     .parent()
                     .map(|directory| directory.to_string_lossy().into_owned())
                     .unwrap_or_default();
-            super::skill::activate(
+            super::skill::activate_with_origin(
                 &services.store,
                 &session.id,
                 ObjectEncoder::new()
@@ -738,6 +1068,7 @@ impl Local {
                     .optional("conflicts", &info.conflicts)
                     .finish(),
                 services.clock.now(),
+                automatic,
             )
             .await?;
         }
@@ -745,18 +1076,67 @@ impl Local {
     }
 
     async fn run(&self, request: DrainRequest) -> Outcome {
+        let Some(hooks) = self.0.harness.get().cloned() else {
+            return self.run_steps(request, &mut None).await;
+        };
+        let task = match self.0.services.store.get(&request.session_id) {
+            Ok(Some(session)) => Some(harness_hooks::task(
+                &session.id,
+                session
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.as_str())
+                    .unwrap_or(""),
+                &self.pending_text(&request.session_id),
+            )),
+            _ => None,
+        };
+        let mut run = match task.clone() {
+            Some(task) => harness_hooks::prepare(&hooks, task).await,
+            None => None,
+        };
+        let outcome = self.run_steps(request, &mut run).await;
+        if let (Some(task), Some(run)) = (task, run) {
+            let result = match &outcome {
+                Ok(()) => crate::harness::Outcome::Completed,
+                Err(error) => crate::harness::Outcome::Failed(error.to_string()),
+            };
+            harness_hooks::reflect(&hooks, task, run, result).await;
+        }
+        outcome
+    }
+
+    fn pending_text(&self, id: &session::Id) -> String {
+        self.0
+            .services
+            .store
+            .pending_list(id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|input| input.type_.as_str() == Some("user"))
+            .filter_map(|input| session_pending::UserData::decode(&input.data).ok())
+            .filter_map(|data| data.text.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    async fn run_steps(
+        &self,
+        request: DrainRequest,
+        harness: &mut Option<harness_hooks::Run>,
+    ) -> Outcome {
         let mut step = 1u64;
         let mut force = request.force;
         let mut recovery = false;
         let mut recovery_used = false;
         let mut continuation = false;
-        let mut gate_admissions = 0u8;
-        let mut gate_rounds = 0u8;
         let mut overflow = None;
         let mut auth_refreshed = false;
         let mut restart: Option<Restart> = None;
+        let mut prior_route_usage = AttemptUsage::default();
+        let mut tool_recovery_attempts = 0;
         let mut route = Route::default();
-        let mut request_skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString)> =
+        let mut request_skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)> =
             Vec::new();
         loop {
             if !force
@@ -948,7 +1328,7 @@ impl Local {
             }
             let primary = route.primary.clone().unwrap_or_else(|| selection.clone());
             let selection = route.current.clone().unwrap_or(selection);
-            let next = if recovery || model_override.is_some() {
+            let next = if recovery || tool_recovery_attempts > 0 || model_override.is_some() {
                 None
             } else {
                 local.next_fallback(&primary, &selection, &route.tried)
@@ -989,6 +1369,7 @@ impl Local {
                     assistant,
                     attempts: 0,
                     pending: None,
+                    usage: AttemptUsage::default(),
                 });
                 force = true;
                 continue;
@@ -1014,12 +1395,32 @@ impl Local {
                     {
                         continue;
                     }
+                    let lifecycle =
+                        skill::lifecycle_cues(&services.store.client.snapshot()?, &session.id)?;
+                    let mut trace = super::activation::Trace::new();
                     let prepared = local
-                        .resolve_requested_skills(&session, agent, std::slice::from_ref(&input))
+                        .resolve_requested_skills(
+                            &session,
+                            agent,
+                            &ceiling,
+                            std::slice::from_ref(&input),
+                            &lifecycle,
+                            &mut trace,
+                        )
                         .await?;
                     match services
                         .store
-                        .promote_input(&session.id, &input.id, services.clock.now())
+                        .promote_input_with_cues(
+                            &session.id,
+                            &input.id,
+                            services.clock.now(),
+                            lifecycle.clone(),
+                            prepared
+                                .iter()
+                                .filter(|(_, _, automatic)| !automatic)
+                                .map(|(info, _, _)| info.id.clone())
+                                .collect(),
+                        )
                         .await?
                     {
                         super::pending::Promotion::Promoted => {
@@ -1046,6 +1447,31 @@ impl Local {
                     }
                     promoted_skills.extend(prepared.clone());
                     local.activate_skills(&session, &assembly, prepared).await?;
+                    super::activation::publish(
+                        &services.store,
+                        &session.id,
+                        &format!("skill:{}", input.id.as_str().unwrap_or_default()),
+                        session_message::Id::new(input.id.clone()).ok().as_ref(),
+                        trace,
+                        services.clock.now(),
+                    )
+                    .await?;
+                    services
+                        .store
+                        .client
+                        .submit(move |tx| skill::acknowledge_cues(tx, &lifecycle))?
+                        .await?;
+                    if let Ok(message) = session_message::Id::new(input.id.clone()) {
+                        command_cues()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&(
+                                session.id.clone(),
+                                message,
+                                input.admitted_seq,
+                                input.time_created,
+                            ));
+                    }
                 }
             }
             if promoted > 0 {
@@ -1053,12 +1479,50 @@ impl Local {
                 step = 1;
                 recovery = false;
                 recovery_used = false;
+                tool_recovery_attempts = 0;
                 if super::coordination_model::current(&services.store, &session.id)?
                     != model_override
                 {
                     continuation = true;
                     force = true;
                     continue;
+                }
+            }
+            if !promoting {
+                let lifecycle =
+                    skill::lifecycle_cues(&services.store.client.snapshot()?, &session.id)?;
+                if !lifecycle.is_empty() {
+                    let mut trace = super::activation::Trace::new();
+                    let prepared = local
+                        .resolve_requested_skills(
+                            &session,
+                            agent,
+                            &ceiling,
+                            &[],
+                            &lifecycle,
+                            &mut trace,
+                        )
+                        .await?;
+                    local.activate_skills(&session, &assembly, prepared).await?;
+                    let identity = lifecycle
+                        .iter()
+                        .map(|cue| cue.identity.as_str().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    super::activation::publish(
+                        &services.store,
+                        &session.id,
+                        &format!("skill-lifecycle:{identity}"),
+                        None,
+                        trace,
+                        services.clock.now(),
+                    )
+                    .await?;
+                    services
+                        .store
+                        .client
+                        .submit(move |tx| skill::acknowledge_cues(tx, &lifecycle))?
+                        .await?;
                 }
             }
             local
@@ -1202,10 +1666,139 @@ impl Local {
             let mut entries = services.store.model_history(&session.id)?;
             entries.extend(assembly.updates);
             entries.sort_by_key(|entry| entry.seq);
-            let loaded = entries
+            let mut loaded = entries
                 .into_iter()
                 .map(|entry| entry.message)
                 .collect::<Vec<_>>();
+            let snapshot = services.store.client.snapshot()?;
+            let compacted = snapshot
+                .get::<ycoding_store::session::ContextStateTable>(&super::key(
+                    session.id.as_lossless(),
+                ))?
+                .is_some_and(|state| {
+                    state.status.as_str() == Some("active") && state.covered_through_seq.is_some()
+                });
+            if compacted {
+                let instruction_keys = assembly
+                    .current
+                    .iter()
+                    .filter_map(|(key, _)| {
+                        instruction::Key::decode(&JsonValue::String(key.clone())).ok()
+                    })
+                    .collect::<Vec<_>>();
+                let statuses = services.store.skills(&session.id, &instruction_keys)?;
+                let mut restored = Vec::new();
+                for message in services.store.context(&session.id)? {
+                    let session_message::Info::Skill(item) = &message else {
+                        continue;
+                    };
+                    let eligible = statuses.iter().any(|status| {
+                        status.activation_message_id == item.id
+                            && status.conflicts.is_empty()
+                            && match &status.state {
+                                ycoding_schema::session_skill_status::State::Active => true,
+                                ycoding_schema::session_skill_status::State::Inactive {
+                                    inactive_reason,
+                                } => inactive_reason.as_str() == Some("compacted"),
+                            }
+                    });
+                    if !eligible || loaded.iter().any(|existing| matches!(existing, session_message::Info::Skill(current) if current.id == item.id)) { continue; }
+                    if matches!(
+                        ycoding_store::resources::get_kv(
+                            &snapshot,
+                            &skill::automatic_key(&session.id, &item.id),
+                        )?
+                        .as_ref()
+                        .map(|document| document.value()),
+                        Some(JsonValue::Bool(_))
+                    ) {
+                        restored.push(message);
+                    }
+                }
+                restored.extend(loaded);
+                loaded = restored;
+            }
+            let history_had_skills = loaded
+                .iter()
+                .any(|message| matches!(message, session_message::Info::Skill(_)));
+            let mut automatic_skill_ids = Vec::new();
+            if history_had_skills && let Some(resolver) = &services.skill_resolver {
+                let catalog = resolver.list().await.map_err(|_| {
+                    error("skill.unavailable", "Session skills could not be listed")
+                })?;
+                let rules = super::instruction_assembly::tool_permissions(agent, &ceiling);
+                let snapshot = services.store.client.snapshot()?;
+                let mut allowed = Vec::new();
+                for item in loaded.iter().filter_map(|message| match message {
+                    session_message::Info::Skill(item) => Some(item),
+                    _ => None,
+                }) {
+                    let Some(info) = catalog.iter().find(|info| info.id == item.skill) else {
+                        continue;
+                    };
+                    let directory = info
+                        .location
+                        .as_lossless()
+                        .as_str()
+                        .and_then(|path| std::path::Path::new(path).parent());
+                    if directory.is_none()
+                        || directory
+                            != item
+                                .directory
+                                .as_ref()
+                                .and_then(|directory| directory.as_str())
+                                .map(std::path::Path::new)
+                    {
+                        continue;
+                    }
+                    if crate::tools::policy::evaluate(&"skill".into(), &item.skill, &rules)
+                        .effect
+                        .0
+                        .as_str()
+                        != Some("allow")
+                    {
+                        continue;
+                    }
+                    let origin = ycoding_store::resources::get_kv(
+                        &snapshot,
+                        &skill::automatic_key(&session.id, &item.id),
+                    )?;
+                    let Some(JsonValue::Bool(automatic)) =
+                        origin.as_ref().map(|document| document.value())
+                    else {
+                        continue;
+                    };
+                    let automatic = *automatic;
+                    if automatic {
+                        if info.autoinvoke != Some(true)
+                            || !skill::in_scope(info, &session, services.configuration.as_deref())
+                        {
+                            continue;
+                        }
+                        let Some(metadata) = resolver.activation_metadata(info).await else {
+                            continue;
+                        };
+                        if !skill::valid_automatic(&metadata) {
+                            continue;
+                        }
+                    }
+                    let current = resolver.instructions(info).await.map_err(|_| {
+                        error(
+                            "skill.unavailable",
+                            "Skill instructions could not be loaded",
+                        )
+                    })?;
+                    if current == item.text {
+                        allowed.push(item.id.clone());
+                        if automatic {
+                            automatic_skill_ids.push(item.id.clone());
+                        }
+                    }
+                }
+                loaded.retain(|message| !matches!(message, session_message::Info::Skill(item) if !allowed.contains(&item.id)));
+            } else if history_had_skills {
+                loaded.retain(|message| !matches!(message, session_message::Info::Skill(_)));
+            }
             if local.0.standalone.is_some() {
                 super::standalone::check_history(&loaded)?;
             }
@@ -1334,7 +1927,7 @@ impl Local {
                         tools,
                     })
                 };
-            let lowered = loaded
+            let mut lowered = loaded
                 .iter()
                 .map(|message| {
                     messages::convert(
@@ -1345,11 +1938,39 @@ impl Local {
                     )
                 })
                 .collect::<Vec<_>>();
+            let mut automatic_budget = 2048usize;
+            let mut omitted = Vec::new();
+            for (message, messages) in loaded.iter().zip(&lowered) {
+                let session_message::Info::Skill(item) = message else {
+                    continue;
+                };
+                if !automatic_skill_ids.contains(&item.id) {
+                    continue;
+                }
+                let size = messages.iter().fold(0usize, |used, message| {
+                    used.saturating_add(
+                        ycoding_schema::stringify_json(&super::context_pressure::message_value(
+                            message,
+                        ))
+                        .len()
+                        .saturating_add(8),
+                    )
+                });
+                if size > automatic_budget {
+                    omitted.push(item.id.clone());
+                } else {
+                    automatic_budget -= size;
+                }
+            }
+            let mut index = 0;
+            lowered.retain(|_| { let keep = !matches!(&loaded[index], session_message::Info::Skill(item) if omitted.contains(&item.id)); index += 1; keep });
+            loaded.retain(|message| !matches!(message, session_message::Info::Skill(item) if omitted.contains(&item.id)));
             prepared.messages = lowered.iter().flatten().cloned().collect();
             if promoted == 0 {
                 without_unfinished_assistant_tail(&mut prepared.messages, &loaded);
             }
             let text_only = recovery
+                || tool_recovery_attempts > 0
                 || agent
                     .steps
                     .as_ref()
@@ -1414,52 +2035,69 @@ impl Local {
             if let Some(analysis) = &services.analysis {
                 analysis.restrict(&session.id, &mut prepared)?;
             }
+            if tool_recovery_attempts > 0 {
+                prepared.tools.clear();
+                prepared.tool_choice = Some(llm::ToolChoice::None);
+            }
+            if let Some(run) = harness.as_ref() {
+                prepared.system = harness_hooks::apply(&prepared.system, &run.version);
+            }
             prepared.system = cursor::system::system(&prepared.model, &prepared.system);
             prepared.generation.max_tokens = prepared
                 .generation
                 .max_tokens
                 .or(prepared.model.defaults.output_limit);
             let context_window = resolved.info.limit.context.get();
-            if route.current.is_some() {
-                if let Some(next) = &next
-                    && compaction_gate::estimated_provider_input_tokens(&prepared)
-                        >= context_window - services.compaction.context_safety_margin_tokens
-                {
-                    let assistant = match restart.take() {
-                        Some(restart) => restart.assistant,
-                        None => {
-                            self.start_step(local, &session.id, &agent.id, &selection)
-                                .await?
-                        }
-                    };
-                    let message = format!(
-                        "The request exceeds the input budget of {}/{}",
-                        selection.provider_id.0.to_utf8().unwrap_or_default(),
-                        selection.id.to_utf8().unwrap_or_default()
-                    );
-                    local
-                        .reroute(Reroute {
-                            session: &session.id,
-                            agent: &agent.id,
-                            assistant: &assistant,
-                            from: &selection,
-                            to: next,
-                            failure: &error("context.limit", &message),
-                            abandoned: None,
-                        })
-                        .await?;
-                    route.tried.push(selection.clone());
-                    route.current = Some(next.clone());
-                    route.primary = Some(primary.clone());
-                    restart = Some(Restart {
-                        assistant,
-                        attempts: 0,
-                        pending: None,
+            let recalled = match &local.0.recall {
+                Some(recall) => {
+                    let started = std::time::Instant::now();
+                    let appended = recall
+                        .append(
+                            &session.id,
+                            &agent.id,
+                            &loaded,
+                            &mut prepared,
+                            context_window - services.compaction.context_safety_margin_tokens,
+                            automatic_budget,
+                        )
+                        .await;
+                    let user = loaded.iter().rev().find_map(|message| match message {
+                        session_message::Info::User(user) => Some(user.id.clone()),
+                        _ => None,
                     });
-                    force = true;
-                    continue;
+                    if let (Some(user), false) = (user, appended.items.is_empty()) {
+                        super::activation::record(
+                            &services.store,
+                            super::activation::Recording {
+                                session: &session.id,
+                                identity: &format!(
+                                    "memory:{}",
+                                    user.as_lossless().as_str().unwrap_or_default()
+                                ),
+                                trigger: recall_schema::Trigger::Prompt,
+                                cue: None,
+                                items: appended.items,
+                                elapsed_ms: started.elapsed().as_millis() as i64,
+                                budget: Some(automatic_budget),
+                            },
+                            services.clock.now(),
+                        )
+                        .await?;
+                    }
+                    appended.injected
                 }
-            } else {
+                None => false,
+            };
+            let input_cap =
+                context_pressure::hard_input_cap_tokens(&context_pressure::Capabilities {
+                    context_window_tokens: context_window,
+                    max_output_tokens: prepared
+                        .generation
+                        .max_tokens
+                        .map_or(resolved.info.limit.output.get(), |tokens| tokens as i64),
+                    context_safety_margin_tokens: services.compaction.context_safety_margin_tokens,
+                });
+            {
                 let gate = local
                     .ensure_within_limit(compaction::GateInput {
                         agent: &agent.id,
@@ -1469,14 +2107,69 @@ impl Local {
                         request: &prepared,
                         history: &loaded,
                         output_limit: resolved.info.limit.output.get(),
-                        force: overflow == Some(Overflow::Pending) && gate_rounds == 0,
-                        admissions: &mut gate_admissions,
+                        force: overflow == Some(Overflow::Pending),
                     })
                     .await?;
-                if matches!(gate, compaction::Gate::Restart) {
-                    gate_rounds += 1;
-                    force = true;
-                    continue;
+                match gate {
+                    compaction::Gate::Proceed => (),
+                    compaction::Gate::Restart => {
+                        if overflow == Some(Overflow::Pending) {
+                            overflow = Some(Overflow::Used);
+                        }
+                        force = true;
+                        continue;
+                    }
+                    compaction::Gate::Exceeded(failure) => {
+                        if route.current.is_some()
+                            && let Some(next) = &next
+                        {
+                            let assistant = match restart.take() {
+                                Some(restart) => restart.assistant,
+                                None => {
+                                    self.start_step(local, &session.id, &agent.id, &selection)
+                                        .await?
+                                }
+                            };
+                            local
+                                .reroute(Reroute {
+                                    session: &session.id,
+                                    agent: &agent.id,
+                                    assistant: &assistant,
+                                    from: &selection,
+                                    to: next,
+                                    failure: &failure,
+                                    abandoned: None,
+                                })
+                                .await?;
+                            route.tried.push(selection.clone());
+                            route.current = Some(next.clone());
+                            route.primary = Some(primary.clone());
+                            restart = Some(Restart {
+                                assistant,
+                                attempts: 0,
+                                pending: None,
+                                usage: AttemptUsage::default(),
+                            });
+                            force = true;
+                            continue;
+                        }
+                        if restart.take().is_none() {
+                            self.start_step(local, &session.id, &agent.id, &selection)
+                                .await?;
+                        }
+                        let work = self
+                            .0
+                            .active
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .get(&session.id)
+                            .cloned();
+                        if let Some(work) = work {
+                            local.fail(&session.id, &work, &failure).await?;
+                        }
+                        self.remove(&session.id);
+                        return Err(failure);
+                    }
                 }
             }
             if overflow == Some(Overflow::Pending) {
@@ -1494,7 +2187,6 @@ impl Local {
                     workspace_id: session.location.workspace_id.as_ref().map(text),
                     provider_id: text(&selection.provider_id),
                     model_id: text(&selection.id),
-                    variant: selection.variant.as_ref().map(text),
                     account_identity_digest: account_identity.as_deref(),
                     permissions: &permissions,
                     system: &prepared.system,
@@ -1625,12 +2317,15 @@ impl Local {
                     Some(with_openai(cache.provider_options.clone(), &openai_options));
             }
             let eligible = direct_responses
+                && !recalled
+                && !history_had_skills
                 && route.current.is_none()
                 && account_identity.is_some()
                 && efficiency.responses_stored
                 && efficiency.responses_continuation
                 && !stateless(&prepared)
                 && !recovery
+                && tool_recovery_attempts == 0
                 && !services
                     .analysis
                     .as_ref()
@@ -1684,7 +2379,7 @@ impl Local {
                 begin,
                 continuation: continuation_plan,
             };
-            let work = Arc::new(Work::new(
+            let mut work = Work::new(
                 assistant.clone(),
                 Attribution::explicit(tracked.pending.usage_anchor.clone()),
                 resumed.as_ref().map_or(0, |restart| restart.attempts),
@@ -1706,7 +2401,15 @@ impl Local {
                         .as_ref()
                         .and_then(|snapshots| snapshots.capture())
                 },
-            ));
+            );
+            work.prior_route_usage = prior_route_usage;
+            work.abandoned_usage = Mutex::new(
+                resumed
+                    .as_ref()
+                    .map_or_else(AttemptUsage::default, |restart| restart.usage),
+            );
+            work.tool_recovery_attempts = tool_recovery_attempts;
+            let work = Arc::new(work);
             self.0
                 .active
                 .lock()
@@ -1755,27 +2458,10 @@ impl Local {
                     &work,
                 )
                 .await;
-            let mut tasks = work.tasks.lock().await;
-            let mut tool_error = None;
-            while let Some(result) = tasks.join_next().await {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tool_error = Some(error),
-                    Err(_) => tool_error = Some(error("tool.execution", "Tool task panicked")),
-                }
-            }
-            drop(tasks);
-            if let Some(error) = work
-                .progress_error
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-            {
-                tool_error = Some(error);
-            }
-            let result = result.and_then(|_| tool_error.map_or(Ok(()), Err));
+            let tools = local.join_tools(&work).await;
+            let result = result.and_then(|end| tools.map(|()| end));
             let result =
-                result.and_then(|_| {
+                result.and_then(|end| {
                     if publisher.settlement.as_ref().is_some_and(|settlement| {
                         settlement.reason == llm::FinishReason::ContentFilter
                     }) {
@@ -1784,7 +2470,7 @@ impl Local {
                             "Response blocked by content policy",
                         ));
                     }
-                    Ok(())
+                    Ok(end)
                 });
             publisher.flush(services.clock.now()).await?;
             if let Some(settlement) = publisher.settlement.as_ref() {
@@ -1795,11 +2481,11 @@ impl Local {
                         &resolved.info.cost,
                         &prepared,
                         selection.provider_id.0.as_str().unwrap_or_default(),
+                        &work,
                     )
                     .finish(),
                 );
             }
-            let terminal_silence;
             match result {
                 Err(failure) => {
                     let mut failure = failure;
@@ -1823,6 +2509,7 @@ impl Local {
                                         .attempts
                                         .load(std::sync::atomic::Ordering::Relaxed),
                                     pending: Some(tracked.pending.clone()),
+                                    usage: work.request_usage(None, &resolved.info.cost),
                                 });
                                 force = true;
                                 continue;
@@ -1836,21 +2523,14 @@ impl Local {
                     let overflowed = work.overflow.load(std::sync::atomic::Ordering::Relaxed);
                     if overflowed
                         && overflow.is_none()
-                        && route.current.is_none()
-                        && compaction_gate::can_reduce(
-                            &prepared,
-                            &loaded,
-                            compaction_gate::target_input_tokens(
-                                context_window,
-                                &services.compaction,
-                            ),
-                        )
+                        && compaction_gate::can_reduce(&prepared, &loaded, input_cap)
                     {
                         overflow = Some(Overflow::Pending);
                         restart = Some(Restart {
                             assistant: assistant.clone(),
                             attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
                             pending: Some(tracked.pending.clone()),
+                            usage: work.request_usage(None, &resolved.info.cost),
                         });
                         force = true;
                         continue;
@@ -1858,6 +2538,8 @@ impl Local {
                     if work.reroutable.load(std::sync::atomic::Ordering::Relaxed)
                         && let Some(next) = &next
                     {
+                        prior_route_usage =
+                            prior_route_usage.add(work.request_usage(None, &resolved.info.cost));
                         local
                             .reroute(Reroute {
                                 session: &session.id,
@@ -1884,6 +2566,7 @@ impl Local {
                             assistant: assistant.clone(),
                             attempts: 0,
                             pending: None,
+                            usage: AttemptUsage::default(),
                         });
                         force = true;
                         continue;
@@ -1914,7 +2597,11 @@ impl Local {
                     self.remove(&session.id);
                     return Err(failure);
                 }
-                Ok(()) => {
+                Ok(end) => {
+                    tool_recovery_attempts = match end {
+                        AttemptEnd::RetainedTools { attempts } => attempts,
+                        AttemptEnd::Finished => 0,
+                    };
                     let needs_continuation = publisher.continuation;
                     match publisher.settlement.as_ref() {
                         None => {
@@ -1933,14 +2620,12 @@ impl Local {
                                     &prepared.model.route.id,
                                 )
                                 .await;
-                            terminal_silence = !recovery && !needs_continuation;
                             if recovery && needs_continuation {
                                 self.remove(&session.id);
                                 return Err(failure);
                             }
                         }
                         Some(settlement) => {
-                            terminal_silence = !publisher.assistant_text && !needs_continuation;
                             let explicit_silent = settlement.reason == llm::FinishReason::Stop
                                 && !publisher.evidence
                                 && !publisher.output_content
@@ -1992,6 +2677,7 @@ impl Local {
                                         &resolved.info.cost,
                                         &prepared,
                                         selection.provider_id.0.as_str().unwrap_or_default(),
+                                        &work,
                                     )
                                     .finish(),
                                     services.clock.now(),
@@ -2028,7 +2714,11 @@ impl Local {
                                         &work,
                                         (
                                             Some(settlement),
-                                            super::generation_meter::Outcome::Completed,
+                                            if matches!(end, AttemptEnd::Finished) {
+                                                super::generation_meter::Outcome::Completed
+                                            } else {
+                                                super::generation_meter::Outcome::Failed
+                                            },
                                         ),
                                         &resolved.info.cost,
                                         &prepared.model.route.id,
@@ -2046,20 +2736,50 @@ impl Local {
                 }
             }
             self.remove(&session.id);
+            prior_route_usage = AttemptUsage::default();
             step += 1;
-            gate_admissions = 0;
-            gate_rounds = 0;
             overflow = None;
             auth_refreshed = false;
-            force = publisher.continuation;
-            if terminal_silence && !force && !recovery_used {
-                recovery_used = true;
-                recovery = true;
-                force = true;
-            } else {
-                recovery = false;
+            let verdict = react::evaluate(
+                &react::Observation {
+                    finish: publisher
+                        .settlement
+                        .as_ref()
+                        .map(|settlement| settlement.reason),
+                    assistant_text: publisher.assistant_text,
+                    continuation: publisher.continuation,
+                    recovering: recovery,
+                },
+                recovery_used,
+            );
+            let decision = verdict.decision;
+            if let Some(run) = harness.as_mut() {
+                run.observe(
+                    publisher
+                        .settlement
+                        .as_ref()
+                        .and_then(|settlement| settlement.usage.as_ref())
+                        .and_then(|usage| usage.total_tokens),
+                );
             }
-            continuation = publisher.continuation || recovery;
+            if local.0.standalone.is_none() {
+                react::record(
+                    &services.store,
+                    react::Step {
+                        session: &session.id,
+                        number: step as i64 - 1,
+                        verdict,
+                        recovery,
+                        recalled,
+                    },
+                    services.clock.now(),
+                )
+                .await?;
+            }
+            force = decision != react::Decision::Complete;
+            recovery = decision == react::Decision::Recover;
+            recovery_used |= recovery;
+            continuation = force;
         }
     }
 
@@ -2071,13 +2791,14 @@ impl Local {
         tools: Arc<materialization::Materialization>,
         agent: &ycoding_schema::agent::Id,
         work: &Arc<Work>,
-    ) -> Outcome {
+    ) -> Result<AttemptEnd, Error> {
         let mut consumption = Consumption {
             ids: inputs,
             observed: false,
         };
         let mut current = std::borrow::Cow::Borrowed(request);
-        let mut attempt = 0u32;
+        let mut attempt = work.tool_recovery_attempts;
+        let mut observed_output = attempt > 0;
         loop {
             attempt += 1;
             work.attempts
@@ -2097,11 +2818,12 @@ impl Local {
                 )
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(AttemptEnd::Finished),
                 Err(AttemptError::Local(error)) => return Err(error),
-                Err(AttemptError::Provider(failure)) => {
+                Err(AttemptError::Provider { failure, stream }) => {
+                    observed_output |= publisher.evidence;
                     if work.continuation_used
-                        && !publisher.evidence
+                        && !observed_output
                         && !work.fallback.load(std::sync::atomic::Ordering::Relaxed)
                         && stale_continuation(&failure)
                     {
@@ -2113,11 +2835,31 @@ impl Local {
                             .clear_continuation(&publisher.session, self.0.services.clock.now())
                             .await?;
                         current = std::borrow::Cow::Owned(without_continuation(&current));
+                        self.account_abandoned_attempt(work);
                         attempt -= 1;
                         continue;
                     }
-                    if attempt == 10
-                        || publisher.evidence
+                    let interrupted_stream = stream
+                        && matches!(
+                            failure.reason,
+                            provider_error::Reason::Transport
+                                | provider_error::Reason::ProviderInternal
+                        );
+                    let tool_boundary = publisher.tool_boundary();
+                    let replay_safe = !matches!(
+                        failure.transport_kind,
+                        Some("unknown-outcome" | "websocket-permanent")
+                    ) && !matches!(failure.provider_metadata.as_deref(), Some(JsonValue::Object(metadata))
+                        if matches!(metadata.get(&"cursor".into()), Some(JsonValue::Object(cursor))
+                            if cursor.get(&"replaySafe".into()) == Some(&JsonValue::Bool(false))));
+                    let safe = replay_safe
+                        && tool_boundary.is_some()
+                        && ((!stream && failure.transport_kind != Some("write"))
+                            || current.tool_choice == Some(llm::ToolChoice::None)
+                            || current.tools.iter().all(|tool| tool.native.is_none()));
+                    if attempt >= 10
+                        || !safe
+                        || (publisher.evidence && !interrupted_stream)
                         || !matches!(
                             failure.reason,
                             provider_error::Reason::RateLimit
@@ -2129,19 +2871,43 @@ impl Local {
                             .is_some_and(|delay| delay > 120_000.0)
                     {
                         work.overflow.store(
-                            failure.context_overflow && !publisher.evidence,
+                            failure.context_overflow && !observed_output,
                             std::sync::atomic::Ordering::Relaxed,
                         );
                         work.reroutable.store(
-                            !publisher.evidence && reroutable(&failure, attempt),
+                            safe && !observed_output && reroutable(&failure, attempt),
                             std::sync::atomic::Ordering::Relaxed,
                         );
                         work.auth_rejected.store(
-                            !publisher.evidence && auth_refresh::rejected(&failure),
+                            !observed_output && auth_refresh::rejected(&failure),
                             std::sync::atomic::Ordering::Relaxed,
                         );
                         return Err(ai_error(failure));
                     }
+                    let calls = tool_boundary.expect("safe retry has a tool boundary");
+                    let retain_tools = !calls.is_empty();
+                    if retain_tools {
+                        self.join_tools(work).await?;
+                        let Some((_, session_message::Info::Assistant(assistant))) =
+                            self.0.services.store.message(&publisher.assistant)?
+                        else {
+                            return Err(error(
+                                "tool.execution",
+                                "Cannot recover without the settled tool results",
+                            ));
+                        };
+                        if calls.iter().any(|id| !assistant.content.iter().any(|part| {
+                            matches!(part, session_message::AssistantContent::Tool(tool) if &tool.id == *id && tool.time.ran.is_some() && match &tool.state {
+                                session_message::ToolState::Completed(_) => true,
+                                session_message::ToolState::Error(state) => !matches!(state.error.r#type.as_str(), Some("tool.stalled" | "extension.unknown_outcome" | "extension.timeout")),
+                                _ => false,
+                            })
+                        })) {
+                            return Err(ai_error(failure));
+                        }
+                        publisher.retain_tool_captures(&assistant);
+                    }
+                    self.account_abandoned_attempt(work);
                     publisher.flush(self.0.services.clock.now()).await?;
                     let exponential = (2000 * 2u64.pow(attempt - 1)).min(120_000);
                     let delay = failure
@@ -2176,6 +2942,16 @@ impl Local {
                         timing.retry_wait += waiting.elapsed();
                     }
                     drop(timing);
+                    if retain_tools {
+                        publisher.settlement = Some(llm::Finish {
+                            reason: llm::FinishReason::ToolCalls,
+                            usage: None,
+                            provider_metadata: None,
+                        });
+                        publisher.continuation = true;
+                        publisher.assistant_text = false;
+                        return Ok(AttemptEnd::RetainedTools { attempts: attempt });
+                    }
                     let reject_local_tools = publisher.reject_local_tools;
                     *publisher = publisher::Publisher::new(
                         publisher.store.clone(),
@@ -2189,6 +2965,48 @@ impl Local {
                 }
             }
         }
+    }
+
+    async fn join_tools(&self, work: &Work) -> Outcome {
+        let mut tasks = work.tasks.lock().await;
+        let mut failure = None;
+        while let Some(result) = tasks.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failure = Some(error),
+                Err(_) => failure = Some(error("tool.execution", "Tool task panicked")),
+            }
+        }
+        drop(tasks);
+        work.progress_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .or(failure)
+            .map_or(Ok(()), Err)
+    }
+
+    fn account_abandoned_attempt(&self, work: &Work) {
+        let costs = work
+            .recording
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let costs = costs
+            .as_ref()
+            .map_or(&[][..], |recording| recording.costs.as_slice());
+        let Some(report) = work
+            .latest_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let mut abandoned = work
+            .abandoned_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *abandoned = abandoned.add(AttemptUsage::reported(&report, costs));
     }
 
     async fn physical(
@@ -2267,14 +3085,25 @@ impl Local {
                 Ok::<_, AttemptError>(ycoding_ai::Error::transport(format!("Provider stream stalled: no events for {} seconds", stall.seconds), "read"))
             };
             let mut stream = match &stall {
-                Some(stall) => match stall::Activity::new(services.clock.clone()).watch(opening, stall.seconds.saturating_mul(1000), || Ok(false)).await? { Some(result) => result.map_err(AttemptError::Provider)?, None => return Err(AttemptError::Provider(provider_stalled().await?)) },
-                None => opening.await.map_err(AttemptError::Provider)?,
+                Some(stall) => match stall::Activity::new(services.clock.clone()).watch(opening, stall.seconds.saturating_mul(1000), || Ok(false)).await? { Some(result) => result.map_err(AttemptError::opening)?, None => return Err(AttemptError::opening(provider_stalled().await?)) },
+                None => opening.await.map_err(AttemptError::opening)?,
             };
             loop {
                 let event = match &stall {
-                    Some(stall) => match stall::Activity::new(services.clock.clone()).watch(stream.next(), stall.seconds.saturating_mul(1000), || Ok(false)).await? { Some(result) => result.map_err(AttemptError::Provider)?, None => return Err(AttemptError::Provider(provider_stalled().await?)) },
-                    None => stream.next().await.map_err(AttemptError::Provider)?,
+                    Some(stall) => match stall::Activity::new(services.clock.clone()).watch(stream.next(), stall.seconds.saturating_mul(1000), || Ok(false)).await? { Some(result) => result, None => Err(provider_stalled().await?) },
+                    None => stream.next().await,
                 };
+                let reported = match &event {
+                    Ok(Some(llm::Event::StepFinish { finish, .. } | llm::Event::Finish(finish))) => finish.usage.clone(),
+                    _ => None,
+                }.or_else(|| stream.reported_usage());
+                if let Some(reported) = reported {
+                    *work.latest_usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(reported);
+                }
+                let event = event.map_err(|failure| AttemptError::Provider {
+                    failure,
+                    stream: true,
+                })?;
                 let Some(event) = event else { break };
                 if let Some(meter) = work
                     .meter
@@ -2314,7 +3143,7 @@ impl Local {
                         ..
                     } = &event
                 {
-                    return Err(AttemptError::Provider(ycoding_ai::Error::new(
+                    return Err(AttemptError::opening(ycoding_ai::Error::new(
                         provider_error::Reason::InvalidRequest,
                         message.to_utf8().unwrap_or_default(),
                     )));
@@ -2638,9 +3467,21 @@ impl Local {
     ) -> Outcome {
         let services = &self.0.services;
         let usage = settlement.and_then(|settlement| settlement.usage.as_ref());
-        let tokens = usage::tokens(settlement.and_then(|settlement| settlement.usage.as_ref()));
-        let reported = settlement
-            .map(|_| cache_diagnostics::reported_for_model(route_id, &tracked.begin.model, usage));
+        let totals = work.request_usage(usage, costs);
+        let tokens = totals.tokens();
+        let reported = settlement.map(|_| {
+            cache_diagnostics::reported(
+                route_id,
+                tracked
+                    .begin
+                    .model
+                    .provider_id
+                    .0
+                    .as_str()
+                    .unwrap_or_default(),
+                usage,
+            )
+        });
         let cache_read = usage
             .and_then(|usage| usage.cache_read_input_tokens)
             .unwrap_or(0.0);
@@ -2682,9 +3523,7 @@ impl Local {
                 attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
                 cache_read_reported: reported.as_ref().map(|reported| reported.read),
                 timing: self.timing(work, usage)?,
-                cost: settlement.and_then(|_| {
-                    usage::estimated_cost(costs, &tokens, usage::one_hour_cache_writes(usage))
-                }),
+                cost: totals.cost,
                 tokens: &tokens,
                 time: services.clock.now(),
             },
@@ -2782,9 +3621,9 @@ impl Local {
                 message: failure.to_string().into(),
             },
         };
-        let zero = usage::tokens(None);
         let abandoned = match input.abandoned {
             Some((tracked, work)) => {
+                let totals = work.request_usage(None, &[]);
                 let begin = provider_request::Begin {
                     connection_identity_digest: None,
                     ..tracked.begin.clone()
@@ -2805,8 +3644,8 @@ impl Local {
                             attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
                             cache_read_reported: None,
                             timing: None,
-                            cost: None,
-                            tokens: &zero,
+                            cost: totals.cost,
+                            tokens: &totals.tokens(),
                             time: now,
                         },
                     )?,
@@ -2882,13 +3721,24 @@ impl Local {
         let mut fields = self
             .snapshot_end(work, ObjectEncoder::new().field("error", &failure))
             .finish();
-        if let (JsonValue::Object(fields), Some(JsonValue::Object(usage))) = (
-            &mut fields,
-            work.usage
+        let settled = work
+            .usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let totals = settled.or_else(|| {
+            let recording = work
+                .recording
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take(),
-        ) {
+                .unwrap_or_else(|error| error.into_inner());
+            let costs = recording
+                .as_ref()
+                .map_or(&[][..], |recording| recording.costs.as_slice());
+            let totals = work.prior_route_usage.add(work.request_usage(None, costs));
+            (totals.cost.is_some() || totals.counts != [0.0; 5])
+                .then(|| totals.fields(ObjectEncoder::new()).finish())
+        });
+        if let (JsonValue::Object(fields), Some(JsonValue::Object(usage))) = (&mut fields, totals) {
             for (key, value) in usage.iter() {
                 fields.insert(key.clone(), value.clone());
             }
@@ -3203,6 +4053,16 @@ fn model_resolution_error(
         "/",
     );
     let (kind, message) = match cause {
+        model::Error::ProviderRetired => (
+            "model.unsupported",
+            crate::instructions::join(
+                &[
+                    ycoding_schema::provider::RETIRED_DIAGNOSTIC.into(),
+                    identity,
+                ],
+                ": ",
+            ),
+        ),
         model::Error::ModelUnavailable => (
             "model.unavailable",
             crate::instructions::join(&["Model unavailable: ".into(), identity], ""),
@@ -3305,6 +4165,72 @@ pub(crate) async fn publish(
     Ok(())
 }
 
+fn cue_match(
+    session: &session::Info,
+    inputs: &[ycoding_store::session::Pending],
+    lifecycle: &[skill::LifecycleCue],
+    metadata: &JsonObject,
+) -> Option<(RecallReason, recall_schema::CueKind, Option<String>)> {
+    if let Some(cue) = lifecycle
+        .iter()
+        .find(|cue| skill::triggered(metadata, cue.event, None))
+    {
+        let kind = if cue.event == "session.compacted" {
+            recall_schema::CueKind::Compaction
+        } else {
+            recall_schema::CueKind::Recovery
+        };
+        return Some((RecallReason::Event, kind, Some(cue.event.to_string())));
+    }
+    let directory = std::path::Path::new(
+        session
+            .location
+            .directory
+            .as_lossless()
+            .as_str()
+            .unwrap_or_default(),
+    );
+    for input in inputs
+        .iter()
+        .filter(|input| input.type_.as_str() == Some("user"))
+    {
+        let Ok(message) = session_message::Id::new(input.id.clone()) else {
+            continue;
+        };
+        let cues = command_cues().lock().unwrap_or_else(|e| e.into_inner());
+        let cue = cues.get(&(
+            session.id.clone(),
+            message,
+            input.admitted_seq,
+            input.time_created,
+        ));
+        let command = cue.and_then(|cue| cue.command.as_ref());
+        let words = command.map(|cue| cue.0.as_slice());
+        if let Some(path) = cue.and_then(|cue| {
+            cue.paths
+                .iter()
+                .filter_map(|path| path.relative(directory))
+                .find(|path| skill::path_triggered(metadata, path))
+        }) {
+            return Some((RecallReason::Path, recall_schema::CueKind::Path, Some(path)));
+        }
+        if command.is_some() && skill::triggered(metadata, "command.invoked", words) {
+            return Some((
+                RecallReason::Command,
+                recall_schema::CueKind::Command,
+                words.map(|words| words.join(" ")),
+            ));
+        }
+        if skill::triggered(metadata, "session.input.promoted", words) {
+            return Some((
+                RecallReason::Event,
+                recall_schema::CueKind::Lifecycle,
+                Some("session.input.promoted".to_string()),
+            ));
+        }
+    }
+    None
+}
 fn event(
     id: &session::Id,
     assistant: Option<&session_message::Id>,
@@ -3350,29 +4276,19 @@ fn with_usage(
     costs: &[ycoding_schema::model::Cost],
     request: &llm::Request,
     provider: &str,
+    work: &Work,
 ) -> ObjectEncoder {
-    let tokens = usage::tokens(settlement.usage.as_ref());
-    encoder
-        .field(
-            "cost",
-            &usage::cost(
-                costs,
-                &tokens,
-                usage::one_hour_cache_writes(settlement.usage.as_ref()),
-            ),
-        )
-        .field("tokens", &tokens)
+    let totals = work
+        .prior_route_usage
+        .add(work.request_usage(settlement.usage.as_ref(), costs));
+    totals
+        .fields(encoder)
         .optional("contextLimit", &request.model.defaults.context_limit)
         .field(
             "providerCache",
-            &cache_diagnostics::provider_cache_for_model(
+            &cache_diagnostics::provider_cache(
                 &request.model.route.id,
-                &ycoding_schema::model::Ref {
-                    id: request.model.id.clone(),
-                    provider_id: ycoding_schema::provider::Id(provider.into()),
-                    variant: None,
-                    profile: None,
-                },
+                provider,
                 settlement.usage.as_ref(),
             ),
         )
@@ -3439,10 +4355,12 @@ fn retains_disabled_tool_definitions(model: &llm::Model) -> bool {
     matches!(
         model.route.protocol.id(),
         "openai-responses" | "openrouter-responses"
-    ) || (model.route.id == "ai-sdk:@ai-sdk/google"
-        && model.provider.0.as_str() != Some("antigravity"))
-        || ["ai-sdk:@ai-sdk/google-vertex", "ai-sdk:@ai-sdk/openai"]
-            .contains(&model.route.id.as_str())
+    ) || [
+        "ai-sdk:@ai-sdk/google",
+        "ai-sdk:@ai-sdk/google-vertex",
+        "ai-sdk:@ai-sdk/openai",
+    ]
+    .contains(&model.route.id.as_str())
 }
 
 fn unfinished_assistant(message: Option<&session_message::Info>) -> bool {
@@ -3682,7 +4600,7 @@ mod tests {
     use ycoding_ai::provider_error::{Error, Reason};
 
     #[test]
-    fn disabled_tool_definitions_are_retained_only_on_listed_routes_without_antigravity() {
+    fn disabled_tool_definitions_are_retained_only_on_listed_routes() {
         let model = |route: ycoding_ai::route::Route| route.model("model");
         assert!(retains_disabled_tool_definitions(&model(
             ycoding_ai::route::Route::openai_responses()
@@ -3700,16 +4618,12 @@ mod tests {
             "google",
             "ai-sdk:@ai-sdk/google"
         )));
-        assert!(!retains_disabled_tool_definitions(&google(
-            "antigravity",
-            "ai-sdk:@ai-sdk/google"
-        )));
         assert!(retains_disabled_tool_definitions(&google(
-            "antigravity",
+            "google-vertex",
             "ai-sdk:@ai-sdk/google-vertex"
         )));
         assert!(retains_disabled_tool_definitions(&google(
-            "antigravity",
+            "openai",
             "ai-sdk:@ai-sdk/openai"
         )));
         let mut route = ycoding_ai::route::Route::openai_responses();

@@ -103,8 +103,6 @@ pub struct Composed {
     pub(crate) generation: u64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     watch_stop: watch::Sender<bool>,
-    governor:
-        tokio::sync::Mutex<Option<ycoding_core::resources::project_artifact::source::Governor>>,
     mcp_tools: tokio::sync::Mutex<Option<ycoding_core::tools::builtin::mcp::McpTools>>,
     mcp_owner: Arc<mcp_owner::Owner>,
     pending: crate::locations::Pending,
@@ -118,8 +116,6 @@ pub(crate) struct Prepared {
     pub configuration: Configuration,
     disk: Arc<config::Configuration>,
     models: Arc<model::Resolver>,
-    source: ycoding_core::resources::project_artifact::source::Service,
-    standard: ycoding_core::resources::project_artifact::source::Catalogs,
     builtin_agents: agent::Service,
     skills: Arc<tokio::sync::Mutex<skill::Service>>,
     refresh: reference::Refresh,
@@ -167,6 +163,7 @@ struct Started {
     locations: Option<Locations>,
     maintenance: Option<Arc<Maintenance>>,
     dots: Option<Arc<crate::dots::Services>>,
+    ready: Option<watch::Receiver<bool>>,
 }
 
 #[derive(Default)]
@@ -233,6 +230,21 @@ pub(crate) fn cleanup_results(
 pub(crate) fn bootstrap_failure(primary: Failure, released: Result<(), Failure>) -> Failure {
     match released {
         Ok(()) => primary,
+        Err(_)
+            if matches!(
+                &primary,
+                Failure::ServiceUnavailable {
+                    service: TELEMETRY_PRUNING,
+                    ..
+                }
+            ) =>
+        {
+            tracing::error!(
+                stage = TELEMETRY_PRUNING,
+                "Cleanup after a failed production startup also failed"
+            );
+            primary
+        }
         Err(released) => {
             let message = match primary {
                 Failure::Unavailable(message) => message,
@@ -283,7 +295,7 @@ impl Core {
         client: Client,
         production: Production,
     ) -> Result<Self, Failure> {
-        Self::production_with_recovery(owner, client, production, false).await
+        Self::production_with_recovery(owner, client, production, false, None).await
     }
 
     pub(crate) async fn production_with_recovery(
@@ -291,9 +303,10 @@ impl Core {
         client: Client,
         production: Production,
         recover: bool,
+        ready: Option<watch::Receiver<bool>>,
     ) -> Result<Self, Failure> {
         owner
-            .register_bootstrap(client, production, recover)?
+            .register_bootstrap(client, production, recover, ready)?
             .await?
     }
 
@@ -301,6 +314,7 @@ impl Core {
         client: Client,
         production: Production,
         recover: bool,
+        ready: Option<watch::Receiver<bool>>,
         context: owner::Context,
     ) -> Result<Core, Failure> {
         production
@@ -311,6 +325,7 @@ impl Core {
         let credentials = credential::Service::new(client.clone());
         let events = Feed::attach(&client);
         let git = Arc::new(git::Service::new(16 * 1024 * 1024));
+        let globals_started = Instant::now();
         let globals = match globals::Globals::start(
             client.clone(),
             &production,
@@ -318,7 +333,7 @@ impl Core {
             events.clone(),
             git.clone(),
             true,
-            production.analytics.clone(),
+            ready.clone(),
         ) {
             Ok(globals) => globals,
             Err(error) => {
@@ -337,8 +352,10 @@ impl Core {
                 ));
             }
         };
+        crate::launch::startup_stage("global_services", globals_started);
         let mut started = Started {
             recover,
+            ready,
             ..Default::default()
         };
         match Core::bootstrap(
@@ -363,7 +380,7 @@ impl Core {
                     &credentials,
                     started.execution,
                     started.locations.as_ref(),
-                    started.maintenance.as_deref(),
+                    started.maintenance.as_ref(),
                     started.dots.as_ref(),
                     context.parent_owner().as_deref(),
                 )
@@ -392,10 +409,12 @@ impl Core {
             git,
             globals,
         } = input;
+        let catalog_started = Instant::now();
         globals.catalog.get().await.map_err(|error| {
             eprintln!("production composition diagnostic: stage=model catalog; category={error:?}");
             Failure::Unavailable("model catalog unavailable".into())
         })?;
+        crate::launch::startup_stage("model_catalog", catalog_started);
         let feed = events.clone();
         let factory = Arc::new(Factory {
             parent_plugins: context.parent_plugins(),
@@ -430,6 +449,15 @@ impl Core {
         global.project = false;
         let global =
             Arc::new(config::Configuration::load(global).map_err(global_configuration_error)?);
+        let global_writer = Arc::new((*global).clone().with_mutation_policy(
+            config::MutationPolicy(Arc::new(|mutation| {
+                matches!(
+                    mutation,
+                    config::Mutation::Configuration(target)
+                        if target.scope == config::Scope::Global
+                )
+            })),
+        ));
         let configuration = factory.configuration(&global)?;
         let sessions = Service::new(client.clone());
         reconcile(&sessions, &client).await?;
@@ -494,6 +522,12 @@ impl Core {
         .with_reviews(policy::Reviews {
             service: reviews.clone(),
             limit: review_limit,
+        })
+        .with_launch_gate({
+            let coordination = factory.globals.coordination.clone();
+            Arc::new(move |session| {
+                ycoding_core::coordination::runtime::subagent_launch_block(&coordination, session)
+            })
         });
         let decision_locations = locations.downgrade();
         let orchestration = orchestration.with_question_policy(Arc::new(move |child| {
@@ -514,6 +548,7 @@ impl Core {
             .coordination_runtime
             .set(coordination_runtime.clone())
             .map_err(|_| unavailable("Project runtime"))?;
+        let tasks_started = Instant::now();
         if started.recover {
             orchestration
                 .recover_restart()
@@ -533,11 +568,11 @@ impl Core {
             .reconcile(crate::ids::now_millis())
             .await
             .map_err(|_| unavailable("review reconciliation"))?;
+        crate::launch::startup_stage("managed_tasks", tasks_started);
         let publisher = factory.publisher.clone();
         let credentials = factory.credentials.clone();
         let resolver_locations = locations.clone();
         let catalog_roots = factory.options.roots.clone();
-        let move_artifacts = factory.globals.artifacts.clone();
         let catalog_globals = factory.globals.clone();
         let catalog_refresh = factory.catalog_refresh;
         let catalogs = Arc::new(move |info: &location::Info| {
@@ -587,7 +622,6 @@ impl Core {
             });
             let resolve_locations = resolver_locations.clone();
             let invalidate_locations = resolver_locations.clone();
-            let artifacts = move_artifacts.clone();
             Ok(crate::services::CatalogServices {
                 session: Some(crate::services::SessionServices {
                     runner: composed.runner.clone(),
@@ -595,10 +629,9 @@ impl Core {
                     destination: Some(crate::services::DestinationServices {
                         resolve: Arc::new(move |reference| {
                             let locations = resolve_locations.clone();
-                            let artifacts = artifacts.clone();
                             Box::pin(async move {
                                 let resolved = locations.clone();
-                                let (info, previous) = tokio::task::spawn_blocking(move || {
+                                let (info, _) = tokio::task::spawn_blocking(move || {
                                     resolved.resolve_move(&reference)
                                 })
                                 .await
@@ -607,18 +640,6 @@ impl Core {
                                 locations.record(&info, false).await.map_err(|_| {
                                     "Destination Project recording failed".to_owned()
                                 })?;
-                                if let Some(previous) = previous.filter(|id| id != &info.project.id)
-                                {
-                                    artifacts
-                                        .adopt_project_committed(&previous, &info.project.id)
-                                        .await
-                                        .map_err(|error| {
-                                            format!(
-                                                "Destination artifact adoption failed: {:?}",
-                                                error.code
-                                            )
-                                        })?;
-                                }
                                 Ok(info)
                             })
                         }),
@@ -744,48 +765,25 @@ impl Core {
                 generation,
             })
         });
-        let artifacts = factory.globals.artifacts.clone();
-        let artifact_locations = locations.clone();
-        let artifacts = Arc::new(move |info: &location::Info| {
-            let held = artifact_locations
-                .location(
-                    info.directory.as_lossless(),
-                    info.workspace_id.as_ref().map(|id| id.as_lossless()),
-                )
-                .ok()?;
-            let locations = artifact_locations.clone();
-            let info = info.clone();
-            Some(crate::services::ArtifactServices {
-                store: artifacts.clone(),
-                refresh: Arc::new(move || {
-                    let _held = &held;
-                    if locations.reload(&info).is_err() {
-                        tracing::error!("project artifact Location refresh failed");
-                    }
-                }),
-            })
-        });
         let browser = factory.globals.browser.clone();
+        let remote_started = Instant::now();
         let remote = crate::connector::Control::open(&factory.options.roots.state)
             .await
             .map_err(|_| unavailable("remote control"))?;
-        let maintenance = Arc::new(Maintenance::new(&factory));
+        crate::launch::startup_stage("remote_state", remote_started);
+        let maintenance = Maintenance::new(&factory);
         let events_key = factory.options.roots.data.join("mcp-events-native.key");
         started.maintenance = Some(maintenance.clone());
         let telemetry_settings = factory.settings.clone();
-        maintenance
-            .start(
-                sessions.clone(),
-                execution,
-                factory.clone(),
-                autonomy.changes(),
-                AutonomyConsumers {
-                    locations: locations.clone(),
-                    orchestration: orchestration.clone(),
-                    reviews: reviews.clone(),
-                },
-            )
-            .await?;
+        maintenance.subscribe(
+            &factory,
+            autonomy.changes(),
+            AutonomyConsumers {
+                locations: locations.clone(),
+                orchestration: orchestration.clone(),
+                reviews: reviews.clone(),
+            },
+        )?;
         let incidents = ycoding_core::model_incident::Service::new(client.clone());
         let event_authorization = Arc::new(
             crate::connector::mcp_events_authorization::Authorizer::production(remote.clone())
@@ -812,27 +810,8 @@ impl Core {
             let factory = native_factory.clone();
             Box::pin(async move {
                 let unavailable = || ycoding_core::dots::access::Error::Unavailable;
-                let project_key = ycoding_core::ycoding_store::tuple_key(&[
-                    ycoding_core::ycoding_store::KeyPart::String(session.project_id.as_lossless()),
-                ]);
-                let project = factory
-                    .client
-                    .snapshot()
-                    .map_err(|_| unavailable())?
-                    .get::<ycoding_core::ycoding_store::project::ProjectTable>(&project_key)
-                    .map_err(|_| unavailable())?
-                    .ok_or_else(unavailable)?;
                 let prepared = factory
-                    .prepare(
-                        session.location.directory.as_lossless(),
-                        session
-                            .location
-                            .workspace_id
-                            .as_ref()
-                            .map(|id| id.as_lossless()),
-                        session.project_id.as_lossless(),
-                        &project.worktree,
-                    )
+                    .prepare(session.location.directory.as_lossless())
                     .map_err(|_| unavailable())?;
                 let catalog = prepared.models.catalog();
                 let mut result = crate::dots::Catalog {
@@ -875,6 +854,7 @@ impl Core {
             locations: locations.downgrade(),
             settings: crate::coordination::configured_settings(global.clone()),
         });
+        let dots_started = Instant::now();
         let dots = Arc::new(
             crate::dots::Services::start(crate::dots::Settings {
                 owner: context.handle(),
@@ -912,6 +892,7 @@ impl Core {
             })
             .await?,
         );
+        crate::launch::startup_stage("dots_services", dots_started);
         started.dots = Some(dots.clone());
         maintenance
             .attach_coordination(coordination_runtime.clone(), events.clone())
@@ -919,6 +900,38 @@ impl Core {
         maintenance
             .attach_goal(&goal, &events, autonomy.clone())
             .await?;
+        let start = {
+            let maintenance = maintenance.clone();
+            let factory = factory.clone();
+            let sessions = sessions.clone();
+            let locations = locations.clone();
+            async move {
+                maintenance
+                    .start(sessions, execution, factory, locations)
+                    .await
+            }
+        };
+        if let Some(mut ready) = started.ready.take() {
+            let mut stop = maintenance.stop.subscribe();
+            let task = tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    result = ready.wait_for(|ready| *ready) => if result.is_err() { return Ok(()); },
+                    _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
+                }
+                let result = start.await;
+                if let Err(error) = &result {
+                    tracing::error!(?error, "Runtime maintenance could not start");
+                }
+                result
+            });
+            *maintenance
+                .startup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(task);
+        } else {
+            start.await?;
+        }
         let mut snapshot = Self {
             generation: factory.globals.generation.clone(),
             usage_dashboard: Some(factory.globals.usage_dashboard.clone()),
@@ -928,7 +941,6 @@ impl Core {
             integrations: Some(integrations),
             mcp: Some(mcp),
             catalogs: Some(catalogs),
-            artifacts: Some(artifacts),
             remote: Some(remote),
             dots: Some(dots),
             publisher,
@@ -962,6 +974,7 @@ impl Core {
                 })
             }),
             roots: Some(factory.options.roots.clone()),
+            global_configuration: Some(global_writer),
             attachments: Some(Arc::new(
                 attachment_store::Store::new(factory.options.roots.data.clone())
                     .map_err(|_| unavailable("managed attachments"))?,
@@ -985,7 +998,9 @@ impl Core {
             lifetime: None,
         };
         let mut core = snapshot.clone();
+        let forms_started = Instant::now();
         core.locations.restore_forms().await?;
+        crate::launch::startup_stage("pending_forms", forms_started);
         snapshot.shutdown = Arc::new(Shutdown::with_parent(context.parent_owner()));
         core.lifetime = Some(context.retain(
             context.production_retirement(),
@@ -1020,7 +1035,7 @@ impl Core {
                 &maintenance.credentials,
                 Some(self.execution),
                 Some(&self.locations),
-                Some(maintenance.as_ref()),
+                Some(maintenance),
                 self.dots.as_ref(),
                 self.shutdown.parent.as_deref(),
             )
@@ -1074,7 +1089,7 @@ async fn release(
     credentials: &credential::Service,
     execution: Option<&'static execution::Execution>,
     locations: Option<&Locations>,
-    maintenance: Option<&Maintenance>,
+    maintenance: Option<&Arc<Maintenance>>,
     dots: Option<&Arc<crate::dots::Services>>,
     parent: Option<&ycoding_core::extension::ParentOwner>,
 ) -> Result<(), Failure> {
@@ -1319,34 +1334,18 @@ impl Factory {
         ))
     }
 
-    pub(crate) fn prepare(
-        &self,
-        directory: &LosslessString,
-        workspace: Option<&LosslessString>,
-        project_id: &LosslessString,
-        project_directory: &LosslessString,
-    ) -> Result<Prepared, Failure> {
-        self.prepare_refresh(directory, workspace, project_id, project_directory, false)
+    pub(crate) fn prepare(&self, directory: &LosslessString) -> Result<Prepared, Failure> {
+        self.prepare_refresh(directory, false)
     }
 
     pub(crate) fn prepare_refresh(
         &self,
         directory: &LosslessString,
-        workspace: Option<&LosslessString>,
-        project_id: &LosslessString,
-        project_directory: &LosslessString,
         force: bool,
     ) -> Result<Prepared, Failure> {
         let models_updated = self.globals.catalog.refreshed();
         let wellknown_updated = self.globals.wellknown.updated();
         let disk = self.read_configuration(directory)?;
-        let reference = location::Ref::decode(
-            &ycoding_core::ycoding_schema::ObjectEncoder::new()
-                .field("directory", directory)
-                .optional("workspaceID", &workspace.cloned())
-                .finish(),
-        )
-        .map_err(|_| unavailable("Location identity"))?;
         let mut catalog = self.globals.composition.run(async {
             let mut accounts = self.globals.accounts.lock().await;
             catalog::Catalog::compose_current(
@@ -1386,7 +1385,7 @@ impl Factory {
                     .insert("apiKey".into(), JsonValue::String(key.as_str().into()));
             }
         }
-        let mut configuration = self.configuration(&disk)?;
+        let configuration = self.configuration(&disk)?;
         let path = |text: &LosslessString| {
             text.to_utf8()
                 .map(std::path::PathBuf::from)
@@ -1394,12 +1393,6 @@ impl Factory {
         };
         let location_directory = path(directory)?;
         let roots = &self.options.roots;
-        let commands = command::Service::from_project_entries(
-            &disk.entries,
-            &path(project_directory)?,
-            &mut vec![],
-        )
-        .map_err(|_| unavailable("command catalog"))?;
         let skills = skill::Service::from_entries(
             &disk.entries,
             &location_directory,
@@ -1407,41 +1400,12 @@ impl Factory {
             &roots.cache,
         )
         .map_err(|_| unavailable("skill catalog"))?;
-        let standard = ycoding_core::resources::project_artifact::source::Catalogs {
-            agents: (*configuration.agents).clone(),
-            commands,
-            skills,
-        };
-        let source = ycoding_core::resources::project_artifact::source::Service::new(
-            ycoding_core::resources::project_artifact::source::Options {
-                client: self.client.clone(),
-                store: self.globals.artifacts.clone(),
-                accounting: self.globals.accounting.clone(),
-                registry: self.globals.sources.clone(),
-                location: reference,
-                project_id: ycoding_core::ycoding_schema::project::Id::new(project_id.clone())
-                    .map_err(|_| unavailable("Project identity"))?,
-                project_directory: path(project_directory)?,
-                data_root: roots.data.clone(),
-            },
-            standard.clone(),
-        );
-        let catalogs = self.globals.composition.run(async {
-            source
-                .set_capabilities(&disk.capabilities)
-                .await
-                .map_err(|_| unavailable("project artifact capability policy"))?;
-            Ok(source.catalogs().await)
-        })?;
-        configuration.agents = Arc::new(catalogs.agents);
         Ok(Prepared {
             configuration,
             disk,
             models: Arc::new(model::Resolver::new(catalog)),
-            source,
-            standard,
             builtin_agents: agent::Service::new(self.builtin_agents()?),
-            skills: Arc::new(tokio::sync::Mutex::new(catalogs.skills)),
+            skills: Arc::new(tokio::sync::Mutex::new(skills)),
             refresh: if force {
                 reference::Refresh::Fetch
             } else {
@@ -1764,7 +1728,6 @@ impl Factory {
                     interaction: &self.globals.interaction,
                     skills: skills.clone(),
                     mcp: &mcp,
-                    artifacts: prepared.source.clone(),
                 },
             )?;
             let clock = self.globals.clock.clone();
@@ -1791,7 +1754,6 @@ impl Factory {
                 prepared.disk.capabilities.clone(),
             ));
             instructions.push(memory::instructions::source());
-            instructions.push(ycoding_core::resources::project_artifact::instructions::source());
             let cursor_host = || {
                 self.cursor
                     .as_ref()
@@ -1832,6 +1794,8 @@ impl Factory {
                 .map(compaction_policy::Info::decode)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| unavailable("compaction configuration"))?;
+            let harness = ycoding_core::session::harness_config::resolve(prepared.disk.values("harness"))
+                .map_err(|_| unavailable("harness configuration"))?;
             let attachments = Arc::new(
                 attachment_store::Store::new(roots.data.clone())
                     .map_err(|_| unavailable("managed attachments"))?,
@@ -1920,10 +1884,6 @@ impl Factory {
             };
             let (watch_stop, stopped) = watch::channel(false);
             let watcher = self.watch(&prepared, generation, services.info.clone(), stopped)?;
-            let governor = prepared
-                .source
-                .start(&self.events)
-                .map_err(|_| unavailable("project artifact governor"))?;
             let leaf = Arc::new(ycoding_core::tools::context::policy::LeafPolicy {
                 permissions: services.permissions.clone(),
                 guardrails: services.guardrails.clone(),
@@ -2069,23 +2029,13 @@ impl Factory {
                 home: roots.home.clone(),
                 directory: directory.clone(),
                 references: (*references).clone(),
-                artifacts: prepared.source.clone(),
-                standard: tokio::sync::Mutex::new(prepared.standard.clone()),
             });
-            let configured = ycoding_core::resources::project_artifact::source::Catalogs {
-                agents: post.agents(&resources.agents)?,
-                commands: post.commands(&resources.commands)?,
-                skills: post.skills(&resources.skills)?,
-            };
-            let catalogs = post
-                .artifacts(|standard| *standard = configured)
-                .await;
             let agents = services.agents.clone();
-            agents.publish(catalogs.agents);
-            let commands = DomainState::new(catalogs.commands);
+            agents.publish(post.agents(&resources.agents)?);
+            let commands = DomainState::new(post.commands(&resources.commands)?);
             let references =
                 DomainState::new(post.references(&resources.references)?);
-            *skills.lock().await = catalogs.skills;
+            *skills.lock().await = post.skills(&resources.skills)?;
             self.globals
                 .replace_models(&reference,&prepared.models, configured_catalog(
                     resources.catalog.clone(),
@@ -2132,7 +2082,7 @@ impl Factory {
                             let (source, event) = match stage {
                                 TransformStage::Agents => {
                                     let configured = post.agents(&next.agents).map_err(|_| Error::ExecutionFailed)?;
-                                    let mut configured = post.artifacts(|standard| standard.agents = configured).await.agents;
+                                    let mut configured = configured;
                                     configured.event_source = next.agents.event_source.clone();
                                     let source = configured.event_source.clone();
                                     agents.publish(configured);
@@ -2140,7 +2090,7 @@ impl Factory {
                                 }
                                 TransformStage::Commands => {
                                     let configured = post.commands(&next.commands).map_err(|_| Error::ExecutionFailed)?;
-                                    let mut configured = post.artifacts(|standard| standard.commands = configured).await.commands;
+                                    let mut configured = configured;
                                     configured.event_source = next.commands.event_source.clone();
                                     let source = configured.event_source.clone();
                                     commands.publish(configured);
@@ -2154,7 +2104,7 @@ impl Factory {
                                 }
                                 TransformStage::Skills => {
                                     let configured = post.skills(&next.skills).map_err(|_| Error::ExecutionFailed)?;
-                                    let mut configured = post.artifacts(|standard| standard.skills = configured).await.skills;
+                                    let mut configured = configured;
                                     configured.event_source = next.skills.event_source.clone();
                                     let source = configured.event_source.clone();
                                     *skills.lock().await = configured;
@@ -2220,7 +2170,7 @@ impl Factory {
             let scope_view = Arc::new(refresh::ScopeView::new(reference.clone(), generation));
             let refresh = self.refresh(services.info.clone(), &scope_view);
             let title = Arc::new(ycoding_core::session::title::Service::new(
-                Service::new(self.client.clone()).with_artifact_source(prepared.source.clone()),
+                Service::new(self.client.clone()),
                 agents.clone(),
                 helper_models.clone(),
                 self.executor.clone(),
@@ -2228,8 +2178,7 @@ impl Factory {
                 self.globals.clock.clone(),
             ));
             let session_generate = Arc::new(ycoding_core::session::generate::Service {
-                store: Service::new(self.client.clone())
-                    .with_artifact_source(prepared.source.clone()),
+                store: Service::new(self.client.clone()),
                 location: reference.clone(),
                 agents: agents.clone(),
                 models: helper_models,
@@ -2242,8 +2191,7 @@ impl Factory {
             });
             let runner = runner::Local::new(runner::Services {
                 snapshots: Some(snapshots),
-                store: Service::new(self.client.clone())
-                    .with_artifact_source(prepared.source.clone()),
+                store: Service::new(self.client.clone()),
                 events: self.events.clone(),
                 location: location::Ref {
                     directory: services.info.directory.clone(),
@@ -2272,11 +2220,56 @@ impl Factory {
                 skill_resolver: Some(Arc::new(SkillResolver(skills.clone()))),
             })
             .with_instructions(instruction_context)
+            .with_recall(ycoding_core::session::recall::Context {
+                memory: memory.clone(),
+                permissions: services.permissions.clone(),
+            })
             .with_title(title);
             let runner = match refresh {
                 Some(refresh) => runner.with_refresh(refresh),
                 None => runner,
             };
+            if let Some(harness) = harness {
+                let store = Service::new(self.client.clone());
+                let dependencies = ycoding_core::session::helper_generation::Dependencies {
+                    store: store.clone(),
+                    agents: agents.clone(),
+                    generate: Arc::new(runner.clone()),
+                    memory: memory.clone(),
+                    permissions: services.permissions.clone(),
+                    feed: self.events.clone(),
+                    location: reference.clone(),
+                };
+                let engine = Arc::new(ycoding_core::harness::Engine::new(
+                    harness.settings,
+                    ycoding_core::harness::Parts {
+                        proposer: Arc::new(ycoding_core::session::harness_proposer::Service::new(
+                            dependencies.clone(),
+                        )),
+                        prober: Arc::new(ycoding_core::session::harness_probe::Service::new(
+                            dependencies,
+                            self.globals.clock.clone(),
+                        )),
+                        versions: Arc::new(ycoding_core::harness::FileVersions::new(
+                            roots.data.join("harness"),
+                        )),
+                        experiences: Arc::new(ycoding_core::harness::MemoryExperiences::new(
+                            memory.clone(),
+                            ycoding_core::resources::memory::Scope::Repository,
+                        )),
+                        events: Arc::new(ycoding_core::session::harness_events::Emitter::spawn(
+                            store,
+                            self.globals.clock.clone(),
+                        )),
+                    },
+                ));
+                runner.install_harness(
+                    ycoding_core::session::runner::harness_hooks::Hooks {
+                        controller: engine,
+                        ceiling: harness.ceiling,
+                    },
+                );
+            }
             let generate = Arc::new(generate::Service {
                 models: prepared.models.clone(),
                 credentials: self.credentials.clone(),
@@ -2319,7 +2312,6 @@ impl Factory {
                 generation,
                 tasks: Mutex::new(reload_tasks),
                 watch_stop,
-                governor: tokio::sync::Mutex::new(Some(governor)),
                 mcp_tools: tokio::sync::Mutex::new(Some(mcp_tools)),
                 mcp_owner,
                 pending,
@@ -2397,19 +2389,16 @@ impl Factory {
                     ) => result.unwrap_or(Err(ycoding_core::extension::Error::Timeout)),
                     () = composed.launch.cancellation.cancelled() => Err(ycoding_core::extension::Error::Cancelled),
                 }.map_err(|error| Failure::Unavailable(format!("plugin domain materialization: {error}")))?;
-                let configured = ycoding_core::resources::project_artifact::source::Catalogs {
-                    agents: post.agents(&materialized.agents)?,
-                    commands: post.commands(&materialized.commands)?,
-                    skills: post.skills(&materialized.skills)?,
-                };
-                let mut catalogs = post.artifacts(|standard| *standard = configured).await;
-                catalogs.agents.event_source = materialized.agents.event_source.clone();
-                catalogs.commands.event_source = materialized.commands.event_source.clone();
-                catalogs.skills.event_source = materialized.skills.event_source.clone();
-                composed.agents.publish(catalogs.agents);
-                composed.commands.publish(catalogs.commands);
+                let mut agents = post.agents(&materialized.agents)?;
+                let mut commands = post.commands(&materialized.commands)?;
+                let mut skills = post.skills(&materialized.skills)?;
+                agents.event_source = materialized.agents.event_source.clone();
+                commands.event_source = materialized.commands.event_source.clone();
+                skills.event_source = materialized.skills.event_source.clone();
+                composed.agents.publish(agents);
+                composed.commands.publish(commands);
                 composed.references.publish(post.references(&materialized.references)?);
-                *composed.skills.lock().await = catalogs.skills;
+                *composed.skills.lock().await = skills;
                 let builtins = composed.activation.builtins().await;
                 self.globals.replace_models(&reference,&composed.models, configured_catalog(
                     materialized.catalog,
@@ -2751,8 +2740,7 @@ impl Factory {
             .get()?
             .clone()
             .with_review_limit(prepared.configuration.guardrails.limits.reviews as usize);
-        let store = Service::new(self.client.clone()).with_artifact_source(prepared.source.clone());
-        let source = prepared.source.clone();
+        let store = Service::new(self.client.clone());
         let feed = self.events.clone();
         let location = location::Ref {
             directory: services.info.directory.clone(),
@@ -2777,23 +2765,6 @@ impl Factory {
                 agents: agents.clone(),
                 config: prepared.disk.clone(),
                 collator: Arc::new(ycoding_core::platform::filesystem::collation::compare),
-                activate: Arc::new(move |context, agent| {
-                    let source = source.clone();
-                    Box::pin(async move {
-                        if source.activate(ycoding_core::resources::project_artifact::source::ActivationInput {
-                            kind: ycoding_core::ycoding_schema::project_artifact::Kind::decode(&JsonValue::String("agent".into())).expect("fixed artifact kind"),
-                            id: agent.clone(),
-                            session_id: context.session_id,
-                            agent_id: Some(agent),
-                            source: ycoding_core::resources::project_artifact::source::ActivationSource::SubagentLaunch {
-                                message_id: context.message_id.as_lossless().clone(),
-                                call_id: Some(context.call_id),
-                            },
-                        }).is_err() {
-                            source.record_activation_failure();
-                        }
-                    })
-                }),
             },
             forms: services.forms.clone(),
             decisions: Arc::new(ycoding_core::resources::decision::Service {
@@ -2948,6 +2919,7 @@ fn reconcile_retention_analytics(
 
 pub(crate) struct Maintenance {
     stop: watch::Sender<bool>,
+    startup: Mutex<Option<JoinHandle<Result<(), Failure>>>>,
     task: Mutex<Option<JoinHandle<()>>>,
     telemetry: Mutex<Option<JoinHandle<()>>>,
     credentials: credential::Service,
@@ -2962,9 +2934,10 @@ pub(crate) struct Maintenance {
 }
 
 impl Maintenance {
-    fn new(factory: &Factory) -> Self {
-        Self {
+    fn new(factory: &Factory) -> Arc<Self> {
+        Arc::new(Self {
             stop: watch::channel(false).0,
+            startup: Mutex::new(None),
             task: Mutex::new(None),
             telemetry: Mutex::new(None),
             credentials: factory.credentials.clone(),
@@ -2976,7 +2949,7 @@ impl Maintenance {
             shutdown: Shutdown::default(),
             coordination_shutdown: Shutdown::default(),
             goal_shutdown: Shutdown::default(),
-        }
+        })
     }
 
     async fn attach_coordination(
@@ -3053,11 +3026,18 @@ impl Maintenance {
     async fn housekeeping(&self, factory: &Factory) -> Result<(), Failure> {
         let task =
             ycoding_core::telemetry::Service::new(factory.client.clone(), factory.settings.clone())
-                .housekeeping(self.stop.subscribe(), |_| {
-                    tracing::error!("Web latency pruning failed")
+                .housekeeping(self.stop.subscribe(), |error| {
+                    tracing::warn!(
+                        stage = TELEMETRY_PRUNING,
+                        cause = error.category(),
+                        "Web latency housekeeping will retry"
+                    );
                 })
                 .await
-                .map_err(|_| unavailable("telemetry pruning"))?;
+                .map_err(|error| Failure::ServiceUnavailable {
+                    service: TELEMETRY_PRUNING,
+                    message: error.category().into(),
+                })?;
         *self
             .telemetry
             .lock()
@@ -3075,18 +3055,19 @@ impl Maintenance {
         )
         .await
         .map_err(|_| unavailable("session cleanup startup"))?;
-        let failures = &cleanup.startup().failures;
-        let deferred = failures
-            .iter()
-            .filter(|(_, error)| {
-                matches!(
-                    error,
-                    ycoding_core::session::cleanups::Error::Analytics(analytics)
-                        if ycoding_core::telemetry::derived_engine_unavailable(analytics)
-                )
-            })
-            .count();
-        if deferred < failures.len() {
+        let mut failed = false;
+        for (kind, error) in &cleanup.startup().failures {
+            if let Some(cause) = session_cleanup_deferral(error) {
+                tracing::warn!(
+                    ?kind,
+                    cause,
+                    "Session cleanup will retry the derived analytics purge"
+                );
+            } else {
+                failed = true;
+            }
+        }
+        if failed {
             let released = cleanup
                 .close()
                 .await
@@ -3099,12 +3080,6 @@ impl Maintenance {
                 released,
             ));
         }
-        if deferred > 0 {
-            tracing::error!(
-                deferred,
-                "derived analytics cleanup deferred while the analytics engine is unavailable"
-            );
-        }
         *self.cleanups.lock().unwrap_or_else(PoisonError::into_inner) = Some(cleanup);
         Ok(())
     }
@@ -3114,11 +3089,28 @@ impl Maintenance {
         sessions: Service,
         execution: &'static execution::Execution,
         factory: Arc<Factory>,
+        locations: Locations,
+    ) -> Result<(), Failure> {
+        let started = Instant::now();
+        self.housekeeping(&factory).await?;
+        self.cleanups(&factory).await?;
+        self.spawn(
+            sessions,
+            locations,
+            factory,
+            Arc::new(runner::WallClock),
+            Arc::new(move || execution.active()),
+        );
+        crate::launch::startup_stage("maintenance", started);
+        Ok(())
+    }
+
+    fn subscribe(
+        &self,
+        factory: &Factory,
         autonomy: autonomy::Changes,
         consumers: AutonomyConsumers,
     ) -> Result<(), Failure> {
-        self.housekeeping(&factory).await?;
-        self.cleanups(&factory).await?;
         let notify = Arc::new(tokio::sync::Notify::new());
         let notified = notify.clone();
         let subscriber = factory
@@ -3136,15 +3128,8 @@ impl Maintenance {
             subscriber,
             notify,
             autonomy,
-            consumers.clone(),
+            consumers,
         )));
-        self.spawn(
-            sessions,
-            consumers.locations,
-            factory,
-            Arc::new(runner::WallClock),
-            Arc::new(move || execution.active()),
-        );
         Ok(())
     }
 
@@ -3161,6 +3146,8 @@ impl Maintenance {
         let mut memory_stopped = self.stop.subscribe();
         let task = tokio::spawn(async move {
             let retention = async {
+                #[cfg(unix)]
+                let mut stages = ycoding_core::resources::staging::Sweep::default();
                 loop {
                     if *stopped.borrow() {
                         break;
@@ -3204,6 +3191,31 @@ impl Maintenance {
                             }
                         }
                         Err(_) => tracing::error!("session retention configuration unavailable"),
+                    }
+                    #[cfg(unix)]
+                    if let Ok(now) = u64::try_from(clock.now()) {
+                        let roots = factory.options.roots.clone();
+                        let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(now);
+                        match tokio::task::spawn_blocking(move || {
+                            let failures = stages.run(&roots.cache, &roots.data, time);
+                            (stages, failures)
+                        })
+                        .await
+                        {
+                            Ok((cursor, failures)) => {
+                                stages = cursor;
+                                if failures > 0 {
+                                    tracing::warn!(
+                                        failures,
+                                        "Temporary file cleanup deferred some entries"
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                stages = Default::default();
+                                tracing::warn!("Temporary file cleanup worker failed");
+                            }
+                        }
                     }
                     let pruning = active.clone();
                     match sessions.prune_history(clock.now(), move || pruning()).await {
@@ -3259,7 +3271,7 @@ impl Maintenance {
     }
 
     #[cfg(test)]
-    async fn stop(&self) -> Result<(), Failure> {
+    async fn stop(self: &Arc<Self>) -> Result<(), Failure> {
         self.stop.send_replace(true);
         let goal = self.stop_goal().await;
         let coordination = self.stop_coordination().await;
@@ -3267,32 +3279,46 @@ impl Maintenance {
         cleanup_results([goal, coordination, workers])
     }
 
-    async fn stop_workers(&self) -> Result<(), Failure> {
+    async fn stop_workers(self: &Arc<Self>) -> Result<(), Failure> {
         self.stop.send_replace(true);
         self.shutdown
             .run(|| {
-                let task = self
-                    .task
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                let notifications = self
-                    .notifications
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                let telemetry = self
-                    .telemetry
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                let cleanups = self
-                    .cleanups
+                let maintenance = self.clone();
+                let startup = self
+                    .startup
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 async move {
+                    let started = match startup {
+                        Some(task) => task
+                            .await
+                            .map_err(|_| unavailable("maintenance startup"))
+                            .and_then(|result| result),
+                        None => Ok(()),
+                    };
+                    let task = maintenance
+                        .task
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    let notifications = maintenance
+                        .notifications
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    let telemetry = maintenance
+                        .telemetry
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    let cleanups = maintenance
+                        .cleanups
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
                     let results = [
+                        started,
                         match task {
                             Some(task) => {
                                 task.await.map_err(|_| unavailable("runtime maintenance"))
@@ -3536,13 +3562,6 @@ impl Composed {
         {
             tracing::error!(?error, "MCP tool watcher ended with an error");
         }
-        let governor = match self.governor.lock().await.take() {
-            Some(governor) => governor
-                .close()
-                .await
-                .map_err(|_| unavailable("project artifact governor")),
-            None => Ok(()),
-        };
         let last = self
             .mcp_owner
             .generations
@@ -3588,7 +3607,6 @@ impl Composed {
             Ok(())
         };
         tasks
-            .and(governor)
             .and(isolated)
             .and(computer)
             .and(mcp)
@@ -3611,10 +3629,13 @@ impl Drop for Maintenance {
 struct SkillResolver(Arc<tokio::sync::Mutex<ycoding_core::resources::skill::Service>>);
 
 async fn reconcile(sessions: &Service, client: &Client) -> Result<(), Failure> {
+    let started = Instant::now();
     sessions
         .reconcile_interrupted(crate::ids::now_millis())
         .await
         .map_err(|_| unavailable("interrupted steps"))?;
+    crate::launch::startup_stage("interrupted_steps", started);
+    let started = Instant::now();
     let reconciled = ycoding_core::platform::shell::ledger::Ledger::new(client.clone())
         .reconcile(ycoding_core::platform::shell::ledger::TERMINATE_GRACE)
         .await
@@ -3622,6 +3643,7 @@ async fn reconcile(sessions: &Service, client: &Client) -> Result<(), Failure> {
     if reconciled.process_list_unavailable || !reconciled.signal_failures.is_empty() {
         return Err(unavailable("shell process reconciliation"));
     }
+    crate::launch::startup_stage("shell_ledger", started);
     Ok(())
 }
 
@@ -3646,6 +3668,12 @@ impl ycoding_core::session::skill::Resolver for SkillResolver {
                 &[],
             ))
         })
+    }
+    fn activation_metadata<'a>(
+        &'a self,
+        info: &'a ycoding_core::ycoding_schema::skill::Info,
+    ) -> ycoding_core::session::skill::ActivationFuture<'a> {
+        Box::pin(async move { self.0.lock().await.activation_metadata(info) })
     }
 }
 
@@ -3680,8 +3708,6 @@ struct ConfigurationStage {
     home: std::path::PathBuf,
     directory: std::path::PathBuf,
     references: reference::Service,
-    artifacts: ycoding_core::resources::project_artifact::source::Service,
-    standard: tokio::sync::Mutex<ycoding_core::resources::project_artifact::source::Catalogs>,
 }
 
 impl ConfigurationStage {
@@ -3740,16 +3766,6 @@ impl ConfigurationStage {
         configured.event_source = transformed.event_source.clone();
         Ok(configured)
     }
-
-    async fn artifacts(
-        &self,
-        update: impl FnOnce(&mut ycoding_core::resources::project_artifact::source::Catalogs),
-    ) -> ycoding_core::resources::project_artifact::source::Catalogs {
-        let mut standard = self.standard.lock().await;
-        update(&mut standard);
-        self.artifacts.replace_standard(standard.clone()).await;
-        self.artifacts.catalogs().await
-    }
 }
 
 fn configured_catalog(
@@ -3797,11 +3813,27 @@ fn field<'a>(value: Option<&'a JsonValue>, key: &str) -> Option<&'a JsonValue> {
     }
 }
 fn unavailable(service: &'static str) -> Failure {
-    eprintln!("production composition diagnostic: stage={service}; category=unavailable");
     Failure::Unavailable(format!("{service} unavailable"))
 }
 
 pub(crate) const GLOBAL_CONFIGURATION: &str = "global configuration";
+pub(crate) const TELEMETRY_PRUNING: &str = "telemetry pruning";
+
+fn session_cleanup_deferral(
+    error: &ycoding_core::session::cleanups::Error,
+) -> Option<&'static str> {
+    use ycoding_core::{session::cleanups::Error, ycoding_store::analytics};
+
+    match error {
+        Error::Analytics(analytics::Error::Deadline) => {
+            Some("analytics maintenance deadline exceeded")
+        }
+        Error::Analytics(error) if ycoding_core::telemetry::derived_engine_unavailable(error) => {
+            Some("analytics engine unavailable")
+        }
+        _ => None,
+    }
+}
 
 fn global_configuration_error(error: config::Error) -> Failure {
     use std::error::Error as _;

@@ -19,7 +19,6 @@ import { makeLocationNode } from "../effect/app-node"
 import { InstructionDiscovery } from "../instruction-discovery"
 import { Instructions } from "../instructions/index"
 import { InstructionBuiltIns } from "../instructions/builtins"
-import { ProjectArtifactInstructions } from "../project-artifact/instructions"
 import { Location } from "../location"
 import { McpInstructions } from "../mcp/instructions"
 import { ModelGuidanceInstructions } from "../model-incident/instructions"
@@ -123,7 +122,6 @@ const makeLayer = <R>(sourceEffect: Effect.Effect<Effect.Success<typeof boundSou
     const location = yield* Location.Service
     const liveState = yield* SessionLiveState.Service
     const source = yield* sourceEffect
-    const projectArtifactInstructions = ProjectArtifactInstructions.make()
     const memoryInstructions = MemoryInstructions.make()
     const store = yield* SessionStore.Service
     const registry = yield* ToolRegistry.Service
@@ -155,6 +153,16 @@ const makeLayer = <R>(sourceEffect: Effect.Effect<Effect.Success<typeof boundSou
       if (source.scope === "standalone") yield* source.agents.refresh().pipe(Effect.mapError(unavailable))
       const access = yield* coordination.accessOf(sessionID)
       const coordinating = (yield* coordination.scopeOf(sessionID)) !== undefined
+      const coordinationRole =
+        access === undefined
+          ? "root"
+          : access.role !== "executor"
+            ? access.role
+            : coordinating
+              ? "reviewer"
+              : session.parentID === undefined
+                ? "member"
+                : "subagent"
       const modelOverride = yield* CoordinationModel.override(db, sessionID)
       const agent = yield* agents.select(session.agent)
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
@@ -172,12 +180,18 @@ const makeLayer = <R>(sourceEffect: Effect.Effect<Effect.Success<typeof boundSou
       const instructions = yield* Effect.all(
         [
           builtins.load({ sessionID, capabilities, tools, scope: source.scope }),
-          ...(source.scope === "bound" ? [source.discovery.load(), source.skillInstructions.load(instructionAgent), source.referenceInstructions.load(), source.mcpInstructions.load(instructionAgent)] : []),
-          Effect.succeed(Instructions.when(access !== undefined, CoordinationInstructions.make(access?.role ?? "executor", coordinating))),
+          ...(source.scope === "bound"
+            ? [
+                source.discovery.load(),
+                source.skillInstructions.load(instructionAgent),
+                source.referenceInstructions.load(),
+                source.mcpInstructions.load(instructionAgent),
+              ]
+            : []),
           Effect.succeed(
             Instructions.when(
-              InstructionBuiltIns.enabled("project-artifact-authoring", { capabilities, tools }),
-              projectArtifactInstructions,
+              source.scope === "bound" && (access !== undefined || session.parentID === undefined),
+              CoordinationInstructions.make(coordinationRole),
             ),
           ),
           Effect.succeed(

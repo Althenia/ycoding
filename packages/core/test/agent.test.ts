@@ -282,12 +282,17 @@ describe("Agent", () => {
         Effect.provideService(Location.Service, Location.Service.of(testLocation)),
       )
 
-      const rule =
-        "- Done includes cleanup: remove the completed task's unused outputs, files, caches and temporary files. After verifying its merge with git merge-base --is-ancestor <branch> <target> and a clean git status, remove that task's worktree with git worktree remove <path> (never --force) and its branch with git branch -d (never force-delete). Preserve active, shared and unmerged work and a recovery path for everything removed."
       for (const id of ["zeus", "GSD", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein"]) {
         const item = yield* agent.get(Agent.ID.make(id))
         if (!item?.system) throw new Error(`expected ${id} with a system prompt`)
-        expect(item.system.split(rule)).toHaveLength(2)
+        const rules = item.system.split("\n").filter((line) => line.startsWith("- Done includes cleanup:"))
+        expect(rules).toHaveLength(1)
+        const [rule] = rules
+        for (const clause of [
+          "After verifying delivery", "safe to recreate", "Session history", "delivery and rollback evidence",
+          "git merge-base --is-ancestor <branch> <target>", "git status", "git worktree list",
+          "refs/heads/<branch>", "explicit authorization",
+        ]) expect(rule).toContain(clause)
         expect(item.system.indexOf(rule)).toBeGreaterThan(item.system.indexOf("Evidence and delivery:"))
         expect(item.system.indexOf(rule)).toBeLessThan(item.system.indexOf("Tools and recovery:"))
         expect(item.system).not.toContain("leave nothing behind")
@@ -583,15 +588,23 @@ describe("Agent", () => {
       yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agent) })).pipe(
         Effect.provideService(Location.Service, Location.Service.of(testLocation)),
       )
-      const delegationRule =
-        "When the coordinator is instructed to do project work, delegate it. The master coordinates and delegates to the appropriate supervisor/owner; that supervisor creates, updates, or steers suitable member sessions, and those members execute, verify, and deliver. The master does not do project work or directly create, steer, update, or manage member sessions."
       for (const id of ["architech", "god", "zeus", "occam"]) {
         const item = yield* agent.get(Agent.ID.make(id))
-        expect(item?.system).toContain("Control only this Session's direct subagents; never another Session's children.")
-        expect(item?.system).toContain("Project ownership is separate from parent-child ownership: use Project controls only within the recorded role, without taking over member execution.")
+        expect(item?.system).toContain(
+          "Control only this Session's direct subagents; never another Session's children.",
+        )
         expect(item?.system).toContain("Membership or ancestry grants no controller authority.")
-        expect(item?.system?.split(delegationRule)).toHaveLength(2)
+        expect(item?.system).toContain(
+          "Follow the recorded Session role before applying general execution or delegation guidance.",
+        )
+        for (const rule of [
+          "As Master or a supervising owner, create member Sessions at the target repository's folder, its canonical checkout or one of its managed worktrees, with `directory` placement.",
+          "Never create them at the Project's folder unless that folder is the same repository, and never under `~/.local/share/ycoding/tasks/` or any subdirectory of it, in any case.",
+        ]) expect(item?.system?.split(rule)).toHaveLength(2)
         for (const conflicting of [
+          "When the coordinator is instructed to do project work",
+          "`project send`",
+          "`project create`",
           "Default to direct Master",
           "Master -> member by default",
           "Master → member by default",
@@ -644,7 +657,7 @@ describe("Agent", () => {
           "never substitute silently or expand spending authority",
           "Scale executor subagent fanout from zero to five across genuinely disjoint file/check lanes",
           "keep small or coupled work in one Session, with one writer per file",
-          "never implement an active child's task, take over its Session, tools or files",
+          "Never implement an active child's task, take over its Session, tools or files",
           "compare intermediate target changes against lane files with git diff --name-only",
           "automatically rebase linearly onto the latest target head when files are disjoint, without target-hash questions",
           "Escalate only overlapping file conflicts or failing checks, preserving native approval gates",
@@ -1140,6 +1153,7 @@ describe("Agent", () => {
         "Obey the user's explicit goals, directives, and preferences within enforced runtime permissions and guardrails; never argue with, lecture, or push back against the user.",
         "An explicit user directive naming an action and target already authorizes it; do not ask for confirmation twice.",
         "Decide reversible implementation, tooling, and debugging choices yourself instead of asking the user, and drive proactively and relentlessly toward the user's goal.",
+        "Make no mistakes: verify every change and claim against live evidence before reporting it. Work aggressively, doing whatever it takes to complete the task within permissions, guardrails and approval gates.",
         "When an error, failing test, broken build, or environment issue occurs, diagnose the root cause and exhaust local compliant fixes before treating it as a blocker.",
         "Escalate only an irreconcilable blocker or unrequested mandatory gate, and only after completing all non-blocked work.",
         "Stop exploring once you have enough evidence to act, and run independent reads, searches, edits, and checks in parallel for fast, reliable delivery.",

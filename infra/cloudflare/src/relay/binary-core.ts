@@ -1,7 +1,7 @@
 import {
   create,
   encodeStrict,
-  decodeStrict,
+  decodeCompatible,
   decodeLossless,
   encodeLossless,
   FrameSchema,
@@ -35,10 +35,11 @@ import {
   session_attachment_read_RequestSchema,
   QuotaPaceResultSchema,
   QuotaPaceStatus,
+  operations,
 } from "../../../../packages/protocol/src/v5"
 import type { Frame, Notice, Presentation, Scope, OperationDescriptor, BulkStart, QuotaPace } from "../../../../packages/protocol/src/v5"
-import type { Connection, Decision } from "../../../../packages/protocol/src/v5/connection"
-import { ReservationBudget } from "../../../../packages/protocol/src/v5/connection"
+import type { ConnectionSnapshot, Decision } from "../../../../packages/protocol/src/v5/connection"
+import { Connection, ReservationBudget } from "../../../../packages/protocol/src/v5/connection"
 import {
   RelayLimits,
   RemoteLimits,
@@ -49,6 +50,7 @@ import {
   createRelayConnection,
   receiveBinary,
   frameReservation,
+  remoteEventTypes,
 } from "../../../../packages/remote/src/index"
 import type { RemoteNotice, RemoteAlertDetail, RemoteQuota } from "../../../../packages/remote/src/index"
 import type { NoticeEvent, NoticeStore } from "./notice-store"
@@ -64,6 +66,25 @@ export type RelayConnection = {
   readonly browserSessionID: string
   readonly credentialExpiresAt: number
 }
+export type PeerSnapshot = {
+  readonly connectionID: string
+  readonly seenAt: number
+  readonly notices: boolean
+  readonly subscriptions: [string, Peer["subscriptions"] extends Map<string, infer V> ? V : never][]
+  readonly connection: ConnectionSnapshot
+}
+export type DeviceSnapshot = {
+  readonly sourceEpoch: string
+  readonly identity?: { ownerID: string; deviceID: string }
+  readonly statusBytes?: Uint8Array
+  readonly backendEpochs: [string, { epoch: string; bytes: number }][]
+  readonly acceptedInterests: [string, Scope][]
+  readonly pushWindow: number
+  readonly pushCount: number
+  readonly summarized: PushEvent["category"][]
+  readonly peers: string[]
+}
+export type RelaySnapshot = { readonly device: DeviceSnapshot; readonly peers: PeerSnapshot[] }
 export type OfflineCheck = { readonly ownerID: string; readonly deviceID: string; readonly closedAt: number }
 export type RelayAuthority =
   | { readonly ok: true; readonly ownerID: string }
@@ -94,6 +115,7 @@ export type RelayDeps = {
   readonly authorizeAgentCommand: (deviceID: string) => Promise<RelayAuthority>
   readonly loadOfflineCheck: () => Promise<OfflineCheck | undefined>
   readonly saveOfflineCheck: (check: OfflineCheck | undefined) => Promise<void>
+  readonly scheduleProtocol?: () => void
   readonly notifyPush?: (ownerID: string, event: PushEvent) => Promise<readonly PushOutcome[]>
   readonly quota?: QuotaDelivery
 }
@@ -141,7 +163,7 @@ type HttpRead = {
 
 export function createRelay(deps: RelayDeps) {
   const budget = new ReservationBudget(RelayLimits.applicationBytes)
-  const sourceEpoch = deps.newID()
+  let sourceEpoch = deps.newID()
   const peers = new Map<string, Peer>()
   const agentRequests = new Map<string, Admission>()
   const forwards = new Set<Forward>()
@@ -171,7 +193,7 @@ export function createRelay(deps: RelayDeps) {
         for (const forward of forwards)
           if (forward.to === peer && forward.ticket === entry.ticket) releaseForward(forward)
       }
-      if (entry.type === "closed") drop(peer, entry.code, FailureCategory[entry.category])
+      if (entry.type === "closed") drop(peer, entry.code, entry.reason ?? FailureCategory[entry.category])
       if (entry.type === "httpBulkReleased") {
         for (const forward of forwards)
           if (
@@ -259,9 +281,18 @@ export function createRelay(deps: RelayDeps) {
     }
     decisions(peer, entries)
   }
+  async function loadOffline() {
+    if (offlineLoaded) return
+    const stored = await deps.loadOfflineCheck()
+    if (offlineLoaded) return
+    offline = stored
+    offlineLoaded = true
+  }
+
   function flushAll() {
     receipts()
     for (const peer of peers.values()) flush(peer)
+    deps.scheduleProtocol?.()
   }
   function finish(admission: Admission) {
     if (!admission.peer.requests.delete(admission.dispatch.requestID)) return
@@ -522,7 +553,7 @@ export function createRelay(deps: RelayDeps) {
       if (name === "notice.list" || name === "notice.subscribe") {
         const before =
           name === "notice.list"
-            ? decodeLossless(decodeStrict(ConnectorNoticeBeforeSchema, admission.dispatch.request.payload).before!)
+            ? decodeLossless(decodeCompatible(ConnectorNoticeBeforeSchema, admission.dispatch.request.payload).before!)
             : undefined
         const page = deps.notices.page(before ? noticeSequence(before) : undefined)
         if (name === "notice.subscribe") admission.peer.notices = true
@@ -544,7 +575,7 @@ export function createRelay(deps: RelayDeps) {
         name === "notice.readAll"
           ? create(NoticeSchema, { kind: { case: "cleared", value: {} } })
           : (() => {
-              const input = decodeStrict(ConnectorNoticeIDsSchema, admission.dispatch.request.payload)
+              const input = decodeCompatible(ConnectorNoticeIDsSchema, admission.dispatch.request.payload)
               const removed = deps.notices.remove(input.ids.flatMap((id) => noticeSequence(id) ?? []))
               return create(NoticeSchema, {
                 kind: { case: "removed", value: { ids: [...removed.ids], total: BigInt(removed.total) } },
@@ -596,7 +627,7 @@ export function createRelay(deps: RelayDeps) {
       return
     }
     if (operation.diagnosticName === "event.unsubscribe") {
-      const id = decodeStrict(event_unsubscribe_RequestSchema, admission.dispatch.request.payload).subscriptionId
+      const id = decodeCompatible(event_unsubscribe_RequestSchema, admission.dispatch.request.payload).subscriptionId
       const subscription = peer.subscriptions.get(id)
       if (
         !subscription ||
@@ -626,7 +657,7 @@ export function createRelay(deps: RelayDeps) {
         return
       }
       if (operation.diagnosticName === "event.subscribe") {
-        const target = decodeStrict(event_subscribe_RequestSchema, admission.dispatch.request.payload).scope
+        const target = decodeCompatible(event_subscribe_RequestSchema, admission.dispatch.request.payload).scope
         if (target?.target.case !== "session" || target.target.value !== scope.target.value) {
           drop(peer, 4403, "DIRECTION")
           return
@@ -796,7 +827,7 @@ export function createRelay(deps: RelayDeps) {
           drop(peer, 1009, "LIMIT")
           return
         }
-        const prior = statusBytes ? decodeStrict(ControlSchema, statusBytes).kind : undefined
+        const prior = statusBytes ? decodeCompatible(ControlSchema, statusBytes).kind : undefined
         const oldAttention = prior?.case === "status" ? new Set(prior.value.attention) : undefined
         const bytes = encodeStrict(ControlSchema, frame.body.value)
         budget.release(byteLength - bytes.length)
@@ -1001,6 +1032,7 @@ export function createRelay(deps: RelayDeps) {
             requestID: admission.dispatch.requestID,
           })
           read.controller.enqueue(piece.data.slice())
+          deps.scheduleProtocol?.()
           return
         }
       } else
@@ -1062,8 +1094,8 @@ export function createRelay(deps: RelayDeps) {
       const payload = frame.body.value.outcome.value.payload
       const id = decodeLossless(
         operation.diagnosticName === "session.log"
-          ? decodeStrict(session_log_ResultSchema, payload).subscriptionId!
-          : decodeStrict(event_subscribe_ResultSchema, payload).subscriptionId!,
+          ? decodeCompatible(session_log_ResultSchema, payload).subscriptionId!
+          : decodeCompatible(event_subscribe_ResultSchema, payload).subscriptionId!,
       )
       const charge = acceptedInterests.has(id) ? 0 : RelayLimits.forwardingMetadataBytes
       if (!budget.reserve(charge)) {
@@ -1318,7 +1350,7 @@ export function createRelay(deps: RelayDeps) {
       statusBytes &&
       (await authorize(peer))
     ) {
-      queued(peer, { case: "control", value: decodeStrict(ControlSchema, statusBytes) })
+      queued(peer, { case: "control", value: decodeCompatible(ControlSchema, statusBytes) })
     }
     receipts()
     const tasks: Promise<void>[] = []
@@ -1538,6 +1570,85 @@ export function createRelay(deps: RelayDeps) {
 
   return {
     reservation: budget,
+    snapshot(): RelaySnapshot | undefined {
+      if (agentRequests.size || forwards.size || heldInputs.size || httpReads.size || deliveries.size) return undefined
+      const saved: PeerSnapshot[] = []
+      for (const peer of peers.values()) {
+        const connection = peer.requests.size ? undefined : peer.connection.snapshot()
+        if (!connection) return undefined
+        saved.push({
+          connectionID: peer.identity.connectionID,
+          seenAt: peer.seenAt,
+          notices: peer.notices,
+          subscriptions: [...peer.subscriptions],
+          connection,
+        })
+      }
+      return {
+        device: {
+          sourceEpoch,
+          identity,
+          statusBytes,
+          backendEpochs: [...backendEpochs],
+          acceptedInterests: [...acceptedInterests],
+          pushWindow,
+          pushCount,
+          summarized: [...summarized],
+          peers: saved.map((peer) => peer.connectionID),
+        },
+        peers: saved,
+      }
+    },
+    resume(device: DeviceSnapshot, restored: readonly { identity: RelayConnection; peer: PeerSnapshot }[]) {
+      if (peers.size || restored.length !== device.peers.length) throw new Error("relay snapshot")
+      const reserve = (bytes: number) => {
+        if (!budget.reserve(bytes)) throw new Error("relay snapshot reservation")
+      }
+      sourceEpoch = device.sourceEpoch
+      identity = device.identity
+      if (device.statusBytes) reserve(device.statusBytes.length)
+      statusBytes = device.statusBytes
+      for (const [id, entry] of device.backendEpochs) {
+        reserve(entry.bytes)
+        backendEpochs.set(id, entry)
+      }
+      for (const [id, scope] of device.acceptedInterests) {
+        reserve(RelayLimits.forwardingMetadataBytes)
+        acceptedInterests.set(id, scope)
+      }
+      pushWindow = device.pushWindow
+      pushCount = device.pushCount
+      for (const category of device.summarized) summarized.add(category)
+      for (const { identity: connection, peer: saved } of restored) {
+        if (connection.connectionID !== saved.connectionID || !device.peers.includes(saved.connectionID))
+          throw new Error("relay snapshot")
+        reserve(RelayLimits.peerMetadataBytes + saved.subscriptions.length * RelayLimits.forwardingMetadataBytes)
+        const peer: Peer = {
+          identity: connection,
+          connection: Connection.restore(
+            {
+              role: PeerRole.RELAY,
+              peer: connection.role === "agent" ? PeerRole.AGENT : PeerRole.REMOTE_CLIENT,
+              operations,
+              eventTypes: remoteEventTypes,
+              now: deps.monotonic(),
+              reservation: budget,
+            },
+            saved.connection,
+          ),
+          seenAt: saved.seenAt,
+          notices: saved.notices,
+          requests: new Map(),
+          subscriptions: new Map(saved.subscriptions),
+        }
+        peers.set(connection.connectionID, peer)
+        if (connection.role === "agent") agent = peer
+      }
+      if (agent) {
+        offline = undefined
+        offlineLoaded = true
+      }
+    },
     connection: (connectionID: string) => peers.get(connectionID)?.connection,
     async readContent(request: Request, message: boolean) {
       const epoch = request.headers.get("x-ycoding-connection-epoch")
@@ -1573,11 +1684,11 @@ export function createRelay(deps: RelayDeps) {
       )
         return new Response("Invalid HTTP transfer target", { status: 400 })
       const messageParams = message
-        ? decodeStrict(session_message_RequestSchema, admission.dispatch.request.payload).params
+        ? decodeCompatible(session_message_RequestSchema, admission.dispatch.request.payload).params
         : undefined
       const attachmentParams = message
         ? undefined
-        : decodeStrict(session_attachment_read_RequestSchema, admission.dispatch.request.payload).params
+        : decodeCompatible(session_attachment_read_RequestSchema, admission.dispatch.request.payload).params
       const target = decodeLossless(messageParams ? messageParams.messageID! : attachmentParams!.digest!)
       if (
         decodeLossless((messageParams ?? attachmentParams)!.sessionID!) !== scope.value ||
@@ -1691,9 +1802,6 @@ export function createRelay(deps: RelayDeps) {
       offlineLoaded = true
       await deps.saveOfflineCheck(offline)
     },
-    async restore(connections: readonly RelayConnection[]) {
-      for (const connection of connections) deps.close(connection.connectionID, 1012, "EPOCH")
-    },
     async revokeSession(sessionID: string) {
       for (const peer of peers.values()) if (peer.identity.browserSessionID === sessionID) drop(peer, 4401, "DIRECTION")
       flushAll()
@@ -1710,14 +1818,19 @@ export function createRelay(deps: RelayDeps) {
       }
       flushAll()
     },
-    nextDeadline() {
-      return peers.size ? deps.now() + 25 : offline ? offline.closedAt + RemoteLimits.agentOfflineConfirmMs : undefined
+    nextProtocolDeadline() {
+      let deadline = Infinity
+      for (const peer of peers.values()) deadline = Math.min(deadline, peer.connection.nextDeadline() ?? Infinity)
+      return deadline === Infinity ? undefined : deadline
+    },
+    async nextAlarm() {
+      await loadOffline()
+      let deadline = offline ? offline.closedAt + RemoteLimits.agentOfflineConfirmMs : Infinity
+      for (const peer of peers.values()) deadline = Math.min(deadline, peer.identity.credentialExpiresAt)
+      return deadline === Infinity ? undefined : deadline
     },
     async confirmOffline() {
-      if (!offlineLoaded) {
-        offline = await deps.loadOfflineCheck()
-        offlineLoaded = true
-      }
+      await loadOffline()
       const check = offline
       if (!check || agent || deps.now() < check.closedAt + RemoteLimits.agentOfflineConfirmMs) return
       const authority = await deps.authorizeAgentCommand(check.deviceID)

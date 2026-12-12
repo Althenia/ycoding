@@ -44,6 +44,7 @@ let presentationParts = false
 let populatedKind: PopulatedTranscriptKind | undefined
 let referenceScene = false
 let providerScene = false
+let retiredPickerIDs: readonly string[] = []
 let captureScene = false
 let sceneRead: ((call: SyntheticCall) => unknown) | undefined
 let exportFailure = false
@@ -87,7 +88,7 @@ function sceneResponse(call: SyntheticCall) {
   if (!captureScene) return undefined
   const envelope = (data: unknown) => ({ location, data })
   if (call.route.endsWith("/autonomy")) return { data: sceneAutonomy }
-  if (call.route === "/api/coordination") return { data: [{ id: sceneGroup.id }] }
+  if (call.route === "/api/coordination") return { data: [{ id: sceneGroup.id, name: sceneGroup.name, revision: sceneGroup.revision, active: sceneGroup.active, masterSessionID: sceneGroup.master.sessionID, memberCount: sceneGroup.members.length, settings: sceneGroup.settings, time: sceneGroup.time }] }
   if (call.route === "/api/coordination/settings") return { data: { enabled: true, categories: [] } }
   if (call.route === `/api/coordination/${sceneGroup.id}`) return { data: sceneGroup }
   if (call.route === "/api/project/inventory") return { data: [sceneRepository], cursor: {} }
@@ -114,10 +115,6 @@ function sceneResponse(call: SyntheticCall) {
   if (call.route === "/api/config/diagnostics") return envelope([{ path: "/synthetic/repo/ycoding.json", reason: "invalid-values", jsonPath: "$.model", message: "Synthetic model configuration requires review", failClosed: true }])
   if (call.route === "/api/provider") return envelope([{ id: "synthetic", name: "Synthetic provider", package: "@synthetic/provider", integrationID: "synthetic" }])
   if (call.route === "/api/reference") return envelope([{ name: "Synthetic docs", path: "/synthetic/docs", source: { type: "local", path: "/synthetic/docs" } }])
-  if (call.route === "/api/artifact") return { data: [{ scope: "project", kind: "skill", id: "synthetic-review", name: "Synthetic review", stage: "active", revision: 1, currentVersionID: "pav_scene", currentDigest: "a".repeat(64) }] }
-  if (call.route === "/api/artifact/project/skill/synthetic-review") return { data: { artifact: { id: "synthetic-review", kind: "skill", revision: 1, stage: "active", name: "Synthetic review" }, definition: { content: "Inspect the synthetic change." }, currentVersion: { id: "pav_scene", contentDigest: "a".repeat(64) }, versions: [{ id: "pav_scene" }], diagnostics: [] } }
-  if (call.route === "/api/artifact/project/skill/synthetic-review/metrics") return { data: { score: 1, confidence: "low", rewardUnits: 1, penaltyUnits: 0 } }
-  if (call.route === "/api/artifact/project/skill/synthetic-review/promotion" && call.method === "POST") return { data: { token: "synthetic-preview", expiresAt: 4102444800000, renderedContent: "Inspect the synthetic change.", risk: "declarative" } }
   if (call.route === "/api/incident/report") return { data: { rows: [{ providerID: "synthetic", modelID: "synthetic", fallbacks: 2, escalated: 1, rejected: 0, last: 1 }], groups: 1 } }
   if (call.route === "/api/usage/dashboard") return { data: { status: "preparing" } }
   if (call.route === "/api/incident/recent") return { data: { items: [] } }
@@ -164,11 +161,14 @@ beforeAll(async () => {
     if (call.route === "/api/model") return { location, data: [model] }
     if (call.route === "/api/model/default") return { location, data: { selection: selection() } }
     if (providerScene && call.route === "/api/integration") return { location, data: [
-      ...["openrouter", "anthropic", "antigravity"].map(id => ({ id, name: id, methods: [{ type: "key", label: "API key" }], connections: [] })),
+      { id: "anthropic", name: "Claude", methods: [{ type: "oauth", id: "claude-code", label: "Claude Code account" }], connections: [{ type: "credential", id: "cred_claude", label: "Claude account", active: false, kind: "oauth" }] },
+      { id: "openrouter", name: "OpenRouter", methods: [{ type: "key", label: "API key" }], connections: [{ type: "credential", id: "cred_gateway", label: "Shared gateway", active: true, kind: "key" }] },
       { id: "openai", name: "OpenAI", methods: [{ type: "key", label: "Synthetic API key" }, { type: "oauth", id: "browser", label: "Synthetic browser sign-in" }], connections: [{ type: "credential", id: "cred_synthetic", label: "Synthetic account", active: true, kind: "key" }] },
+      { id: "custom-openai", name: "Lab endpoint", methods: [{ type: "key", label: "API key" }], connections: [{ type: "credential", id: "cred_local", label: "Local key", active: true, kind: "key" }] },
       { id: "excluded", name: "Excluded integration", methods: [{ type: "key", label: "API key" }], connections: [] },
+      ...retiredPickerIDs.map(id => ({ id, name: id, methods: [], connections: [] })),
     ] }
-    if (call.route === "/api/provider/integrations") return { location, data: ["openai", "anthropic", "antigravity", "openrouter"].map(id => ({ providerID: id, integrationID: id })) }
+    if (call.route === "/api/provider/integrations") return { location, data: ["openai", "anthropic", "openrouter", "custom-openai", ...retiredPickerIDs].map(id => ({ providerID: id, integrationID: id })) }
     if (call.route === "/api/shell") return { location, data: referenceScene ? [{ id: "sh_synthetic", status: "running", command: "bun test test/session-page.test.ts", cwd: "/synthetic/repo", shell: "sh", file: "output", time: { started: 1 }, metadata: { sessionID: "ses_test" } }] : [] }
     if (call.route === "/api/vcs/branch") return { location, data: { current: "synthetic", default: "main" } }
     if (call.route === "/api/vcs/status") return { location, data: [] }
@@ -184,7 +184,12 @@ beforeAll(async () => {
     if (processControls && call.route === "/api/session/ses_test/subagent/ses_child/question/qst_synthetic/answer") { waitingTask = false; return { data: processTask() } }
     if (processControls && call.method === "GET" && call.route === "/api/session/ses_child/review") return { data: stoppedTask ? [{ itemID: "rvw_recovery", sessionID: "ses_child", rootSessionID: "ses_test", sessionTitle: "Synthetic child", kind: "recovery", reason: "Synthetic stopped worker", created: 1, origin: { requestID: "recovery" }, payload: { type: "recovery", tools: [] } }] : [] }
     if (processControls && call.route === "/api/session/ses_child/review/rvw_recovery/decide") { stoppedTask = false; return new Response(null, { status: 204 }) }
-    if (call.route.endsWith("/subagent")) return { data: familyEnabled && call.route === "/api/session/ses_test/subagent" ? ["ses_child_a", "ses_child_b"].map((sessionID) => ({ sessionID, parentID: "ses_test", description: sessionID, agent: "build", model: selection(), background: true, state: "running", revision: 1, time: { created: 1, updated: 2 } })) : [], summary: { total: familyEnabled && call.route === "/api/session/ses_test/subagent" ? 2 : 0, active: familyEnabled && call.route === "/api/session/ses_test/subagent" ? 2 : 0 }, cursor: {} }
+    if (call.route.endsWith("/subagent")) {
+      const items = familyEnabled && call.route === "/api/session/ses_test/subagent"
+        ? ["ses_child_a", "ses_child_b"].map((sessionID) => ({ sessionID, parentID: "ses_test", description: sessionID, agent: "build", model: selection(), background: true, state: "running", revision: 1, time: { created: 1, updated: 2 } }))
+        : []
+      return { data: items, summary: { total: items.length, active: items.length, running: items.length, waiting: 0 }, cursor: {} }
+    }
     if (call.route.endsWith("/snapshot")) {
       const sessionID = call.route.split("/")[3]!
       const messages = transcript()
@@ -246,7 +251,7 @@ beforeAll(async () => {
 afterAll(async () => { await browser?.close(); await server?.close(); await owned?.close() })
 beforeEach(() => { ideEnabled = false; externalEdit = undefined; deferred = false; autonomyModes = { permissions: "manual", guardrails: "manual", answers: "manual" } })
 beforeEach(() => { ideEnabled = false; ideFailure = false; externalEdit = undefined; populatedKind = undefined })
-beforeEach(() => { referenceScene = false; providerScene = false; captureScene = false; sceneRead = undefined; exportFailure = false; sessionCost = 0 })
+beforeEach(() => { referenceScene = false; providerScene = false; retiredPickerIDs = []; captureScene = false; sceneRead = undefined; exportFailure = false; sessionCost = 0 })
 beforeEach(() => { browseListing = undefined })
 beforeEach(() => { clipboardFailure = false; pastedClipboard = undefined })
 beforeEach(() => { presentationParts = false; questionPending = false; pending = true; pinned = false; replyText = "Initial synthetic response"; running = false; currentVariant = undefined; stagedMessage = undefined; archived = false; familyEnabled = false; failInterrupt = false; directoryStatus = false; telemetryConsent = false; globalFormPending = false; formReview = false; processControls = false; waitingTask = true; stoppedTask = true; decideGate = undefined; fileGate = undefined; clipboard.length = 0; saved.length = 0; notifications.length = 0; if (owned) owned.calls.length = 0 })
@@ -432,17 +437,33 @@ test("Stitch starter commands stage an editable draft without creating a Session
   } finally { await page.close() }
 }, 30_000)
 
-test("Stitch provider inspection keeps the list beside its connection details", async () => {
+test("provider picker keeps supported routes and their profiles beside the list", async () => {
   pending = false
   providerScene = true
+  retiredPickerIDs = ["antigravity", "muse"]
   const page = await openReference()
   try {
     await command(page, "Connect providers")
     await wait(page, `document.querySelector('dialog[open] [aria-label="Providers"]')`)
     await wait(page, `document.querySelector('dialog[open] .provider-picker button')?.textContent.includes('OpenAI')`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.provider-picker button strong')].map(node => node.textContent)`, decodeArray(decodeString))).toEqual(["OpenAI", "Claude", "Antigravity", "OpenRouter", "Custom OpenAI-compatible Endpoint"])
-    await page.evaluate(`document.querySelector('dialog[open] .provider-picker button').click()`)
-    await wait(page, `document.querySelector('dialog[open] [aria-label="Provider connection"]')?.textContent.includes('Synthetic browser sign-in')`)
+    expect(await page.evaluate(`[...document.querySelectorAll('.provider-picker button strong')].map(node => node.textContent)`, decodeArray(decodeString))).toEqual(["OpenAI", "Claude", "OpenRouter", "Custom OpenAI-compatible Endpoint"])
+    for (const [provider, method, profile, status] of [
+      ["OpenAI", "Synthetic browser sign-in", "Synthetic account", "Default"],
+      ["Claude", "Claude Code account", "Claude account", "Not default"],
+      ["OpenRouter", "Connect API key", "Shared gateway", "Default"],
+      ["Custom OpenAI-compatible Endpoint", "Connect API key", "Local key", "Default"],
+    ] as const) {
+      await clickText(page, ".provider-picker button strong", provider)
+      if (provider === "Custom OpenAI-compatible Endpoint") {
+        expect(await page.evaluate(`[...document.querySelectorAll('.desktop-provider-detail > button')].map(button => button.textContent.trim())`, decodeArray(decodeString))).toEqual(["Lab endpoint"])
+        await clickText(page, ".desktop-provider-detail > button", "Lab endpoint")
+      }
+      await wait(page, `document.querySelector('.desktop-provider-detail')?.textContent.includes(${JSON.stringify(method)})`)
+      expect(await page.evaluate(`(() => {
+        const card = document.querySelector('.desktop-credential-card');
+        return ['header strong', '.desktop-state-badge'].map(selector => card.querySelector(selector).textContent.trim());
+      })()`, decodeArray(decodeString))).toEqual([profile, status])
+    }
     expect(await page.evaluate(`(() => { const list = document.querySelector('dialog[open] [aria-label="Providers"]'); const detail = document.querySelector('dialog[open] [aria-label="Provider connection"]'); return !!detail && list.getBoundingClientRect().right <= detail.getBoundingClientRect().left; })()`, decodeBoolean)).toBe(true)
     expect(owned!.calls.filter(call => call.method !== "GET" && !call.route.endsWith("/web-latency"))).toEqual([])
     expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
@@ -670,22 +691,22 @@ test("Desktop provider cards switch the default credential through the existing 
   } finally { await page.close() }
 }, 30_000)
 
-test("Desktop tools keep an Artifacts read failure in its tab and expose semantic Dots state", async () => {
+test("Desktop tools keep a Plugins read failure in its tab and expose semantic Dots state", async () => {
   prepareImplementedSurface()
   sceneRead = call => {
-    if (call.route === "/api/artifact") return new Response(JSON.stringify({ message: "Synthetic artifact read refused" }), { status: 500, headers: { "content-type": "application/json" } })
+    if (call.route === "/api/plugin") return new Response(JSON.stringify({ message: "Synthetic plugin read refused" }), { status: 500, headers: { "content-type": "application/json" } })
     return undefined
   }
   const page = await openReference()
   try {
     await command(page, "/status")
-    for (const [index, label] of ["Status & Debug", "Agents & Skills", "Browser", "Remote & Pairing", "Artifacts & Plugins", "Dots"].entries()) {
+    for (const [index, label] of ["Status & Debug", "Agents & Skills", "Browser", "Remote & Pairing", "Plugins", "Dots"].entries()) {
       await page.evaluate(`[...document.querySelectorAll('dialog[open] [role="tab"]')].find(tab => tab.textContent.trim() === ${JSON.stringify(label)}).focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
       const panel = `document.querySelector('dialog[open] [role="tabpanel"]')`
       await wait(page, `${panel}?.getAttribute('aria-label') === ${JSON.stringify(label)} && !document.querySelector('dialog[open]').textContent.includes('Reading status…')`)
-      if (label === "Artifacts & Plugins") await wait(page, `${panel}?.querySelector('[role="alert"]')?.textContent.includes('Artifacts could not be read')`)
-      else expect(await page.evaluate(`!document.querySelector('dialog[open]').textContent.includes('Artifacts could not be read')`, decodeBoolean)).toBe(true)
+      if (label === "Plugins") await wait(page, `${panel}?.parentElement?.querySelector('[role="status"]')?.textContent.includes('Plugins could not be read')`)
+      else expect(await page.evaluate(`!document.querySelector('dialog[open]').textContent.includes('Plugins could not be read')`, decodeBoolean)).toBe(true)
       if (label === "Dots") expect(await page.evaluate(`(() => { const text = document.querySelector('dialog[open] section[aria-label="Dots computer access"]').innerText.split(/\\s+/); return text.includes('Disabled') && !text.includes('true') && !text.includes('false'); })()`, decodeBoolean)).toBe(true)
       if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, `system-tab-${index + 1}.png`), Buffer.from(await page.screenshot(), "base64"))
     }
@@ -711,7 +732,7 @@ test("Desktop shows the full Companion breakdown and wraps long Activity rows", 
   const long = "UnbrokenActivityDescription".repeat(16)
   sceneRead = call => {
     if (call.route === "/api/shell") return { location, data: [{ id: "sh_synthetic", status: "running", command: `bun test ${long}`, cwd: `/synthetic/${long}`, shell: "sh", file: "output", time: { started: 1 }, metadata: { sessionID: "ses_test" } }] }
-    if (call.route.endsWith("/subagent")) return { data: [{ ...processTask(), description: long, state: "running", question: undefined, progress: { text: long, time: 2 } }], summary: { total: 1, active: 1 }, cursor: {} }
+    if (call.route.endsWith("/subagent")) return { data: [{ ...processTask(), description: long, state: "running", question: undefined, progress: { text: long, time: 2 } }], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} }
     if (call.route.endsWith("/diagnostics")) return { data: { model: selection(), context: { total: 12_000, limit: 200_000 }, tokens: { uncachedInput: 4000, output: 600, reasoning: 200, cacheRead: 8000, cacheWrite: 0 }, cache: { eligible: 8000, mechanism: "provider-reported", readReported: true, writeReported: true } } }
     return undefined
   }
@@ -736,7 +757,7 @@ test("Desktop shows the full Companion breakdown and wraps long Activity rows", 
       await wait(page, `document.querySelector(${panel}).textContent.includes(${JSON.stringify(long)})`)
       expect(await page.evaluate(`(() => { const panel = document.querySelector(${panel}), rows = [...panel.querySelectorAll('.rl-activity-row')]; return rows.length >= 2 && [panel, ...rows].every(el => el.scrollWidth <= el.clientWidth) && rows.every(row => row.querySelector('svg') && getComputedStyle(row).borderTopWidth === '0px') && [...panel.querySelectorAll('.rl-activity-row :is(strong, small)')].every(text => getComputedStyle(text).whiteSpace === 'normal' && text.scrollWidth <= text.clientWidth); })()`, decodeBoolean)).toBe(true)
     }
-  } finally { await page.close() }
+  } finally { await page.evaluate(`localStorage.removeItem('ycoding.desktop.presentation')`); await page.close() }
 }, 30_000)
 
 test("pending tray removes and steers real user messages and refreshes after a stale input", async () => {
@@ -1041,7 +1062,6 @@ async function captureReference(page: Page, id: string, expected: string, writes
   await page.evaluate(`Promise.allSettled(document.getAnimations().filter(animation => animation.effect?.getTiming().iterations !== Infinity).map(animation => animation.finished))`)
   const correctedOwners: Readonly<Record<string, string>> = {
     "37f03514": `(() => { const agents = document.querySelector('.desktop-agent-list'), skills = document.querySelector('.desktop-skill-list'), inspector = document.querySelector('[aria-label="Catalog item details"]'); return !!inspector && agents.getBoundingClientRect().right <= skills.getBoundingClientRect().left && skills.getBoundingClientRect().right <= inspector.getBoundingClientRect().left && inspector.getBoundingClientRect().width > 300; })()`,
-    "072ae46f": `(() => { const list = document.querySelector('[aria-label="Artifact list"]'), detail = document.querySelector('[aria-label="Artifact details"]'); return !!list && !!detail && list.getBoundingClientRect().right <= detail.getBoundingClientRect().left && list.getBoundingClientRect().height > 100; })()`,
     "6fc8e392": `!!document.querySelector('[aria-label="Backend connection"] dl') && !!document.querySelector('[aria-label="Backend connection"] code')`,
     "abd33e8b": `!!document.querySelector('[aria-label="Browser pairing"] h3') && !!document.querySelector('[aria-label="Remote Session relay"] button')`,
     "c3668f0e": `!!document.querySelector('section[aria-label="Dots computer access"] h3') && !!document.querySelector('section[aria-label="Dots computer access"] button')`,
@@ -1269,12 +1289,6 @@ const referenceCases: readonly ReferenceCase[] = [
     show: async page => { await command(page, action) },
     expected: `document.querySelector('dialog[open]')?.textContent.includes(${JSON.stringify(text)})${action === "/agents" ? ` && document.querySelector('dialog[open]')?.textContent.includes('Synthetic reviewer') && !document.querySelector('dialog[open]')?.textContent.includes('could not be read')` : ""}`,
   })),
-  {
-    id: "072ae46f74714289a7e13cb9bec036ac", label: "artifact identity, definition and metrics",
-    show: async page => { await command(page, "/artifacts"); await clickText(page, 'dialog[open] button', "Details, metrics and history"); await clickText(page, 'dialog[open] button', "Preview promotion"); await wait(page, `document.querySelector('dialog[open]')?.textContent.includes('Confirm preview')`); await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find(button => button.textContent.trim() === 'Confirm preview').scrollIntoView({ block: 'end' })`) },
-    expected: `document.querySelector('dialog[open]')?.textContent.includes('Inspect the synthetic change.') && document.querySelector('dialog[open]')?.textContent.includes('Confirm preview')`,
-    writes: ["POST /api/artifact/project/skill/synthetic-review/promotion"],
-  },
   {
     id: "b605fc0a1b6f4c55a645935747f4e948", label: "connected and failed MCP servers with resources",
     show: async page => { await command(page, "/mcp") },
@@ -1581,7 +1595,7 @@ const floorReviewScenes = new Set([
   "247859938ae742cea7c31d352e62ea80", "2ff9628be7764a1080d725abc44e8591", "fb201f4e896b4fe4be502d02228c6766",
   "309bc47fe0d642a2a9775391b92c1451", "936d17691f6241e3819c91d4870c9aa6", "2c66dd75095b4881a87b9a76eb7374b6",
   "9715087f99c9431a938a353cb05ca9a9", "70ca078090f64321b1f264ab4cdc88e2", "4bff4148cf26491587127a52f9570dcf",
-  "6fc8e392a42b4433a08a7a1564e4b7d3", "37f0351447f34e448556eb9d7b6276c9", "072ae46f74714289a7e13cb9bec036ac",
+  "6fc8e392a42b4433a08a7a1564e4b7d3", "37f0351447f34e448556eb9d7b6276c9",
   "35bf71933d5945eeb63ac9605785664d", "bf4de94bc265448a87ae20d91c0c5109", "fea2212a85a649968cdb4852537cec6d",
   "6ac6a9dd73b6451fa41dfa46d4d18b8b", "825f05dcc7724e0fb83ffb3667c0d627", "359f63a0638846f6b5f764c0a9e44c38",
 ])
@@ -2566,6 +2580,25 @@ test("Stitch implemented surface adedc0ab360c471d9996962413cf247d Project coordi
     await clickText(page, '[aria-label="Selected member"] button', "Open member Session")
     await wait(page, `location.hash === '#/sessions/ses_other'`)
     expect(owned!.calls.filter(call => call.method !== "GET" && !call.route.endsWith("/web-latency"))).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop reads the Swarm Board through the selected Project's generated endpoint", async () => {
+  prepareImplementedSurface()
+  sceneRead = call => call.route === `/api/coordination/${sceneGroup.id}/board` ? { data: {
+    groupID: sceneGroup.id,
+    nodes: [{ sessionID: sceneGroup.master.sessionID, role: "master", title: "Runtime Master", state: "running" }],
+    tasks: [{ taskID: "msg_swarm_next", sessionID: sceneGroup.master.sessionID, ownerSessionID: sceneGroup.master.sessionID, dependsOnTaskIDs: [], title: "Verify native Board", state: "queued" }],
+    handoffs: [], reviews: [],
+  } } : undefined
+  const page = await openReference()
+  try {
+    await page.navigate(`${origin}/#/projects`)
+    await clickText(page, 'main button', "Coordination")
+    await wait(page, `!!document.querySelector('[aria-label="Swarm Board"] summary')`)
+    await page.evaluate(`document.querySelector('[aria-label="Swarm Board"] summary').click()`)
+    await wait(page, `document.querySelector('.swarm-board')?.textContent.includes('Verify native Board')`)
+    expect(owned?.calls.filter((call) => call.route.endsWith("/board")).map((call) => [call.method, call.route])).toEqual([["GET", `/api/coordination/${sceneGroup.id}/board`]])
   } finally { await page.close() }
 }, 30_000)
 
@@ -3780,6 +3813,67 @@ test("active question controls require complete answers and send their ordered s
   } finally { await page.close() }
 }, 30_000)
 
+test("a Desktop MCP App view reads only its completed tool and leaves the draft alone", async () => {
+  pending = false
+  presentationParts = true
+  const route = "/api/session/ses_test/mcp/app"
+  sceneRead = (call) => {
+    if (call.route !== route || call.query.get("callID") !== "part_read") return undefined
+    return { data: { resourceUri: "ui://fixture/summary", html: "<p>Bound static preview</p>", tool: "fixture_report", input: {}, output: { content: [{ type: "text", text: "Canonical result" }] } } }
+  }
+  const page = await open()
+  try {
+    await message(page, "Keep this unsent draft")
+    const disclosure = `document.querySelector('.transcript-tools__button')`
+    await wait(page, disclosure)
+    await page.evaluate(`${disclosure}.click()`)
+    const action = `[...document.querySelectorAll('.rl-step-card button')].find(node => node.textContent === 'Show MCP App')`
+    await wait(page, action)
+    await page.evaluate(`${action}.click()`)
+    const companion = `document.querySelector('[aria-label="MCP App in companion"]')`
+    const openCompanion = `[...document.querySelectorAll('.rl-step-card button')].find(node => node.textContent === 'Show App in companion')`
+    await wait(page, openCompanion)
+    await wait(page, `document.querySelector('.rl-step-card iframe[sandbox="allow-scripts"]:not([hidden])')`)
+    await page.evaluate(`${openCompanion}.click()`)
+    await wait(page, companion)
+    await wait(page, `(${companion})?.querySelector('iframe[sandbox="allow-scripts"]:not([hidden])')`)
+    const reads = owned!.calls.filter((call) => call.route === route)
+    expect(reads.map((call) => [call.method, call.query.get("messageID"), call.query.get("callID")])).toEqual([["GET", "msg_response", "part_read"]])
+    expect(await page.evaluate(`document.querySelector('.rl-capsule textarea').value`, decodeString)).toBe("Keep this unsent draft")
+    expect(owned!.calls.filter((call) => call.method !== "GET" && !call.route.endsWith("/web-latency"))).toEqual([])
+  } finally { await page.evaluate(`localStorage.removeItem('ycoding.desktop.presentation')`); await page.close() }
+}, 30_000)
+
+test("an inline question settling leaves focus and unsent text in the composer", async () => {
+  pending = false
+  questionPending = true
+  const replyStarted = Promise.withResolvers<void>()
+  const releaseReply = Promise.withResolvers<void>()
+  const route = "/api/session/ses_test/question/que_active/reject"
+  sceneRead = (call) => {
+    if (call.method !== "POST" || call.route !== route) return undefined
+    replyStarted.resolve()
+    return releaseReply.promise.then(() => {
+      questionPending = false
+      return new Response(null, { status: 204 })
+    })
+  }
+  const page = await open()
+  try {
+    const card = `document.querySelector('#question-que_active')?.closest('article')`
+    await wait(page, card)
+    await page.evaluate(`(() => { const button = [...(${card}).querySelectorAll('button')].find(button => button.textContent === 'Reject question'); button.focus(); button.click(); })()`)
+    await replyStarted.promise
+    await page.evaluate(`document.querySelector('.rl-capsule textarea').focus()`)
+    await message(page, "Keep this unsent draft")
+    releaseReply.resolve()
+    await wait(page, `!(${card})`)
+    expect(await page.evaluate(`document.activeElement === document.querySelector('.rl-capsule textarea')`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.rl-capsule textarea').value`, decodeString)).toBe("Keep this unsent draft")
+    expect(owned?.calls.filter((call) => call.method !== "GET" && !call.route.endsWith("/web-latency")).map((call) => call.route)).toEqual([route])
+  } finally { releaseReply.resolve(); await page.close() }
+}, 30_000)
+
 test("rendered parity opens composition commands without submitting their text as a prompt", async () => {
   pending = false
   const page = await open()
@@ -4202,6 +4296,7 @@ test("saved Session display choices expand reasoning, separate tool calls and re
     expect(await page.evaluate(`(() => { const button = document.querySelector('.transcript-reasoning summary'); const panel = document.getElementById(button.getAttribute('aria-controls')); return document.activeElement === button && !document.querySelector('.transcript-reasoning').open && (!panel || panel.inert && panel.getAttribute('aria-hidden') === 'true'); })()`, decodeBoolean)).toBe(true)
     await page.navigate(`${origin}/#/settings`)
     await wait(page, `document.querySelector('[aria-label="Session display"] [role="radiogroup"][aria-label="Tool calls"]')`)
+    await choose("Session companion at launch", "Closed")
     await choose("Reasoning", "Expanded")
     await choose("Tool calls", "Show each call separately")
     expect(await page.evaluate(`JSON.parse(localStorage.getItem('ycoding.desktop.presentation'))`)).toEqual({ thinking: "show", grouping: "none", companion: "hide" })
@@ -4644,6 +4739,20 @@ test("rendered parity discards a file lookup after its mention closes and never 
     await wait(page, `document.querySelector('.composer-suggestions')?.textContent.includes('src/fast.ts')`)
     expect(await page.evaluate(`document.querySelector('.composer-suggestions').textContent.includes('src/slow.ts')`)).toBe(false)
   } finally { slow.resolve(); fast.resolve(); fileGate = undefined; await page.close() }
+}, 30_000)
+
+test("leaving the composer closes file suggestions without changing the draft or submitting", async () => {
+  pending = false
+  const page = await open()
+  try {
+    await page.evaluate(`document.querySelector('.rl-capsule textarea').focus()`)
+    await message(page, "@fast")
+    await wait(page, `document.querySelector('.composer-suggestions')`)
+    await page.evaluate(`document.querySelector('#conversation-title').focus()`)
+    expect(await page.evaluate(`!!document.querySelector('.composer-suggestions')`, decodeBoolean)).toBe(false)
+    expect(await page.evaluate(`document.querySelector('.rl-capsule textarea').value`, decodeString)).toBe("@fast")
+    expect(owned?.calls.filter((call) => call.method !== "GET" && !call.route.endsWith("/web-latency"))).toEqual([])
+  } finally { await page.close() }
 }, 30_000)
 
 const desktopSnapshot = (messages: readonly unknown[]) => ({ sourceEpoch: "synthetic", session: session("ses_test"), watermark: { type: "log.synced", aggregateID: "ses_test", seq: 1000 }, messages })

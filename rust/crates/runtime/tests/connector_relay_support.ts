@@ -119,10 +119,10 @@ const deadline = setTimeout(() => {
 function expect(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message)
 }
-async function command() {
+async function command<T = { deviceID: string; sourceEpoch: string }>() {
   const next = await input.next()
   if (next.done) throw new Error("Rust connector owner closed stdin")
-  return next.value as { deviceID: string; sourceEpoch: string }
+  return next.value as T
 }
 async function run(args: string[]) {
   const child = spawn([wranglerBin, ...args], { cwd: root, stdout: "pipe", stderr: "pipe" })
@@ -247,13 +247,6 @@ async function relayBoundaryMatrix() {
         },
       })),
       {
-        name: "digest",
-        change(frame) {
-          if (frame.body.case === "hello") frame.body.value.contractDigest[0]! ^= 1
-          return frame
-        },
-      },
-      {
         name: "role",
         change(frame) {
           if (frame.body.case === "hello") frame.body.value.role = PeerRole.LOCAL_CLIENT
@@ -279,6 +272,8 @@ async function relayBoundaryMatrix() {
       try {
         const closed = await peer.closed
         expect(closed.code === 1008, `${role} ${item.name}: ${JSON.stringify(closed)}`)
+        if (item.name.startsWith("revision-"))
+          expect(closed.reason === `Contract version mismatch: local v5, peer v${item.name.slice(-1)}`, JSON.stringify(closed))
         expect(
           !peer.raw.some((frame) => frame.body.case === "ready" || frame.body.case === "result"),
           `${role} ${item.name} delivered application state`,
@@ -286,6 +281,16 @@ async function relayBoundaryMatrix() {
       } finally {
         peer.stop()
       }
+    }
+    const skew = new TestPeer(url, headers, role, undefined, (frame) => {
+      if (frame.body.case !== "hello") throw new Error("Expected Hello")
+      frame.body.value.contractDigest[0]! ^= 1
+      return frame
+    })
+    try {
+      await skew.ready
+    } finally {
+      skew.stop()
     }
     const classes = new Set<string>()
     for (const fixture of fixtures.filter((entry) => !["hello", "ready"].includes(entry.name))) {
@@ -539,7 +544,7 @@ try {
   const owner = await command()
   const connectedDeadline = Date.now() + 30_000
   while (true) {
-    const response = await fetch(`${origin}/api/devices`, { headers: { cookie: `yc_session=${cookie}` } })
+    const response = await fetch(`${origin}/api/devices?relay=5`, { headers: { cookie: `yc_session=${cookie}` } })
     expect(response.ok, "Worker device list failed")
     const listing = (await response.json()) as { devices: { id: string; online: boolean }[] }
     const device = listing.devices.find((device) => device.id === owner.deviceID)
@@ -716,6 +721,17 @@ try {
     (frame) => frame.body.case === "control" && frame.body.value.kind.case === "resyncRequired",
   ).length
   console.log(JSON.stringify({ phase: "oversize-ready" }))
+  const { groupID } = await command<{ groupID: string }>()
+  const invalidations = await events(peers[0]!, 2, owner.sourceEpoch, affected)
+  expect(invalidations.every((event) => event.kind.case === "coordinationUpdated" &&
+    decodeLossless(event.kind.value.data!.groupID!) === groupID &&
+    event.kind.value.data!.revision === 0n &&
+    decodeLossless(event.kind.value.data!.sessionID!) === "ses_real_connector"),
+    "Same-revision Project invalidations did not reach the Master subscription")
+  const [unrelated] = await events(peers[1]!, 1, owner.sourceEpoch, healthy)
+  expect(unrelated!.kind.case === "sessionTextDelta" && unrelated!.kind.value.data!.ordinal === 6n,
+    "An unrelated Session subscription received a Project invalidation")
+  console.log(JSON.stringify({ phase: "board-invalidations-delivered" }))
   await command()
   await events(peers[0]!, 2, owner.sourceEpoch, affected)
   const resync = await peers[0]!.next("resync")

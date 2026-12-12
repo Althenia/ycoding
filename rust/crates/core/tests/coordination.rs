@@ -196,6 +196,34 @@ async fn defaults_replacement_cas_and_restart_are_observable_without_rewriting_r
     );
 }
 
+#[tokio::test]
+async fn subagent_launches_are_blocked_only_while_their_project_is_inactive() {
+    let (_store, service, _feed) = fixture();
+    let group = service
+        .create(input("ses_master", &["ses_member"]))
+        .await
+        .unwrap();
+    let block = |id: &str| {
+        coordination::runtime::subagent_launch_block(&service, &session::Id::new(id).unwrap())
+    };
+    for id in ["ses_master", "ses_member"] {
+        assert_eq!(
+            block(id).as_deref(),
+            Some(coordination::runtime::INACTIVE_MESSAGE)
+        );
+    }
+    assert_eq!(block("ses_outside"), None);
+    service.activate(&group.id).unwrap();
+    for id in ["ses_master", "ses_member", "ses_outside"] {
+        assert_eq!(block(id), None);
+    }
+    service.pause(&group.id).unwrap();
+    assert_eq!(
+        block("ses_member").as_deref(),
+        Some(coordination::runtime::INACTIVE_MESSAGE)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pausing_by_session_requires_the_master_and_persists_without_a_run() {
     let (store, service, feed) = fixture();
@@ -381,14 +409,35 @@ async fn archived_retention_is_not_new_admission_and_foreign_directory_projects_
         .wait()
         .unwrap();
     assert_eq!(service.get(&group.id).unwrap().member_session_ids.len(), 1);
-    assert_eq!(
-        service
-            .update(&group.id, update(0))
-            .await
-            .unwrap_err()
-            .reason(),
-        Some("Coordination.IneligibleSessionError")
+    service.activate(&group.id).unwrap();
+    let other = session::Id::new("ses_other").unwrap();
+    let added = service
+        .add_member(&group.id, other.clone(), None, true)
+        .await
+        .unwrap();
+    assert!(added.active);
+    assert_eq!(added.master_session_id, group.master_session_id);
+    assert!(added.member_session_ids.contains(&other));
+    assert!(
+        added
+            .member_session_ids
+            .contains(&group.member_session_ids[0])
     );
+    let mut replacement = update(1);
+    replacement.member_session_ids = Some(group.member_session_ids.clone());
+    service.update(&group.id, replacement).await.unwrap();
+    let mut replacement = update(2);
+    replacement.member_session_ids = Some(added.member_session_ids);
+    assert!(service.update(&group.id, replacement).await.unwrap().active);
+    for id in ["ses_master", "ses_other"] {
+        let session = store
+            .snapshot()
+            .unwrap()
+            .get::<tables::SessionTable>(&key(id))
+            .unwrap()
+            .unwrap();
+        assert!(session.parent_id.is_none() && session.time_archived.is_none());
+    }
     service.delete(&group.id).await.unwrap();
     assert!(
         store
@@ -436,27 +485,27 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
         (
             Role::Master,
             false,
-            "b53045fc990c9ccea479c7fe978a965ed6fea8fdc2075eec2a191b8773ab88e0",
+            "870bf77566eec82fb757ba844ce19e2def1c880f27f60f24a08db64b3db4145f",
         ),
         (
             Role::Master,
             true,
-            "b53045fc990c9ccea479c7fe978a965ed6fea8fdc2075eec2a191b8773ab88e0",
+            "870bf77566eec82fb757ba844ce19e2def1c880f27f60f24a08db64b3db4145f",
         ),
         (
             Role::Supervisor,
             false,
-            "d1fce3602cc74069b7fb96fff7b708e9300b2fce8a5ec782b1957b7232e079a0",
+            "9aa0883c57afc67fbe11591b1fdaadc7855b02e6b14027ae0182b3be2fc53dfc",
         ),
         (
             Role::Supervisor,
             true,
-            "d1fce3602cc74069b7fb96fff7b708e9300b2fce8a5ec782b1957b7232e079a0",
+            "9aa0883c57afc67fbe11591b1fdaadc7855b02e6b14027ae0182b3be2fc53dfc",
         ),
         (
             Role::Executor,
             false,
-            "37a97c8fb06d37f374a265e6254dbab7ea7eb5c0e09a7bca64f8fcc749ea7ecf",
+            "5500abe460a073cf8c83f5a38c109e241356805af9cba6ccce214cc8235fe230",
         ),
         (
             Role::Executor,
@@ -478,7 +527,7 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
             let expected = if coordinating {
                 "c041987d38cfa740ce9e90c29299b41eaa18739ac350226615b89c0276e3d410"
             } else {
-                "8536cfa6ff24dd29a406614f717a8fad861e3e301b7da70ca52c5d0695bd39ee"
+                "7bdaa3c877d9a28c9fd95676a86da92554eae3a59a9496807af18883369cd173"
             };
             assert_eq!(
                 digest(&(source.changed)(&previous, &value).unwrap()),
@@ -549,17 +598,19 @@ fn coordination_guidance_preserves_owner_routing_native_gates_and_complete_deliv
         let value = coordination::instructions::initial(role, false);
         for clause in [
             "When the coordinator is instructed to do project work, delegate it.",
-            "As Master, decompose the user's work into independent scopes without waiting to be asked and delegate each scope (including single-member work) to the appropriate supervisor/owner, using `assign` to establish or transfer supervisor ownership.",
-            "The supervising owner resolves the target Project folder or designated worktree before enrollment.",
-            "Pass exactly one placement: `directory` with an absolute or home-relative path for an explicit folder, including a non-Git folder or repository subdirectory; `projectID` for a repository Project's canonical checkout; or `name` with an explicit `repository` for a new managed worktree.",
+            "As Master, decompose the assigned work into independent scopes without waiting to be asked and delegate each scope (including single-member work) to the appropriate supervisor/owner, using `assign` to establish or transfer supervisor ownership.",
+            "The supervising owner resolves the target repository's folder, its canonical checkout or a designated managed worktree, before enrollment. Create each repository member with `directory` placement at that folder, never at the Project's folder unless it is the same repository.",
+            "verify that its Location is the target repository's folder: its canonical checkout or one of its managed worktrees. Never place a member at the Project's folder unless that folder is the same repository.",
+            "Reserve `~/.local/share/ycoding/tasks/` for scratch files, logs, and evidence; never use it or any subdirectory of it as a Project member Location, in any case.",
+            "Pass exactly one placement: `directory` with an absolute or home-relative path for an explicit folder, such as the target repository's canonical checkout, an existing managed worktree or a non-Git Project folder; `projectID` for a repository Project's canonical checkout; or `name` with an explicit `repository` for a new managed worktree.",
             "The Master performs the required native `project create` with the resolved placement and `ownerSessionID`, without a `prompt`.",
             "Settle routine member requests through `project answer` within recorded authority in every autonomy mode, Manual included.",
-            "Safety and platform human gates, requests marked `requireExplicitDecision: true`, and hard or custom-rule guardrail approvals require an explicit human decision through their native controls.",
+            "Decline an unsafe request when the native control permits it.",
             "Deny rules and permission ceilings still hold",
             "preserve Session and Project histories intact without deleting history as cleanup",
             "unfinished member work or pending family requests stay open with their recorded owner until settled",
             "Start ready work immediately as soon as its inputs are final, without slots, handoffs, ceremony, or resource-limitation waits.",
-            "Never attribute a one-lane pause or your own scheduling to the human, and never hold members on ceremony, handoffs, slots, or resource-limitation waits.",
+            "Preserve the provenance of a one-lane pause or scheduling decision; never hold members on ceremony, handoffs, slots, or resource-limitation waits.",
         ] {
             once(&value, clause);
         }
@@ -574,7 +625,7 @@ fn coordination_guidance_preserves_owner_routing_native_gates_and_complete_deliv
         let value = coordination::instructions::initial(role, false);
         for clause in [
             "evidence directly as command + exit code + pass/fail counts + commit or diff stat.",
-            "Never create REPORT.md, HANDOFF.md, RECEIPT.md, RECEIPT.json, owner-handoff.md or SHA-256 manifest artifacts unless the user explicitly requests a file artifact.",
+            "Never create REPORT.md, HANDOFF.md, RECEIPT.md, RECEIPT.json, owner-handoff.md or SHA-256 manifest artifacts unless explicitly requested.",
             "Never follow up solely to request a report file or restate receipts.",
             "Reject unrequested synthetic viewport/theme combinatoric matrices.",
             "consolidated selected checks → single commit → linear rebase onto the latest target head → ff-only merge → safe non-force worktree removal, without ceremony, handoffs, or slots.",
@@ -618,15 +669,15 @@ fn project_owners_and_executors_recover_within_their_roles_before_escalating_unr
     for role in [Role::Master, Role::Supervisor, Role::Executor] {
         let value = coordination::instructions::initial(role, false);
         for rule in [
-            "Obey the user's explicit directives and never argue with the user; state a verified technical risk plainly once if needed, then execute the chosen direction.",
-            "Work fast, reliably, and proactively toward the user's goal: decide reversible local choices from evidence and exhaust compliant local diagnosis and recovery on errors, conflicts, and failing checks before escalating.",
+            "Follow explicit directives without arguing; state a verified technical risk plainly once if needed, then execute the chosen direction.",
+            "Work fast, reliably, and proactively toward the goal: decide reversible local choices from evidence and exhaust compliant local diagnosis and recovery on errors, conflicts, and failing checks before escalating.",
             "Use live evidence and permitted tools to settle routine choices within your authority.",
             "Keep independent authorized work moving while an affected lane waits.",
             "Report a blocker only after reasonable recovery, naming the blocked action and target, verified evidence, and the decision or input needed.",
             "Honor explicit pauses and cancellations.",
             "Preserve model, provider, profile, tool, toolchain and filesystem limits, protect secrets, and stay within authorized side effects.",
             "Honor permission rules, denies, ceilings, guardrails and hard reviews.",
-            "Use native controls for required approvals and human decisions; never bypass a refusal or treat silence as consent.",
+            "Use native controls for required approvals; never bypass a refusal or treat silence as consent.",
             "Never replay an uncertain action.",
         ] {
             once(&value, rule);
@@ -996,6 +1047,58 @@ fn coordinators_delegate_all_project_work_without_direct_master_defaults() {
                 .as_str()
                 .unwrap()
                 .contains(rule)
+        );
+    }
+}
+
+#[test]
+fn project_roles_inherit_the_base_swarm_rule_without_separate_coordination_text() {
+    use std::{collections::BTreeMap, path::Path};
+    use ycoding_core::resources::{agent, config::Roots};
+    let roots = Roots::runtime(
+        Path::new("/home/fixture"),
+        Path::new("/tmp"),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let catalog =
+        agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound).unwrap();
+    let system = |id: &str| {
+        catalog
+            .iter()
+            .find(|agent| agent.id == id.into())
+            .and_then(|agent| agent.system.as_ref())
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    };
+    let rule = "Default to full native Swarm execution for every Session, whether Project Master, Project member or standalone, and treat single-lane execution as the exception for indivisible or tightly coupled work.";
+    let sessions = [
+        ("normal", "god", None),
+        ("master", "god", Some(Role::Master)),
+        ("member", "zeus", Some(Role::Executor)),
+    ];
+    for (name, id, role) in sessions {
+        let mut text = system(id);
+        if let Some(role) = role {
+            let injected = coordination::instructions::initial(role, false);
+            let injected = injected.as_str().unwrap();
+            for separate in [
+                "swarm",
+                "Launch every ready",
+                "never launch filler",
+                "native subagents and run them concurrently",
+                "coordination.subagent.request.blocked",
+            ] {
+                assert!(!injected.contains(separate), "{name}: {separate}");
+            }
+            text.push_str("\n\n");
+            text.push_str(injected);
+        }
+        assert_eq!(text.matches(rule).count(), 1, "{name}");
+        assert!(
+            text.find("Work agentically:").unwrap() < text.find(rule).unwrap(),
+            "{name}"
         );
     }
 }

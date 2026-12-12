@@ -248,10 +248,15 @@ export function SharedSessionGroupHeading(props: { readonly id: string; readonly
 
 export function SharedSessionGroups<T>(props: { readonly label: string; readonly groups: readonly SharedSessionGroup<T>[]; readonly row: (item: T) => JSX.Element; readonly idPrefix?: string }): JSX.Element {
   const prefix = () => props.idPrefix ?? "session-group"
-  return <div class="session-groups" role="group" aria-label={props.label}><For each={props.groups.filter((group) => group.items.length > 0)}>{(group) => <section class="session-group" aria-labelledby={`${prefix()}-${group.id}`}>
-    <SharedSessionGroupHeading id={`${prefix()}-${group.id}`} label={group.label} count={group.items.length} icon={group.icon} hue={group.hue} />
-    <ul class="session-group__rows"><For each={group.items}>{(entry) => <li>{props.row(entry)}</li>}</For></ul>
-  </section>}</For></div>
+  const groups = createMemo(() => new Map(props.groups.filter((group) => group.items.length > 0).map((group) => [group.id, group] as const)))
+  return <div class="session-groups" role="group" aria-label={props.label}><For each={[...groups().keys()]}>{(key) => {
+    const group = () => groups().get(key)
+    const id = () => `${prefix()}-${encodeURIComponent(key)}`
+    return <section class="session-group" aria-labelledby={id()}>
+      <SharedSessionGroupHeading id={id()} label={group()?.label ?? ""} count={group()?.items.length ?? 0} icon={group()?.icon} hue={group()?.hue} />
+      <ul class="session-group__rows"><For each={group()?.items}>{(entry) => <li>{props.row(entry)}</li>}</For></ul>
+    </section>
+  }}</For></div>
 }
 
 export function SharedCompanionSurface(props: { readonly active: CompanionTab; readonly onSelect: (tab: CompanionTab) => void; readonly headerActions?: JSX.Element; readonly policyActions?: JSX.Element; readonly onCloseTab?: (id: CompanionTab) => void; readonly onAddTab?: () => void; readonly beforeTabs?: JSX.Element; readonly activitySubtitle?: JSX.Element; readonly onRefresh?: () => void; readonly activityContent: JSX.Element; readonly runningContent?: JSX.Element; readonly changesContent: JSX.Element; readonly contextContent?: JSX.Element; readonly contextActions?: JSX.Element }): JSX.Element {
@@ -299,7 +304,7 @@ export function SharedCopyButton(props: { readonly text: string; readonly class?
   return <button type="button" class={props.class ? `transcript-message__copy ${props.class}` : "transcript-message__copy"} aria-label={state() === "copied" ? "Copied" : state() === "failed" ? "Copy failed" : "Copy message"} aria-live="polite" data-state={state()} onClick={() => void copy()}><Icon name={state() === "copied" ? "check" : state() === "failed" ? "alert" : "copy"} size={14} /></button>
 }
 
-export function SharedMessageTurn(props: { readonly kind: string; readonly bubble?: boolean; readonly articleLabel?: string; readonly deliveryState?: string; readonly markdownText?: string; readonly origin?: "chatgpt"; readonly steer?: boolean; readonly copyText?: string; readonly bubbleAttachments?: JSX.Element; readonly attachments?: JSX.Element; readonly receipt?: JSX.Element; readonly receiptLabel?: string; readonly receiptTitle?: string; readonly sendError?: JSX.Element; readonly actions?: JSX.Element; readonly head?: JSX.Element; readonly agent?: JSX.Element; readonly body?: JSX.Element; readonly error?: JSX.Element; readonly fileChanges?: JSX.Element; readonly shellHeader?: JSX.Element; readonly shellOutput?: JSX.Element; readonly unavailable?: JSX.Element; readonly onRetry?: () => void; readonly peerLabel?: string; readonly peerText?: string; readonly content?: JSX.Element; readonly compaction?: JSX.Element }): JSX.Element {
+export function SharedMessageTurn(props: { readonly kind: string; readonly bubble?: boolean; readonly articleLabel?: string; readonly deliveryState?: string; readonly markdownText?: string; readonly origin?: "chatgpt"; readonly steer?: boolean; readonly copyText?: string; readonly bubbleAttachments?: JSX.Element; readonly attachments?: JSX.Element; readonly receipt?: JSX.Element; readonly receiptLabel?: string; readonly receiptTitle?: string; readonly sendError?: JSX.Element; readonly actions?: JSX.Element; readonly head?: JSX.Element; readonly agent?: JSX.Element; readonly body?: JSX.Element; readonly error?: JSX.Element; readonly fileChanges?: JSX.Element; readonly shellHeader?: JSX.Element; readonly shellOutput?: JSX.Element; readonly unavailable?: JSX.Element; readonly onRetry?: () => void; readonly peerLabel?: string; readonly peerText?: string; readonly content?: JSX.Element; readonly compaction?: JSX.Element; readonly recall?: JSX.Element; readonly lifecycle?: JSX.Element }): JSX.Element {
   const promptBubble = () => props.kind === "user" || props.bubble === true
   return <article class={`transcript-message transcript-message--${props.kind}${props.bubble && props.kind !== "user" ? " transcript-message--user" : ""}`} aria-label={props.articleLabel} data-delivery-state={props.deliveryState}>
     <Show when={promptBubble()}>
@@ -312,6 +317,8 @@ export function SharedMessageTurn(props: { readonly kind: string; readonly bubbl
     <Show when={props.peerLabel}>{(label) => <section aria-label={label()}><h3 class="transcript-message__agent">{label()}</h3><div class="transcript-message__system"><Markdown text={props.peerText ?? ""} /></div></section>}</Show>
     <Show when={(props.kind === "system" || props.kind === "synthetic") && !props.peerLabel && !props.bubble}>{props.content}</Show>
     <Show when={props.kind === "compaction"}>{props.compaction}</Show>
+    <Show when={props.kind === "recall"}>{props.recall}</Show>
+    <Show when={props.kind === "lifecycle"}>{props.lifecycle}</Show>
   </article>
 }
 

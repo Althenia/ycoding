@@ -31,6 +31,8 @@ import {
   visibleTranscriptMessages,
   appendShellOutputPage,
   applySessionEvent,
+  applyRecallEvent,
+  applyLifecycleEvent,
   contextWindowDisplay,
   generationSpeedDisplay,
   boundedText,
@@ -207,6 +209,36 @@ const event = (type: string, data: Record<string, unknown>) => ({ id: `evt_${typ
 function apply(view: SessionView, type: string, data: Record<string, unknown>, now = 1) {
   return applySessionEvent(view, event(type, data), now)
 }
+
+test("transport retry replaces only the interrupted assistant draft and restarts ordinals", () => {
+  const ref = { sessionID: "ses_a", assistantMessageID: "msg_a" }
+  let view = apply(createSessionView("ses_a"), "session.step.started", ref, 1)
+  view = apply(view, "session.text.delta", { ...ref, ordinal: 0, delta: "discarded" }, 2)
+  view = apply(view, "session.reasoning.delta", { ...ref, ordinal: 0, delta: "discarded thought" }, 3)
+  view = apply(view, "session.tool.input.started", { ...ref, callID: "draft", name: "shell" }, 4)
+  view = apply(view, "session.tool.input.started", { ...ref, callID: "done", name: "shell" }, 5)
+  view = apply(view, "session.tool.called", { ...ref, callID: "done", input: {} }, 6)
+  view = apply(view, "session.tool.success", { ...ref, callID: "done", content: [{ type: "text", text: "result" }] }, 7)
+  view = apply(view, "session.step.started", { ...ref, assistantMessageID: "msg_other" }, 8)
+  view = apply(view, "session.text.delta", { ...ref, assistantMessageID: "msg_other", ordinal: 0, delta: "other" }, 9)
+  const empty = apply(createSessionView("ses_a"), "session.retry.scheduled", { ...ref, attempt: 2, at: 20, error: { type: "provider.rate-limit", message: "limited" } }, 10)
+  expect(empty.messages[0]).toMatchObject({ parts: [], retry: { attempt: 2 } })
+  view = apply(view, "session.retry.scheduled", { ...ref, attempt: 2, at: 20, error: { type: "provider.transport", message: "disconnected" } }, 10)
+  expect(view.messages.find((message) => message.id === "msg_a")).toMatchObject({ parts: [{ kind: "tool", callID: "done", status: "completed", content: [{ kind: "text", text: "result" }] }] })
+  expect(view.messages.find((message) => message.id === "msg_other")).toMatchObject({ parts: [{ kind: "text", text: "other" }] })
+  view = apply(view, "session.text.delta", { ...ref, ordinal: 0, delta: "replacement" }, 11)
+  view = apply(view, "session.reasoning.delta", { ...ref, ordinal: 0, delta: "new thought" }, 12)
+  expect(view.messages.find((message) => message.id === "msg_a")).toMatchObject({ parts: [
+    { kind: "tool", callID: "done" }, { kind: "text", ordinal: 0, text: "replacement" }, { kind: "reasoning", ordinal: 0, text: "new thought" },
+  ] })
+  const snapshot = readSnapshotParts([
+    { type: "tool", id: "done", name: "shell", state: { status: "completed", input: {}, content: [{ type: "text", text: "result" }] }, time: { created: 5, ran: 6, completed: 7 } },
+    { type: "text", text: "replacement" }, { type: "reasoning", text: "new thought" },
+  ])
+  const assistant = view.messages.find((message) => message.id === "msg_a")
+  if (assistant?.kind !== "assistant") throw new Error("Missing assistant")
+  expect(snapshot).toEqual(JSON.parse(JSON.stringify(assistant.parts)))
+})
 
 test("standalone scope survives created events and snapshots", () => {
   expect(apply(createSessionView("ses_a"), "session.created", { sessionID: "ses_a", scope: "standalone" })).toMatchObject({ scope: "standalone" })
@@ -743,6 +775,7 @@ describe("assistant streaming", () => {
     view = apply(view, "session.tool.input.started", { assistantMessageID: "msg_1", callID: "call_1", name: "execute" })
     view = apply(view, "session.tool.input.delta", { assistantMessageID: "msg_1", callID: "call_1", delta: '{"code"' })
     view = apply(view, "session.tool.input.ended", { assistantMessageID: "msg_1", callID: "call_1", text: '{"code":"1"}' })
+    view = apply(view, "session.tool.called", { assistantMessageID: "msg_1", callID: "call_1" })
     view = apply(view, "session.tool.success", {
       assistantMessageID: "msg_1",
       callID: "call_1",
@@ -1807,4 +1840,67 @@ test("a guardrail review without a creation time keeps its identity, reason and 
   const retried = apply(timed, "guardrail.asked", { ...legacy, created: 1_000 }, 7)
   expect(retried.requests).toMatchObject([{ id: "grq_old", created: 1_000 }])
   expect(retried.messages).toEqual(timed.messages)
+})
+
+describe("recall events", () => {
+  const item = (stage: string) => ({ kind: "memory", id: "build/linker", stage, method: "bm25", reason: "matched", source: { id: "memory:repository/build/linker", revision: "sha256:aa" } })
+  const recorded = (id: string, created: number, stage = "injected", key = id) => ({
+    type: "session.recall.recorded",
+    id,
+    created,
+    data: { sessionID: "ses_a", key, trigger: "prompt", methods: ["bm25"], outcome: stage === "injected" ? "injected" : "abstained", items: [item(stage)], elapsedMs: 3, injectedTokens: 40 },
+  })
+  const base = (): SessionView => ({
+    ...createSessionView("ses_a"),
+    messages: [
+      { kind: "user", id: "u1", text: "Q", state: "consumed", created: 10 },
+      { kind: "assistant", id: "a1", created: 30, parts: [{ kind: "text", ordinal: 0, text: "A" }] },
+    ],
+  })
+
+  test("places a recall chronologically, replaces a repeated key, and routes through applySessionEvent", () => {
+    const placed = applyRecallEvent(base(), recorded("recall_1", 20))
+    expect(placed.messages.map((message) => message.id)).toEqual(["u1", "recall_1", "a1"])
+    const replaced = applyRecallEvent(placed, recorded("recall_2", 21, "injected", "recall_1"))
+    expect(replaced.messages.map((message) => message.id)).toEqual(["u1", "recall_2", "a1"])
+    expect(applySessionEvent(replaced, recorded("recall_3", 99), 1).messages.at(-1)?.id).toBe("recall_3")
+  })
+
+  test("a cue event attaches to the record that references it, malformed events change nothing, and abstentions stay out of the transcript", () => {
+    const cue = { type: "session.cue.detected", id: "evt_c", created: 15, data: { sessionID: "ses_a", cueID: "c1", kind: "command", subject: "cargo check" } }
+    const withCue = applyRecallEvent(applyRecallEvent(base(), cue), { ...recorded("recall_1", 20), data: { ...recorded("recall_1", 20).data, cueID: "c1" } })
+    expect(withCue.messages.find((message) => message.kind === "recall")).toMatchObject({ entry: { cue: { kind: "command", subject: "cargo check" } } })
+    expect(applyRecallEvent(base(), { type: "session.recall.recorded", id: "x", data: {} })).toEqual(base())
+    const abstained = applyRecallEvent(base(), recorded("recall_x", 20, "candidate"))
+    expect(visibleTranscriptMessages(abstained.messages).map((message) => message.id)).toEqual(["u1", "a1"])
+  })
+})
+
+describe("lifecycle events", () => {
+  const recorded = (id: string, created: number, decision = "recover", basis = "silent") => ({
+    type: "session.lifecycle.recorded",
+    id,
+    created,
+    data: { sessionID: "ses_a", step: 2, decision, basis, recovery: decision === "recover", recalled: false },
+  })
+  const base = (): SessionView => ({
+    ...createSessionView("ses_a"),
+    messages: [
+      { kind: "user", id: "u1", text: "Q", state: "consumed", created: 10 },
+      { kind: "assistant", id: "a1", created: 30, parts: [{ kind: "text", ordinal: 0, text: "A" }] },
+    ],
+  })
+
+  test("a live event lands at its chronological place and history load keeps the order", () => {
+    const live = applySessionEvent(base(), recorded("lc_1", 20), 1)
+    expect(live.messages.map((message) => message.id)).toEqual(["u1", "lc_1", "a1"])
+    const loaded = [recorded("lc_3", 99, "complete", "truncated"), recorded("lc_2", 25)].reduce(applyLifecycleEvent, base())
+    expect(visibleTranscriptMessages(loaded.messages).map((message) => message.id)).toEqual(["u1", "lc_2", "a1", "lc_3"])
+  })
+
+  test("malformed and invisible entries produce no row", () => {
+    expect(applyLifecycleEvent(base(), { type: "session.lifecycle.recorded", id: "x", data: {} })).toEqual(base())
+    const quiet = applyLifecycleEvent(applyLifecycleEvent(base(), recorded("lc_c", 20, "continue", "tool_results")), recorded("lc_a", 21, "complete", "answered"))
+    expect(visibleTranscriptMessages(quiet.messages).map((message) => message.id)).toEqual(["u1", "a1"])
+  })
 })

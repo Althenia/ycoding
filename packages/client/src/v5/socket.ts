@@ -14,6 +14,7 @@ import {
   PeerRole,
   ScopeKind,
   Streaming,
+  MutationClass,
   FailureCategory,
   LedgerClass,
   CONTRACT_DIGEST,
@@ -27,7 +28,7 @@ import type { Scope, OperationDescriptor } from "@ycoding-ai/protocol/v5"
 import type { Endpoint } from "../service.js"
 import type { RequestOptions } from "../promise/generated/client.js"
 import { decodeDomain, encodeDomain } from "./codec.js"
-import { V5ClientError } from "./error.js"
+import { V5ClientError, unsentReason } from "./error.js"
 import { assetResult } from "./asset.js"
 import { DeliveryStream } from "./stream.js"
 import { globalScope } from "./surface.js"
@@ -74,6 +75,8 @@ type Owner = {
     { stream: DeliveryStream<unknown>; operation: OperationDescriptor; scope: Scope; closing: boolean }
   >
   opening: number
+  queue: Array<{ operation: string; resolve: () => void; reject: (error: unknown) => void; signal?: AbortSignal; abort: () => void; after?: number }>
+  capacityRevision: number
   epoch?: string
   sourceEpoch?: string
 }
@@ -81,6 +84,8 @@ type Owner = {
 export class LocalTransport {
   #owner: Owner
   #pumping = false
+  #changes = new EventTarget()
+  #changeVersion = 0
   readonly #options: V5Options
 
   constructor(options: V5Options) {
@@ -107,15 +112,37 @@ export class LocalTransport {
   ready() {
     return this.#owner.ready
   }
+  get changeVersion() {
+    return this.#changeVersion
+  }
+  waitForChange(signal?: AbortSignal) {
+    if (signal?.aborted) return Promise.reject(signal.reason)
+    return new Promise<void>((resolve, reject) => {
+      const done = () => { cleanup(); resolve() }
+      const abort = () => { cleanup(); reject(signal?.reason) }
+      const cleanup = () => {
+        this.#changes.removeEventListener("change", done)
+        signal?.removeEventListener("abort", abort)
+      }
+      this.#changes.addEventListener("change", done, { once: true })
+      signal?.addEventListener("abort", abort, { once: true })
+    })
+  }
+  private changed() {
+    this.#changeVersion++
+    this.#changes.dispatchEvent(new Event("change"))
+  }
   globalScope = globalScope
 
   close() {
     this.shutdown(this.#owner, new V5ClientError("unavailable", undefined, "Connection closed"))
+    this.changed()
   }
 
   reconnect() {
     this.shutdown(this.#owner, new V5ClientError("unknown", undefined, "Connection replaced"))
     this.#owner = this.open()
+    this.changed()
     return this.#owner.ready
   }
 
@@ -185,6 +212,8 @@ export class LocalTransport {
       normalSentAt: [],
       streams: new Map(),
       opening: 0,
+      queue: [],
+      capacityRevision: 0,
     }
     void owner.ready.catch(() => {})
     queueMicrotask(() => {
@@ -322,79 +351,127 @@ export class LocalTransport {
     stream?: DeliveryStream<unknown>,
   ): Promise<unknown> {
     const operation = operations.find((operation) => operation.operationId === binding.operationID)!
-    if (
-      !owner.active ||
-      owner !== this.#owner ||
-      owner.opening + owner.pending.size >=
-        (owner.connection?.budgets.pendingRequests ??
-          this.#options.budgets?.pendingRequests ??
-          defaultBudgets.pendingRequests)
-    )
-      throw new V5ClientError("unsent", binding.method)
-    owner.opening++
+    if (!owner.active || owner !== this.#owner)
+      throw new V5ClientError("unsent", binding.method, unsentReason.closed, true, owner.sourceEpoch)
+    await this.acquire(owner, binding.method, options?.signal)
     const aborted = Promise.withResolvers<never>()
     const abortOpening = () =>
-      aborted.reject(new V5ClientError("unsent", binding.method, "Request cancelled before transmission"))
+      aborted.reject(new V5ClientError("unsent", binding.method, unsentReason.cancelled))
     options?.signal?.addEventListener("abort", abortOpening, { once: true })
     if (options?.signal?.aborted) abortOpening()
     try {
       await Promise.race([owner.ready, aborted.promise])
     } catch (error) {
+      this.release(owner)
       if (error instanceof V5ClientError && error.status !== "protocol")
-        throw new V5ClientError("unsent", binding.method, error.reason)
+        throw new V5ClientError("unsent", binding.method, error.reason, error.status !== "unsent", owner.sourceEpoch)
       throw error
     } finally {
-      owner.opening--
       options?.signal?.removeEventListener("abort", abortOpening)
     }
-    if (owner !== this.#owner || !owner.active || options?.signal?.aborted)
-      throw new V5ClientError("unsent", binding.method)
-    const connection = owner.connection!
-    const request = (() => {
-      const reservation = connection.budgets.clientFrameBytes + connection.budgets.inlineBytes
-      if (!connection.reservation.reserve(reservation))
-        throw new V5ClientError("unsent", binding.method, "Request allocation limit")
-      try {
-        return this.prepare(operation, data, input, options, connection.budgets.inlineBytes)
-      } catch {
-        throw new V5ClientError("unsent", binding.method, "Input cannot be represented by v5")
-      } finally {
-        connection.reservation.release(reservation)
-      }
-    })()
-    const pending = Promise.withResolvers<unknown>()
-    const sent = connection.request(
-      operation.operationId,
-      request.scope,
-      request.payload,
-      request.payload.length + encodeStrict(ScopeSchema, request.scope).length + 256,
-      performance.now(),
-    )
-    if (!sent.requestID) {
-      this.process(owner, sent.decisions)
-      throw new V5ClientError("unsent", binding.method, "Request was not admitted to transport")
-    }
-    owner.pending.set(sent.requestID, {
-      binding,
-      operation,
-      scope: request.target ?? request.scope,
-      resolve: pending.resolve,
-      reject: pending.reject,
-      stream,
-    })
-    this.process(owner, sent.decisions)
-    const abort = () => {
-      this.process(owner, connection.cancel(sent.requestID!, performance.now()))
-      this.pump(owner)
-    }
-    options?.signal?.addEventListener("abort", abort, { once: true })
-    if (options?.signal?.aborted) abort()
-    this.pump(owner)
+    let holding = true
     try {
-      return await pending.promise
-    } finally {
-      options?.signal?.removeEventListener("abort", abort)
+      if (options?.signal?.aborted) throw new V5ClientError("unsent", binding.method, unsentReason.cancelled)
+      if (owner !== this.#owner || !owner.active)
+        throw new V5ClientError("unsent", binding.method, unsentReason.closed, true, owner.sourceEpoch)
+      const connection = owner.connection!
+      const request = (() => {
+        const reservation = connection.budgets.clientFrameBytes + connection.budgets.inlineBytes
+        if (!connection.reservation.reserve(reservation))
+          throw new V5ClientError("unsent", binding.method, unsentReason.allocation)
+        try {
+          return this.prepare(operation, data, input, options, connection.budgets.inlineBytes)
+        } catch {
+          throw new V5ClientError("unsent", binding.method, unsentReason.unrepresentable)
+        } finally {
+          connection.reservation.release(reservation)
+        }
+      })()
+      const pending = Promise.withResolvers<unknown>()
+      let sent = connection.request(
+        operation.operationId,
+        request.scope,
+        request.payload,
+        request.payload.length + encodeStrict(ScopeSchema, request.scope).length + 256,
+        performance.now(),
+      )
+      while (!sent.requestID) {
+        this.process(owner, sent.decisions)
+        if (!owner.active || owner !== this.#owner) throw new V5ClientError("unsent", binding.method, unsentReason.closed, true, owner.sourceEpoch)
+        if (!owner.pending.size) throw new V5ClientError("unsent", binding.method, unsentReason.unrepresentable)
+        const revision = owner.capacityRevision
+        const waiting = this.acquire(owner, binding.method, options?.signal, revision, true)
+        this.release(owner)
+        holding = false
+        await waiting
+        holding = true
+        sent = connection.request(operation.operationId, request.scope, request.payload,
+          request.payload.length + encodeStrict(ScopeSchema, request.scope).length + 256, performance.now())
+      }
+      owner.pending.set(sent.requestID, {
+        binding,
+        operation,
+        scope: request.target ?? request.scope,
+        resolve: pending.resolve,
+        reject: pending.reject,
+        stream,
+      })
+      this.release(owner)
+      holding = false
+      this.process(owner, sent.decisions)
+      const abort = () => {
+        this.process(owner, connection.cancel(sent.requestID!, performance.now()))
+        this.pump(owner)
+      }
+      options?.signal?.addEventListener("abort", abort, { once: true })
+      if (options?.signal?.aborted) abort()
+      this.pump(owner)
+      try {
+        return await pending.promise
+      } finally {
+        options?.signal?.removeEventListener("abort", abort)
+      }
+    } catch (error) {
+      if (holding) this.release(owner)
+      throw error
     }
+  }
+
+  private acquire(owner: Owner, operation: string, signal?: AbortSignal, after?: number, first = false): Promise<void> {
+    if (signal?.aborted) return Promise.reject(new V5ClientError("unsent", operation, unsentReason.cancelled))
+    if (!owner.active || owner !== this.#owner) return Promise.reject(new V5ClientError("unsent", operation, unsentReason.closed, true, owner.sourceEpoch))
+    return new Promise((resolve, reject) => {
+      const entry = { operation, resolve, reject, signal, after, abort: () => {
+        const index = owner.queue.indexOf(entry)
+        if (index < 0) return
+        owner.queue.splice(index, 1)
+        signal?.removeEventListener("abort", entry.abort)
+        reject(new V5ClientError("unsent", operation, unsentReason.cancelled))
+        this.wake(owner)
+      } }
+      if (first) owner.queue.unshift(entry)
+      else owner.queue.push(entry)
+      signal?.addEventListener("abort", entry.abort, { once: true })
+      this.wake(owner)
+    })
+  }
+
+  private wake(owner: Owner) {
+    const limit = owner.connection?.budgets.pendingRequests ?? this.#options.budgets?.pendingRequests ?? defaultBudgets.pendingRequests
+    while (owner.active && owner.queue.length && owner.opening + owner.pending.size < limit &&
+      (!owner.connection || owner.opening < owner.connection.requestSlots)) {
+      const entry = owner.queue[0]!
+      if (entry.after === owner.capacityRevision) return
+      owner.queue.shift()
+      entry.signal?.removeEventListener("abort", entry.abort)
+      owner.opening++
+      entry.resolve()
+    }
+  }
+
+  private release(owner: Owner) {
+    owner.opening--
+    this.wake(owner)
   }
 
   private prepare(
@@ -487,12 +564,13 @@ export class LocalTransport {
         owner.epoch = decision.epoch
         owner.sourceEpoch = decision.sourceEpoch
         owner.resolve()
+        this.changed()
         continue
       }
       if (decision.type === "closed") {
         this.shutdown(
           owner,
-          new V5ClientError("protocol", undefined, FailureCategory[decision.category]),
+          new V5ClientError("protocol", undefined, decision.reason ?? FailureCategory[decision.category]),
           decision.code,
         )
         continue
@@ -505,9 +583,12 @@ export class LocalTransport {
         const pending = owner.pending.get(decision.requestID)
         if (!pending) continue
         owner.pending.delete(decision.requestID)
+        owner.capacityRevision++
         try {
           if (decision.status !== "success" && decision.status !== "rejected") {
-            pending.reject(new V5ClientError(decision.status, pending.binding.method))
+            pending.reject(
+              new V5ClientError(decision.status, pending.binding.method, undefined, decision.status === "unsent" || decision.status === "unknown" && pending.operation.mutation === MutationClass.READ, owner.sourceEpoch),
+            )
             continue
           }
           if (!decision.payload) {
@@ -629,6 +710,7 @@ export class LocalTransport {
         })
       }
     }
+    this.wake(owner)
   }
 
   private pump(owner: Owner) {
@@ -671,6 +753,11 @@ export class LocalTransport {
   private shutdown(owner: Owner, error: V5ClientError, code = 1012) {
     if (!owner.active) return
     owner.active = false
+    this.changed()
+    for (const entry of owner.queue.splice(0)) {
+      entry.signal?.removeEventListener("abort", entry.abort)
+      entry.reject(error.status === "protocol" ? new V5ClientError("protocol", entry.operation, error.reason) : new V5ClientError("unsent", entry.operation, unsentReason.closed, true, owner.sourceEpoch))
+    }
     owner.reject(error)
     owner.detach?.()
     if (owner.timer) clearInterval(owner.timer)

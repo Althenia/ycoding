@@ -127,6 +127,7 @@ fn backend(resources: &Arc<dyn Resources>) -> Result<&HandlerResources, HandlerE
 }
 
 impl SupervisedHandler {
+    #[cfg(test)]
     pub fn new(connection: Connection) -> Self {
         Self { connection }
     }
@@ -306,9 +307,10 @@ fn record_summary(summary: &Summary, record: &DiagnosticRecord) {
 }
 
 async fn serve_channel(factory: SessionFactory, opened: Opened) -> Result<(), ServeFailed> {
-    let handler = Arc::new(SupervisedHandler::new(
-        opened.sessions.connect(opener(factory)),
-    ));
+    let handler = Arc::new(SupervisedHandler {
+        connection: opened.sessions.connect(opener(factory)),
+    });
+    let read_info = environment_info_of(&handler);
     let summary = opened.summary.clone();
     let observer: DiagnosticObserver = Arc::new(move |record| {
         record_summary(&summary, &record);
@@ -316,7 +318,17 @@ async fn serve_channel(factory: SessionFactory, opened: Opened) -> Result<(), Se
     });
     let outcome = run_channel_rpc(RunInput {
         channel: opened.channel,
-        environment_info: environment_info_of(&handler),
+        environment_info: Arc::new(move || {
+            let info = read_info();
+            Box::pin(async move {
+                let mut info = info.await?;
+                info.capabilities.network_proxy_launch = None;
+                info.capabilities.network_proxy_review_domains = None;
+                info.capabilities.credential_masking = None;
+                info.capabilities.credential_masking_custom_providers = None;
+                Ok(info)
+            })
+        }),
         handler: handler.clone(),
         signal: None,
         on_diagnostic: Some(observer),

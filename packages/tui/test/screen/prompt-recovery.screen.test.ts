@@ -246,10 +246,10 @@ const route: FetchHandler = async (url, request) => {
   return undefined
 }
 
-async function waitFor(predicate: () => boolean, label: string) {
+async function waitFor(predicate: () => boolean | Promise<boolean>, label: string) {
   const deadline = Date.now() + 5000
   while (Date.now() < deadline) {
-    if (predicate()) return
+    if (await predicate()) return
     await new Promise<void>((resolve) => setImmediate(resolve))
   }
   throw new Error(`timed out waiting for ${label}; prompts=${JSON.stringify(promptRequests)}`)
@@ -895,7 +895,7 @@ test("successful delayed clipboard admission reconciles recalled history to its 
     expect(composer(screen.renderer.root)?.plainText).toBe("")
     release()
     await waitFor(() => promptRequests.length === 2, "canonical receipt and wake")
-    expect(await Bun.file(attachment.temporary.path).exists()).toBe(false)
+    await waitFor(async () => !(await Bun.file(attachment.temporary.path).exists()), "temporary attachment release")
     screen.input.pressKey("ARROW_UP")
     await waitFor(() => composer(screen.renderer.root)?.plainText.includes("[Image 1]") === true, "history recall")
     screen.input.pressEnter()
@@ -917,3 +917,127 @@ test("successful delayed clipboard admission reconciles recalled history to its 
     await rm(state, { recursive: true, force: true })
   }
 }, 30_000)
+
+test("a rejected clipboard upload shows its cause and retries the original attachment without overwriting the next draft", async () => {
+  resetFixture()
+  failFirstPrompt = false
+  managedReceipt = true
+  const state = await mkdtemp(path.join(tmpdir(), "ycoding-upload-recovery-"))
+  const png = await Bun.file(new URL("../../../../assets/brand/ycoding-icon-512.png", import.meta.url)).bytes()
+  const attachment = await materializeClipboardImage(state, async (file) => { await Bun.write(file, png) })
+  const pieces: number[] = []
+  let rejected = false
+  const screen = await renderScreen({
+    width: 100, height: 60, state, args: { sessionID }, settle: "Message YCoding…",
+    clipboard: { read: async () => attachment },
+    route: async (url, request) => {
+      if (!url.pathname.endsWith("/attachment/upload")) return route(url, request)
+      if (!rejected) {
+        rejected = true
+        return json({ code: "message_too_large", message: "Attachment exceeds the upload size limit" }, { status: 400 })
+      }
+      const chunk: unknown = await request.json()
+      if (!chunk || typeof chunk !== "object" || !("uploadID" in chunk) || typeof chunk.uploadID !== "string" ||
+        !("offset" in chunk) || !("last" in chunk) || !("data" in chunk) || !chunk.data || typeof chunk.data !== "object")
+        throw new Error("Invalid attachment upload request")
+      const bytes: unknown[] = Object.values(chunk.data)
+      if (!bytes.every((byte) => typeof byte === "number")) throw new Error("Invalid attachment upload bytes")
+      expect(chunk.offset).toBe(pieces.length)
+      pieces.push(...bytes)
+      return json(chunk.last ? { uri: `ycoding-upload://${chunk.uploadID}` } : { received: pieces.length })
+    },
+  })
+  try {
+    await focusComposer(screen)
+    screen.input.pressKey("v", { ctrl: true })
+    await waitFor(() => screen.frame().includes("[Image 1]"), "clipboard attachment")
+    await screen.input.typeText("Inspect the original image")
+    screen.input.pressEnter()
+    await waitFor(() => screen.frame().includes("Retry send"), "upload recovery receipt")
+    expect(screen.frame()).toContain("Attachment upload failed")
+    expect(screen.frame()).toContain("Attachment exceeds the upload size limit")
+    expect(screen.frame()).toContain("Inspect the original image")
+    expect(promptRequests).toHaveLength(0)
+    expect(await Bun.file(attachment.temporary.path).exists()).toBe(true)
+
+    await screen.input.typeText("new draft stays editable")
+    await screen.renderOnce()
+    const row = screen.lines().findIndex((line) => line.includes("Retry send"))
+    await screen.mouse.click(screen.lines()[row].indexOf("Retry send"), row)
+    await waitFor(() => promptRequests.length === 2, "attachment admission and wake")
+    expect(Uint8Array.from(pieces)).toEqual(png)
+    expect(promptRequests[0].text).toContain("Inspect the original image")
+    expect(promptRequests[0].files?.[0].uri).toStartWith("ycoding-upload://")
+    expect(promptRequests[1].id).toBe(promptRequests[0].id)
+    expect(composer(screen.renderer.root)?.plainText).toBe("new draft stays editable")
+  } finally {
+    await screen.dispose()
+    await attachment.temporary.cleanup()
+    await rm(state, { recursive: true, force: true })
+  }
+}, 30_000)
+
+for (const state of ["thinking", "tool running", "question"] as const) {
+  test(`Escape handles ${state} without losing the next prompt after telemetry fails`, async () => {
+    resetFixture()
+    failFirstPrompt = false
+    const effects: string[] = []
+    const formID = "frm_pick_target"
+    let running = true
+    let asked = state === "question"
+    const form = { id: formID, sessionID, title: "Pick target", fields: [{ key: "target", type: "string", title: "Pick target", options: [{ value: "local", label: "Local target" }] }] }
+    const flush = Promise.withResolvers<void>()
+    const screen = await renderScreen({ width: 110, height: 40, args: { sessionID }, sessionReady: true,
+      settle: state === "question" ? "Local target" : state === "thinking" ? "Thinking" : state,
+      route: (url, request) => {
+        if (url.pathname === "/api/server/telemetry/consent") return json({ consent: { enabled: true, noticeVersion: 1, decidedAt: 1 }, noticeVersion: 1 })
+        if (url.pathname === "/api/server/web-latency") {
+          flush.resolve()
+          return json({ _tag: "InvalidRequestError", field: "unavailable", message: "Telemetry store unavailable" }, { status: 400 })
+        }
+        if (url.pathname === "/api/session/active") return json({ data: running ? { [sessionID]: {} } : {} })
+        if (url.pathname.endsWith(`/${sessionID}/form`)) return json({ data: asked ? [form] : [] })
+        if (url.pathname.endsWith(`/${formID}/cancel`)) {
+          effects.push("cancel")
+          if (effects.length === 1) return json({ _tag: "InvalidRequestError", message: "Cancellation rejected", field: "formID" }, { status: 400 })
+          asked = false
+          return new Response(null, { status: 204 })
+        }
+        if (url.pathname.endsWith("/interrupt")) { running = false; effects.push("interrupt"); return json({ data: {} }) }
+        if (url.pathname.endsWith("/snapshot")) return sessionSnapshot(sessionID, [{ id: "msg_work", type: "assistant", agent: "build", model: session.model, time: { created: 1 }, content: [state === "tool running"
+          ? { type: "tool", id: "call_read", name: "read", state: { status: "running", input: { path: "sample.txt" }, content: [], structured: {} }, time: { created: 1, ran: 2 } }
+          : { type: "reasoning", text: "Checking the sample", time: { created: 1 } }] }], { session })
+        return route(url, request)
+      },
+    })
+    try {
+      await screen.waitForEventStream()
+      screen.events.emit({ id: "evt_delay", created: Date.now(), type: "session.text.delta", data: { sessionID, assistantMessageID: "msg_work", ordinal: 1, delta: "input" } })
+      await flush.promise
+      if (state === "question") {
+        screen.input.pressEscape()
+        await waitFor(() => screen.frame().includes("Cancellation rejected"), "form cancellation error")
+        expect(screen.frame()).toContain("Local target")
+        expect(effects).toEqual(["cancel"])
+        screen.input.pressEscape()
+        await waitFor(() => effects.length === 2, "explicit cancellation after rejection")
+        expect(effects).toEqual(["cancel", "cancel"])
+        screen.events.emit({ id: "evt_cancel", created: 4, location: { directory }, type: "form.cancelled", data: { sessionID, id: formID } })
+      } else {
+        screen.input.pressEscape()
+        await waitFor(() => screen.frame().includes("again to interrupt"), "interrupt confirmation hint")
+        expect(effects).toEqual([])
+        screen.input.pressEscape()
+        await waitFor(() => effects.length > 0, "session interrupt")
+        expect(effects).toEqual(["interrupt"])
+      }
+      screen.events.emit({ id: "evt_stop", created: 5, durable: { aggregateID: sessionID, seq: 1, version: 1 }, location: { directory }, type: "session.execution.interrupted", data: { sessionID, reason: "user" } })
+      await waitFor(() => screen.renderer.currentFocusedEditor instanceof TextareaRenderable, "composer focus")
+      await screen.input.typeText("Continue locally")
+      screen.input.pressEnter()
+      await waitFor(() => promptRequests.length === 2, "admission and wake")
+      expect(promptRequests.map(({ text, resume }) => [text, resume])).toEqual([["Continue locally", false], ["Continue locally", true]])
+      expect(screen.frame()).not.toContain("Telemetry store unavailable")
+    } finally { await screen.dispose() }
+  }, 40_000)
+}

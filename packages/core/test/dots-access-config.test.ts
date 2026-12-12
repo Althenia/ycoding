@@ -52,3 +52,8 @@ test("only global configuration document provenance can opt in Dots", () => {
   expect(Config.capabilities([project]).dots).toBe(false)
   expect(Config.capabilities([global, project]).dots).toBe(true)
 })
+
+test("unknown Dots keys follow excess-property validation", () => {
+  const decode = Schema.decodeUnknownSync(Config.Info)
+  expect(() => decode({ dots: { unknown: true } }, { onExcessProperty: "error" })).toThrow()
+})

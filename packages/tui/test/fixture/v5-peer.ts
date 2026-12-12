@@ -1,4 +1,6 @@
 import { decodeDomain, encodeDomain, type V5Options } from "@ycoding-ai/client/v5"
+import * as ProviderRequest from "@ycoding-ai/schema/provider-request"
+import { Schema } from "effect"
 import { Buffer } from "node:buffer"
 import { Connection, type Decision } from "../../../protocol/src/v5/connection"
 import {
@@ -312,6 +314,8 @@ const locationPaths: Record<string, string> = {
   "usage.report": "usage/report",
   "provider.refresh": "provider/refresh",
   "integration.wellknown.add": "experimental/integration/wellknown",
+  "fs.list": "fs/list",
+  "fs.find": "fs/find",
 }
 
 function sessionInfo(value: unknown, id: string) {
@@ -336,6 +340,8 @@ function scenario(dispatch: Dispatch) {
   const path = (() => {
     if (name === "event.subscribe") return "/api/event"
     if (name === "session.log") return `/api/experimental/session/${params.sessionID}/log`
+    if (name === "permission.saved.remove") return `/api/permission/saved/${encodeURIComponent(params.id!)}`
+    if (name === "mcp.app.view") return `/api/session/${params.sessionID}/mcp/app`
     if (name.startsWith("session.")) {
       const action = name.slice("session.".length)
       if (["list", "create", "active", "outstanding", "completions"].includes(action))
@@ -380,16 +386,15 @@ function scenario(dispatch: Dispatch) {
       }
       return `${root}/${sessionPaths[action] ?? action.replaceAll(".", "/")}`
     }
-    if (name.startsWith("artifact.")) {
-      const action = name.slice("artifact.".length)
-      if (action === "list") return "/api/artifact"
-      return `/api/artifact/${params.scope}/${params.kind}/${params.id}${["get", "remove"].includes(action) ? "" : `/${action.replaceAll(".", "/")}`}`
-    }
     if (name.startsWith("coordination.")) {
       const action = name.slice("coordination.".length)
       if (action === "settings") return "/api/coordination/settings"
       if (["list", "create"].includes(action)) return "/api/coordination"
-      return `/api/coordination/${params.groupID}`
+      const root = `/api/coordination/${encodeURIComponent(params.groupID!)}`
+      if (action === "attach") return `${root}/members`
+      if (action === "detach") return `${root}/members/${encodeURIComponent(params.sessionID!)}`
+      if (action === "board") return `${root}/board`
+      return root
     }
     if (name.startsWith("projectCopy."))
       return `/experimental/project/${params.projectID}/copy${name.endsWith("refresh") ? "/refresh" : ""}`
@@ -419,11 +424,13 @@ function scenario(dispatch: Dispatch) {
   })()
   const method = ["session.capturedChanges.list", "session.team.economics", "session.family.activity"].includes(name)
     ? "GET"
-    : name === "session.daybreak.set"
+    : name === "coordination.update"
+      ? "PATCH"
+      : name === "session.daybreak.set" || name === "session.revert.clear"
       ? "POST"
       : ["event.subscribe", "session.log"].includes(name)
         ? "GET"
-        : name === "coordination.delete" ||
+        : name === "coordination.delete" || name === "coordination.detach" ||
             name.endsWith(".unarchive") ||
             name.endsWith(".unpin") ||
             name.endsWith(".remove") ||
@@ -493,7 +500,7 @@ export function scriptedTransport(run: Scenario, events: EventSource) {
       if (dispatch.operation.diagnosticName === "event.unsubscribe")
         return peer.result(dispatch, {
           typeName: dispatch.operation.resultType,
-          payload: encodeDomain(dispatch.operation.resultType, {}),
+          payload: encodeDomain(dispatch.operation.resultType, { data: {} }),
         })
       const { url, request } = scenario(dispatch)
       void Promise.resolve()
@@ -571,6 +578,9 @@ export function scriptedTransport(run: Scenario, events: EventSource) {
           }
           const body = (() => {
             if (name === "health.get") return { data: value }
+            if (name === "usage.report") {
+              return { data: Schema.decodeUnknownSync(Schema.toCodecJson(ProviderRequest.Report))((value as { data: unknown }).data) }
+            }
             if (name === "session.snapshot") {
               const projection = value as { session: Record<string, unknown> }
               return { data: { ...projection, session: sessionInfo(projection.session, String(projection.session.id)) } }
@@ -666,6 +676,10 @@ export function scriptedTransport(run: Scenario, events: EventSource) {
               "session.promptGenerate",
               "generate.text",
               "project.inventory",
+              "telemetry.list",
+              "session.capturedInputs",
+              "project.directories",
+              "projectCopy.create",
               "telemetry.consent.get",
               "telemetry.consent.set",
               "session.subagent.cancel",

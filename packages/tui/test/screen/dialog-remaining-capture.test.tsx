@@ -118,7 +118,7 @@ const states = [
   { name: "retry-action", settle: "429 rate limited", evidence: "Cancel the turn", view: () => <DialogRetryAction title="Provider connection" message="Could not connect to the provider. Check your network and credentials." label="Open provider settings" link="https://opencode.ai/go" request={{ provider: "Anthropic", error: "429 rate limited", retryAfter: "retry after 30s" }} /> },
   { name: "help", settle: "Keyboard shortcuts", evidence: "Cycle variant", view: () => <DialogHelp shortcuts={helpShortcuts} /> },
   { name: "stash", settle: "cache-accounting-wip", evidence: "⌃x k drop", view: () => <DialogStash onSelect={() => {}} /> },
-  { name: "run-skill", settle: "Scoped Go implementation", evidence: "Penpot UX/UI work", view: () => <DialogSkill onSelect={() => {}} /> },
+  { name: "run-skill", settle: "Scoped Go implementation", evidence: "Penpot UX/UI work", view: () => <DialogSkill location={location} onSelect={() => {}} /> },
   { name: "debug", settle: "Renderer stats", evidence: "Console", view: () => <DialogDebug /> },
 ] as const
 
@@ -419,7 +419,7 @@ const designChecks: Partial<Record<(typeof states)[number]["name"], { title: str
   "mcp-servers": { title: "MCP servers", row: 7, column: 6, text: "agentmemory" },
   "select-agent": { title: "Select agent", row: 7, column: 6, text: "build" },
   settings: { title: "Settings", row: 8, column: 3, text: "Appearance" },
-  "connect-service": { title: "Connect a service", row: 8, column: 3, text: "Popular" },
+  "connect-service": { title: "Connect a service", row: 8, column: 3, text: "✓  Claude" },
   "connect-github-copilot": { title: "Connect GitHub Copilot", row: 7, column: 6, text: "Login with GitHub Copilot" },
   "select-model": { title: "Select model", row: 8, column: 3, text: "Anthropic" },
   "select-variant": { title: "Select variant", row: 7, column: 6, text: "max" },
@@ -548,6 +548,46 @@ function SyncLocation() {
   return null
 }
 
+test.each([
+  { title: "Copy message", value: "Concrete timeline message", view: () => <DialogMessage sessionID={sessionID} messageID="msg_audit" /> },
+  { title: "Copy path", value: "~/Downloads/session export.md", view: () => <DialogExportResult path="~/Downloads/session export.md" /> },
+].flatMap((action) => [
+  { ...action, result: "writes the selected text to the clipboard", fails: false },
+  { ...action, result: "reports a clipboard failure", fails: true },
+]))("$title $result", async ({ title, value, view, fails }) => {
+  const writes: string[] = []
+  let ready: () => boolean
+  function Fixture() {
+    const dialog = useDialog()
+    const data = useData()
+    ready = () => !!data.session.message.get(sessionID, "msg_audit")
+    onMount(() => dialog.replace(view))
+    return <><SyncLocation /><Toast /></>
+  }
+
+  const app = await testRender(() => <DialogProviders clipboard={{ write: async (text) => {
+    writes.push(text)
+    if (fails) throw new Error("Could not copy to the system clipboard.")
+  } }}><Fixture /></DialogProviders>, {
+    width: 100, height: 35, kittyKeyboard: true, useMouse: true,
+  })
+  app.renderer.start()
+  try {
+    await app.waitForFrame((frame) => frame.includes(title) && ready())
+    const rows = app.captureCharFrame().split("\n")
+    const row = rows.findIndex((line) => line.includes(title))
+    await app.mockMouse.click(rows[row].indexOf(title), row)
+    await app.waitForFrame(() => writes.length > 0)
+    expect(writes).toEqual([value])
+    if (fails) {
+      await app.waitForFrame((frame) => frame.includes("Could not copy to the system clipboard."))
+      expect(app.captureCharFrame()).not.toContain("Copied to clipboard")
+    }
+  } finally {
+    app.renderer.destroy()
+  }
+}, 30_000)
+
 async function capture(dialogState: (typeof states)[number], viewport: (typeof viewports)[number]) {
   function DialogFixture() {
     const dialog = useDialog()
@@ -568,6 +608,10 @@ async function capture(dialogState: (typeof states)[number], viewport: (typeof v
     if (dialogState.name === "select-agent") {
       expect(frame).toContain("GSD")
       expect(frame).not.toContain("TLDR")
+    }
+    if (dialogState.name === "connect-service") {
+      const positions = ["OpenAI", "Claude", "OpenRouter", "Custom OpenAI-compatible Endpoint"].map((name) => frame.indexOf(name))
+      expect(positions.every((position, index) => position > (positions[index - 1] ?? -1))).toBe(true)
     }
     if ("evidence" in dialogState) expect(frame).toContain(dialogState.evidence)
     const design = designChecks[dialogState.name]
@@ -643,7 +687,7 @@ async function route(url: URL, request: Request) {
   if (url.pathname === "/api/model") return json({ location, data: models })
   if (url.pathname === "/api/model/default") return json({ location, data: undefined })
   if (url.pathname === "/api/provider") return json({ location, data: providers })
-  if (url.pathname === "/api/provider/integrations") return json({ location, data: ["openai", "anthropic", "antigravity", "openrouter"].map((id) => ({ providerID: id, integrationID: id })) })
+  if (url.pathname === "/api/provider/integrations") return json({ location, data: ["openai", "anthropic", "openrouter"].map((id) => ({ providerID: id, integrationID: id })) })
   if (url.pathname === "/api/agent") return json({ location, data: agents })
   if (url.pathname === "/api/integration") return json({ location, data: integrations })
   if (url.pathname === "/api/skill") return json({ location, data: skills })
@@ -713,7 +757,6 @@ const integrations = [
   { id: "google", name: "Google", methods: [{ type: "key" as const, label: "API key" }], connections: [] },
   { id: "302ai", name: "302.AI", methods: [{ type: "key" as const, label: "API key" }], connections: [] },
   { id: "amazon-bedrock", name: "Amazon Bedrock", methods: [{ type: "key" as const, label: "API key" }], connections: [] },
-  { id: "antigravity", name: "Antigravity", methods: [{ id: "google", type: "oauth" as const, label: "Google account" }], connections: [] },
   { id: "openrouter", name: "OpenRouter", methods: [{ type: "key" as const, label: "API key" }], connections: [] },
 ]
 const skills = [

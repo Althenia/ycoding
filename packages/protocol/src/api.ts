@@ -21,6 +21,7 @@ import { PluginGroup } from "./groups/plugin.js"
 import { HealthGroup } from "./groups/health.js"
 import { ServerGroup } from "./groups/server.js"
 import { UsageGroup } from "./groups/usage.js"
+import { AutonomyDefaultsGroup } from "./groups/autonomy-defaults.js"
 import { KeepAwakeGroup } from "./groups/keep-awake.js"
 import { RemoteGroup } from "./groups/remote.js"
 import { DebugGroup } from "./groups/debug.js"
@@ -31,13 +32,12 @@ import { ReferenceGroup } from "./groups/reference.js"
 import { Authorization } from "./middleware/authorization.js"
 import { LocationGroup } from "./groups/location.js"
 import { IntegrationGroup } from "./groups/integration.js"
-import { McpGroup } from "./groups/mcp.js"
+import { makeMcpGroup } from "./groups/mcp.js"
 import { ConfigGroup } from "./groups/config.js"
 import { CredentialGroup } from "./groups/credential.js"
 import { makeProjectGroup } from "./groups/project.js"
 import { ProjectCopyGroup } from "./groups/project-copy.js"
 import { VcsGroup } from "./groups/vcs.js"
-import { ProjectArtifactGroup } from "./groups/project-artifact.js"
 import { makeIncidentGroup } from "./groups/incident.js"
 import { makeBrowserGroup } from "./groups/browser.js"
 import { makeIsolatedBrowserGroup } from "./groups/isolated-browser.js"
@@ -52,7 +52,6 @@ type LocationGroups<LocationId extends HttpApiMiddleware.AnyId> =
   | HttpApiGroup.AddMiddleware<typeof GenerateGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof ProviderUsageGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof IntegrationGroup, LocationId>
-  | HttpApiGroup.AddMiddleware<typeof McpGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof CredentialGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof FileSystemGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof CommandGroup, LocationId>
@@ -62,7 +61,6 @@ type LocationGroups<LocationId extends HttpApiMiddleware.AnyId> =
   | HttpApiGroup.AddMiddleware<typeof ReferenceGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof ProjectCopyGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof VcsGroup, LocationId>
-  | HttpApiGroup.AddMiddleware<typeof ProjectArtifactGroup, LocationId>
 
 type SessionGroups<SessionLocationId extends HttpApiMiddleware.AnyId, SessionLocationService> =
   | ReturnType<typeof makeSessionGroup<SessionLocationId, SessionLocationService>>
@@ -98,6 +96,7 @@ type MixedMiddlewareGroups<
   PermissionLocationService,
 > =
   | ReturnType<typeof makePermissionGroup<LocationId, LocationService, PermissionLocationId, PermissionLocationService>>
+  | ReturnType<typeof makeMcpGroup<LocationId, LocationService, SessionLocationId, SessionLocationService>>
   | ReturnType<typeof makeQuestionGroup<LocationId, LocationService, SessionLocationId, SessionLocationService>>
   | ReturnType<typeof makeIncidentGroup<LocationId, LocationService>>
   | ReturnType<typeof makeProjectGroup<LocationId, LocationService>>
@@ -120,6 +119,7 @@ type ApiGroups<
   | typeof UsageGroup
   | typeof RemoteGroup
   | typeof KeepAwakeGroup
+  | typeof AutonomyDefaultsGroup
   | typeof DebugGroup
   | typeof LocationGroup
   | typeof ConfigGroup
@@ -217,7 +217,7 @@ const makeApiFromGroup = <
     .add(makeProviderGroup(locationMiddleware, catalogLocationMiddleware))
     .add(ProviderUsageGroup.middleware(locationMiddleware))
     .add(IntegrationGroup.middleware(locationMiddleware))
-    .add(McpGroup.middleware(locationMiddleware))
+    .add(makeMcpGroup(locationMiddleware, sessionLocationMiddleware))
     .add(CredentialGroup.middleware(locationMiddleware))
     .add(makeProjectGroup(locationMiddleware))
     .add(makeFormGroup(locationMiddleware, formLocationMiddleware))
@@ -232,7 +232,6 @@ const makeApiFromGroup = <
     .add(ReferenceGroup.middleware(locationMiddleware))
     .add(ProjectCopyGroup.middleware(locationMiddleware))
     .add(VcsGroup.middleware(locationMiddleware))
-    .add(ProjectArtifactGroup.middleware(locationMiddleware))
     .add(DebugGroup)
     .add(makeBrowserGroup(sessionLocationMiddleware))
     .add(makeIsolatedBrowserGroup(sessionLocationMiddleware))
@@ -240,6 +239,7 @@ const makeApiFromGroup = <
     .add(makeIncidentGroup(locationMiddleware))
     .add(RemoteGroup)
     .add(KeepAwakeGroup)
+    .add(AutonomyDefaultsGroup)
     .add(ConfigGroup)
     .add(makeReviewGroup(sessionLocationMiddleware))
     .add(CoordinationGroup)

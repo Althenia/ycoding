@@ -3,7 +3,7 @@ use crate::{
     auth::{Auth, Input, ProviderAuth},
     framing::{AwsEventStream, Framing, Sse},
     json,
-    llm::{Defaults, Event, Model, Request, Response, ResponseFormat},
+    llm::{Defaults, Event, Model, Request, Response, ResponseFormat, Usage},
     provider_error::{Failure, HttpContext, classify, rate_limit_details, retry_after_ms},
     websocket,
 };
@@ -21,9 +21,15 @@ use std::{
 };
 use ycoding_schema::{JsonValue, LosslessString, parse_json, provider, stringify_json};
 
+mod textual_tools;
+use textual_tools::TextualTools;
+
 pub trait StreamParser: Send {
     fn push(&mut self, event: &JsonValue) -> Result<Vec<Event>, Error>;
     fn finish(&mut self) -> Result<Vec<Event>, Error>;
+    fn reported_usage(&self) -> Option<Usage> {
+        None
+    }
 }
 pub trait Protocol: Send + Sync {
     fn response_formats(&self) -> &'static [&'static str] {
@@ -88,7 +94,6 @@ impl Endpoint {
 pub enum Transport {
     Native,
     Http(Framing),
-    Muse(Arc<crate::muse::Connection>),
     RunPodJobs,
     WebSocket(Arc<websocket::JsonTransport>),
     Process(Arc<dyn ProcessAttempt>),
@@ -210,6 +215,9 @@ impl Route {
         }
     }
     pub fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
+        if self.provider.is_retired() || request.model.provider.is_retired() {
+            return Err(Error::invalid(provider::RETIRED_DIAGNOSTIC));
+        }
         let mut request = request.resolved();
         crate::cache::apply(&mut request);
         let format = match &request.response_format {
@@ -712,14 +720,10 @@ impl Executor {
                     redaction: prepared,
                 })
             }
-            Transport::Http(_) | Transport::Muse(_) => {
+            Transport::Http(_) => {
                 let mut tracker = Tracker::new(&prepared, "http-json", self.observer.clone());
                 let protocol = prepared.request.model.route.protocol.clone();
-                let result = match &prepared.request.model.route.transport {
-                    Transport::Muse(connection) => connection.execute(self, &prepared).await,
-                    _ => protocol.dispatch(self, &mut prepared).await,
-                };
-                let response = match result {
+                let response = match protocol.dispatch(self, &mut prepared).await {
                     Ok(response) => response,
                     Err(error)
                         if prepared.protocol == "snowflake-cortex"
@@ -877,6 +881,10 @@ pub struct EventStream {
     redaction: Prepared,
 }
 impl EventStream {
+    pub fn reported_usage(&self) -> Option<Usage> {
+        self.parser.reported_usage()
+    }
+
     pub async fn next(&mut self) -> Result<Option<Event>, Error> {
         let mut result = self.next_inner().await;
         if let Err(error) = &mut result {
@@ -947,12 +955,8 @@ impl EventStream {
             }
             if let Some(frame) = self.frames.pop_front() {
                 let frame = match frame {
-                    Frame::Sse(frame) => {
-                        let Some(frame) = decode_frame(&frame, &self.redaction)? else {
-                            continue;
-                        };
-                        frame
-                    }
+                    Frame::Sse(frame) => parse_json(&frame)
+                        .map_err(|_| Error::output("Invalid provider stream event"))?,
                     Frame::Json(frame) => frame,
                 };
                 let terminal = self.redaction.request.model.route.protocol.terminal(&frame);
@@ -1008,18 +1012,12 @@ impl EventStream {
                         }
                         continue;
                     }
-                    tracker.settle(true, true, Some(*status));
-                    if matches!(
-                        self.redaction.request.model.route.transport,
-                        Transport::Muse(_)
-                    ) {
-                        if let Decoder::Sse(parser) = decoder {
-                            self.frames
-                                .extend(parser.finish_muse().into_iter().map(Frame::Sse));
-                        }
-                        self.transport = StreamTransport::Buffered;
-                        continue;
-                    }
+                    let result = match decoder {
+                        Decoder::Sse(parser) => parser.finish(),
+                        Decoder::Aws(parser) => parser.finish(),
+                    };
+                    tracker.settle(result.is_ok(), true, Some(*status));
+                    result?;
                 }
                 StreamTransport::Language(parts) => {
                     if let Some(part) = parts.recv().await {
@@ -1046,26 +1044,6 @@ impl EventStream {
                 return Err(Error::missing_terminal());
             }
         }
-    }
-}
-fn decode_frame(frame: &str, prepared: &Prepared) -> Result<Option<JsonValue>, Error> {
-    let quota = frame
-        .trim_start()
-        .strip_prefix('{')
-        .and_then(|v| v.trim_start().strip_prefix("\"type\""))
-        .and_then(|v| v.trim_start().strip_prefix(':'))
-        .and_then(|v| {
-            v.trim_start()
-                .strip_prefix("\"response.subscription_usage\"")
-        })
-        .is_some_and(|v| v.trim_start().starts_with([',', '}']));
-    match parse_json(frame) {
-        Ok(frame) => Ok(Some(frame)),
-        Err(_) if matches!(prepared.request.model.route.transport, Transport::Muse(_)) && quota => {
-            tracing::warn!("invalid Muse subscription usage event");
-            Ok(None)
-        }
-        Err(_) => Err(Error::output("Invalid provider stream event")),
     }
 }
 
@@ -1254,7 +1232,7 @@ fn response_secrets(headers: &HeaderMap) -> Vec<String> {
 }
 
 fn rate_limit_header(name: &str) -> bool {
-    name == "retry-after"
+    matches!(name, "retry-after" | "retry-after-ms")
         || name.starts_with("x-ratelimit-")
         || name.starts_with("anthropic-ratelimit-")
 }
@@ -1547,133 +1525,4 @@ pub enum InputUsageSemantics {
     Inclusive,
     Exclusive,
     AiSdk,
-}
-
-#[derive(Default)]
-struct TextualTools {
-    buffer: String,
-    call: Option<String>,
-    next_id: u32,
-}
-const CALLS_BEGIN: &str = "<｜ tool▁calls▁begin｜ >";
-const CALLS_END: &str = "<｜ tool▁calls▁end｜ >";
-const CALL_BEGIN: &str = "<｜ tool▁call▁begin｜ >";
-const CALL_END: &str = "<｜ tool▁call▁end｜ >";
-const SEPARATOR: &str = "<｜ tool▁sep｜ >";
-impl TextualTools {
-    fn event(&mut self, event: Event) -> Result<Vec<Event>, Error> {
-        if let Event::TextDelta(delta) = event {
-            let Some(text) = delta.text.as_str() else {
-                return Ok(vec![Event::TextDelta(delta)]);
-            };
-            self.buffer.push_str(text);
-            let mut events = Vec::new();
-            loop {
-                if let Some(call) = &mut self.call {
-                    if let Some(end) = self.buffer.find(CALLS_END) {
-                        call.push_str(&self.buffer[..end]);
-                        let raw = self.call.take().unwrap_or_default();
-                        events.extend(self.parse_calls(&raw)?);
-                        self.buffer = self.buffer[end + CALLS_END.len()..].into();
-                        continue;
-                    }
-                    call.push_str(&self.buffer);
-                    self.buffer.clear();
-                    break;
-                }
-                if let Some(start) = self.buffer.find(CALLS_BEGIN) {
-                    if start > 0 {
-                        events.push(Event::TextDelta(crate::llm::DeltaEvent {
-                            text: self.buffer[..start].into(),
-                            ..delta.clone()
-                        }));
-                    }
-                    self.buffer = self.buffer[start + CALLS_BEGIN.len()..].into();
-                    self.call = Some(String::new());
-                    continue;
-                }
-                let prefix = (1..CALLS_BEGIN.len())
-                    .rev()
-                    .find(|size| {
-                        self.buffer.len() >= *size
-                            && self.buffer.is_char_boundary(self.buffer.len() - size)
-                            && CALLS_BEGIN.starts_with(&self.buffer[self.buffer.len() - size..])
-                    })
-                    .unwrap_or(0);
-                let visible = self.buffer.len() - prefix;
-                if visible > 0 {
-                    events.push(Event::TextDelta(crate::llm::DeltaEvent {
-                        text: self.buffer[..visible].into(),
-                        ..delta.clone()
-                    }));
-                }
-                self.buffer = self.buffer[visible..].into();
-                break;
-            }
-            return Ok(events);
-        }
-        if matches!(event, Event::TextEnd(_) | Event::Finish(_)) && self.call.is_some() {
-            return Err(Error::output(
-                "Provider ended a textual tool call without closing it",
-            ));
-        }
-        if let Event::TextEnd(block) = &event
-            && !self.buffer.is_empty()
-        {
-            let text = std::mem::take(&mut self.buffer);
-            return Ok(vec![
-                Event::TextDelta(crate::llm::DeltaEvent {
-                    id: block.id.clone(),
-                    text: text.into(),
-                    provider_metadata: block.provider_metadata.clone(),
-                }),
-                event,
-            ]);
-        }
-        Ok(vec![event])
-    }
-    fn parse_calls(&mut self, raw: &str) -> Result<Vec<Event>, Error> {
-        let invalid = || Error::output("Provider emitted a malformed textual tool call");
-        let mut remaining = raw;
-        let mut events = Vec::new();
-        while !remaining.trim().is_empty() {
-            remaining = remaining.trim_start();
-            let raw = remaining.strip_prefix(CALL_BEGIN).ok_or_else(invalid)?;
-            let end = raw.find(CALL_END).ok_or_else(invalid)?;
-            let call = &raw[..end];
-            let (kind, body) = call.split_once(SEPARATOR).ok_or_else(invalid)?;
-            if kind.trim() != "function" {
-                return Err(invalid());
-            }
-            let (name, input) = body.trim().split_once('\n').ok_or_else(invalid)?;
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(invalid());
-            }
-            let input = input.trim();
-            let input = input
-                .strip_suffix("```json")
-                .or_else(|| input.strip_suffix("```"))
-                .unwrap_or(input)
-                .trim();
-            let input = parse_json(if input.is_empty() { "{}" } else { input }).map_err(|_| {
-                Error::output(format!(
-                    "Provider emitted invalid JSON for textual tool call {name}"
-                ))
-            })?;
-            events.push(Event::ToolCall(crate::llm::ToolCall {
-                id: format!("textual-tool-{}", self.next_id).into(),
-                name: name.into(),
-                input,
-                provider_executed: None,
-                provider_metadata: None,
-            }));
-            self.next_id += 1;
-            remaining = &raw[end + CALL_END.len()..];
-        }
-        if events.is_empty() {
-            return Err(invalid());
-        }
-        Ok(events)
-    }
 }
