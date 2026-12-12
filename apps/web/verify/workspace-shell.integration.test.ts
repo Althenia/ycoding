@@ -60,7 +60,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('.workspace__rail input[aria-label="Search sessions"]') !== null`)
       expect(await page.evaluate(`document.querySelector('.workspace__rail input[aria-label="Search sessions"]').closest('label').querySelector('kbd') === null`)).toBe(true)
       for (const collapsed of [false, true]) {
-        if (collapsed) { await page.evaluate(`document.querySelector('[aria-label="Hide workspace sidebar"]').click()`); await until(page, `document.querySelector('.app--rail-collapsed') !== null`) }
+        if (collapsed) { await page.evaluate(`document.querySelector('[aria-label="Hide session list"]').click()`); await until(page, `document.querySelector('.app--rail-collapsed') !== null`) }
         for (const modifier of ["ctrlKey", "metaKey"]) {
           await page.evaluate(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ${modifier}: true, bubbles: true, cancelable: true }))`)
           await until(page, `document.querySelector('dialog.overlay--command-palette[open]') !== null`)
@@ -69,7 +69,7 @@ describe("quiet workspace", () => {
           await until(page, `document.querySelector('dialog.overlay--command-palette') === null`)
         }
       }
-      await page.evaluate(`document.querySelector('[aria-label="Show workspace sidebar"]').click()`)
+      await page.evaluate(`document.querySelector('[aria-label="Show session list"]').click()`)
       await until(page, `document.querySelector('.workspace__rail').getBoundingClientRect().width === 256`)
     } finally { await page.close() }
   }, 30_000)
@@ -216,6 +216,7 @@ describe("quiet workspace", () => {
       await page.setViewport(390, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
       await until(page, `document.querySelector('.composer__mobile-trigger') !== null && document.querySelector('.session-status__goal-trigger') !== null`)
+      await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
       const result = await page.evaluate(`(() => { const composer=document.querySelector('.composer'), rects=['.composer__mobile-trigger','.session-status__autonomous-trigger','.session-status__goal-trigger'].map(s=>composer.querySelector(s).getBoundingClientRect()); return { row: Math.max(...rects.map(r=>r.top)) < Math.min(...rects.map(r=>r.bottom)), detailsAbsent: !document.querySelector('.session-status__modes,.session-status__active-goal') } })()`)
       expect(result).toEqual({ row: true, detailsAbsent: true })
       await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
@@ -254,6 +255,7 @@ describe("quiet workspace", () => {
       await page.setViewport(390, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
       await until(page, `document.querySelector('.composer__mobile-trigger') !== null && document.querySelector('.companion-context-trigger') !== null`)
+      await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
       const result = await page.evaluate(`(() => { const goal = document.querySelector('.session-status__goal-trigger'), attach = document.querySelector('[aria-label="Attach files"]'), mobile = document.querySelector('.composer__mobile-trigger'), title = document.querySelector('.conversation-breadcrumb h1'), context = document.querySelector('.companion-context-trigger'); const g = goal.getBoundingClientRect(), a = attach.getBoundingClientRect(), m = mobile.getBoundingClientRect(); return { goalHit: document.elementFromPoint(g.x + g.width / 2, g.y + g.height / 2)?.closest('button')?.getAttribute('aria-label'), overlap: a.left < m.right && a.right > m.left && a.top < m.bottom && a.bottom > m.top, title: title.getBoundingClientRect().width, context: context.getBoundingClientRect().height, disclosure: document.body.innerText.includes('browser cannot read host paths') } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, goalHit: (decodeString)(record["goalHit"]), overlap: (decodeBoolean)(record["overlap"]), title: (decodeNumber)(record["title"]), context: (decodeNumber)(record["context"]), disclosure: (decodeBoolean)(record["disclosure"]) } })
       expect(result.goalHit).toBe("Goal active")
       expect(result.overlap).toBe(false)
@@ -287,24 +289,26 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('.mini-composer__input-wrap') !== null`)
       await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
       await until(page, `document.querySelector('#session-companion-panel') !== null`)
-      const result = await page.evaluate(`(() => { const box = document.querySelector('.composer').getBoundingClientRect(), controls = [...document.querySelectorAll('.composer .composer__attach, .composer .mini-composer__send')]; return { inside: controls.length === 2 && controls.every(e => { const r = e.getBoundingClientRect(); return r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom }), title: document.querySelector('.conversation-breadcrumb h1').getBoundingClientRect().width } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, inside: (decodeBoolean)(record["inside"]), title: (decodeNumber)(record["title"]) } })
+      const result = await page.evaluate(`(() => { const box = document.querySelector('.composer').getBoundingClientRect(), controls = [...document.querySelectorAll('.composer .composer__attach, .composer .mini-composer__send')]; return { inside: controls.length === 2 && controls.every(e => { const r = e.getBoundingClientRect(); return r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom }), identityWidth: document.querySelector('.conversation-breadcrumb__identity').getBoundingClientRect().width } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, inside: (decodeBoolean)(record["inside"]), identityWidth: (decodeNumber)(record["identityWidth"]) } })
       expect(result.inside).toBe(true)
-      expect(result.title).toBeGreaterThanOrEqual(140)
+      expect(result.identityWidth).toBeGreaterThanOrEqual(140)
     } finally { await page.close() }
   }, 30_000)
 
-  test("new chat hero keeps its brand and copy within the phone viewport", async () => {
+  test("new chat keeps its compact heading, repository bar, and phone summary within the phone viewport", async () => {
     const page = await requireBrowser().openPage()
     try {
       await page.setViewport(390, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
-      await until(page, `[...document.querySelectorAll('[aria-label="New chat"]')].some(button => button.getClientRects().length)`)
-      await page.evaluate(`[...document.querySelectorAll('[aria-label="New chat"]')].find(button => button.getClientRects().length).click()`)
+      await until(page, `document.querySelector('[aria-label="Open sessions"]') !== null`)
+      await page.evaluate(`document.querySelector('[aria-label="Open sessions"]').click()`)
+      await until(page, `document.querySelector('.overlay--sessions-sheet .new-session__trigger:not([disabled])') !== null`)
+      await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
       await until(page, `document.querySelector('.new-session-composer__header h2') !== null`)
-      const result = await page.evaluate(`(() => { const header = document.querySelector('.new-session-composer__header'), brand = header.querySelector('.brand__name'), children = [...header.children].map(e => e.getBoundingClientRect()); return { brand: !!brand && brand.textContent==='YCoding' && brand.getBoundingClientRect().width > 0 && !header.querySelector('.brand__mark'), vertical: children.every((r, i) => i === 0 || r.top >= children[i-1].bottom), overflow: children.some(r => r.left < 0 || r.right > innerWidth) } })()`)
-      expect(result).toEqual({ brand: true, vertical: true, overflow: false })
-      const copy = await page.evaluate(`(() => { const section = document.querySelector('.new-session-composer'), paragraphs = [...section.children].filter(e => e.tagName === 'P'), agent = section.querySelector('.composer__controls .mini-picker__trigger'); return { aligned: paragraphs.every(e => getComputedStyle(e).textAlign === 'center'), agentFits: !!agent && agent.scrollWidth <= agent.clientWidth && [...agent.querySelectorAll('*')].every(e => e.scrollWidth <= e.clientWidth) } })()`)
-      expect(copy).toEqual({ aligned: true, agentFits: true })
+      const result = await page.evaluate(`(() => { const header = document.querySelector('.new-session-composer__header'), children = [...header.children].map(e => e.getBoundingClientRect()); return { heading: header.querySelector('h2')?.textContent ?? '', noBrand: !header.querySelector('.new-session-composer__brand'), overflow: children.some(r => r.left < 0 || r.right > innerWidth) } })()`)
+      expect(result).toEqual({ heading: "Start with a conversation.", noBrand: true, overflow: false })
+      const copy = await page.evaluate(`(() => { const section = document.querySelector('.new-session-composer'), helper = section.querySelector('.new-session-composer__helper'), summary = section.querySelector('.composer__mobile-trigger'), nav = document.querySelector('.bottom-nav').getBoundingClientRect(), sectionRect = section.getBoundingClientRect(); return { helperAligned: getComputedStyle(helper).textAlign === 'start', singleHelper: section.querySelectorAll(':scope > p').length === 1, summaryFits: !!summary && summary.scrollWidth <= summary.clientWidth && summary.getBoundingClientRect().height >= 44, fitsAboveNav: helper.getBoundingClientRect().bottom <= nav.top, noOverflow: document.documentElement.scrollWidth <= innerWidth, sectionWidthOk: sectionRect.width <= innerWidth } })()`)
+      expect(copy).toEqual({ helperAligned: true, singleHelper: true, summaryFits: true, fitsAboveNav: true, noOverflow: true, sectionWidthOk: true })
     } finally { await page.close() }
   }, 30_000)
   test("pinned Session status and pin remain on one desktop row", async () => {
@@ -361,6 +365,7 @@ describe("quiet workspace", () => {
       await page.evaluate(`document.querySelector('[role="tab"][aria-selected="true"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`)
       expect(await page.evaluate(`document.querySelector('[role="tab"][aria-selected="true"]').textContent.trim()`)).toBe("Changes")
       expect(await page.evaluate(`document.activeElement === document.querySelector('[role="tab"][aria-selected="true"]')`)).toBe(true)
+      await until(page, `document.querySelector('#session-companion-panel').getAnimations().length === 0`)
       if (width === 1440) expect(await page.evaluate(`document.querySelector('#session-companion-panel').getBoundingClientRect().width`)).toBe(448)
       await page.pressEscape()
       await until(page, `document.querySelector('[aria-label="Open Team"]').getAttribute('aria-expanded') === 'false'`)
@@ -373,8 +378,10 @@ describe("quiet workspace", () => {
     try {
       await page.setViewport(390, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
-      await until(page, `[...document.querySelectorAll('[aria-label="New chat"]')].some(button => button.getClientRects().length > 0)`)
-      await page.evaluate(`[...document.querySelectorAll('[aria-label="New chat"]')].find(button => button.getClientRects().length > 0).click()`)
+      await until(page, `document.querySelector('[aria-label="Open sessions"]') !== null`)
+      await page.evaluate(`document.querySelector('[aria-label="Open sessions"]').click()`)
+      await until(page, `document.querySelector('.overlay--sessions-sheet .new-session__trigger:not([disabled])') !== null`)
+      await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
       await until(page, `document.body.innerText.includes('Start with a conversation.')`)
       expect(await page.evaluate(`document.body.innerText`)).toContain('requires selecting a repository')
     } finally { await page.close() }
@@ -468,31 +475,31 @@ describe("quiet workspace", () => {
       expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.pin' || item.operation === 'session.unpin').map(item => item.operation)`)).toEqual(["session.pin"])
     } finally { await page.close() }
   }, 30_000)
-  test("five workspace destinations have distinct routes, current-page state and working history", async () => {
+  test("workspace destinations have distinct routes, current-page state and working history", async () => {
     const page = await requireBrowser().openPage()
     try {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two`)
-      await until(page, `document.querySelector('.remote-nav') !== null`)
+      await until(page, `document.querySelector('.activity-bar') !== null`)
       for (const [label, path] of [["Projects", "/remote/projects"], ["Sessions", "/remote/sessions"], ["Workspaces", "/remote/workspaces"], ["Usage", "/remote/usage"], ["Settings", "/remote/settings"]] as const) {
         const previous = await page.evaluate(`location.pathname`, decodeString)
-        await page.evaluate(`document.querySelector('.remote-nav a.remote-nav__link--${label.toLowerCase()}').click()`)
-        await until(page, `location.pathname === ${JSON.stringify(path)} && document.querySelector('.remote-nav a.remote-nav__link--${label.toLowerCase()}')?.getAttribute('aria-current') === 'page'`)
-        expect(await page.evaluate(`document.querySelectorAll('.remote-nav [aria-current="page"]').length`)).toBe(1)
+        await page.evaluate(`document.querySelector('.activity-bar a[data-destination="${label.toLowerCase()}"]').click()`)
+        await until(page, `location.pathname === ${JSON.stringify(path)} && document.querySelector('.activity-bar a[data-destination="${label.toLowerCase()}"]')?.getAttribute('aria-current') === 'page'`)
+        expect(await page.evaluate(`document.querySelectorAll('.activity-bar [aria-current="page"]').length`)).toBe(1)
         if (label === "Workspaces") {
           await until(page, `document.querySelector('.workspaces-page')?.innerText.includes('Other repository')`)
           expect(await page.evaluate(`document.querySelectorAll('.workspace__rail').length === 1 && document.querySelectorAll('.workspaces-page h1').length === 1`)).toBe(true)
         }
         await page.evaluate(`history.back()`)
-        const previousLabel = previous === "/remote/session" ? "Sessions" : previous.split("/").at(-1)!.replace(/^./, (first) => first.toUpperCase())
-        await until(page, `location.pathname === ${JSON.stringify(previous)} && document.querySelector('.remote-nav a.remote-nav__link--${previousLabel.toLowerCase()}')?.getAttribute('aria-current') === 'page'`)
+        const previousLabel = previous === "/remote/session" ? "Chat" : previous.split("/").at(-1)!.replace(/^./, (first) => first.toUpperCase())
+        await until(page, `location.pathname === ${JSON.stringify(previous)} && document.querySelector('.activity-bar a[data-destination="${previousLabel.toLowerCase()}"]')?.getAttribute('aria-current') === 'page'`)
         await page.evaluate(`history.forward()`)
-        await until(page, `location.pathname === ${JSON.stringify(path)} && document.querySelector('.remote-nav a.remote-nav__link--${label.toLowerCase()}')?.getAttribute('aria-current') === 'page'`)
+        await until(page, `location.pathname === ${JSON.stringify(path)} && document.querySelector('.activity-bar a[data-destination="${label.toLowerCase()}"]')?.getAttribute('aria-current') === 'page'`)
       }
       await page.evaluate(`history.back()`)
-      await until(page, `location.pathname === '/remote/usage' && document.querySelector('.remote-nav a.remote-nav__link--usage')?.getAttribute('aria-current') === 'page'`)
+      await until(page, `location.pathname === '/remote/usage' && document.querySelector('.activity-bar a[data-destination="usage"]')?.getAttribute('aria-current') === 'page'`)
       await page.evaluate(`history.forward()`)
-      await until(page, `location.pathname === '/remote/settings' && document.querySelector('.remote-nav a.remote-nav__link--settings')?.getAttribute('aria-current') === 'page'`)
+      await until(page, `location.pathname === '/remote/settings' && document.querySelector('.activity-bar a[data-destination="settings"]')?.getAttribute('aria-current') === 'page'`)
       expect(await page.evaluate(`location.pathname`)).toBe("/remote/settings")
     } finally { await page.close() }
   }, 30_000)
@@ -665,20 +672,21 @@ describe("quiet workspace", () => {
           await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=${view}&theme=light`)
           await until(page, `document.querySelector('.remote-connection-label')?.textContent.includes('Connected') && document.querySelector('.bottom-nav') !== null`)
           const state = await page.evaluate(`(() => {
-            const nav = document.querySelector(innerWidth < 768 ? '.bottom-nav' : '.workspace__rail .remote-nav')
-            const links = [...(nav?.querySelectorAll('.remote-nav__link, .bottom-nav__item') ?? [])]
+            const nav = document.querySelector(innerWidth < 768 ? '.bottom-nav' : '.activity-bar')
+            const links = [...(nav?.querySelectorAll('.activity-bar__item, .bottom-nav__item') ?? [])]
             return {
               links: links.map(link => new URL(link.href).pathname),
               current: nav?.querySelector('[aria-current="page"]')?.textContent.trim() ?? '',
               rail: document.querySelector('.workspace__rail')?.getBoundingClientRect().width ?? 0,
-              headerLinks: document.querySelectorAll('.app-header .remote-nav a').length,
+              headerLinks: document.querySelectorAll('.app-header .activity-bar a').length,
               overflow: document.documentElement.scrollWidth > innerWidth,
               minHeight: innerWidth < 768 ? 44 : parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-space-8')),
               undersized: links.filter(link => { const box=link.getBoundingClientRect();return box.width < 44 || box.height < (innerWidth < 768 ? 44 : parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-space-8'))) }).length,
             }
           })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, links: (decodeArray(decodeString))(record["links"]), current: (decodeString)(record["current"]), rail: (decodeNumber)(record["rail"]), headerLinks: (decodeNumber)(record["headerLinks"]), overflow: (decodeBoolean)(record["overflow"]), undersized: (decodeNumber)(record["undersized"]), minHeight: (decodeNumber)(record["minHeight"]) } })
-          expect(state.links).toEqual(width < 768 ? ["/remote/sessions", "/remote/usage", "/remote/settings"] : ["/remote/projects", "/remote/sessions", "/remote/workspaces", "/remote/usage", "/remote/settings"])
-          expect(state.current).toBe(view === "usage" ? "Usage" : view === "settings" ? "Settings" : "Sessions")
+          expect(width < 768 ? state.links : state.links.slice(1)).toEqual(width < 768 ? ["/remote/sessions", "/remote/usage", "/remote/settings"] : ["/remote/sessions", "/remote/projects", "/remote/workspaces", "/remote/usage", "/remote/settings"])
+          if (width >= 768) expect(["/remote", "/remote/session"]).toContain(state.links[0] ?? "")
+          expect(state.current).toBe(view === "usage" ? "Usage" : view === "settings" ? "Settings" : view === "chat" && width >= 768 ? "Chat" : "Sessions")
           expect(state.rail).toBe(width < 768 ? 0 : 256)
           expect(state.headerLinks).toBe(0)
           expect(state.overflow).toBe(false)
@@ -697,10 +705,15 @@ describe("quiet workspace", () => {
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=dark`)
         await until(page, `document.querySelector('.composer-resident textarea') !== null`)
         await page.evaluate(`(() => { const field=document.querySelector('.composer-resident textarea');field.value='Keep this Session draft';field.dispatchEvent(new InputEvent('input',{bubbles:true})); })()`)
-        await page.evaluate(`document.querySelector(innerWidth < 768 ? '.bottom-nav a[href="/remote/settings"]' : '.workspace__rail .remote-nav a[href="/remote/settings"]').click()`)
+        await page.evaluate(`document.querySelector(innerWidth < 768 ? '.bottom-nav a[href="/remote/settings"]' : '.activity-bar a[href="/remote/settings"]').click()`)
         await until(page, `document.querySelector('.app--settings') !== null`)
         const resume = width < 768 ? ".app-header .workspace-resume" : ".workspace__rail .workspace-resume"
         expect(await page.evaluate(`document.querySelector(${JSON.stringify(resume)})?.getAttribute('href') ?? ''`)).toBe("/remote/session?session_id=ses_fixture&device_id=dev_studio")
+        if (width < 768) expect(await page.evaluate(`['.app-header__menu', '.app-header .workspace-resume'].every(selector => {
+          const button = document.querySelector(selector), icon = button.querySelector('svg');
+          const target = button.getBoundingClientRect(), glyph = icon.getBoundingClientRect();
+          return glyph.width > 0 && target.width >= 44 && target.height >= 44 && Math.abs(target.left + target.width / 2 - glyph.left - glyph.width / 2) <= 0.5 && Math.abs(target.top + target.height / 2 - glyph.top - glyph.height / 2) <= 0.5;
+        })`)).toBe(true)
         await page.evaluate(`document.querySelector(${JSON.stringify(resume)}).click()`)
         await until(page, `document.querySelector('.app--selected') !== null`)
         expect(await page.evaluate(`document.querySelector('.composer-resident textarea').value`)).toBe("Keep this Session draft")
@@ -720,19 +733,18 @@ describe("quiet workspace", () => {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&workspaces=many&theme=dark`)
       await until(page, `document.querySelectorAll('.sessions-table__name').length > 0`)
-      await page.evaluate(`document.querySelector('.workspace__rail button[aria-label="Hide workspace sidebar"]').click()`)
+      await page.evaluate(`(() => { const toggle = document.querySelector('.app-header button[aria-label="Hide session list"]'); toggle.focus(); toggle.click() })()`)
       await until(page, `document.querySelector('.app--rail-collapsed') !== null`)
       expect(await page.evaluate(`(() => {
         const rail=document.querySelector('.workspace__rail');const body=rail.querySelector('.workspace__rail-body');
-        return {width:rail.getBoundingClientRect().width,links:rail.querySelectorAll('.remote-nav a').length,focus:document.activeElement?.getAttribute('aria-label') ?? '',picker:document.querySelector('.sessions-page__workspace-select').getBoundingClientRect().height>0,bodyHidden:body.inert && body.getClientRects().length===0}
-      })()`)).toEqual({ width: 60, links: 5, focus: "Show workspace sidebar", picker: true, bodyHidden: true })
-      expect(await page.evaluate(`[...document.querySelectorAll('.workspace__rail .remote-nav a')].every(link => { const box=link.getBoundingClientRect();return box.width>=44&&box.height>=32 })`)).toBe(true)
-      await page.evaluate(`document.querySelector('.workspace__rail .remote-nav a[href="/remote/settings"]').click()`)
+        return {width:rail.getBoundingClientRect().width,links:document.querySelectorAll('.activity-bar a').length,focus:document.activeElement?.getAttribute('aria-label') ?? '',expanded:document.activeElement?.getAttribute('aria-expanded'),controls:document.activeElement?.getAttribute('aria-controls'),picker:document.querySelector('.sessions-page__workspace-select').getBoundingClientRect().height>0,bodyHidden:body.inert && body.getClientRects().length===0}
+      })()`)).toEqual({ width: 0, links: 6, focus: "Show session list", expanded: "false", controls: "session-rail", picker: true, bodyHidden: true })
+      expect(await page.evaluate(`[...document.querySelectorAll('.activity-bar a')].every(link => { const box=link.getBoundingClientRect();return box.width>=44&&box.height>=32 })`)).toBe(true)
+      await page.evaluate(`document.querySelector('.activity-bar a[href="/remote/settings"]').click()`)
       await until(page, `document.querySelector('.app--settings') !== null`)
-      expect(await page.evaluate(`['.workspace-resume','.workspace__new-chat'].every(selector => {const element=document.querySelector('.workspace__rail '+selector),box=element.getBoundingClientRect();return box.width>=44&&box.height>=44&&box.right<=60})`)).toBe(true)
-      await page.evaluate(`document.querySelector('.workspace__rail button[aria-label="Show workspace sidebar"]').click()`)
+      await page.evaluate(`(() => { const toggle = document.querySelector('.app-header button[aria-label="Show session list"]'); toggle.focus(); toggle.click() })()`)
       await until(page, `document.querySelector('.workspace__rail').getBoundingClientRect().width === 256`)
-      expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label') ?? ''`)).toBe("Hide workspace sidebar")
+      expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label') ?? ''`)).toBe("Hide session list")
     } finally { await page.close() }
   }, 30_000)
 })

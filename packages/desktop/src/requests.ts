@@ -1,7 +1,7 @@
 import { DesktopError, utf8Length, type FormAnswer, type RequestReply, type PageInput, type RevertInput, type SetAutonomyInput, type ShellOutputInput, type WorkspaceDirectoriesInput, type UsageRange, type RequestLocation } from "./contract"
 import path from "node:path"
 
-type ClassicReply = Exclude<RequestReply, { readonly kind: "guardrail" | "review" }>
+type ClassicReply = Exclude<RequestReply, { readonly kind: "guardrail" | "guardrail-recovery" | "review" }>
 const invalid = "This answer is invalid. Refresh requests and answer again."
 const fields: Record<ClassicReply["kind"], readonly string[]> = {
   question: ["kind", "answers", "requestID", "revision", "sessionID"],
@@ -17,6 +17,16 @@ export const isRevision = (value: unknown): value is number => typeof value === 
 export function session(value: unknown) {
   if (!isSessionID(value)) throw new DesktopError("Choose a Session.")
   return value
+}
+
+export function pendingAction(value: unknown) {
+  if (!record(value) || Object.keys(value).some((key) => key !== "sessionID" && key !== "messageID") || typeof value.messageID !== "string" || !/^msg_[A-Za-z0-9_-]{1,124}$/.test(value.messageID)) throw new DesktopError("Choose a pending message.")
+  return { sessionID: session(value.sessionID), messageID: value.messageID }
+}
+
+export function attachmentRead(value: unknown) {
+  if (!record(value) || Object.keys(value).some((key) => key !== "sessionID" && key !== "digest") || typeof value.digest !== "string" || !/^[0-9a-f]{64}$/.test(value.digest)) throw new DesktopError("Choose an attachment.")
+  return { sessionID: session(value.sessionID), digest: value.digest }
 }
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)

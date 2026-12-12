@@ -8,13 +8,14 @@
 
 import { ToolInvocation } from "../../../../packages/schema/src/tool-invocation"
 import type { Form } from "../../../../packages/schema/src/form"
-import { escapeDisplayText, toolDisplayName } from "../../../../packages/client/src/tool-display"
+import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "../../../../packages/client/src/tool-display"
 import { isInternalTranscriptEnvelope } from "../../../../packages/client/src/transcript-visibility"
 import { RemoteLimits, isSessionID, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
 import { autonomyCategories, autonomyLabels, readAutonomyMode, type AutonomyCategory, type AutonomyModes, type EffectiveAutonomyView } from "./autonomy"
 import { parseUnifiedPatch } from "./file-change-diff"
 import { isConversationRoot } from "./session-collection"
 import { readProjectEscalation, readProjectEscalationEvent, type ProjectEscalationView } from "./project-escalation"
+import { guardrailClosedNotice } from "./guardrail-wait"
 import { escalationText, readGuardrailProvenance, readGuardrailDecisions, mergeGuardrailDecisions, type DecisionProvenanceView, type GradeView, type GuardrailDecisionView } from "./decision-grades"
 
 /** `packages/schema` `Model.Ref`: an object, never a plain string. */
@@ -277,6 +278,8 @@ export type RemoteMessageView =
       readonly attachments?: readonly MessageAttachment[]
       /** Absent when the projection does not carry a delivery mode. */
       readonly delivery?: "steer" | "queue"
+      readonly dotsDelivery?: "steer" | "queue"
+      readonly owned?: true
       readonly state: "pending" | "promoted" | "consumed"
       readonly created: number
     }
@@ -299,6 +302,7 @@ export type RemoteMessageView =
       readonly description?: string
       readonly source?: string
       readonly metadata?: Readonly<Record<string, unknown>>
+      readonly delivery?: "steer" | "queue"
       readonly pending?: boolean
       readonly created: number
     }
@@ -331,7 +335,7 @@ export type RemoteMessageView =
   | {
       readonly kind: "notice"
       readonly id: string
-      readonly notice: "agent-switched" | "model-switched" | "skill" | "revert"
+      readonly notice: "agent-switched" | "model-switched" | "skill" | "revert" | "guardrail-closed"
       readonly text: string
       readonly created: number
     }
@@ -365,6 +369,7 @@ export type PendingRequestView =
       readonly escalation?: DecisionProvenanceView
       readonly projectEscalation?: ProjectEscalationView
       readonly metadata?: Readonly<Record<string, unknown>>
+      readonly created?: number
       readonly askedAt: number
     }
   | {
@@ -413,6 +418,12 @@ export type SessionAutonomyView = AutonomyModes & {
     readonly iteration: number
     readonly noProgress: number
     readonly maxNoProgress: number
+    readonly phase?: "waiting" | "rework" | "stalled"
+    readonly wait?: string
+    readonly rework?: number
+    readonly reworkOpen?: number
+    readonly stalls?: number
+    readonly failure?: { readonly class: string; readonly unit: string; readonly count: number }
   }
   readonly defer?: Readonly<Record<string, never>>
   readonly effective?: EffectiveAutonomyView
@@ -613,12 +624,63 @@ export function transcriptPartVisible(part: AssistantPart): boolean {
 }
 
 export function transcriptMessageVisible(message: RemoteMessageView): boolean {
-  if ((message.kind === "system" || message.kind === "synthetic") && isInternalTranscriptEnvelope({ type: message.kind, text: message.text, metadata: { ...message.metadata, ...(message.source ? { contextSource: message.source } : {}) } })) return false
   if (isCheckpointSummary(message)) return false
+  if (isDotSteerSynthetic(message)) return dotSteerDisplay(message) !== undefined
+  if ((message.kind === "system" || message.kind === "synthetic") && isInternalTranscriptEnvelope({ type: message.kind, text: message.text, metadata: { ...message.metadata, ...(message.source ? { contextSource: message.source } : {}) } })) return false
   if (message.kind === "synthetic") return Boolean(message.description?.trim())
   if (message.kind === "compaction") return message.status === "running" || message.status === "completed" || message.status === "failed" && (message.failureCode === "cancelled" || message.failureCode === "superseded" || message.jobID === undefined && message.failureCode === "aborted")
   if (message.kind === "assistant") return message.parts.some(transcriptPartVisible) || message.completed !== undefined || message.error !== undefined || message.retry !== undefined
   return true
+}
+
+const steerTransportBlockPattern = /<(system-update|conversation-checkpoint|shared-context|hidden-metadata|transport-metadata|dots-metadata|internal-context)\b[^>]*>[\s\S]*?<\/\1>/gi
+const steerHtmlCommentPattern = /<!--[\s\S]*?-->/g
+const steerTransportTagPattern = /<\/?(?:transcript_evidence|steer|user_prompt)\b[^>]*>/gi
+const steerControlCharPattern = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+
+export function stripSteerTransportMarkup(raw: string): string {
+  const cleaned = raw
+    .split(/(```[\s\S]*?```|`[^`\n]+`)/g)
+    .map((segment, index) => index % 2 === 1
+      ? segment.replace(steerControlCharPattern, "")
+      : segment
+          .replace(steerControlCharPattern, "")
+          .replace(steerTransportBlockPattern, "")
+          .replace(steerHtmlCommentPattern, "")
+          .replace(steerTransportTagPattern, ""))
+    .join("")
+  return cleaned.replace(/\n{3,}/g, "\n\n").trim()
+}
+
+export function isDotSteerSynthetic(message: RemoteMessageView): boolean {
+  if (message.kind !== "synthetic") return false
+  if (message.source !== undefined) return false
+  if (message.delivery === "queue") return false
+  if (!message.description?.trim()) return false
+  if (message.description === "Parent session history snapshot" || message.text.startsWith("Recent parent session history")) return false
+  const metadata = message.metadata
+  if (metadata !== undefined && (
+    metadata.contextSource !== undefined ||
+    metadata.source !== undefined ||
+    metadata.dots !== undefined ||
+    metadata.autonomy !== undefined ||
+    metadata.goalDecision !== undefined ||
+    metadata.review !== undefined ||
+    metadata.instruction !== undefined ||
+    metadata.compactionCheckpoint !== undefined ||
+    metadata.projectArtifactsEnded !== undefined ||
+    metadata.decisionInputID !== undefined
+  )) return false
+  if (classifySyntheticNotice(message) !== undefined) return false
+  const stripped = stripSteerTransportMarkup(message.text)
+  if (stripped !== "" && isInternalTranscriptEnvelope({ type: "synthetic", text: stripped, metadata })) return false
+  return true
+}
+
+export function dotSteerDisplay(message: RemoteMessageView): { readonly text: string } | undefined {
+  if (!isDotSteerSynthetic(message) || message.kind !== "synthetic") return undefined
+  const text = stripSteerTransportMarkup(message.text)
+  return text === "" ? undefined : { text }
 }
 
 export function visibleTranscriptMessages(messages: readonly RemoteMessageView[]): readonly RemoteMessageView[] {
@@ -630,7 +692,8 @@ export function visibleTranscriptMessages(messages: readonly RemoteMessageView[]
 
 export function readPendingInputs(payload: unknown, sessionID: string): readonly RemoteMessageView[] | undefined {
   if (!isRecord(payload) || !Array.isArray(payload.data)) return undefined
-  const rows = payload.data.flatMap((item): readonly RemoteMessageView[] => {
+  const entries = payload.data.filter((item) => !(isRecord(item) && item.type === "compaction"))
+  const rows = entries.flatMap((item): readonly RemoteMessageView[] => {
     if (!isRecord(item) || !isRecord(item.data) || item.sessionID !== sessionID) return []
     const id = stringField(item.id)
     const created = numberField(item.timeCreated)
@@ -641,18 +704,18 @@ export function readPendingInputs(payload: unknown, sessionID: string): readonly
       if (text === undefined) return []
       const attachments = readAttachments(item.data.files)
       return [{ kind: "user", id, text, delivery, state: "pending", created,
-        ...(attachments.length === 0 ? {} : { attachments }) }]
+        ...(attachments.length === 0 ? {} : { attachments }), ...dotsInputOf(item.data.metadata) }]
     }
     if (item.type !== "synthetic") return []
     const text = stringField(item.data.text)
     if (text === undefined) return []
     const metadata = recordField(item.data.metadata)
-    return [{ kind: "synthetic", id, text, pending: true, created,
+    return [{ kind: "synthetic", id, text, delivery, pending: true, created,
       ...(stringField(item.data.description) === undefined ? {} : { description: stringField(item.data.description) }),
       ...(metadata === undefined ? {} : { metadata }),
       ...(metadata && stringField(metadata.contextSource) ? { source: stringField(metadata.contextSource) } : {}) }]
   })
-  return rows.length === payload.data.length ? rows : undefined
+  return rows.length === entries.length ? rows : undefined
 }
 
 export function reconcilePendingInputs(view: SessionView, pending: readonly RemoteMessageView[], retainIDs: ReadonlySet<string> = new Set()): SessionView {
@@ -1064,6 +1127,14 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return view.messages.some((message) => message.id === data.inputID && message.kind === "synthetic")
         ? { ...view, messages: view.messages.map((message) => message.id === data.inputID && message.kind === "synthetic" ? { ...message, pending: false } : message) }
         : updateUserMessage(view, stringField(data.inputID), (message) => ({ ...message, state: "promoted" }))
+    case "session.input.withdrawn": {
+      const id = stringField(data.inputID)
+      return { ...view, messages: view.messages.filter((message) => !(message.id === id && message.kind === "user" && message.state === "pending")) }
+    }
+    case "session.input.deleted":
+      return { ...view, messages: view.messages.filter((message) => message.id !== data.inputID) }
+    case "session.input.steered":
+      return updateUserMessage(view, stringField(data.inputID), (message) => message.state === "pending" ? { ...message, delivery: "steer" } : message)
     case "session.input.consumed": {
       const ids = stringList(data.inputIDs)
       return ids.reduce(
@@ -1277,9 +1348,15 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         hardReview: data.hardReview === true,
         ...(readGuardrailProvenance(data.escalation) === undefined ? {} : { escalation: readGuardrailProvenance(data.escalation) }),
         ...(isRecord(data.metadata) ? { metadata: data.metadata } : {}),
+        ...(numberField(data.created) === undefined ? {} : { created: numberField(data.created) }),
         ...projectEscalationOf(data),
         askedAt: now,
       })
+    case "guardrail.cancelled": {
+      const requestID = stringField(data.requestID)
+      if (!view.requests.some((request) => request.kind === "guardrail" && request.id === requestID)) return removeRequest(view, requestID)
+      return pushNotice(removeRequest(view, requestID), "guardrail-closed", guardrailClosedNotice(data.reason), now)
+    }
     case "guardrail.replied":
       return { ...removeRequest(view, stringField(data.requestID)), ...(data.decidedBy === "decision-model" ? {
         guardrailDecisions: mergeGuardrailDecisions(view.guardrailDecisions ?? [], readGuardrailDecisions({ data: { decisions: [{ ...data, created: event.created ?? now }] } }, view.id) ?? []),
@@ -1632,10 +1709,12 @@ function applyAdmitted(view: SessionView, data: Record<string, unknown>, now: nu
   const payload = isRecord(pending.data) ? pending.data : pending
   if (pending.type === "synthetic") {
     const metadata = recordField(payload.metadata)
+    const delivery = deliveryField(pending.delivery)
     const message: RemoteMessageView = {
       kind: "synthetic",
       id,
       text: stringField(payload.text) ?? "",
+      ...(delivery === undefined ? {} : { delivery }),
       ...(stringField(payload.description) ? { description: stringField(payload.description) } : {}),
       ...(metadata === undefined ? {} : { metadata }),
       ...(metadata && stringField(metadata.contextSource) ? { source: stringField(metadata.contextSource) } : {}),
@@ -1652,6 +1731,8 @@ function applyAdmitted(view: SessionView, data: Record<string, unknown>, now: nu
     text,
     ...(attachments.length > 0 ? { attachments } : existing?.kind === "user" && existing.attachments ? { attachments: existing.attachments } : {}),
     delivery: deliveryField(pending.delivery),
+    ...dotsInputOf(payload.metadata),
+    ...(recordField(payload.metadata)?.inputOrigin === "direct" ? { owned: true } : {}),
     state: existing?.kind === "user" ? existing.state : "pending",
     created: existing?.kind === "user" ? existing.created : now,
   }
@@ -1953,6 +2034,8 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
       id,
       text: stringField(value.text) ?? "",
       ...(attachments.length === 0 ? {} : { attachments }),
+      ...dotsInputOf(value.metadata),
+      ...(recordField(value.metadata)?.inputOrigin === "direct" ? { owned: true } : {}),
       state: numberField(time.consumed) === undefined ? "promoted" : "consumed",
       created,
     }
@@ -2033,13 +2116,42 @@ function readGoal(value: Record<string, unknown>): NonNullable<SessionAutonomyVi
   const text = stringField(value.text)
   if (text === undefined) return undefined
   const status = stringField(value.status)
+  const phase = stringField(value.phase)
+  const wait = stringField(value.wait)
+  const rework = numberField(value.rework)
+  const stalls = numberField(value.stalls)
+  const failure = isRecord(value.failure) ? value.failure : undefined
+  const failureClass = stringField(failure?.class)
+  const failureUnit = stringField(failure?.unit)
   return {
     text,
     status: status === "completed" || status === "stopped" || status === "exhausted" ? status : "active",
     iteration: numberField(value.iteration) ?? 0,
     noProgress: numberField(value.noProgress) ?? 0,
     maxNoProgress: numberField(value.maxNoProgress) ?? 0,
+    ...(phase === "waiting" || phase === "rework" || phase === "stalled" ? { phase } : {}),
+    ...(wait === undefined ? {} : { wait }),
+    ...(rework ? { rework } : {}),
+    ...(Array.isArray(value.reworkOpen) && value.reworkOpen.length > 0 ? { reworkOpen: value.reworkOpen.length } : {}),
+    ...(stalls ? { stalls } : {}),
+    ...(failureClass === undefined || failureUnit === undefined ? {} : { failure: { class: failureClass, unit: failureUnit, count: numberField(failure?.count) ?? 1 } }),
   }
+}
+
+export function goalProgressLabel(goal: NonNullable<SessionAutonomyView["goal"]>) {
+  return [
+    `${goal.status} · iteration ${goal.iteration} · no progress ${goal.noProgress}/${goal.maxNoProgress}`,
+    ...(goal.phase ? [goal.wait ? `${goal.phase} on ${goal.wait}` : goal.phase] : []),
+    ...(goal.rework ? [`rework ${goal.rework}${goal.reworkOpen ? ` (${goal.reworkOpen} open)` : ""}`] : []),
+    ...(goal.stalls ? [`${goal.stalls} stalled stopped`] : []),
+    ...(goal.failure ? [`failure ${goal.failure.class} on ${goal.failure.unit}${goal.failure.count > 1 ? ` ×${goal.failure.count}` : ""}`] : []),
+  ].join(" · ")
+}
+
+function dotsInputOf(metadata: unknown): { readonly dotsDelivery?: "steer" | "queue" } {
+  const input = isRecord(metadata) ? recordField(metadata.dotsInput) : undefined
+  if (input?.origin !== "dots-native" || (input.delivery !== "steer" && input.delivery !== "queue")) return {}
+  return { dotsDelivery: input.delivery }
 }
 
 function deliveryField(value: unknown): "steer" | "queue" {
@@ -2280,7 +2392,10 @@ function permissionSave(value: unknown): { readonly save?: readonly string[] } {
 function permissionMetadata(value: unknown): { readonly metadata?: Readonly<Record<string, unknown>> } {
   if (!isRecord(value)) return {}
   const metadata = Object.fromEntries(Object.entries(value).filter(([key, entry]) =>
-    ["connector", "connectorLabel", "tool"].includes(key) ? typeof entry === "string" : key === "requireHuman" && typeof entry === "boolean"))
+    ["connector", "connectorLabel", "tool", "sourcePreview"].includes(key) ? typeof entry === "string"
+      : key === "mode" ? entry === "script" || entry === "code"
+      : key === "sourceDigest" ? typeof entry === "string" && /^[0-9a-f]{64}$/.test(entry)
+      : key === "requireHuman" && typeof entry === "boolean"))
   return Object.keys(metadata).length ? { metadata } : {}
 }
 
@@ -2292,9 +2407,11 @@ export function permissionDisplay(request: {
 }) {
   const action = toolDisplayName(request.action, { connector: request.resources[0], ...request.metadata })
   const save = request.metadata?.requireHuman === true ? [] : request.save ?? []
+  const details = request.action === "browser_script" ? browserScriptPermission(request.metadata).lines : []
   return {
     action,
     resources: request.resources.map(escapeDisplayText),
+    ...(details.length ? { details } : {}),
     always: save.length === 0 ? undefined : save.length === 1 && save[0] === "*"
       ? `Allow ${action} for all resources in this Session.`
       : `Allow ${action} for these resource patterns in this Session: ${save.map(escapeDisplayText).join(", ")}`,
@@ -2319,6 +2436,7 @@ export function readGuardrailRequests(payload: unknown, now: number): readonly P
         hardReview: item.hardReview === true,
         ...(readGuardrailProvenance(item.escalation) === undefined ? {} : { escalation: readGuardrailProvenance(item.escalation) }),
         ...(isRecord(item.metadata) ? { metadata: item.metadata } : {}),
+        ...(numberField(item.created) === undefined ? {} : { created: numberField(item.created) }),
         ...projectEscalationOf(item),
         askedAt: now,
       },

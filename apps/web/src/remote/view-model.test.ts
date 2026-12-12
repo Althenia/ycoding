@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { ShellOutputFetch, ShellOutputView } from "./projection"
+import { dotSteerDisplay, type ShellOutputFetch, type ShellOutputView } from "./projection"
 import {
   familyTaskActivity,
   latestPromptProcessing,
@@ -30,6 +30,8 @@ import {
   providerProfileView,
   attachConfirmationValid,
   detachConfirmationValid,
+  dotSteerReceipt,
+  assistantCopyText,
   dotsConnectionView,
   shellOutputPaging,
   sessionProjectLabel,
@@ -37,6 +39,7 @@ import {
   summarizeConnection,
   workspaceLabels,
   workspaceDestination,
+  newSessionDisplayView,
   type AccountReadState,
   type RemoteConnectionState,
   type RemoteSessionSummary,
@@ -229,7 +232,7 @@ test("only attention that is neither failed nor lost counts as a waiting Session
 })
 
 test("prompt receipts distinguish sending from failed and unknown delivery", () => {
-  expect(promptReceipt("pending", "steer", { state: "sending" }).label).toBe("Sending prompt")
+  expect(promptReceipt("pending", "steer", { state: "sending" })).toEqual({ state: "sending", label: "Sending", detail: "Sending prompt" })
   expect(promptReceipt("pending", "queue", { state: "unknown" }).label).toBe("Outcome unknown")
   expect(promptReceipt("pending", "queue", { state: "failed" }).label).toBe("Send failed")
 })
@@ -243,26 +246,26 @@ test("telemetry consent notice appears only for connected undecided machines", (
 })
 
 test("prompt receipts preserve queue and read facts over late send outcomes", () => {
-  expect(promptReceipt("pending", "queue").text).toBe("Queued")
-  expect(promptReceipt("pending", "steer").text).toBe("Processing · steer")
-  expect(promptReceipt("promoted", "steer").label).toBe("Sent, not yet read")
+  expect(promptReceipt("pending", "queue")).toEqual({ state: "queued", label: "Sent", detail: "Queued for processing" })
+  expect(promptReceipt("pending", "steer")).toEqual({ state: "processing", label: "Sent", detail: "Processing prompt" })
+  expect(promptReceipt("promoted", "steer")).toEqual({ state: "sent", label: "Sent", detail: "Sent, not yet read" })
   for (const state of ["sending", "failed", "unknown"] as const) {
-    expect(promptReceipt("consumed", "steer", { state })).toEqual({ label: "Read by YCoding", text: "Read", mark: "✓✓" })
+    expect(promptReceipt("consumed", "steer", { state })).toEqual({ state: "read", label: "Read by YCoding", detail: "Read by YCoding" })
   }
 })
 
-test("the latest user prompt keeps a processing receipt while the session runs", () => {
+test("the latest user prompt keeps a processing receipt until it is read", () => {
   const messages = [{ kind: "user", id: "older" }, { kind: "assistant", id: "reply" }, { kind: "user", id: "latest" }]
   expect(latestPromptProcessing("running", messages, "latest")).toBe(true)
   expect(latestPromptProcessing("running", messages, "older")).toBe(false)
   for (const status of ["idle", "failed", "interrupted", undefined] as const) expect(latestPromptProcessing(status, messages, "latest")).toBe(false)
-  expect(promptReceipt("pending", "steer", { state: "sending" }, true)).toMatchObject({ label: "Sending prompt", text: "Sending" })
-  expect(promptReceipt("pending", "steer", undefined, true).text).toBe("Processing · steer")
-  expect(promptReceipt("pending", "queue", undefined, true)).toMatchObject({ label: "Queued for processing", text: "Queued" })
-  expect(promptReceipt("promoted", "steer", undefined, true)).toEqual({ label: "Processing prompt", text: "Processing", mark: "◷" })
-  expect(promptReceipt("consumed", "steer", undefined, true)).toEqual({ label: "Processing prompt", text: "Processing", mark: "◷" })
-  expect(promptReceipt("promoted", "queue", undefined, false).text).toBe("Sent")
-  expect(promptReceipt("consumed", "steer", undefined, false)).toEqual({ label: "Read by YCoding", text: "Read", mark: "✓✓" })
+  expect(promptReceipt("pending", "steer", { state: "sending" }, true)).toMatchObject({ state: "sending", label: "Sending" })
+  expect(promptReceipt("pending", "steer", undefined, true)).toMatchObject({ state: "processing", label: "Sent" })
+  expect(promptReceipt("pending", "queue", undefined, true)).toMatchObject({ state: "queued", label: "Sent", detail: "Queued for processing" })
+  expect(promptReceipt("promoted", "steer", undefined, true)).toEqual({ state: "processing", label: "Sent", detail: "Processing prompt" })
+  expect(promptReceipt("consumed", "steer", undefined, true)).toEqual({ state: "read", label: "Read by YCoding", detail: "Read by YCoding" })
+  expect(promptReceipt("promoted", "queue", undefined, false)).toMatchObject({ state: "sent", label: "Sent" })
+  expect(promptReceipt("consumed", "steer", undefined, false)).toEqual({ state: "read", label: "Read by YCoding", detail: "Read by YCoding" })
 })
 
 const connectionStates: readonly RemoteConnectionState[] = [
@@ -932,4 +935,117 @@ describe("Dots computer detachment view", () => {
     expect(view({ state: "attached", readiness: "offline", usableForTasks: false, dotEnvironment: { status: "offline", capabilities: [{ type: "remote_desktop", status: "starting" }] } }).executor)
       .toEqual({ label: "Attached", readiness: "Offline", usableForTasks: "Not usable", dotEnvironment: "offline · remote_desktop starting" })
   })
+})
+
+describe("newSessionDisplayView", () => {
+  const base = {
+    connected: true,
+    workspaceStatus: "ready" as const,
+    workspaceCount: 2,
+    originUnavailable: false,
+    repositoryRequired: true,
+    creating: false,
+  }
+
+  test("highlights repository selection and explains why send is blocked when a repository is required", () => {
+    const view = newSessionDisplayView(base)
+    expect(view.sendBlocked).toBe(true)
+    expect(view.sendBlockedReason).toContain("Choose a repository")
+    expect(view.repositoryHighlight).toBe(true)
+    expect(view.refreshHighlight).toBe(false)
+    expect(view.repositoryPlaceholder).toBe("Choose repository")
+    expect(view.messageTone).toBe("status")
+    expect(view.message).toContain("requires selecting a repository")
+    expect(view.message).toContain("draft stays here")
+  })
+
+  test("highlights refresh when required repositories are empty", () => {
+    const view = newSessionDisplayView({ ...base, workspaceCount: 0 })
+    expect(view.sendBlocked).toBe(true)
+    expect(view.repositoryHighlight).toBe(false)
+    expect(view.refreshHighlight).toBe(true)
+    expect(view.repositoryPlaceholder).toBe("No repositories available")
+    expect(view.message).toContain("refresh")
+    expect(view.message).toContain("draft stays here")
+  })
+
+  test("clears the repository gate and names the chosen repository once selected", () => {
+    const view = newSessionDisplayView({ ...base, selectedWorkspaceName: "YCoding" })
+    expect(view.sendBlocked).toBe(false)
+    expect(view.sendBlockedReason).toBeUndefined()
+    expect(view.repositoryHighlight).toBe(false)
+    expect(view.refreshHighlight).toBe(false)
+    expect(view.message).toContain("Starting in YCoding")
+    expect(view.message).not.toContain("requires selecting")
+  })
+
+  test("keeps send enabled and never emits required copy when repository selection is optional", () => {
+    const unselected = newSessionDisplayView({ ...base, repositoryRequired: false })
+    expect(unselected.sendBlocked).toBe(false)
+    expect(unselected.repositoryHighlight).toBe(false)
+    expect(unselected.refreshHighlight).toBe(false)
+    expect(unselected.repositoryPlaceholder).toBe("Choose repository (optional)")
+    expect(unselected.message).toContain("optional")
+    expect(unselected.message).not.toMatch(/requires selecting/i)
+
+    const selected = newSessionDisplayView({ ...base, repositoryRequired: false, selectedWorkspaceName: "YCoding" })
+    expect(selected.sendBlocked).toBe(false)
+    expect(selected.message).toContain("YCoding")
+    expect(selected.message).toContain("optional")
+    expect(selected.message).not.toMatch(/requires selecting/i)
+  })
+
+  test("surfaces disconnected, loading, error, and unavailable origin states truthfully", () => {
+    expect(newSessionDisplayView({ ...base, connected: false })).toMatchObject({ sendBlocked: true, repositoryHighlight: false, messageTone: "status" })
+    expect(newSessionDisplayView({ ...base, workspaceStatus: "loading", workspaceCount: 0 })).toMatchObject({ sendBlocked: true, repositoryHighlight: false, messageTone: "status" })
+    expect(newSessionDisplayView({ ...base, workspaceStatus: "error", errorMessage: "Inventory down" })).toMatchObject({ sendBlocked: true, refreshHighlight: true, messageTone: "alert", message: "Inventory down" })
+    expect(newSessionDisplayView({ ...base, repositoryRequired: false, originUnavailable: true })).toMatchObject({ sendBlocked: true, messageTone: "alert" })
+  })
+})
+
+describe("Dot-originated steer display and receipts", () => {
+  test("strips transport markup and preserves code blocks without inventing absent text", () => {
+    const clean = dotSteerDisplay({
+      kind: "synthetic",
+      id: "msg_v_argo",
+      description: "Install and verify the pinned official Argo CD MCP in Work project config",
+      text: "<shared-context>\nUser evidence:\nfoo\n</shared-context>\n\n<system-update>{\"autonomy\":{\"mode\":\"normal\"}}</system-update>\n<transcript_evidence>\nUser: check Argo CD\n</transcript_evidence>\n\nKeep `<system-update>` inside code and run `argocd mcp`.\n<!-- trace:123 -->",
+      created: 1,
+    })
+    expect(clean?.text).toBe("User: check Argo CD\n\nKeep `<system-update>` inside code and run `argocd mcp`.")
+    expect(dotSteerDisplay({
+      kind: "synthetic",
+      id: "msg_v_empty",
+      description: "Short title",
+      text: "<system-update>{}</system-update>\n<!-- comment -->",
+      created: 2,
+    })).toBeUndefined()
+  })
+
+  test("excludes non-steer synthetic records and formats Dot steer receipts without human authorship", () => {
+    expect(dotSteerDisplay({ kind: "synthetic", id: "m1", description: "Parent session history snapshot", text: "Recent parent session history:\nHi", created: 1 })).toBeUndefined()
+    expect(dotSteerDisplay({ kind: "synthetic", id: "m2", description: "Goal · steer", text: "Continue", metadata: { autonomy: { goal: true } }, created: 1 })).toBeUndefined()
+    expect(dotSteerDisplay({ kind: "synthetic", id: "m3", description: "Project notification", text: "Started", metadata: { source: "project_notification" }, created: 1 })).toBeUndefined()
+    expect(dotSteerDisplay({ kind: "synthetic", id: "m4", description: "Subagent message", text: "From parent", metadata: { source: "subagent_parent", kind: "message" }, created: 1 })).toBeUndefined()
+    expect(dotSteerDisplay({ kind: "synthetic", id: "m5", description: "Peer", text: "Hi", metadata: { dots: { origin: "dots-peer", profile: "p", dotID: "d", threadID: "t", itemID: "i" } }, created: 1 })).toBeUndefined()
+    expect(dotSteerDisplay({ kind: "synthetic", id: "m6", description: "Audit", text: "Read 1 B", metadata: { dots: { operation: "read" } }, created: 1 })).toBeUndefined()
+    expect(dotSteerDisplay({ kind: "synthetic", id: "m7", text: "No description internal steer", created: 1 })).toBeUndefined()
+    expect(dotSteerDisplay({ kind: "synthetic", id: "m8", description: "Queued", text: "Later", delivery: "queue", pending: true, created: 1 })).toBeUndefined()
+
+    expect(dotSteerReceipt(false, undefined, false)).toBeUndefined()
+    expect(dotSteerReceipt(true, "steer", false)).toMatchObject({ state: "processing", label: "Sent" })
+    expect(dotSteerReceipt(true, "queue", false)).toMatchObject({ state: "queued", label: "Sent" })
+    expect(dotSteerReceipt(false, undefined, true)).toMatchObject({ state: "processing", label: "Sent" })
+    for (const receipt of [dotSteerReceipt(true, "steer", false), dotSteerReceipt(false, undefined, true)]) expect(JSON.stringify(receipt)).not.toContain("Dot")
+
+    const steerMsg = { kind: "synthetic" as const, id: "msg_dot", description: "Steer", text: "Inspect Argo CD", created: 2 }
+    expect(latestPromptProcessing("running", [{ kind: "user", id: "msg_u", text: "Hi", state: "consumed", created: 1 }, steerMsg], "msg_dot")).toBe(true)
+    expect(latestPromptProcessing("running", [{ kind: "user", id: "msg_u", text: "Hi", state: "consumed", created: 1 }, steerMsg], "msg_u")).toBe(false)
+    expect(capturedChangesVisible("running", [{ kind: "assistant", id: "msg_a", parts: [], created: 1 }, steerMsg], "msg_a")).toBe(true)
+  })
+})
+
+test("assistant copy text joins the non-empty reply text parts and ignores reasoning and tool output", () => {
+  expect(assistantCopyText({ parts: [{ kind: "reasoning", text: "thinking" }, { kind: "text", text: "First **reply**" }, { kind: "tool" }, { kind: "text", text: "  " }, { kind: "text", text: "Second" }] })).toBe("First **reply**\n\nSecond")
+  expect(assistantCopyText({ parts: [{ kind: "tool" }] })).toBe("")
 })

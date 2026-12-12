@@ -1,8 +1,8 @@
 # YCoding
 
-[![Latest release](https://img.shields.io/github/v/release/Althenia/ycoding?style=flat&color=67D7A4)](https://github.com/Althenia/ycoding/releases/latest)
+[![Releases](https://img.shields.io/github/v/release/Althenia/ycoding?style=flat&color=67D7A4)](https://github.com/Althenia/ycoding/releases)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](./LICENSE)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-supported-lightgrey)](https://github.com/Althenia/ycoding/releases/latest)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Linux-supported-lightgrey)](https://github.com/Althenia/ycoding/releases)
 [![Docs](https://img.shields.io/badge/docs-ycoding.althenia.app-67D7A4)](https://ycoding.althenia.app/docs)
 
 **A terminal-first coding agent that runs on your own machine.** YCoding keeps every Session durable, lets you decide how much it may do on its own, and puts the same local runtime in your browser and on your phone when you step away from the terminal.
@@ -27,7 +27,7 @@ Latency and client-timing telemetry stays in local SQLite and is disabled until 
 - **Many providers.** OpenAI, Anthropic, Google, GitHub Copilot, Muse (Meta), OpenRouter, xAI, Amazon Bedrock, Azure, Mistral, Groq, and more, plus any OpenAI-compatible endpoint.
 - **Your phone as a remote.** The Focus workspace puts Sessions, Usage, and Settings in a collapsible desktop rail or a three-item phone bar, with explicit New session and Back actions. Enroll your machine once, then read transcripts, send prompts, and answer permissions, guardrail reviews, and questions from any browser or the installable phone app, with opt-in push alerts when a Session needs you.
 - **Repository-native customization.** Agents, commands, skills, hooks, plugins, and MCP servers live next to your code.
-- **Browser and computer control.** Work in [paired Chrome tabs or agent-owned tabs](./docs/browser-extension.md) and in [scoped macOS windows](./docs/computer-use.md), with per-site and per-tool permissions.
+- **YCoding Interaction.** On macOS, approve one Chrome tab or window at a time for the `interaction` tool. [Connect the bundled extension](./docs/browser-extension.md#connect-chrome) from its popup and allow the Chrome profile once on your Mac after the match codes agree; enrollment does not grant tab access.
 - **Workspace memory.** Save and search [linked Markdown knowledge](./docs/memory.md) with an offline graph, kept separate from transcripts and prompts.
 - **Next-message prediction.** Run `/suggest [hint]` in the TUI or web composer to get a suggested next message from recent conversation text, optionally with project or global memory: fill, never send.
 - **Prompt drafts.** Run `/prompt <intent>` in the TUI or web composer to turn a rough intent into one draft prompt for review. Choose a mode and, optionally, project or global memory: fill, never send.
@@ -41,7 +41,7 @@ Latency and client-timing telemetry stays in local SQLite and is disabled until 
 curl -fsSL https://ycoding.althenia.app/install.sh | sh
 ```
 
-The installer downloads the latest release, verifies its SHA-256 checksum, and installs `ycoding` in `~/.local/bin`. Follow the PATH instructions it prints, then open a new terminal in your project:
+On a new installation, the installer downloads the highest stable Rust release, verifies its SHA-256 checksum, and installs `ycoding` in `~/.local/bin`. Follow the PATH instructions it prints, then open a new terminal in your project:
 
 ```sh
 ycoding
@@ -49,7 +49,7 @@ ycoding
 
 Type `/connect` in the composer to add a provider profile, then describe your task.
 
-**Windows (x64):** download the ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases/latest), extract `ycoding.exe`, and run it in your terminal.
+**Windows:** Windows release builds are paused until the native runtime supports Windows.
 
 Run a single prompt without opening the interface:
 
@@ -57,7 +57,7 @@ Run a single prompt without opening the interface:
 ycoding --model <[profile#]provider/model[#variant]> "Explain this repository"
 ```
 
-Keep up to date with `ycoding update`. See [installation](https://ycoding.althenia.app/docs/installation) for macOS permissions, quarantine, and upgrade notes.
+Run `ycoding update` to stay on your existing edition: Bun updates to Bun 0.12.2, and Rust checks for stable Rust releases. The shell installer leaves Bun in place unless you pass `--replace-bun`. A clean Rust installation uses a separate store and does not import Bun data. See [installation](https://ycoding.althenia.app/docs/installation) for version selection, signature checks, and switching editions.
 
 ## Three surfaces, one runtime
 
@@ -80,7 +80,7 @@ See [remote workspace](https://ycoding.althenia.app/docs/usage/remote) for sign-
 
 ### macOS desktop app
 
-Build a native window from source with `bun run build:desktop -- --outdir=<fresh-directory>`. At startup, choose **Start my own backend** (a private bundled backend that stops when the window closes) or **Connect to a shared backend** (an explicit local URL or the running managed service, left running on close). It uses the same native client and events as the terminal, not the relay. Release archives do not include it. See [packages/desktop](./packages/desktop/README.md).
+Download the separate signed Apple silicon Desktop ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases), or build it from source with `bun run build:desktop -- --outdir=<fresh-directory>`. At startup, choose **Start my own backend** (a private bundled backend that stops when the window closes) or **Connect to a shared backend** (an explicit local URL or the running managed service, left running on close). It uses the same native client and events as the terminal, not the relay. See [packages/desktop](./packages/desktop/README.md).
 
 ### Native Dots access
 

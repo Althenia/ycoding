@@ -44,17 +44,17 @@ describe("transcript activity and queued input", () => {
   test("shows activity in the transcript, never in the composer, and labels queued input once", async () => {
     const page = await open("light", "&requests=form&queued=1")
     try {
-      await until(page, `document.querySelector('.transcript-activity__status') !== null && document.querySelector('.transcript-message:has([data-delivery-state="queued"])') !== null`)
+      await until(page, `document.querySelector('.transcript-activity__status') !== null && document.querySelector('.transcript-message:has(.delivery-status[data-state="queued"])') !== null`)
       const state = await page.evaluate(`(() => {
         const activity = document.querySelector('.transcript-activity')
-        const queued = [...document.querySelectorAll('.transcript-message:has([data-delivery-state="queued"])')]
+        const queued = [...document.querySelectorAll('.transcript-message:has(.delivery-status[data-state="queued"])')]
         return {
           slots: document.querySelectorAll('.session-status__slot').length,
           activityInScroll: !!activity?.closest('.workspace__scroll'),
           activity: activity?.textContent.trim() ?? '',
           composerStatus: document.querySelectorAll('.composer [role="status"]:not(.transcript-message__receipt):not(.session-status__announce)').length,
           queued: queued.length,
-          queuedLabels: queued.reduce((count, row) => count + [...row.querySelectorAll('*')].filter((element) => [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim() === 'Queued')).length, 0),
+          queuedLabels: queued.reduce((count, row) => count + [...row.querySelectorAll('.transcript-message__receipt')].filter((element) => element.getAttribute('title')?.startsWith('Queued for processing')).length, 0),
         }
       })()`)
       expect(state).toEqual({ slots: 0, activityInScroll: true, activity: "Waiting for your decision", composerStatus: 0, queued: 1, queuedLabels: 1 })
@@ -77,6 +77,28 @@ describe("inline images", () => {
       await page.evaluate(`document.querySelector('.transcript-message__bubble .transcript-image').click()`)
       await until(page, `document.querySelector('dialog.transcript-lightbox[open]') !== null`)
       expect(await page.evaluate(`document.querySelector('dialog.transcript-lightbox').getAttribute('aria-label')`)).toBe("Image: layout-1.png")
+    } finally { await page.close() }
+  }, 30_000)
+
+  test("a sent thumbnail opens the full-size image fitted to the viewport and Close, Escape and the backdrop dismiss it back to the thumbnail", async () => {
+    const page = await open("light", "&images=1")
+    try {
+      const thumbnail = `document.querySelector('.transcript-message__bubble .transcript-image')`
+      const opened = `document.querySelector('dialog.transcript-lightbox[open]')`
+      await page.evaluate(`${thumbnail}.scrollIntoView({ block: 'center' })`)
+      await until(page, `${thumbnail}?.querySelector('img')?.complete === true`)
+      for (const dismiss of ["close", "escape", "backdrop"] as const) {
+        await page.evaluate(`${thumbnail}.focus(); ${thumbnail}.click()`)
+        await until(page, `${opened}?.querySelector('.overlay__body img')?.complete === true`)
+        await until(page, `${opened}.getAnimations({ subtree: true }).every((animation) => animation.playState !== 'running')`)
+        const dialog = await page.evaluate(`(() => { const d = ${opened}; const image = d.querySelector('.overlay__body img'); const box = image.getBoundingClientRect(); return { role: d.getAttribute('role'), modal: d.getAttribute('aria-modal'), label: d.getAttribute('aria-label'), close: d.querySelector('.overlay__close')?.getAttribute('aria-label') ?? '', fitted: box.width <= innerWidth && box.height <= innerHeight && (box.width >= Math.min(image.naturalWidth, innerWidth * 0.9) || box.height >= Math.min(image.naturalHeight, innerHeight * 0.75)), full: image.src === ${thumbnail}.querySelector('img').src } })()`)
+        expect(dialog).toEqual({ role: "dialog", modal: "true", label: "Image: layout-1.png", close: "Close image", fitted: true, full: true })
+        if (dismiss === "close") await page.evaluate(`${opened}.querySelector('.overlay__close').click()`)
+        if (dismiss === "escape") await page.pressEscape()
+        if (dismiss === "backdrop") await page.evaluate(`${opened}.dispatchEvent(new MouseEvent('click', { bubbles: true }))`)
+        await until(page, `${opened} === null`)
+        expect(await page.evaluate(`document.activeElement === ${thumbnail}`)).toBe(true)
+      }
     } finally { await page.close() }
   }, 30_000)
 })
@@ -131,7 +153,7 @@ for (const theme of ["light", "dark"] as const) {
               insetStart: Math.round(card.left - content),
               insetEnd: Math.round(content + scroller.clientWidth - card.right),
               scrollerBelowCard: box.bottom >= card.bottom - 1,
-              clear: [named('Send answer', button('Send answer')), named('Cancel', button('Cancel')), named('queued bubble', document.querySelector('.transcript-message:has([data-delivery-state="queued"]) .transcript-message__bubble')), named('activity row', document.querySelector('.transcript-activity'))],
+              clear: [named('Send answer', button('Send answer')), named('Cancel', button('Cancel')), named('queued bubble', document.querySelector('.transcript-message:has(.delivery-status[data-state="queued"]) .transcript-message__bubble')), named('activity row', document.querySelector('.transcript-activity'))],
               cardTop: Math.round(card.top),
             }
           })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, placeholder: (decodeString)(record["placeholder"]), radius: (decodeNumber)(record["radius"]), shadow: (decodeString)(record["shadow"]), fieldBorder: (decodeString)(record["fieldBorder"]), insetStart: (decodeNumber)(record["insetStart"]), insetEnd: (decodeNumber)(record["insetEnd"]), scrollerBelowCard: (decodeBoolean)(record["scrollerBelowCard"]), clear: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeString)(record["name"]), bottom: (decodeNumber)(record["bottom"]) } }))(record["clear"]), cardTop: (decodeNumber)(record["cardTop"]) } })
@@ -155,7 +177,7 @@ for (const theme of ["light", "dark"] as const) {
           await Bun.sleep(600)
           const layout = await page.evaluate(`(() => {
             const card = document.querySelector('.composer .composer__row').getBoundingClientRect()
-            return { queued: Math.round(document.querySelector('.transcript-message:has([data-delivery-state="queued"]) .transcript-message__bubble').getBoundingClientRect().bottom), cardTop: Math.round(card.top), scrollerVisible: card.top > document.querySelector('.workspace__scroll').getBoundingClientRect().top }
+            return { queued: Math.round(document.querySelector('.transcript-message:has(.delivery-status[data-state="queued"]) .transcript-message__bubble').getBoundingClientRect().bottom), cardTop: Math.round(card.top), scrollerVisible: card.top > document.querySelector('.workspace__scroll').getBoundingClientRect().top }
           })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, queued: (decodeNumber)(record["queued"]), cardTop: (decodeNumber)(record["cardTop"]), scrollerVisible: (decodeBoolean)(record["scrollerVisible"]) } })
           expect(layout.scrollerVisible).toBe(true)
           expect(layout.queued).toBeLessThanOrEqual(layout.cardTop)

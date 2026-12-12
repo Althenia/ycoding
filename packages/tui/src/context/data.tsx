@@ -1698,6 +1698,29 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           projectPending(pending)
           break
         }
+        case "session.input.withdrawn":
+        case "session.input.deleted": {
+          removePending(event.data.sessionID, event.data.inputID)
+          setStore(
+            "session",
+            "input",
+            event.data.sessionID,
+            (store.session.input[event.data.sessionID] ?? []).filter((id) => id !== event.data.inputID),
+          )
+          message.update(event.data.sessionID, (draft, index) => {
+            const position = index.get(event.data.inputID)
+            if (position === undefined) return
+            draft.splice(position, 1)
+            index.clear()
+            draft.forEach((message, indexValue) => index.set(message.id, indexValue))
+          })
+          break
+        }
+        case "session.input.steered": {
+          const position = (store.session.pending[event.data.sessionID] ?? []).findIndex((item) => item.id === event.data.inputID)
+          if (position !== -1) setStore("session", "pending", event.data.sessionID, position, "delivery", "steer")
+          break
+        }
         case "session.input.consumed":
           message.update(event.data.sessionID, (draft, index) => {
             event.data.inputIDs.forEach((inputID) => {
@@ -2247,6 +2270,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           break
         }
         case "guardrail.deferred":
+        case "guardrail.cancelled":
           setStore(
             "session",
             "guardrail",
@@ -2823,6 +2847,19 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           invalidate(sessionID: string) {
             sync.invalidate(`session.guardrail:${sessionID}`)
           },
+          refresh(sessionID: string) {
+            sync.invalidate(`session.guardrail:${sessionID}`)
+            return result.session.guardrail.sync(sessionID)
+          },
+          remove(sessionID: string, requestID: string) {
+            const rootID = resolveRoot(sessionID)
+            setStore(
+              "session",
+              "guardrail",
+              rootID,
+              (store.session.guardrail[rootID] ?? []).filter((request) => request.id !== requestID),
+            )
+          },
         },
         review: {
           list(sessionID: string) {
@@ -3315,6 +3352,9 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         if (details.type === "server.connected") {
           void syncActivity()
           sourceEpoch = details.sourceEpoch
+          Object.keys(store.session.guardrail).forEach((rootID) => {
+            void result.session.guardrail.refresh(rootID).catch(() => undefined)
+          })
           const mutations = new Map<string, DataSessionStatus>()
           activeSnapshot = mutations
           // Durable task state is broader than execution activity: waiting and cancelling children

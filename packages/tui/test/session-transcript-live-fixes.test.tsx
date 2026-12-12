@@ -9,8 +9,7 @@ import type {
   SessionTodoInfo,
   YCodingEvent,
 } from "@ycoding-ai/client"
-import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
-import { Global } from "@ycoding-ai/core/global"
+import { FrontendPaths } from "../src/frontend-paths"
 import { Effect, FileSystem } from "effect"
 import { createEffect } from "solid-js"
 import type { useData } from "../src/context/data"
@@ -68,7 +67,7 @@ const guardrailRequest = {
   resources: ["/etc/hosts"],
   ruleIDs: ["workspace"],
   reason: "write outside workspace",
-  standard: true,
+  standard: true, created: 1_000,
 }
 
 const yoloGoal: SessionAutonomyView = localAutonomyView(autonomyState({ permissions: "yolo", guardrails: "yolo", answers: "yolo", goal: { text: "Keep todos in the sidebar", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 5 } }))
@@ -795,7 +794,7 @@ test.each([sessionID, "ses_provenance_child"])("renders only %s rejections in ti
           { sessionID: "ses_provenance_child", created: 40, eventID: "evt_child_order", ruleID: "standard.review.project-deletion", confidence: 0.96 },
         ],
       } })
-      if (/\/guardrail\/request$/.test(url.pathname)) return json({ data: [{ id: "grq_family_pending", rootSessionID: sessionID, sessionID: "ses_provenance_child", action: "shell", resources: ["pending"], ruleIDs: ["custom-pending"], reason: "FAMILY PENDING REVIEW", standard: false }] })
+      if (/\/guardrail\/request$/.test(url.pathname)) return json({ data: [{ id: "grq_family_pending", rootSessionID: sessionID, sessionID: "ses_provenance_child", action: "shell", resources: ["pending"], ruleIDs: ["custom-pending"], reason: "FAMILY PENDING REVIEW", standard: false, created: 1_000 }] })
       const mapped = new URL(url)
       mapped.pathname = mapped.pathname.replace(viewID, sessionID)
       return base(mapped)
@@ -2599,7 +2598,7 @@ async function renderMeasuredScreen(input: {
 
   const events = createEventStream()
   const calls = createFetch(input.route, events)
-  const server = Bun.serve({ port: 0, fetch: (request) => calls.fetch(request), idleTimeout: 30 })
+  const server = calls.listen()
   const { run } = await import("../src/app")
   const task = Effect.runPromise(
     run({
@@ -2609,7 +2608,7 @@ async function renderMeasuredScreen(input: {
       args: { sessionID },
       terminalHandoff: async () => ({ renderer: setup.renderer, mode: null, complete: () => {} }),
       log: () => {},
-    }).pipe(Effect.provide(AppNodeBuilder.build(Global.node)), Effect.provide(FileSystem.layerNoop({}))),
+    }).pipe(Effect.provide(FrontendPaths.layer), Effect.provide(FileSystem.layerNoop({}))),
   )
 
   setup.renderer.start()

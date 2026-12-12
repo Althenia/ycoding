@@ -40,6 +40,7 @@ import {
   readAutonomy,
   readAutonomyState,
   autonomyModeParts,
+  goalProgressLabel,
   readReviewItems,
   readGuardrailRequests,
   readPermissionRequests,
@@ -1214,6 +1215,21 @@ describe("snapshot readers", () => {
       expect(readAutonomyState({ data: { mode: "normal", ...old } })).toBeUndefined()
   })
 
+  test("reads goal phase, rework, stalls and failure accounting into one progress label", () => {
+    const state = readAutonomyState({ data: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", goal: {
+      text: "Ship", status: "active", iteration: 2, noProgress: 0, maxNoProgress: 3, phase: "stalled", rework: 3,
+      reworkOpen: [{ unit: "lane F", reason: "attempt 1 failed" }], stalls: 1,
+      failure: { fingerprint: "tool.stalled:tool/shell", class: "tool.stalled", unit: "tool/shell", count: 2, recovering: false },
+    } } })
+    expect(state?.goal).toEqual({
+      text: "Ship", status: "active", iteration: 2, noProgress: 0, maxNoProgress: 3, phase: "stalled", rework: 3, reworkOpen: 1, stalls: 1,
+      failure: { class: "tool.stalled", unit: "tool/shell", count: 2 },
+    })
+    expect(goalProgressLabel(state!.goal!)).toBe("active · iteration 2 · no progress 0/3 · stalled · rework 3 (1 open) · 1 stalled stopped · failure tool.stalled on tool/shell ×2")
+    expect(goalProgressLabel({ text: "Ship", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3, phase: "waiting", wait: "child" })).toBe("active · iteration 1 · no progress 0/3 · waiting on child")
+    expect(goalProgressLabel({ text: "Ship", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3 })).toBe("active · iteration 1 · no progress 0/3")
+  })
+
   test("names the effective modes before goal and defer", () => {
     const goal = { text: "Ship", status: "active" as const, iteration: 1, noProgress: 0, maxNoProgress: 3 }
     expect(autonomyModeParts(manualAll)).toEqual(["Autonomous Manual"])
@@ -1709,4 +1725,86 @@ test("ignores settled receipts without their existing execute part and reads sna
   expect(readProjectedMessage({ id: "msg_a", type: "assistant", agent: "build", model: { id: "model", providerID: "provider" }, time: { created: 1 }, content: [
     { type: "tool", id: "outer", name: "execute", state: { status: "completed", input: {}, structured: { toolCalls: [invocation] }, content: [] }, time: { created: 1, ran: 1, completed: 2 } },
   ] })).toMatchObject({ parts: [{ structured: { toolCalls: [invocation] } }] })
+})
+
+test("preserves synthetic delivery and hides empty Dot steers without inventing text", () => {
+  const admitted = apply(createSessionView("ses_a"), "session.input.admitted", {
+    inputID: "msg_dot_steer",
+    input: {
+      type: "synthetic",
+      delivery: "steer",
+      data: {
+        description: "Install and verify the pinned official Argo CD MCP in Work project config",
+        text: "Install and verify by inspecting Work config.",
+      },
+    },
+  })
+  expect(admitted.messages[0]).toMatchObject({
+    kind: "synthetic",
+    id: "msg_dot_steer",
+    delivery: "steer",
+    pending: true,
+    description: "Install and verify the pinned official Argo CD MCP in Work project config",
+    text: "Install and verify by inspecting Work config.",
+  })
+  expect(transcriptMessageVisible(admitted.messages[0]!)).toBe(true)
+
+  const pending = readPendingInputs({
+    data: [{
+      id: "msg_dot_pending",
+      sessionID: "ses_a",
+      type: "synthetic",
+      delivery: "steer",
+      timeCreated: 10,
+      data: { description: "Pending steer", text: "Check logs" },
+    }],
+  }, "ses_a")
+  expect(pending?.[0]).toMatchObject({ kind: "synthetic", delivery: "steer", pending: true })
+
+  const emptySteer = readProjectedMessage({
+    id: "msg_dot_empty",
+    type: "synthetic",
+    description: "Only a title",
+    text: "<system-update>{\"autonomy\":{}}</system-update>",
+    time: { created: 11 },
+  })!
+  expect(transcriptMessageVisible(emptySteer)).toBe(false)
+})
+
+test("guardrail reviews carry their creation time and a cancelled or expired event removes the card with a did-not-run notice", () => {
+  const review = { id: "grq_a", sessionID: "ses_a", action: "shell", resources: ["rm -rf trash"], reason: "Deletion", hardReview: true, created: 1_000 }
+  expect(readGuardrailRequests({ data: [review] }, 9)[0]).toMatchObject({ id: "grq_a", created: 1_000, askedAt: 9 })
+  const asked = apply(createSessionView("ses_a"), "guardrail.asked", review)
+  expect(asked.requests[0]).toMatchObject({ kind: "guardrail", created: 1_000 })
+  for (const reason of ["cancelled", "expired", undefined] as const) {
+    const closed = apply(asked, "guardrail.cancelled", { rootSessionID: "ses_a", sessionID: "ses_a", requestID: "grq_a", ...(reason ? { reason } : {}) }, 5)
+    expect(closed.requests).toEqual([])
+    expect(closed.messages.at(-1)).toMatchObject({ kind: "notice", notice: "guardrail-closed", text: reason === "expired" ? "Guardrail review expired. The action did not run." : "Guardrail review cancelled. The action did not run." })
+  }
+  expect(apply(createSessionView("ses_a"), "guardrail.cancelled", { requestID: "grq_unknown", reason: "expired" }).messages).toEqual([])
+})
+
+test("only Dots native input metadata marks a user message as Dot-originated with its delivery", () => {
+  const dotsInput = (origin: string, delivery: string) => ({ dotsInput: { origin, delivery } })
+  expect(readProjectedMessage({ id: "msg_a", type: "user", text: "a", metadata: dotsInput("dots-native", "steer"), time: { created: 1 } })).toMatchObject({ dotsDelivery: "steer" })
+  expect(readProjectedMessage({ id: "msg_b", type: "user", text: "b", metadata: dotsInput("dots-native", "queue"), time: { created: 1 } })).toMatchObject({ dotsDelivery: "queue" })
+  for (const metadata of [undefined, dotsInput("remote", "steer"), dotsInput("dots-native", "later"), { nativeSource: { kind: "dots-native" } }])
+    expect(readProjectedMessage({ id: "msg_c", type: "user", text: "c", metadata, time: { created: 1 } })).not.toHaveProperty("dotsDelivery")
+  const admitted = apply(createSessionView("ses_a"), "session.input.admitted", { inputID: "msg_d", input: { type: "user", data: { text: "d", metadata: dotsInput("dots-native", "steer") }, delivery: "steer" } })
+  expect(admitted.messages[0]).toMatchObject({ kind: "user", dotsDelivery: "steer", delivery: "steer" })
+  expect(readPendingInputs({ data: [{ id: "msg_e", sessionID: "ses_a", type: "user", timeCreated: 1, delivery: "queue", data: { text: "e", metadata: dotsInput("dots-native", "queue") } }] }, "ses_a")?.[0]).toMatchObject({ dotsDelivery: "queue" })
+})
+
+test("a guardrail review without a creation time keeps its identity, reason and actions and a re-published ask keeps one pending card", () => {
+  const legacy = { id: "grq_old", sessionID: "ses_a", rootSessionID: "ses_a", action: "shell", resources: ["rm -rf trash"], reason: "Deletion", hardReview: true }
+  const listed = readGuardrailRequests({ data: [legacy, { ...legacy, id: "grq_bad", created: "soon" }] }, 9)
+  expect(listed).toMatchObject([{ kind: "guardrail", id: "grq_old", sessionID: "ses_a", reason: "Deletion", hardReview: true, resources: ["rm -rf trash"] }, { id: "grq_bad" }])
+  expect(listed.map((request) => "created" in request)).toEqual([false, false])
+  const asked = apply(createSessionView("ses_a"), "guardrail.asked", legacy)
+  expect(asked.requests).toHaveLength(1)
+  expect(asked.requests[0]).not.toHaveProperty("created")
+  const timed = apply(createSessionView("ses_a"), "guardrail.asked", { ...legacy, created: 1_000 })
+  const retried = apply(timed, "guardrail.asked", { ...legacy, created: 1_000 }, 7)
+  expect(retried.requests).toMatchObject([{ id: "grq_old", created: 1_000 }])
+  expect(retried.messages).toEqual(timed.messages)
 })

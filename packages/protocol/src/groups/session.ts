@@ -22,8 +22,10 @@ import {
   HistoryPrunedError,
   InvalidCursorError,
   InvalidRequestError,
+  MessageDeleteRefusedError,
   MessageNotFoundError,
   ModelSwitchBlockedError,
+  PendingInputNotFoundError,
   ServiceUnavailableError,
   SessionBusyError,
   SessionNotFoundError,
@@ -179,13 +181,35 @@ export const SessionAutonomyMode = Schema.Literals(["normal"]).annotate({
 export const SessionAutonomyGoalStatus = Schema.Literals(["active", "completed", "stopped", "exhausted"]).annotate({
   identifier: "SessionAutonomyGoalStatus",
 })
+const GoalCount = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+export const SessionAutonomyGoalPhase = Schema.Literals(["active", "waiting", "rework", "stalled"]).annotate({
+  identifier: "SessionAutonomyGoalPhase",
+})
+export const SessionAutonomyGoalFailure = Schema.Struct({
+  fingerprint: Schema.String,
+  class: Schema.String,
+  unit: Schema.String,
+  count: PositiveInt,
+  recovering: Schema.Boolean,
+}).annotate({ identifier: "SessionAutonomyGoalFailure" })
+export const SessionAutonomyGoalRecovery = Schema.Struct({
+  condition: Schema.String,
+  seen: Schema.Array(Schema.Struct({ fingerprint: Schema.String, count: PositiveInt })),
+}).annotate({ identifier: "SessionAutonomyGoalRecovery" })
 export const SessionAutonomyGoal = Schema.Struct({
   text: Schema.String,
   status: SessionAutonomyGoalStatus,
-  iteration: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  noProgress: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  iteration: GoalCount,
+  noProgress: GoalCount,
   maxNoProgress: PositiveInt,
   lastProgressDigest: Schema.String.pipe(Schema.optional),
+  phase: SessionAutonomyGoalPhase.pipe(Schema.optional),
+  wait: Schema.Literals(["child", "shell", "review"]).pipe(Schema.optional),
+  rework: GoalCount.pipe(Schema.optional),
+  reworkOpen: Schema.Array(Schema.Struct({ unit: Schema.String, reason: Schema.String })).pipe(Schema.optional),
+  stalls: GoalCount.pipe(Schema.optional),
+  failure: SessionAutonomyGoalFailure.pipe(Schema.optional),
+  recovery: SessionAutonomyGoalRecovery.pipe(Schema.optional),
 }).annotate({ identifier: "SessionAutonomyGoal" })
 export const SessionAutonomyDefer = Schema.Struct({}).pipe(Schema.decodeTo(Schema.Struct({}), {
   decode: SchemaGetter.transform(() => ({})),
@@ -1115,6 +1139,38 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
         ),
     )
     .add(
+      HttpApiEndpoint.delete("session.pending.remove", "/api/session/:sessionID/pending/:messageID", {
+        params: { sessionID: Session.ID, messageID: SessionMessage.ID },
+        success: HttpApiSchema.NoContent,
+        error: [SessionNotFoundError, PendingInputNotFoundError, InvalidRequestError],
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.pending.remove",
+            summary: "Remove a pending user input",
+            description:
+              "Withdraw one unconsumed user input before promotion. The input never becomes a message and the running execution is neither woken nor interrupted. Fails with 404 when the input is already promoted, withdrawn or unknown, and with 400 for synthetic or compaction work.",
+          }),
+        ),
+    )
+    .add(
+      HttpApiEndpoint.post("session.pending.steer", "/api/session/:sessionID/pending/:messageID/steer", {
+        params: { sessionID: Session.ID, messageID: SessionMessage.ID },
+        success: HttpApiSchema.NoContent,
+        error: [SessionNotFoundError, PendingInputNotFoundError, InvalidRequestError],
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.pending.steer",
+            summary: "Promote a pending user input to a steer",
+            description:
+              "Make one unconsumed user input a steer and wake the Session so it promotes at the next safe step boundary, immediately when idle. Steering an input that already steers appends no event and still wakes. Fails with 404 when the input is already promoted, withdrawn or unknown, and with 400 for synthetic or compaction work.",
+          }),
+        ),
+    )
+    .add(
       HttpApiEndpoint.get("session.instructions.entry.list", "/api/session/:sessionID/instructions/entries", {
         params: { sessionID: Session.ID },
         success: Schema.Struct({ data: Schema.Array(InstructionEntry.Info) }),
@@ -1298,6 +1354,19 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
             description: "Retrieve one projected message owned by the Session.",
           }),
         ),
+    )
+    .add(
+      HttpApiEndpoint.delete("session.deleteMessage", "/api/session/:sessionID/message/:messageID", {
+        params: { sessionID: Session.ID, messageID: SessionMessage.ID },
+        success: HttpApiSchema.NoContent,
+        error: [SessionNotFoundError, MessageNotFoundError, MessageDeleteRefusedError],
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(OpenApi.annotations({
+          identifier: "session.deleteMessage",
+          summary: "Delete an unread sent message",
+          description: "Delete one direct user message only if it belongs to this Session and has not been consumed. Eligibility is checked in the deletion transaction.",
+        })),
     )
     .annotateMerge(
       OpenApi.annotations({

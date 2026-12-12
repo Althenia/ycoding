@@ -193,11 +193,11 @@ test("sidebar collapse and reopen retain the actual virtual row and transcript a
     await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel',{deltaY:-500,bubbles:true})); root.scrollTop=400; root.dispatchEvent(new Event('scroll')); const rail=document.querySelector('.workspace__rail-body'); rail.scrollTop=500; rail.dispatchEvent(new Event('scroll')); })()`)
     await frames(page, 8)
     await page.evaluate(`${anchor}; (() => {const rail=document.querySelector('.workspace__rail-body'), bounds=rail.getBoundingClientRect(); const row=[...rail.querySelectorAll('.session-list__row')].find(row=>row.getBoundingClientRect().top>=bounds.top); window.railAnchor=row; window.railTop=row.getBoundingClientRect().top; })()`)
-    await page.evaluate(`document.querySelector('[aria-label="Hide workspace sidebar"]').click()`)
+    await page.evaluate(`document.querySelector('[aria-label="Hide session list"]').click()`)
     await frames(page, 8)
     const held = await page.evaluate(`({shift:Math.abs(window.readingAnchor.getBoundingClientRect().top-window.readingTop),focus:document.activeElement?.getAttribute('aria-label')??document.activeElement?.tagName})`, (value: unknown) => { const record = decodeRecord(value); return { ...record, shift: (decodeNumber)(record["shift"]), focus: (decodeString)(record["focus"]) } })
     expect(held.shift, `focused ${held.focus}`).toBeLessThanOrEqual(1)
-    await page.evaluate(`document.querySelector('[aria-label="Show workspace sidebar"]').click()`)
+    await page.evaluate(`document.querySelector('[aria-label="Show session list"]').click()`)
     await frames(page, 8)
     expect(await page.evaluate(`window.railAnchor.isConnected`)).toBe(true)
     expect(await page.evaluate(`Math.abs(window.railAnchor.getBoundingClientRect().top-window.railTop)`)).toBeLessThanOrEqual(1)
@@ -225,13 +225,13 @@ test("a width reflow keeps the reading anchor whether the re-wrapping row is abo
         await frames(page, 8)
         const before = await page.evaluate(readerState, (value: unknown) => { const record = decodeRecord(value); return { ...record, anchor: (decodeString)(record["anchor"]), top: (decodeNumber)(record["top"]), replyHeight: (decodeNumber)(record["replyHeight"]), replyPosition: (decodeString)(record["replyPosition"]) } })
         expect(before.replyPosition, `${width} ${position}`).toBe(position)
-        await page.evaluate(`document.querySelector('[aria-label="Hide workspace sidebar"]').click()`)
+        await page.evaluate(`document.querySelector('[aria-label="Hide session list"]').click()`)
         await frames(page, 8)
         const hidden = await page.evaluate(readerState, (value: unknown) => { const record = decodeRecord(value); return { ...record, anchor: (decodeString)(record["anchor"]), top: (decodeNumber)(record["top"]), replyHeight: (decodeNumber)(record["replyHeight"]) } })
         if(hidden.replyHeight!==before.replyHeight) reflows++
         expect(hidden.anchor, `${width} ${position} hide`).toBe(before.anchor)
         expect(Math.abs(hidden.top - before.top), `${width} ${position} hide`).toBeLessThanOrEqual(1)
-        await page.evaluate(`document.querySelector('[aria-label="Show workspace sidebar"]').click()`)
+        await page.evaluate(`document.querySelector('[aria-label="Show session list"]').click()`)
         await frames(page, 8)
         const shown = await page.evaluate(readerState, (value: unknown) => { const record = decodeRecord(value); return { ...record, anchor: (decodeString)(record["anchor"]), top: (decodeNumber)(record["top"]) } })
         expect(shown.anchor, `${width} ${position} show`).toBe(before.anchor)
@@ -255,7 +255,7 @@ test("ordinary growth of a row across the fold does not drag the reader after a 
         await frames(page, 2)
       }
       if (resized) {
-        await page.evaluate(`document.querySelector('[aria-label="Hide workspace sidebar"]').click()`)
+        await page.evaluate(`document.querySelector('[aria-label="Hide session list"]').click()`)
         await frames(page, 8)
       }
       await readingGesture(page)
@@ -413,7 +413,7 @@ test("a completed two-step response leaves the visible composer able to admit tw
     expect(await page.evaluate(`document.querySelector('.composer-resident .composer__input').value`)).toBe("")
     await page.evaluate(`(() => {const input=document.querySelector('.composer-resident .composer__input'); input.value='Independent next draft';input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.composer-resident [aria-label="Send prompt"]').click()})()`)
     await wait(page, `window.remoteOperationReport().operations['session.prompt']===2`)
-    expect(await page.evaluate(`document.querySelectorAll('.transcript-message__receipt[aria-label="Sending prompt"]').length`)).toBe(2)
+    expect(await page.evaluate(`document.querySelectorAll('.transcript-message__receipt[aria-label="Sending"]').length`)).toBe(2)
     await page.evaluate(`window.remoteReleasePrompt('unknown');window.remoteReleasePrompt('ok')`)
     await wait(page, `!!document.querySelector('.transcript-message__receipt[aria-label="Outcome unknown"]')`)
     expect(await page.evaluate(`document.querySelector('.composer-resident .composer__input').disabled`)).toBe(false)
@@ -456,7 +456,7 @@ test("completed output and snapshot refresh leave trusted typing, agent/model co
     await click('.composer-resident [aria-label="Model"]')
     await wait(page, `!!document.querySelector('[role="dialog"][aria-label="Choose model"]')`)
     await click('[aria-label="Close model picker"]')
-    await click('.remote-nav [href="/remote/sessions"]')
+    await click('.activity-bar [href="/remote/sessions"]')
     await wait(page, `!!document.querySelector('.route-panel--active .sessions-page')`)
     await click('.workspace-resume[href^="/remote/session?"]')
     await wait(page, `!!document.querySelector('.remote-conversation-view.route-panel--active')`)
@@ -470,7 +470,7 @@ test("Connected Sessions paints named loading content in the carousel and worksp
     await page.setViewport(1440, 900)
     await page.navigate(`${origin}/verify/remote.html?view=sessions&inventoryGate=1`)
     await wait(page, `document.querySelector('.sessions-page')!==null`)
-    await page.evaluate(`document.querySelector('[aria-label="Show workspace sidebar"]')?.click()`)
+    await page.evaluate(`document.querySelector('[aria-label="Show session list"]')?.click()`)
     await wait(page, `document.querySelector('.sessions-page')!==null && document.querySelector('.workspace__rail .empty')!==null`)
     expect(await page.evaluate(`document.querySelector('.app-header__connection')?.textContent??document.querySelector('.connection-label')?.textContent??document.querySelector('.app-header').textContent`)).toContain("Connected")
     expect(await page.evaluate(`document.querySelectorAll('.running-sessions [role="status"]').length`)).toBe(1)
@@ -487,7 +487,7 @@ test("Connected Sessions paints named loading content in the carousel and worksp
 function entryControl(width: number, href: string) {
   if (href === "/remote") return width < 768 ? ".sessions-page > .page-head .new-session__trigger" : ".workspace__new-chat"
   if (href.startsWith("/remote/session?")) return `.workspace-resume[href="${href}"]`
-  return `${width < 768 ? ".bottom-nav" : ".remote-nav"} a[href="${href}"]`
+  return `${width < 768 ? ".bottom-nav" : ".activity-bar"} a[href="${href}"]`
 }
 
 async function openNewSession(page: Awaited<ReturnType<typeof browser.openPage>>, width: number) {

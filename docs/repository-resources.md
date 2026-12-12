@@ -126,6 +126,8 @@ Agents can be declared in JSON configuration or Markdown files.
 
 ### Markdown location and ID
 
+Markdown frontmatter is parsed per read without retaining full documents in a process-wide cache. Sanitized retries preserve the same parsing boundary, and malformed documents remain errors on repeated reads.
+
 Files are discovered recursively under `agent` or `agents`.
 
 ```text
@@ -272,7 +274,7 @@ YCoding adds skill sources from:
 
 Local skill listings re-read and parse the current Markdown bytes without adding full documents to a process-wide parser cache. Unquoted colons in frontmatter scalar values use the YAML block-scalar fallback; malformed frontmatter remains invalid on repeated reads.
 
-`capabilities.skills` filters skills by ID after discovery from every source above, managed project-artifact skills, MCP-served skills, and the built-in `ycoding`, `chatgpt-connectors` and `report` skills; a filtered skill is absent from the catalog and cannot be loaded by explicit ID. `capabilities.skills.enabled: false` also hides the `skill` tool.
+`capabilities.skills` filters skills by ID after discovery from every source above, managed project-artifact skills, MCP-served skills, and the built-in `ycoding`, `chatgpt-connectors`, `browser-use`, `computer-use` and `report` skills; a filtered skill is absent from the catalog and cannot be loaded by explicit ID. `capabilities.skills.enabled: false` also hides the `skill` tool.
 
 ### Supported layouts
 
@@ -505,7 +507,7 @@ Custom tools must be supplied through:
 
 This distinction is intentional: plugin and MCP lifecycles provide validation, permissions, cancellation, and cleanup that arbitrary source-file loading would bypass.
 
-The built-in `browser` tool is registered through the same Location-scoped internal plugin lifecycle. Omitted mode operates eligible tabs in the paired Chrome profile, including the active tab; explicit `mode: "owned"` operates Session-created Chrome tabs, and explicit `mode: "isolated"` operates an already-started Session-owned isolated browser. No mode starts pairing or falls back to another. The tool never exposes pairing to the model and applies per-site browser permissions to profile reads and hard human review to profile mutations at execution. See [`browser-extension.md`](./browser-extension.md) and the [isolated-browser contract](../specs/isolated-browser.md).
+The built-in `interaction` tool is registered through the Location-scoped internal plugin lifecycle. It requests native approval for a specific Chrome tab or macOS window and uses fresh observation revisions and element IDs. It requires separate confirmation for irreversible actions; isolated Chrome does not support those actions. The Browser and IsolatedBrowser HTTP and SDK contracts are separate from the model tool catalog.
 
 ## Themes
 

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { Messages, ModelOption, SessionItem, Sessions } from "../src/contract"
 import { DESKTOP_BUILT_IN_SLASH_COMMANDS, DESKTOP_THEMES, desktopSlashCommand, formatSessionExportMarkdown, isDesktopThemeID, parsePromptStashes, pushPromptStash, resolveDesktopTheme, validateFolderSegment, type DesktopThemeID } from "../src/form-rules"
-import { classifyDesktopSynthetic, desktopMessageVisible, desktopPartVisible, effortStopFraction, effortStopIndex, effortStopsFor, groupAssistantParts, isInternalTranscriptEnvelope, toolDisplaySummary, visibleDesktopMessages, type AssistantContentPart, activeFields, answerOf, appendPage, buildAnswer, choiceProblem, composerTrigger, insertCompletion, invalidIndexes, mentionPayload, restoresFocus, samePaging, slashAction, visibleModels, workspaceBase, mergeItems, pagedItems, pagingFor, railGroups, searchLimit, searchTerm, chooseModel, chooseProfile, choiceFor, initialValues, matches, modelLabel, problemOf, profileLabel, sameSelection, selectionFor, valueFor, variantsFor, withValue, type Field } from "../src/form-rules"
+import { classifyDesktopSynthetic, desktopMessageVisible, desktopPartVisible, dotSteerDisplay, userDeliveryStates, assistantReplyText, userPendingInputs, effortStopFraction, effortStopIndex, effortStopsFor, groupAssistantParts, isDotSteerSynthetic, isInternalTranscriptEnvelope, stripSteerTransportMarkup, toolDisplaySummary, visibleDesktopMessages, type AssistantContentPart, activeFields, answerOf, appendPage, buildAnswer, choiceProblem, composerTrigger, insertCompletion, invalidIndexes, mentionPayload, restoresFocus, samePaging, slashAction, visibleModels, workspaceBase, mergeItems, pagedItems, pagingFor, railGroups, searchLimit, searchTerm, chooseModel, chooseProfile, choiceFor, initialValues, matches, modelLabel, problemOf, profileLabel, sameSelection, selectionFor, valueFor, variantsFor, withValue, type Field } from "../src/form-rules"
 
 import { formatCompactCount, formatCount, formatDurationMs, formatPercent, formatQuotaProviders, formatQuotaWindow, formatUsd } from "../src/form-rules"
 
@@ -338,6 +338,10 @@ test("composer triggers open only at token boundaries", () => {
   expect(composerTrigger("mail a@b.co", 11)).toBeUndefined()
   expect(composerTrigger("open @src/ap", 12)).toEqual({ kind: "mention", start: 5, query: "src/ap" })
   expect(composerTrigger("@", 1)).toEqual({ kind: "mention", start: 0, query: "" })
+  expect(composerTrigger("/ui:", 4)).toEqual({ kind: "command", start: 0, query: "ui:" })
+  expect(composerTrigger("/ui:foo", 7)).toEqual({ kind: "command", start: 0, query: "ui:foo" })
+  expect(composerTrigger("/ns:sub:cmd", 11)).toEqual({ kind: "command", start: 0, query: "ns:sub:cmd" })
+  expect(composerTrigger("/ui: foo", 8)).toBeUndefined()
   expect(composerTrigger("plain text", 5)).toBeUndefined()
   expect(composerTrigger("/mo", 2)).toEqual({ kind: "command", start: 0, query: "m" })
   expect(composerTrigger("", 0)).toBeUndefined()
@@ -453,12 +457,61 @@ test("subagent and shell completions need a description and map states", () => {
   expect(classifyDesktopSynthetic(synthetic("f", "x", { metadata: { source: "shell", state: "completed" } }))).toBeUndefined()
 })
 
-test("goal synthetic messages show their text and a described synthetic becomes a note", () => {
+test("goal synthetic messages show their text and a described synthetic with non-steer metadata becomes a note", () => {
   expect(classifyDesktopSynthetic(synthetic("a", "Ship it", { metadata: { autonomy: { goal: true } } }))).toEqual({ kind: "goal", text: "Ship it" })
   expect(classifyDesktopSynthetic(synthetic("b", "  ", { metadata: { autonomy: { goal: true } } }))).toBeUndefined()
-  expect(classifyDesktopSynthetic(synthetic("c", "x", { description: " Context loaded " }))).toEqual({ kind: "note", text: "Context loaded" })
+  expect(classifyDesktopSynthetic(synthetic("c", "x", { description: " Context loaded ", metadata: { instruction: { paths: ["AGENTS.md"] } } }))).toEqual({ kind: "note", text: "Context loaded" })
+  expect(classifyDesktopSynthetic(synthetic("c2", "x", { description: "Parent session history snapshot" }))).toEqual({ kind: "note", text: "Parent session history snapshot" })
+  expect(classifyDesktopSynthetic(synthetic("c3", "x", { description: "Dots deferred decision", metadata: { review: { itemID: "rvw_1" }, dotsSource: {} } }))).toEqual({ kind: "note", text: "Dots deferred decision" })
+  expect(classifyDesktopSynthetic(synthetic("c4", "x", { description: "Goal · decision", metadata: { goalDecision: true } }))).toEqual({ kind: "note", text: "Goal · decision" })
   expect(classifyDesktopSynthetic(synthetic("d", "x", { description: "  " }))).toBeUndefined()
-  expect(desktopMessageVisible(synthetic("e", "x", { description: "Note" }))).toBe(true)
+  expect(desktopMessageVisible(synthetic("e", "x", { description: "Note", metadata: { instruction: { paths: ["README.md"] } } }))).toBe(true)
+})
+
+test("genuine Dot steers strip transport markup, hide empty steers, format Dot steer receipts, and never over-match non-steer notices", () => {
+  const argoText = "<shared-context>\nUser evidence:\nfoo\n</shared-context>\n\n<system-update>{\"autonomy\":{\"mode\":\"normal\"}}</system-update>\n<transcript_evidence>\nUser: check Argo CD\n</transcript_evidence>\n\nKeep `<system-update>` inside code and run `argocd mcp`.\n<!-- trace:123 -->"
+  const argo = synthetic("msg_v_argo", argoText, {
+    description: "Install and verify the pinned official Argo CD MCP in Work project config",
+  })
+  expect(isDotSteerSynthetic(argo)).toBe(true)
+  expect(stripSteerTransportMarkup(argoText)).toBe("User: check Argo CD\n\nKeep `<system-update>` inside code and run `argocd mcp`.")
+  expect(dotSteerDisplay(argo)).toEqual({ text: "User: check Argo CD\n\nKeep `<system-update>` inside code and run `argocd mcp`." })
+  expect(classifyDesktopSynthetic(argo)).toEqual({ kind: "dot-steer", text: "User: check Argo CD\n\nKeep `<system-update>` inside code and run `argocd mcp`." })
+  expect(desktopMessageVisible(argo)).toBe(true)
+
+  const leadingEnvelopeSteer = synthetic("msg_dot_steer_argo", "<system-update>{\"autonomy\":{\"mode\":\"normal\"}}</system-update>\nInstall and verify the pinned official Argo CD MCP in Work project config.", {
+    description: "Install and verify the pinned official Argo CD MCP in Work project config",
+  })
+  expect(classifyDesktopSynthetic(leadingEnvelopeSteer)).toEqual({
+    kind: "dot-steer",
+    text: "Install and verify the pinned official Argo CD MCP in Work project config.",
+  })
+  expect(desktopMessageVisible(leadingEnvelopeSteer)).toBe(true)
+
+  const emptySteer = synthetic("msg_dot_steer_empty", "<system-update>{}</system-update>\n<!-- comment -->", {
+    description: "Title that must not become fake user text",
+  })
+  expect(isDotSteerSynthetic(emptySteer)).toBe(true)
+  expect(dotSteerDisplay(emptySteer)).toBeUndefined()
+  expect(classifyDesktopSynthetic(emptySteer)).toBeUndefined()
+  expect(desktopMessageVisible(emptySteer)).toBe(false)
+
+  const wrappedEnvelope = synthetic("msg_dot_wrapped_env", "<system-update>{}</system-update>\nAuthoritative current Session state (JSON):\n{}", {
+    description: "Wrapped envelope",
+  })
+  expect(isDotSteerSynthetic(wrappedEnvelope)).toBe(false)
+  expect(classifyDesktopSynthetic(wrappedEnvelope)).toBeUndefined()
+  expect(desktopMessageVisible(wrappedEnvelope)).toBe(false)
+
+  expect(isDotSteerSynthetic(synthetic("m1", "Recent parent session history:\nHi", { description: "Parent session history snapshot" }))).toBe(false)
+  expect(isDotSteerSynthetic(synthetic("m2", "Continue", { description: "Goal · steer", metadata: { autonomy: { goal: true } } }))).toBe(false)
+  expect(isDotSteerSynthetic(synthetic("m3", "Started", { description: "Project notification", metadata: { source: "project_notification" } }))).toBe(false)
+  expect(isDotSteerSynthetic(synthetic("m4", "From parent", { description: "Subagent message", metadata: { source: "subagent_parent", kind: "message" } }))).toBe(false)
+  expect(isDotSteerSynthetic(synthetic("m5", "Hi", { description: "Peer", metadata: { dots: { origin: "dots-peer", profile: "p", dotID: "d", threadID: "t", itemID: "i" } } }))).toBe(false)
+  expect(isDotSteerSynthetic(synthetic("m6", "Read 1 B", { description: "Audit", metadata: { dots: { operation: "read" } } }))).toBe(false)
+  expect(isDotSteerSynthetic(synthetic("m7", "No description internal steer"))).toBe(false)
+  expect(isDotSteerSynthetic({ ...synthetic("m8", "Later", { description: "Queued" }), delivery: "queue" })).toBe(false)
+  expect(isDotSteerSynthetic({ ...synthetic("m9", "Sourced", { description: "Sourced" }), source: "session-state" })).toBe(false)
 })
 
 test("parent answers combine text and data only for the matching question", () => {
@@ -945,4 +998,40 @@ test("isStandardEditShortcut allows clipboard, selection and undo-redo chords wh
   expect(isStandardEditShortcut(chord("v", { metaKey: true, altKey: true }))).toBe(false)
   expect(isStandardEditShortcut(chord("c", { ctrlKey: true, altKey: true }))).toBe(false)
   expect(isStandardEditShortcut(chord("z", { metaKey: true, shiftKey: true, altKey: true }))).toBe(false)
+})
+
+test("namespaced slash commands resolve to their backend command", () => {
+  expect(desktopSlashCommand("/ui:foo bar", ["ui:foo"])).toEqual({ kind: "backend", command: "ui:foo", arguments: "bar" })
+  expect(desktopSlashCommand("/ns:sub:cmd", ["ns:sub:cmd"])).toEqual({ kind: "backend", command: "ns:sub:cmd", arguments: "" })
+  expect(slashAction("/ui:foo go", [], ["ui:foo"])).toEqual({ kind: "backend", name: "ui:foo", args: "go" })
+})
+
+test("user delivery becomes read only when the message has a consumption receipt", () => {
+  const user = (id: string, consumed?: number) => ({ id, type: "user" as const, text: id, time: { created: 1, consumed } })
+  const assistant = (id: string) => msg({ id, type: "assistant", content: [] })
+  const states = userDeliveryStates([user("a"), assistant("x"), user("b", 2), user("c")], "c")
+  expect(states.get("a")).toBe("sent")
+  expect(states.get("b")).toBe("read")
+  expect(states.get("c")).toBe("sending")
+  expect(userDeliveryStates([user("only")]).get("only")).toBe("sent")
+  expect(userDeliveryStates([user("first", 2)], "first").get("first")).toBe("read")
+})
+
+test("assistant reply text copies only text parts in order", () => {
+  expect(assistantReplyText([{ type: "reasoning", text: "thinking" }, { type: "text", text: "One" }, { type: "tool", name: "x" }, { type: "text", text: "Two" }] as never)).toBe("One\n\nTwo")
+  expect(assistantReplyText([{ type: "reasoning", text: "thinking" }] as never)).toBeUndefined()
+})
+
+test("pending inputs list only real user messages and hide internal notifications", () => {
+  const item = (id: string, type: "user" | "synthetic", text: string, extra: object = {}) => ({ id, sessionID: "ses_a", admittedSeq: 1, timeCreated: 1, type, delivery: "queue", text, ...extra }) as never
+  const items = [
+    item("msg_1", "user", "Ask a question"),
+    item("msg_2", "synthetic", 'Subagent notification:\n{"source":"subagent_notification"}', { source: "subagent_notification" }),
+    item("msg_3", "user", "Project notification: member finished"),
+    item("msg_4", "user", "System queued", { source: "project_notification" }),
+    item("msg_5", "synthetic", "Dot steer text", { description: "Dot" }),
+    { id: "msg_6", sessionID: "ses_a", admittedSeq: 2, timeCreated: 2, type: "compaction" } as never,
+  ]
+  expect(userPendingInputs(items).map((entry) => entry.id)).toEqual(["msg_1"])
+  expect(userPendingInputs([items[1]!, items[2]!])).toEqual([])
 })

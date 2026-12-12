@@ -16,7 +16,9 @@ import {
   InvalidCursorError,
   HistoryPrunedError,
   MessageNotFoundError,
+  MessageDeleteRefusedError,
   ModelSwitchBlockedError,
+  PendingInputNotFoundError,
   ServiceUnavailableError,
   SessionBusyError,
   SessionNotFoundError,
@@ -60,6 +62,34 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       yield* project.recordOpened(directory)
       return directory
     })
+
+    const mapPendingInputErrors = (
+      effect: Effect.Effect<void, Session.NotFoundError | Session.PendingInputNotFoundError | Session.PendingInputInvalidError>,
+    ) =>
+      effect.pipe(
+        Effect.catchTags({
+          "Session.NotFoundError": (error) =>
+            Effect.fail(
+              new SessionNotFoundError({ sessionID: error.sessionID, message: `Session not found: ${error.sessionID}` }),
+            ),
+          "Session.PendingInputNotFoundError": (error) =>
+            Effect.fail(
+              new PendingInputNotFoundError({
+                sessionID: error.sessionID,
+                messageID: error.inputID,
+                message: `Pending input not found: ${error.inputID}`,
+              }),
+            ),
+          "Session.PendingInputInvalidError": (error) =>
+            Effect.fail(
+              new InvalidRequestError({
+                message: `Only user input can be changed while pending: ${error.inputID}`,
+                kind: "pending_input_not_user",
+                field: "messageID",
+              }),
+            ),
+        }),
+      )
 
     return handlers
       .handle(
@@ -1124,6 +1154,20 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.pending.remove",
+        Effect.fn(function* (ctx) {
+          yield* mapPendingInputErrors(session.withdrawPending({ sessionID: ctx.params.sessionID, inputID: ctx.params.messageID }))
+          return HttpApiSchema.NoContent.make()
+        }),
+      )
+      .handle(
+        "session.pending.steer",
+        Effect.fn(function* (ctx) {
+          yield* mapPendingInputErrors(session.steerPending({ sessionID: ctx.params.sessionID, inputID: ctx.params.messageID }))
+          return HttpApiSchema.NoContent.make()
+        }),
+      )
+      .handle(
         "session.instructions.entry.list",
         Effect.fn(function* (ctx) {
           const instructions = yield* InstructionEntry.Service
@@ -1237,6 +1281,19 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
             messageID: ctx.params.messageID,
             message: `Message not found: ${ctx.params.messageID}`,
           })
+        }),
+      )
+      .handle(
+        "session.deleteMessage",
+        Effect.fn(function* (ctx) {
+          yield* session.deleteMessage(ctx.params).pipe(Effect.catchTags({
+            "Session.NotFoundError": mapSessionNotFound,
+            "Session.MessageNotFoundError": ({ sessionID, messageID }) =>
+              new MessageNotFoundError({ sessionID, messageID, message: "This message is no longer available." }),
+            "Session.MessageDeleteRefusedError": ({ sessionID, messageID, reason }) =>
+              new MessageDeleteRefusedError({ sessionID, messageID, reason, message: reason === "read" ? "YCoding has already read this message." : "You can only delete your own messages." }),
+          }))
+          return HttpApiSchema.NoContent.make()
         }),
       )
   }),

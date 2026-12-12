@@ -31,7 +31,7 @@ describe("machine and device presentation", () => {
     const css = await read("device-alias.css")
     const list = rule(css, ".machine-row")
     expect(list).toContain("flex-direction: column")
-    expect(list).not.toMatch(/overflow-x|scroll-snap/)
+    expect(css).not.toMatch(/overflow-x|scroll-snap/)
     const item = rule(css, ".machine-row__item")
     expect(item).toContain("grid-template-columns")
     expect(item).not.toMatch(/flex:|max-inline-size|scroll-snap/)
@@ -74,7 +74,7 @@ describe("icon-led Settings sections", () => {
     expect(declared(css, ".settings__section")["counter-increment"]).toBeUndefined()
     expect(declared(css, ".settings__ordinal::before")).toEqual({})
     const tsx = await read("settings.tsx")
-    expect(tsx.match(/<Section\b/g)?.length).toBe(11)
+    expect(tsx.match(/<Section\b/g)?.length).toBe(10)
     const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
     expect(shell).toContain("<Show when={!props.phoneLayout}><OfficeSettings office={props.office} /></Show>")
     expect(shell).not.toMatch(/settings-accordion|aria-expanded[^\n]*settings__section/)
@@ -95,7 +95,7 @@ describe("open Settings surfaces", () => {
       expect(declared(css, selector)["border-block-start"]).toBeUndefined()
       expect(declared(css, selector)["border-block-end"]).toBeUndefined()
     }
-    expect(declared(css, ".device-table .device")["border-radius"]).toBe("var(--yc-radius-lg)")
+    expect(declared(css, ".device-table .device")["border-radius"]).toBe("var(--yc-radius-card)")
   })
 
   test("shows Appearance and Office choices as tonal segmented pills", async () => {
@@ -107,15 +107,15 @@ describe("open Settings surfaces", () => {
     }
     const active = declared(css, ".appearance-segments .filters__option--active")
     expect(active["border-block-end-color"]).toBeUndefined()
-    expect(active.background).toBe("var(--yc-green-soft)")
+    expect(active.background).toBe("var(--yc-green-tonal)")
   })
 })
 
 describe("Ledger Settings composition", () => {
-  test("renders Machine, Keep awake, Appearance, Notifications, Permissions and App first in document order", async () => {
+  test("renders Machine, Appearance, Notifications, Permissions and App first in document order", async () => {
     const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
     const page = shell.slice(shell.indexOf("function SettingsPage"))
-    const positions = ["<MachineSettings />", "<AppearanceSettings />", "<NotificationSettings />", "<PermissionSettings />", "<AppSettings />", "<LatencySettings />", "<AccountSettings />", "<DeviceSettings />", "<OfficeSettings office={props.office} />", "<ExternalNotificationSettings />"].map((element) => page.indexOf(element))
+    const positions = ["<MachineSettings phoneLayout={props.phoneLayout} />", "<AppearanceSettings />", "<NotificationSettings />", "<PermissionSettings />", "<AppSettings />", "<LatencySettings />", "<AccountSettings />", "<DeviceSettings />", "<OfficeSettings office={props.office} />", "<ExternalNotificationSettings />"].map((element) => page.indexOf(element))
     expect(positions.every((position, index) => position > -1 && (index === 0 || position > positions[index - 1]!))).toBe(true)
     expect(await read("settings.css")).not.toMatch(/(^|[\s;{])order\s*:/m)
   })
@@ -148,7 +148,7 @@ describe("Ledger Settings composition", () => {
     expect(css).not.toContain("520px")
     expect(css).toContain("grid-template-columns: minmax(0, 1fr)")
     const toggle = rule(css, ".machine-awake .switch input")
-    expect(toggle).toContain("border: 1px solid var(--yc-border-strong)")
+    expect(toggle).toContain("border: 1px solid var(--yc-line-field)")
     expect(toggle).toContain("background: transparent")
     expect(rule(css, ".machine-awake .switch")).toContain("flex-direction: row-reverse")
     expect(tsx).toContain('<input type="checkbox" role="switch" aria-labelledby="machine-awake-label"')

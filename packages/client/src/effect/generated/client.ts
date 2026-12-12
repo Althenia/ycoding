@@ -720,54 +720,74 @@ const Endpoint5_50 = (raw: RawClient["server.session"]) => (input: Endpoint5_50I
     Effect.map((value) => value.data),
   )
 
-type Endpoint5_51Request = Parameters<RawClient["server.session"]["session.instructions.entry.list"]>[0]
-type Endpoint5_51Input = { readonly sessionID: Endpoint5_51Request["params"]["sessionID"] }
+type Endpoint5_51Request = Parameters<RawClient["server.session"]["session.pending.remove"]>[0]
+type Endpoint5_51Input = {
+  readonly sessionID: Endpoint5_51Request["params"]["sessionID"]
+  readonly messageID: Endpoint5_51Request["params"]["messageID"]
+}
 const Endpoint5_51 = (raw: RawClient["server.session"]) => (input: Endpoint5_51Input) =>
+  raw["session.pending.remove"]({ params: { sessionID: input["sessionID"], messageID: input["messageID"] } }).pipe(
+    Effect.mapError(mapClientError),
+  )
+
+type Endpoint5_52Request = Parameters<RawClient["server.session"]["session.pending.steer"]>[0]
+type Endpoint5_52Input = {
+  readonly sessionID: Endpoint5_52Request["params"]["sessionID"]
+  readonly messageID: Endpoint5_52Request["params"]["messageID"]
+}
+const Endpoint5_52 = (raw: RawClient["server.session"]) => (input: Endpoint5_52Input) =>
+  raw["session.pending.steer"]({ params: { sessionID: input["sessionID"], messageID: input["messageID"] } }).pipe(
+    Effect.mapError(mapClientError),
+  )
+
+type Endpoint5_53Request = Parameters<RawClient["server.session"]["session.instructions.entry.list"]>[0]
+type Endpoint5_53Input = { readonly sessionID: Endpoint5_53Request["params"]["sessionID"] }
+const Endpoint5_53 = (raw: RawClient["server.session"]) => (input: Endpoint5_53Input) =>
   raw["session.instructions.entry.list"]({ params: { sessionID: input["sessionID"] } }).pipe(
     Effect.mapError(mapClientError),
     Effect.map((value) => value.data),
   )
 
-type Endpoint5_52Request = Parameters<RawClient["server.session"]["session.instructions.entry.put"]>[0]
-type Endpoint5_52Input = {
-  readonly sessionID: Endpoint5_52Request["params"]["sessionID"]
-  readonly key: Endpoint5_52Request["params"]["key"]
-  readonly value: Endpoint5_52Request["payload"]["value"]
+type Endpoint5_54Request = Parameters<RawClient["server.session"]["session.instructions.entry.put"]>[0]
+type Endpoint5_54Input = {
+  readonly sessionID: Endpoint5_54Request["params"]["sessionID"]
+  readonly key: Endpoint5_54Request["params"]["key"]
+  readonly value: Endpoint5_54Request["payload"]["value"]
 }
-const Endpoint5_52 = (raw: RawClient["server.session"]) => (input: Endpoint5_52Input) =>
+const Endpoint5_54 = (raw: RawClient["server.session"]) => (input: Endpoint5_54Input) =>
   raw["session.instructions.entry.put"]({
     params: { sessionID: input["sessionID"], key: input["key"] },
     payload: { value: input["value"] },
   }).pipe(Effect.mapError(mapClientError))
 
-type Endpoint5_53Request = Parameters<RawClient["server.session"]["session.instructions.entry.remove"]>[0]
-type Endpoint5_53Input = {
-  readonly sessionID: Endpoint5_53Request["params"]["sessionID"]
-  readonly key: Endpoint5_53Request["params"]["key"]
+type Endpoint5_55Request = Parameters<RawClient["server.session"]["session.instructions.entry.remove"]>[0]
+type Endpoint5_55Input = {
+  readonly sessionID: Endpoint5_55Request["params"]["sessionID"]
+  readonly key: Endpoint5_55Request["params"]["key"]
 }
-const Endpoint5_53 = (raw: RawClient["server.session"]) => (input: Endpoint5_53Input) =>
+const Endpoint5_55 = (raw: RawClient["server.session"]) => (input: Endpoint5_55Input) =>
   raw["session.instructions.entry.remove"]({ params: { sessionID: input["sessionID"], key: input["key"] } }).pipe(
     Effect.mapError(mapClientError),
   )
 
-type Endpoint5_54Request = Parameters<RawClient["server.session"]["session.generate"]>[0]
-type Endpoint5_54Input = {
-  readonly sessionID: Endpoint5_54Request["params"]["sessionID"]
-  readonly prompt: Endpoint5_54Request["payload"]["prompt"]
+type Endpoint5_56Request = Parameters<RawClient["server.session"]["session.generate"]>[0]
+type Endpoint5_56Input = {
+  readonly sessionID: Endpoint5_56Request["params"]["sessionID"]
+  readonly prompt: Endpoint5_56Request["payload"]["prompt"]
 }
-const Endpoint5_54 = (raw: RawClient["server.session"]) => (input: Endpoint5_54Input) =>
+const Endpoint5_56 = (raw: RawClient["server.session"]) => (input: Endpoint5_56Input) =>
   raw["session.generate"]({ params: { sessionID: input["sessionID"] }, payload: { prompt: input["prompt"] } }).pipe(
     Effect.mapError(mapClientError),
     Effect.map((value) => value.data),
   )
 
-type Endpoint5_55Request = Parameters<RawClient["server.session"]["session.prediction"]>[0]
-type Endpoint5_55Input = {
-  readonly sessionID: Endpoint5_55Request["params"]["sessionID"]
-  readonly memory: Endpoint5_55Request["payload"]["memory"]
-  readonly hint?: Endpoint5_55Request["payload"]["hint"]
+type Endpoint5_57Request = Parameters<RawClient["server.session"]["session.prediction"]>[0]
+type Endpoint5_57Input = {
+  readonly sessionID: Endpoint5_57Request["params"]["sessionID"]
+  readonly memory: Endpoint5_57Request["payload"]["memory"]
+  readonly hint?: Endpoint5_57Request["payload"]["hint"]
 }
-const Endpoint5_55 = (raw: RawClient["server.session"]) => (input: Endpoint5_55Input) =>
+const Endpoint5_57 = (raw: RawClient["server.session"]) => (input: Endpoint5_57Input) =>
   raw["session.prediction"]({
     params: { sessionID: input["sessionID"] },
     payload: { memory: input["memory"], hint: input["hint"] },
@@ -776,14 +796,14 @@ const Endpoint5_55 = (raw: RawClient["server.session"]) => (input: Endpoint5_55I
     Effect.map((value) => value.data),
   )
 
-type Endpoint5_56Request = Parameters<RawClient["server.session"]["session.promptGenerate"]>[0]
-type Endpoint5_56Input = {
-  readonly sessionID: Endpoint5_56Request["params"]["sessionID"]
-  readonly mode: Endpoint5_56Request["payload"]["mode"]
-  readonly intent: Endpoint5_56Request["payload"]["intent"]
-  readonly memory: Endpoint5_56Request["payload"]["memory"]
+type Endpoint5_58Request = Parameters<RawClient["server.session"]["session.promptGenerate"]>[0]
+type Endpoint5_58Input = {
+  readonly sessionID: Endpoint5_58Request["params"]["sessionID"]
+  readonly mode: Endpoint5_58Request["payload"]["mode"]
+  readonly intent: Endpoint5_58Request["payload"]["intent"]
+  readonly memory: Endpoint5_58Request["payload"]["memory"]
 }
-const Endpoint5_56 = (raw: RawClient["server.session"]) => (input: Endpoint5_56Input) =>
+const Endpoint5_58 = (raw: RawClient["server.session"]) => (input: Endpoint5_58Input) =>
   raw["session.promptGenerate"]({
     params: { sessionID: input["sessionID"] },
     payload: { mode: input["mode"], intent: input["intent"], memory: input["memory"] },
@@ -792,13 +812,13 @@ const Endpoint5_56 = (raw: RawClient["server.session"]) => (input: Endpoint5_56I
     Effect.map((value) => value.data),
   )
 
-type Endpoint5_57Request = Parameters<RawClient["server.session"]["session.log"]>[0]
-type Endpoint5_57Input = {
-  readonly sessionID: Endpoint5_57Request["params"]["sessionID"]
-  readonly after?: Endpoint5_57Request["query"]["after"]
-  readonly follow?: Endpoint5_57Request["query"]["follow"]
+type Endpoint5_59Request = Parameters<RawClient["server.session"]["session.log"]>[0]
+type Endpoint5_59Input = {
+  readonly sessionID: Endpoint5_59Request["params"]["sessionID"]
+  readonly after?: Endpoint5_59Request["query"]["after"]
+  readonly follow?: Endpoint5_59Request["query"]["follow"]
 }
-const Endpoint5_57 = (raw: RawClient["server.session"]) => (input: Endpoint5_57Input) =>
+const Endpoint5_59 = (raw: RawClient["server.session"]) => (input: Endpoint5_59Input) =>
   Stream.unwrap(
     raw["session.log"]({
       params: { sessionID: input["sessionID"] },
@@ -809,25 +829,35 @@ const Endpoint5_57 = (raw: RawClient["server.session"]) => (input: Endpoint5_57I
     ),
   )
 
-type Endpoint5_58Request = Parameters<RawClient["server.session"]["session.interrupt"]>[0]
-type Endpoint5_58Input = { readonly sessionID: Endpoint5_58Request["params"]["sessionID"] }
-const Endpoint5_58 = (raw: RawClient["server.session"]) => (input: Endpoint5_58Input) =>
+type Endpoint5_60Request = Parameters<RawClient["server.session"]["session.interrupt"]>[0]
+type Endpoint5_60Input = { readonly sessionID: Endpoint5_60Request["params"]["sessionID"] }
+const Endpoint5_60 = (raw: RawClient["server.session"]) => (input: Endpoint5_60Input) =>
   raw["session.interrupt"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError))
 
-type Endpoint5_59Request = Parameters<RawClient["server.session"]["session.background"]>[0]
-type Endpoint5_59Input = { readonly sessionID: Endpoint5_59Request["params"]["sessionID"] }
-const Endpoint5_59 = (raw: RawClient["server.session"]) => (input: Endpoint5_59Input) =>
+type Endpoint5_61Request = Parameters<RawClient["server.session"]["session.background"]>[0]
+type Endpoint5_61Input = { readonly sessionID: Endpoint5_61Request["params"]["sessionID"] }
+const Endpoint5_61 = (raw: RawClient["server.session"]) => (input: Endpoint5_61Input) =>
   raw["session.background"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError))
 
-type Endpoint5_60Request = Parameters<RawClient["server.session"]["session.message"]>[0]
-type Endpoint5_60Input = {
-  readonly sessionID: Endpoint5_60Request["params"]["sessionID"]
-  readonly messageID: Endpoint5_60Request["params"]["messageID"]
+type Endpoint5_62Request = Parameters<RawClient["server.session"]["session.message"]>[0]
+type Endpoint5_62Input = {
+  readonly sessionID: Endpoint5_62Request["params"]["sessionID"]
+  readonly messageID: Endpoint5_62Request["params"]["messageID"]
 }
-const Endpoint5_60 = (raw: RawClient["server.session"]) => (input: Endpoint5_60Input) =>
+const Endpoint5_62 = (raw: RawClient["server.session"]) => (input: Endpoint5_62Input) =>
   raw["session.message"]({ params: { sessionID: input["sessionID"], messageID: input["messageID"] } }).pipe(
     Effect.mapError(mapClientError),
     Effect.map((value) => value.data),
+  )
+
+type Endpoint5_63Request = Parameters<RawClient["server.session"]["session.deleteMessage"]>[0]
+type Endpoint5_63Input = {
+  readonly sessionID: Endpoint5_63Request["params"]["sessionID"]
+  readonly messageID: Endpoint5_63Request["params"]["messageID"]
+}
+const Endpoint5_63 = (raw: RawClient["server.session"]) => (input: Endpoint5_63Input) =>
+  raw["session.deleteMessage"]({ params: { sessionID: input["sessionID"], messageID: input["messageID"] } }).pipe(
+    Effect.mapError(mapClientError),
   )
 
 const adaptGroup5 = (raw: RawClient["server.session"]) => ({
@@ -879,15 +909,16 @@ const adaptGroup5 = (raw: RawClient["server.session"]) => ({
   revert: { stage: Endpoint5_45(raw), clear: Endpoint5_46(raw), commit: Endpoint5_47(raw) },
   context: Endpoint5_48(raw),
   "file-change": { list: Endpoint5_49(raw) },
-  pending: { list: Endpoint5_50(raw) },
-  instructions: { entry: { list: Endpoint5_51(raw), put: Endpoint5_52(raw), remove: Endpoint5_53(raw) } },
-  generate: Endpoint5_54(raw),
-  prediction: Endpoint5_55(raw),
-  promptGenerate: Endpoint5_56(raw),
-  log: Endpoint5_57(raw),
-  interrupt: Endpoint5_58(raw),
-  background: Endpoint5_59(raw),
-  message: Endpoint5_60(raw),
+  pending: { list: Endpoint5_50(raw), remove: Endpoint5_51(raw), steer: Endpoint5_52(raw) },
+  instructions: { entry: { list: Endpoint5_53(raw), put: Endpoint5_54(raw), remove: Endpoint5_55(raw) } },
+  generate: Endpoint5_56(raw),
+  prediction: Endpoint5_57(raw),
+  promptGenerate: Endpoint5_58(raw),
+  log: Endpoint5_59(raw),
+  interrupt: Endpoint5_60(raw),
+  background: Endpoint5_61(raw),
+  message: Endpoint5_62(raw),
+  deleteMessage: Endpoint5_63(raw),
 })
 
 type Endpoint6_0Request = Parameters<RawClient["server.guardrail"]["session.guardrail.status"]>[0]
@@ -918,9 +949,32 @@ const Endpoint6_2 = (raw: RawClient["server.guardrail"]) => (input: Endpoint6_2I
     payload: { reply: input["reply"] },
   }).pipe(Effect.mapError(mapClientError))
 
+type Endpoint6_3Request = Parameters<RawClient["server.guardrail"]["session.guardrail.request.cancel"]>[0]
+type Endpoint6_3Input = {
+  readonly sessionID: Endpoint6_3Request["params"]["sessionID"]
+  readonly requestID: Endpoint6_3Request["params"]["requestID"]
+}
+const Endpoint6_3 = (raw: RawClient["server.guardrail"]) => (input: Endpoint6_3Input) =>
+  raw["session.guardrail.request.cancel"]({
+    params: { sessionID: input["sessionID"], requestID: input["requestID"] },
+  }).pipe(Effect.mapError(mapClientError))
+
+type Endpoint6_4Request = Parameters<RawClient["server.guardrail"]["session.guardrail.request.retry"]>[0]
+type Endpoint6_4Input = {
+  readonly sessionID: Endpoint6_4Request["params"]["sessionID"]
+  readonly requestID: Endpoint6_4Request["params"]["requestID"]
+}
+const Endpoint6_4 = (raw: RawClient["server.guardrail"]) => (input: Endpoint6_4Input) =>
+  raw["session.guardrail.request.retry"]({
+    params: { sessionID: input["sessionID"], requestID: input["requestID"] },
+  }).pipe(
+    Effect.mapError(mapClientError),
+    Effect.map((value) => value.data),
+  )
+
 const adaptGroup6 = (raw: RawClient["server.guardrail"]) => ({
   status: Endpoint6_0(raw),
-  request: { list: Endpoint6_1(raw), reply: Endpoint6_2(raw) },
+  request: { list: Endpoint6_1(raw), reply: Endpoint6_2(raw), cancel: Endpoint6_3(raw), retry: Endpoint6_4(raw) },
 })
 
 type Endpoint7_0Request = Parameters<RawClient["server.message"]["session.messages"]>[0]
@@ -3032,6 +3086,78 @@ const Endpoint40_0 = (raw: RawClient["server.decision"]) => () =>
 
 const adaptGroup40 = (raw: RawClient["server.decision"]) => ({ list: Endpoint40_0(raw) })
 
+type Endpoint41_0Request = Parameters<RawClient["server.interaction"]["session.interaction.status"]>[0]
+type Endpoint41_0Input = { readonly sessionID: Endpoint41_0Request["params"]["sessionID"] }
+const Endpoint41_0 = (raw: RawClient["server.interaction"]) => (input: Endpoint41_0Input) =>
+  raw["session.interaction.status"]({ params: { sessionID: input["sessionID"] } }).pipe(
+    Effect.mapError(mapClientError),
+    Effect.map((value) => value.data),
+  )
+
+type Endpoint41_1Request = Parameters<RawClient["server.interaction"]["session.interaction.request"]>[0]
+type Endpoint41_1Input = {
+  readonly sessionID: Endpoint41_1Request["params"]["sessionID"]
+  readonly payload: Endpoint41_1Request["payload"]
+}
+const Endpoint41_1 = (raw: RawClient["server.interaction"]) => (input: Endpoint41_1Input) =>
+  raw["session.interaction.request"]({
+    params: { sessionID: input["sessionID"] },
+    payload: input["payload"],
+  } as Endpoint41_1Request).pipe(
+    Effect.mapError(mapClientError),
+    Effect.map((value) => value.data),
+  )
+
+type Endpoint41_2Request = Parameters<RawClient["server.interaction"]["session.interaction.preview"]>[0]
+type Endpoint41_2Input = {
+  readonly sessionID: Endpoint41_2Request["params"]["sessionID"]
+  readonly generation: Endpoint41_2Request["query"]["generation"]
+}
+const Endpoint41_2 = (raw: RawClient["server.interaction"]) => (input: Endpoint41_2Input) =>
+  raw["session.interaction.preview"]({
+    params: { sessionID: input["sessionID"] },
+    query: { generation: input["generation"] },
+  }).pipe(
+    Effect.mapError(mapClientError),
+    Effect.map((value) => value.data),
+  )
+
+type Endpoint41_3Request = Parameters<RawClient["server.interaction"]["session.interaction.stop"]>[0]
+type Endpoint41_3Input = {
+  readonly sessionID: Endpoint41_3Request["params"]["sessionID"]
+  readonly generation: Endpoint41_3Request["payload"]["generation"]
+}
+const Endpoint41_3 = (raw: RawClient["server.interaction"]) => (input: Endpoint41_3Input) =>
+  raw["session.interaction.stop"]({
+    params: { sessionID: input["sessionID"] },
+    payload: { generation: input["generation"] },
+  }).pipe(
+    Effect.mapError(mapClientError),
+    Effect.map((value) => value.data),
+  )
+
+type Endpoint41_4Request = Parameters<RawClient["server.interaction"]["session.interaction.resume"]>[0]
+type Endpoint41_4Input = {
+  readonly sessionID: Endpoint41_4Request["params"]["sessionID"]
+  readonly generation: Endpoint41_4Request["payload"]["generation"]
+}
+const Endpoint41_4 = (raw: RawClient["server.interaction"]) => (input: Endpoint41_4Input) =>
+  raw["session.interaction.resume"]({
+    params: { sessionID: input["sessionID"] },
+    payload: { generation: input["generation"] },
+  }).pipe(
+    Effect.mapError(mapClientError),
+    Effect.map((value) => value.data),
+  )
+
+const adaptGroup41 = (raw: RawClient["server.interaction"]) => ({
+  status: Endpoint41_0(raw),
+  request: Endpoint41_1(raw),
+  preview: Endpoint41_2(raw),
+  stop: Endpoint41_3(raw),
+  resume: Endpoint41_4(raw),
+})
+
 const adaptClient = (raw: RawClient) => ({
   health: adaptGroup0(raw["server.health"]),
   server: adaptGroup1(raw["server.server"]),
@@ -3074,6 +3200,7 @@ const adaptClient = (raw: RawClient) => ({
   coordination: adaptGroup38(raw["server.coordination"]),
   dots: adaptGroup39(raw["server.dots"]),
   decision: adaptGroup40(raw["server.decision"]),
+  sessionInteraction: adaptGroup41(raw["server.interaction"]),
 })
 
 export const make = (options?: { readonly baseUrl?: URL | string }) =>

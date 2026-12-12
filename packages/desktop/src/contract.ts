@@ -1,4 +1,4 @@
-import type { YCodingClient, YCodingEvent } from "@ycoding-ai/client"
+import type { InteractionPreview, InteractionStatus, SessionInteractionRequestInput, YCodingClient, YCodingEvent } from "@ycoding-ai/client"
 import type { Pty } from "@ycoding-ai/client/effect"
 
 export class DesktopError extends Error {}
@@ -140,6 +140,7 @@ export type RequestReply =
   | { readonly kind: "question"; readonly sessionID: string; readonly revision: number; readonly requestID: string; readonly answers: readonly (readonly string[])[] }
   | { readonly kind: "question-reject"; readonly sessionID: string; readonly revision: number; readonly requestID: string }
   | { readonly kind: "guardrail"; readonly sessionID: string; readonly revision: number; readonly requestID: string; readonly reply: Parameters<YCodingClient["guardrail"]["request"]["reply"]>[0]["reply"] }
+  | { readonly kind: "guardrail-recovery"; readonly sessionID: string; readonly revision: number; readonly requestID: string; readonly action: "cancel" | "retry" }
   | { readonly kind: "review"; readonly sessionID: string; readonly revision: number; readonly itemID: string; readonly decision: Parameters<YCodingClient["review"]["decide"]>[0]["decision"] }
   | { readonly kind: "permission"; readonly sessionID: string; readonly revision: number; readonly requestID: string; readonly reply: PermissionDecision; readonly message?: string }
   | { readonly kind: "form"; readonly sessionID: string; readonly revision: number; readonly formID: string; readonly answer: FormAnswer; readonly location?: RequestLocation }
@@ -224,8 +225,11 @@ export type SessionSnapshotInput =
   | { readonly sessionID: string; readonly revision: number; readonly sourceEpoch: string; readonly before: string }
 export type SessionSnapshot = { readonly revision: number; readonly sessionID: string; readonly sourceEpoch: string; readonly item: SessionItem; readonly messages: Awaited<ReturnType<YCodingClient["session"]["snapshot"]>>["messages"]; readonly watermark: { readonly seq?: number }; readonly before?: string }
 export type PendingInput = { readonly id: string; readonly sessionID: string; readonly admittedSeq: number; readonly timeCreated: number } & (
-  | { readonly type: "user" | "synthetic"; readonly delivery: "steer" | "queue"; readonly text: string; readonly description?: string }
+  | { readonly type: "user" | "synthetic"; readonly delivery: "steer" | "queue"; readonly text: string; readonly description?: string; readonly source?: string }
   | { readonly type: "compaction" })
+export type PendingInputAction = { readonly sessionID: string; readonly messageID: string }
+export type SessionAttachmentInput = { readonly sessionID: string; readonly digest: string }
+export type SessionAttachment = { readonly revision: number; readonly sessionID: string; readonly digest: string; readonly mime: string; readonly bytes: number; readonly data: string }
 export type PendingInputs = { readonly revision: number; readonly sessionID: string; readonly items: readonly PendingInput[] }
 export type SessionTodo = { readonly content: string; readonly status: "pending" | "in_progress" | "completed" | "cancelled"; readonly priority: "high" | "medium" | "low" }
 export type SessionInsightsInput = { readonly sessionID: string; readonly taskSessionIDs?: readonly string[] }
@@ -315,6 +319,9 @@ export function validateInstallUpdateInput(value: unknown): { readonly version?:
 
 export type AttentionNotification = { readonly kind: "request" | "complete" | "failure"; readonly silent: boolean }
 
+type InteractionOwner = { readonly sessionID: string; readonly revision: number }
+type InteractionFence = InteractionOwner & { readonly generation: string }
+
 export type DesktopAPI = {
   readonly notify: (input: AttentionNotification) => Promise<void>
   readonly quit: () => Promise<void>
@@ -336,6 +343,11 @@ export type DesktopAPI = {
   readonly vcsDiff: (input: { readonly source?: DesktopSource; readonly mode: "git" | "branch" }) => Promise<VcsDiffSnapshot>
   readonly systemSnapshot: (input?: SystemInput) => Promise<SystemSnapshot>
   readonly manageSystem: (input: SystemManageInput) => Promise<SystemSnapshot>
+  readonly interactionStatus: (input: InteractionOwner) => Promise<InteractionStatus>
+  readonly interactionPreview: (input: InteractionFence) => Promise<InteractionPreview>
+  readonly interactionStop: (input: InteractionFence) => Promise<void>
+  readonly interactionResume: (input: InteractionFence) => Promise<void>
+  readonly interactionRequest: (input: InteractionOwner & { readonly payload: SessionInteractionRequestInput["payload"] }) => Promise<void>
   readonly preferences: () => Promise<Preferences>
   readonly state: () => Promise<ConnectionState>
   readonly connect: (selection: Selection) => Promise<ConnectionState>
@@ -379,6 +391,10 @@ export type DesktopAPI = {
   readonly switchModel: (input: ModelSwitch) => Promise<void>
   readonly sessionSnapshot: (input: SessionSnapshotInput) => Promise<SessionSnapshot>
   readonly pendingInputs: (sessionID: string) => Promise<PendingInputs>
+  readonly removePending: (input: PendingInputAction) => Promise<void>
+  readonly steerPending: (input: PendingInputAction) => Promise<void>
+  readonly deleteMessage: (input: PendingInputAction & { readonly revision: number }) => Promise<void>
+  readonly sessionAttachment: (input: SessionAttachmentInput) => Promise<SessionAttachment>
   readonly sessionInsights: (input: SessionInsightsInput) => Promise<SessionInsights>
   readonly switchAgent: (input: AgentSwitch) => Promise<void>
   readonly activateSkill: (input: SkillActivation) => Promise<void>

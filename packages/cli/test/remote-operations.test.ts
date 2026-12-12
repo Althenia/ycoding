@@ -10,7 +10,7 @@ import { Telemetry } from "@ycoding-ai/schema/telemetry"
 import { Schema } from "effect"
 import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
 import { Global } from "@ycoding-ai/core/global"
-import { assertPrivateEndpoint, type LocalLocation, type LocalServer } from "../src/remote-local"
+import { assertPrivateEndpoint, createLocalServer, type LocalLocation, type LocalServer } from "../src/remote-local"
 import { LocalFailure as LocalFailureClass } from "../src/remote-local"
 import {
   contained,
@@ -1906,8 +1906,10 @@ describe("operation mapping", () => {
       ["session.autonomy.set", { permissions: "yolo" }], ["session.autonomy.set", { guardrails: "auto" }], ["session.autonomy.set", { defer: true }],
       ["session.autonomy.set", { answers: "manual" }],
       ["session.goal.set", { goal: "Write code" }], ["session.goal.stop", { goal: null }],
+      ["session.pending.remove", { messageID: "msg_1" }], ["session.pending.steer", { messageID: "msg_1" }],
+      ["session.message.delete", { messageID: "msg_1" }],
     ] as const) expect(errorOf(await send(operation, fields)).code).toBe("subagent_read_only")
-    expect(test.calls.some((call) => ["prompt", "command", "compact", "skill", "switchModel", "switchAgent", "autonomySet"].includes(call.method))).toBe(false)
+    expect(test.calls.some((call) => ["prompt", "command", "compact", "skill", "switchModel", "switchAgent", "autonomySet", "pendingRemove", "pendingSteer", "deleteMessage"].includes(call.method))).toBe(false)
     expect(valueOf(await send("session.get"))).toMatchObject({ data: { id: "ses_child" } })
     expect(valueOf(await send("session.interrupt"))).toBeNull()
     expect(valueOf(await send("session.prompt", { text: "Side chat" }, "ses_btw"))).toEqual({ data: { id: "msg_1" } })
@@ -1977,6 +1979,84 @@ describe("operation mapping", () => {
     expect(output).toMatchObject({ data: [{ sessionID: "ses_root", executing: false }, { sessionID: "ses_child", activity: { text: "Searching" } }] })
     expect(JSON.stringify(output)).not.toContain("sensitive-value")
   })
+  test("message actions call the local server for the verified Session and preserve delete refusals", async () => {
+    const { local, registry, subscriptions, calls } = await harness({
+      results: { pendingRemove: async () => undefined, pendingSteer: async () => undefined, deleteMessage: async () => undefined },
+    })
+    const send = (operation: RemoteRequest["operation"], fields?: Readonly<Record<string, unknown>>) =>
+      executeRemoteOperation({ request: request(operation, fields), sessions: registry, subscriptions, local })
+
+    expect(valueOf(await send("session.pending.remove", { messageID: "msg_1" }))).toBeNull()
+    expect(calls.at(-1)).toEqual({ method: "pendingRemove", args: ["ses_1", { directory: "/work" }, "msg_1"] })
+    expect(valueOf(await send("session.pending.steer", { messageID: "msg_2" }))).toBeNull()
+    expect(calls.at(-1)).toEqual({ method: "pendingSteer", args: ["ses_1", { directory: "/work" }, "msg_2"] })
+    expect(valueOf(await send("session.message.delete", { messageID: "msg_4" }))).toBeNull()
+    expect(calls.at(-1)).toEqual({ method: "deleteMessage", args: ["ses_1", { directory: "/work" }, "msg_4"] })
+
+    calls.length = 0
+    for (const fields of [undefined, {}, { messageID: "ses_1" }, { messageID: "msg_1", delivery: "steer" }])
+      expect(errorOf(await send("session.pending.remove", fields)).code).toBe("invalid_message")
+    expect(calls.some((call) => call.method === "pendingRemove")).toBe(false)
+
+    const gone = new LocalFailureClass("not_found", "gone", { cause: { _tag: "PendingInputNotFoundError" } })
+    const missing = await harness({ results: { pendingSteer: gone } })
+    const outcome = await executeRemoteOperation({
+      request: request("session.pending.steer", { messageID: "msg_3" }),
+      sessions: missing.registry,
+      subscriptions: missing.subscriptions,
+      local: missing.local,
+    })
+    expect(errorOf(outcome).code).toBe("not_found")
+
+    const read = await harness({ results: { deleteMessage: new LocalFailureClass("conflict", "read", { cause: { _tag: "MessageDeleteRefusedError", reason: "read" } }) } })
+    expect(errorOf(await executeRemoteOperation({
+      request: request("session.message.delete", { messageID: "msg_4" }),
+      sessions: read.registry,
+      subscriptions: read.subscriptions,
+      local: read.local,
+    }))).toMatchObject({ code: "message_read", message: "YCoding has already read this message." })
+
+    const foreign = await executeRemoteOperation({
+      request: { ...request("session.pending.remove", { messageID: "msg_1" }), sessionID: "ses_foreign" },
+      sessions: registry,
+      subscriptions,
+      local,
+    })
+    expect(errorOf(foreign).code).toBe("session_not_allowed")
+    expect(calls.some((call) => call.method === "pendingRemove")).toBe(false)
+  })
+
+  test("Bun connector deletion forwards the recorded Location and classifies HTTP refusals", async () => {
+    const calls: Array<{ method: string; path: string; directory: string | null }> = []
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      const path = new URL(request.url).pathname
+      calls.push({ method: request.method, path, directory: request.headers.get("x-ycoding-directory") })
+      const messageID = path.split("/").at(-1)
+      if (messageID === "msg_unread") return new Response(null, { status: 204 })
+      if (messageID === "msg_missing") return Response.json({
+        _tag: "MessageNotFoundError", sessionID: "ses_1", messageID, message: "Message not found",
+      }, { status: 404 })
+      return Response.json({
+        _tag: "MessageDeleteRefusedError", sessionID: "ses_1", messageID, reason: "not_owned", message: "Message belongs to another author",
+      }, { status: 409 })
+    } })
+    try {
+      const { deleteMessage } = createLocalServer({ url: server.url.href })
+      const { local, registry, subscriptions } = await harness({ results: { deleteMessage } })
+      const send = (messageID: string) => executeRemoteOperation({
+        request: request("session.message.delete", { messageID }), local, sessions: registry, subscriptions,
+      })
+      expect(valueOf(await send("msg_unread"))).toBeNull()
+      expect(errorOf(await send("msg_missing")).code).toBe("not_found")
+      expect(errorOf(await send("msg_plugin")).code).toBe("message_not_owned")
+      expect(calls).toEqual(["msg_unread", "msg_missing", "msg_plugin"].map((messageID) => ({
+        method: "DELETE", path: `/api/session/ses_1/message/${messageID}`, directory: encodeURIComponent("/work"),
+      })))
+    } finally {
+      await server.stop(true)
+    }
+  })
+
   test("maps each mutation onto its exact Protocol call and payload", async () => {
     const { local, registry, subscriptions, calls } = await harness({
       results: {
@@ -2491,6 +2571,31 @@ describe("family-wide guardrail reviews", () => {
       method: "guardrailReply",
       args: ["ses_1", { directory: "/work" }, "grq_child", "reject"],
     })
+  })
+
+  test("cancels and re-presents only a review pending for the verified Session family", async () => {
+    const review = { id: "grq_mine", created: 1, sessionID: "ses_1", rootSessionID: "ses_1" }
+    const { local, registry, subscriptions, calls } = await harness({
+      results: {
+        guardrailRequestList: async () => ({ data: [review] }),
+        guardrailCancel: async () => undefined,
+        guardrailRetry: async () => review,
+      },
+    })
+    for (const operation of ["session.guardrail.cancel", "session.guardrail.retry"] as const) {
+      const before = calls.length
+      const unknown = await executeRemoteOperation({ request: request(operation, { requestID: "grq_missing" }), sessions: registry, subscriptions, local })
+      expect(errorOf(unknown).code).toBe("invalid_message")
+      expect(calls.slice(before).some((call) => call.method === "guardrailCancel" || call.method === "guardrailRetry")).toBe(false)
+      const extra = await executeRemoteOperation({ request: request(operation, { requestID: "grq_mine", reply: "once" }), sessions: registry, subscriptions, local })
+      expect(errorOf(extra).code).toBe("invalid_message")
+    }
+    const retried = await executeRemoteOperation({ request: request("session.guardrail.retry", { requestID: "grq_mine" }), sessions: registry, subscriptions, local })
+    expect(valueOf(retried)).toEqual({ data: review })
+    expect(calls.at(-1)).toEqual({ method: "guardrailRetry", args: ["ses_1", { directory: "/work" }, "grq_mine"] })
+    const cancelled = await executeRemoteOperation({ request: request("session.guardrail.cancel", { requestID: "grq_mine" }), sessions: registry, subscriptions, local })
+    expect(valueOf(cancelled)).toBeNull()
+    expect(calls.at(-1)).toEqual({ method: "guardrailCancel", args: ["ses_1", { directory: "/work" }, "grq_mine"] })
   })
 })
 
@@ -3206,5 +3311,63 @@ describe("directory containment across host path semantics", () => {
       expect(contained(root, paths.dirname(root), paths)).toBe(false)
       expect(contained(root, `${root}-sibling`, paths)).toBe(false)
     }
+  })
+})
+
+describe("session list background filter", () => {
+  const origin = "dots-executor"
+  const fixture = () => [
+    { ...sessionInfo("ses_bg_a", { updated: 50 }), origin },
+    sessionInfo("ses_bg_b", { updated: 40 }),
+    { ...sessionInfo("ses_bg_c", { updated: 30 }), origin },
+    sessionInfo("ses_bg_d", { updated: 20 }),
+    sessionInfo("ses_bg_e", { updated: 10 }),
+  ] as SessionInfo[]
+  const ids = (page: { data: readonly SessionInfo[] }) => page.data.map((row) => row.id)
+
+  test("absent and include list every Session, exclude drops Sessions with an origin", () => {
+    const all = ["ses_bg_a", "ses_bg_b", "ses_bg_c", "ses_bg_d", "ses_bg_e"]
+    expect(ids(listPage(fixture(), parseListQuery({})))).toEqual(all)
+    expect(ids(listPage(fixture(), parseListQuery({ background: "include" })))).toEqual(all)
+    expect(ids(listPage(fixture(), parseListQuery({ background: "exclude" })))).toEqual(["ses_bg_b", "ses_bg_d", "ses_bg_e"])
+  })
+
+  test("exclude applies before limit and cursor in every order", () => {
+    for (const order of ["desc", "asc", "pinned", "active"] as const) {
+      const query = { background: "exclude", order, limit: 2 }
+      const first = listPage(fixture(), parseListQuery(query))
+      const expected = order === "asc" ? ["ses_bg_e", "ses_bg_d"] : ["ses_bg_b", "ses_bg_d"]
+      expect(ids(first)).toEqual(expected)
+      const next = listPage(fixture(), parseListQuery({ ...query, cursor: first.cursor.next }))
+      expect(ids(next)).toEqual([order === "asc" ? "ses_bg_b" : "ses_bg_e"])
+      expect(next.cursor.next).toBeUndefined()
+    }
+  })
+
+  test("an active-order cursor from another background filter is stale", () => {
+    const first = listPage(fixture(), parseListQuery({ order: "active", limit: 2 }))
+    const reused = listPage(fixture(), parseListQuery({ order: "active", limit: 2, background: "exclude", cursor: first.cursor.next }))
+    expect(reused).toMatchObject({ data: [], stale: true })
+  })
+
+  test("rejects values other than include and exclude", async () => {
+    for (const background of ["only", "", "Include", 1, true, null, ["include"], {}])
+      expect(() => parseListQuery({ background })).toThrow("Invalid background")
+    for (const background of ["only", 1, null]) {
+      const h = await harness({ sessions: fixture() })
+      const rejected = await executeRemoteOperation({ request: request("session.list", { background }), local: h.local, sessions: h.registry, subscriptions: h.subscriptions })
+      expect(errorOf(rejected).code).toBe("invalid_message")
+      expect(h.calls).toEqual([])
+    }
+  })
+
+  test("session.list filters the verified backend Sessions before paging", async () => {
+    const h = await harness({ sessions: fixture() })
+    const run = async (input: Record<string, unknown>) => valueOf(await executeRemoteOperation({ request: request("session.list", input), local: h.local, sessions: h.registry, subscriptions: h.subscriptions })) as { data: SessionInfo[]; cursor: { next?: string } }
+    const first = await run({ background: "exclude", limit: 2 })
+    expect(ids(first)).toEqual(["ses_bg_b", "ses_bg_d"])
+    expect(ids(await run({ background: "exclude", limit: 2, cursor: first.cursor.next }))).toEqual(["ses_bg_e"])
+    expect(ids(await run({ background: "include", limit: 2 }))).toEqual(["ses_bg_a", "ses_bg_b"])
+    expect(ids(await run({ limit: 2 }))).toEqual(["ses_bg_a", "ses_bg_b"])
   })
 })

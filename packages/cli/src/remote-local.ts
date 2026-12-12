@@ -157,6 +157,10 @@ export type LocalServer = {
   readonly snapshot: (sessionID: string, location: LocalLocation, options?: { readonly limit?: number; readonly before?: string }, signal?: AbortSignal) => Promise<unknown>
   readonly pendingList: (sessionID: string, location: LocalLocation) => Promise<unknown>
   readonly attachmentRead: (sessionID: string, location: LocalLocation, digest: string) => Promise<{ readonly mime: string; readonly bytes: number; readonly data: string }>
+  readonly interactionStatus: (sessionID: string, signal?: AbortSignal) => ReturnType<YCodingClient["sessionInteraction"]["status"]>
+  readonly interactionPreview: (sessionID: string, generation: string, signal?: AbortSignal) => ReturnType<YCodingClient["sessionInteraction"]["preview"]>
+  readonly interactionStop: (sessionID: string, generation: string) => ReturnType<YCodingClient["sessionInteraction"]["stop"]>
+  readonly interactionResume: (sessionID: string, generation: string) => ReturnType<YCodingClient["sessionInteraction"]["resume"]>
   readonly messageRead: (sessionID: string, location: LocalLocation, messageID: string, signal?: AbortSignal) => Promise<SessionMessageInfo>
   readonly todoList: (sessionID: string, location: LocalLocation) => Promise<unknown>
   readonly subagentPage: (parentID: string, location: LocalLocation, cursor?: string) => Promise<unknown>
@@ -202,6 +206,9 @@ export type LocalServer = {
   readonly dotsRemove: (input: Dots.ComputerRemove) => Promise<Dots.NativeStatus>
   readonly skill: (sessionID: string, location: LocalLocation, input: { readonly id?: string; readonly skill: string; readonly resume?: boolean }) => Promise<void>
   readonly interrupt: (sessionID: string, location: LocalLocation) => Promise<void>
+  readonly pendingRemove: (sessionID: string, location: LocalLocation, messageID: string) => Promise<void>
+  readonly pendingSteer: (sessionID: string, location: LocalLocation, messageID: string) => Promise<void>
+  readonly deleteMessage: (sessionID: string, location: LocalLocation, messageID: string) => Promise<void>
   readonly deleteSession: (sessionID: string, location: LocalLocation) => Promise<void>
   readonly prediction: (
     sessionID: string,
@@ -227,6 +234,8 @@ export type LocalServer = {
     requestID: string,
     reply: string,
   ) => Promise<void>
+  readonly guardrailCancel: (sessionID: string, location: LocalLocation, requestID: string) => Promise<void>
+  readonly guardrailRetry: (sessionID: string, location: LocalLocation, requestID: string) => Promise<unknown>
   readonly formReply: (
     sessionID: string,
     location: LocalLocation,
@@ -352,6 +361,18 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
       call(() => client.session.pending.list({ sessionID }, request(location, timeoutMs))),
     attachmentRead: (sessionID, location, digest) =>
       call(() => client.session.attachment.read({ sessionID, digest }, request(location, timeoutMs))),
+    interactionStatus: (sessionID, signal) => call(() => client.sessionInteraction.status({ sessionID }, {
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+    })),
+    interactionPreview: (sessionID, generation, signal) => call(() => client.sessionInteraction.preview({ sessionID, generation }, {
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+    })),
+    interactionStop: (sessionID, generation) => call(() => client.sessionInteraction.stop({ sessionID, generation }, {
+      signal: AbortSignal.timeout(timeoutMs),
+    })),
+    interactionResume: (sessionID, generation) => call(() => client.sessionInteraction.resume({ sessionID, generation }, {
+      signal: AbortSignal.timeout(timeoutMs),
+    })),
     messageRead: (sessionID, location, messageID, signal) =>
       call(() => client.session.message({ sessionID, messageID }, request(location, timeoutMs, signal))),
     todoList: (sessionID, location) =>
@@ -462,6 +483,16 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
       call(async () => {
         await client.session.interrupt({ sessionID }, request(location, timeoutMs))
       }),
+    pendingRemove: (sessionID, location, messageID) =>
+      call(async () => {
+        await client.session.pending.remove({ sessionID, messageID }, request(location, timeoutMs))
+      }),
+    pendingSteer: (sessionID, location, messageID) =>
+      call(async () => {
+        await client.session.pending.steer({ sessionID, messageID }, request(location, timeoutMs))
+      }),
+    deleteMessage: (sessionID, location, messageID) =>
+      call(() => client.session.deleteMessage({ sessionID, messageID }, request(location, timeoutMs))),
     prediction: (sessionID, location, input) =>
       call(() => client.session.prediction({
         sessionID,
@@ -496,6 +527,20 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
           request(location, timeoutMs),
         )
       }),
+    guardrailCancel: (sessionID, location, requestID) =>
+      call(async () => {
+        await client.guardrail.request.cancel(
+          { sessionID, requestID } as Parameters<YCodingClient["guardrail"]["request"]["cancel"]>[0],
+          request(location, timeoutMs),
+        )
+      }),
+    guardrailRetry: (sessionID, location, requestID) =>
+      call(async () =>
+        client.guardrail.request.retry(
+          { sessionID, requestID } as Parameters<YCodingClient["guardrail"]["request"]["retry"]>[0],
+          request(location, timeoutMs),
+        ),
+      ),
     formReply: (sessionID, location, formID, answer) =>
       call(async () => {
         await client.form.reply({ sessionID, formID, answer }, request(location, timeoutMs))
@@ -584,6 +629,7 @@ function classify(cause: unknown, timeoutMs: number): LocalFailure {
   if (
     tag === "SessionNotFoundError" ||
     tag === "MessageNotFoundError" ||
+    tag === "PendingInputNotFoundError" ||
     tag === "PermissionNotFoundError" ||
     tag === "GuardrailRequestNotFoundError" ||
     tag === "QuestionNotFoundError" ||
@@ -595,7 +641,7 @@ function classify(cause: unknown, timeoutMs: number): LocalFailure {
     return new LocalFailure("not_found", "Session is not available on this device", { cause })
   if (tag === "CommandEvaluationError") return new LocalFailure("invalid", "Local server rejected the command", { cause })
   if (tag === "AttachmentTooLargeError") return new LocalFailure("too_large", "Attachment exceeds the read size limit", { cause })
-  if (tag === "ConflictError" || tag === "SessionBusyError" || tag === "ModelSwitchBlockedError" || tag === "CoordinationError")
+  if (tag === "ConflictError" || tag === "SessionBusyError" || tag === "ModelSwitchBlockedError" || tag === "CoordinationError" || tag === "MessageDeleteRefusedError")
     return new LocalFailure("conflict", "Local server rejected the request", { cause })
   return new LocalFailure("server", `Local server failed the request after ${timeoutMs}ms timeout policy`, { cause })
 }

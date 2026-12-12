@@ -1,14 +1,17 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtemp, rm } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises"
 import { createRequire } from "node:module"
 import os from "node:os"
 import path from "node:path"
 import { build } from "vite"
-import { nodeExecArgv, nodeTarget } from "../src/node/target"
+import { nodeExecArgv, nodeTarget, photonWasmAsset } from "../src/node/target"
 import { museBuildDefinitions } from "./muse-build-env"
 
 const directory = await mkdtemp(path.join(os.tmpdir(), "ycoding-muse-build-"))
+const photon = path.join(directory, "assets", photonWasmAsset)
+await mkdir(path.dirname(photon), { recursive: true })
+await copyFile(createRequire(path.resolve(import.meta.dirname, "../../core/package.json")).resolve(photonWasmAsset), photon)
 const require = createRequire(import.meta.url)
 const variables = ["YCODING_MUSE_CLIENT_ID", "YCODING_MUSE_CLIENT_SECRET"] as const
 const originalEnvironment = variables.map((name) => ({ name, present: Object.hasOwn(process.env, name), value: process.env[name] }))
@@ -73,12 +76,14 @@ async function bundle(kind: "bun" | "node", env: Record<string, string | undefin
   const output = path.join(directory, kind === "bun" ? name : `${name}.mjs`)
   if (kind === "bun") {
     const result = await Bun.build({ entrypoints: [entry], target: "bun", define: museBuildDefinitions(env), minify: true, compile: { outfile: output, autoloadDotenv: false, autoloadBunfig: false } })
+    Bun.gc(true)
     expect(result.success, result.logs.map(String).join("\n")).toBe(true)
     return [output]
   }
   const productionOutput = config.build?.rollupOptions?.output
   if (!productionOutput || Array.isArray(productionOutput)) throw new Error("Expected one Node output configuration")
-  await build({ ...config, configFile: false, envFile: false, logLevel: "silent", build: { ...config.build, ssr: entry, target: "node24", outDir: directory, emptyOutDir: false, rollupOptions: { output: { ...productionOutput, entryFileNames: path.basename(output) } } } })
+  await build({ ...config, plugins: (config.plugins ?? []).filter((plugin) => !(plugin && typeof plugin === "object" && "name" in plugin && plugin.name === "ycoding:frontend-graph")), configFile: false, envFile: false, logLevel: "silent", build: { ...config.build, ssr: entry, target: "node24", outDir: directory, emptyOutDir: false, rollupOptions: { ...config.build?.rollupOptions, output: { ...productionOutput, entryFileNames: path.basename(output) } } } })
+  Bun.gc(true)
   return ["node", ...nodeExecArgv.filter((argument) => argument.startsWith("--disable-warning=")), output]
 }
 
@@ -92,30 +97,34 @@ async function run(command: string[], env: Record<string, string | undefined> = 
 
 for (const kind of ["bun", "node"] as const) {
   describe(`${kind} packaged Muse OAuth`, () => {
-    test("embedded credentials are used for both requests regardless of runtime values", async () => {
-      for (const [index, env] of [embedded, { YCODING_MUSE_CLIENT_ID: embedded.YCODING_MUSE_CLIENT_ID }, { YCODING_MUSE_CLIENT_ID: embedded.YCODING_MUSE_CLIENT_ID, YCODING_MUSE_CLIENT_SECRET: "" }].entries()) {
-        const command = await bundle(kind, env, `${kind}-embedded-${index}`)
-        const expectedDigest = digest(env.YCODING_MUSE_CLIENT_ID, "YCODING_MUSE_CLIENT_SECRET" in env && env.YCODING_MUSE_CLIENT_SECRET ? env.YCODING_MUSE_CLIENT_SECRET : null)
-        const requests = ["authorization", "token"].map((endpoint) => ({ url: `https://auth.meta.com/oidc/device/${endpoint}/`, digest: expectedDigest }))
-        for (const runtimeEnv of runtimeEnvironments) expect(await run(command, runtimeEnv)).toEqual({ result: { ok: true, access: "synthetic-access", refresh: "synthetic-refresh" }, requests })
-        const rejected = await run(command, runtime, ["--token-error"])
-        expect(rejected.result.ok).toBe(false)
-        expect(rejected.result.error).toContain("invalid_client")
-        expect(rejected.requests).toEqual(requests)
-      }
+    test.each([
+      { name: "embedded-pair", env: embedded },
+      { name: "no-secret", env: { YCODING_MUSE_CLIENT_ID: embedded.YCODING_MUSE_CLIENT_ID } },
+      { name: "empty-secret", env: { YCODING_MUSE_CLIENT_ID: embedded.YCODING_MUSE_CLIENT_ID, YCODING_MUSE_CLIENT_SECRET: "" } },
+    ])("$name uses only embedded credentials for both requests", async ({ name, env }) => {
+      const command = await bundle(kind, env, `${kind}-${name}`)
+      const expectedDigest = digest(env.YCODING_MUSE_CLIENT_ID, env.YCODING_MUSE_CLIENT_SECRET || null)
+      const requests = ["authorization", "token"].map((endpoint) => ({ url: `https://auth.meta.com/oidc/device/${endpoint}/`, digest: expectedDigest }))
+      for (const runtimeEnv of runtimeEnvironments) expect(await run(command, runtimeEnv)).toEqual({ result: { ok: true, access: "synthetic-access", refresh: "synthetic-refresh" }, requests })
+      const rejected = await run(command, runtime, ["--token-error"])
+      expect(rejected.result.ok).toBe(false)
+      expect(rejected.result.error).toContain("invalid_client")
+      expect(rejected.requests).toEqual(requests)
     }, 120_000)
 
-    test("missing and empty embedded IDs import and reject authorization without HTTP", async () => {
-      for (const [index, env] of [{}, { YCODING_MUSE_CLIENT_SECRET: "synthetic-secret" }, { YCODING_MUSE_CLIENT_ID: "", YCODING_MUSE_CLIENT_SECRET: "synthetic-secret" }].entries()) {
-        const command = await bundle(kind, env, `${kind}-invalid-${index}`)
-        expect(await run(command, {}, ["--import-only"])).toEqual({ imported: true, requests: [] })
-        for (const runtimeEnv of [{}, runtime]) {
-          const result = await run(command, runtimeEnv)
-          expect(result.requests).toEqual([])
-          expect(result.result.ok).toBe(false)
-          expect(result.result.error).toContain("YCODING_MUSE_CLIENT_ID")
-          expect(result.result.error).not.toContain("synthetic-")
-        }
+    test.each([
+      { name: "unconfigured", env: {} },
+      { name: "missing-id", env: { YCODING_MUSE_CLIENT_SECRET: "synthetic-secret" } },
+      { name: "empty-id", env: { YCODING_MUSE_CLIENT_ID: "", YCODING_MUSE_CLIENT_SECRET: "synthetic-secret" } },
+    ])("$name imports and rejects authorization without HTTP", async ({ name, env }) => {
+      const command = await bundle(kind, env, `${kind}-${name}`)
+      expect(await run(command, {}, ["--import-only"])).toEqual({ imported: true, requests: [] })
+      for (const runtimeEnv of [{}, runtime]) {
+        const result = await run(command, runtimeEnv)
+        expect(result.requests).toEqual([])
+        expect(result.result.ok).toBe(false)
+        expect(result.result.error).toContain("YCODING_MUSE_CLIENT_ID")
+        expect(result.result.error).not.toContain("synthetic-")
       }
     }, 120_000)
   })

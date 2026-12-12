@@ -1,12 +1,15 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { Collapsible } from "../../ui/collapsible"
+import { remoteDocumentPath, remoteWorkspaceRoot } from "../../routes"
 import { remoteDotsPeerLabel } from "@ycoding-ai/remote"
 import { catalogKey, modelDisplayLabel } from "../catalog"
 import { useRemote } from "../context"
 import {
   formatPartDuration,
   guardrailContextAvailable,
+  isDotSteerSynthetic,
+  dotSteerDisplay,
   permissionDisplay,
   classifySyntheticNotice,
   noticeSummary,
@@ -24,7 +27,7 @@ import {
   type ShellOutputView,
   type ToolContentBlock,
 } from "../projection"
-import { capturedChangesVisible, familyTaskActivity, latestPromptProcessing, promptReceipt, reasoningSummary, shellOutputPaging, transcriptActivity, userMessageDisplay } from "../view-model"
+import { assistantCopyText, capturedChangesVisible, dotSteerReceipt, familyTaskActivity, latestPromptProcessing, promptReceipt, reasoningSummary, shellOutputPaging, transcriptActivity, userMessageDisplay } from "../view-model"
 import { parentAnswer, questionAnswerState, questionHistory } from "../question-history"
 import { FormAssessment } from "./form-request"
 import { FormRequest } from "./form-request"
@@ -32,10 +35,12 @@ import { humanReviewText, readGradedAnswers } from "../decision-grades"
 import { DecisionGrades, DecisionProvenance } from "./decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailHeading } from "./guardrail-label"
+import { guardrailWaiting } from "../guardrail-wait"
 import { Markdown } from "./markdown"
 import { DotTrail } from "./dot-trail"
-import { SharedCompactionDivider, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
+import { SharedCompactionDivider, SharedDeliveryStatus, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
 import { FileChangeCard } from "./file-change-card"
+import { MessageDelete } from "./message-delete"
 import { ImagePreview, UserImage } from "./image"
 import { LoadingPlaceholder } from "./loading"
 import "./transcript.css"
@@ -46,7 +51,7 @@ type AssistantMessageView = Extract<RemoteMessageView, { kind: "assistant" }>
 function SyntheticNotice(props: { readonly notice: NonNullable<ReturnType<typeof classifySyntheticNotice>> }): JSX.Element {
   const remote = useRemote()
   const notice = props.notice
-  if (notice.kind === "member") return <div class="project-event" data-event={notice.event} role="group" aria-label={`Member update: ${notice.label}`}><span class="project-event__glyph" aria-hidden="true"><Icon name={notice.event === "failed" ? "alert" : notice.event === "completed" ? "check" : "team"} size={16} /></span><div class="project-event__heading"><strong>{notice.label}</strong><span class="project-event__status">{notice.event}<Show when={notice.escalatedBy}> by {notice.escalatedBy}</Show></span></div><Show when={notice.excerpt}>{(excerpt) => <div class="project-event__excerpt"><Markdown text={excerpt()} /></div>}</Show><a class="button button--ghost button--small" href={`/remote/session?session_id=${encodeURIComponent(notice.memberSessionID)}${remote.state().activeDeviceID ? `&device_id=${encodeURIComponent(remote.state().activeDeviceID!)}` : ""}`} aria-label={`Open session ${notice.label}`} onClick={(event) => {
+  if (notice.kind === "member") return <div class="project-event" data-event={notice.event} role="group" aria-label={`Member update: ${notice.label}`}><span class="project-event__glyph" aria-hidden="true"><Icon name={notice.event === "failed" ? "alert" : notice.event === "completed" ? "check" : "team"} size={16} /></span><div class="project-event__heading"><strong>{notice.label}</strong><span class="project-event__status">{notice.event}<Show when={notice.escalatedBy}> by {notice.escalatedBy}</Show></span></div><Show when={notice.excerpt}>{(excerpt) => <div class="project-event__excerpt"><Markdown text={excerpt()} /></div>}</Show><a class="button button--ghost button--small" href={`${remoteDocumentPath("/remote/session", remoteWorkspaceRoot(globalThis.location?.pathname ?? ""))}?session_id=${encodeURIComponent(notice.memberSessionID)}${remote.state().activeDeviceID ? `&device_id=${encodeURIComponent(remote.state().activeDeviceID!)}` : ""}`} aria-label={`Open session ${notice.label}`} onClick={(event) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
     event.preventDefault()
     window.dispatchEvent(new CustomEvent("ycoding:open-session", { detail: { sessionID: notice.memberSessionID, deviceID: remote.state().activeDeviceID } }))
@@ -370,11 +375,28 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   }
   const syntheticNotice = () => classifySyntheticNotice(props.message())
   const peer = () => { const message = props.message(); return message.kind === "synthetic" ? remoteDotsPeerLabel(message.metadata) : undefined }
+  const steer = createMemo(() => dotSteerDisplay(props.message()))
+  const hiddenEmptySteer = () => isDotSteerSynthetic(props.message()) && steer() === undefined
   const guardrail = () => { const message = props.message(); return message.kind === "system" ? message.guardrail : undefined }
   const display = createMemo(() => { const message = props.message(); return message.kind === "user" ? userMessageDisplay(message) : userMessageDisplay({ text: "" }) })
   const sendMutation = () => remote.state().mutations.find((mutation) => (mutation.kind === "prompt" || mutation.kind === "command") && mutation.id === props.message().id && mutation.sessionID === remote.state().activeSessionID)
   const promptMutation = () => sendMutation()?.state !== "sending" ? sendMutation() : undefined
-  const receipt = () => promptReceipt(userState(props.message()), userDelivery(props.message()), sendMutation(), latestPromptProcessing(selectedView()?.status, selectedView()?.messages ?? [], props.message().id))
+  const receipt = () => {
+    const message = props.message()
+    const processing = latestPromptProcessing(selectedView()?.status, selectedView()?.messages ?? [], message.id)
+    if (steer() !== undefined && message.kind === "synthetic") return dotSteerReceipt(message.pending, message.delivery, processing)
+    return promptReceipt(userState(message), userDelivery(message), sendMutation(), processing)
+  }
+  const receiptTitle = () => {
+    const message = props.message()
+    const time = "created" in message && typeof message.created === "number" ? new Date(message.created).toLocaleTimeString(undefined, { timeStyle: "short" }) : undefined
+    return time === undefined ? receipt()?.detail : `${receipt()?.detail} · ${time}`
+  }
+  const copyText = () => {
+    const message = props.message()
+    const text = message.kind === "user" ? message.text : message.kind === "assistant" ? assistantCopyText(message) : steer()?.text ?? ""
+    return text.trim() === "" ? undefined : text
+  }
   const turnDetail = () => {
     const message = assistantOf(props.message())
     if (!message) return ""
@@ -387,9 +409,17 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
     const message = props.message()
     return message.kind === "synthetic" && message.description ? message.description : systemText(message)
   }
+  const dotsDelivery = () => { const message = props.message(); return message.kind === "user" ? message.dotsDelivery : undefined }
+  const dotOrigin = () => steer() !== undefined || dotsDelivery() !== undefined
+  const ownMessage = () => { const message = props.message(); return message.kind === "user" && message.owned === true }
+  const steerDeliveryState = () => {
+    const message = props.message()
+    return steer() !== undefined && message.kind === "synthetic" && message.pending ? (message.delivery ?? "steer") : undefined
+  }
   return (
     <Show when={kind() !== "notice"} fallback={<p class="notice">{noticeText(props.message())}</p>}>
-      <SharedMessageTurn kind={kind()} markdownText={display().text || undefined} bubbleAttachments={display().images.length > 0 || display().files.length > 0 ? <>
+      <Show when={!hiddenEmptySteer()}>
+      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} copyText={copyText()} actions={<Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().images.length > 0 || display().files.length > 0 ? <>
             <Show when={display().images.length > 0}><span class="transcript-message__images" aria-label={`${display().images.length} attached image${display().images.length === 1 ? "" : "s"}`} role="group">
               <For each={imageKeys()}>{(key) => {
                 const image = () => display().images[Number(key.slice(0, key.indexOf(":")))]!
@@ -401,7 +431,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
               const size = () => file().bytes < 1_024 ? `${file().bytes} B` : `${(file().bytes / 1_024).toFixed(1)} KB`
               return <span class="transcript-file"><Icon name="paperclip" size={16} />{file().name} · {size()}</span>
             }}</For>
-          </> : undefined} receiptLabel={receipt().label} receipt={<span class="transcript-message__receipt-content" data-delivery-state={receipt().text === "Queued" ? "queued" : undefined}><Show when={receipt().mark === "✓"} fallback={<span aria-hidden="true">{receipt().mark}</span>}><Icon name="check" size={16} /></Show>{receipt().text}</span>} sendError={<Show when={promptMutation()}>{(mutation) => <div class="transcript-message__send-error" role={mutation().state === "failed" ? "alert" : "status"}>
+          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} sendError={<Show when={promptMutation()}>{(mutation) => <div class="transcript-message__send-error" role={mutation().state === "failed" ? "alert" : "status"}>
             <span>{mutation().state === "unknown" ? "Outcome unknown" : "Send failed"}: {mutation().detail}</span><button type="button" class="button button--secondary button--small" onClick={() => void remote.store.retryMutation(mutation().id)}>Retry send</button></div>}</Show>} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">{agent()}</span><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts parts={() => assistantOf(props.message())?.parts ?? []} />} error={<Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellOf(props.message())?.status} />} content={<>
         <Show when={(kind() === "system" || kind() === "synthetic") && !peer()}>
           <Show when={guardrail()} fallback={
@@ -412,6 +442,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
         </Show>
 
       </>} unavailable={oversized()?.state === "error" ? "Content too large or unavailable" : oversized()?.state === "pending" ? "Waiting for content" : "Loading content"} onRetry={oversized()?.state === "error" ? () => void remote.store.loadOversizedMessage(props.message().id) : undefined} peerLabel={peer()} peerText={systemText(props.message())} compaction={<CompactionDivider message={props.message} />} />
+      </Show>
     </Show>
   )
 }
@@ -432,6 +463,10 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
   const review = () => { const request = props.request(); return request.kind === "guardrail" ? request : undefined }
   const permission = () => { const request = props.request(); return request.kind === "permission" ? request : undefined }
   const permissionView = () => { const request = permission(); return request ? permissionDisplay(request) : undefined }
+  const [clock, setClock] = createSignal(Date.now())
+  const ticker = setInterval(() => setClock(Date.now()), 15_000)
+  onCleanup(() => clearInterval(ticker))
+  const waiting = () => guardrailWaiting(review()?.created, clock())
 
   return (
     <article class={`request request--${props.request().kind}${isHardReview(props.request()) ? " request--hard" : ""}`} aria-live="polite">
@@ -446,6 +481,7 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
             <span> on {permissionView()?.resources.join(", ")}</span>
           </Show>
         </p>
+        <For each={permissionView()?.details}>{(line) => <p class="request__note">{line}</p>}</For>
         <Show when={permissionView()?.always}>{(scope) => <p class="request__note">{scope()}</p>}</Show>
         <Show when={permission()?.escalation}>{(escalation) => <><p class="request__note" role="status">{humanReviewText(escalation())}</p><Show when={escalation().grades?.length}><DecisionGrades grades={escalation().grades ?? []} selected={escalation().choice} /></Show></>}</Show>
         <Show when={permission()?.projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show>
@@ -492,7 +528,8 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
         </p>
         <Show when={review()?.escalation}>{(escalation) => <><p class="request__note" role="status">{humanReviewText(escalation())}</p><Show when={escalation().grades?.length}><DecisionGrades grades={escalation().grades ?? []} selected={escalation().choice} /></Show></>}</Show>
         <Show when={review()?.projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show>
-        <p class="request__note">Owning Session: <code>{review()?.sessionID}</code></p>
+        <Show when={waiting()}>{(age) => <p class="request__note request__waiting"><span data-guardrail-age>{age().label}</span><Show when={age().stale}><span class="request__badge request__badge--stale" data-guardrail-stale>Stale</span></Show></p>}</Show>
+        <p class="request__note">Owning Session: <code>{review()?.sessionID}</code> · Request: <code>{review()?.id}</code></p>
         <Show when={review()?.resources.length}><p class="request__body">Targets / command: <For each={review()?.resources}>{(resource) => <code>{resource}</code>}</For></p></Show>
         <Show when={review()?.metadata}><details class="request__body"><summary>Review details</summary><pre class="output">{JSON.stringify(review()?.metadata, null, 2)}</pre></details></Show>
         <Show when={!canReply()}>
@@ -500,6 +537,11 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
         </Show>
         <Show when={!guardrailContextAvailable(props.request())}><p class="request__note">No concrete targets or command are reported. Reject this review or reload before approving.</p></Show>
         <Show when={reply()}><p class="request__note" role="status">{reply()?.state === "sending" ? "Sending human decision…" : reply()?.detail}</p></Show>
+        <div class="request__footer">
+        <div class="request__recovery" role="group" aria-label="Review recovery">
+          <button type="button" class="button button--secondary button--small" disabled={disabled()} onClick={() => void remote.store.cancelGuardrail(props.request().id)}>Cancel</button>
+          <button type="button" class="button button--ghost button--small" disabled={disabled()} onClick={() => void remote.store.retryGuardrail(props.request().id)}>Retry</button>
+        </div>
         <div class="request__actions">
           <button
             type="button"
@@ -527,6 +569,7 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
           >
             Reject
           </button>
+        </div>
         </div>
       </Show>
 

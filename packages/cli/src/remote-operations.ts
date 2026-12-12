@@ -4,19 +4,18 @@ import { createHash } from "node:crypto"
 import { Dots } from "@ycoding-ai/schema/dots"
 import { lstat, mkdir, realpath, stat } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32, posix } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { Project } from "@ycoding-ai/schema/project"
 import type { FormAnswer, ReviewDecideInput, SessionInfo } from "@ycoding-ai/client/promise"
 import { capturedChildSessionIDs, summarizeCapturedChanges } from "@ycoding-ai/client/file-change-summary"
-import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
-import { hostDirectory } from "@ycoding-ai/core/host-directory"
-import { Global } from "@ycoding-ai/core/global"
+import { FrontendPaths } from "./paths"
 import {
   RemoteLimits,
   readDotsComputerTarget,
   alertTitle,
   isRemoteLatencySample,
+  isInteractionGeneration,
   isRemoteReviewItemID,
   isSessionDirectoryPath,
   isSessionID,
@@ -593,7 +592,7 @@ async function allowedWorkspaceDirectory(directory: string): Promise<boolean> {
 }
 
 async function excludedDirectory(directory: string): Promise<boolean> {
-  const standalone = resolve(Global.Path.state, "standalone-sessions")
+  const standalone = resolve(FrontendPaths.Path.state, "standalone-sessions")
   const temporary = resolve(tmpdir())
   const roots = [standalone, temporary, "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
   const [canonical, ...canonicalRoots] = await Promise.all([directory, ...roots].map(canonicalPath))
@@ -931,6 +930,7 @@ async function run(input: OperationInput) {
     throw new OperationError("session_not_allowed", "Session is not available at its recorded location")
   if (verified.parentID !== undefined && verified.agent !== "btw" && [
     "session.prompt", "session.command", "session.compact", "session.skill", "session.attachment.upload", "session.fork",
+    "session.pending.remove", "session.pending.steer", "session.message.delete",
     "session.switchModel", "session.switchAgent", "session.autonomy.set", "session.goal.set", "session.goal.stop",
     "incident.guidance.clear",
   ].includes(request.operation))
@@ -997,6 +997,14 @@ async function run(input: OperationInput) {
       return await capturedChangesPage(input, verified, sessionID, location, request.id, validated.cursor)
     case "attachment.read":
       return await input.local.attachmentRead(sessionID, location, validated.digest)
+    case "session.interaction.status":
+      return { data: await input.local.interactionStatus(sessionID, input.signal) }
+    case "session.interaction.preview":
+      return { data: await input.local.interactionPreview(sessionID, validated.generation, input.signal) }
+    case "session.interaction.stop":
+      return { data: await input.local.interactionStop(sessionID, validated.generation) }
+    case "session.interaction.resume":
+      return { data: await input.local.interactionResume(sessionID, validated.generation) }
     case "message.stream":
       return await input.local.messageRead(sessionID, location, validated.messageID, input.signal)
     case "subagent.list":
@@ -1164,6 +1172,15 @@ async function run(input: OperationInput) {
     case "interrupt":
       await input.local.interrupt(sessionID, location)
       return null
+    case "pending.remove":
+      await input.local.pendingRemove(sessionID, location, validated.messageID)
+      return null
+    case "pending.steer":
+      await input.local.pendingSteer(sessionID, location, validated.messageID)
+      return null
+    case "message.delete":
+      await input.local.deleteMessage(sessionID, location, validated.messageID)
+      return null
     case "prediction":
       return input.local.prediction(sessionID, location, {
         memory: validated.memory,
@@ -1190,6 +1207,13 @@ async function run(input: OperationInput) {
       await requireOwnedReview(input, sessionID, location, validated.requestID)
       await input.local.guardrailReply(sessionID, location, validated.requestID, validated.reply)
       return null
+    case "guardrail.cancel":
+      await requireOwnedReview(input, sessionID, location, validated.requestID)
+      await input.local.guardrailCancel(sessionID, location, validated.requestID)
+      return null
+    case "guardrail.retry":
+      await requireOwnedReview(input, sessionID, location, validated.requestID)
+      return { data: await input.local.guardrailRetry(sessionID, location, validated.requestID) }
     case "form.reply":
       await requireOwnedForm(input, sessionID, location, validated.formID)
       await input.local.formReply(sessionID, location, validated.formID, validated.answer)
@@ -1257,6 +1281,8 @@ type Validated =
   | { readonly kind: "snapshot"; readonly limit?: number; readonly before?: string }
   | { readonly kind: "capturedChanges.list"; readonly cursor?: string }
   | { readonly kind: "attachment.read"; readonly digest: string }
+  | { readonly kind: "session.interaction.status" }
+  | { readonly kind: "session.interaction.preview" | "session.interaction.stop" | "session.interaction.resume"; readonly generation: string }
   | { readonly kind: "message.stream"; readonly messageID: string }
   | { readonly kind: "subagent.list"; readonly cursor?: string }
   | { readonly kind: "session.pin" | "session.unpin" }
@@ -1283,10 +1309,15 @@ type Validated =
   | { readonly kind: "unsubscribe" }
   | { readonly kind: "prompt"; readonly input: LocalPrompt }
   | { readonly kind: "interrupt" }
+  | { readonly kind: "pending.remove"; readonly messageID: string }
+  | { readonly kind: "pending.steer"; readonly messageID: string }
+  | { readonly kind: "message.delete"; readonly messageID: string }
   | { readonly kind: "prediction"; readonly memory: readonly ("repository" | "knowledge")[]; readonly hint?: string }
   | { readonly kind: "promptGenerate"; readonly mode: "start" | "steer" | "queue" | "goal"; readonly intent: string; readonly memory: readonly ("repository" | "knowledge")[] }
   | { readonly kind: "permission.reply"; readonly requestID: string; readonly reply: Reply; readonly message?: string }
   | { readonly kind: "guardrail.reply"; readonly requestID: string; readonly reply: Reply }
+  | { readonly kind: "guardrail.cancel"; readonly requestID: string }
+  | { readonly kind: "guardrail.retry"; readonly requestID: string }
   | { readonly kind: "form.reply"; readonly formID: string; readonly answer: FormAnswer }
   | { readonly kind: "form.cancel"; readonly formID: string }
   | { readonly kind: "autonomy.set"; readonly payload: LocalAutonomy }
@@ -1522,7 +1553,15 @@ function validate(request: RemoteRequest): Validated {
       throw new OperationError("invalid_message", "Invalid managed attachment digest")
     return { kind: "attachment.read", digest: fields.digest }
   }
+  if (request.operation === "session.interaction.status") return { kind: request.operation }
+  if (request.operation === "session.interaction.preview" || request.operation === "session.interaction.stop" || request.operation === "session.interaction.resume") {
+    if (!isInteractionGeneration(fields.generation)) throw new OperationError("invalid_message", "Invalid Interaction generation")
+    return { kind: request.operation, generation: fields.generation }
+  }
   if (request.operation === "session.message.stream") return { kind: "message.stream", messageID: messageID(fields.messageID) }
+  if (request.operation === "session.pending.remove") return { kind: "pending.remove", messageID: messageID(fields.messageID) }
+  if (request.operation === "session.pending.steer") return { kind: "pending.steer", messageID: messageID(fields.messageID) }
+  if (request.operation === "session.message.delete") return { kind: "message.delete", messageID: messageID(fields.messageID) }
   if (request.operation === "session.fork") return { kind: "fork", ...(fields.messageID === undefined ? {} : { messageID: messageID(fields.messageID) }) }
   if (request.operation === "workspace.list") return { kind: "workspace.list", sessionsOnly: fields.sessionsOnly === true }
   if (request.operation === "session.list") return { kind: "list", query: parseListQuery(fields) }
@@ -1685,6 +1724,10 @@ function validate(request: RemoteRequest): Validated {
       }
     case "session.guardrail.reply":
       return { kind: "guardrail.reply", requestID: requestIDOf(fields.requestID, "grq_"), reply: reply(fields.reply) }
+    case "session.guardrail.cancel":
+      return { kind: "guardrail.cancel", requestID: requestIDOf(fields.requestID, "grq_") }
+    case "session.guardrail.retry":
+      return { kind: "guardrail.retry", requestID: requestIDOf(fields.requestID, "grq_") }
     case "session.form.reply":
       return { kind: "form.reply", formID: formID(fields.formID), answer: formAnswer(fields.answer) }
     case "session.form.cancel":
@@ -1884,7 +1927,8 @@ async function readCapturedGroups(input: OperationInput, cache: OperationCache, 
     return { ...member, messages: member.child === undefined ? undefined : await input.local.capturedInputs(member.child.id, locationInfo(member.child), signal) }
   })
   const children = new Map(members.flatMap((member) => member.messages === undefined ? [] : [[member.childID, member.messages] as const]))
-  const groups = summarizeCapturedChanges(parent, children, (assistantMessageID, callID) => SessionOrchestrationIdentity.send(sessionID, assistantMessageID, callID))
+  const groups = summarizeCapturedChanges(parent, children, (assistantMessageID, callID) =>
+    `msg_task_send_${createHash("sha256").update(`${sessionID}\0${assistantMessageID}\0${callID}`).digest("hex").slice(0, 24)}`)
     .flatMap((unit) => unit.files.map((file) => ({ placementMessageID: unit.placementMessageID, ...file })))
     .map((original) => JSON.stringify(original).length > maxCapturedPageChars
       ? { ...original, additions: 0, deletions: 0, files: [{ path: original.path, diff: "", additions: 0, deletions: 0, status: original.status, unavailable: true }] }
@@ -2120,8 +2164,8 @@ export type ListQuery = {
   readonly searchFields?: "summary"
   readonly workspace?: string
   readonly status?: "waiting" | "running" | "idle"
-  readonly parentID?: string | null
   readonly background?: "include" | "exclude"
+  readonly parentID?: string | null
   readonly limit: number
   readonly anchor?: Cursor
   readonly around?: string
@@ -2143,8 +2187,8 @@ export function parseListQuery(fields: Readonly<Record<string, unknown>>): ListQ
     searchFields: fields.searchFields === undefined ? undefined : literal(fields.searchFields, ["summary"], "searchFields"),
     workspace: fields.workspace === undefined ? undefined : requireString(fields.workspace, "workspace", 128),
     status: fields.status === undefined ? undefined : literal(fields.status, ["waiting", "running", "idle"], "status"),
-    parentID: fields.parentID === undefined ? undefined : fields.parentID === null ? null : sessionID(fields.parentID, "parentID"),
     background: fields.background === undefined ? undefined : literal(fields.background, ["include", "exclude"], "background"),
+    parentID: fields.parentID === undefined ? undefined : fields.parentID === null ? null : sessionID(fields.parentID, "parentID"),
     limit: fields.limit === undefined ? 50 : optionalInteger(fields.limit, "limit", 1, RemoteLimits.maxSessionListPage)!,
     anchor,
     around: fields.around === undefined ? undefined : sessionID(fields.around, "around"),
@@ -2175,9 +2219,10 @@ export function listPage(sessions: readonly SessionInfo[], query: ListQuery, run
     .filter((session) => query.status === undefined || (query.status === "waiting" ? isWaiting(session)
       : query.status === "running" ? isRunning(session) && !isWaiting(session) : !isWaiting(session) && !isRunning(session) && session.time.archived === undefined))
     .filter((session) => (parentID === undefined ? true : (session.parentID ?? null) === parentID))
+    .filter((session) => query.background !== "exclude" || session.origin === undefined)
     .sort(order === "active" ? (left, right) => compareActiveSessions(activeKey(left), activeKey(right)) : order === "pinned" ? comparePinnedSessions : compareSessions)
   const epoch = order !== "active" ? undefined : createHash("sha256").update(JSON.stringify([
-    query.workspace, search, query.searchFields, query.status, parentID, matching.map(activeKey),
+    query.workspace, search, query.searchFields, query.status, query.background, parentID, matching.map(activeKey),
   ])).digest("hex")
   if (order === "active" && anchor !== undefined && anchor.epoch !== epoch) return { data: [], cursor: { previous: undefined, next: undefined }, stale: true }
   const ordered = effectiveOrder === "asc" || ((effectiveOrder === "pinned" || effectiveOrder === "active") && direction === "next") ? matching : matching.toReversed()
@@ -2313,7 +2358,14 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.get": [],
   "session.snapshot": ["limit", "before"],
   "session.pending.list": [],
+  "session.pending.remove": ["messageID"],
+  "session.pending.steer": ["messageID"],
+  "session.message.delete": ["messageID"],
   "session.attachment.read": ["digest"],
+  "session.interaction.status": [],
+  "session.interaction.preview": ["generation"],
+  "session.interaction.stop": ["generation"],
+  "session.interaction.resume": ["generation"],
   "session.message.stream": ["messageID"],
   "session.subagent.list": ["cursor"],
   "session.pin": [],
@@ -2348,6 +2400,8 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.promptGenerate": ["mode", "intent", "memory"],
   "session.permission.reply": ["requestID", "reply", "message"],
   "session.guardrail.reply": ["requestID", "reply"],
+  "session.guardrail.cancel": ["requestID"],
+  "session.guardrail.retry": ["requestID"],
   "session.form.reply": ["formID", "answer"],
   "session.form.cancel": ["formID"],
   "session.autonomy.set": ["permissions", "guardrails", "answers", "defer"],
@@ -2397,10 +2451,15 @@ const mutations: ReadonlySet<string> = new Set([
   "session.skill",
   "session.prompt",
   "session.interrupt",
+  "session.pending.remove",
+  "session.pending.steer",
+  "session.message.delete",
   "session.prediction",
   "session.promptGenerate",
   "session.permission.reply",
   "session.guardrail.reply",
+  "session.guardrail.cancel",
+  "session.guardrail.retry",
   "session.review.decide",
   "session.form.reply",
   "session.form.cancel",
@@ -2417,6 +2476,8 @@ const reviewReplies: ReadonlySet<string> = new Set([
   "session.review.decide",
   "session.permission.reply",
   "session.guardrail.reply",
+  "session.guardrail.cancel",
+  "session.guardrail.retry",
   "session.form.reply",
   "session.form.cancel",
 ])
@@ -2426,8 +2487,13 @@ function localError(cause: LocalFailure, request: RemoteRequest): readonly [Remo
     case "location_unavailable":
       return ["invalid_message", "The recorded directory is unavailable on this device; restore it before retrying"]
     case "not_found":
+      if ((request.operation === "session.pending.remove" || request.operation === "session.pending.steer") &&
+        typeof cause.cause === "object" && cause.cause !== null && Reflect.get(cause.cause, "_tag") === "PendingInputNotFoundError")
+        return ["not_found", "That input is no longer pending"]
       if (request.operation === "session.attachment.read" || request.operation === "session.message.stream")
         return ["not_found", "The requested Session content is unavailable"]
+      if (request.operation === "session.message.delete" && typeof cause.cause === "object" && cause.cause !== null && Reflect.get(cause.cause, "_tag") === "MessageNotFoundError")
+        return ["not_found", "This message is no longer available."]
       if (reviewReplies.has(request.operation))
         return ["invalid_message", "That request is no longer pending; reload before replying"]
       if (request.operation === "session.command" || request.operation === "session.skill")
@@ -2440,6 +2506,11 @@ function localError(cause: LocalFailure, request: RemoteRequest): readonly [Remo
     case "invalid":
       return ["invalid_message", "The local server rejected the request"]
     case "conflict":
+      if (request.operation === "session.message.delete" && typeof cause.cause === "object" && cause.cause !== null && Reflect.get(cause.cause, "_tag") === "MessageDeleteRefusedError") {
+        const reason = Reflect.get(cause.cause, "reason")
+        if (reason === "read") return ["message_read", "YCoding has already read this message."]
+        if (reason === "not_owned") return ["message_not_owned", "You can only delete your own messages."]
+      }
       return ["invalid_message", "The local server refused a conflicting request; do not replay it automatically"]
     case "too_large":
       return ["message_too_large", request.operation === "session.attachment.read" ? "Attachment exceeds the bounded read size" : "The local response exceeded the bounded response size; read again with after"]
@@ -2653,6 +2724,16 @@ function predictionInput(fields: Readonly<Record<string, unknown>>) {
     ...(fields.hint === undefined ? {} : { hint: requireString(fields.hint, "hint", 2_000, { allowEmpty: true }) }),
   }
 }
+
+function hostDirectory(input: string, home: string, platform: NodeJS.Platform = process.platform) {
+  const windows = platform === "win32"
+  const api = windows ? win32 : posix
+  if (input.includes("\0")) return undefined
+  const expanded = input === "~" ? home : (windows ? /^~[\\/]/ : /^~\//).test(input) ? api.join(home, input.slice(2)) : input
+  const absolute = windows ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/][^\\/]+)/.test(expanded) : api.isAbsolute(expanded)
+  return absolute ? api.resolve(expanded) : undefined
+}
+
 
 export function placementDirectory(value: unknown, host: { readonly platform: NodeJS.Platform; readonly home: string } = { platform: process.platform, home: homedir() }) {
   const directory = isSessionDirectoryPath(value) ? hostDirectory(value, host.home, host.platform) : undefined

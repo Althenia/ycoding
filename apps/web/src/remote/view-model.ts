@@ -15,7 +15,7 @@ import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
 import { describeOutcome } from "./outcome"
 import type { PendingMutation } from "./store"
-import { formatPartDuration, transcriptPartVisible, type FormAnswerView, type FormFieldView, type FormView, type MessageAttachment, type RemoteMessageView, type SessionView, type ShellOutputFetch, type ShellOutputView } from "./projection"
+import { dotSteerDisplay, formatPartDuration, transcriptPartVisible, type FormAnswerView, type FormFieldView, type FormView, type MessageAttachment, type RemoteMessageView, type SessionView, type ShellOutputFetch, type ShellOutputView } from "./projection"
 
 export type FormDraft = Readonly<Record<string, FormAnswerView[string] | undefined>>
 
@@ -105,7 +105,6 @@ export function detachConfirmationValid(input: { readonly status?: RemoteDotsSta
 
 export function keepAwakeIndicator(awake: KeepAwakeState): { readonly label: string; readonly tone: "success" | "danger" | "attention"; readonly detail?: string } | undefined {
   if (awake.read === "idle" || awake.read === "loading") return
-  if (awake.read === "outdated") return { label: "keep-awake unsupported", tone: "attention" }
   if (awake.read !== "ready") return { label: "keep-awake error", tone: "danger", detail: awake.message }
   const status = awake.status
   if (status === undefined || status.state === "off") return
@@ -142,19 +141,40 @@ export function telemetryConsentNoticeView(consent: { readonly status: string; r
   return consent.status === "undecided" && connected
 }
 
-export function latestPromptProcessing(status: SessionView["status"] | undefined, messages: readonly { readonly kind: string; readonly id: string }[], messageID: string) {
-  if (status !== "running") return false
-  return messages.findLast((message) => message.kind === "user")?.id === messageID
+function isPromptMessage(message: { readonly kind: string; readonly id: string } | RemoteMessageView): boolean {
+  if (message.kind === "user") return true
+  return "text" in message && dotSteerDisplay(message) !== undefined
 }
 
-export function promptReceipt(state: "pending" | "promoted" | "consumed" | undefined, delivery: "steer" | "queue" | undefined, mutation?: Pick<PendingMutation, "state">, processing = false) {
-  if (state === "consumed" && !processing) return { label: "Read by YCoding", text: "Read", mark: "✓✓" }
-  if (mutation?.state === "failed") return { label: "Send failed", text: "Send failed", mark: "!" }
-  if (mutation?.state === "unknown") return { label: "Outcome unknown", text: "Outcome unknown", mark: "!" }
-  if (mutation?.state === "sending") return { label: "Sending prompt", text: "Sending", mark: "◷" }
-  if (state === "pending") return { label: delivery === "queue" ? "Queued for processing" : "Processing prompt", text: delivery === "queue" ? "Queued" : "Processing · steer", mark: "◷" }
-  if (processing) return { label: "Processing prompt", text: "Processing", mark: "◷" }
-  return { label: "Sent, not yet read", text: "Sent", mark: "✓" }
+export function latestPromptProcessing(status: SessionView["status"] | undefined, messages: readonly ({ readonly kind: string; readonly id: string } | RemoteMessageView)[], messageID: string) {
+  if (status !== "running") return false
+  return messages.findLast(isPromptMessage)?.id === messageID
+}
+
+export type PromptReceiptState = "sending" | "queued" | "processing" | "sent" | "read" | "failed" | "unknown"
+export type PromptReceipt = { readonly state: PromptReceiptState; readonly label: string; readonly detail: string }
+
+const receiptLabels = { sending: "Sending", queued: "Sent", processing: "Sent", sent: "Sent", read: "Read by YCoding", failed: "Send failed", unknown: "Outcome unknown" } as const
+const receiptDetails = { sending: "Sending prompt", queued: "Queued for processing", processing: "Processing prompt", sent: "Sent, not yet read", read: "Read by YCoding", failed: "Send failed", unknown: "Outcome unknown" } as const
+const promptReceiptOf = (state: PromptReceiptState): PromptReceipt => ({ state, label: receiptLabels[state], detail: receiptDetails[state] })
+
+export function promptReceipt(state: "pending" | "promoted" | "consumed" | undefined, delivery: "steer" | "queue" | undefined, mutation?: Pick<PendingMutation, "state">, processing = false): PromptReceipt {
+  if (state === "consumed") return promptReceiptOf("read")
+  if (mutation?.state === "failed") return promptReceiptOf("failed")
+  if (mutation?.state === "unknown") return promptReceiptOf("unknown")
+  if (mutation?.state === "sending") return promptReceiptOf("sending")
+  if (state === "pending") return promptReceiptOf(delivery === "queue" ? "queued" : "processing")
+  if (processing) return promptReceiptOf("processing")
+  return promptReceiptOf("sent")
+}
+
+export function dotSteerReceipt(pending: boolean | undefined, delivery: "steer" | "queue" | undefined, processing = false): PromptReceipt | undefined {
+  if (pending) return promptReceiptOf(delivery === "queue" ? "queued" : "processing")
+  return processing ? promptReceiptOf("processing") : undefined
+}
+
+export function assistantCopyText(message: { readonly parts: readonly { readonly kind: string; readonly text?: string }[] }): string {
+  return message.parts.flatMap((part) => part.kind === "text" && part.text !== undefined && part.text.trim() !== "" ? [part.text] : []).join("\n\n")
 }
 
 export function formInputState(form: FormView, draft: FormDraft) {
@@ -344,11 +364,11 @@ export type SessionChip = {
   readonly tone: "neutral" | "attention" | "success" | "danger"
 }
 
-export function capturedChangesVisible(status: SessionView["status"] | undefined, messages: readonly { readonly id: string; readonly kind: string }[], placementMessageID: string): boolean {
+export function capturedChangesVisible(status: SessionView["status"] | undefined, messages: readonly ({ readonly id: string; readonly kind: string } | RemoteMessageView)[], placementMessageID: string): boolean {
   if (status === undefined) return false
   if (status !== "running") return true
   const placement = messages.findIndex((message) => message.id === placementMessageID)
-  return placement >= 0 && messages.slice(placement + 1).some((message) => message.kind === "user")
+  return placement >= 0 && messages.slice(placement + 1).some(isPromptMessage)
 }
 
 export function sessionProjectLabel(session: { readonly projectID?: string; readonly directory?: string }): string {
@@ -441,8 +461,12 @@ export function connectionLabel(state: RemoteConnectionState, transport: RemoteT
   return state.kind === "connected" && transport.kind === "open" && transport.rttMs !== undefined ? `${label} · ${transport.rttMs} ms` : label
 }
 
-export function hasWaitingSession(status: { readonly attention: ReadonlySet<string>; readonly failed: ReadonlySet<string>; readonly lost: ReadonlySet<string> } | undefined): boolean {
-  return status !== undefined && [...status.attention].some((id) => !status.failed.has(id) && !status.lost.has(id))
+export function waitingSessionCount(status: { readonly attention: ReadonlySet<string>; readonly failed: ReadonlySet<string>; readonly lost: ReadonlySet<string> } | undefined): number {
+  return status === undefined ? 0 : [...status.attention].filter((id) => !status.failed.has(id) && !status.lost.has(id)).length
+}
+
+export function hasWaitingSession(status: Parameters<typeof waitingSessionCount>[0]): boolean {
+  return waitingSessionCount(status) > 0
 }
 
 export function sessionListRefreshNotice(outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>): string {
@@ -878,6 +902,130 @@ export function cachedSessionsView(connection: RemoteConnectionState, sessionCou
   return { note: `Last session list from ${connection.deviceName}. Sessions are read-only until it reconnects.` }
 }
 
+export type NewSessionDisplayInput = {
+  readonly connected: boolean
+  readonly workspaceStatus: "idle" | "loading" | "ready" | "error"
+  readonly workspaceCount: number
+  readonly selectedWorkspaceName?: string
+  readonly originUnavailable: boolean
+  readonly repositoryRequired: boolean
+  readonly errorMessage?: string
+  readonly creating: boolean
+}
+
+export type NewSessionDisplayView = {
+  readonly sendBlocked: boolean
+  readonly sendBlockedReason?: string
+  readonly repositoryPlaceholder: string
+  readonly repositoryHighlight: boolean
+  readonly refreshHighlight: boolean
+  readonly messageTone: "status" | "alert"
+  readonly message: string
+}
+
+export function newSessionDisplayView(input: NewSessionDisplayInput): NewSessionDisplayView {
+  if (!input.connected) {
+    return {
+      sendBlocked: true,
+      sendBlockedReason: "Connect to an online machine to send.",
+      repositoryPlaceholder: "Choose repository",
+      repositoryHighlight: false,
+      refreshHighlight: false,
+      messageTone: "status",
+      message: "Connect to an online machine to start a chat.",
+    }
+  }
+  if (input.workspaceStatus === "error") {
+    const blocked = input.repositoryRequired || input.originUnavailable
+    const message = input.errorMessage ?? "Repositories could not be loaded."
+    return {
+      sendBlocked: blocked,
+      ...(blocked ? { sendBlockedReason: message } : {}),
+      repositoryPlaceholder: input.repositoryRequired ? "Choose repository" : "Choose repository (optional)",
+      repositoryHighlight: false,
+      refreshHighlight: blocked,
+      messageTone: "alert",
+      message,
+    }
+  }
+  if (input.originUnavailable) {
+    const message = "The originating repository is unavailable on this machine."
+    return {
+      sendBlocked: true,
+      sendBlockedReason: message,
+      repositoryPlaceholder: "Repository unavailable",
+      repositoryHighlight: false,
+      refreshHighlight: false,
+      messageTone: "alert",
+      message,
+    }
+  }
+  if (input.repositoryRequired) {
+    if ((input.workspaceStatus === "idle" || input.workspaceStatus === "loading") && !input.selectedWorkspaceName) {
+      return {
+        sendBlocked: true,
+        sendBlockedReason: "Loading repositories from this machine.",
+        repositoryPlaceholder: "Loading repositories…",
+        repositoryHighlight: false,
+        refreshHighlight: false,
+        messageTone: "status",
+        message: "Loading repositories from this machine…",
+      }
+    }
+    if (!input.selectedWorkspaceName) {
+      if (input.workspaceCount > 0) {
+        return {
+          sendBlocked: true,
+          sendBlockedReason: "Choose a repository before sending.",
+          repositoryPlaceholder: "Choose repository",
+          repositoryHighlight: true,
+          refreshHighlight: false,
+          messageTone: "status",
+          message: "Choose a repository to send; sending to this machine requires selecting a repository. Your draft stays here.",
+        }
+      }
+      return {
+        sendBlocked: true,
+        sendBlockedReason: "No repositories available. Open one locally, then refresh.",
+        repositoryPlaceholder: "No repositories available",
+        repositoryHighlight: false,
+        refreshHighlight: true,
+        messageTone: "status",
+        message: "No previously opened repositories found. Open one locally once, then refresh; your draft stays here.",
+      }
+    }
+    return {
+      sendBlocked: input.creating,
+      ...(input.creating ? { sendBlockedReason: "Creating session…" } : {}),
+      repositoryPlaceholder: "Choose repository",
+      repositoryHighlight: false,
+      refreshHighlight: false,
+      messageTone: "status",
+      message: `Starting in ${input.selectedWorkspaceName} · Coordination Projects stay optional.`,
+    }
+  }
+  if (input.selectedWorkspaceName) {
+    return {
+      sendBlocked: input.creating,
+      ...(input.creating ? { sendBlockedReason: "Creating session…" } : {}),
+      repositoryPlaceholder: "Choose repository (optional)",
+      repositoryHighlight: false,
+      refreshHighlight: false,
+      messageTone: "status",
+      message: `Starting in ${input.selectedWorkspaceName} (optional repository).`,
+    }
+  }
+  return {
+    sendBlocked: input.creating,
+    ...(input.creating ? { sendBlockedReason: "Creating session…" } : {}),
+    repositoryPlaceholder: input.workspaceStatus === "ready" && input.workspaceCount === 0 ? "No repositories (optional)" : "Choose repository (optional)",
+    repositoryHighlight: false,
+    refreshHighlight: false,
+    messageTone: "status",
+    message: "Repository is optional — send now for a standalone chat, or choose one for project context.",
+  }
+}
+
 export type TranscriptActivity = { readonly kind: "typing"; readonly label: string } | { readonly kind: "status"; readonly tone: "attention" | "danger"; readonly label: string }
 
 export function transcriptActivity(input: {
@@ -889,8 +1037,8 @@ export function transcriptActivity(input: {
   readonly sending: boolean
   readonly lastError?: string
 }): TranscriptActivity | undefined {
-  const turn = input.messages.filter((message) => message.kind === "user" || message.kind === "assistant")
-  const last = turn.findLast((message) => message.kind !== "user" || message.state !== "pending")
+  const turn = input.messages.filter((message) => message.kind === "user" || message.kind === "assistant" || dotSteerDisplay(message) !== undefined)
+  const last = turn.findLast((message) => message.kind === "user" ? message.state !== "pending" : message.kind === "synthetic" ? message.pending !== true : true)
   const accepted = input.sending
   if (input.status !== "running" && !accepted) {
     if (input.status !== "failed") return undefined
@@ -924,6 +1072,15 @@ export function userMessageDisplay(message: { readonly text: string; readonly at
     return start || end ? "" : " "
   })
   return { text: text.trim() === "" ? "" : text, images, files }
+}
+
+export function pendingTrayItems(messages: readonly RemoteMessageView[], unadmittedIDs: ReadonlySet<string> = new Set()) {
+  return messages.flatMap((message) => {
+    if (message.kind !== "user" || message.state !== "pending" || message.delivery !== "queue" || unadmittedIDs.has(message.id) || /^(Subagent|Project) notification:/.test(message.text)) return []
+    const display = userMessageDisplay(message)
+    const text = display.text.trim() || (display.images.length + display.files.length > 0 ? "Attachment" : "")
+    return text === "" ? [] : [{ id: message.id, text }]
+  })
 }
 
 export function reasoningSummary(input: { readonly started?: number; readonly completed?: number; readonly open: boolean }) {

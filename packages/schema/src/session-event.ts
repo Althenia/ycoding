@@ -187,6 +187,7 @@ export const GuardrailDecided = Event.durable({
     confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })).pipe(optional),
     ruleIDs: Schema.Array(Schema.String).pipe(optional),
     source: Guardrail.Source.pipe(optional),
+    reason: Guardrail.ClosedReason.pipe(optional),
     actor: Schema.Literal("coordinator").pipe(optional),
     coordinatorSessionID: SessionID.pipe(optional),
     groupID: Schema.String.pipe(optional),
@@ -444,6 +445,26 @@ export const InputAdmitted = Event.durable({
 })
 export type InputAdmitted = typeof InputAdmitted.Type
 
+export const InputWithdrawn = Event.durable({
+  type: "session.input.withdrawn",
+  ...options,
+  schema: {
+    sessionID: SessionID,
+    inputID: SessionMessage.ID,
+  },
+})
+export type InputWithdrawn = typeof InputWithdrawn.Type
+
+export const InputSteered = Event.durable({
+  type: "session.input.steered",
+  ...options,
+  schema: {
+    sessionID: SessionID,
+    inputID: SessionMessage.ID,
+  },
+})
+export type InputSteered = typeof InputSteered.Type
+
 export const InputConsumed = Event.durable({
   type: "session.input.consumed",
   ...options,
@@ -453,6 +474,13 @@ export const InputConsumed = Event.durable({
   },
 })
 export type InputConsumed = typeof InputConsumed.Type
+
+export const InputDeleted = Event.durable({
+  type: "session.input.deleted",
+  ...options,
+  schema: { sessionID: SessionID, inputID: SessionMessage.ID },
+})
+export type InputDeleted = typeof InputDeleted.Type
 
 export const DotsExchangeCreated = Event.durable({
   type: "session.dots.exchange.created",
@@ -1077,7 +1105,10 @@ export const Definitions = Event.inventory(
   Forked,
   InputPromoted,
   InputAdmitted,
+  InputWithdrawn,
+  InputSteered,
   InputConsumed,
+  InputDeleted,
   DotsExchangeCreated,
   Dots.BindingBound,
   Dots.BindingUnbound,

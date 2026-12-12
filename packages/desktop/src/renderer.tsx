@@ -2,8 +2,10 @@ import { createRootRoute, createRoute, createRouter, createHashHistory, Link, Ou
 import { QueryClient, QueryObserver } from "@tanstack/solid-query"
 import type { YCodingEvent } from "@ycoding-ai/client"
 import { dotsPeerLabel } from "@ycoding-ai/client/dots-peer"
-import { createContext, createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, useContext, type JSX } from "solid-js"
+import { browserScriptPermission } from "@ycoding-ai/client/tool-display"
+import { batch, createContext, createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, useContext, type JSX } from "solid-js"
 import { render } from "solid-js/web"
+import { ComposerToolbar, revealComposerControls } from "../../../apps/web/src/remote/ui/composer-toolbar"
 import type { ConnectionState, FormAnswer, FormRequest, Messages, PendingRequests, PermissionRequest, ComposerCatalog, PromptAgent, PromptFile, RequestReply, SessionItem, ModelSelection, ShellOutput, UsageRange, RevertInput, SetAutonomyInput, SettingsMutationInput, ProjectMutationInput, WorkspaceMutationInput, PinRequest } from "./contract"
 import { desktop as api } from "./bridge"
 import { createEventRefresh, eventSessionID } from "./event-refresh"
@@ -27,41 +29,26 @@ import { composerByteLimit, composerFileLimit, hasTransferFiles, inlineFileSize,
 import type { DesktopAPI, DesktopSource, IntegrationMutationInput, IntegrationAttempt, McpMutationInput, SessionManageInput, SystemManageInput, DisplayValue, Selection, UpdateCheckResult, ArtifactInput, ArtifactMutationInput, ArtifactMutationResult, ArtifactPreviewKind, ArtifactScope, SessionSnapshot, MemoryScope } from "./contract"
 import { schemeStylesheet } from "../../../apps/web/src/theme/schemes"
 import { Icon as WebIcon, type IconName as WebIconName } from "../../../apps/web/src/ui/icon"
+import { PendingPreview } from "../../../apps/web/src/remote/ui/pending-preview"
+import { MessageDelete } from "../../../apps/web/src/remote/ui/message-delete"
 import { ordinarySession } from "./sessions"
 import { Markdown, MarkdownClipboard } from "../../../apps/web/src/remote/ui/markdown"
-import { WORKSPACE_DESTINATIONS, SharedWorkspaceFrame, SharedCompanionSurface, SharedCompanionTabs, SharedConversationHeader, SharedMessageTurn, SharedContextRingButton, SharedContextBreakdownPanel, SharedTurnHead, SharedRadioGroup, SharedCompactionDivider, SharedEditedFilesCard, SharedActivitySurface, SharedPageSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface, SharedLoadingSkeleton } from "../../../apps/web/src/remote/ui/shared-workspace"
-import { DESKTOP_THEMES, isDesktopThemeID, resolveDesktopTheme, DESKTOP_BUILT_IN_SLASH_COMMANDS, desktopSlashCommand, validateFolderSegment, parsePromptStashes, pushPromptStash, formatQuotaProviders, formatCount, formatCompactCount, formatDurationMs, formatUsd, type DesktopThemeID, activeFields, appendPage, buildAnswer, chooseModel, chooseProfile, choiceFor, choiceProblem, composerTrigger, initialValues, insertCompletion, invalidIndexes, restoredPrompt, modelLabel, pagedItems, pagingFor, problemOf, profileLabel, railGroups, restoresFocus, sameSelection, samePaging, searchTerm, selectionFor, composerSlash, valueFor, variantsFor, visibleModels, withValue, workspaceBase, classifyDesktopSynthetic, visibleDesktopMessages, turnEditPlacements, groupAssistantParts, toolDisplaySummary, effortStopsFor, effortStopIndex, effortStopFraction, insertTextAtSelection, isEditableKeyboardTarget, isStandardEditShortcut, sessionState, type PastedText, type StashedPrompt, type Activity, type Field, type FocusAt, type MentionPick, type ModelChoice, type SlashAction, type Paging, type Value } from "./form-rules"
+import { createInteractionControl, interactionControlVisible, interactionEventGeneration, readInteractionStatus, type InteractionView } from "../../../apps/web/src/remote/interaction-control"
+import { InteractionControl, InteractionPreview } from "../../../apps/web/src/remote/ui/interaction-control"
+import { chromeInteractionURL } from "./interaction-request"
+import { WORKSPACE_DESTINATIONS, SharedActivityBar, SharedTrace, SharedListColumn, SharedSessionGroups, clampListWidth, type SharedActivityItem, type SharedSessionGroup, SharedCompanionSurface, SharedCompanionTabs, SharedConversationHeader, SharedMessageTurn, SharedContextRingButton, SharedContextBreakdownPanel, SharedTurnHead, SharedRadioGroup, SharedCompactionDivider, SharedEditedFilesCard, SharedActivitySurface, SharedPageSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface, SharedLoadingSkeleton } from "../../../apps/web/src/remote/ui/shared-workspace"
+import { DESKTOP_THEMES, isDesktopThemeID, resolveDesktopTheme, DESKTOP_BUILT_IN_SLASH_COMMANDS, desktopSlashCommand, userDeliveryStates, userPendingInputs, assistantReplyText, validateFolderSegment, parsePromptStashes, pushPromptStash, formatQuotaProviders, formatCount, formatCompactCount, formatDurationMs, formatUsd, type DesktopThemeID, activeFields, appendPage, buildAnswer, chooseModel, chooseProfile, choiceFor, choiceProblem, composerTrigger, initialValues, insertCompletion, invalidIndexes, restoredPrompt, modelLabel, pagedItems, pagingFor, problemOf, profileLabel, railGroups, restoresFocus, sameSelection, samePaging, searchTerm, selectionFor, composerSlash, valueFor, variantsFor, visibleModels, withValue, workspaceBase, classifyDesktopSynthetic, dotSteerDisplay, visibleDesktopMessages, turnEditPlacements, groupAssistantParts, toolDisplaySummary, effortStopsFor, effortStopIndex, effortStopFraction, insertTextAtSelection, isEditableKeyboardTarget, isStandardEditShortcut, sessionState, type PastedText, type StashedPrompt, type Activity, type Field, type FocusAt, type MentionPick, type ModelChoice, type SlashAction, type Paging, type Value, railGroupLabels, railGroupOrder } from "./form-rules"
 import { JumpControls, PromptRail, followState, jumpBehavior, navigationTargets, pillClearance, promptTicks, type PromptTick } from "../../../apps/web/src/remote/ui/transcript-rail"
 import { orderedModelOptions } from "../../../apps/web/src/remote/ui/composer-logic"
 import { readRecentModels, rememberRecentModel } from "../../../apps/web/src/remote/preferences"
+import openaiMark from "../../../apps/web/src/assets/providers/openai.svg"
+import { guardrailClosedNotice, guardrailWaiting } from "../../../apps/web/src/remote/guardrail-wait"
 import "../../../apps/web/src/styles/tokens.css"
 import "../../../apps/web/src/styles/workspace-shell.css"
 import "./tokens.css"
 import "./style.css"
 import "./compact.css"
-import { containDialogFocus, createCompactInspector, ResponsiveLayer, swipeDismiss, useCompact, watchDesktopViewport } from "./responsive-layer"
-
-function WorkspaceInspectorBack(props: { onClose: () => void }) {
-  const compact = useCompact()
-  let button!: HTMLButtonElement
-  onMount(() => {
-    const owner = button.closest('main[data-surface="workspaces"]')
-    const background = [...owner?.querySelectorAll('.rl-page-head, .ws-workspaces-list, .ws-hint, .ws-location, [data-part="ws-folder-actions"]') ?? []]
-    createEffect(() => { for (const element of background) element.toggleAttribute('inert', compact()); if (compact()) button.focus({ preventScroll: true }) })
-    const escape = (event: Event) => { if (event instanceof KeyboardEvent && event.key === 'Escape' && compact()) { event.preventDefault(); props.onClose() } }
-    owner?.addEventListener('keydown', escape)
-    onCleanup(() => { for (const element of background) element.removeAttribute('inert'); owner?.removeEventListener('keydown', escape) })
-  })
-  return <button ref={button} type="button" class="rl-btn compact-inspector-back workspace-inspector-back" aria-label="Back to workspace list" onClick={props.onClose}>Back to workspaces</button>
-}
-
-function DesktopWorkspaceFrame(props: Parameters<typeof SharedWorkspaceFrame>[0]): JSX.Element {
-  return <><ResponsiveLayer id="session-rail" class={props.railClass ?? "workspace__rail"} label={props.railLabel ?? "Navigation"} role="complementary" mode="drawer" shown={railOpen()} onClose={() => setRailOpen(false)}>
-    <div class="workspace__rail-head">{props.railHeader}{props.newChat}</div>
-    <div class="workspace__rail-body">{props.railBody}</div>
-    <div class="workspace__rail-navigation">{props.railNavigation}</div>
-  </ResponsiveLayer><div class={props.workspaceClass}><main id="remote-main" tabindex="-1" class={props.mainClass} ref={props.mainRef}>{props.children}</main></div></>
-}
+import { containDialogFocus, ResponsiveLayer, swipeDismiss, watchDesktopViewport } from "./responsive-layer"
 
 function DesktopCompanion(props: Pick<Parameters<typeof SharedCompanionSurface>[0], "active" | "onSelect" | "headerActions" | "policyActions" | "onRefresh" | "activityContent" | "runningContent" | "changesContent" | "contextContent" | "contextActions">): JSX.Element {
   return <section class="companion" aria-label="Session companion">
@@ -115,7 +102,7 @@ const savePresentation = (value: PresentationSettings) => {
 const keyboardHint = (action: string) => keyboardBindings(keyboardOverrides()).filter((entry) => entry.action === action).map((entry) => shortcutLabel(entry.binding, mac)).join(", ") || undefined
 const keyboardAria = (action: string) => keyboardBindings(keyboardOverrides()).filter((entry) => entry.action === action).map(({ binding }) => `${binding.modifier === "control" || !mac ? "Control" : "Meta"}+${binding.modifier === "primary-shift" ? "Shift+" : ""}${binding.key}`).join(" ") || undefined
 function CommandMenuButton() {
-  return <button type="button" class="rl-icon desktop__palette" aria-label={keyboardHint("palette") ? `Commands ${keyboardHint("palette")}` : "Commands"} aria-keyshortcuts={keyboardAria("palette")} onClick={() => setPaletteOpen(true)}><Icon name="more" /></button>
+  return <button type="button" class="rl-icon desktop__palette" aria-label={keyboardHint("palette") ? `Commands ${keyboardHint("palette")}` : "Commands"} aria-keyshortcuts={keyboardAria("palette")} onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); setPaletteOpen(true) }}><Icon name="more" /></button>
 }
 const setAttentionPreference = (name: "attention" | "notifications" | "notification-sound", enabled: boolean) => {
   if (name === "attention") setAttentionEnabled(enabled); else if (name === "notifications") setAttentionNotifications(enabled); else setAttentionSound(enabled)
@@ -158,7 +145,6 @@ const paintTheme = () => {
 const applyThemePreference = (preference: ThemePreference) => { setThemePreference(preference); paintTheme(); try { localStorage.setItem("ycoding.desktop.theme", preference) } catch { setDesktopNotice("Theme changed for this window; the preference could not be saved.") } }
 const [animationsEnabled, setAnimationsEnabled] = createSignal(true)
 const applyAnimationsPreference = (enabled: boolean) => { setAnimationsEnabled(enabled); if (typeof document !== "undefined") document.documentElement.dataset.animations = enabled ? "on" : "off"; try { localStorage.setItem("ycoding.desktop.animations", String(enabled)) } catch { setDesktopNotice("Motion changed for this window; the preference could not be saved.") } }
-const [railOpen, setRailOpen] = createSignal(false)
 const [railQuery, setRailQuery] = createSignal("")
 const [newDirectory, setNewDirectory] = createSignal("")
 const [newText, setNewText] = createSignal("")
@@ -185,7 +171,19 @@ const sessionsQuery = (search = "") => ({ queryKey: ["sessions", ...scope(), sea
 const refresh = (queryKey: readonly unknown[]) => void queries.invalidateQueries({ queryKey }, { cancelRefetch: false })
 const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
 const costLabel = (cost: number | undefined) => cost === undefined ? "Cost unknown" : formatUsd(cost)
-const [railCollapsed, setRailCollapsed] = createSignal(false)
+const LIST_COLLAPSED_KEY = "ycoding.desktop.list-collapsed"
+const [railCollapsed, showRail] = createSignal((() => { try { return localStorage.getItem(LIST_COLLAPSED_KEY) === "true" } catch { return false } })())
+const setRailCollapsed = (collapsed: boolean) => {
+  showRail(collapsed)
+  try { localStorage.setItem(LIST_COLLAPSED_KEY, String(collapsed)) } catch { setDesktopNotice("The Session list state applies to this window but could not be saved.") }
+}
+const [teamOpen, setTeamOpen] = createSignal(false)
+let teamRequested = false
+type SessionGauge = { readonly sessionID: string; readonly children: number }
+const [sessionGauge, setSessionGauge] = createSignal<SessionGauge>()
+const [lastSession, setLastSession] = createSignal<string>()
+const LIST_WIDTH_KEY = "ycoding.desktop.list-width"
+const [listWidth, setListWidth] = createSignal<number>()
 const [companionOpen, showCompanion] = createSignal(false)
 const setCompanionOpen = (open: boolean) => { showCompanion(open); savePresentation(withCompanion(presentation(), open)) }
 const [companionTab, setCompanionTab] = createSignal<"Activity" | "Running" | "Changes" | "Context">("Context")
@@ -270,7 +268,7 @@ function GuardrailHistory(props: { readonly value?: DisplayValue; readonly rootS
     const resources = () => strings(field(row, "resources"))
     const confidence = () => field(row, "confidence")
     const grades = () => { const value = field(row, "grades"); return Array.isArray(value) ? value : [] }
-    return <article data-decision={reply()}><header><time>{typeof created() === "number" && Number.isFinite(created()) ? new Date(created() as number).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "Time unrecorded"}</time><strong>{reply() === "once" ? "Allowed once" : reply() === "always" ? "Always allowed" : reply() === "reject" ? "Rejected" : "Decision unrecorded"}</strong></header><p>{word(field(row, "action")) || "Action unrecorded"}</p><dl><dt>Rule</dt><dd>{rules().join(", ") || "Rule unrecorded"}</dd><dt>Scope</dt><dd>{word(field(row, "scope")) || "Scope unrecorded"}</dd><dt>Resources</dt><dd>{resources().join(", ") || "Resources unrecorded"}</dd></dl><details><summary>Decision details</summary><dl><dt>Session</dt><dd>{word(field(row, "sessionID")) || "Unrecorded"}</dd><dt>Request</dt><dd>{word(field(row, "requestID")) || "Unrecorded"}</dd><dt>Authority</dt><dd>{word(field(row, "authority")) || "Unrecorded"}</dd><dt>Confidence</dt><dd>{typeof confidence() === "number" && Number.isFinite(confidence()) ? `${formatCount(Math.round((confidence() as number) * 100))}%` : "Unrecorded"}</dd><dt>Source message</dt><dd>{word(field(field(row, "source"), "messageID")) || "Unrecorded"}</dd><dt>Tool call</dt><dd>{word(field(field(row, "source"), "callID")) || "Unrecorded"}</dd></dl><For each={grades()}>{grade => <p>{word(field(grade, "choice"))} · {word(field(grade, "evidence"))}</p>}</For></details></article>
+    return <article data-decision={reply()}><header><time>{typeof created() === "number" && Number.isFinite(created()) ? new Date(created() as number).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "Time unrecorded"}</time><strong>{field(row, "reason") === "expired" ? "Expired · did not run" : field(row, "reason") === "cancelled" ? "Cancelled · did not run" : reply() === "once" ? "Allowed once" : reply() === "always" ? "Always allowed" : reply() === "reject" ? "Rejected" : "Decision unrecorded"}</strong></header><p>{word(field(row, "action")) || "Action unrecorded"}</p><dl><dt>Rule</dt><dd>{rules().join(", ") || "Rule unrecorded"}</dd><dt>Scope</dt><dd>{word(field(row, "scope")) || "Scope unrecorded"}</dd><dt>Resources</dt><dd>{resources().join(", ") || "Resources unrecorded"}</dd></dl><details><summary>Decision details</summary><dl><dt>Session</dt><dd>{word(field(row, "sessionID")) || "Unrecorded"}</dd><dt>Request</dt><dd>{word(field(row, "requestID")) || "Unrecorded"}</dd><dt>Authority</dt><dd>{word(field(row, "authority")) || "Unrecorded"}</dd><dt>Confidence</dt><dd>{typeof confidence() === "number" && Number.isFinite(confidence()) ? `${formatCount(Math.round((confidence() as number) * 100))}%` : "Unrecorded"}</dd><dt>Source message</dt><dd>{word(field(field(row, "source"), "messageID")) || "Unrecorded"}</dd><dt>Tool call</dt><dd>{word(field(field(row, "source"), "callID")) || "Unrecorded"}</dd></dl><For each={grades()}>{grade => <p>{word(field(grade, "choice"))} · {word(field(grade, "evidence"))}</p>}</For></details></article>
   }}</For></Show></section>
 }
 
@@ -286,8 +284,7 @@ function StateBadge(props: { state: string; label?: string }) {
   return <span class="desktop-state-badge" data-state={props.state}><span aria-hidden="true"><DesktopStateIndicator state={props.state} /></span>{props.label ?? props.state.charAt(0).toUpperCase() + props.state.slice(1)}</span>
 }
 
-function TeamView(props: { readonly sessionID: string; readonly data?: import("./contract").SessionActivity; readonly loading: boolean; readonly error?: string; readonly busy: boolean; readonly onAnswer: (task: DirectTask, text: string) => Promise<boolean>; readonly onOpen: (id: string) => void; readonly onRefresh: () => void; readonly onMore: () => void; readonly moreBusy: boolean; readonly moreError?: string }) {
-  const inspector = createCompactInspector()
+function TeamView(props: { readonly viewRef: (view: HTMLDivElement) => void; readonly sessionID: string; readonly data?: import("./contract").SessionActivity; readonly loading: boolean; readonly error?: string; readonly busy: boolean; readonly onAnswer: (task: DirectTask, text: string) => Promise<boolean>; readonly onOpen: (id: string) => void; readonly onRefresh: () => void; readonly onMore: () => void; readonly moreBusy: boolean; readonly moreError?: string }) {
   const [selectedID, setSelectedID] = createSignal<string>()
   const [answer, setAnswer] = createSignal("")
   const [view, setView] = createSignal<"Table" | "Grid">("Table")
@@ -307,14 +304,13 @@ function TeamView(props: { readonly sessionID: string; readonly data?: import(".
   onMount(() => { const timer = setInterval(() => setNow(Date.now()), 1000); onCleanup(() => clearInterval(timer)) })
   createEffect(() => { void selected()?.sessionID; void selected()?.question?.id; setAnswer("") })
   const inspect = (id: string, focusAnswer = false) => {
-    inspector.show()
     setSelectedID(id)
     if (focusAnswer) queueMicrotask(() => document.querySelector<HTMLTextAreaElement>('[aria-label="Selected child"] textarea')?.focus())
   }
   const elapsed = (task: DirectTask) => formatDurationMs(Math.max(0, (["completed", "failed", "cancelled", "lost"].includes(task.state) ? task.time.updated : now()) - task.time.created))
   const modelDetails = (task: DirectTask) => [task.model.variant, task.model.profile].filter(Boolean).join(" · ") || "Default effort / profile"
   const blockers = () => tasks().filter(task => task.state === "waiting" || task.state === "failed" || task.state === "lost")
-  return <div class="desktop-team" data-team-view>
+  return <div class="desktop-team" data-team-view ref={props.viewRef}>
     <div class="desktop-team-main">
       <header class="desktop-surface-heading"><div><h2>Master-Session Team View</h2><p>{formatCount(tasks().length)} loaded{props.data ? ` of ${formatCount(props.data.total)} reported direct subagents · ${formatCount(props.data.activeTotal)} active` : " · Direct subagent total unreported · Active count unreported"}</p></div><div class="desktop-team-tools">
         <div class="desktop-team-mode" role="group" aria-label="Team view mode"><For each={["Table", "Grid"] as const}>{mode => <button type="button" class="rl-btn" aria-pressed={view() === mode} onClick={() => setView(mode)}>{mode}</button>}</For></div>
@@ -335,8 +331,7 @@ function TeamView(props: { readonly sessionID: string; readonly data?: import(".
         <Show when={!tasks().length}><p>No direct subagents reported.</p></Show><Show when={props.data?.subagentNext}><button type="button" class="rl-btn" disabled={props.moreBusy} onClick={props.onMore}>{props.moreBusy ? "Reading…" : "Load more subagents"}</button></Show><Show when={props.moreError}><p role="alert">{props.moreError}</p></Show><Show when={costs.result().isError}><p role="status">Child token costs could not be read. <button type="button" class="rl-btn" onClick={costs.refetch}>Refresh costs</button></p></Show><For each={Object.values(costData()?.notices ?? {})}>{notice => <p role="status">{notice}</p>}</For>
       </Show>
     </div>
-    <ResponsiveLayer class="desktop-selected-inspector" label="Selected child" role="complementary" mode="panel" shown={inspector.open()} onClose={inspector.close}>
-      <button type="button" class="rl-btn compact-inspector-back" aria-label="Back to child list" onClick={inspector.close}>Back to children</button>
+    <aside class="desktop-selected-inspector" aria-label="Selected child">
       <Show when={selected()} fallback={<p>Select a reported direct child to inspect it.</p>}>{task => <>
         <section class="desktop-inspector-card"><small>Master {props.sessionID} › Child {task().sessionID}</small><h2>{task().agent}</h2><StateBadge state={task().state} /></section>
         <section class="desktop-inspector-card"><h3>Assignment Scope</h3><p>{task().description}</p></section>
@@ -345,20 +340,18 @@ function TeamView(props: { readonly sessionID: string; readonly data?: import(".
         <section class="desktop-inspector-card"><h3>Pending requests</h3><Show when={task().state === "waiting" ? task().question : undefined} fallback={<p>{task().state === "waiting" ? "Waiting; no question was reported for this child." : "No pending question reported."}</p>}>{question => <form onSubmit={event => { event.preventDefault(); const text = answer().trim(); if (text) void props.onAnswer(task(), text) }}><label class="rl-field"><span>{question().text}</span><textarea value={answer()} disabled={props.busy || !reading()} onInput={event => setAnswer(event.currentTarget.value)} /></label><button type="submit" class="rl-btn" disabled={!answer().trim() || props.busy || !reading()}>Send answer</button></form>}</Show></section>
         <button type="button" class="rl-btn desktop-child-open" onClick={() => props.onOpen(task().sessionID)}><Icon name="arrow-up-right" />Open Dedicated Child Session</button>
       </>}</Show>
-    </ResponsiveLayer>
+    </aside>
   </div>
 }
 
 function ProjectCoordination(props: { readonly group: import("./contract").ProjectsSnapshot["groups"][number]; readonly sessions: readonly SessionItem[]; readonly repositories: import("./contract").ProjectsSnapshot["repositories"]; readonly onOpen: (id: string) => void }) {
-  const inspector = createCompactInspector()
-  const [selectedID, selectMember] = createSignal<string>()
-  const setSelectedID = (id: string) => { inspector.show(); selectMember(id) }
+  const [selectedID, setSelectedID] = createSignal<string>()
   const members = () => props.group.members
   const selected = () => members().find(member => member.sessionID === selectedID()) ?? members()[0]
   const record = (id: string) => props.sessions.find(item => item.id === id)
   const model = (id: string) => { const value = record(id)?.model; return value ? `${value.providerID}/${value.id}` : "Model not reported" }
   const canonical = (directory: string) => props.repositories.find(repository => repository.directory === directory)?.projectWorktree ?? "Canonical path not reported"
-  return <div class="desktop-coordination" data-project-coordination><div class="desktop-coordination-main"><details class="desktop-project-ownership" aria-label="Ownership & drivers"><summary>Ownership &amp; Driver Representation <span>{formatCount(members().length)} members</span></summary><p>Master Session · {props.group.master.title} · {props.group.master.sessionID}</p><ul class="desktop-ownership"><For each={members()}>{member => <li><strong>{member.title}</strong><span>Owner: {member.owner ? `${member.owner.title} · ${member.owner.sessionID}` : "Not reported"}</span><span>Driven by: {member.drivenBy ? `${member.drivenBy.title} · ${member.drivenBy.sessionID}` : "Not reported"}</span></li>}</For></ul></details><div class="desktop-table-scroll"><table aria-label="Member Sessions" class="desktop-coordination-table"><thead><tr><th>Member Title &amp; ID</th><th>State</th><th>Location</th><th>Model</th><th>Pending</th><th>Actions</th></tr></thead><tbody><For each={members()}>{member => <tr aria-selected={selected()?.sessionID === member.sessionID}><td><button type="button" class="desktop-row-select" onClick={() => setSelectedID(member.sessionID)}><strong>{member.title}</strong><small>{member.sessionID}</small></button></td><td>{member.state}</td><td><code>{member.location.directory}</code><small>Canonical: {canonical(member.location.directory)}</small></td><td>{model(member.sessionID)}</td><td>{formatCount(member.pending.length)}</td><td><button type="button" class="rl-btn" onClick={() => props.onOpen(member.sessionID)}>Open</button></td></tr>}</For></tbody></table></div><Show when={!members().length}><p>No member Sessions reported.</p></Show><details aria-label="Pending requests & escalations" class="desktop-blockers"><summary>Pending Requests &amp; Escalations <span>{formatCount(members().reduce((total, member) => total + member.pending.length, 0))}</span></summary><For each={members().flatMap(member => member.pending.map(request => ({ member, request })))} fallback={<p>No pending requests reported by this Project.</p>}>{entry => <article><div><strong>{entry.member.title} · {entry.request.kind}</strong><p>{entry.request.summary}</p><small>{entry.request.requestID}</small></div><button type="button" class="rl-btn" onClick={() => props.onOpen(entry.member.sessionID)}>Review in Session</button></article>}</For></details></div><ResponsiveLayer class="desktop-selected-inspector" label="Selected member" role="complementary" mode="panel" shown={inspector.open()} onClose={inspector.close}><button type="button" class="rl-btn compact-inspector-back" aria-label="Back to member list" onClick={inspector.close}>Back to members</button><Show when={selected()} fallback={<p>Select a member Session to inspect it.</p>}>{member => <><h2>{member().title}</h2><p>{member().sessionID} · {member().state}</p><dl><dt>Owner</dt><dd>{member().owner?.title ?? "Not reported"}</dd><dt>Driver</dt><dd>{member().drivenBy?.title ?? "Not reported"}</dd><dt>Working folder</dt><dd>{member().location.directory}</dd><dt>Canonical path</dt><dd>{canonical(member().location.directory)}</dd><dt>Model</dt><dd>{model(member().sessionID)}</dd><dt>Pending requests</dt><dd>{formatCount(member().pending.length)}</dd><dt>Last activity</dt><dd>{new Date(member().lastActivity).toLocaleString()}</dd></dl><button type="button" class="rl-btn" onClick={() => props.onOpen(member().sessionID)}>Open member Session</button><button type="button" class="rl-btn" onClick={() => props.onOpen(props.group.master.sessionID)}>Open Master</button></>}</Show></ResponsiveLayer></div>
+  return <div class="desktop-coordination" data-project-coordination><div class="desktop-coordination-main"><details class="desktop-project-ownership" aria-label="Ownership & drivers"><summary>Ownership &amp; Driver Representation <span>{formatCount(members().length)} members</span></summary><p>Master Session · {props.group.master.title} · {props.group.master.sessionID}</p><ul class="desktop-ownership"><For each={members()}>{member => <li><strong>{member.title}</strong><span>Owner: {member.owner ? `${member.owner.title} · ${member.owner.sessionID}` : "Not reported"}</span><span>Driven by: {member.drivenBy ? `${member.drivenBy.title} · ${member.drivenBy.sessionID}` : "Not reported"}</span></li>}</For></ul></details><div class="desktop-table-scroll"><table aria-label="Member Sessions" class="desktop-coordination-table"><thead><tr><th>Member Title &amp; ID</th><th>State</th><th>Location</th><th>Model</th><th>Pending</th><th>Actions</th></tr></thead><tbody><For each={members()}>{member => <tr aria-selected={selected()?.sessionID === member.sessionID}><td><button type="button" class="desktop-row-select" onClick={() => setSelectedID(member.sessionID)}><strong>{member.title}</strong><small>{member.sessionID}</small></button></td><td>{member.state}</td><td><code>{member.location.directory}</code><small>Canonical: {canonical(member.location.directory)}</small></td><td>{model(member.sessionID)}</td><td>{formatCount(member.pending.length)}</td><td><button type="button" class="rl-btn" onClick={() => props.onOpen(member.sessionID)}>Open</button></td></tr>}</For></tbody></table></div><Show when={!members().length}><p>No member Sessions reported.</p></Show><details aria-label="Pending requests & escalations" class="desktop-blockers"><summary>Pending Requests &amp; Escalations <span>{formatCount(members().reduce((total, member) => total + member.pending.length, 0))}</span></summary><For each={members().flatMap(member => member.pending.map(request => ({ member, request })))} fallback={<p>No pending requests reported by this Project.</p>}>{entry => <article><div><strong>{entry.member.title} · {entry.request.kind}</strong><p>{entry.request.summary}</p><small>{entry.request.requestID}</small></div><button type="button" class="rl-btn" onClick={() => props.onOpen(entry.member.sessionID)}>Review in Session</button></article>}</For></details></div><aside class="desktop-selected-inspector" aria-label="Selected member"><Show when={selected()} fallback={<p>Select a member Session to inspect it.</p>}>{member => <><h2>{member().title}</h2><p>{member().sessionID} · {member().state}</p><dl><dt>Owner</dt><dd>{member().owner?.title ?? "Not reported"}</dd><dt>Driver</dt><dd>{member().drivenBy?.title ?? "Not reported"}</dd><dt>Working folder</dt><dd>{member().location.directory}</dd><dt>Canonical path</dt><dd>{canonical(member().location.directory)}</dd><dt>Model</dt><dd>{model(member().sessionID)}</dd><dt>Pending requests</dt><dd>{formatCount(member().pending.length)}</dd><dt>Last activity</dt><dd>{new Date(member().lastActivity).toLocaleString()}</dd></dl><button type="button" class="rl-btn" onClick={() => props.onOpen(member().sessionID)}>Open member Session</button><button type="button" class="rl-btn" onClick={() => props.onOpen(props.group.master.sessionID)}>Open Master</button></>}</Show></aside></div>
 }
 
 function WorkspaceTargetPicker(props: { readonly directory: string; readonly locked: boolean; readonly onApply: (directory: string) => void; readonly onBrowse: () => void; readonly onClose: () => void }) {
@@ -588,6 +581,11 @@ function App() {
       const type: string = event.type
       if (event.type === "session.text.delta" || event.type === "session.reasoning.delta" || event.type === "session.tool.input.delta") telemetry.record("stream.delay", Date.now() - event.created)
       const sessionID = eventSessionID(event)
+      if (sessionID && event.type === "session.input.deleted") {
+        queries.setQueryData<SessionSnapshot>(["messages", ...scope(), sessionID], (current) => current && {
+          ...current, messages: current.messages.filter((message) => message.id !== event.data.inputID),
+        })
+      }
       if (sessionID && (stopped.has(type) || type === "session.execution.started" || type === "session.deleted")) setExecutionStates((current) => {
         if (type === "session.idle" && current.get(sessionID) === "failed") return current
         const next = new Map(current)
@@ -605,7 +603,7 @@ function App() {
     const shortcut = (event: KeyboardEvent) => {
       if (isStandardEditShortcut(event)) return
       const action = desktopShortcut(event, { editable: isEditableKeyboardTarget(event.target), modal: !!document.querySelector("dialog[open]"), palette: paletteOpen() }, keyboardOverrides())
-      if (!action) { if (!event.defaultPrevented && event.key === "Escape" && !document.querySelector("dialog[open]")) setRailOpen(false); return }
+      if (!action) return
       if (action === "palette") { event.preventDefault(); setPaletteOpen((open) => !open); return }
       if (action === "new" || action === "settings") { event.preventDefault(); void navigate({ to: action === "new" ? "/chat" : "/settings" }); return }
       if (action === "sidebar") { event.preventDefault(); setRailCollapsed(!railCollapsed()); return }
@@ -646,16 +644,20 @@ export async function pickDesktopPath(options: FolderOptions, path: string, brid
 }
 
 let dialogIDs = 0
-function DesktopDialog(props: { title: string; kind?: "folder" | "providers" | "diff" | "system" | "agents" | "browser" | "session" | "stash" | "editor" | "export" | "appearance" | "mcp"; navigation?: JSX.Element; footer?: JSX.Element; onClose: () => void; children: JSX.Element }) {
+function DesktopDialog(props: { title: string; kind?: "folder" | "providers" | "diff" | "system" | "agents" | "browser" | "session" | "stash" | "editor" | "export" | "appearance" | "mcp" | "image"; navigation?: JSX.Element; headerActions?: JSX.Element; footer?: JSX.Element; onClose: () => void; children: JSX.Element }) {
   const titleID = `desktop-dialog-${++dialogIDs}`
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
   let dialog: HTMLDialogElement | undefined
   onMount(() => dialog?.showModal())
   onCleanup(() => { dialog?.close(); if (opener?.isConnected) opener.focus() })
-  const swipe = swipeDismiss(props.onClose, "down")
+  const swipe = swipeDismiss(props.onClose)
   let backdropDown = false
   const outside = (event: PointerEvent) => { const rect = dialog!.getBoundingClientRect(); return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom }
-  return <dialog ref={dialog} class="desktop-dialog" data-kind={props.kind} aria-labelledby={titleID} onPointerDown={event => { backdropDown = event.target === dialog && outside(event) }} onPointerUp={event => { if (backdropDown && event.target === dialog && outside(event)) props.onClose(); backdropDown = false }} onKeyDown={event => containDialogFocus(event, event.currentTarget)} onCancel={(event) => { event.preventDefault(); props.onClose() }}><button type="button" class="compact-layer__handle" aria-label={`Dismiss ${props.title}`} onClick={props.onClose} {...swipe}><span aria-hidden="true" /></button><header class="desktop-dialog__head"><h2 id={titleID}>{props.title}</h2>{props.navigation}<button type="button" class="rl-icon" aria-label={`Close ${props.title}`} onClick={props.onClose}><Icon name="close" /></button></header><div class="desktop-dialog__body">{props.children}</div>{props.footer}</dialog>
+  return <dialog ref={dialog} class="desktop-dialog" data-kind={props.kind} aria-labelledby={titleID} onPointerDown={event => { backdropDown = event.target === dialog && outside(event) }} onPointerUp={event => { if (backdropDown && event.target === dialog && outside(event)) props.onClose(); backdropDown = false }} onKeyDown={event => {
+    if (event.defaultPrevented || event.target instanceof Element && event.target.closest("dialog[open]") !== event.currentTarget) return
+    if (event.key === "Escape" && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); props.onClose(); return }
+    containDialogFocus(event, event.currentTarget)
+  }} onCancel={(event) => { event.preventDefault(); props.onClose() }}><button type="button" class="compact-layer__handle" aria-label={`Dismiss ${props.title}`} onClick={props.onClose} {...swipe}><span aria-hidden="true" /></button><header class="desktop-dialog__head"><h2 id={titleID}>{props.title}</h2>{props.navigation}{props.headerActions}<button type="button" class="rl-icon-button desktop-dialog__close" aria-label={`Close ${props.title}`} onClick={props.onClose}><Icon name="close" /></button></header><div class="desktop-dialog__body">{props.children}</div>{props.footer}</dialog>
 }
 
 function FolderExplorerDialog(props: { options: FolderOptions }) {
@@ -712,7 +714,7 @@ type UtilityKind = "connect" | "mcp" | "diff" | "status" | "debug" | "agents" | 
 type UtilityOptions = { readonly kind: UtilityKind; readonly source?: DesktopSource; readonly sessionID?: string; readonly directory?: string; readonly diffMode?: "git" | "branch"; readonly insert?: (value: string) => void; readonly chooseAgent?: (agent: { readonly id: string; readonly name: string }) => void }
 const [utilityDialog, setUtilityDialog] = createSignal<UtilityOptions>()
 const utilityKinds: readonly string[] = ["connect", "mcp", "diff", "status", "debug", "agents", "skills", "browser", "pair", "remote", "artifacts", "plugins", "dots", "help"]
-const [commandOwner, setCommandOwner] = createSignal<{ sessionID?: string; canSendToParent?: () => boolean; run: (name: string, args: string) => Promise<boolean> }>()
+const [commandOwner, setCommandOwner] = createSignal<{ sessionID?: string; canSendToParent?: () => boolean; interactionActions?: () => readonly PaletteAction[]; run: (name: string, args: string) => Promise<boolean> }>()
 const sessionCommands = new Set(["compact", "autonomous", "goal", "daybreak", "rename", "fork", "move", "undo", "redo", "terminals", "session-actions", "processes", "background", "variants", "find", "timeline", "copy", "export", "archive", "unarchive", "delete", "share", "unshare", "parent", "next-child", "previous-child", "btw", "btw-send", "suggest", "cd", "sleep", "wake"])
 type StashOptions = { readonly draft: () => StashedPrompt; readonly update: (draft: StashedPrompt) => void; readonly directory?: string }
 const [stashDialog, setStashDialog] = createSignal<StashOptions>()
@@ -775,7 +777,11 @@ function StashDialog(props: { options: StashOptions }) {
 }
 
 export function transcriptText(message: Messages[number]) {
-  return message.type === "assistant" ? groupAssistantParts(message.content).flatMap((group) => group.kind === "text" ? [group.text] : []).join("\n\n") : message.type === "user" || message.type === "system" || message.type === "synthetic" ? message.text : message.type === "shell" ? `${message.command}\n${message.output?.output ?? ""}` : ""
+  if (message.type === "assistant") return groupAssistantParts(message.content).flatMap((group) => group.kind === "text" ? [group.text] : []).join("\n\n")
+  if (message.type === "synthetic") return dotSteerDisplay(message)?.text ?? message.text
+  if (message.type === "user" || message.type === "system") return message.text
+  if (message.type === "shell") return `${message.command}\n${message.output?.output ?? ""}`
+  return ""
 }
 
 let restartingBackend = false
@@ -920,7 +926,7 @@ function ProvidersDialog(props: { options: UtilityOptions }) {
   }, input.kind === "credential-remove" ? "Remove this provider credential?" : input.kind === "command-start" ? "Run this provider's configured sign-in command?" : undefined)
   const base = () => ({ revision: data()!.revision, source: props.options.source })
   return <DesktopDialog title="Connect providers" kind="providers" onClose={() => { setKey({}); setCode(""); setUtilityDialog(undefined) }}>
-    <label class="rl-field"><span>Search providers</span><input type="search" value={search()} onInput={(event) => setSearch(event.currentTarget.value)} /></label><button type="button" class="rl-btn" onClick={refreshCatalog} disabled={actions.busy()}>Refresh providers</button>
+    <div class="desktop-provider-tools"><label class="rl-field"><span>Search providers</span><input type="search" value={search()} onInput={(event) => setSearch(event.currentTarget.value)} /></label><button type="button" class="rl-btn" onClick={refreshCatalog} disabled={actions.busy()}>Refresh providers</button></div>
     <Show when={catalog.result().isPending}><p role="status">Loading providers…</p></Show><Show when={catalog.result().isError}><p role="alert">{failure(catalog.result().error, "Providers could not be read.")}</p></Show>
     <div class="desktop-provider-layout"><section class="desktop-provider-list" aria-label="Provider list">
       <div class="provider-picker" aria-label="Providers"><For each={(data()?.items ?? []).filter((item) => `${item.name} ${item.id}`.toLowerCase().includes(search().toLowerCase()))} fallback={<p class="desktop__muted">{catalog.result().isPending ? "Loading providers…" : data() ? "No providers match this search." : "Provider list is unavailable."}</p>}>{(item) => <button type="button" class="rl-option" aria-pressed={providerID() === item.id} onClick={() => { setKey({}); setProviderID(item.id) }}><strong>{item.name}</strong><span>{item.id}</span></button>}</For></div>
@@ -965,7 +971,23 @@ function McpDialog(props: { options: UtilityOptions }) {
       setError(undefined); void change({ revision: value.revision, source: props.options.source, kind: "add", name: name().trim(), config: { type: "local", command: argv, ...(cwd().trim() ? { cwd: cwd().trim() } : {}) } })
     } catch { setError('Enter a JSON array such as ["node", "server.js"].') }
   }
-  return <DesktopDialog title="MCP servers" kind="mcp" onClose={() => setUtilityDialog(undefined)}><button type="button" class="rl-btn" disabled={actions.busy()} onClick={() => { actions.reset(); servers.refetch() }}>Refresh servers</button><Show when={servers.result().isPending}><p role="status">Loading MCP servers…</p></Show><Show when={servers.result().isError}><p role="alert">{failure(servers.result().error, "MCP servers could not be read.")}</p></Show><section class="desktop-mcp-servers" aria-label="MCP servers"><For each={data()?.items ?? []}>{(server) => <article class="desktop-mcp-server"><header><h3>{server.name} <span class="rl-badge" data-status={server.status}>{server.status}</span></h3><div class="desktop-mcp-server__actions"><For each={["connect", "disconnect", "remove"] as const}>{(kind) => <button type="button" class="rl-btn" disabled={actions.blocked() || !data()} onClick={() => void change({ revision: data()!.revision, source: props.options.source, name: server.name, kind })}>{kind === "connect" ? "Connect" : kind === "disconnect" ? "Disconnect" : "Remove"}</button>}</For></div></header><Show when={server.error}><p class="desktop__error" role="alert">{server.error}</p></Show><ul><For each={server.resources}>{(resource) => <li><strong>{resource.name}</strong><code>{resource.uri ?? resource.uriTemplate}</code><p>{resource.description}</p></li>}</For></ul></article>}</For></section><Show when={data()?.resourcesNotice}><p role="status">{data()?.resourcesNotice}</p></Show><form class="st-form" onSubmit={(event) => { event.preventDefault(); add() }}><h3>Add MCP server</h3><label class="rl-field"><span>Name</span><input value={name()} onInput={(event) => setName(event.currentTarget.value)} /></label><DesktopSelect label="Server type" value={type()} options={[{ value: "local", label: "Local command" }, { value: "remote", label: "Remote URL" }]} onChange={setType} /><Show when={type() === "local"} fallback={<label class="rl-field"><span>Remote URL</span><input type="url" value={url()} onInput={(event) => setURL(event.currentTarget.value)} /></label>}><label class="rl-field"><span>Command (JSON argument array)</span><input value={command()} placeholder={'["node", "server.js"]'} onInput={(event) => setCommand(event.currentTarget.value)} /></label><label class="rl-field"><span>Working directory (optional)</span><input value={cwd()} onInput={(event) => setCwd(event.currentTarget.value)} /></label></Show><button type="submit" class="rl-btn" disabled={actions.blocked() || !data() || !name().trim()}>Add server</button></form><Show when={error() ?? actions.error()}><p role="alert">{error() ?? actions.error()}</p></Show></DesktopDialog>
+  const statuses = {
+    connected: { state: "completed", label: "Connected" }, pending: { state: "waiting", label: "Pending" },
+    disabled: { state: "idle", label: "Disabled" }, failed: { state: "failed", label: "Failed" },
+    needs_auth: { state: "waiting", label: "Needs authentication" }, needs_client_registration: { state: "waiting", label: "Needs client registration" },
+  } as const
+  return <DesktopDialog title="MCP servers" kind="mcp" onClose={() => setUtilityDialog(undefined)} headerActions={<button type="button" class="rl-icon-button" aria-label="Refresh servers" data-tooltip="Refresh servers" disabled={actions.busy() || servers.result().isFetching} onClick={() => { actions.reset(); servers.refetch() }}><Icon name="refresh" /></button>}>
+    <Show when={servers.result().isPending}><p role="status">Loading MCP servers…</p></Show>
+    <Show when={servers.result().isError}><p role="alert">{failure(servers.result().error, "MCP servers could not be read.")}</p></Show>
+    <section class="desktop-mcp-servers" aria-label="MCP servers"><For each={data()?.items ?? []}>{(server) => <article class="desktop-mcp-server">
+      <header><div class="desktop-mcp-server__identity"><h3>{server.name}</h3><StateBadge {...statuses[server.status]} /></div><div class="desktop-mcp-server__actions"><For each={["connect", "disconnect", "remove"] as const}>{(kind) => <button type="button" class="rl-btn" disabled={actions.blocked() || !data()} onClick={() => void change({ revision: data()!.revision, source: props.options.source, name: server.name, kind })}>{kind === "connect" ? "Connect" : kind === "disconnect" ? "Disconnect" : "Remove"}</button>}</For></div></header>
+      <Show when={server.error}><p class="desktop__error" role="alert">{server.error}</p></Show>
+      <Show when={server.resources.length}><ul aria-label="Server resources"><For each={server.resources}>{(resource) => <li><strong>{resource.name}</strong><code>{resource.uri ?? resource.uriTemplate}</code><p>{resource.description}</p></li>}</For></ul></Show>
+    </article>}</For></section>
+    <Show when={data()?.resourcesNotice}><p role="status">{data()?.resourcesNotice}</p></Show>
+    <form class="st-form" onSubmit={(event) => { event.preventDefault(); add() }}><h3>Add MCP server</h3><label class="rl-field"><span>Name</span><input value={name()} onInput={(event) => setName(event.currentTarget.value)} /></label><DesktopSelect label="Server type" value={type()} options={[{ value: "local", label: "Local command" }, { value: "remote", label: "Remote URL" }]} onChange={setType} /><Show when={type() === "local"} fallback={<label class="rl-field"><span>Remote URL</span><input type="url" value={url()} onInput={(event) => setURL(event.currentTarget.value)} /></label>}><label class="rl-field"><span>Command (JSON argument array)</span><input value={command()} placeholder={'["node", "server.js"]'} onInput={(event) => setCommand(event.currentTarget.value)} /></label><label class="rl-field"><span>Working directory (optional)</span><input value={cwd()} onInput={(event) => setCwd(event.currentTarget.value)} /></label></Show><button type="submit" class="rl-btn" disabled={actions.blocked() || !data() || !name().trim()}>Add server</button></form>
+    <Show when={error() ?? actions.error()}><p role="alert">{error() ?? actions.error()}</p></Show>
+  </DesktopDialog>
 }
 
 function DiffDialog(props: { options: UtilityOptions }) {
@@ -1118,8 +1140,8 @@ function SystemDialog(props: { options: UtilityOptions }) {
   const catalogData = () => catalog.result().isError ? undefined : currentSnapshot(catalog.result().data, connection().revision)
   const [changed, setChanged] = createSignal<Awaited<ReturnType<typeof api.manageSystem>>>()
   const data = () => currentSnapshot(changed(), connection().revision) ?? (snapshot.result().isError ? undefined : currentSnapshot(snapshot.result().data, connection().revision))
-  const [url, setURL] = createSignal("https://example.com")
   const [filter, setFilter] = createSignal("")
+  const [url, setURL] = createSignal("https://example.com")
   const [catalogSelection, setCatalogSelection] = createSignal<{ readonly kind: "agent" | "skill"; readonly id: string }>()
   const inspectedCatalogItem = () => {
     const current = catalogData()
@@ -1425,6 +1447,7 @@ function Palette() {
       run: () => { const owner = commandOwner(); void (owner ? owner.run(command.name === "themes" ? "theme" : command.name, "") : commonCommand(command.name, "", {}, (to) => void navigate({ to }))).catch((cause) => setDesktopNotice(failure(cause, "The command was not confirmed."))) } })),
     { id: "branch-diff", group: "Workspace & Git", label: "Branch diff", icon: "git-branch", keywords: "git branch changes compare", run: () => { const owner = commandOwner(); void (owner ? owner.run("branch-diff", "") : commonCommand("branch-diff", "", {}, (to) => void navigate({ to }))).catch((cause) => setDesktopNotice(failure(cause, "Diff could not be opened."))) } },
     ...(commandOwner()?.sessionID ? (["archive", "unarchive", "delete"] as const).map((kind): PaletteAction => ({ id: `session-${kind}`, group: "Session", label: kind === "archive" ? "Archive Session" : kind === "unarchive" ? "Unarchive Session" : "Delete Session", icon: "sessions", keywords: kind, run: () => { void commandOwner()?.run(kind, "").catch((cause) => setDesktopNotice(failure(cause, "The Session change was not confirmed."))) } })) : []),
+    ...(commandOwner()?.interactionActions?.() ?? []),
     { id: "toggle-animations", group: "Customize", label: animationsEnabled() ? "Animations: Turn off" : "Animations: Turn on", detail: "Motion in this window", icon: "sparkles", keywords: "motion animation reduced customize", run: () => applyAnimationsPreference(!animationsEnabled()) },
     { id: "toggle-rail", group: "Customize", label: "Toggle navigation rail", detail: railCollapsed() ? "Expand the rail" : "Collapse the rail", icon: "panel-left", keywords: "sidebar collapse expand navigation customize", run: () => setRailCollapsed(!railCollapsed()) },
     { id: "toggle-companion", group: "Customize", label: "Toggle Session companion", detail: companionOpen() ? "Close the companion" : "Open the companion", icon: "team", keywords: "companion activity changes context customize", run: () => setCompanionOpen(!companionOpen()) },
@@ -1499,11 +1522,6 @@ function Workspace() {
   const [railFilter, setRailFilter] = createSignal<RailFilter>("all")
   const railRows = createMemo(() => grouped().groups.flatMap((group) => group.rows.map((session) => ({ session, state: railStateOf(group.key, session.id, statusSnapshot()) }))))
   const railCount = (filter: RailFilter) => railRows().filter((row) => railMatches(filter, row.state)).length
-  const railWorkspaces = createMemo(() => {
-    const byWorkspace = new Map<string, { session: SessionRow; state: RailState }[]>()
-    for (const { session, state } of railRows()) if (railMatches(railFilter(), state)) { const name = workspaceBase(session.location.directory); byWorkspace.set(name, [...(byWorkspace.get(name) ?? []), { session, state }]) }
-    return [...byWorkspace].map(([name, rows]) => ({ name, rows }))
-  })
   const loadMore = async () => {
     const current = state()
     const cursor = current?.next
@@ -1537,20 +1555,6 @@ function Workspace() {
       if (connection().generation === generation) { setPaging(undefined); refresh(["sessions"]) }
     }
   }
-  const narrow = window.matchMedia("(max-width: 700px)")
-  const [drawer, setDrawer] = createSignal(narrow.matches)
-  const sizing = () => setDrawer(narrow.matches)
-  narrow.addEventListener("change", sizing)
-  onCleanup(() => narrow.removeEventListener("change", sizing))
-  let main: HTMLElement | undefined
-  createEffect(() => main?.toggleAttribute("inert", railOpen() && drawer()))
-  let opened = false
-  createEffect(() => { void location().pathname; setRailOpen(false) })
-  createEffect(() => {
-    const rail = document.getElementById("session-rail")
-    if (railOpen()) { opened = true; rail?.querySelector<HTMLElement>(".workspace__back")?.focus() }
-    else if (opened && rail?.contains(document.activeElement)) document.querySelector<HTMLElement>(".desktop__rail-toggle")?.focus()
-  })
   let companionWasOpen = false
   createEffect(() => {
     const open = companionOpen()
@@ -1561,33 +1565,70 @@ function Workspace() {
     }
     companionWasOpen = open
   })
-  return <div class="rl-shell"><div class="workspace rl-app" data-companion-open={companionOpen() ? "true" : undefined} data-collapsed={railCollapsed() ? "true" : undefined} data-mobile-open={railOpen() ? "true" : undefined}>
-    <DesktopWorkspaceFrame railClass="workspace__rail rl-nav" railLabel="Sessions"
-      railHeader={<header class="rl-nav-brand"><Brand wordmark={!railCollapsed()} /><button type="button" class="rl-icon rl-rail-collapse" aria-label={railCollapsed() ? "Expand navigation" : "Collapse navigation"} onClick={() => setRailCollapsed(!railCollapsed())}><Icon name="panel-left" /></button><button type="button" class="workspace__back rl-drawer-close" aria-label="Close navigation" onClick={() => setRailOpen(false)}>Close</button></header>}
-      newChat={<button type="button" class="rl-new-chat" aria-label="New chat" aria-keyshortcuts={keyboardAria("new")} onClick={() => { setRailOpen(false); void navigate({ to: "/chat" }) }}><Icon name="plus" /><span>New chat</span></button>}
-      railBody={<>
-      <div class="rl-session-switcher"><label class="workspace__search rl-nav-search"><Icon name="search" /><input type="search" aria-label="Search sessions" value={railQuery()} placeholder="Search sessions" aria-invalid={term().error ? "true" : undefined} aria-describedby={term().error ? "rail-search-error" : undefined} onInput={(event) => setRailQuery(event.currentTarget.value)} /></label>
+  const narrowWindow = window.matchMedia("(max-width: 1180px)")
+  const [narrow, setNarrow] = createSignal(narrowWindow.matches)
+  const sizing = () => setNarrow(narrowWindow.matches)
+  narrowWindow.addEventListener("change", sizing)
+  onCleanup(() => narrowWindow.removeEventListener("change", sizing))
+  onMount(() => { try { const saved = Number(localStorage.getItem(LIST_WIDTH_KEY)); if (Number.isFinite(saved) && saved > 0) setListWidth(clampListWidth(saved, LIST_MIN_WIDTH, LIST_MAX_WIDTH)) } catch { setDesktopNotice("The Session list width could not be read.") } })
+  const saveListWidth = (width: number) => { setListWidth(width); try { localStorage.setItem(LIST_WIDTH_KEY, String(width)) } catch { setDesktopNotice("The Session list width applies to this window but could not be saved.") } }
+  const groupRows = (key: string) => grouped().groups.find((group) => group.key === key)?.rows.length ?? 0
+  const railEntries = createMemo(() => new Map(railRows().map((row) => [row.session.id, row] as const)))
+  const groupItems = createMemo(() => new Map(grouped().groups.map((group) => [group.key, group.rows.flatMap((session) => { const entry = railEntries().get(session.id); return entry && railMatches(railFilter(), entry.state) ? [session.id] : [] })] as const)))
+  const visibleGroups: readonly SharedSessionGroup<string>[] = railGroupOrder.map((key) => ({ id: key, label: railGroupLabels[key], icon: railGroupIcons[key], hue: railGroupHues[key], get items() { return groupItems().get(key) ?? [] } }))
+  const conversationRoute = () => { const path = location().pathname; return path === "/chat" || path === "/sessions" || path.startsWith("/sessions/") }
+  const activeSession = () => selected() ?? lastSession()
+  const needsCount = () => groupRows("needs")
+  const childCount = () => sessionGauge()?.children ?? 0
+  const pathname = () => location().pathname
+  const activityItems: readonly SharedActivityItem[] = [
+    { id: "chat", label: "Chat", icon: "chat", get href() { const session = activeSession(); return session ? `#/sessions/${session}` : "#/chat" }, get current() { return conversationRoute() && !(selected() && teamOpen()) }, get badge() { const needs = needsCount(); return { count: needs, hue: "amber" as const, label: `${needs} ${needs === 1 ? "Session needs" : "Sessions need"} action` } } },
+    { id: "team", label: "Team", icon: "team", get href() { const session = activeSession(); return session ? `#/sessions/${session}` : "#/sessions" }, get current() { return !!selected() && teamOpen() }, get description() { return activeSession() ? undefined : "Open a Session to see its Team" }, get badge() { const children = childCount(); return { count: children, hue: "mint" as const, label: `${children} active ${children === 1 ? "subagent" : "subagents"}` } } },
+    { id: "projects", label: "Projects", icon: "folder", href: "#/projects", get current() { return pathname() === "/projects" } },
+    { id: "workspaces", label: "Workspaces", icon: "monitor", href: "#/workspaces", get current() { return pathname() === "/workspaces" } },
+    { id: "usage", label: "Usage", icon: "usage", href: "#/usage", get current() { return pathname() === "/usage" } },
+    { id: "settings", label: "Settings", icon: "settings", href: "#/settings", get current() { return pathname() === "/settings" }, placement: "end" },
+  ]
+  const openDestination = (item: SharedActivityItem) => {
+    const session = selected() ?? lastSession()
+    if (item.id === "team") {
+      if (!session) { void navigate({ to: "/sessions" }); return }
+      setCompanionOpen(false)
+      if (selected() === session) { setTeamOpen(true); return }
+      teamRequested = true
+      void navigate({ to: "/sessions/$sessionID", params: { sessionID: session } })
+      return
+    }
+    if (item.id === "chat") {
+      setTeamOpen(false)
+      void (session ? navigate({ to: "/sessions/$sessionID", params: { sessionID: session } }) : navigate({ to: "/chat" }))
+      return
+    }
+    const route = Object.entries({ projects: "/projects", workspaces: "/workspaces", usage: "/usage", settings: "/settings" } as const).find(([id]) => id === item.id)?.[1]
+    if (route) void navigate({ to: route })
+  }
+  return <div class="rl-shell"><div class="workspace rl-app" data-companion-open={companionOpen() ? "true" : undefined} data-collapsed={railCollapsed() ? "true" : undefined}>
+    <SharedActivityBar label="Destinations" brand={<Brand />} items={activityItems} onNavigate={openDestination} />
+    <Show when={!railCollapsed()}><SharedListColumn id="session-rail" class="list-column rl-nav" label="Sessions" resize={{ width: listWidth() ?? (narrow() ? 256 : 280), min: LIST_MIN_WIDTH, max: LIST_MAX_WIDTH, label: "Resize Session list", onWidth: saveListWidth }}
+      head={<div class="rl-list-head"><button type="button" class="rl-new-chat" aria-label="New chat" aria-keyshortcuts={keyboardAria("new")} onClick={() => void navigate({ to: "/chat" })}><Icon name="plus" /><span>New chat</span></button><Link to="/sessions" class="rl-icon-button" aria-label="Open Sessions overview" data-tooltip="Sessions overview"><Icon name="sessions" /></Link></div>}
+      tools={<div class="rl-session-switcher"><label class="workspace__search rl-nav-search"><Icon name="search" /><input type="search" aria-label="Search sessions" value={railQuery()} placeholder="Search sessions" aria-invalid={term().error ? "true" : undefined} aria-describedby={term().error ? "rail-search-error" : undefined} onInput={(event) => setRailQuery(event.currentTarget.value)} /></label>
       <Show when={term().error}>{(message) => <p id="rail-search-error" role="alert" class="desktop__error">{message()}</p>}</Show>
-      <div class="rl-rail-filters" role="group" aria-label="Filter Sessions by status"><For each={railFilters}>{(filter) => <button type="button" class="rl-rail-filter" aria-pressed={railFilter() === filter.value} aria-label={`${filter.label} ${railCount(filter.value)}`} onClick={() => setRailFilter(filter.value)}>{filter.shortLabel} <span>{railCount(filter.value)}</span></button>}</For><button type="button" class="rl-icon-button rl-rail-refresh" aria-label="Refresh Sessions" onClick={sessions.refetch} disabled={sessions.result().isFetching || !reading()}><Icon name="refresh" /></button></div>
+      <div class="rl-rail-filters" role="group" aria-label="Filter Sessions by status"><For each={railFilters}>{(filter) => <button type="button" class="rl-rail-filter" aria-pressed={railFilter() === filter.value} aria-label={`${filter.label} ${railCount(filter.value)}`} onClick={() => setRailFilter(filter.value)}>{filter.shortLabel} <span>{railCount(filter.value)}</span></button>}</For><button type="button" class="rl-icon-button rl-rail-refresh" aria-label="Refresh Sessions" onClick={sessions.refetch} disabled={sessions.result().isFetching || !reading()}><Icon name="refresh" /></button></div></div>}
+      foot={<Show when={state()?.next !== undefined || pagingNote() || pinNote()}><Show when={state()?.next !== undefined}><div class="workspace__list-foot"><span class="desktop__muted">{railRows().length} loaded · more</span><button type="button" class="workspace__more" disabled={loadingMore() || !reading()} onClick={() => void loadMore()}>{loadingMore() ? "Loading…" : "Load more"}</button></div></Show>
+      <Show when={pagingNote()}>{(message) => <p role="alert" class="desktop__error">{message()}</p>}</Show>
+      <Show when={pinNote()}>{(result) => <p role={result().failed ? "alert" : "status"} class={result().failed ? "desktop__error" : "desktop__muted"}>{result().text}</p>}</Show></Show>}>
       <div class="rl-nav-scroll"><Show when={!sessions.result().isPending} fallback={<SharedLoadingSkeleton kind="list" label="Loading Sessions…" />}><Show when={!sessions.result().isError} fallback={<p role="alert" class="desktop__error">Sessions could not be read. Check the connection and refresh.</p>}>
         <Show when={railRows().length > 0 || grouped().archived > 0} fallback={<p role="status">{applied() ? "No Sessions match your search." : "No Sessions in this backend."}</p>}>
-          <Show when={railWorkspaces().length} fallback={<p role="status">{railFilter() === "all" ? "No Sessions to show." : "No Sessions match this filter."}</p>}>
-            <Keyed each={railWorkspaces()} by={(workspace) => workspace.name}>{(workspace) => <section class="workspace__group rl-nav-group" aria-label={workspace().name}>
-              <p class="rl-nav-group-label">{workspace().name}</p>
-              <ul class="desktop__sessions"><Keyed each={workspace().rows} by={(row) => row.session.id}>{(row) =>
-                <li class="workspace__row"><Link to="/sessions/$sessionID" params={{ sessionID: row().session.id }} class="workspace__session rl-session-row" data-state={row().state} data-pinned={row().session.time.pinned !== undefined ? "true" : undefined} aria-label={`${row().session.title}, ${railStatusLabels[row().state]}`} aria-current={selected() === row().session.id ? "page" : undefined}><RailStatusIcon state={row().state} /><span class="rl-session-row-title">{row().session.title}</span></Link>
-                  <button type="button" class="workspace__pin rl-icon-button" data-pinned={row().session.time.pinned !== undefined ? "true" : undefined} disabled={!reading() || pinning() !== undefined} aria-label={`${row().session.time.pinned === undefined ? "Pin" : "Unpin"} ${row().session.title}`} onClick={() => void togglePin(row().session)}><Icon name="pin" /></button></li>}</Keyed></ul>
-            </section>}</Keyed>
+          <Show when={visibleGroups.some((group) => group.items.length)} fallback={<p role="status">{railFilter() === "all" ? "No Sessions to show." : "No Sessions match this filter."}</p>}>
+            <SharedSessionGroups label="Sessions by state" idPrefix="rail-group" groups={visibleGroups} row={(id) => <Show when={railEntries().get(id)}>{(row) => <div class="workspace__row"><Link to="/sessions/$sessionID" params={{ sessionID: row().session.id }} class="workspace__session rl-session-row" data-state={row().state} data-pinned={row().session.time.pinned !== undefined ? "true" : undefined} aria-label={`${row().session.title}, ${workspaceBase(row().session.location.directory)}, ${railStatusLabels[row().state]}`} aria-current={selected() === row().session.id ? "page" : undefined}><RailStatusIcon state={row().state} /><span class="rl-session-row-text"><span class="rl-session-row-title">{row().session.title}</span><span class="rl-session-row-meta">{workspaceBase(row().session.location.directory)}</span></span></Link>
+              <button type="button" class="workspace__pin rl-icon-button" data-pinned={row().session.time.pinned !== undefined ? "true" : undefined} disabled={!reading() || pinning() !== undefined} aria-label={`${row().session.time.pinned === undefined ? "Pin" : "Unpin"} ${row().session.title}`} onClick={() => void togglePin(row().session)}><Icon name="pin" /></button></div>}</Show>} />
           </Show>
           <Show when={grouped().archived}><p class="desktop__muted">{grouped().archived} archived {grouped().archived === 1 ? "Session is" : "Sessions are"} hidden.</p></Show>
         </Show>
       </Show></Show>
-      <Show when={state()?.next !== undefined}><div class="workspace__list-foot"><span class="desktop__muted">{railRows().length} loaded · more</span><button type="button" class="workspace__more" disabled={loadingMore() || !reading()} onClick={() => void loadMore()}>{loadingMore() ? "Loading…" : "Load more"}</button></div></Show>
-      <Show when={pagingNote()}>{(message) => <p role="alert" class="desktop__error">{message()}</p>}</Show>
-      <Show when={pinNote()}>{(result) => <p role={result().failed ? "alert" : "status"} class={result().failed ? "desktop__error" : "desktop__muted"}>{result().text}</p>}</Show>
-      <p class="desktop__sr">Running and Waiting include confirmed backend family status and current live events. Unavailable earlier status remains unknown.</p></div></div></>}
-      railNavigation={<><div class="rl-nav-items"><For each={desktopDestinations(location().pathname)}>{(item) => <Link class="rl-nav-item" to={item.route} aria-label={item.label} data-destination={item.id} aria-current={item.current ? "page" : undefined}><Icon name={item.id === "projects" ? "folder" : item.id === "sessions" ? "chat" : item.id === "workspaces" ? "monitor" : item.id === "usage" ? "usage" : "settings"} /><span>{item.label}</span></Link>}</For></div><footer class="workspace__rail-footer rl-connection-footer" role="status"><span data-status={connection().status}><Icon name={connection().status === "connected" ? "check" : "plug"} />{connectionStatusLabel()}</span><span>{connection().mode === "own" ? "Private backend" : "Shared backend"}</span></footer></>}
-      workspaceClass="rl-content" mainClass="workspace__main rl-main" mainRef={(element) => { main = element }}>
+      <p class="desktop__sr">Running and Waiting include confirmed backend family status and current live events. Unavailable earlier status remains unknown.</p></div>
+    </SharedListColumn></Show>
+    <div class="rl-content"><main id="remote-main" tabindex="-1" class="workspace__main rl-main">
       <Show when={connection().status === "error" ? (connection().error ?? "The backend could not connect.") : preferencesError()}>{(message) =>
         <div role="alert" class="rl-connection-banner">
           <span class="rl-connection-banner__text"><Icon name="shield" /><span>{message()}</span><Show when={connection().status === "error" && connection().mode === "own"}><span>The private backend is not running. Start it again to continue; unsent drafts are kept.</span></Show></span>
@@ -1598,9 +1639,14 @@ function Workspace() {
         </div>
       }</Show>
       <Outlet />
-    </DesktopWorkspaceFrame>
+    </main></div>
   </div></div>
 }
+
+const LIST_MIN_WIDTH = 232
+const LIST_MAX_WIDTH = 360
+const railGroupIcons = { needs: "hand", running: "zap", pinned: "pin", recent: "sessions" } as const
+const railGroupHues = { needs: "amber", running: "mint", pinned: "green", recent: undefined } as const
 
 type RailState = "waiting" | "running" | "failed" | "idle" | "unknown"
 const railFilters = [{ value: "all", label: "All", shortLabel: "All" }, { value: "waiting", label: "Waiting", shortLabel: "Wait" }, { value: "running", label: "Running", shortLabel: "Run" }, { value: "idle", label: "Idle", shortLabel: "Idle" }] as const
@@ -1608,6 +1654,9 @@ type RailFilter = (typeof railFilters)[number]["value"]
 const railStatusLabels = { waiting: "Waiting", running: "Running", failed: "Failed", idle: "Idle", unknown: "Status unknown" } as const
 const railStateOf = (key: string, sessionID: string, snapshot?: Parameters<typeof sessionState>[2]): RailState => key === "needs" ? "waiting" : key === "running" ? "running" : sessionState(sessionID, activity(), snapshot, executionStates())
 const railMatches = (filter: RailFilter, state: RailState) => filter === "all" || (filter === "idle" ? state === "idle" || state === "failed" : filter === state)
+function ListToggle() {
+  return <button type="button" class="rl-icon-button rl-list-toggle" aria-label={railCollapsed() ? "Show session list" : "Hide session list"} data-tooltip={railCollapsed() ? "Show session list" : "Hide session list"} aria-expanded={!railCollapsed()} aria-controls="session-rail" onClick={() => setRailCollapsed(!railCollapsed())}><Icon name="panel-left" /></button>
+}
 function RailStatusIcon(props: { state: RailState }) { return <span class="rl-rail-status" data-state={props.state} aria-hidden="true"><DesktopStateIndicator state={props.state} /></span> }
 
 let selectIDs = 0
@@ -1664,30 +1713,6 @@ function ComposerField(props: { label: string; value: string; locked: boolean; o
   const [entries, setEntries] = createSignal<readonly { readonly path: string; readonly type: "file" | "directory" }[]>([])
   const [filesError, setFilesError] = createSignal(false)
   let area: HTMLTextAreaElement | undefined
-  let resizeFrame: number | undefined
-  const resize = () => {
-    if (resizeFrame !== undefined) return
-    resizeFrame = requestAnimationFrame(() => {
-      resizeFrame = undefined
-      if (!area?.isConnected) return
-      area.style.height = "auto"
-      area.style.height = `${Math.min(168, Math.max(44, area.scrollHeight))}px`
-    })
-  }
-  createEffect(() => {
-    void props.value
-    resize()
-  })
-  onMount(() => {
-    let width = 0
-    const observer = new ResizeObserver(([entry]) => {
-      if (!entry || entry.contentRect.width === width) return
-      width = entry.contentRect.width
-      resize()
-    })
-    if (area?.parentElement) observer.observe(area.parentElement)
-    onCleanup(() => { observer.disconnect(); if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame) })
-  })
   let fileRequest = 0
   let fileTimer: ReturnType<typeof setTimeout> | undefined
   const sourceKey = () => typeof props.source === "string" ? props.source : props.source?.directory ?? ""
@@ -1851,7 +1876,7 @@ function ComposerField(props: { label: string; value: string; locked: boolean; o
     setCaret(next.caret)
     queueMicrotask(() => { area?.focus(); area?.setSelectionRange(next.caret, next.caret) })
   }
-  return <div class="composer-field"><label class="desktop__field"><span class="desktop__sr">{props.label}</span><textarea ref={area} rows={1} value={props.value} readOnly={props.locked} role="combobox" aria-expanded={open()} aria-controls={open() ? listID : undefined} aria-activedescendant={open() && items()[active()] ? `${listID}-${active()}` : undefined} aria-autocomplete="list" aria-describedby="message-hint" placeholder="Message YCoding" onInput={(event) => { const value = event.currentTarget.value; if (props.pasted.length) props.onPasted(livePasted(value, props.pasted)); props.onInput(value); at(event) }} onKeyUp={at} onClick={at} onPaste={paste} onCopy={copy} onCut={copy}
+  return <div class="composer-field"><label class="desktop__field"><span class="desktop__sr">{props.label}</span><textarea ref={area} rows={1} wrap="off" value={props.value} readOnly={props.locked} role="combobox" aria-expanded={open()} aria-controls={open() ? listID : undefined} aria-activedescendant={open() && items()[active()] ? `${listID}-${active()}` : undefined} aria-autocomplete="list" aria-describedby="message-hint" placeholder="Message YCoding" onInput={(event) => { const value = event.currentTarget.value; if (props.pasted.length) props.onPasted(livePasted(value, props.pasted)); props.onInput(value); at(event) }} onKeyUp={at} onClick={at} onPaste={paste} onCopy={copy} onCut={copy}
     onKeyDown={(event) => {
       if (isStandardEditShortcut(event)) return
       if (open() && items().length && (event.key === "ArrowDown" || event.key === "ArrowUp")) { event.preventDefault(); setActive((index) => (index + (event.key === "ArrowDown" ? 1 : items().length - 1)) % items().length); return }
@@ -1873,9 +1898,26 @@ function ModelPopover(props: { chipLabel: string; effortLabel?: string; disabled
   let chip: HTMLButtonElement | undefined
   let opener: HTMLButtonElement | undefined
   let wasTick = props.openTick ?? 0
-  const show = (trigger?: HTMLButtonElement) => { opener = trigger; setQuery(""); setOpen(true) }
+  const show = (trigger?: HTMLButtonElement) => { revealComposerControls(trigger ?? chip); opener = trigger; setQuery(""); setOpen(true); queueMicrotask(() => { chip?.parentElement?.querySelector<HTMLInputElement>('.model-popover input[type="search"]')?.focus({ preventScroll: true }) }) }
   createEffect(() => { const tick = props.openTick ?? 0; if (tick !== wasTick) { wasTick = tick; show(chip) } })
   createEffect(() => { if (paletteOpen()) setOpen(false) })
+  createEffect(() => {
+    if (!open()) return
+    const anchor = chip?.parentElement
+    if (!anchor) return
+    const measure = () => anchor.style.setProperty("--rl-model-anchor-top", `${anchor.getBoundingClientRect().top}px`)
+    const observer = new ResizeObserver(measure)
+    observer.observe(anchor)
+    const composer = anchor.closest(".rl-capsule")
+    if (composer) observer.observe(composer)
+    window.addEventListener("resize", measure)
+    measure()
+    onCleanup(() => {
+      observer.disconnect()
+      window.removeEventListener("resize", measure)
+      anchor.style.removeProperty("--rl-model-anchor-top")
+    })
+  })
   const selectedModel = () => props.models[props.choice.model]
   const variants = () => variantsFor(selectedModel(), props.choice.profile)
   const stops = () => effortStopsFor(variants())
@@ -1964,8 +2006,24 @@ function mergeTransferredFiles(current: readonly PromptFile[], added: readonly P
   return files
 }
 
+const imageName = /\.(png|jpe?g|webp|gif)$/i
+const isImageFile = (file: PromptFile) => /^data:image\//i.test(file.uri) || imageName.test(file.name ?? file.uri)
+
+function AttachmentTile(props: { file: PromptFile; locked?: boolean; onRemove: () => void }) {
+  const [broken, setBroken] = createSignal(false)
+  const label = () => props.file.name ?? props.file.uri
+  const remove = () => <button type="button" class="rl-icon" aria-label={`Remove ${label()}`} disabled={props.locked} onClick={props.onRemove}><Icon name="close" /></button>
+  return <Show when={isImageFile(props.file) && !broken()} fallback={<span class="composer-attachments__chip"><Icon name="file" /><span>{label()}</span>{remove()}</span>}>
+    <span class="composer-attachments__thumb"><img src={props.file.uri} alt={label()} title={label()} draggable={false} onError={() => setBroken(true)} />{remove()}</span>
+  </Show>
+}
+
 function AttachButton(props: { directory?: string; files?: readonly PromptFile[]; onChange?: (files: PromptFile[]) => void; locked?: boolean }) {
-  return <><button type="button" class="rl-attach" aria-label="Attach files" disabled={props.locked || !props.onChange || !reading()} onClick={() => openFolderPicker({ title: "Attach workspace file", mode: "file", initialDirectory: props.directory, onPick: (path) => { const name = path.split("/").at(-1) ?? path; props.onChange?.(promptFilesFor(props.files ?? [], [{ uri: `file://${path}`, name }])) } })}><Icon name="clip" /></button><Show when={props.files?.length}><div class="composer-attachments" aria-label="Attached workspace files"><For each={props.files}>{(file) => <span class="composer-attachments__chip"><Icon name="file" /><span>{file.name ?? file.uri}</span><button type="button" class="rl-icon" aria-label={`Remove ${file.name ?? file.uri}`} disabled={props.locked} onClick={() => props.onChange?.((props.files ?? []).filter((item) => item !== file))}><Icon name="close" /></button></span>}</For></div></Show></>
+  return <button type="button" class="rl-attach" aria-label="Attach files" disabled={props.locked || !props.onChange || !reading()} onClick={() => openFolderPicker({ title: "Attach workspace file", mode: "file", initialDirectory: props.directory, onPick: (path) => { const name = path.split("/").at(-1) ?? path; props.onChange?.(promptFilesFor(props.files ?? [], [{ uri: `file://${path}`, name }])) } })}><Icon name="clip" /></button>
+}
+
+function ComposerAttachments(props: { files: readonly PromptFile[]; onChange: (files: PromptFile[]) => void; locked: boolean }) {
+  return <Show when={props.files.length}><div class="composer-attachments" aria-label="Attached workspace files"><For each={props.files}>{(file) => <AttachmentTile file={file} locked={props.locked} onRemove={() => props.onChange(props.files.filter(item => item !== file))} />}</For></div></Show>
 }
 function NewChat() {
   const telemetry = useDesktopTelemetry()
@@ -2106,14 +2164,19 @@ function NewChat() {
     } catch (cause) { if (connection().generation === generation) setError(failure(cause, "The chat was not confirmed. Check Recent Sessions, then retry.")) }
     finally { setBusy(false) }
   }
-  return <section class="conversation" data-new-chat aria-labelledby="new-chat-title"><SharedConversationHeader class="rl-top" actions={<div class="rl-top-actions"><SharedContextRingButton class="rl-context-ring" ariaLabel="Open Session context" expanded={companionOpen() && companionTab() === "Context"} label={<><strong>Unknown</strong><small>—</small></>} onClick={() => { setCompanionTab("Context"); setCompanionOpen(true) }} /><button type="button" class="rl-icon rl-companion-toggle" aria-label={companionOpen() ? "Close Session companion" : "Open Session companion"} aria-expanded={companionOpen()} onClick={() => setCompanionOpen(!companionOpen())}><Icon name="team" /></button><CommandMenuButton /></div>}><button type="button" class="desktop__rail-toggle rl-mobile-menu" aria-label="Open navigation" aria-expanded={railOpen()} aria-controls="session-rail" onClick={() => setRailOpen(true)}><Icon name="menu" /></button><span class="rl-mobile-brand"><Brand /></span><div class="rl-ident"><h1 id="new-chat-title" class="rl-title" tabindex="-1" ref={focusHeading}>New chat</h1><p class="rl-presence" data-tone="idle"><span>This Mac · {newDirectory() || "No workspace selected"} · {connectionOwnership()}</span></p></div></SharedConversationHeader><div class="rl-scroll"><div class="rl-col rl-thread"><div class="rl-intro"><Brand /><p class="rl-intro-title">Start a conversation.</p>
+  return <section class="conversation" data-new-chat aria-labelledby="new-chat-title"><SharedConversationHeader class="rl-top" menu={<ListToggle />} actions={<div class="rl-top-actions"><SharedContextRingButton class="rl-context-ring" ariaLabel="Open Session context" expanded={companionOpen() && companionTab() === "Context"} label={<><strong>Unknown</strong><small>—</small></>} onClick={() => { setCompanionTab("Context"); setCompanionOpen(true) }} /><button type="button" class="rl-icon rl-companion-toggle" aria-label={companionOpen() ? "Close Session companion" : "Open Session companion"} aria-expanded={companionOpen()} onClick={() => setCompanionOpen(!companionOpen())}><Icon name="team" /></button><CommandMenuButton /></div>}><div class="rl-ident"><h1 id="new-chat-title" class="rl-title" tabindex="-1" ref={focusHeading}>New chat</h1><p class="rl-presence" data-tone="idle"><span>This Mac · {newDirectory() || "No workspace selected"} · {connectionOwnership()}</span></p></div></SharedConversationHeader><div class="rl-scroll"><div class="rl-col rl-thread"><div class="rl-intro"><Brand /><p class="rl-intro-title">Start a conversation.</p>
     <div class="rl-starter-commands" aria-label="Starter commands"><For each={newSlash.filter(command => ["help", "connect", "mcp"].includes(command.name))}>{command => <button type="button" class="rl-btn" aria-label={`Draft /${command.name}`} disabled={!!newPending() || busy() || !!newText()} onClick={() => { setNewText(`/${command.name} `); document.querySelector<HTMLTextAreaElement>('[data-new-chat] .rl-capsule textarea')?.focus() }}>/{command.name}</button>}</For></div>
     <p class="desktop__muted">No Project or filesystem Workspace is required. Start standalone, or explicitly add a workspace for context.</p><Show when={!available().length}><div class="desktop__actions"><button type="button" class="rl-btn" disabled={!!newPending() || busy()} onClick={() => pickFolder("directory")}><Icon name="folder" />Open folder…</button><button type="button" class="rl-btn" disabled={!!newPending() || busy()} onClick={() => pickFolder("create-directory")}><Icon name="folder-plus" />New folder…</button></div></Show><div class="rl-menu-anchor" onKeyDown={(event) => { if (event.key === "Escape") { setWorkspaceMenuOpen(false); event.currentTarget.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')?.focus() } else if (event.key === "ArrowDown" || event.key === "ArrowUp") { const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]; if (items.length) { event.preventDefault(); const index = items.indexOf(document.activeElement as HTMLButtonElement); items[(index + (event.key === "ArrowDown" ? 1 : items.length - 1) + items.length) % items.length]?.focus() } } }}><button type="button" class="rl-btn" aria-haspopup="menu" aria-expanded={workspaceMenuOpen()} disabled={!!newPending()} onClick={() => setWorkspaceMenuOpen(!workspaceMenuOpen())}><Icon name="folder" />{newDirectory().trim() ? `Context · ${selectedWorkspaceName()}` : "Context · No workspace"}</button><Show when={workspaceMenuOpen()}><ResponsiveLayer class="rl-owned-menu" role="menu" label="Workspace context" onClose={() => setWorkspaceMenuOpen(false)}><button type="button" role="menuitem" onClick={() => pickFolder("directory")}><Icon name="folder" />Open folder…</button><button type="button" role="menuitem" onClick={() => pickFolder("create-directory")}><Icon name="folder-plus" />New folder…</button><button type="button" role="menuitem" onClick={() => setDirectory("")}><span><strong>Standalone · no filesystem context</strong><small>Start without a repository</small></span></button><For each={available()}>{(item) => <button type="button" role="menuitem" onClick={() => setDirectory(item.directory)}><span><strong>{item.name && item.name !== item.directory ? item.name : workspaceBase(item.directory)}</strong><small>{item.directory}</small></span></button>}</For><button type="button" role="menuitem" class="rl-textlink" onClick={workspaces.refetch} disabled={workspaces.result().isFetching || !reading()}>Refresh repositories</button></ResponsiveLayer></Show></div><p class="rl-prototype-note">{newDirectory().trim() ? `Selected workspace · ${selectedWorkspaceName() === newDirectory() ? newDirectory() : `${selectedWorkspaceName()} (${newDirectory()})`}.` : "No filesystem workspace is selected unless you choose one. Server-default placement applies until you pick a repository."}</p></div></div></div>
-    <div class="rl-dock"><div class="rl-col"><DesktopComposerSurface formClass="composer" busy={busy()} onSubmit={(event) => { event.preventDefault(); void start() }} feedback={null} field={<div class="rl-capsule">
-      <div class="desktop-target-anchor"><button type="button" class="rl-btn" disabled={!!newPending() || busy() || !reading()} aria-expanded={targetPickerOpen()} onClick={() => { setWorkspaceMenuOpen(false); setTargetPickerOpen(!targetPickerOpen()) }}>Target Workspace / Worktree</button>
+    <div class="rl-dock"><div class="rl-col"><DesktopComposerSurface formClass="composer" busy={busy()} onSubmit={(event) => { event.preventDefault(); void start() }} feedback={null} field={<div class="rl-capsule" data-composer-frame>
+      <div class="desktop-target-anchor"><button type="button" class="desktop-target-trigger" disabled={!!newPending() || busy() || !reading()} aria-haspopup="dialog" aria-expanded={targetPickerOpen()} onClick={() => { setWorkspaceMenuOpen(false); setTargetPickerOpen(!targetPickerOpen()) }}><Icon name="folder" /><span>Target Workspace / Worktree</span><Icon name="chevron-down" /></button>
       <Show when={targetPickerOpen()}><WorkspaceTargetPicker directory={newDirectory()} locked={!!newPending() || busy()} onApply={directory => { if (directory) setOpenedDirectories(previous => new Set(previous).add(directory)); setDirectory(directory); setTargetPickerOpen(false); document.querySelector<HTMLButtonElement>('.desktop-target-anchor > button')?.focus() }} onBrowse={() => { setTargetPickerOpen(false); document.querySelector<HTMLButtonElement>('.desktop-target-anchor > button')?.focus(); pickFolder("directory") }} onClose={() => { setTargetPickerOpen(false); document.querySelector<HTMLButtonElement>('.desktop-target-anchor > button')?.focus() }} /></Show></div>
       <ComposerField label="First message" value={newPending()?.text ?? newText()} locked={!!newPending() || busy()} source={newDirectory().trim() ? { directory: newDirectory().trim() } : undefined} directory={newDirectory().trim()} localCommands={newSlash} picks={newPicks()} onPicks={setNewPicks} pasted={newPasted()} onPasted={setNewPasted} onInput={setNewText} onSubmit={() => void start()} onAttachFiles={(added) => setFiles((current) => mergeTransferredFiles(current, added))} />
-      <div class="composer-bar"><AttachButton directory={newDirectory() || undefined} files={files()} onChange={setFiles} locked={!!newPending() || busy()} /><Show when={data()} fallback={<button type="button" class="composer-chip" disabled><span>{picked()?.id ?? "Model"}</span></button>}><ModelPopover chipLabel={selected()?.name ?? picked()?.id ?? data()?.default?.id ?? "Choose a model"} effortLabel={choice().variant || undefined} busy={!!newPending() || !reading()} models={list()} choice={choice()} openTick={newModelTick()} onPick={setChosen} onRefresh={catalog.refetch} refreshing={catalog.result().isFetching}><Show when={choiceProblem(list(), choice())}>{(problem) => <p role="status" class="desktop__muted">{problem()}</p>}</Show></ModelPopover></Show><div class="rl-menu-anchor rl-autonomy" onFocusOut={(event) => { if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setAutonomyMenuOpen(false) }} onKeyDown={(event) => { if (event.key === "Escape" && autonomyMenuOpen()) { setAutonomyMenuOpen(false); event.currentTarget.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')?.focus() } else if (event.key === "ArrowDown" || event.key === "ArrowUp") { const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]; if (items.length) { event.preventDefault(); const index = items.indexOf(document.activeElement as HTMLButtonElement); items[(index + (event.key === "ArrowDown" ? 1 : items.length - 1) + items.length) % items.length]?.focus() } } }}><button type="button" class="composer-chip" aria-haspopup="menu" aria-expanded={autonomyMenuOpen()} disabled={!!newPending() || typeof api.setAutonomy !== "function"} onClick={(event) => { const anchor = event.currentTarget.parentElement; const opening = !autonomyMenuOpen(); setAutonomyMenuOpen(opening); if (opening) queueMicrotask(() => anchor?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus()) }}><span>Autonomous {stagedAutonomyLabels[newAutonomy()]}</span></button><Show when={autonomyMenuOpen()}><ResponsiveLayer class="rl-owned-menu" label="Staged autonomy" role="menu" onClose={() => setAutonomyMenuOpen(false)}><For each={autonomyChoices}>{(mode) => <button type="button" role="menuitemradio" aria-checked={newAutonomy() === mode} onClick={(event) => { const trigger = event.currentTarget.closest(".rl-autonomy")?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]'); setNewAutonomy(mode); setAutonomyMenuOpen(false); trigger?.focus() }}><span>{stagedAutonomyLabels[mode]}</span></button>}</For></ResponsiveLayer></Show></div><span class="composer-bar__spacer" /><Show when={catalog.result().isError}><span role="alert" class="desktop__error composer-bar__note">{failure(catalog.result().error, "Model catalog could not be read. Refresh models to retry.")}</span></Show><button type="submit" class="rl-send desktop__primary" aria-label={busy() ? "Starting the chat" : newPending() ? "Retry starting the chat" : "Send prompt"} disabled={busy() || !reading() || !ready()}><Icon name="arrow-up" /></button></div></div>} /><Show when={newUnconfirmed()}><p role="status">The previous attempt was not confirmed before the connection changed. Check Sessions before sending again.</p></Show>
+      <ComposerAttachments files={files()} onChange={setFiles} locked={!!newPending() || busy()} />
+      <Show when={catalog.result().isError}><span role="alert" class="desktop__error">{failure(catalog.result().error, "Model catalog could not be read. Refresh models to retry.")}</span></Show>
+      <ComposerToolbar class="composer-bar" leading={<AttachButton directory={newDirectory() || undefined} files={files()} onChange={setFiles} locked={!!newPending() || busy()} />} trailing={<button type="submit" class="rl-send desktop__primary" aria-label={busy() ? "Starting the chat" : newPending() ? "Retry starting the chat" : "Send prompt"} disabled={busy() || !reading() || !ready()}><Icon name="arrow-up" /></button>}>
+        <Show when={data()} fallback={<button type="button" class="composer-chip" disabled><span>{picked()?.id ?? "Model"}</span></button>}><ModelPopover chipLabel={selected()?.name ?? picked()?.id ?? data()?.default?.id ?? "Choose a model"} effortLabel={choice().variant || undefined} busy={!!newPending() || !reading()} models={list()} choice={choice()} openTick={newModelTick()} onPick={setChosen} onRefresh={catalog.refetch} refreshing={catalog.result().isFetching}><Show when={choiceProblem(list(), choice())}>{(problem) => <p role="status" class="desktop__muted">{problem()}</p>}</Show></ModelPopover></Show>
+        <div class="rl-menu-anchor rl-autonomy" onFocusOut={(event) => { if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setAutonomyMenuOpen(false) }} onKeyDown={(event) => { if (event.key === "Escape" && autonomyMenuOpen()) { setAutonomyMenuOpen(false); event.currentTarget.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')?.focus() } else if (event.key === "ArrowDown" || event.key === "ArrowUp") { const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]; if (items.length) { event.preventDefault(); const index = items.indexOf(document.activeElement as HTMLButtonElement); items[(index + (event.key === "ArrowDown" ? 1 : items.length - 1) + items.length) % items.length]?.focus() } } }}><button type="button" class="composer-chip" aria-haspopup="menu" aria-expanded={autonomyMenuOpen()} disabled={!!newPending() || typeof api.setAutonomy !== "function"} onClick={(event) => { const anchor = event.currentTarget.parentElement; const opening = !autonomyMenuOpen(); setAutonomyMenuOpen(opening); if (opening) queueMicrotask(() => anchor?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus()) }}><span>Autonomous {stagedAutonomyLabels[newAutonomy()]}</span></button><Show when={autonomyMenuOpen()}><ResponsiveLayer class="rl-owned-menu" label="Staged autonomy" role="menu" onClose={() => setAutonomyMenuOpen(false)}><For each={autonomyChoices}>{(mode) => <button type="button" role="menuitemradio" aria-checked={newAutonomy() === mode} onClick={(event) => { const trigger = event.currentTarget.closest(".rl-autonomy")?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]'); setNewAutonomy(mode); setAutonomyMenuOpen(false); trigger?.focus() }}><span>{stagedAutonomyLabels[mode]}</span></button>}</For></ResponsiveLayer></Show></div>
+      </ComposerToolbar></div>} /><Show when={newUnconfirmed()}><p role="status">The previous attempt was not confirmed before the connection changed. Check Sessions before sending again.</p></Show>
       <div class="desktop__feedback">
         <Show when={newPending()?.agent ?? newAgent()?.name}>{(agent) => <p role="status">Active agent for new chat: {agent()}</p>}</Show>
         <GlobalRequests directory={newDirectory().trim() || undefined} />
@@ -2125,7 +2188,7 @@ function NewChat() {
       </div>
       <div class="desktop__feedback"><Show when={error()}>{(message) => <p role="alert" class="desktop__error">{message()}</p>}</Show><Show when={busy()}><p role="status">Starting the chat…</p></Show></div>
       <div class="desktop__actions"><Show when={newPending() && !busy()}><button type="button" onClick={() => { setNewText(newPending()?.text ?? ""); setNewPasted([]); setNewPending(undefined); setError(undefined) }}>Edit draft</button></Show></div></div></div>
-    <Show when={companionOpen()}><ResponsiveLayer class="rl-companion" label="Session companion" role="complementary" mode="panel" onClose={() => setCompanionOpen(false)}><DesktopCompanion active={companionTab().toLowerCase() as "activity" | "running" | "changes" | "context"} onSelect={(tab) => setCompanionTab(tab === "activity" ? "Activity" : tab === "running" ? "Running" : tab === "changes" ? "Changes" : "Context")} headerActions={<button type="button" class="rl-icon" aria-label="Close companion" onClick={() => setCompanionOpen(false)}><Icon name="close" /></button>} activityContent={<p class="rl-pane-body">Activity is available after a Session starts.</p>} changesContent={<p class="rl-pane-body">No Session changes are available yet.</p>} contextContent={<p class="rl-pane-body">Context is not reported until a response is available.</p>} /></ResponsiveLayer></Show>
+    <Show when={companionOpen()}><aside class="rl-companion" aria-label="Session companion"><DesktopCompanion active={companionTab().toLowerCase() as "activity" | "running" | "changes" | "context"} onSelect={(tab) => setCompanionTab(tab === "activity" ? "Activity" : tab === "running" ? "Running" : tab === "changes" ? "Changes" : "Context")} headerActions={<button type="button" class="rl-icon" aria-label="Close companion" onClick={() => setCompanionOpen(false)}><Icon name="close" /></button>} activityContent={<p class="rl-pane-body">Activity is available after a Session starts.</p>} changesContent={<p class="rl-pane-body">No Session changes are available yet.</p>} contextContent={<p class="rl-pane-body">Context is not reported until a response is available.</p>} /></aside></Show>
   </section>
 }
 
@@ -2268,11 +2331,26 @@ function CompactionView(props: { message: Extract<Messages[number], { type: "com
 }
 
 export function desktopPromptTicks(messages: readonly Messages[number][]): readonly PromptTick[] {
-  return promptTicks(messages, (message) => message.type === "user" ? { id: message.id, text: message.text } : undefined)
+  return promptTicks(messages, (message) => {
+    if (message.type === "user") return { id: message.id, text: message.text }
+    const steer = dotSteerDisplay(message)
+    return steer === undefined ? undefined : { id: message.id, text: steer.text }
+  })
 }
 
-function DesktopComposerSurface(props: { readonly formClass: string; readonly busy: boolean; readonly onSubmit: (event: SubmitEvent) => void; readonly field: JSX.Element; readonly feedback: JSX.Element }) {
-  return <form class={props.formClass} aria-busy={props.busy} onSubmit={props.onSubmit}>{props.field}<div class="composer__feedback">{props.feedback}</div></form>
+function DesktopComposerSurface(props: { readonly formClass: string; readonly busy: boolean; readonly hasFeedback?: boolean; readonly onSubmit: (event: SubmitEvent) => void; readonly field: JSX.Element; readonly feedback: JSX.Element }) {
+  return <form class={props.formClass} aria-busy={props.busy} onSubmit={props.onSubmit}><Show when={props.hasFeedback}><div class="composer__feedback">{props.feedback}</div></Show>{props.field}</form>
+}
+
+function PendingTray(props: { readonly items: readonly { readonly id: string; readonly text: string; readonly delivery: "steer" | "queue" }[]; readonly busy?: string; readonly note?: string; readonly onRemove: (id: string) => void; readonly onSteer: (id: string) => void }) {
+  const [expanded, setExpanded] = createSignal(false)
+  return <Show when={props.items.length}><section class="pending-tray" aria-label="Pending messages" data-expanded={expanded() ? "true" : undefined}>
+    <button type="button" class="pending-tray__toggle" aria-expanded={expanded()} aria-controls="pending-tray-list" onClick={() => setExpanded(!expanded())}><Icon name="queue" /><strong>{props.items.length} pending</strong><Show when={!expanded()}><PendingPreview class="pending-tray__preview" text={props.items[0]!.text} /></Show><Icon name={expanded() ? "chevron-down" : "chevron-up"} /></button>
+    <Show when={expanded()}><ol id="pending-tray-list" class="pending-tray__list"><Keyed each={props.items} by={item => item.id}>{(item) => <li class="pending-tray__item"><PendingPreview class="pending-tray__text" text={item().text} />
+      <button type="button" class="rl-icon-button" aria-label="Steer now" data-tooltip="Steer now" disabled={props.busy !== undefined || item().delivery === "steer"} onClick={() => props.onSteer(item().id)}><Icon name="steer" /></button>
+      <button type="button" class="rl-icon-button pending-tray__delete" aria-label="Delete" data-tooltip="Delete" disabled={props.busy !== undefined} onClick={() => props.onRemove(item().id)}><WebIcon name="trash" size={16} /></button></li>}</Keyed></ol></Show>
+    <Show when={props.note}>{(note) => <p role="status" class="pending-tray__note">{note()}</p>}</Show>
+  </section></Show>
 }
 
 function desktopContentMotion(element: HTMLElement, closing = false) {
@@ -2350,18 +2428,71 @@ function DesktopReasoningDisclosure(props: { readonly defaultOpen: boolean; read
   return <details class="transcript-reasoning rl-reason" data-desktop-activity="reasoning" open={disclosure.present()}><summary class="rl-disclosure-head" aria-expanded={disclosure.expanded()} aria-controls={id} onClick={event => { event.preventDefault(); disclosure.toggle(event.currentTarget) }}><span class="rl-disclosure-icon"><Icon name="sparkles" /></span><span class="rl-disclosure-label">{props.streaming ? "Thinking" : "Thought"}</span><span class="rl-disclosure-time">{props.durationLabel}</span><span class="rl-disclosure-chev"><Icon name="chevron-right" /></span></summary><Show when={disclosure.present()}><div id={id} ref={disclosure.ref} class="transcript-reasoning__body rl-disclosure-body" inert={!disclosure.expanded()} aria-hidden={!disclosure.expanded()}><Markdown text={props.text} /></div></Show></details>
 }
 
+async function copyMessage(text: string) {
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    try { await navigator.clipboard.writeText(text); return } catch { /* the native clipboard below handles denied page access */ }
+  }
+  await copyTextToClipboard(text)
+}
+
+function CopyMessageButton(props: { readonly text: string }) {
+  const [copied, setCopied] = createSignal(false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => clearTimeout(timer))
+  const copy = async () => {
+    try { await copyMessage(props.text) } catch { setDesktopNotice("The message could not be copied."); return }
+    setCopied(true)
+    clearTimeout(timer)
+    timer = setTimeout(() => setCopied(false), 1500)
+  }
+  return <button type="button" class="rl-icon-button transcript-message__copy" aria-label="Copy message" data-copied={copied() ? "true" : undefined} data-tooltip={copied() ? "Copied" : "Copy message"} onClick={() => void copy()}><Icon name={copied() ? "check" : "copy"} /><span class="desktop__sr" role="status">{copied() ? "Copied" : ""}</span></button>
+}
+
+const deliveryLabels = { sending: "Sending", sent: "Sent", read: "Read by YCoding" } as const
+
+function DeliveryStatus(props: { readonly state: keyof typeof deliveryLabels; readonly time: number }) {
+  const time = () => new Date(props.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+  return <span class="transcript-message__delivery" role="img" data-state={props.state} aria-label={deliveryLabels[props.state]} title={`${deliveryLabels[props.state]} · ${time()}`}>
+    <Show when={props.state === "sending"}><span class="delivery-dots" aria-hidden="true"><i /><i /><i /></span></Show>
+    <Show when={props.state === "sent"}><Icon name="check" /></Show>
+    <Show when={props.state === "read"}><Icon name="check-all" /></Show>
+  </span>
+}
+
+function SentImage(props: { readonly sessionID: string; readonly file: { readonly name?: string; readonly content: { readonly digest: string } } }) {
+  const attachment = observe(() => ({ queryKey: ["attachment", ...scope(), props.sessionID, props.file.content.digest] as const, queryFn: () => api.sessionAttachment({ sessionID: props.sessionID, digest: props.file.content.digest }), enabled: reading() }))
+  const source = () => { const file = attachment.result().data; return file ? `data:${file.mime};base64,${file.data}` : undefined }
+  const name = () => props.file.name ?? "Image attachment"
+  const [open, setOpen] = createSignal(false)
+  return <Show when={source()} fallback={<span class="conversation__chip">{name()}</span>}>{(url) => <>
+    <button type="button" class="transcript-message__image-button" aria-label={`Open image ${name()}`} aria-haspopup="dialog" onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); setOpen(true) }}><img class="transcript-message__image" src={url()} alt={name()} draggable={false} /></button>
+    <Show when={open()}><DesktopDialog title={`Image: ${name()}`} kind="image" onClose={() => setOpen(false)}><img class="desktop-image-preview" src={url()} alt={name()} draggable={false} /></DesktopDialog></Show>
+  </>}</Show>
+}
+
+function DotOrigin(props: { readonly steer: boolean }) {
+  return <><span class="transcript-message__origin" role="img" aria-label="ChatGPT" title="Sent via ChatGPT" style={{ "--origin-mark": `url("${openaiMark}")` }} /><Show when={props.steer}><span class="transcript-message__steer">Steer</span></Show></>
+}
+
+function dotsDelivery(metadata: unknown) {
+  const input = field(metadata, "dotsInput")
+  const delivery = field(input, "delivery")
+  return field(input, "origin") === "dots-native" && (delivery === "steer" || delivery === "queue") ? delivery : undefined
+}
+
 function intermediateAssistant(message: Messages[number] | undefined): message is Extract<Messages[number], { type: "assistant" }> {
   if (message?.type !== "assistant" || message.error || message.retry || message.content.length === 0) return false
   if (message.finish === "stop" || message.finish === "length" || message.finish === "content-filter" || message.finish === "error") return false
   return !message.content.some(part => part.type === "text" && part.text.length > 0)
 }
 
-function TurnView(props: { message: Messages[number]; continuation?: boolean }) {
+function TurnView(props: { sessionID: string; message: Messages[number]; continuation?: boolean; delivery?: keyof typeof deliveryLabels; onDelete: (id: string) => Promise<string | undefined> }) {
   const duration = (start: number, end?: number) => end === undefined ? undefined : `${Math.max(0, Math.round((end - start) / 1000))}s`
   const role = () => props.message.type
   const externalPeer = () => dotsPeerLabel(props.message.metadata)
   const peerInput = () => externalPeer() && (props.message.type === "user" || props.message.type === "synthetic") ? props.message : undefined
   const syntheticCard = () => props.message.type === "synthetic" && !peerInput() ? classifyDesktopSynthetic(props.message) : undefined
+  const steer = () => { const card = syntheticCard(); return card?.kind === "dot-steer" ? card : undefined }
   const layout = () => {
     if (peerInput()) return "activity"
     const type = role()
@@ -2369,13 +2500,21 @@ function TurnView(props: { message: Messages[number]; continuation?: boolean }) 
     const card = syntheticCard()
     return card && (card.kind === "completion" || card.kind === "note") ? "pill" : "block"
   }
-  return <li id={`turn-${props.message.id}`} class={`transcript__turn ${role() === "user" ? "rl-me" : role() === "assistant" ? "rl-them" : "rl-sys"}`} data-speaker={role()} data-layout={layout()} tabindex={role() === "user" ? -1 : undefined}>
+  return <li id={`turn-${props.message.id}`} class={`transcript__turn ${role() === "user" || steer() !== undefined ? "rl-me" : role() === "assistant" ? "rl-them" : "rl-sys"}`} data-speaker={role()} data-layout={layout()} tabindex={role() === "user" || steer() !== undefined ? -1 : undefined}>
     <Show when={peerInput()}>{message => {
       const files = () => { const input = message(); return input.type === "user" ? input.files : undefined }
       return <><span class="transcript-message__author desktop__sr">External peer</span><NativeActivityRow label={dotsPeerLabel({ dots: field(props.message.metadata, "dots") }) ? "Dots" : "Remote MCP"} identity={externalPeer()} time={message().time.created}><Markdown text={message().text} /><For each={files()}>{file => <span class="conversation__chip">{file.name ?? "Attachment"}</span>}</For></NativeActivityRow></>
     }}</Show>
     <Show when={!peerInput() && externalPeer()}>{value => <NativeActivityRow label="External peer" identity={value()}>{value()}</NativeActivityRow>}</Show>
-    <Show when={props.message.type === "user" && !peerInput() ? props.message : undefined}>{(message) => <SharedMessageTurn kind="user" markdownText={message().text} attachments={<For each={message().files}>{(file) => <span class="conversation__chip">{file.name ?? "Attachment"}</span>}</For>} receipt={new Date(message().time.created).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} receiptLabel="Message created" />}</Show>
+    <Show when={props.message.type === "user" && !peerInput() ? props.message : undefined}>{(message) => {
+      const images = () => message().files?.filter((file) => file.mime.startsWith("image/")) ?? []
+      const dots = () => dotsDelivery(message().metadata)
+      return <SharedMessageTurn kind="user" markdownText={message().text} bubbleAttachments={images().length || dots() ? <><Show when={dots()}>{(delivery) => <DotOrigin steer={delivery() === "steer"} />}</Show><Show when={images().length}><div class="transcript-message__images"><For each={images()}>{(file) => <SentImage sessionID={props.sessionID} file={file} />}</For></div></Show></> : undefined} attachments={<>
+        <For each={message().files?.filter((file) => !file.mime.startsWith("image/"))}>{(file) => <span class="conversation__chip">{file.name ?? "Attachment"}</span>}</For>
+        <div class="transcript-message__meta"><Show when={message().metadata?.inputOrigin === "direct"}><MessageDelete eligible={message().time.consumed === undefined && props.delivery !== "sending"} onDelete={() => props.onDelete(message().id)} /></Show><CopyMessageButton text={message().text} /><DeliveryStatus state={props.delivery ?? "sent"} time={message().time.created} /></div>
+      </>} />
+    }}</Show>
+    <Show when={steer()}>{(entry) => <SharedMessageTurn kind="synthetic" content={<div class="transcript-message--user" aria-label="Dot steer prompt"><div class="transcript-message__bubble" data-origin="chatgpt"><DotOrigin steer /><div class="transcript-message__bubble-text"><Markdown text={entry().text} /></div></div><div class="transcript-message__meta"><CopyMessageButton text={entry().text} /></div></div>} />}</Show>
     <Show when={props.message.type === "assistant" ? props.message : undefined}>{(message) => {
       const groups = createMemo(() => groupAssistantParts(message().content))
       const identity = () => <SharedTurnHead class="transcript-message__head" mark={<span class="rl-avatar transcript-message__mark"><Icon name="sparkles" /></span>}>{message().agent} · {message().model.providerID}/{message().model.id}{message().model.variant ? ` · ${message().model.variant}` : ""}{message().model.profile === undefined ? "" : ` · Profile ${message().model.profile}`}{duration(message().time.created, message().time.completed) ? ` · ${duration(message().time.created, message().time.completed)}` : ""}</SharedTurnHead>
@@ -2390,13 +2529,14 @@ function TurnView(props: { message: Messages[number]; continuation?: boolean }) 
             <Keyed each={tools()} by={(parts) => parts[0]!.id}>{(parts) => <DesktopToolDisclosure tools={toolSteps(parts())} lastSummary={parts().at(-1) ? toolDisplaySummary(parts().at(-1)!.name, parts().at(-1)!.state.input) : undefined} streaming={parts().some((part) => part.state.status === "running" || part.state.status === "streaming")} durationLabel={presentation().grouping === "auto" ? duration(message().time.created, message().time.completed) : undefined} />}</Keyed>
           </>
         }}</Keyed>
+        <Show when={message().time.completed !== undefined ? assistantReplyText(message().content) : undefined}>{(reply) => <div class="transcript-message__meta"><CopyMessageButton text={reply()} /></div>}</Show>
         <Show when={groups().length === 0 && !message().error && message().time.completed !== undefined}><p class="transcript__notice">{message().content.some((part) => part.type === "reasoning") ? "Reasoning is not shown for this response." : "No visible content in this response."}</p></Show>
       </>} error={<Show when={message().error}>{(error) => <p role="alert" class="desktop__error">{error().message}</p>}</Show>} />
     }}</Show>
     <Show when={props.message.type === "shell" ? props.message : undefined}>{(message) => <SharedMessageTurn kind="shell" shellHeader={<><code class="ws-card-title">$ {message().command}</code> · {message().status}{message().exit === undefined ? "" : ` · exit ${message().exit}`}</>} shellOutput={<div class="ws-shell"><pre class="ws-out"><code>{message().output?.output ?? ""}</code></pre><Show when={message().output?.truncated}><p>Shell output is truncated.</p></Show></div>} />}</Show>
     <Show when={props.message.type === "compaction" ? props.message : undefined}>{(message) => <SharedMessageTurn kind="compaction" compaction={<CompactionView message={message()} />} />}</Show>
     <Show when={props.message.type === "system" ? props.message : undefined}>{(message) => <SharedMessageTurn kind="system" content={<><span class="transcript__speaker">System</span><div class="transcript-system-card"><Markdown text={message().text} /></div></>} />}</Show>
-    <Show when={syntheticCard()}>{(card) => card().kind === "member" ? <Show when={card().kind === "member" ? card() as Extract<ReturnType<typeof classifyDesktopSynthetic>, { kind: "member" }> : undefined}>{(entry) => <article class="transcript-notice-card" data-kind="member" data-status={entry().event}><header class="transcript-notice-card__head"><Icon name={entry().event === "failed" ? "alert" : "team"} /><strong>{entry().label}</strong><span class="transcript-notice-card__status">{entry().event}</span><Link to="/sessions/$sessionID" params={{ sessionID: entry().memberSessionID }} class="rl-btn transcript-notice-card__open">Open</Link></header><Show when={entry().escalatedBy}>{(by) => <p class="transcript-notice-card__meta">Escalated by {by()}</p>}</Show><Show when={entry().excerpt}>{(excerpt) => <Markdown text={excerpt()} />}</Show></article>}</Show>
+    <Show when={syntheticCard() && syntheticCard()!.kind !== "dot-steer" ? syntheticCard() : undefined}>{(card) => card().kind === "member" ? <Show when={card().kind === "member" ? card() as Extract<ReturnType<typeof classifyDesktopSynthetic>, { kind: "member" }> : undefined}>{(entry) => <article class="transcript-notice-card" data-kind="member" data-status={entry().event}><header class="transcript-notice-card__head"><Icon name={entry().event === "failed" ? "alert" : "team"} /><strong>{entry().label}</strong><span class="transcript-notice-card__status">{entry().event}</span><Link to="/sessions/$sessionID" params={{ sessionID: entry().memberSessionID }} class="rl-btn transcript-notice-card__open">Open</Link></header><Show when={entry().escalatedBy}>{(by) => <p class="transcript-notice-card__meta">Escalated by {by()}</p>}</Show><Show when={entry().excerpt}>{(excerpt) => <Markdown text={excerpt()} />}</Show></article>}</Show>
       : card().kind === "goal" ? <Show when={card().kind === "goal" ? card() as Extract<ReturnType<typeof classifyDesktopSynthetic>, { kind: "goal" }> : undefined}>{(entry) => <article class="transcript-notice-card" data-kind="goal"><header class="transcript-notice-card__head"><Icon name="target" /><strong>Goal · steer</strong></header><Markdown text={entry().text} /></article>}</Show>
       : card().kind === "parent-answer" ? <Show when={card().kind === "parent-answer" ? card() as Extract<ReturnType<typeof classifyDesktopSynthetic>, { kind: "parent-answer" }> : undefined}>{(entry) => <article class="transcript-notice-card" data-kind="parent-answer"><header class="transcript-notice-card__head"><Icon name="chat" /><strong>Parent answer</strong></header><Markdown text={entry().text} /></article>}</Show>
       : card().kind === "completion" ? <Show when={card().kind === "completion" ? card() as Extract<ReturnType<typeof classifyDesktopSynthetic>, { kind: "completion" }> : undefined}>{(entry) => <div class="transcript-notice-pill" data-status={entry().status}><Icon name={entry().status === "failed" ? "alert" : "check"} /><div class="transcript-notice__body"><strong>{entry().label} · {entry().status}</strong><Markdown text={entry().description} /></div></div>}</Show>
@@ -2471,7 +2611,7 @@ function Context(props: { messages: Messages; model?: ModelId }) {
     let offset = 0
     return breakdownLabels.map(([key]) => { const share = report[key] / total * 100; const segment = { key, share, offset }; offset += share; return segment })
   }
-  return <div class="desktop-context" classList={{ "desktop-context--ring": segments().length > 0 }}><Show when={segments().length > 0}><div class="desktop-context-ring"><svg viewBox="0 0 104 104" role="img" aria-label="Estimated input token categories"><circle cx="52" cy="52" r="40" pathLength="100" fill="none" stroke="var(--yc-border)" stroke-width="8" /><g transform="rotate(-90 52 52)"><For each={segments()}>{segment => <circle cx="52" cy="52" r="40" pathLength="100" fill="none" stroke-width="8" data-category={segment.key} stroke-dasharray={`${segment.share} ${100 - segment.share}`} stroke-dashoffset={-segment.offset} />}</For></g></svg><div class="desktop-context-ring__total"><strong>{formatCompactCount(contextBreakdown(current()?.breakdown).reduce((sum, item) => sum + item.tokens, 0))}</strong><small>estimated</small></div></div></Show><SharedContextBreakdownPanel used={current() ? formatCompactCount(current()!.used) : undefined} capacity={current() ? formatCompactCount(current()!.limit) : undefined} label={current() ? `${percent(current()!.used, current()!.limit)}% used · latest response` : undefined} remaining={current() ? Math.max(0, current()!.limit - current()!.used) : undefined} breakdown={contextBreakdown(current()?.breakdown).length ? current()?.breakdown : undefined} fallbackText={context()?.stale ? `Context unknown: ${context()?.stale} the last report` : "Context unknown"} providerLabel={latestModel()} stepDiagnostics={diagnostics()} onOpenUsage={() => void navigate({ to: "/usage" })} contextMessagesLabel="Retained transcript messages" contextMessages={retainedMessages(props.messages)} staleReason="Context may differ after a model change." /></div>
+  return <div class="desktop-context" classList={{ "desktop-context--ring": segments().length > 0 }}><Show when={segments().length > 0}><div class="desktop-context-ring"><svg viewBox="0 0 104 104" role="img" aria-label="Estimated input token categories"><circle cx="52" cy="52" r="40" pathLength="100" fill="none" stroke="var(--yc-line-subtle)" stroke-width="8" /><g transform="rotate(-90 52 52)"><For each={segments()}>{segment => <circle cx="52" cy="52" r="40" pathLength="100" fill="none" stroke-width="8" data-category={segment.key} stroke-dasharray={`${segment.share} ${100 - segment.share}`} stroke-dashoffset={-segment.offset} />}</For></g></svg><div class="desktop-context-ring__total"><strong>{formatCompactCount(contextBreakdown(current()?.breakdown).reduce((sum, item) => sum + item.tokens, 0))}</strong><small>estimated</small></div></div></Show><SharedContextBreakdownPanel used={current() ? formatCompactCount(current()!.used) : undefined} capacity={current() ? formatCompactCount(current()!.limit) : undefined} label={current() ? `${percent(current()!.used, current()!.limit)}% used · latest response` : undefined} remaining={current() ? Math.max(0, current()!.limit - current()!.used) : undefined} breakdown={contextBreakdown(current()?.breakdown).length ? current()?.breakdown : undefined} fallbackText={context()?.stale ? `Context unknown: ${context()?.stale} the last report` : "Context unknown"} providerLabel={latestModel()} stepDiagnostics={diagnostics()} onOpenUsage={() => void navigate({ to: "/usage" })} contextMessagesLabel="Retained transcript messages" contextMessages={retainedMessages(props.messages)} staleReason="Context may differ after a model change." /></div>
 }
 
 function is<T extends Field["type"]>(item: Field, type: T): item is Extract<Field, { type: T }> {
@@ -2558,6 +2698,7 @@ function PermissionCard(props: { request: PermissionRequest; locked: boolean; no
   return <article class="request rl-decision-card" ref={card} aria-labelledby={`permission-${props.request.id}`}>
     <div class="request__head"><span class="request__head-icon"><Icon name="shield" /></span><h2 id={`permission-${props.request.id}`} tabindex="-1" ref={heading}>Permission requested: {props.request.action}</h2></div>
     <ul class="request__resources"><For each={props.request.resources}>{(resource) => <li class="desktop__metadata">{resource}</li>}</For></ul>
+    <Show when={props.request.action === "browser_script"}><For each={browserScriptPermission(props.request.metadata).lines}>{(line) => <p class="desktop__muted">{line}</p>}</For></Show>
     <Show when={props.request.save?.length} fallback={<p class="desktop__muted">This request has no rule to save, so only Allow once and Reject are offered.</p>}><p class="desktop__muted">Always allow saves a permission rule for: {props.request.save?.join(", ")}.</p></Show>
     <label class="desktop__field">Reason (optional, sent with Reject)<input type="text" maxlength="4096" value={reason()} onInput={(event) => setReason(event.currentTarget.value)} /></label>
     <Show when={props.notice}>{(message) => <p role="alert" class="desktop__error">{message()}</p>}</Show>
@@ -2576,8 +2717,12 @@ export function pendingRequestIDs(data: { readonly permissions: readonly { reado
   return [...data.permissions.map((item) => item.id), ...data.forms.map((item) => item.id), ...(data.questions ?? []).map((item) => item.id), ...(data.guardrails ?? []).map((item) => item.id), ...(data.reviews ?? []).map((item) => item.itemID)]
 }
 
-function GuardrailCard(props: { item: NonNullable<PendingRequests["guardrails"]>[number]; locked: boolean; notice?: string; onReply: (reply: "once" | "reject") => void }) {
-  return <article class="request rl-decision-card"><div class="request__head"><Icon name="shield" /><h2>Guardrail · {props.item.hardReview ? "Hard review" : props.item.standard ? "Standard" : "Custom"}</h2></div><h3>{props.item.action}</h3><p>{props.item.reason}</p><ul class="request__resources"><For each={props.item.resources}>{(pattern) => <li><code>{pattern}</code></li>}</For></ul><p>Rules: {props.item.ruleIDs.join(", ")}</p><Show when={props.notice}><p role="alert">{props.notice}</p></Show><div class="desktop__actions"><button type="button" class="rl-btn" data-tone="go" disabled={props.locked} onClick={() => props.onReply("once")}>Approve</button><button type="button" class="rl-btn" data-tone="danger" disabled={props.locked} onClick={() => props.onReply("reject")}>Deny</button></div></article>
+function GuardrailCard(props: { item: NonNullable<PendingRequests["guardrails"]>[number]; locked: boolean; notice?: string; onReply: (reply: "once" | "reject") => void; onRecover: (action: "cancel" | "retry") => void }) {
+  const [clock, setClock] = createSignal(Date.now())
+  const ticker = setInterval(() => setClock(Date.now()), 15_000)
+  onCleanup(() => clearInterval(ticker))
+  const waiting = () => guardrailWaiting(props.item.created, clock())
+  return <article class="request rl-decision-card" data-guardrail-request={props.item.id}><div class="request__head"><Icon name="shield" /><h2>Guardrail · {props.item.hardReview ? "Hard review" : props.item.standard ? "Standard" : "Custom"}</h2></div><h3>{props.item.action}</h3><Show when={waiting()}>{(age) => <p class="request__waiting"><span data-guardrail-age>{age().label}</span><Show when={age().stale}><span class="request__badge" data-tone="stale" data-guardrail-stale>Stale</span></Show></p>}</Show><p>{props.item.reason}</p><ul class="request__resources"><For each={props.item.resources}>{(pattern) => <li><code>{pattern}</code></li>}</For></ul><p>Rules: {props.item.ruleIDs.join(", ")}</p><dl class="request__ids"><dt>Owning Session</dt><dd><code>{props.item.sessionID}</code></dd><dt>Request</dt><dd><code>{props.item.id}</code></dd></dl><Show when={props.notice}><p role="alert">{props.notice}</p></Show><div class="request__footer"><div class="request__recovery" role="group" aria-label="Review recovery"><button type="button" class="rl-btn" disabled={props.locked} onClick={() => props.onRecover("cancel")}>Cancel</button><button type="button" class="rl-btn" disabled={props.locked} onClick={() => props.onRecover("retry")}>Retry</button></div><div class="desktop__actions"><button type="button" class="rl-btn" data-tone="go" disabled={props.locked} onClick={() => props.onReply("once")}>Approve</button><button type="button" class="rl-btn" data-tone="danger" disabled={props.locked} onClick={() => props.onReply("reject")}>Deny</button></div></div></article>
 }
 
 function ReviewCard(props: { item: ReviewItem; locked: boolean; notice?: string; onDecision: (decision: ReviewDecision) => void }) {
@@ -2615,7 +2760,17 @@ function Requests(props: { data: PendingRequests; updatedAt: number; refetch: ()
   const [working, setWorking] = createSignal(false)
   const [held, setHeld] = createSignal<ReadonlyMap<string, { readonly message?: string; readonly at: number }>>(new Map())
   const [lost, setLost] = createSignal<string>()
+  const [closed, setClosed] = createSignal<string>()
   let answered: string | undefined
+  let shownGuardrails = new Set<string>()
+  createEffect(() => {
+    const current = new Set((props.data.guardrails ?? []).map((item) => item.id))
+    const gone = new Set([...shownGuardrails].filter((id) => !current.has(id)))
+    shownGuardrails = current
+    const decisions = Array.isArray(props.data.guardrailDecisions) ? props.data.guardrailDecisions : []
+    const ended = decisions.filter((row) => gone.has(word(field(row, "requestID")) ?? "") && field(row, "reason") !== undefined).at(-1)
+    if (ended !== undefined) setClosed(guardrailClosedNotice(field(ended, "reason")))
+  })
   const waiting = (id: string) => props.updatedAt <= (held().get(id)?.at ?? -1)
   const locked = (id: string) => working() || waiting(id)
   const notice = (id: string) => {
@@ -2659,7 +2814,9 @@ function Requests(props: { data: PendingRequests; updatedAt: number; refetch: ()
     <For each={props.data.questions}>{(request) => <ActiveQuestionCard request={request} locked={locked(request.id)} notice={notice(request.id)}
       onAnswer={(answers) => void answer(request.id, { kind: "question", sessionID: props.data.sessionID, revision: props.data.revision, requestID: request.id, answers })}
       onReject={() => void answer(request.id, { kind: "question-reject", sessionID: props.data.sessionID, revision: props.data.revision, requestID: request.id })} />}</For>
-    <For each={props.data.guardrails}>{(item) => <GuardrailCard item={item} locked={locked(item.id)} notice={notice(item.id)} onReply={(reply) => void answer(item.id, { kind: "guardrail", sessionID: props.data.sessionID, revision: props.data.revision, requestID: item.id, reply })} />}</For>
+    <Show when={closed()}>{(message) => <p role="status" class="request__closed" data-guardrail-closed>{message()}</p>}</Show>
+    <For each={props.data.guardrails}>{(item) => <GuardrailCard item={item} locked={locked(item.id)} notice={notice(item.id)} onReply={(reply) => void answer(item.id, { kind: "guardrail", sessionID: props.data.sessionID, revision: props.data.revision, requestID: item.id, reply })}
+      onRecover={(action) => void answer(item.id, { kind: "guardrail-recovery", sessionID: props.data.sessionID, revision: props.data.revision, requestID: item.id, action })} />}</For>
     <For each={props.data.reviews}>{(item) => <ReviewCard item={item} locked={locked(item.itemID)} notice={notice(item.itemID)} onDecision={(decision) => void answer(item.itemID, { kind: "review", sessionID: props.data.sessionID, revision: props.data.revision, itemID: item.itemID, decision })} />}</For>
   </section>
 }
@@ -2731,7 +2888,7 @@ function ModelPicker(props: { sessionID: string; model?: ModelId; running: boole
         <Show when={outcome()?.failed ? outcome() : undefined}>{(result) => <p role="alert" class="desktop__error model-popover__status">{result().text}</p>}</Show>
       </ModelPopover>
     </Show>
-    <button type="button" class="composer-chip composer-policy-chip" aria-label={props.autonomyLabel.replace("Autonomy · ", "Autonomous ")} data-tooltip={props.autonomyLabel} aria-haspopup="dialog" onClick={props.onAutonomy}><Icon name="shield" /><span>{props.autonomyLabel.replace("Autonomy · ", "")}</span></button>
+    <button type="button" class="composer-chip composer-policy-chip" aria-label={props.autonomyLabel.replace("Autonomy · ", "Autonomous ")} data-tooltip={props.autonomyLabel} aria-haspopup="dialog" onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); props.onAutonomy() }}><Icon name="shield" /><span>{props.autonomyLabel.replace("Autonomy · ", "")}</span></button>
     <Show when={catalog.result().isPending && reading()}><span role="status" class="desktop__sr">Loading models…</span></Show>
     <Show when={catalog.result().isError}><span role="alert" class="desktop__error composer-bar__note">{failure(catalog.result().error, "Models could not be read. Refresh to retry.")}<button type="button" class="rl-btn" onClick={catalog.refetch} disabled={!reading()}>Refresh models</button></span></Show>
     <Show when={outcome()}>{(result) => <span role={result().failed ? "alert" : "status"} class={result().failed ? "desktop__error composer-bar__note" : "desktop__muted composer-bar__note"}>{result().text}</span>}</Show>
@@ -2759,8 +2916,45 @@ function RunningActivity(props: { sessionID: string; data?: import("./contract")
 
 function Conversation(props: { sessionID: string }) {
   const telemetry = useDesktopTelemetry()
-  const [teamOpen, setTeamOpen] = createSignal(false)
-  createEffect(on(() => [props.sessionID, ...scope()], () => setTeamOpen(false), { defer: true }))
+  const [interactionView, setInteractionView] = createSignal<InteractionView>()
+  const [chromeProposalOpen, setChromeProposalOpen] = createSignal(false)
+  const interaction = createInteractionControl(setInteractionView)
+  const interactionMedia = window.matchMedia(COMPANION_DOCKED_QUERY)
+  const [interactionDocked, setInteractionDocked] = createSignal(interactionMedia.matches)
+  const moveInteractionPreview = () => { interaction.reveal(false); setInteractionDocked(interactionMedia.matches) }
+  interactionMedia.addEventListener("change", moveInteractionPreview)
+  onCleanup(() => { interactionMedia.removeEventListener("change", moveInteractionPreview); interaction.setSource() })
+  const localInteraction = () => {
+    const selection = savedSelection()
+    return selection.mode === "own" || selection.server === undefined ||
+      URL.canParse(selection.server) && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(selection.server).hostname)
+  }
+  createEffect(on([() => props.sessionID, () => connection().revision, reading, teamOpen], ([sessionID, revision, connected, team]) => {
+    setChromeProposalOpen(false)
+    if (!connected || revision === undefined || team) { interaction.setSource(); return }
+    const owner = { sessionID, revision }
+    interaction.setSource({
+      status: async () => readInteractionStatus(await api.interactionStatus(owner)) ?? "error",
+      preview: (generation) => api.interactionPreview({ ...owner, generation }),
+      stop: (generation) => api.interactionStop({ ...owner, generation }),
+      resume: (generation) => api.interactionResume({ ...owner, generation }),
+      request: (payload) => api.interactionRequest({ ...owner, payload }),
+    })
+  }))
+  onCleanup(api.onEvent((event) => {
+    const generation = interactionEventGeneration(event, props.sessionID)
+    if (generation !== undefined) interaction.change(generation)
+  }))
+  createEffect(() => {
+    if (interactionDocked() && (!companionOpen() || companionTab() !== "Activity")) interaction.reveal(false)
+  })
+  const revealInteraction = (revealed: boolean) => {
+    if (revealed && interactionDocked()) { setCompanionTab("Activity"); showCompanion(true) }
+    interaction.reveal(revealed)
+  }
+  createEffect(on(() => [props.sessionID, ...scope()], () => { setTeamOpen(teamRequested); teamRequested = false }))
+  createEffect(() => setLastSession(props.sessionID))
+  onCleanup(() => setSessionGauge(undefined))
   const [sessionDialog, setSessionDialog] = createSignal<"rename" | "daybreak" | "timeline" | "activity">()
   const [subagentAnswers, setSubagentAnswers] = createSignal<Readonly<Record<string, string>>>({})
   let ownsConversation = true
@@ -2771,6 +2965,18 @@ function Conversation(props: { sessionID: string }) {
   const historyKey = () => ["messages", ...scope(), props.sessionID] as const
   const messages = observe(() => ({ queryKey: historyKey(), queryFn: async () => { const key = historyKey(), started = performance.now(), owner = scope().join(":"); const next = await api.sessionSnapshot({ sessionID: props.sessionID }); if (owner === scope().join(":")) telemetry.record("transcript.load", performance.now() - started); return reconcileSessionHistory(queries.getQueryData<SessionSnapshot>(key), next, "refresh") }, enabled: reading(), refetchOnMount: "always" as const }))
   const history = () => messages.result().isError ? undefined : currentSnapshot(messages.result().data, connection().revision, props.sessionID)
+  const deleteMessage = async (messageID: string) => {
+    const current = history()
+    if (!current) return "Refresh the Session before deleting a message."
+    const key = historyKey()
+    try {
+      await api.deleteMessage({ sessionID: props.sessionID, messageID, revision: current.revision })
+      queries.setQueryData<SessionSnapshot>(key, (snapshot) => snapshot && { ...snapshot, messages: snapshot.messages.filter((message) => message.id !== messageID) })
+      return undefined
+    } catch (cause) {
+      return failure(cause, "The backend did not confirm deletion. Refresh before trying again.")
+    }
+  }
   const pendingRead = observe(() => ({ queryKey: ["pendingInputs", ...scope(), props.sessionID] as const, queryFn: () => api.pendingInputs(props.sessionID), enabled: reading() }))
   const pendingInputs = () => pendingRead.result().isError ? undefined : currentSnapshot(pendingRead.result().data, connection().revision, props.sessionID)
   const [historyBusy, setHistoryBusy] = createSignal(false)
@@ -2788,11 +2994,13 @@ function Conversation(props: { sessionID: string }) {
   const [policyUncertain, setPolicyUncertain] = createSignal(false)
   const [policyError, setPolicyError] = createSignal<string>()
   const [policyGoal, setPolicyGoal] = createSignal("")
+  let policyOpener: HTMLElement | undefined
   createEffect(() => { void scope(); setPolicyOpen(false) })
   const [permissions, setPermissions] = createSignal<"manual" | "auto" | "yolo">("manual")
   const [guardrails, setGuardrails] = createSignal<"manual" | "auto" | "yolo">("manual")
   const [answers, setAnswers] = createSignal<"manual" | "auto" | "yolo">("manual")
-  const openPolicy = () => { const value = autonomy(); setPolicyGoal(value?.goal?.text ?? ""); if (value) { setPermissions(value.effective.permissions); setGuardrails(value.effective.guardrails); setAnswers(value.effective.answers) } setPolicyOpen(true) }
+  const openPolicy = () => { policyOpener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined; const value = autonomy(); setPolicyGoal(value?.goal?.text ?? ""); if (value) { setPermissions(value.effective.permissions); setGuardrails(value.effective.guardrails); setAnswers(value.effective.answers) } setPolicyOpen(true); queueMicrotask(() => document.querySelector<HTMLElement>('.rl-policy-panel button, .rl-policy-panel input, .rl-policy-panel textarea')?.focus({ preventScroll: true })) }
+  const closePolicy = (restoreFocus = false) => { setPolicyOpen(false); if (restoreFocus) queueMicrotask(() => { const target = policyOpener?.isConnected ? policyOpener : document.querySelector<HTMLElement>('.composer-policy-chip'); target?.focus({ preventScroll: true }) }) }
   const policyGuard = createActionGuard<SetAutonomyInput, Awaited<ReturnType<typeof api.setAutonomy>>>((prompt) => confirmInPage(prompt), () => scope().join(":"), (input) => api.setAutonomy(input))
   const setPolicy = async (payload: SetAutonomyInput["payload"], prompt: string) => {
     const revision = connection().revision
@@ -2928,6 +3136,8 @@ function Conversation(props: { sessionID: string }) {
     if (finished?.type === "assistant" && finished.id !== announced) { announced = finished.id; setAnnouncement({ id: finished.id, text: `${finished.agent} finished a response.` }) }
   })
   const running = () => activity().busy.has(props.sessionID) || responding(history()?.messages ?? [])
+  const runningChildren = () => children().filter((entry) => entry.status === "Running").length
+  createEffect(() => setSessionGauge({ sessionID: props.sessionID, children: runningChildren() }))
   const stop = async () => {
     if (stopping() || !reading()) return
     const generation = connection().generation
@@ -2952,13 +3162,14 @@ function Conversation(props: { sessionID: string }) {
   const [inView, setInView] = createSignal<ReadonlySet<string>>(new Set())
   const [clearance, setClearance] = createSignal(0)
   let scroller: HTMLDivElement | undefined
+  let teamView: HTMLDivElement | undefined
   let jumpSlot: HTMLDivElement | undefined
   let dock: HTMLDivElement | undefined
   let jumping = false
   let measureFrame: number | undefined
   let visibility: ReturnType<typeof createPromptVisibility> | undefined
   const ticks = createMemo(() => desktopPromptTicks(turns()))
-  const syncVisibility = () => { if (scroller) visibility?.sync([...scroller.querySelectorAll<HTMLElement>('.transcript__turn[data-speaker="user"][id]')].map((node) => ({ id: node.id.slice(5), node }))) }
+  const syncVisibility = () => { if (scroller) visibility?.sync([...scroller.querySelectorAll<HTMLElement>('.transcript__turn.rl-me[id]')].map((node) => ({ id: node.id.slice(5), node }))) }
   createEffect(on(() => ticks().map((tick) => tick.id).join("\0"), () => queueMicrotask(syncVisibility)))
   const targets = () => navigationTargets(scrollTop(), following())
   const toEnd = () => { if (scroller) scroller.scrollTop = scroller.scrollHeight }
@@ -3216,7 +3427,23 @@ function Conversation(props: { sessionID: string }) {
     return false
   }
   onMount(() => {
-    const owner = { sessionID: props.sessionID, canSendToParent: () => session()?.agent === "btw" && !!session()?.parentID, run: (name: string, args: string) => executeSlash({ kind: "local", name, args }) }
+    const owner = {
+      sessionID: props.sessionID,
+      canSendToParent: () => session()?.agent === "btw" && !!session()?.parentID,
+      interactionActions: () => {
+        const view = interactionView()
+        if (!view) return []
+        const state = typeof view.status === "string" ? view.status : view.status.state
+        const actions: PaletteAction[] = []
+        if (state === "error") actions.push({ id: "interaction-refresh", group: "Session", label: "Refresh interaction status", icon: "refresh", keywords: "interaction browser macos chrome refresh status", run: () => interaction.refresh() })
+        if (localInteraction() && (state === "unavailable" || state === "stopped") && view.busy === undefined) {
+          actions.push({ id: "interaction-chrome", group: "Session", label: "Request Chrome control", icon: "globe", keywords: "interaction browser chrome control request", run: () => setChromeProposalOpen(true) })
+          actions.push({ id: "interaction-macos", group: "Session", label: "Request macOS control", icon: "monitor", keywords: "interaction desktop macos control request", run: () => interaction.request({ platform: "macos" }) })
+        }
+        return actions
+      },
+      run: (name: string, args: string) => executeSlash({ kind: "local", name, args }),
+    }
     setCommandOwner(owner)
     onCleanup(() => { if (commandOwner() === owner) setCommandOwner(undefined) })
   })
@@ -3285,15 +3512,18 @@ function Conversation(props: { sessionID: string }) {
     setRevertNotice(undefined)
     const result = await promptGuard.run(props.sessionID, revision, activeRevert(), captured)
     if (result.status === "completed") {
-      hold(undefined)
-      setPicks([])
-      setFiles([])
-      setRestoredAgents([])
-      update("")
-      setStagedRevert(undefined)
+      batch(() => {
+        hold(undefined)
+        setPicks([])
+        setFiles([])
+        setRestoredAgents([])
+        update("")
+        setStagedRevert(undefined)
+        setFollowing(true)
+      })
       sessionRead.refetch()
-      setFollowing(true)
       refresh(["messages", ...scope(), props.sessionID])
+      queueMicrotask(() => { if (!document.activeElement || document.activeElement === document.body || document.activeElement.closest(".rl-send")) document.querySelector<HTMLTextAreaElement>(".rl-capsule textarea")?.focus() })
     } else if (result.status === "declined") {
       hold(undefined)
       setRevertNotice("Message not sent. Review or restore the staged revert in Changes.")
@@ -3306,6 +3536,18 @@ function Conversation(props: { sessionID: string }) {
     }
     setSending(false)
   }
+  const deliveries = createMemo(() => userDeliveryStates(history()?.messages ?? [], sending() ? pending()?.promptID : undefined))
+  const [pendingBusy, setPendingBusy] = createSignal<string>()
+  const [pendingNote, setPendingNote] = createSignal<string>()
+  const actOnPending = async (kind: "remove" | "steer", messageID: string) => {
+    if (pendingBusy() || !reading()) return
+    setPendingBusy(messageID)
+    setPendingNote(undefined)
+    try { await (kind === "remove" ? api.removePending({ sessionID: props.sessionID, messageID }) : api.steerPending({ sessionID: props.sessionID, messageID })) }
+    catch (cause) { setPendingNote(failure(cause, "The pending message could not be changed. The list was refreshed.")) }
+    finally { setPendingBusy(undefined); pendingRead.refetch() }
+  }
+  const feedbackVisible = () => !!(error() || slashNote() || revertUncertain() || !reading() || (stagedModel() && running()) || (unsure() && !sending()) || (pending() && !sending() && !unsure()) || stopNote())
   const transientActivity = () => desktopTransientActivity({ active: reading() && !executionStates().has(props.sessionID) && running(), sending: sending(), messages: history()?.messages ?? [], shells: activityView()?.shells.filter(shell => shell.ownerSessionID === props.sessionID) ?? [] })
   return <section class="conversation" aria-labelledby="conversation-title" data-team-open={teamOpen()}>
     <Show when={exportOpen()}><SessionExportDialog sessionID={props.sessionID} onClose={() => setExportOpen(false)} /></Show>
@@ -3331,13 +3573,20 @@ function Conversation(props: { sessionID: string }) {
         <Show when={activityMoreError()}><p role="alert">{activityMoreError()}</p></Show>
       </Show><Show when={slashNote()}><p role="status">{slashNote()}</p></Show>
     </DesktopDialog>}</Show>
-    <SharedConversationHeader class="conversation__head rl-top" actions={<div class="rl-top-actions"><button type="button" class="rl-icon-button" aria-label={teamOpen() ? "Show conversation" : "Show Team"} data-tooltip={teamOpen() ? "Show conversation" : "Show Team"} aria-pressed={teamOpen()} onClick={() => { setTeamOpen(!teamOpen()); setCompanionOpen(false) }}><Icon name="team" /><span class="desktop__sr">{teamOpen() ? "Conversation" : "Team"}</span></button><SharedContextRingButton class="rl-context-ring" ariaLabel="Toggle session context" expanded={companionOpen() && companionTab() === "Context"} fraction={!context() || context()?.stale ? 0 : context()!.used / context()!.limit} label={<Show when={context()?.stale ? undefined : context()} fallback="Unknown">{(value) => <><strong>{formatCompactCount(value().used)}</strong><small>{percent(value().used, value().limit)}%</small></>}</Show>} onClick={() => { const closing = companionOpen() && companionTab() === "Context"; setTeamOpen(false); setCompanionTab("Context"); setCompanionOpen(!closing) }} /><button type="button" class="rl-icon rl-companion-toggle" aria-label={companionOpen() ? "Close Session companion" : "Open Session companion"} aria-expanded={companionOpen()} onClick={() => { setTeamOpen(false); setCompanionOpen(!companionOpen()) }}><Icon name="panel-left" /></button><CommandMenuButton /></div>}><button type="button" class="desktop__rail-toggle rl-mobile-menu" aria-label="Open navigation" aria-expanded={railOpen()} aria-controls="session-rail" onClick={() => setRailOpen(true)}><Icon name="menu" /></button><span class="rl-mobile-brand"><Brand /></span><div class="rl-ident">
+    <SharedConversationHeader class="conversation__head rl-top" menu={<ListToggle />} actions={<div class="rl-top-actions"><button type="button" class="rl-icon-button" aria-label={teamOpen() ? "Show conversation" : "Show Team"} data-tooltip={teamOpen() ? "Show conversation" : "Show Team"} aria-pressed={teamOpen()} onClick={() => { setTeamOpen(!teamOpen()); setCompanionOpen(false) }}><Icon name="team" /><span class="desktop__sr">{teamOpen() ? "Conversation" : "Team"}</span></button><SharedContextRingButton class="rl-context-ring" ariaLabel="Toggle session context" expanded={companionOpen() && companionTab() === "Context"} fraction={!context() || context()?.stale ? 0 : context()!.used / context()!.limit} label={<Show when={context()?.stale ? undefined : context()} fallback="Unknown">{(value) => <><strong>{formatCompactCount(value().used)}</strong><small>{percent(value().used, value().limit)}%</small></>}</Show>} onClick={() => { const closing = companionOpen() && companionTab() === "Context"; setTeamOpen(false); setCompanionTab("Context"); setCompanionOpen(!closing) }} /><button type="button" class="rl-icon rl-companion-toggle" aria-label={companionOpen() ? "Close Session companion" : "Open Session companion"} aria-expanded={companionOpen()} onClick={() => { setTeamOpen(false); setCompanionOpen(!companionOpen()) }}><Icon name="panel-left" /></button><CommandMenuButton /></div>}><SharedTrace running={running()} branch={runningChildren() > 0} /><div class="rl-ident">
       <h1 id="conversation-title" class="rl-title" tabindex="-1" ref={focusHeading}>{session()?.title ?? "Session"}</h1>
       <Show when={sessionRead.result().isError}><div role="alert" class="desktop__error"><p>{failure(sessionRead.result().error, "The Session could not be read. Refresh to retry.")}</p><button type="button" onClick={sessionRead.refetch} disabled={!reading()}>Refresh Session</button></div></Show>
       <Show when={session()}>{(item) => <>
         <p class="rl-presence" data-tone={running() ? "busy" : "idle"}><span>{workspaceBase(item().location.directory)} · {connectionOwnership()}</span></p>
       </>}</Show>
       </div></SharedConversationHeader><div class="rl-notices">
+      <Show when={interactionControlVisible(interactionView()) ? interactionView() : undefined}>{(view) => <InteractionControl view={view()} inlinePreview={!interactionDocked()} onReveal={revealInteraction} onStop={interaction.stop} onResume={interaction.resume} onRefresh={interaction.refresh} onRequest={localInteraction() ? (platform) => {
+        if (platform === "chrome") setChromeProposalOpen(true)
+        if (platform === "macos") interaction.request({ platform })
+      } : undefined} />}</Show>
+      <Show when={chromeProposalOpen() && localInteraction()}>
+        <ChromeInteractionProposal onClose={() => setChromeProposalOpen(false)} onRequest={(payload) => { setChromeProposalOpen(false); interaction.request(payload) }} />
+      </Show>
       <Show when={findOpen()}><div class="conversation__find"><label class="rl-field"><span class="desktop__sr">Find in transcript</span><span class="rl-input-icon"><Icon name="search" /><input type="search" placeholder="Find in transcript…" value={findQuery()} onInput={(event) => setFindQuery(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Escape") { setFindQuery(""); setFindOpen(false) } }} /></span></label><small role="status">{turns().length} matching turns</small><button type="button" class="rl-btn" onClick={() => setFindQuery("")}>Clear</button><button type="button" class="rl-icon-button" aria-label="Close find" onClick={() => { setFindQuery(""); setFindOpen(false) }}><Icon name="close" /></button></div></Show>
       <Show when={unsure()}><p role="status" class="conversation__notice">The pre-send check or message was not confirmed. Review the transcript and staged revert before continuing.</p></Show><Show when={activeRevert()}>{(value) => <p role="status" class="conversation__notice">A revert to message {value().messageID} is staged. Sending a message will commit the revert and remove later turns.</p>}</Show><Show when={revertNotice()}>{(notice) => <p role="status" class="conversation__notice">{notice()}</p>}</Show>
       <Show when={requestCount() > 0}><p role="status" class="conversation__notice" data-state="needs">This Session is waiting for you: {requestCount()} {requestCount() === 1 ? "request is" : "requests are"} below the transcript.</p></Show>
@@ -3347,44 +3596,45 @@ function Conversation(props: { sessionID: string }) {
     </div>
 
     <p class="desktop__sr" role="status"><Show when={announcement()} keyed>{(entry) => <span>{entry.text}</span>}</Show></p>
-    <Show when={teamOpen()}><TeamView sessionID={props.sessionID} data={activityView()} loading={activityRead.result().isPending} error={activityRead.result().isError ? failure(activityRead.result().error, "Team activity could not be read.") : undefined} busy={manageBusy() || manageUncertain()} onAnswer={(task, text) => task.question ? manage({ kind: "answer-subagent", childSessionID: task.sessionID, questionID: task.question.id, text }) : Promise.resolve(false)} onOpen={id => void navigate({ to: "/sessions/$sessionID", params: { sessionID: id } })} onRefresh={activityRead.refetch} onMore={() => void loadMoreSubagents()} moreBusy={activityMoreBusy()} moreError={activityMoreError()} /></Show>
+    <Show when={teamOpen()}><TeamView viewRef={view => { teamView = view }} sessionID={props.sessionID} data={activityView()} loading={activityRead.result().isPending} error={activityRead.result().isError ? failure(activityRead.result().error, "Team activity could not be read.") : undefined} busy={manageBusy() || manageUncertain()} onAnswer={(task, text) => task.question ? manage({ kind: "answer-subagent", childSessionID: task.sessionID, questionID: task.question.id, text }) : Promise.resolve(false)} onOpen={id => void navigate({ to: "/sessions/$sessionID", params: { sessionID: id } })} onRefresh={activityRead.refetch} onMore={() => void loadMoreSubagents()} moreBusy={activityMoreBusy()} moreError={activityMoreError()} /></Show>
     <div class="conversation__scroll rl-scroll" ref={scroller} onClick={copyTranscriptLink} onScroll={onScroll} onWheel={() => { jumping = false }} onTouchStart={() => { jumping = false }} onPointerDown={() => { jumping = false }}><PromptRail prompts={ticks()} visible={inView()} onSelect={selectPrompt} /><div class="rl-col conversation__column"><div class="rl-thread">
       <Show when={history()?.before}><button type="button" class="rl-btn" disabled={historyBusy() || !reading()} onClick={() => void loadOlder()}>{historyBusy() ? "Reading older history…" : "Load older messages"}</button></Show>
       <Show when={historyError()}><p role="alert">{historyError()}</p></Show>
       <Show when={!messages.result().isPending} fallback={<SharedLoadingSkeleton kind="conversation" label="Loading the transcript…" />}><Show when={!messages.result().isError} fallback={<div role="alert" class="desktop__error"><p>{failure(messages.result().error, "The transcript could not be read. Check the connection and refresh.")}</p><button type="button" onClick={messages.refetch} disabled={!reading()}>Refresh transcript</button></div>}>
         <Show when={turns().length} fallback={<div class="desktop-empty-transcript" role="status" aria-label="Empty transcript"><Icon name="chat" /><p>No messages in this Session yet.</p></div>}><ol class="transcript rl-thread" aria-label="Transcript"><Keyed each={turns()} by={(item) => item.id}>{(item) => <>
-          <TurnView message={item()} continuation={!findQuery().trim() && continuations().has(item().id)} />
+          <TurnView sessionID={props.sessionID} message={item()} continuation={!findQuery().trim() && continuations().has(item().id)} delivery={deliveries().get(item().id)} onDelete={deleteMessage} />
           <Show when={editPlacements().get(item().id)}>{(edit) => <li class="transcript__turn transcript__edits"><SharedEditedFilesCard files={edit().files} onViewChanges={(path) => { setSelectedTurn(edit().turnID); openChanges(path) }} onUndo={() => { setSelectedTurn(edit().turnID); openChanges(); void doRevert("stage") }} undoDisabled={revertBusy() || revertUncertain() || running()} footerNote={activeRevert() ? "Staged revert · preview and confirmation required" : undefined} /></li>}</Show></>}</Keyed></ol></Show>
       </Show></Show>
       <Show when={requests.result().isError}><div role="alert" class="desktop__error"><p>Pending requests could not be read. Refresh to retry.</p><button type="button" onClick={requests.refetch} disabled={!reading()}>Refresh requests</button></div></Show>
       <Show when={requests.result().data && !pendingRequests()}><p role="status">Refreshing requests after a connection change…</p></Show>
       <Show when={pendingRead.result().isPending && reading()}><SharedLoadingSkeleton kind="list" label="Reading pending inputs…" /></Show>
       <Show when={pendingRead.result().isError}><p role="alert">{failure(pendingRead.result().error, "Pending inputs could not be read.")}<button type="button" class="rl-btn" disabled={!reading()} onClick={pendingRead.refetch}>Refresh pending inputs</button></p></Show>
-      <Show when={pendingInputs()?.items.length}><section class="request" aria-label="Pending Session inputs"><h2>Pending inputs</h2><ol class="desktop-dialog__entries"><For each={pendingInputs()?.items}>{(item) => <li><strong>{item.type === "compaction" ? "Compaction" : item.delivery === "steer" ? "Steer" : "Queued input"}</strong><Show when={item.type !== "compaction" ? item : undefined}>{(input) => <><p>{input().text}</p><Show when={input().description}><small>{input().description}</small></Show></>}</Show><small>Admitted {new Date(item.timeCreated).toLocaleString()} · sequence {formatCount(item.admittedSeq)}</small></li>}</For></ol></section></Show>
       <Show when={pendingRequests()}>{(data) => <Requests data={data()} updatedAt={requests.result().dataUpdatedAt} refetch={requests.refetch} />}</Show>
       <GlobalRequests directory={session()?.location.directory} workspace={session()?.location.workspaceID} />
       <Show when={transientActivity()}>{label => <div class="desktop-transient-activity" role="status" aria-label="Current activity"><NativeActivityRow label="YCoding" active>{label()}</NativeActivityRow></div>}</Show>
     </div></div></div>
-    <div class="rl-dock"><div class="conversation__jump-slot" ref={jumpSlot}><JumpControls clearance={clearance()} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToLatest : undefined} /></div><div class="rl-col"><Show when={teamOpen()}><p class="desktop-master-composer">Master Session Direct Prompting · Target: {props.sessionID}</p></Show>
-    <DesktopComposerSurface formClass="composer" busy={sending()} onSubmit={(event) => { event.preventDefault(); void send() }} field={<div class="rl-capsule">
+    <div class="rl-dock"><div class="conversation__jump-slot" ref={jumpSlot}><JumpControls clearance={clearance()} onTop={!teamOpen() && targets().top ? jumpToTop : undefined} onBottom={!teamOpen() && targets().bottom ? jumpToLatest : undefined} /></div><div class="rl-col"><Show when={teamOpen()}><div class="desktop-master-composer"><span>Master Session Direct Prompting · Target: {props.sessionID}</span><button type="button" class="rl-icon-button" aria-label="Scroll Team to top" data-tooltip="Scroll Team to top" onClick={() => { const position = { top: 0, behavior: jumpBehavior() }; teamView?.scrollTo(position); teamView?.querySelector(".desktop-team-main")?.scrollTo(position) }}><Icon name="arrow-up" /></button></div></Show>
+    <PendingTray items={userPendingInputs(pendingInputs()?.items ?? [])} busy={pendingBusy()} note={pendingNote()} onRemove={(id) => void actOnPending("remove", id)} onSteer={(id) => void actOnPending("steer", id)} />
+    <DesktopComposerSurface formClass="composer" busy={sending()} hasFeedback={feedbackVisible()} onSubmit={(event) => { event.preventDefault(); void send() }} field={<div class="rl-capsule" data-composer-frame>
       <ComposerField label="Message" value={pending()?.text ?? text()} locked={!!pending() || sending()} source={props.sessionID} directory={session()?.location.directory ?? ""} localCommands={localSlash} picks={picks()} onPicks={setPicks} pasted={pasted()} onPasted={setPasted} onInput={update} onSubmit={() => void send()} onAttachFiles={(added) => setFiles((current) => mergeTransferredFiles(current, added))} />
       <EditorContextControl context={editorContext} disabled={!!pending() || sending()} />
       <Show when={restoredAgents().length}><div class="composer-attachments" aria-label="Restored agent attachments"><For each={restoredAgents()}>{(agent) => <span class="composer-attachments__chip"><Icon name="user" /><span>{agent.name}</span><button type="button" class="rl-icon" aria-label={`Remove agent ${agent.name}`} disabled={!!pending() || sending()} onClick={() => setRestoredAgents((agents) => agents.filter((item) => item !== agent))}><Icon name="close" /></button></span>}</For></div></Show>
-      <div class="composer-bar"><AttachButton directory={session()?.location.directory} files={files()} onChange={setFiles} locked={!!pending() || sending()} />
-        <Show when={session()}>{(item) => <ModelPicker sessionID={props.sessionID} model={item().model} running={running()} agent={item().agent} autonomyLabel={policyLabels().autonomy} onAutonomy={() => policyOpen() ? setPolicyOpen(false) : openPolicy()} onStageModel={setStagedModel} openTick={modelTick()} cycleTick={variantTick()} />}</Show>
-        <span class="composer-live-action" data-visible={running() ? "true" : undefined}><Show when={running()}><button type="button" class="rl-btn" aria-label="Send and steer now" disabled={sending() || !!pending() || !reading() || unsure() || revertBusy() || revertUncertain() || !!stagedModel() || !text().trim()} onClick={() => void send(true)}>Steer now</button></Show></span>
-        <div class="composer-send-controls"><Show when={session()}>{item => <span class="composer-metrics"><span class="desktop__sr">Session tokens, cumulative across the whole Session and not the context window: </span>{usage(item())}</span>}</Show>
+      <ComposerAttachments files={files()} onChange={setFiles} locked={!!pending() || sending()} />
+      <ComposerToolbar class="composer-bar" leading={<AttachButton directory={session()?.location.directory} files={files()} onChange={setFiles} locked={!!pending() || sending()} />} trailing={<>
           <DesktopSelect label="Send mode" value={pending() ? pending()!.delivery ?? "auto" : sendMode()} disabled={sending() || !!pending() || !reading()} options={[{ value: "auto", label: "Auto", description: "Use the backend delivery policy" }, { value: "queue", label: "Queue", description: "Wait behind pending messages" }, { value: "steer", label: "Steer", description: "Continue at the next step boundary" }]} onChange={(value) => { if (value === "auto" || value === "queue" || value === "steer") setSendMode(value) }} />
           <button type={running() ? "button" : "submit"} class="rl-send desktop__primary" data-stopping={running() ? "true" : undefined} aria-label={running() ? stopping() ? "Stopping generation" : "Stop generation" : sending() ? "Sending" : pending() ? "Retry sending" : "Send prompt"} disabled={running() ? stopping() || !reading() : sending() || !reading() || unsure() || revertBusy() || revertUncertain() || (!pending() && !text().trim())} onClick={(event) => { if (running()) { event.preventDefault(); void stop() } }}><Icon name={running() ? "stop" : "arrow-up"} /></button>
-        </div>
-      </div></div>} feedback={<>
+        </>}>
+        <Show when={session()}>{(item) => <ModelPicker sessionID={props.sessionID} model={item().model} running={running()} agent={item().agent} autonomyLabel={policyLabels().autonomy} onAutonomy={() => policyOpen() ? closePolicy(true) : openPolicy()} onStageModel={setStagedModel} openTick={modelTick()} cycleTick={variantTick()} />}</Show>
+        <span class="composer-live-action" data-visible={running() ? "true" : undefined}><Show when={running()}><button type="button" class="rl-btn" aria-label="Send and steer now" disabled={sending() || !!pending() || !reading() || unsure() || revertBusy() || revertUncertain() || !!stagedModel() || !text().trim()} onClick={() => void send(true)}>Steer now</button></Show></span>
+        <Show when={session()}>{item => <span class="composer-metrics"><span class="desktop__sr">Session tokens, cumulative across the whole Session and not the context window: </span>{usage(item())}</span>}</Show>
+      </ComposerToolbar></div>} feedback={<>
       <Show when={stagedModel() && running()}><p role="status">Stop the running turn before applying the staged reasoning effort to the next message.</p></Show>
-      <div class="desktop__feedback"><Show when={error()}>{(message) => <p role="alert" class="desktop__error">{message()}</p>}</Show><Show when={sending()}><p role="status">Sending…</p></Show><Show when={slashNote()}>{(note) => <p role="status">{note()}</p>}</Show><Show when={revertUncertain()}><p role="status">Review the Session and staged revert before continuing.</p></Show><Show when={!reading()}><p role="status">Reconnecting. Sending resumes when the backend is connected.</p></Show></div>
-      <div class="desktop__actions">
+      <Show when={error()}>{(message) => <p role="alert" class="desktop__error">{message()}</p>}</Show><Show when={slashNote()}>{(note) => <p role="status">{note()}</p>}</Show><Show when={revertUncertain()}><p role="status">Review the Session and staged revert before continuing.</p></Show><Show when={!reading()}><p role="status">Reconnecting. Sending resumes when the backend is connected.</p></Show>
+      <Show when={(unsure() && !sending()) || (pending() && !sending() && !unsure()) || stopNote()}><div class="desktop__actions">
         <Show when={unsure() && !sending()}><button type="button" onClick={() => { update(pending()?.text ?? text()); hold(undefined); promptGuard.reset(); unconfirmed.delete(props.sessionID); setUnsure(false); setRevertUncertain(false); setError(undefined); sessionRead.refetch() }}>I reviewed the Session</button></Show><Show when={pending() && !sending() && !unsure()}><button type="button" onClick={() => { update(pending()?.text ?? ""); hold(undefined); setError(undefined) }}>Edit as a new message</button></Show>
-        <Show when={stopNote()}>{(note) => <span role="status" class="desktop__muted">{note()}</span>}</Show></div></>} />
-    <Show when={policyOpen()}><ResponsiveLayer class="desktop-popover rl-policy-panel" role="dialog" label="Goal and autonomy" onClose={() => setPolicyOpen(false)}><div class="rl-pane-section-heading"><strong>Goal and autonomy</strong><button type="button" class="rl-btn" onClick={() => setPolicyOpen(false)}>Close</button></div><Show when={!autonomy()}><p role="status">Goal and autonomy are unavailable until the Session state is read.</p><Show when={autonomyRead.result().isError}><button type="button" class="rl-btn" onClick={autonomyRead.refetch}>Refresh</button></Show></Show><Show when={autonomy()}><p class="model-popover__label">Permissions</p><SharedRadioGroup label="Permissions" options={decisionModes} value={permissions()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setPermissions(value as "manual" | "auto" | "yolo")} /><p class="model-popover__label">Guardrails</p><SharedRadioGroup label="Guardrails" options={decisionModes} value={guardrails()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setGuardrails(value as "manual" | "auto" | "yolo")} /><p class="model-popover__label">Answers</p><SharedRadioGroup label="Answers" options={decisionModes} value={answers()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setAnswers(value as "manual" | "auto" | "yolo")} /><div class="rl-policy-actions"><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading()} onClick={() => void setPolicy({ permissions: permissions(), guardrails: guardrails(), answers: answers() }, `Change autonomy decisions to ${permissions()}/${guardrails()}/${answers()}?`)}>Apply autonomy</button><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading()} aria-pressed={!!autonomy()?.effective.deferred} onClick={() => void setPolicy({ defer: !autonomy()?.effective.deferred }, autonomy()?.effective.deferred ? "Disable deferral of unresolved decisions?" : "Enable persistent deferral of unresolved decisions?")}>{autonomy()?.effective.deferred ? "Defer on" : "Defer off"}</button></div><label class="desktop__field">Goal<textarea value={policyGoal()} disabled={policyBusy() || policyUncertain()} onInput={(event) => setPolicyGoal(event.currentTarget.value)} /></label><div class="rl-policy-actions"><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading() || !policyGoal().trim()} onClick={() => void setPolicy({ goal: policyGoal().trim() }, "Replace the Session goal with this text?")}>Set goal</button><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading() || (!autonomy()?.goal || autonomy()?.goal?.status === "stopped")} onClick={() => void setPolicy({ goal: null }, "Stop the Session goal? Its text will be retained.")}>Stop goal</button></div></Show><Show when={policyError()}>{(error) => <p role="alert">{error()}</p>}</Show></ResponsiveLayer></Show></div></div>
-    <Show when={companionOpen()}><ResponsiveLayer class="rl-companion" label="Session companion" role="complementary" mode="panel" onClose={() => setCompanionOpen(false)} full={fullChangesOpen() && companionTab() === "Changes"}>
+        <Show when={stopNote()}>{(note) => <span role="status" class="desktop__muted">{note()}</span>}</Show></div></Show></>} />
+    <Show when={policyOpen()}><ResponsiveLayer class="desktop-popover rl-policy-panel" role="dialog" label="Goal and autonomy" onClose={() => closePolicy(true)} onKeyDown={(event) => { if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); closePolicy(true) } }}><div class="rl-pane-section-heading"><strong>Goal and autonomy</strong><button type="button" class="rl-btn" onClick={() => closePolicy(true)}>Close</button></div><Show when={!autonomy()}><p role="status">Goal and autonomy are unavailable until the Session state is read.</p><Show when={autonomyRead.result().isError}><button type="button" class="rl-btn" onClick={autonomyRead.refetch}>Refresh</button></Show></Show><Show when={autonomy()}><p class="model-popover__label">Permissions</p><SharedRadioGroup label="Permissions" options={decisionModes} value={permissions()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setPermissions(value as "manual" | "auto" | "yolo")} /><p class="model-popover__label">Guardrails</p><SharedRadioGroup label="Guardrails" options={decisionModes} value={guardrails()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setGuardrails(value as "manual" | "auto" | "yolo")} /><p class="model-popover__label">Answers</p><SharedRadioGroup label="Answers" options={decisionModes} value={answers()} disabled={policyBusy() || policyUncertain()} onChange={(value) => setAnswers(value as "manual" | "auto" | "yolo")} /><div class="rl-policy-actions"><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading()} onClick={() => void setPolicy({ permissions: permissions(), guardrails: guardrails(), answers: answers() }, `Change autonomy decisions to ${permissions()}/${guardrails()}/${answers()}?`)}>Apply autonomy</button><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading()} aria-pressed={!!autonomy()?.effective.deferred} onClick={() => void setPolicy({ defer: !autonomy()?.effective.deferred }, autonomy()?.effective.deferred ? "Disable deferral of unresolved decisions?" : "Enable persistent deferral of unresolved decisions?")}>{autonomy()?.effective.deferred ? "Defer on" : "Defer off"}</button></div><label class="desktop__field">Goal<textarea value={policyGoal()} disabled={policyBusy() || policyUncertain()} onInput={(event) => setPolicyGoal(event.currentTarget.value)} /></label><div class="rl-policy-actions"><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading() || !policyGoal().trim()} onClick={() => void setPolicy({ goal: policyGoal().trim() }, "Replace the Session goal with this text?")}>Set goal</button><button type="button" class="rl-btn" disabled={policyBusy() || policyUncertain() || !reading() || (!autonomy()?.goal || autonomy()?.goal?.status === "stopped")} onClick={() => void setPolicy({ goal: null }, "Stop the Session goal? Its text will be retained.")}>Stop goal</button></div></Show><Show when={policyError()}>{(error) => <p role="alert">{error()}</p>}</Show></ResponsiveLayer></Show></div></div>
+    <Show when={companionOpen()}><aside class="rl-companion" aria-label="Session companion" data-full={fullChangesOpen() && companionTab() === "Changes" ? "true" : undefined}>
       <DesktopCompanion
         runningContent={<RunningActivity sessionID={props.sessionID} data={activityView()} loading={activityRead.result().isPending} error={activityRead.result().isError ? failure(activityRead.result().error, "Running work could not be read.") : undefined} onRefresh={activityRead.refetch} onMore={() => void loadMoreSubagents()} loadingMore={activityMoreBusy()} moreError={activityMoreError()} onOpen={(id) => void navigate({ to: "/sessions/$sessionID", params: { sessionID: id } })} onShell={(id) => { setCompanionTab("Activity"); selectShell(id) }} />}
         policyActions={policyButtons()} active={companionTab().toLowerCase() as "activity" | "running" | "changes" | "context"}
@@ -3392,6 +3642,7 @@ function Conversation(props: { sessionID: string }) {
         headerActions={<button type="button" class="rl-icon" aria-label="Close companion" onClick={() => setCompanionOpen(false)}><Icon name="close" /></button>}
         onRefresh={() => { if (reading()) { activityRead.refetch(); sessions.refetch(); if (reportedTaskIDs().length) childSessionsRead.refetch(); messages.refetch(); requests.refetch(); pendingRead.refetch(); insightsRead.refetch() } }}
         activityContent={<div class="rl-pane-body">
+          <Show when={interactionDocked() && companionTab() === "Activity" && interactionView()?.revealed ? interactionView() : undefined}>{(view) => <InteractionPreview view={view()} />}</Show>
           <Show when={activityRead.result().isPending}><SharedLoadingSkeleton kind="list" label="Reading activity…" /></Show>
           <Show when={activityRead.result().isError}><p role="alert">{failure(activityRead.result().error, "Activity could not be read. Refresh to retry.")}</p></Show>
           <Show when={shellPage()?.shell}>{(shell) => <section class="st-section" aria-label="Selected shell details"><h3>Shell details</h3><dl class="rl-meta"><dt>Command</dt><dd><code>{shell().command}</code></dd><dt>Directory</dt><dd><code>{shell().cwd}</code></dd><dt>Status</dt><dd>{shell().status}</dd><dt>PID</dt><dd>{shell().pid ?? "Not reported"}</dd><dt>Exit code</dt><dd>{shell().exit ?? "Not reported"}</dd><dt>Started</dt><dd>{new Date(shell().time.started).toLocaleString()}</dd><Show when={shell().time.completed}>{(completed) => <><dt>Completed</dt><dd>{new Date(completed()).toLocaleString()}</dd></>}</Show></dl></section>}</Show>
@@ -3429,8 +3680,38 @@ function Conversation(props: { sessionID: string }) {
           </>}</Show>
         </div>}
       />
-    </ResponsiveLayer></Show>
+    </aside></Show>
   </section>
+}
+
+function ChromeInteractionProposal(props: {
+  readonly onClose: () => void
+  readonly onRequest: (payload: Parameters<DesktopAPI["interactionRequest"]>[0]["payload"]) => void
+}) {
+  const [mode, setMode] = createSignal<"tab" | "owned" | "isolated">("tab")
+  const [url, setURL] = createSignal("")
+  const [invalid, setInvalid] = createSignal(false)
+  const errorID = createUniqueId()
+  return <DesktopDialog title="Request Chrome control" onClose={props.onClose}>
+    <form noValidate onSubmit={(event) => {
+      event.preventDefault()
+      const selection = mode()
+      if (selection === "tab") { props.onRequest({ platform: "chrome", mode: selection }); return }
+      const target = chromeInteractionURL(url().trim())
+      if (!target) { setInvalid(true); return }
+      props.onRequest({ platform: "chrome", mode: selection, url: target })
+    }}>
+      <p>{mode() === "isolated" ? "Approve the target in the macOS system prompt." : "Approve the target in Chrome."} This request does not start control.</p>
+      <SharedRadioGroup label="Chrome target" value={mode()} options={[{ value: "tab", label: "Existing tab" }, { value: "owned", label: "Owned tab" }, { value: "isolated", label: "Isolated Chrome" }]} onChange={(selection) => {
+        if (selection === "tab" || selection === "owned" || selection === "isolated") { setMode(selection); setInvalid(false) }
+      }} />
+      <Show when={mode() !== "tab"}>
+        <label class="rl-field"><span>Starting URL</span><input type="url" value={url()} maxLength={2048} required aria-invalid={invalid()} aria-describedby={invalid() ? errorID : undefined} onInput={(event) => { setURL(event.currentTarget.value); setInvalid(false) }} /></label>
+        <Show when={invalid()}><p id={errorID} class="desktop__error" role="alert">Use a credential-free HTTP or HTTPS URL.</p></Show>
+      </Show>
+      <div class="desktop__actions"><button type="submit" class="rl-btn">Request approval</button><button type="button" class="rl-btn" onClick={props.onClose}>Cancel</button></div>
+    </form>
+  </DesktopDialog>
 }
 
 const root = createRootRoute({ component: App })
@@ -3498,15 +3779,11 @@ function Destination(props: { name: "Projects" | "Sessions" | "Workspaces" | "Us
     catch (cause) { if (connection().generation === generation && projectView() === current) setProjectError(failure(cause, "More repositories could not be read.")) }
     finally { setProjectBusy(false) }
   }
-  const workspaceInspector = createCompactInspector()
-  const projectInspector = createCompactInspector()
-  const [expandedProject, selectWorkspace] = createSignal<string>()
-  const setExpandedProject = (id: string) => { workspaceInspector.show(); selectWorkspace(id) }
+  const [expandedProject, setExpandedProject] = createSignal<string>()
   const [selectedProject, selectProject] = createSignal<string>()
   let projectMotion: Animation | undefined
   const setSelectedProject = (id: string) => {
     projectMotion?.cancel()
-    projectInspector.show()
     selectProject(id)
     queueMicrotask(() => {
       if (selectedProject() !== id) return
@@ -3531,6 +3808,11 @@ function Destination(props: { name: "Projects" | "Sessions" | "Workspaces" | "Us
   const [permissionsOpen, setPermissionsOpen] = createSignal(false)
   const [closeOpen, setCloseOpen] = createSignal(false)
   const [settingsSection, setSettingsSection] = createSignal("Machine & Backend")
+  const openSettingsDialog = (label: string, kind: "themes" | "connect" | "mcp", opener: HTMLButtonElement) => {
+    setSettingsSection(label)
+    opener.focus({ preventScroll: true })
+    setUtilityDialog({ kind })
+  }
   const settingsRead = observe(() => ({ queryKey: ["settings", ...scope()] as const, queryFn: () => api.settings(), enabled: reading() && props.name === "Settings" }))
   const settingsData = () => settingsRead.result().isError ? undefined : currentSnapshot(settingsRead.result().data, connection().revision)
   const projectGuard = createActionGuard<ProjectMutationInput, Awaited<ReturnType<typeof api.changeProject>>>((message) => confirmInPage(message), () => `${scope().join(":")}:${connection().status}`, async (input) => { const result = await api.changeProject(input); if (result.revision !== input.revision) throw new Error("The project change was not confirmed."); return result })
@@ -3551,7 +3833,7 @@ function Destination(props: { name: "Projects" | "Sessions" | "Workspaces" | "Us
   createEffect(() => { void selectedWorkspace()?.directory; setExplorerDir(undefined) })
   const explorerRead = observe(() => ({ queryKey: ["workspace-explorer", ...scope(), explorerDir() ?? selectedWorkspace()?.directory, explorerHidden()] as const, queryFn: () => api.browseDirectory({ directory: explorerDir() ?? selectedWorkspace()?.directory, showHidden: explorerHidden() }), enabled: reading() && props.name === "Workspaces" && !!selectedWorkspace() }))
   const explorerData = () => reading() && explorerRead.result().isSuccess && !explorerRead.result().isFetching ? explorerRead.result().data : undefined
-  createEffect(() => { const workspace = selectedWorkspace(); if (workspace && expandedProject() !== workspaceKeyOf(workspace)) selectWorkspace(workspaceKeyOf(workspace)) })
+  createEffect(() => { const workspace = selectedWorkspace(); if (workspace && expandedProject() !== workspaceKeyOf(workspace)) setExpandedProject(workspaceKeyOf(workspace)) })
   const selectedGroup = () => projectView()?.groups.find((group) => group.id === selectedProject()) ?? projectView()?.groups[0]
   createEffect(() => { const group = selectedGroup(); if (group && selectedProject() !== group.id) selectProject(group.id) })
   const directories = observe(() => ({ queryKey: ["workspace-directories", ...scope(), expandedProject(), selectedWorkspace()?.directory] as const, queryFn: () => api.workspaceDirectories!({ projectID: selectedWorkspace()!.projectID, directory: selectedWorkspace()!.directory }), enabled: reading() && !!selectedWorkspace() && !!api.workspaceDirectories }))
@@ -3561,12 +3843,11 @@ function Destination(props: { name: "Projects" | "Sessions" | "Workspaces" | "Us
   const currentSessionRow = () => lastOpenedSessionOf(sessionRows(), lastSessionID()) ?? (activeSessionRead.result().data?.revision === connection().revision && activeSessionRead.result().data?.item.id === lastSessionID() ? activeSessionRead.result().data?.item : undefined)
   const name = props.name
   const rangeOptions = [{ label: "Today", value: "today" }, { label: "7 days", value: "7d" }, { label: "30 days", value: "30d" }, { label: "All time", value: "all" }] as const
-  const mobile = <button type="button" class="desktop__rail-toggle rl-mobile-menu" aria-label="Open navigation" aria-expanded={railOpen()} aria-controls="session-rail" onClick={() => setRailOpen(true)}><Icon name="menu" /></button>
   const subtitle = name === "Projects" ? "One master Session coordinating member Sessions" : name === "Usage" ? "Requests, tokens and provider quota windows" : name === "Settings" ? "Machine and notification settings for this Mac" : "On this Mac"
   const performProject = (input: ProjectMutationInput, message: string) => void perform(projectGuard, input, message, () => { setCreating(false); setMembers([]); setProjectName(""); projects.refetch() })
   const performWorkspace = (input: WorkspaceMutationInput, message: string) => void perform(workspaceGuard, input, message, () => { setCopyFormOpen(false); setCopyDirectory(""); projects.refetch(); directories.refetch() })
   const performSettings = (input: SettingsMutationInput, message: string) => void perform(settingsGuard, input, message, settingsRead.refetch)
-  return <SharedPageSurface title={name} sub={`${subtitle} · ${connectionOwnership()}`} mobileMenu={mobile} onBack={() => window.history.back()} actions={name === "Sessions" ? <><button type="button" class="rl-icon-button" aria-label="Open Workspaces" data-tooltip="Open Workspaces" onClick={() => void navigate({ to: "/workspaces" })}><Icon name="monitor" /><span class="desktop__sr">Workspaces</span></button><Show when={currentSessionRow()}>{(row) => <button type="button" class="rl-icon-button" aria-label="Manage this Session" data-tooltip="Manage this Session" data-action-id="ws-list-manage" onClick={() => void navigate({ to: "/sessions/$sessionID", params: { sessionID: row().id } })}><Icon name="more" /><span class="desktop__sr">Manage this Session</span></button>}</Show></> : undefined}>
+  return <SharedPageSurface title={name} sub={`${subtitle} · ${connectionOwnership()}`} onBack={() => window.history.back()} actions={name === "Sessions" ? <><button type="button" class="rl-icon-button" aria-label="Open Workspaces" data-tooltip="Open Workspaces" onClick={() => void navigate({ to: "/workspaces" })}><Icon name="monitor" /><span class="desktop__sr">Workspaces</span></button><Show when={currentSessionRow()}>{(row) => <button type="button" class="rl-icon-button" aria-label="Manage this Session" data-tooltip="Manage this Session" data-action-id="ws-list-manage" onClick={() => void navigate({ to: "/sessions/$sessionID", params: { sessionID: row().id } })}><Icon name="more" /><span class="desktop__sr">Manage this Session</span></button>}</Show></> : undefined}>
     <Show when={actionNotice()}>{(notice) => <p role="alert" class="desktop__error">{notice()}</p>}</Show>
     <Show when={projectError()}>{(error) => <p role="alert" class="desktop__error">{error()}</p>}</Show>
       <Show when={name === "Projects" && projectView()}><div class="desktop-coordination-switch"><button type="button" class="rl-btn" aria-pressed={coordinationOpen()} onClick={() => setCoordinationOpen(!coordinationOpen())}>{coordinationOpen() ? "Project settings" : "Coordination"}</button></div></Show>
@@ -3597,7 +3878,7 @@ function Destination(props: { name: "Projects" | "Sessions" | "Workspaces" | "Us
         onOpenMaster={(sessionID) => void navigate({ to: "/sessions/$sessionID", params: { sessionID } })}
         onDeleteProject={(groupID) => performProject({ kind: "delete", revision: data().revision, groupID }, "Delete this project? Sessions remain available.")}
       />}</Show>
-      <Show when={selectedGroup()}>{(group) => <ResponsiveLayer class="desktop-project-inspector relay-settings" label="Project member inspector" role="complementary" mode="panel" shown={projectInspector.open()} onClose={projectInspector.close}><button type="button" class="rl-btn compact-inspector-back" aria-label="Back to project list" onClick={projectInspector.close}>Back to projects</button><DesktopProjectMembers group={group()} revision={projectView()!.revision} sessions={sessionRows()} disabled={!reading() || actionBusy() || actionUncertain() || projects.result().isFetching} onChange={performProject} onBrowseFolder={(initialDirectory, choose) => openFolderPicker({ title: "Choose folder for new member Session", mode: "directory", initialDirectory, onPick: choose })} /></ResponsiveLayer>}</Show>
+      <Show when={selectedGroup()}>{(group) => <aside class="desktop-project-inspector relay-settings" aria-label="Project member inspector"><DesktopProjectMembers group={group()} revision={projectView()!.revision} sessions={sessionRows()} disabled={!reading() || actionBusy() || actionUncertain() || projects.result().isFetching} onChange={performProject} onBrowseFolder={(initialDirectory, choose) => openFolderPicker({ title: "Choose folder for new member Session", mode: "directory", initialDirectory, onPick: choose })} /></aside>}</Show>
     </div></Show>
     <Show when={name === "Sessions"}>
       <Show when={sessions.result().isError}><p role="alert" class="desktop__error">Sessions could not be read. Refresh to retry.</p><button type="button" class="rl-btn" onClick={sessions.refetch}>Refresh</button></Show>
@@ -3619,18 +3900,16 @@ function Destination(props: { name: "Projects" | "Sessions" | "Workspaces" | "Us
       <Show when={pageError()}>{(error) => <p role="alert" class="desktop__error">{error()}</p>}</Show>
     </Show>
     <Show when={name === "Workspaces"}>
-      <Show when={workspaceInspector.open()}><WorkspaceInspectorBack onClose={workspaceInspector.close} /></Show>
       <Show when={projects.result().isError}><p role="alert" class="desktop__error">Workspaces could not be read.</p></Show>
       <Show when={selectedWorkspace() && !explorerData()}><section class="st-section" aria-label="Workspace files"><h3>Workspace files</h3><p><code>{explorerDir() ?? selectedWorkspace()?.directory}</code></p><Show when={explorerRead.result().isError} fallback={<p role="status">Reading folder…</p>}><p role="alert">{failure(explorerRead.result().error, "Folder could not be read.")}</p><button type="button" class="rl-btn" disabled={!reading() || explorerRead.result().isFetching} onClick={explorerRead.refetch}>Retry folder read</button></Show></section></Show>
       <Show when={projectView()}>{(data) => <><SharedWorkspacesSurface onOpenFolder={() => openFolderPicker({ title: "Open workspace folder", mode: "directory", onPick: (dir) => { projects.refetch(); workspaces.refetch(); start(dir) } })} onCreateFolder={() => openFolderPicker({ title: "Create new workspace folder", mode: "create-directory", initialDirectory: selectedWorkspace()?.directory, onPick: (dir) => { projects.refetch(); workspaces.refetch(); start(dir) } })} explorer={explorerData() && selectedWorkspace() ? {
         directory: explorerData()!.directory, rootDirectory: selectedWorkspace()!.directory, parent: explorerData()!.parent, entries: explorerData()!.entries, truncated: explorerData()!.truncated, showHidden: explorerHidden(), onNavigate: setExplorerDir, onToggleHidden: () => setExplorerHidden(!explorerHidden()), onCreateFolder: (parent) => openFolderPicker({ title: "New folder", mode: "create-directory", initialDirectory: parent, onPick: (dir) => { setExplorerDir(dir); explorerRead.refetch() } }), onStartChatInFolder: (dir) => { const starting = scope().join(":"); void api.openDirectory({ directory: dir }).then((opened) => { if (scope().join(":") !== starting) return; setOpenedDirectories((previous) => new Set(previous).add(opened.directory)); workspaces.refetch(); projects.refetch(); start(opened.directory) }, (cause) => setActionNotice(failure(cause, "Folder could not be opened."))) }
       } : undefined} workspaces={[...data().repositories].sort((a, b) => (b.sessions > 0 ? 1 : 0) - (a.sessions > 0 ? 1 : 0) || (a.projectName ?? workspaceBase(a.directory)).localeCompare(b.projectName ?? workspaceBase(b.directory))).map((repository) => ({ key: workspaceKeyOf(repository), projectID: repository.projectID, name: repository.projectName ?? workspaceBase(repository.directory), directory: repository.directory, sessions: repository.sessions, topLevelSummary: "Not reported", childSummary: "Not reported", copies: selectedWorkspace() && workspaceKeyOf(selectedWorkspace()!) === workspaceKeyOf(repository) ? (currentSnapshot(directories.result().data, connection().revision)?.projectID === repository.projectID ? directories.result().data!.directories : []).map((item) => ({ name: item.name ?? workspaceBase(item.directory), directory: item.directory, label: item.available === false ? "Unavailable" : item.kind })) : [] }))} selectedID={selectedWorkspace() ? workspaceKeyOf(selectedWorkspace()!) : undefined} currentSession={currentSessionRow() ? { title: currentSessionRow()!.title, directory: currentSessionRow()!.location.directory, workspace: workspaceBase(currentSessionRow()!.location.directory) } : undefined} copiesBusy={directories.result().isFetching || actionBusy()} copiesStatus={directories.result().isError ? "Copies could not be read." : undefined} onSelect={setExpandedProject} onRefreshCopies={(workspace) => performWorkspace({ kind: "refresh-copies", revision: data().revision, projectID: workspace.projectID, directory: workspace.directory }, `Refresh copies for ${workspace.name}?`)} onOpenCreateCopy={() => setCopyFormOpen(true)} onStartChat={start} onForgetWorkspace={(workspace) => performWorkspace({ kind: "forget", revision: data().revision, projectID: workspace.projectID, directory: workspace.directory }, `Forget workspace ${workspace.directory}? This permanently removes Sessions in that directory and their descendant Sessions, including descendants in other directories.`)} copyForm={copyFormOpen() ? <div class="st-form"><label class="rl-field"><span>Copy directory</span><input value={copyDirectory()} onInput={(event) => setCopyDirectory(event.currentTarget.value)} /></label><div class="st-form-actions"><button type="button" class="rl-btn" disabled={!copyDirectory().trim() || actionBusy() || actionUncertain()} onClick={() => { const workspace = selectedWorkspace(); const target = copyDirectory().trim().replace(/\/+$/, ""); const cut = target.lastIndexOf("/"); if (workspace) performWorkspace({ kind: "create-copy", revision: data().revision, projectID: workspace.projectID, sourceDirectory: workspace.directory, directory: cut > 0 ? target.slice(0, cut) : target, ...(cut > 0 ? { name: target.slice(cut + 1) } : {}) }, `Create a copy at ${target}?`) }}>Create copy</button><button type="button" class="rl-btn" onClick={() => setCopyFormOpen(false)}>Cancel</button></div></div> : undefined} /><Show when={data().repositoriesNext}><button type="button" class="rl-btn" disabled={projectBusy()} onClick={() => void loadMoreProjects()}>Load more repositories</button></Show></>}</Show>
     </Show>
-        <Show when={name === "Settings"}><nav class="st-settings-nav" aria-label="Settings sections"><For each={["Machine & Backend", "Updates", "Appearance", "Session display", "Keyboard shortcuts", "Permissions", "Models & Providers", "MCP"]}>{label => <button type="button" class="rl-btn" aria-current={settingsSection() === label ? "location" : undefined} onClick={() => {
+        <Show when={name === "Settings"}><nav class="st-settings-nav" aria-label="Settings sections"><For each={["Machine & Backend", "Updates", "Appearance", "Session display", "Keyboard shortcuts", "Permissions", "Models & Providers", "MCP"]}>{label => <button type="button" class="rl-btn" aria-current={settingsSection() === label ? "location" : undefined} onClick={event => {
+          const tool = label === "Appearance" ? "themes" : label === "Models & Providers" ? "connect" : label === "MCP" ? "mcp" : undefined
+          if (tool) { openSettingsDialog(label, tool, event.currentTarget); return }
           setSettingsSection(label)
-          if (label === "Appearance") { setUtilityDialog({ kind: "themes" }); return }
-          if (label === "Models & Providers") { setUtilityDialog({ kind: "connect" }); return }
-          if (label === "MCP") { setUtilityDialog({ kind: "mcp" }); return }
           const section = [...document.querySelectorAll<HTMLElement>('main[data-surface="settings"] .st-section')].find(section => section.getAttribute("aria-label") === label || section.querySelector("h3")?.textContent?.trim() === label)
           if (!section) { setActionNotice(`${label} is unavailable until Settings finishes loading.`); return }
           section.scrollIntoView({ block: "start" })
@@ -3641,7 +3920,15 @@ function Destination(props: { name: "Projects" | "Sessions" | "Workspaces" | "Us
     <Show when={name === "Usage"}><Show when={usageData()} fallback={<Show when={usageRead.result().isError} fallback={<SharedLoadingSkeleton kind="page" label="Loading usage…" />}><p role="alert" class="desktop__error">Usage could not be read.</p><button type="button" class="rl-btn" onClick={usageRead.refetch}>Refresh</button></Show>}>
       {(data) => <SharedUsageSurface phase="ready" statusText="Updated · retained analytics, not a bill" ranges={rangeOptions} range={range()} rangeLabel={rangeOptions.find((item) => item.value === range())?.label ?? range()} requests={formatCount(data().report.total.logical)} inputTokens={formatCompactCount(data().report.total.tokens.input)} outputTokens={formatCompactCount(data().report.total.tokens.output)} estimatedCost={costLabel(data().report.total.cost)} detailLine={`Cache read ${formatCompactCount(data().report.total.tokens.cache.read)} · Cache write ${formatCompactCount(data().report.total.tokens.cache.write)} · Helpers ${formatCount(data().report.total.helpers)} · Fallbacks ${formatCount(data().report.total.fallback)}`} refreshing={usageRead.result().isFetching} quotas={formatQuotaProviders(visibleDesktopQuotas(data().quotas ?? []), Date.now())} models={data().report.rows.map((row) => ({ name: row.model ? `${row.model.providerID} / ${row.model.id}` : row.label, detail: `${formatCount(row.logical)} ${row.logical === 1 ? "request" : "requests"} · ${formatCompactCount(row.tokens.input)} in · ${formatCompactCount(row.tokens.output)} out${row.tokens.cache.read > 0 ? ` · ${formatCompactCount(row.tokens.cache.read)} cache` : ""}`, value: costLabel(row.cost) }))} modelsNote={data().quotasNotice ?? surfaceNotices.usage(data())} onRange={(value) => { if (value === "today" || value === "7d" || value === "30d" || value === "all") setRange(value) }} onRefresh={usageRead.refetch} />}
     </Show></Show>
-    <Show when={name === "Settings"}><div class="st-ledger"><MachineBackendSection keepAwake={<Show when={settingsData()}>{(data) => <KeepAwakeRow checked={data().keepAwake.state === "on"} unsupported={data().keepAwake.state === "unsupported" || data().keepAwake.state === "error"} disabled={actionBusy() || actionUncertain()} detail={data().keepAwake.message ?? data().keepAwake.state} onToggle={(enabled) => performSettings({ kind: "keep-awake", revision: data().revision, enabled }, `${enabled ? "Enable" : "Disable"} keep awake?`)} />}</Show>} /><UpdatesSection triggerTick={updateTriggerTick()} /><section class="st-section" aria-label="Keyboard shortcuts"><header class="st-section-head"><h3>Keyboard shortcuts</h3></header><KeyboardSettings value={keyboardOverrides()} onChange={saveKeyboardOverrides} /></section><section class="st-section" aria-label="Session display"><header class="st-section-head"><h3>Session display</h3></header><PresentationControls /></section><Show when={settingsData()} fallback={<Show when={settingsRead.result().isError} fallback={<SharedLoadingSkeleton kind="page" label="Loading settings…" />}><section class="st-section"><p role="alert" class="desktop__error">Settings could not be read.</p><button type="button" class="rl-btn" onClick={settingsRead.refetch}>Refresh</button></section></Show>}>
+    <Show when={name === "Settings"}><div class="st-ledger"><MachineBackendSection keepAwake={<Show when={settingsData()}>{(data) => <KeepAwakeRow checked={data().keepAwake.state === "on"} unsupported={data().keepAwake.state === "unsupported" || data().keepAwake.state === "error"} disabled={actionBusy() || actionUncertain()} detail={data().keepAwake.message ?? data().keepAwake.state} onToggle={(enabled) => performSettings({ kind: "keep-awake", revision: data().revision, enabled }, `${enabled ? "Enable" : "Disable"} keep awake?`)} />}</Show>} /><UpdatesSection triggerTick={updateTriggerTick()} /><section class="st-section" aria-label="Keyboard shortcuts"><header class="st-section-head"><h3>Keyboard shortcuts</h3></header><KeyboardSettings value={keyboardOverrides()} onChange={saveKeyboardOverrides} /></section><section class="st-section" aria-label="Session display"><header class="st-section-head"><h3>Session display</h3></header><PresentationControls /></section>
+      <For each={[
+        { label: "Models & Providers", icon: "cpu", kind: "connect", detail: "Connect providers and manage credential profiles.", action: "Connect providers" },
+        { label: "MCP", icon: "plug", kind: "mcp", detail: "Inspect servers, connections, and exposed resources.", action: "Manage MCP servers" },
+      ] as const}>{card => <section class="st-section" aria-label={card.label}>
+        <header class="st-section-head"><h3><Icon name={card.icon} />{card.label}</h3></header><p class="st-muted">{card.detail}</p>
+        <div class="st-actions"><button type="button" class="rl-btn st-pill" onClick={event => openSettingsDialog(card.label, card.kind, event.currentTarget)}>{card.action}</button></div>
+      </section>}</For>
+      <Show when={settingsData()} fallback={<Show when={settingsRead.result().isError} fallback={<SharedLoadingSkeleton kind="page" label="Loading settings…" />}><section class="st-section"><p role="alert" class="desktop__error">Settings could not be read.</p><button type="button" class="rl-btn" onClick={settingsRead.refetch}>Refresh</button></section></Show>}>
       {(data) => <SharedSettingsSurface colorSchemeControl={<DesktopSelect label="Color scheme" value={themePreference()} options={DESKTOP_THEMES.map((theme) => ({ value: theme.id, label: theme.label, description: theme.description }))} onChange={(value) => { if (isDesktopThemeID(value)) applyThemePreference(value) }} />} hideKeepAwakeSection notificationsOpen={notificationsOpen()} savedPermissionsOpen={permissionsOpen()} closeAppOpen={closeOpen()} animations={animationsEnabled()} keepAwakeStatus={data().keepAwake.state === "unsupported" || data().keepAwake.state === "error" ? "unsupported" : "supported"} keepAwakeChecked={data().keepAwake.state === "on"} keepAwakeDisabled={actionBusy() || actionUncertain() || (data().keepAwake.state === "unsupported" || data().keepAwake.state === "error")} keepAwakeDetail={data().keepAwake.message ?? data().keepAwake.state} telemetryConsent={data().telemetryConsent.consent ? data().telemetryConsent.consent!.enabled ? "enabled" : "disabled" : "undecided"} telemetryNote={data().telemetryNotice ?? (data().telemetryConsent.consent ? `Decided ${new Date(data().telemetryConsent.consent!.decidedAt).toLocaleString()}` : "Not decided yet")} telemetryBusy={actionBusy() || actionUncertain()} latencySamples={data().telemetrySamples.map((entry) => ({ label: entry.sample.kind, detail: Number.isNaN(Date.parse(entry.sample.at)) ? entry.sample.at : new Date(entry.sample.at).toLocaleString(), value: "durationMs" in entry.sample ? formatDurationMs(entry.sample.durationMs) : "Reported" }))} onToggleAnimations={applyAnimationsPreference} onToggleKeepAwake={(enabled) => performSettings({ kind: "keep-awake", revision: data().revision, enabled }, `${enabled ? "Enable" : "Disable"} keep awake?`)} onDecideTelemetry={(enabled) => performSettings({ kind: "telemetry-consent", revision: data().revision, enabled, noticeVersion: 1 }, `${enabled ? "Share" : "Do not share"} latency diagnostics?`)} onToggleNotifications={() => setNotificationsOpen(!notificationsOpen())} onToggleSavedPermissions={() => setPermissionsOpen(!permissionsOpen())} onToggleCloseApp={() => setCloseOpen(!closeOpen())} notificationsContent={notificationsOpen() ? <AttentionSettings /> : undefined} savedPermissionsContent={permissionsOpen() ? <div class="st-stack"><Show when={data().savedPermissions.length} fallback={<p class="st-muted">No saved permissions.</p>}><ul class="st-rows"><For each={data().savedPermissions}>{(rule) => <li class="st-row"><span class="st-row-main"><span>{rule.action} · {rule.resource}</span></span><button type="button" class="rl-btn" disabled={actionBusy() || actionUncertain()} onClick={() => performSettings({ kind: "remove-saved-permission", revision: data().revision, id: rule.id }, `Remove the saved permission for ${rule.action} on ${rule.resource}?`)}>Remove</button></li>}</For></ul></Show></div> : undefined} closeAppContent={closeOpen() ? <div class="st-stack"><p class="st-muted">{connection().mode === "own" ? "Closing this window stops its private backend." : "Closing this window leaves the shared backend running."}</p><p class="st-muted">{connection().mode ?? "Unknown mode"} · {connection().status} · PID {connection().backendPID ?? "unknown"}</p><button type="button" class="rl-btn" onClick={() => { const section = document.querySelector<HTMLElement>('[aria-label="Machine & Backend"]'); section?.scrollIntoView({ block: "start" }); section?.querySelector<HTMLElement>("button")?.focus() }}>Open Machine & Backend</button></div> : undefined} />}</Show></div></Show>
   </SharedPageSurface>
 }
@@ -3666,11 +3953,9 @@ function MachineBackendSection(props: { keepAwake?: JSX.Element }) {
   }
   const closeOwnership = () => (connection().mode ?? backendMode()) === "own" ? "Private backend stops when this window closes." : "Shared background server keeps running when this window closes."
   return <section class="st-section st-machine" aria-label="Machine & Backend">
-    <header class="st-section-head"><h3><Icon name="monitor" />Machine</h3></header>
-    <div class="st-machine__id"><Icon name="devices" /><strong>This Mac</strong><span class="st-machine__status" data-status={connection().status}>{connectionOwnership()}<Show when={connection().status === "connected"}><Icon name="check" /></Show></span></div>
+    <header class="st-section-head"><h3><Icon name="monitor" />Machine</h3><button type="button" class="rl-btn st-pill" aria-expanded={backendFormOpen()} aria-controls="st-backend-form" onClick={() => setSwitchOpen(!switchOpen())}>Switch backend</button></header>
+    <div class="st-machine__id"><Icon name="devices" /><strong>This Mac</strong><span class="st-machine__status" data-status={connection().status}>{connectionOwnership()}<Show when={connection().status === "connected"}><Icon name="check" /></Show></span><span class="st-machine__version">{connection().version ? `v${connection().version}` : "Not connected"}{connection().backendPID ? ` · PID ${connection().backendPID}` : ""}</span></div>
     <p class="st-muted">{closeOwnership()}</p>
-    <p class="st-machine__version">{connection().version ? `v${connection().version}` : "Not connected"}{connection().backendPID ? ` · PID ${connection().backendPID}` : ""}</p>
-    <div class="st-actions"><button type="button" class="rl-btn st-pill" aria-expanded={backendFormOpen()} aria-controls="st-backend-form" onClick={() => setSwitchOpen(!switchOpen())}>Switch backend</button></div>
     <Show when={backendFormOpen()}><div class="st-backend-form" id="st-backend-form">
       <label class="rl-field"><span>Server mode</span><DesktopSelect label="Server mode" value={backendMode()} disabled={reconnectingBackend()} options={[{ value: "shared", label: "Shared background server" }, { value: "own", label: "Private backend" }]} onChange={(value) => setBackendMode(value === "own" ? "own" : "shared")} /></label>
       <Show when={backendMode() === "shared"}><label class="rl-field"><span>Shared endpoint</span><input type="url" value={sharedServer()} disabled={reconnectingBackend()} onInput={(event) => setSharedServer(event.currentTarget.value)} placeholder="http://127.0.0.1:port" /><small>Leave empty to automatically use or start the local ycoding server. Do not include credentials.</small></label></Show>

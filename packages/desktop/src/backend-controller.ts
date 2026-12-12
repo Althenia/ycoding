@@ -5,10 +5,12 @@ import os from "node:os"
 import { capturedPartPatches } from "@ycoding-ai/client/file-change-summary"
 import { Service, type Endpoint } from "@ycoding-ai/client/service"
 import { isSessionDirectoryPath } from "../../remote/src/session-directory"
+import { interactionGeneration } from "../../../apps/web/src/remote/interaction-control"
+import { chromeInteractionURL } from "./interaction-request"
 import { BackendRestart, type RestartPorts } from "./restart"
 import { DesktopEditor, openDesktopEditor, type DraftEditorResult } from "./editor-integration"
 import type { YCodingEvent } from "@ycoding-ai/client"
-import { Coordination, Form, Integration, KeepAwake, PermissionSaved, Project, ProjectCopy, Pty, Schema, Telemetry } from "@ycoding-ai/client/effect"
+import { Coordination, Form, Integration, Interaction, KeepAwake, PermissionSaved, Project, ProjectCopy, Pty, Schema, Telemetry } from "@ycoding-ai/client/effect"
 import { terminalConnectInput, terminalControlInput, terminalResizeInput, terminalStreamInput, terminalWriteInput, agentSwitchInput, globalRequestsInput, usageDashboardInput, incidentsInput, incidentMutationInput, answerData, artifactInput, artifactMutationInput, artifactsInput, dotsTarget, editorInput, exportFilename, exportInput, insightsInput, pendingInput, predictionInput, promptGenerateInput, sameIdentity, sameTarget, sessionMarkdown, shellInput, sideChatContext, sideChatInput, skillInput, snapshotInput, steerInput, terminalInput, todoItems } from "./capabilities"
 import { currentModel, modelSelection, modelSource, openedModelLocation, projectDefault, projectModels, running, sameModelLocation, sessionModelLocation, switchRequest, type ModelLocation } from "./models"
 import { connectNative } from "./native-client"
@@ -16,11 +18,11 @@ import { TerminalRelay, terminalSocketUrl, type TerminalSocketFactory } from "./
 import { validateSelection } from "./preferences"
 import { questionAnswerError } from "./question-rules"
 import { composerByteLimit, composerFileLimit, inlineFileSize } from "./composer-files"
-import { activityInput, directoriesInput, isRevision, pageInput, requestReply, revertInput, session, setAutonomyInput, shellOutputInput, usageInput } from "./requests"
+import { activityInput, attachmentRead, directoriesInput, pendingAction, isRevision, pageInput, requestReply, revertInput, session, setAutonomyInput, shellOutputInput, usageInput } from "./requests"
 import { bundledBackend } from "./resources"
 import { describeError, redactSecrets } from "./app-log"
 import { pinRequest, projectSessionRecord, projectSessions, sessionsQuery, sessionTarget } from "./sessions"
-import { DesktopError, utf8Length, type ConnectionState, type Selection, type SessionFileChanges, type DirectoryListing, type OpenedDirectory, type IntegrationsSnapshot, type IntegrationMutationInput, type IntegrationMutationResult, type IntegrationAttempt, type McpResource, type McpMutationInput, type McpSnapshot, type SessionManageInput, type SessionManageResult, type VcsDiffSnapshot, type SystemInput, type SystemManageInput, type SystemSnapshot, type DisplayValue, type RequestReply, type SessionSnapshot, type PendingInput, type PendingInputs, type SessionInsights, type SideChat, type Prediction, type GeneratedPrompt, type SessionTerminals, type SessionTerminalRead, type TerminalFrames, type TerminalStream, type TranscriptExport, type ArtifactScope, type ArtifactKind, type ArtifactStage, type ArtifactIdentity, type ArtifactsSnapshot, type ArtifactDetail, type ArtifactMutationResult, type ArtifactPreviewKind, type DotsTarget, type Admission, type PendingRequests, type UsageDashboard, type Incidents, type ShellSummary, type ModelSelection, type TelemetryConsentSnapshot } from "./contract"
+import { DesktopError, utf8Length, type SessionAttachment, type ConnectionState, type Selection, type SessionFileChanges, type DirectoryListing, type OpenedDirectory, type IntegrationsSnapshot, type IntegrationMutationInput, type IntegrationMutationResult, type IntegrationAttempt, type McpResource, type McpMutationInput, type McpSnapshot, type SessionManageInput, type SessionManageResult, type VcsDiffSnapshot, type SystemInput, type SystemManageInput, type SystemSnapshot, type DisplayValue, type RequestReply, type SessionSnapshot, type PendingInput, type PendingInputs, type SessionInsights, type SideChat, type Prediction, type GeneratedPrompt, type SessionTerminals, type SessionTerminalRead, type TerminalFrames, type TerminalStream, type TranscriptExport, type ArtifactScope, type ArtifactKind, type ArtifactStage, type ArtifactIdentity, type ArtifactsSnapshot, type ArtifactDetail, type ArtifactMutationResult, type ArtifactPreviewKind, type DotsTarget, type Admission, type PendingRequests, type UsageDashboard, type Incidents, type ShellSummary, type ModelSelection, type TelemetryConsentSnapshot } from "./contract"
 
 type Native = Awaited<ReturnType<typeof connectNative>>
 type Control = ReturnType<typeof openControl>
@@ -32,6 +34,7 @@ type Options = {
   readonly env?: NodeJS.ProcessEnv
   readonly cwd?: string
   readonly fetch?: typeof globalThis.fetch
+  readonly socket?: Parameters<typeof connectNative>[1]["socket"]
   readonly launch?: Launch
   readonly onEvent?: (event: YCodingEvent) => void | Promise<void>
   readonly onState?: (state: ConnectionState) => void
@@ -58,6 +61,7 @@ const literal = (value: unknown, choices: readonly string[]) => typeof value ===
 const string = (value: unknown) => typeof value === "string"
 const boolean = (value: unknown) => typeof value === "boolean"
 const decodeKeepAwake = Schema.decodeUnknownSync(Schema.toCodecJson(KeepAwake.Status))
+const decodeInteractionRequest = Schema.decodeUnknownOption(Interaction.Request, { onExcessProperty: "error" })
 const decodeConsent = Schema.decodeUnknownSync(Schema.toCodecJson(Telemetry.Consent))
 const decodeConsentState = Schema.decodeUnknownSync(Schema.toCodecJson(Telemetry.ConsentState))
 const decodeSamples = Schema.decodeUnknownSync(Schema.toCodecJson(Telemetry.Page))
@@ -215,10 +219,10 @@ function attemptResult(value: unknown, kind: IntegrationAttempt["kind"], attempt
 }
 
 function projectGuardrail(value: unknown) {
-  if (!object(value) || !idInput(value.id) || typeof value.sessionID !== "string" || typeof value.rootSessionID !== "string" || typeof value.action !== "string" || typeof value.reason !== "string" || !Array.isArray(value.resources) || !value.resources.every(string) || !Array.isArray(value.ruleIDs) || !value.ruleIDs.every(string) || typeof value.standard !== "boolean") throw new DesktopError("The backend returned an invalid guardrail request.")
+  if (!object(value) || !idInput(value.id) || typeof value.sessionID !== "string" || typeof value.rootSessionID !== "string" || typeof value.action !== "string" || typeof value.reason !== "string" || (value.created !== undefined && !count(value.created)) || !Array.isArray(value.resources) || !value.resources.every(string) || !Array.isArray(value.ruleIDs) || !value.ruleIDs.every(string) || typeof value.standard !== "boolean") throw new DesktopError("The backend returned an invalid guardrail request.")
   session(value.sessionID)
   session(value.rootSessionID)
-  return displayFields(value, ["id", "sessionID", "rootSessionID", "action", "resources", "ruleIDs", "reason", "standard", "hardReview", "risk", "escalation", "coordinationEscalation", "source"]) as NonNullable<import("./contract").PendingRequests["guardrails"]>[number]
+  return displayFields(value, ["id", "created", "sessionID", "rootSessionID", "action", "resources", "ruleIDs", "reason", "standard", "hardReview", "risk", "escalation", "coordinationEscalation", "source"]) as NonNullable<import("./contract").PendingRequests["guardrails"]>[number]
 }
 
 function projectReview(value: unknown) {
@@ -595,6 +599,8 @@ export class BackendController {
         const native = await connectNative(endpoint, {
           signal: attempt.abort.signal,
           fetch: this.options.fetch,
+          socket: this.options.socket,
+          directory: this.options.cwd,
           version: selection.mode === "own" ? binary.version : undefined,
           log: this.options.log,
           onEvent: (event) => active() ? this.options.onEvent?.(event) : undefined,
@@ -763,6 +769,52 @@ export class BackendController {
     return this.use("The Session could not be read. Refresh to retry.", async (api, signal, revision) =>
       ({ revision, item: projectSessionRecord(sessionID, await api.session.get({ sessionID }, { signal })) }),
     { changed: "The backend connection changed while the Session was read. Refresh to retry." })
+  }
+
+  async interactionStatus(input: unknown) {
+    checkedObject(input, { sessionID, revision: isRevision })
+    const revision = input.revision
+    if (!isRevision(revision)) throw new DesktopError("Refresh the connection before reading interaction status.")
+    const path = { sessionID: session(input.sessionID) }
+    return this.use("Interaction status could not be read.", (api, signal) => api.sessionInteraction.status(path, { signal }), { revision })
+  }
+
+  async interactionPreview(input: unknown) {
+    checkedObject(input, { sessionID, revision: isRevision, generation: interactionGeneration })
+    const { revision, generation } = input
+    if (!isRevision(revision) || !interactionGeneration(generation)) throw new DesktopError("Choose the current interaction preview.")
+    const query = { sessionID: session(input.sessionID), generation }
+    return this.use("Interaction preview could not be read.", (api, signal) => api.sessionInteraction.preview(query, { signal }), { revision })
+  }
+
+  async interactionStop(input: unknown) {
+    checkedObject(input, { sessionID, revision: isRevision, generation: interactionGeneration })
+    const { revision, generation } = input
+    if (!isRevision(revision) || !interactionGeneration(generation)) throw new DesktopError("Choose the current interaction to stop.")
+    const request = { sessionID: session(input.sessionID), generation }
+    await this.use("Stop was not confirmed. Check the reported status.", (api, signal) => api.sessionInteraction.stop(request, { signal }), { revision })
+  }
+
+  async interactionResume(input: unknown) {
+    checkedObject(input, { sessionID, revision: isRevision, generation: interactionGeneration })
+    const { revision, generation } = input
+    if (!isRevision(revision) || !interactionGeneration(generation)) throw new DesktopError("Choose the current interaction to resume.")
+    const request = { sessionID: session(input.sessionID), generation }
+    await this.use("Resume was not confirmed. Check the reported status.", (api, signal) => api.sessionInteraction.resume(request, { signal }), { revision })
+  }
+
+  async interactionRequest(input: unknown) {
+    checkedObject(input, { sessionID, revision: isRevision, payload: object })
+    const revision = input.revision
+    const proposal = decodeInteractionRequest(input.payload)
+    if (!isRevision(revision) || proposal._tag === "None" || (proposal.value.url !== undefined && !chromeInteractionURL(proposal.value.url)))
+      throw new DesktopError("Choose a valid local interaction proposal.")
+    const path = { sessionID: session(input.sessionID) }
+    await this.use("The request was not confirmed. Check the reported status.", (api, signal) => {
+      const endpoint = this.current?.endpoint
+      if (!endpoint || !isLoopbackSelection(endpoint.url)) throw new DesktopError("Request interaction from the machine that runs the backend.")
+      return api.sessionInteraction.request({ ...path, payload: proposal.value }, { signal })
+    }, { revision })
   }
 
   private projectAutonomy(value: Awaited<ReturnType<Native["api"]["session"]["autonomy"]["get"]>>) {
@@ -1131,8 +1183,8 @@ export class BackendController {
     const changed = "The system change was not confirmed. Refresh status before retrying."
     return this.use(changed, async (api, signal, _revision, ensureCurrent) => {
       const location = await parityLocation(api, signal, modelSource(request.sessionID ?? (request.directory ? { directory: request.directory } : undefined)))
-      const sessionID = request.sessionID!
       const options = { signal }
+      const sessionID = request.sessionID!
       let pairing: SystemSnapshot["pairing"]
       ensureCurrent(changed)
       switch (request.kind) {
@@ -1751,24 +1803,26 @@ export class BackendController {
       if (guardrails !== undefined && !Array.isArray(guardrails)) throw new DesktopError("The backend returned invalid guardrail requests.")
       if (reviews !== undefined && !Array.isArray(reviews)) throw new DesktopError("The backend returned invalid review items.")
       const decided = object(status) && familyID(status.rootSessionID) && optional(status.decisions, (items) => Array.isArray(items) && items.length <= 1000 && items.every((item) => object(item) && familyID(item.sessionID) && count(item.created) && nonempty(item.requestID) && string(item.reply)))
-        ? { rootSessionID: status.rootSessionID, guardrailDecisions: ((status.decisions ?? []) as unknown[]).map((item) => displayFields(item, ["sessionID", "created", "requestID", "reply", "authority", "choice", "confidence", "grades", "ruleIDs", "source"])) }
+        ? { rootSessionID: status.rootSessionID, guardrailDecisions: ((status.decisions ?? []) as unknown[]).map((item) => displayFields(item, ["sessionID", "created", "requestID", "reply", "authority", "choice", "confidence", "grades", "ruleIDs", "source", "reason"])) }
         : {}
       return { sessionID, revision, permissions, forms, ...(questions.length ? { questions } : {}), ...(guardrails?.length ? { guardrails: guardrails.map(projectGuardrail) } : {}), ...(reviews?.length ? { reviews: reviews.map(projectReview) } : {}), ...decided }
     })
   }
 
   async reply(input: unknown) {
-    if (object(input) && (input.kind === "guardrail" || input.kind === "review")) {
-      const answer = mutation<Extract<RequestReply, { kind: "guardrail" | "review" }>>(input, { guardrail: { requestID: idInput, reply: (value) => literal(value, ["once", "always", "reject"]) }, review: { itemID: idInput, decision: reviewDecision } }, { sessionID: (value) => { session(value); return true } })
+    if (object(input) && (input.kind === "guardrail" || input.kind === "guardrail-recovery" || input.kind === "review")) {
+      const answer = mutation<Extract<RequestReply, { kind: "guardrail" | "guardrail-recovery" | "review" }>>(input, { guardrail: { requestID: idInput, reply: (value) => literal(value, ["once", "always", "reject"]) }, "guardrail-recovery": { requestID: idInput, action: (value) => literal(value, ["cancel", "retry"]) }, review: { itemID: idInput, decision: reviewDecision } }, { sessionID: (value) => { session(value); return true } })
       const changed = "The answer was not confirmed before the connection changed. Refresh requests to see whether it was applied."
       await this.use("The answer was not confirmed. Refresh requests to see whether it was applied.", async (api, signal, _revision, ensureCurrent) => {
-        const target = answer.kind === "guardrail"
+        const target = answer.kind !== "review"
           ? (await api.guardrail.request.list({ sessionID: answer.sessionID }, { signal })).find((item) => item.id === answer.requestID)
           : (await api.review.list({ sessionID: answer.sessionID }, { signal })).find((item) => item.itemID === answer.itemID)
         if (!target) throw new DesktopError("This request is no longer pending. Refresh requests.")
         session(target.sessionID)
         ensureCurrent(unsent)
         if (answer.kind === "guardrail") await api.guardrail.request.reply({ sessionID: target.sessionID, requestID: answer.requestID, reply: answer.reply }, { signal })
+        else if (answer.kind === "guardrail-recovery" && answer.action === "cancel") await api.guardrail.request.cancel({ sessionID: target.sessionID, requestID: answer.requestID }, { signal })
+        else if (answer.kind === "guardrail-recovery") await api.guardrail.request.retry({ sessionID: target.sessionID, requestID: answer.requestID }, { signal })
         else await api.review.decide({ sessionID: target.sessionID, itemID: answer.itemID, decision: answer.decision }, { signal })
       }, { revision: answer.revision, changed })
       return null
@@ -1868,6 +1922,42 @@ export class BackendController {
       const items = await api.session.pending.list({ sessionID }, { signal })
       if (!Array.isArray(items)) throw new DesktopError("The backend returned invalid pending inputs. Refresh to retry.")
       return { revision, sessionID, items: items.map((item) => pendingInput(item, sessionID)) }
+    })
+  }
+
+  async removePending(input: unknown) {
+    const request = pendingAction(input)
+    await this.use("The pending message could not be removed. It may no longer be pending.", (api, signal) => api.session.pending.remove(request, { signal }))
+  }
+
+  async steerPending(input: unknown) {
+    const request = pendingAction(input)
+    await this.use("The pending message could not be steered. It may no longer be pending.", (api, signal) => api.session.pending.steer(request, { signal }))
+  }
+
+  async deleteMessage(input: unknown) {
+    if (!object(input) || !isRevision(input.revision)) throw new DesktopError("Refresh the Session before deleting a message.")
+    const { revision, ...action } = input
+    const request = pendingAction(action)
+    await this.use("The backend did not confirm deletion. Refresh before trying again.", async (api, signal) => {
+      try { await api.session.deleteMessage(request, { signal }) }
+      catch (cause) {
+        if (object(cause) && cause._tag === "MessageDeleteRefusedError") {
+          if (cause.reason === "read") throw new DesktopError("YCoding has already read this message.")
+          if (cause.reason === "not_owned") throw new DesktopError("You can only delete your own messages.")
+        }
+        if (object(cause) && cause._tag === "MessageNotFoundError") throw new DesktopError("This message is no longer available.")
+        throw cause
+      }
+    }, { revision })
+  }
+
+  async sessionAttachment(input: unknown): Promise<SessionAttachment> {
+    const request = attachmentRead(input)
+    return this.use("The attachment could not be read.", async (api, signal, revision) => {
+      const file = await api.session.attachment.read(request, { signal })
+      if (!object(file) || !nonempty(file.mime) || !count(file.bytes) || typeof file.data !== "string") throw new DesktopError("The backend returned an invalid attachment.")
+      return { revision, sessionID: request.sessionID, digest: request.digest, mime: file.mime, bytes: file.bytes, data: file.data }
     })
   }
 

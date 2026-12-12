@@ -9,6 +9,8 @@ export type IconName =
   | "devices"
   | "menu"
   | "close"
+  | "more"
+  | "trash"
   | "sun"
   | "moon"
   | "monitor"
@@ -69,6 +71,8 @@ export type IconName =
   | "paperclip"
   | "hand"
   | "arrow-up-right"
+  | "code"
+  | "wrap"
 
 const paths: Record<IconName, readonly string[]> = {
   terminal: ["M4 7l4 5-4 5", "M12 17h8"],
@@ -79,6 +83,8 @@ const paths: Record<IconName, readonly string[]> = {
   devices: ["M3 5h10v10H3z", "M15 8h6v11h-6z", "M6 18h4"],
   menu: ["M4 7h16", "M4 12h16", "M4 17h16"],
   close: ["M6 6l12 12", "M18 6L6 18"],
+  more: ["M5 12h.01", "M12 12h.01", "M19 12h.01"],
+  trash: ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13", "M10 10v6", "M14 10v6"],
   sun: ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M12 2v2", "M12 20v2", "M2 12h2", "M20 12h2", "M5 5l1.5 1.5", "M17.5 17.5L19 19", "M19 5l-1.5 1.5", "M6.5 17.5L5 19"],
   moon: ["M20.35 14.15A8.5 8.5 0 1 1 9.85 3.65a7 7 0 0 0 10.5 10.5z"],
   monitor: ["M3 4.5h18v11H3z", "M9 19.5h6", "M12 15.5v4"],
@@ -139,6 +145,8 @@ const paths: Record<IconName, readonly string[]> = {
   paperclip: ["M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"],
   hand: ["M8 12V6a1.5 1.5 0 0 1 3 0v5", "M11 11V4.5a1.5 1.5 0 0 1 3 0V11", "M14 11V6a1.5 1.5 0 0 1 3 0v8a7 7 0 0 1-7 7h-.5a6 6 0 0 1-5-2.7L3 14.5a1.5 1.5 0 0 1 2.4-1.7L8 15.5"],
   "arrow-up-right": ["M7 17L17 7", "M7 7h10v10"],
+  code: ["M8 7l-5 5 5 5", "M16 7l5 5-5 5", "M14 4l-4 16"],
+  wrap: ["M4 6h16", "M4 12h12a3 3 0 0 1 0 6h-4", "M14 15.5l-2 2.5 2 2.5", "M4 18h4"],
 }
 
 export function Icon(props: { readonly name: IconName; readonly size?: number; readonly class?: string }): JSX.Element {

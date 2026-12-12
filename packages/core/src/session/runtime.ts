@@ -97,7 +97,7 @@ import { FSUtil } from "../fs-util"
 import { Image } from "../image"
 import { InstructionDiscovery } from "../instruction-discovery"
 import { Instructions } from "../instructions"
-import { Mime } from "../mime"
+import { Mime } from "@ycoding-ai/schema/mime"
 import type { EventLog } from "@ycoding-ai/schema/event-log"
 import { Skill } from "../skill"
 import { SessionSkill } from "./skill"
@@ -288,8 +288,17 @@ export class DestinationNotDirectoryError extends Schema.TaggedErrorClass<Destin
 export class SessionPlacementConflictError extends Schema.TaggedErrorClass<SessionPlacementConflictError>()(
   "Session.SessionPlacementConflictError", { sessionID: SessionSchema.ID },
 ) {}
+export const PendingInputNotFoundError = SessionPending.NotFoundError
+export type PendingInputNotFoundError = SessionPending.NotFoundError
+export const PendingInputInvalidError = SessionPending.InvalidError
+export type PendingInputInvalidError = SessionPending.InvalidError
 export const MessageNotFoundError = SessionRevert.MessageNotFoundError
 export type MessageNotFoundError = SessionRevert.MessageNotFoundError
+
+export class MessageDeleteRefusedError extends Schema.TaggedErrorClass<MessageDeleteRefusedError>()(
+  "Session.MessageDeleteRefusedError",
+  { sessionID: SessionSchema.ID, messageID: SessionMessage.ID, reason: SessionMessage.DeleteRefusal },
+) {}
 
 export type Error =
   | NotFoundError
@@ -298,6 +307,8 @@ export type Error =
   | MessageDecodeError
   | OperationUnavailableError
   | PromptConflictError
+  | PendingInputNotFoundError
+  | PendingInputInvalidError
   | SyntheticConflictError
   | AttachmentError
   | CompactionConflictError
@@ -365,6 +376,10 @@ export interface Interface {
     sessionID: SessionSchema.ID
     messageID: SessionMessage.ID
   }) => Effect.Effect<SessionMessage.Info | undefined>
+  readonly deleteMessage: (input: {
+    sessionID: SessionSchema.ID
+    messageID: SessionMessage.ID
+  }) => Effect.Effect<void, NotFoundError | MessageNotFoundError | MessageDeleteRefusedError>
   readonly context: (
     sessionID: SessionSchema.ID,
   ) => Effect.Effect<SessionMessage.Info[], NotFoundError | MessageDecodeError>
@@ -378,6 +393,16 @@ export interface Interface {
    * unhandled compaction barriers.
    */
   readonly pending: (sessionID: SessionSchema.ID) => Effect.Effect<SessionPending.Info[], NotFoundError>
+  /** Removes one unconsumed user input; it never becomes a message and nothing is woken or interrupted. */
+  readonly withdrawPending: (input: {
+    sessionID: SessionSchema.ID
+    inputID: SessionMessage.ID
+  }) => Effect.Effect<void, NotFoundError | PendingInputNotFoundError | PendingInputInvalidError>
+  /** Makes one unconsumed user input a steer and wakes the Session so it promotes at the next safe boundary. */
+  readonly steerPending: (input: {
+    sessionID: SessionSchema.ID
+    inputID: SessionMessage.ID
+  }) => Effect.Effect<void, NotFoundError | PendingInputNotFoundError | PendingInputInvalidError>
   /**
    * Durable, ordered session log read. Replays durable session events after
    * the exclusive `after` cursor, emits a `Synced` marker at the captured
@@ -2172,6 +2197,24 @@ const layer = Layer.effect(
         const stored = yield* store.message(input.messageID)
         return stored?.sessionID === input.sessionID ? stored.message : undefined
       }),
+      deleteMessage: Effect.fn("Session.deleteMessage")(function* (input) {
+        yield* result.get(input.sessionID)
+        let refusal: MessageNotFoundError | MessageDeleteRefusedError | undefined
+        const deleted = yield* events.publishBatch([
+          { definition: SessionEvent.InputDeleted, data: { sessionID: input.sessionID, inputID: input.messageID } },
+        ], {
+          when: Effect.gen(function* () {
+            const message = yield* result.message(input)
+            if (message === undefined) refusal = new MessageNotFoundError(input)
+            else if (message.type !== "user" || message.metadata?.inputOrigin !== "direct")
+              refusal = new MessageDeleteRefusedError({ ...input, reason: "not_owned" })
+            else if (message.time.consumed !== undefined)
+              refusal = new MessageDeleteRefusedError({ ...input, reason: "read" })
+            return refusal === undefined
+          }),
+        })
+        if (deleted.length === 0 && refusal) yield* refusal
+      }),
       context: Effect.fn("Session.context")(function* (sessionID) {
         yield* result.get(sessionID)
         return yield* store.context(sessionID)
@@ -2213,6 +2256,38 @@ const layer = Layer.effect(
         yield* result.get(sessionID)
         return yield* SessionPending.list(db, sessionID)
       }),
+      withdrawPending: Effect.fn("Session.withdrawPending")((input) =>
+        Effect.uninterruptible(
+          Effect.gen(function* () {
+            yield* result.get(input.sessionID)
+            yield* SessionPending.withdraw(db, events, input.sessionID, input.inputID)
+          }),
+        ),
+      ),
+      steerPending: Effect.fn("Session.steerPending")((input) =>
+        Effect.uninterruptible(
+          Effect.gen(function* () {
+            yield* result.get(input.sessionID)
+            yield* SessionPending.steer(db, events, input.sessionID, input.inputID).pipe(
+              Effect.ensuring(
+                Effect.suspend(() =>
+                  activeShells.has(input.sessionID)
+                    ? Effect.void
+                    : execution.wake(input.sessionID).pipe(
+                        Effect.catchTag("Session.ScopeUnavailableError", (error) =>
+                          Effect.logError("Could not wake steered Session input", {
+                            sessionID: input.sessionID,
+                            inputID: input.inputID,
+                            error,
+                          }),
+                        ),
+                      ),
+                ),
+              ),
+            )
+          }),
+        ),
+      ),
       log: (input) =>
         Stream.unwrap(
           result
@@ -2282,12 +2357,12 @@ const layer = Layer.effect(
                       : undefined
                     const metadata = {
                       ...(shared
-                        ? { ...Object.fromEntries(Object.entries(input.metadata ?? {}).filter(([key]) => key !== "remoteMcp" && key !== "nativeSource")), sharedContext: shared.sharedContext }
+                        ? { ...Object.fromEntries(Object.entries(input.metadata ?? {}).filter(([key]) => key !== "remoteMcp" && key !== "nativeSource" && key !== "dotsInput")), sharedContext: shared.sharedContext }
                         : Object.fromEntries(
-                            Object.entries(input.metadata ?? {}).filter(([key]) => key !== "sharedContext" && key !== "remoteMcp" && key !== "nativeSource"),
+                            Object.entries(input.metadata ?? {}).filter(([key]) => key !== "sharedContext" && key !== "remoteMcp" && key !== "nativeSource" && key !== "dotsInput"),
                           )),
                       inputOrigin: input.origin ?? "direct",
-                      ...(input.native ? { nativeSource: input.native.source } : {}),
+                      ...(input.native ? { nativeSource: input.native.source, dotsInput: SessionMessage.DotsInput.make({ origin: "dots-native", delivery: input.delivery ?? "steer" }) } : {}),
                     }
                     const admitted = yield* Effect.gen(function* () {
                       const existing = yield* SessionPending.lookup(db, input.sessionID, messageID)

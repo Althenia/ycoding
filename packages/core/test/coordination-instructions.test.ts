@@ -76,6 +76,8 @@ test("Project owners and executors recover within their roles before escalating 
   for (const role of ["master", "supervisor", "executor"] as const) {
     const value = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make(role))))[0]?.value)
     for (const rule of [
+      "Obey the user's explicit directives and never argue with the user; state a verified technical risk plainly once if needed, then execute the chosen direction.",
+      "Work fast, reliably, and proactively toward the user's goal: decide reversible local choices from evidence and exhaust compliant local diagnosis and recovery on errors, conflicts, and failing checks before escalating.",
       "Use live evidence and permitted tools to settle routine choices within your authority.",
       "Keep independent authorized work moving while an affected lane waits.",
       "Report a blocker only after reasonable recovery, naming the blocked action and target, verified evidence, and the decision or input needed.",
@@ -112,17 +114,52 @@ test("Master instructions require supervision, evidence review and reasoned esca
   for (const text of removed) expect([text, CoordinationInstructions.content.includes(text)]).toEqual([text, false])
 })
 
-test("the Master owns members directly by default and adds a supervisor only for sustained parallel work", () => {
+test("the Master delegates all project work through supervisors (including a single member) with no direct-master default or three-member threshold", async () => {
+  const delegationRule =
+    "When the coordinator is instructed to do project work, delegate it. The master coordinates and delegates to the appropriate supervisor/owner; that supervisor creates, updates, or steers suitable member sessions, and those members execute, verify, and deliver. The master does not do project work or directly create, steer, update, or manage member sessions."
   for (const instruction of [
-    "As Master, decompose the user's work into independent scopes without waiting to be asked",
-    "Default to direct Master → member ownership",
-    "launch a supervisor subagent only when coordinating more than three long-running parallel members",
+    "As Master, decompose the user's work into independent scopes without waiting to be asked and delegate each scope (including single-member work) to the appropriate supervisor/owner, using `assign` to establish or transfer supervisor ownership.",
     "The Project hierarchy is Master → recorded owner → executor",
-    "Directly manage Sessions owned by the Master",
-    "use `create` with `directory` for a chosen folder or with `projectID` for an existing repository Project's canonical directory",
-    "for supervisor-owned Sessions, route everything through their recorded supervisor rather than relaying their routine events, and handle only their escalations and integration",
+    "When member placement is specified, use `directory` for a chosen folder or `projectID` for an existing repository Project's canonical directory.",
+    "For supervisor-owned Sessions, route everything through their recorded supervisor rather than directly creating, steering, updating, or managing member sessions or relaying routine events, and handle only their escalations and integration",
     "keep advancing independent work",
   ]) expect(CoordinationInstructions.content).toContain(instruction)
+  once(CoordinationInstructions.content, delegationRule)
+  for (const role of ["master", "supervisor"] as const) {
+    const value = Schema.decodeUnknownSync(Schema.String)(
+      (await Effect.runPromise(Instructions.read(CoordinationInstructions.make(role))))[0]?.value,
+    )
+    once(value, delegationRule)
+    for (const conflicting of [
+      "Default to direct Master",
+      "Master -> member by default",
+      "Master → member by default",
+      "more than three long-running parallel members",
+      "launch a supervisor subagent only",
+      "Directly manage Sessions owned by the Master",
+      "give each scope its own member Session through `create`",
+      "Create members or attach",
+      "manage directly owned Sessions",
+      "As Master, use `create`",
+      "As Master, use `attach`",
+      "Only the Master attaches Sessions",
+      "only the Master uses `release`",
+      "Only the Master removes a Project member",
+      "attach existing root Sessions with `attach`",
+      "Remove a settled, verified-complete member that is integrated or finished with `remove`",
+      "optional `ownerSessionID`",
+      "Send member messages yourself.",
+      "supervisors attach",
+      "supervisors remove",
+      "supervisors release",
+    ]) expect(value).not.toContain(conflicting)
+  }
+  for (const coordinating of [false, true]) {
+    const value = Schema.decodeUnknownSync(Schema.String)(
+      (await Effect.runPromise(Instructions.read(CoordinationInstructions.make("executor", coordinating))))[0]?.value,
+    )
+    expect(value).not.toContain(delegationRule)
+  }
   expect(CoordinationInstructions.content).not.toContain("launch an owner subagent for each")
   expect(CoordinationInstructions.content).not.toContain("Main")
 })
@@ -134,8 +171,13 @@ test("supervisors stay responsible for controlled Sessions until verified comple
     "act on each in the turn it arrives",
     "Supervisors cannot release themselves.",
   ]) expect(CoordinationInstructions.content).toContain(instruction)
+  const supervisorContentBoundary =
+    "A supervisor cannot call the `project` tool's Master-only create, attach, assign (including transfers), release, or remove operations; within authorized routes, a supervisor reuses a suitable owned member when available and steers, updates, or acts on owned member Sessions via `send`, `model`, `answer`, `inspect`, `escalate`, `interrupt`, and `list`."
   const entries = await Effect.runPromise(Instructions.read(CoordinationInstructions.make("supervisor")))
-  expect(entries[0]?.value).toContain("You cannot assign, transfer or release ownership or create members.")
+  expect(entries[0]?.value).toContain(supervisorContentBoundary)
+  expect(entries[0]?.value).toContain("you cannot call the `project` tool's Master-only create, attach, assign (including transfers), release, or remove operations.")
+  expect(entries[0]?.value).not.toContain("You cannot assign, transfer or release ownership or create members.")
+  expect(entries[0]?.value).not.toContain("Supervisors cannot create, attach, assign, transfer, release, or remove Project members.")
   once(Schema.decodeUnknownSync(Schema.String)(entries[0]?.value), [
     "As a supervisor, resolve your members' routine issues and judgment calls yourself within your existing authority, including scope inside the assignment, ordering, check scheduling, retries, and member requests through `answer`.",
     "As a supervisor, take to the Master only a real blocker you cannot resolve within that authority or a coordination need across members, with evidence and a recommendation.",
@@ -184,7 +226,7 @@ test("controller guidance separates orchestration from member execution and nati
     once(value, [
       "Do not execute a member's task, take over its tools, or control its subagents.",
       "As Master or supervisor, coordinate only: never edit files, apply patches, commit, run builds or commands that change the Project, or otherwise change a member's work; the runtime withholds `edit`, `write` and `patch` from you and allows you only read-only shell commands, and member Sessions make every Project change.",
-      "Coordination stays yours: create and assign members, `send`, `list` and `inspect`, `answer` and `escalate` through native controls, inspect files, diffs, logs and state read-only, and schedule the checks members run.",
+      "Coordination stays yours within your recorded role: assign supervisor ownership at the Master, steer and update owned member Sessions as supervisor, `list` and `inspect`, `answer` and `escalate` through native controls, inspect files, diffs, logs and state read-only, and coordinate the checks members run.",
     ].join(" "))
     expect(entries[0]?.value).toContain("Verify assignments and completion evidence against the user's current direction.")
     expect(entries[0]?.value).toContain("Decide escalations only within recorded authority and the native decision policy.")
@@ -257,54 +299,56 @@ test("controller recovery reconciles uncertain work once without polling or repl
   for (const instruction of [
     "Detect stuck, hung or looping work from reported state and evidence; reconcile current state before one bounded recovery attempt through existing native controls.",
     "If recovery fails or its outcome is uncertain, report the blocker with evidence and continue independent authorized work; never poll, repeatedly wake, or replay an uncertain action.",
-    "Release only settled ownership after verification; use existing non-destructive controls and never delete Session or Project history as cleanup.",
+    "Keep every ownership and lifecycle boundary non-destructive and preserve Session and Project histories intact without deleting history as cleanup",
     "Reconcile an uncertain action before repeating it: re-read state with `list` or `inspect` and never replay a create, send, or decision whose outcome is unknown.",
   ]) once(CoordinationInstructions.content, instruction)
 })
 
-test("the Master removes settled completed members while keeping histories and refusing unfinished work", async () => {
+test("coordination instructions enforce owner-routed boundaries, preserve histories, and claim no unsupported supervisor capabilities", async () => {
   const content = CoordinationInstructions.content
   for (const text of [
-    "Only the Master removes a Project member",
-    "supervisors cannot remove members",
-    "preserves its Session and Project histories",
-    "A completed child or `task_complete` is not whole delivery completion",
-    "Keep `release` as parking ownership while the member stays on the roster",
-    "Refuse removal while the member has unfinished work or any request is pending anywhere in its family",
+    "A supervisor cannot call the `project` tool's Master-only create, attach, assign (including transfers), release, or remove operations; within authorized routes, a supervisor reuses a suitable owned member when available and steers, updates, or acts on owned member Sessions via `send`, `model`, `answer`, `inspect`, `escalate`, `interrupt`, and `list`.",
+    "Coordinate all Project work through the established authorized owner route rather than directly creating, steering, updating, attaching, releasing, or removing member Sessions at the Master; use `assign` only to establish or transfer supervisor ownership to a live supervisor subagent the Master launched, and keep read-only oversight, escalations, and integration review at the Master.",
+    "preserve Session and Project histories intact without deleting history as cleanup",
+    "a completed child or `task_complete` is not whole delivery completion",
+    "unfinished member work or pending family requests stay open with their recorded owner until settled",
   ]) once(content, text)
   const supervisor = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make("supervisor"))))[0]?.value)
-  expect(supervisor).toContain("supervisors cannot remove members")
+  expect(supervisor).toContain("A supervisor cannot call the `project` tool's Master-only create, attach, assign (including transfers), release, or remove operations;")
+  expect(supervisor).toContain("within authorized routes, a supervisor reuses a suitable owned member when available")
+  expect(supervisor).not.toContain("Supervisors cannot create, attach, assign, transfer, release, or remove Project members.")
   const executor = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make("executor"))))[0]?.value)
-  expect(executor).not.toContain("removes a Project member")
+  expect(executor).not.toContain("Coordinate all Project work through the established authorized owner route")
 })
 
-test("the Master role line directs removal of settled members and the supervisor line does not", async () => {
+test("the Master role line directs owner-routed supervision, escalation and history preservation without direct member mutations", async () => {
   const read = async (role: "master" | "supervisor") =>
     Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make(role))))[0]?.value)
   const prefix = (value: string) => value.slice(0, value.indexOf("Coordinate and supervise only"))
   const master = prefix(await read("master"))
   expect(master).toContain("Project role: Master.")
-  expect(master).toContain("remove")
-  expect(master).toContain("verified-complete")
-  expect(master).toContain("integrated or finished")
-  expect(master).toContain("ending recorded ownership")
-  expect(master).toContain("preserving Session and Project histories")
-  expect(prefix(await read("supervisor"))).not.toContain("remove")
+  expect(master).toContain("Coordinate through the established authorized owner route without directly creating, steering, updating, attaching, releasing, or removing member Sessions")
+  expect(master).toContain("assign and transfer supervisor ownership")
+  expect(master).toContain("keep read-only oversight")
+  expect(master).toContain("handle escalations and integration for delegated work")
+  expect(master).toContain("preserving Session and Project histories without deleting history or cancelling active work")
+  for (const directMutation of ["`attach`", "`remove`", "`release`", "`create`", "Create members"]) expect(master).not.toContain(directMutation)
+  const supervisorPrefix = prefix(await read("supervisor"))
+  expect(supervisorPrefix).toContain("reuse a suitable owned member when available and steer or update owned member Sessions within authorized routes; you cannot call the `project` tool's Master-only create, attach, assign (including transfers), release, or remove operations.")
+  for (const forbiddenOp of ["`attach`", "`remove`", "`release`", "`create`"]) expect(supervisorPrefix).not.toContain(forbiddenOp)
 })
 
 
-test("the Master attaches existing root Sessions and keeps standalone storage out of Projects", async () => {
+test("coordination instructions keep standalone storage out of Projects and never instruct direct Master attach", async () => {
   const read = async (role: "master" | "supervisor" | "executor") =>
     Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make(role))))[0]?.value)
   for (const text of [
-    "As Master, use `attach` with `sessionID` and optional `ownerSessionID` to bring an existing root Session into the Project at its recorded directory instead of creating a duplicate; it keeps its Location, model, history, autonomy modes and running work, and an outside directory still needs its native `external_directory` approval.",
-    "Only the Master attaches Sessions; supervisors cannot attach members.",
-    "`remove` is the non-destructive detach: it leaves the Session, its work and its history intact.",
     "Sessions with `scope: standalone` are internal restricted storage, never Project members.",
   ]) once(CoordinationInstructions.content, text)
-  const prefix = (value: string) => value.slice(0, value.indexOf("Coordinate and supervise only"))
-  const master = prefix(await read("master"))
-  expect(master).toContain("attach existing root Sessions with `attach`")
-  expect(prefix(await read("supervisor"))).not.toContain("`attach`")
+  const master = await read("master")
+  expect(master).not.toContain("`attach`")
+  expect(master).not.toContain("`remove`")
+  expect(master).not.toContain("`release`")
+  expect(await read("supervisor")).not.toContain("`attach`")
   expect(await read("executor")).not.toContain("`attach`")
 })

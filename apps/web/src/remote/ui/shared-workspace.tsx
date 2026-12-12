@@ -1,8 +1,10 @@
-import { createMemo, createSignal, createUniqueId, For, Show, type JSX } from "solid-js"
+import { createMemo, createSignal, createUniqueId, For, onCleanup, Show, type JSX } from "solid-js"
 import { parseUnifiedPatch, summarizeFileChanges } from "../file-change-diff"
 import { CustomSelect } from "../../ui/custom-select"
 import { Icon, type IconName } from "../../ui/icon"
 import { Markdown } from "./markdown"
+import { ProviderLogo } from "./provider-logo"
+import { copyText } from "./clipboard"
 import "../../styles/workspace-shell.css"
 
 type CompanionTab = "activity" | "running" | "changes" | "context"
@@ -77,7 +79,7 @@ export function SharedChangesSurface(props: { readonly files: readonly SharedFil
 
 export function SharedContextRingButton(props: { readonly fraction?: number; readonly stale?: boolean; readonly label: JSX.Element; readonly ariaLabel: string; readonly ariaDescription?: string; readonly ariaControls?: string; readonly expanded: boolean; readonly class?: string; readonly onClick: () => void }): JSX.Element {
   return <button type="button" class={props.class} aria-label={props.ariaLabel} aria-description={props.ariaDescription} aria-controls={props.ariaControls} aria-expanded={props.expanded} data-level={(props.fraction ?? 0) >= 0.9 ? "danger" : (props.fraction ?? 0) >= 0.7 ? "warn" : "ok"} data-stale={props.stale ? "true" : undefined} onClick={props.onClick}>
-    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" pathLength="100" fill="none" stroke="var(--yc-border-strong)" stroke-width="2" /><circle class="rl-ring-value" cx="12" cy="12" r="9" pathLength="100" fill="none" stroke="var(--rl-ring-stroke, var(--yc-green-strong))" stroke-width="2" stroke-dasharray={`${Math.min(100, Math.max(0, (props.fraction ?? 0) * 100))} 100`} /></svg><span>{props.label}</span>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" pathLength="100" fill="none" stroke="var(--yc-line-field)" stroke-width="2" /><circle class="rl-ring-value" cx="12" cy="12" r="9" pathLength="100" fill="none" stroke="var(--rl-ring-stroke, var(--yc-green-ink))" stroke-width="2" stroke-dasharray={`${Math.min(100, Math.max(0, (props.fraction ?? 0) * 100))} 100`} /></svg><span>{props.label}</span>
   </button>
 }
 
@@ -139,12 +141,117 @@ export const WORKSPACE_DESTINATIONS = [
   { id: "settings", label: "Settings", icon: "settings", route: "/remote/settings", desktopRoute: "/settings" },
 ] as const
 
-export function SharedWorkspaceFrame(props: { readonly railClass?: string; readonly railLabel?: string; readonly railHeader: JSX.Element; readonly newChat: JSX.Element; readonly railBody: JSX.Element; readonly railBodyRef?: (element: HTMLDivElement) => void; readonly railBodyInert?: boolean; readonly railNavigation: JSX.Element; readonly machineName?: JSX.Element; readonly machineMeta?: JSX.Element; readonly machineAction?: JSX.Element; readonly topHeader?: JSX.Element; readonly connectionStrip?: JSX.Element; readonly workspaceClass?: string; readonly mainID?: string; readonly mainClass?: string; readonly mainRef?: (element: HTMLElement) => void; readonly workspaceAside?: JSX.Element; readonly companion?: JSX.Element; readonly children: JSX.Element }): JSX.Element {
-  return <><aside id="session-rail" class={props.railClass ?? "workspace__rail"} aria-label={props.railLabel ?? "Workspace navigation"}>
+export function SharedWorkspaceFrame(props: { readonly activityBar?: JSX.Element; readonly railClass?: string; readonly railLabel?: string; readonly railHeader: JSX.Element; readonly newChat: JSX.Element; readonly railBody: JSX.Element; readonly railBodyRef?: (element: HTMLDivElement) => void; readonly railBodyInert?: boolean; readonly railNavigation?: JSX.Element; readonly machineName?: JSX.Element; readonly machineMeta?: JSX.Element; readonly machineAction?: JSX.Element; readonly topHeader?: JSX.Element; readonly connectionStrip?: JSX.Element; readonly workspaceClass?: string; readonly mainID?: string; readonly mainClass?: string; readonly mainRef?: (element: HTMLElement) => void; readonly workspaceAside?: JSX.Element; readonly companion?: JSX.Element; readonly children: JSX.Element }): JSX.Element {
+  return <>{props.activityBar}<aside id="session-rail" class={props.railClass ?? "workspace__rail"} aria-label={props.railLabel ?? "Workspace navigation"}>
     <div class="workspace__rail-head">{props.railHeader}{props.newChat}</div>
     <div ref={props.railBodyRef} class="workspace__rail-body" inert={props.railBodyInert}>{props.railBody}</div>
-    <div class="workspace__rail-navigation">{props.railNavigation}</div><Show when={props.machineName !== undefined}><div class="workspace__rail-footer"><span class="workspace-select__label">Selected machine</span><strong>{props.machineName}</strong>{props.machineMeta}{props.machineAction}</div></Show>
+    <Show when={props.railNavigation !== undefined}><div class="workspace__rail-navigation">{props.railNavigation}</div></Show><Show when={props.machineName !== undefined}><div class="workspace__rail-footer"><span class="workspace-select__label">Selected machine</span><strong>{props.machineName}</strong>{props.machineMeta}{props.machineAction}</div></Show>
   </aside>{props.topHeader}{props.connectionStrip}<div class={props.workspaceClass ?? "workspace"}><main id={props.mainID ?? "remote-main"} tabindex="-1" class={props.mainClass ?? "workspace__main"} ref={props.mainRef}>{props.children}</main>{props.workspaceAside}</div>{props.companion}</>
+}
+
+export type SharedHue = "green" | "mint" | "violet" | "teal" | "sky" | "amber" | "coral"
+
+export type SharedActivityItem = {
+  readonly id: string
+  readonly label: string
+  readonly icon: IconName
+  readonly href: string
+  readonly current: boolean
+  readonly placement?: "start" | "end"
+  readonly description?: string
+  readonly ariaLabel?: string
+  readonly badge?: { readonly count: number; readonly hue: "amber" | "mint"; readonly label: string }
+}
+
+export function SharedActivityBar(props: { readonly label: string; readonly items: readonly SharedActivityItem[]; readonly brand?: JSX.Element; readonly class?: string; readonly onNavigate?: (item: SharedActivityItem) => void }): JSX.Element {
+  const item = (entry: SharedActivityItem) => <li><a class="activity-bar__item" href={entry.href} data-destination={entry.id} aria-current={entry.current ? "page" : undefined} aria-label={entry.ariaLabel} aria-description={entry.description} onClick={(event) => {
+    if (!props.onNavigate || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    props.onNavigate(entry)
+  }}>
+    <span class="activity-bar__glyph" data-icon={entry.icon}><Icon name={entry.icon} size={20} /><Show when={entry.badge !== undefined && entry.badge.count > 0}><span class="activity-bar__badge" data-hue={entry.badge!.hue}><span aria-hidden="true">{entry.badge!.count}</span><span class="visually-hidden">{entry.badge!.label}</span></span></Show></span>
+    <span class="activity-bar__label">{entry.label}</span>
+  </a></li>
+  return <nav class={props.class ?? "activity-bar"} aria-label={props.label}>
+    <Show when={props.brand !== undefined}><div class="activity-bar__brand">{props.brand}</div></Show>
+    <ul class="activity-bar__list"><For each={props.items.filter((entry) => entry.placement !== "end")}>{item}</For><li class="activity-bar__spacer" aria-hidden="true" /><For each={props.items.filter((entry) => entry.placement === "end")}>{item}</For></ul>
+  </nav>
+}
+
+export type SharedTraceState = { readonly running: boolean; readonly branch: boolean; readonly junction?: number }
+
+export function SharedTrace(props: SharedTraceState): JSX.Element {
+  return <div class="trace" aria-hidden="true" data-run={String(props.running)} data-branch={String(props.branch)} style={props.junction === undefined ? undefined : { "--trace-junction": `${Math.round(props.junction * 100)}%` }}>
+    <span class="trace__rail" /><span class="trace__run" />
+    <span class="trace__branch"><svg viewBox="0 0 100 16" preserveAspectRatio="none" aria-hidden="true"><path d="M0 0 C6 0 10 9 16 9 L100 9" /></svg><span class="trace__branch-run" /></span>
+    <span class="trace__junction" />
+  </div>
+}
+
+export const LIST_WIDTH_STEP = 8
+
+export function clampListWidth(width: number, min: number, max: number): number {
+  return Math.min(Math.max(Math.round(width), min), max)
+}
+
+export function listWidthForKey(width: number, key: string, min: number, max: number): number | undefined {
+  if (key === "ArrowLeft") return clampListWidth(width - LIST_WIDTH_STEP, min, max)
+  if (key === "ArrowRight") return clampListWidth(width + LIST_WIDTH_STEP, min, max)
+  if (key === "Home") return min
+  if (key === "End") return max
+  return undefined
+}
+
+export type SharedListResize = { readonly width: number; readonly min: number; readonly max: number; readonly label: string; readonly onWidth: (width: number) => void }
+
+export function SharedListColumn(props: { readonly id: string; readonly label: string; readonly head?: JSX.Element; readonly tools?: JSX.Element; readonly foot?: JSX.Element; readonly children: JSX.Element; readonly class?: string; readonly bodyRef?: (element: HTMLDivElement) => void; readonly resize?: SharedListResize }): JSX.Element {
+  const [dragging, setDragging] = createSignal(false)
+  const startDrag = (event: PointerEvent & { readonly currentTarget: HTMLDivElement }) => {
+    const resize = props.resize
+    if (!resize || event.button !== 0) return
+    event.preventDefault()
+    const handle = event.currentTarget
+    const origin = event.clientX
+    const width = resize.width
+    const move = (next: PointerEvent) => resize.onWidth(clampListWidth(width + next.clientX - origin, resize.min, resize.max))
+    const end = () => {
+      setDragging(false)
+      handle.removeEventListener("pointermove", move)
+      handle.removeEventListener("pointerup", end)
+      handle.removeEventListener("pointercancel", end)
+    }
+    handle.setPointerCapture(event.pointerId)
+    setDragging(true)
+    handle.addEventListener("pointermove", move)
+    handle.addEventListener("pointerup", end)
+    handle.addEventListener("pointercancel", end)
+  }
+  return <aside id={props.id} class={props.class ?? "list-column"} aria-label={props.label} style={props.resize ? { "--list-column-size": `${props.resize.width}px` } : undefined}>
+    <Show when={props.head !== undefined}><div class="list-column__head">{props.head}</div></Show>
+    <Show when={props.tools !== undefined}><div class="list-column__tools">{props.tools}</div></Show>
+    <div ref={props.bodyRef} class="list-column__body">{props.children}</div>
+    <Show when={props.foot !== undefined}><div class="list-column__foot">{props.foot}</div></Show>
+    <Show when={props.resize}>{(resize) => <div class="list-column__resize" role="separator" aria-orientation="vertical" aria-label={resize().label} aria-controls={props.id} aria-valuenow={resize().width} aria-valuemin={resize().min} aria-valuemax={resize().max} tabindex="0" data-dragging={dragging() ? "true" : undefined} onPointerDown={startDrag} onKeyDown={(event) => {
+      const next = listWidthForKey(resize().width, event.key, resize().min, resize().max)
+      if (next === undefined) return
+      event.preventDefault()
+      resize().onWidth(next)
+    }} />}</Show>
+  </aside>
+}
+
+export type SharedSessionGroup<T> = { readonly id: string; readonly label: string; readonly icon?: IconName; readonly hue?: SharedHue; readonly items: readonly T[] }
+
+export function SharedSessionGroupHeading(props: { readonly id: string; readonly label: string; readonly count: number; readonly icon?: IconName; readonly hue?: SharedHue }): JSX.Element {
+  return <h3 class="session-group__head" id={props.id} data-hue={props.hue}><Show when={props.icon !== undefined}><Icon name={props.icon!} size={14} /></Show><span class="session-group__label">{props.label}</span><span class="session-group__count" aria-label={`${props.count} ${props.count === 1 ? "Session" : "Sessions"}`}>{props.count}</span></h3>
+}
+
+export function SharedSessionGroups<T>(props: { readonly label: string; readonly groups: readonly SharedSessionGroup<T>[]; readonly row: (item: T) => JSX.Element; readonly idPrefix?: string }): JSX.Element {
+  const prefix = () => props.idPrefix ?? "session-group"
+  return <div class="session-groups" role="group" aria-label={props.label}><For each={props.groups.filter((group) => group.items.length > 0)}>{(group) => <section class="session-group" aria-labelledby={`${prefix()}-${group.id}`}>
+    <SharedSessionGroupHeading id={`${prefix()}-${group.id}`} label={group.label} count={group.items.length} icon={group.icon} hue={group.hue} />
+    <ul class="session-group__rows"><For each={group.items}>{(entry) => <li>{props.row(entry)}</li>}</For></ul>
+  </section>}</For></div>
 }
 
 export function SharedCompanionSurface(props: { readonly active: CompanionTab; readonly onSelect: (tab: CompanionTab) => void; readonly headerActions?: JSX.Element; readonly policyActions?: JSX.Element; readonly onCloseTab?: (id: CompanionTab) => void; readonly onAddTab?: () => void; readonly beforeTabs?: JSX.Element; readonly activitySubtitle?: JSX.Element; readonly onRefresh?: () => void; readonly activityContent: JSX.Element; readonly runningContent?: JSX.Element; readonly changesContent: JSX.Element; readonly contextContent?: JSX.Element; readonly contextActions?: JSX.Element }): JSX.Element {
@@ -169,23 +276,47 @@ export function SharedLoadingSkeleton(props: { readonly kind?: "page" | "convers
   return <div class="rl-skeleton" data-kind={kind()} role="status" aria-live="polite"><span class="rl-skeleton__label">{props.label}</span><div class="rl-skeleton__grid" aria-hidden="true"><Show when={kind() === "conversation"}><div class="rl-skeleton__card"><span class="rl-skeleton__bar" data-width="short" /><span class="rl-skeleton__bar" /><span class="rl-skeleton__bar" data-width="medium" /></div><div class="rl-skeleton__card"><span class="rl-skeleton__bar" data-width="short" /><span class="rl-skeleton__bar" /></div></Show><Show when={kind() === "companion" || kind() === "list"}><For each={[0, 1, 2, 3]}>{() => <div class="rl-skeleton__row"><span class="rl-skeleton__bar" data-width="short" /><span class="rl-skeleton__bar" /></div>}</For></Show><Show when={kind() === "page"}><span class="rl-skeleton__bar" data-width="short" /><div class="rl-skeleton__card"><span class="rl-skeleton__bar" /><span class="rl-skeleton__bar" data-width="medium" /></div><div class="rl-skeleton__card"><span class="rl-skeleton__bar" /><span class="rl-skeleton__bar" data-width="medium" /></div></Show></div></div>
 }
 
-export function SharedMessageTurn(props: { readonly kind: string; readonly deliveryState?: string; readonly markdownText?: string; readonly bubbleAttachments?: JSX.Element; readonly attachments?: JSX.Element; readonly receipt?: JSX.Element; readonly receiptLabel?: string; readonly sendError?: JSX.Element; readonly head?: JSX.Element; readonly agent?: JSX.Element; readonly body?: JSX.Element; readonly error?: JSX.Element; readonly fileChanges?: JSX.Element; readonly shellHeader?: JSX.Element; readonly shellOutput?: JSX.Element; readonly unavailable?: JSX.Element; readonly onRetry?: () => void; readonly peerLabel?: string; readonly peerText?: string; readonly content?: JSX.Element; readonly compaction?: JSX.Element }): JSX.Element {
-  return <article class={`transcript-message transcript-message--${props.kind}`} data-delivery-state={props.deliveryState}>
-    <Show when={props.kind === "user"}>
-      <Show when={props.markdownText !== undefined || props.bubbleAttachments !== undefined}><div class="transcript-message__bubble"><Show when={props.markdownText}>{(text) => <div class="transcript-message__bubble-text"><Markdown text={text()} /></div>}</Show>{props.bubbleAttachments}</div></Show>
-      {props.attachments}<Show when={props.receipt !== undefined}><span class="transcript-message__receipt" role="status" aria-label={props.receiptLabel}>{props.receipt}</span></Show>{props.sendError}
+export type SharedDeliveryState = "sending" | "queued" | "processing" | "sent" | "read" | "failed" | "unknown"
+
+export function SharedDeliveryStatus(props: { readonly state: SharedDeliveryState; readonly label: string }): JSX.Element {
+  return <span class="delivery-status" data-state={props.state} aria-hidden="true">
+    <Show when={props.state === "sending"}><span class="delivery-status__dots"><i /><i /><i /></span></Show>
+    <Show when={props.state === "read"}><svg class="delivery-status__double" viewBox="0 0 20 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8.5 5 12l6-7" /><path d="M8.5 11.5 9 12l8.5-7" /></svg></Show>
+    <Show when={props.state === "sent" || props.state === "queued" || props.state === "processing"}><Icon name="check" size={16} /></Show>
+    <Show when={props.state === "failed" || props.state === "unknown"}><Icon name="alert" size={16} /><span>{props.label}</span></Show>
+  </span>
+}
+
+export function SharedCopyButton(props: { readonly text: string; readonly class?: string }): JSX.Element {
+  const [state, setState] = createSignal<"idle" | "copied" | "failed">("idle")
+  let timer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => clearTimeout(timer))
+  const copy = async () => {
+    setState(await copyText(props.text) ? "copied" : "failed")
+    clearTimeout(timer)
+    timer = setTimeout(() => setState("idle"), 1600)
+  }
+  return <button type="button" class={props.class ? `transcript-message__copy ${props.class}` : "transcript-message__copy"} aria-label={state() === "copied" ? "Copied" : state() === "failed" ? "Copy failed" : "Copy message"} aria-live="polite" data-state={state()} onClick={() => void copy()}><Icon name={state() === "copied" ? "check" : state() === "failed" ? "alert" : "copy"} size={14} /></button>
+}
+
+export function SharedMessageTurn(props: { readonly kind: string; readonly bubble?: boolean; readonly articleLabel?: string; readonly deliveryState?: string; readonly markdownText?: string; readonly origin?: "chatgpt"; readonly steer?: boolean; readonly copyText?: string; readonly bubbleAttachments?: JSX.Element; readonly attachments?: JSX.Element; readonly receipt?: JSX.Element; readonly receiptLabel?: string; readonly receiptTitle?: string; readonly sendError?: JSX.Element; readonly actions?: JSX.Element; readonly head?: JSX.Element; readonly agent?: JSX.Element; readonly body?: JSX.Element; readonly error?: JSX.Element; readonly fileChanges?: JSX.Element; readonly shellHeader?: JSX.Element; readonly shellOutput?: JSX.Element; readonly unavailable?: JSX.Element; readonly onRetry?: () => void; readonly peerLabel?: string; readonly peerText?: string; readonly content?: JSX.Element; readonly compaction?: JSX.Element }): JSX.Element {
+  const promptBubble = () => props.kind === "user" || props.bubble === true
+  return <article class={`transcript-message transcript-message--${props.kind}${props.bubble && props.kind !== "user" ? " transcript-message--user" : ""}`} aria-label={props.articleLabel} data-delivery-state={props.deliveryState}>
+    <Show when={promptBubble()}>
+      <Show when={props.markdownText !== undefined || props.bubbleAttachments !== undefined}><div class="transcript-message__bubble"><Show when={props.origin === "chatgpt"}><span class="transcript-message__origin" role="img" aria-label="ChatGPT" title="Sent via ChatGPT"><ProviderLogo providerID="openai" /></span><Show when={props.steer}><span class="transcript-message__steer">Steer</span></Show></Show><Show when={props.markdownText}>{(text) => <div class="transcript-message__bubble-text"><Markdown text={text()} /></div>}</Show>{props.bubbleAttachments}</div></Show>
+      {props.attachments}<Show when={props.receipt !== undefined || props.copyText !== undefined || props.actions !== undefined}><div class="transcript-message__meta">{props.actions}<Show when={props.copyText !== undefined}><SharedCopyButton text={props.copyText!} /></Show><Show when={props.receipt !== undefined}><span class="transcript-message__receipt" role="status" aria-label={props.receiptLabel} data-tooltip={props.receiptTitle} tabindex={props.receiptTitle ? 0 : undefined}>{props.receipt}</span></Show></div></Show>{props.sendError}
     </Show>
-    <Show when={props.kind === "assistant"}>{props.head}<Show when={props.agent}><h3 class="transcript-message__agent">{props.agent}</h3></Show>{props.body}{props.error}{props.fileChanges}</Show>
+    <Show when={props.kind === "assistant"}>{props.head}<Show when={props.agent}><h3 class="transcript-message__agent">{props.agent}</h3></Show>{props.body}{props.error}{props.fileChanges}<span class="transcript-message__copy-slot"><Show when={props.copyText}>{(text) => <SharedCopyButton class="transcript-message__copy--assistant" text={text()} />}</Show></span></Show>
     <Show when={props.kind === "shell"}><div class="shell"><div class="shell__header">{props.shellHeader}</div>{props.shellOutput}</div></Show>
     <Show when={props.kind === "oversized"}><p class="transcript-message__unavailable" role="status">{props.unavailable}</p><Show when={props.onRetry}><button type="button" class="button button--ghost button--small" onClick={props.onRetry}>Retry full content</button></Show></Show>
     <Show when={props.peerLabel}>{(label) => <section aria-label={label()}><h3 class="transcript-message__agent">{label()}</h3><div class="transcript-message__system"><Markdown text={props.peerText ?? ""} /></div></section>}</Show>
-    <Show when={(props.kind === "system" || props.kind === "synthetic") && !props.peerLabel}>{props.content}</Show>
+    <Show when={(props.kind === "system" || props.kind === "synthetic") && !props.peerLabel && !props.bubble}>{props.content}</Show>
     <Show when={props.kind === "compaction"}>{props.compaction}</Show>
   </article>
 }
 
 export function SharedComposerSurface(props: { readonly formClass?: string; readonly classList?: Record<string, boolean | undefined>; readonly ariaLabel?: string; readonly busy?: boolean; readonly collapsed?: boolean; readonly dragging?: boolean; readonly onSubmit?: JSX.EventHandlerUnion<HTMLFormElement, SubmitEvent>; readonly onDragOver?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly onDragLeave?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly onDrop?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly field: JSX.Element; readonly fieldRef?: (element: HTMLDivElement) => void; readonly accessories?: JSX.Element; readonly feedback?: JSX.Element; readonly controls?: JSX.Element; readonly effort?: JSX.Element; readonly status?: JSX.Element }): JSX.Element {
-  return <form class={props.formClass ?? "composer"} classList={props.classList} aria-label={props.ariaLabel} aria-busy={props.busy} onSubmit={props.onSubmit}><div class="composer__row" classList={{ "composer__row--dragging": props.dragging }} onDragOver={props.onDragOver} onDragLeave={props.onDragLeave} onDrop={props.onDrop}><div class="composer__body" aria-hidden={props.collapsed} inert={props.collapsed}><div class="composer__body-inner">{props.accessories}<SharedComposerCapsule ref={props.fieldRef}>{props.field}</SharedComposerCapsule>{props.feedback}</div></div><div class="composer__controls">{props.controls}</div></div>{props.effort}{props.status}</form>
+  return <form class={props.formClass ?? "composer"} classList={props.classList} aria-label={props.ariaLabel} aria-busy={props.busy} onSubmit={props.onSubmit}><div class="composer__row" data-composer-frame classList={{ "composer__row--dragging": props.dragging }} onDragOver={props.onDragOver} onDragLeave={props.onDragLeave} onDrop={props.onDrop}><div class="composer__body" aria-hidden={props.collapsed} inert={props.collapsed}><div class="composer__body-inner">{props.accessories}<SharedComposerCapsule ref={props.fieldRef}>{props.field}</SharedComposerCapsule>{props.feedback}</div></div><div class="composer__controls">{props.controls}</div></div>{props.effort}{props.status}</form>
 }
 
 export function SharedPageSurface(props: { readonly title: string; readonly sub?: string; readonly icon?: JSX.Element; readonly mobileMenu?: JSX.Element; readonly actions?: JSX.Element; readonly onBack?: () => void; readonly children: JSX.Element }): JSX.Element {

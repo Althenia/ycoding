@@ -5,6 +5,7 @@ import { deviceAliasLimit, type RemoteLatencySample } from "@ycoding-ai/remote"
 import { Icon, type IconName } from "../../ui/icon"
 import { Link } from "../../ui/link"
 import { CustomSelect } from "../../ui/custom-select"
+import { Collapsible } from "../../ui/collapsible"
 import { Modal } from "../../ui/modal"
 import { pwaInstall } from "../../pwa/install"
 import { InstallPWAButton } from "../../pwa/install-button"
@@ -14,7 +15,7 @@ import { SCHEMES, SCHEME_IDS } from "../../theme/schemes"
 import { useRemote } from "../context"
 import { filterSummary, pushFilterWire, readFilter } from "../coordination"
 import { createRemoteQuery } from "../query"
-import { keepAwakeView } from "../keep-awake"
+import { keepAwakeBatteryCaution, keepAwakeView } from "../keep-awake"
 import { keepAwakeState } from "../queries"
 import { createPushHttp, createRemoteHttp } from "../http"
 import { browserPushPlatform, disablePush, enablePush, pushStatusView, savePushCategories, syncPushState, type PushPlatform, type PushStatus } from "../push"
@@ -50,7 +51,8 @@ const themeOptions: readonly { readonly id: ThemePreference; readonly label: str
 
 const schemeOptions = SCHEME_IDS.map((id) => ({ value: id, label: SCHEMES[id].label }))
 
-export function MachineSettings(): JSX.Element {
+export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.Element {
+  const [safetyOpen, setSafetyOpen] = createSignal(false)
   const remote = useRemote()
   const state = () => remote.state()
   const [editing, setEditing] = createSignal<string>()
@@ -109,9 +111,9 @@ export function MachineSettings(): JSX.Element {
     stopEditing(item)
   }
   const connection = () => summarizeConnection(state().connection)
-  return <><Section id="machine-settings" category="Machine" title="Machine">
+  return <Section id="machine-settings" category="Machine" title="Machine">
     <span class="visually-hidden" id="machine-selected-label">Selected machine</span>
-    <div class="machine-selected">
+    <div class="defs__row machine-selected">
       <Icon name="devices" size={16} class="machine-selected__icon" />
       <span id="machine-selected-name" class="machine-selected__name" aria-labelledby="machine-selected-label">{selectedMachineName()}</span>
       <span class="machine-selected__status" data-tone={connection().tone}>{connection().label}<Show when={connection().tone === "online"}><Icon name="check" size={16} /></Show></span>
@@ -166,12 +168,11 @@ export function MachineSettings(): JSX.Element {
     </Show>
     <Show when={note() !== ""}><p class="machine-row__note field__hint" role="status">{note()}</p></Show>
     <p id="machine-row-scope" class="machine-row__scope field__hint">Names are shared across your account's browsers.</p>
-  </Section><Section id="keep-awake-settings" category="Machine" title="Keep awake" hint="Keep the connected machine awake while Sessions run.">
     <div class="defs__row machine-awake" aria-busy={awake().busy}>
-      <span class="defs__key" id="machine-awake-label">Keep machine awake</span>
-      <span class="defs__value">
+      <div class="machine-awake__heading">
+        <span class="defs__key" id="machine-awake-label">Keep machine awake</span>
         <label class="switch">
-          <input type="checkbox" role="switch" aria-labelledby="machine-awake-label" aria-describedby="machine-awake-status machine-awake-caveat"
+          <input type="checkbox" role="switch" aria-labelledby="machine-awake-label" aria-describedby={`machine-awake-status ${props.phoneLayout ? "machine-awake-summary" : "machine-awake-caveat"}`}
             checked={awake().checked} disabled={awake().disabled}
             onChange={(event) => {
               setKeepAwake.mutate(event.currentTarget.checked)
@@ -183,11 +184,20 @@ export function MachineSettings(): JSX.Element {
           <button type="button" class="button button--secondary button--small" aria-label="Retry Keep machine awake"
             onClick={() => void keepAwake().refetch()}>Retry</button>
         </Show>
-        <span id="machine-awake-status" class="field__hint machine-awake__status" data-tone={awake().tone} role="status" aria-live="polite">{awake().detail}</span>
-        <span id="machine-awake-caveat" class="field__hint machine-awake__caveat">{awake().caveat}</span>
-      </span>
+      </div>
+      <p id="machine-awake-status" class="field__hint machine-awake__status" data-tone={awake().tone} role="status" aria-live="polite">{awake().detail}</p>
+      <Show when={props.phoneLayout}>
+        <p id="machine-awake-summary" class="field__hint machine-awake__caveat">{keepAwakeBatteryCaution}</p>
+        <button type="button" class="button button--ghost machine-awake__help" aria-expanded={safetyOpen()} aria-controls="machine-awake-safety"
+          onClick={() => setSafetyOpen((open) => !open)}>
+          Keep-awake safety details<Icon name="chevron-down" size={16} />
+        </button>
+      </Show>
+      <Collapsible id="machine-awake-safety" open={!props.phoneLayout || safetyOpen()}>
+        <p id="machine-awake-caveat" class="field__hint machine-awake__caveat">{awake().caveat}</p>
+      </Collapsible>
     </div>
-  </Section></>
+  </Section>
 }
 
 export function ExternalNotificationSettings(): JSX.Element {
@@ -563,7 +573,7 @@ export function DeviceSettings(): JSX.Element {
       <Show when={removal()} keyed>
         {(selected) => {
           let close: (() => void) | undefined
-          return <Modal class="overlay--confirm" label={selected.id === undefined ? "Remove all revoked devices" : "Remove revoked device"}
+          return <Modal class="overlay--confirm overlay--device-cleanup" label={selected.id === undefined ? "Remove all revoked devices" : "Remove revoked device"}
             returnFocus={selected.trigger} onClose={() => setRemoval(undefined)} requestClose={(handoff) => { close = handoff }}>
             <p>{selected.id === undefined
               ? "Remove all revoked machines from this account? Enrolled machines stay registered."

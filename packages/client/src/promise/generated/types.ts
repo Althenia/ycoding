@@ -34,8 +34,16 @@ export type TelemetryRequestSample = {
     | "session.compact"
     | "session.snapshot"
     | "session.pending.list"
+    | "session.pending.remove"
+    | "session.deleteMessage"
+    | "session.pending.steer"
     | "session.attachment.read"
+    | "session.interaction.status"
+    | "session.interaction.preview"
+    | "session.interaction.stop"
+    | "session.interaction.resume"
     | "session.message.stream"
+    | "session.message.delete"
     | "session.todo.list"
     | "session.subagent.list"
     | "session.pin"
@@ -61,6 +69,8 @@ export type TelemetryRequestSample = {
     | "session.guardrail.status"
     | "session.guardrail.request.list"
     | "session.guardrail.reply"
+    | "session.guardrail.cancel"
+    | "session.guardrail.retry"
     | "session.review.list"
     | "session.review.decide"
     | "session.form.list"
@@ -289,6 +299,18 @@ export type SessionAutonomyDecisionMode = "manual" | "yolo" | "auto"
 
 export type SessionAutonomyGoalStatus = "active" | "completed" | "stopped" | "exhausted"
 
+export type SessionAutonomyGoalPhase = "active" | "waiting" | "rework" | "stalled"
+
+export type SessionAutonomyGoalFailure = {
+  fingerprint: string
+  class: string
+  unit: string
+  count: number
+  recovering: boolean
+}
+
+export type SessionAutonomyGoalRecovery = { condition: string; seen: Array<{ fingerprint: string; count: number }> }
+
 export type SessionOrchestrationProgress = { text: string; time: number }
 
 export type SessionOrchestrationQuestion = {
@@ -371,6 +393,8 @@ export type DecisionFailureReason =
 export type GuardrailDecisionChoice = "allow" | "deny" | "escalate" | "approve_all" | "approve" | "reject"
 
 export type GuardrailReply = "once" | "always" | "reject"
+
+export type GuardrailClosedReason = "cancelled" | "expired"
 
 export type PermissionReply = "once" | "always" | "reject"
 
@@ -730,6 +754,8 @@ export type FormMetadata1 = { [x: string]: any }
 
 export type ProviderUsagePaceMilestone = "almost-out" | "cutting-it-close" | "will-run-out"
 
+export type InteractionGeneration = string
+
 export type SessionStatus =
   | { type: "idle" }
   | {
@@ -959,6 +985,28 @@ export type DotsPendingRequest = {
 }
 
 export type DotsRespondResult = { outcome: "sent" | "unknown" }
+
+export type InteractionPlatform = "chrome" | "macos"
+
+export type InteractionPauseReason =
+  | "foreground_required"
+  | "file_chooser"
+  | "dialog"
+  | "captcha"
+  | "sensitive"
+  | "user_takeover"
+
+export type InteractionStopReason =
+  | "stopped"
+  | "rejected"
+  | "expired"
+  | "disconnected"
+  | "target_lost"
+  | "uncertain"
+  | "permission"
+  | "shutdown"
+
+export type InteractionFrame = { mimeType: "image/png" | "image/jpeg"; base64: string; width: number; height: number }
 
 export type TelemetrySample = TelemetryRequestSample | TelemetryLongTaskSample | TelemetryClientSample
 
@@ -1221,6 +1269,28 @@ export type SessionInputPromoted = {
   data: { sessionID: string; inputID: string }
 }
 
+export type SessionInputWithdrawn = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.input.withdrawn"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; inputID: string }
+}
+
+export type SessionInputSteered = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.input.steered"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; inputID: string }
+}
+
 export type SessionInputConsumed = {
   id: string
   created: number
@@ -1230,6 +1300,17 @@ export type SessionInputConsumed = {
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; inputIDs: [string, ...Array<string>] }
+}
+
+export type SessionInputDeleted = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.input.deleted"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; inputID: string }
 }
 
 export type SessionDotsBindingUnbound = {
@@ -1472,16 +1553,6 @@ export type PermissionCancelled = {
   type: "permission.cancelled"
   location?: LocationRef
   data: { sessionID: string; requestID: string }
-}
-
-export type GuardrailCancelled = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "guardrail.cancelled"
-  location?: LocationRef
-  data: { rootSessionID: string; sessionID: string; requestID: string }
 }
 
 export type PluginAdded = {
@@ -2033,6 +2104,13 @@ export type SessionAutonomyGoal = {
   noProgress: number
   maxNoProgress: number
   lastProgressDigest?: string | null
+  phase?: SessionAutonomyGoalPhase | null
+  wait?: "child" | "shell" | "review" | null
+  rework?: number | null
+  reworkOpen?: Array<{ unit: string; reason: string }> | null
+  stalls?: number | null
+  failure?: SessionAutonomyGoalFailure | null
+  recovery?: SessionAutonomyGoalRecovery | null
 }
 
 export type DotsDecisionTarget =
@@ -2233,6 +2311,16 @@ export type SessionReviewReason =
   | "restart"
 
 export type GuardrailGrade = { choice: GuardrailDecisionChoice; confidence: number; evidence: string }
+
+export type GuardrailCancelled = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "guardrail.cancelled"
+  location?: LocationRef
+  data: { rootSessionID: string; sessionID: string; requestID: string; reason?: GuardrailClosedReason }
+}
 
 export type PermissionReplied = {
   id: string
@@ -2725,6 +2813,16 @@ export type ProviderQuotaPace = {
   }
 }
 
+export type SessionInteractionChanged = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.interaction.changed"
+  location?: LocationRef
+  data: { sessionID: string; generation: InteractionGeneration }
+}
+
 export type SessionStatus2 = {
   id: string
   created: number
@@ -2921,6 +3019,29 @@ export type DotsTranscriptTurn = {
 }
 
 export type DotsPendingRequests = { threadID: string; requests: Array<DotsPendingRequest> }
+
+export type InteractionStatus =
+  | { state: "unavailable" }
+  | { state: "pending"; platform: InteractionPlatform; generation: InteractionGeneration }
+  | { state: "active"; platform: InteractionPlatform; generation: InteractionGeneration; label: string }
+  | {
+      state: "paused"
+      platform: InteractionPlatform
+      generation: InteractionGeneration
+      label: string
+      reason: InteractionPauseReason
+    }
+  | {
+      state: "stopped"
+      platform: InteractionPlatform
+      generation: InteractionGeneration
+      reason: InteractionStopReason
+      cleanup: "pending" | "complete" | "failed"
+    }
+
+export type InteractionPreview =
+  | { state: "unavailable"; generation: InteractionGeneration }
+  | { state: "ready"; generation: InteractionGeneration; frame: InteractionFrame }
 
 export type TelemetryPage = { data: Array<{ receivedAt: number; sample: TelemetrySample }>; cursor: { next?: string } }
 
@@ -3320,6 +3441,7 @@ export type SessionGuardrailDecided = {
     confidence?: number
     ruleIDs?: Array<string>
     source?: GuardrailSource
+    reason?: GuardrailClosedReason
     actor?: "coordinator"
     coordinatorSessionID?: string
     groupID?: string
@@ -3893,6 +4015,7 @@ export type GuardrailAsked = {
   location?: LocationRef
   data: {
     id: string
+    created?: number
     rootSessionID: string
     sessionID: string
     action: string
@@ -4826,6 +4949,7 @@ export type SessionLogItem =
         confidence?: number
         ruleIDs?: Array<string>
         source?: GuardrailSource
+        reason?: GuardrailClosedReason
         actor?: "coordinator"
         coordinatorSessionID?: string
         groupID?: string
@@ -5049,10 +5173,40 @@ export type SessionLogItem =
       created: number
       metadata?: { [x: string]: any }
       sourceEpoch: string
+      type: "session.input.withdrawn"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; inputID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.input.steered"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; inputID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
       type: "session.input.consumed"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
       data: { sessionID: string; inputIDs: [string, ...Array<string>] }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.input.deleted"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; inputID: string }
     }
   | {
       id: string
@@ -5721,7 +5875,10 @@ export type ServerEvent =
   | SessionForked
   | SessionInputPromoted
   | SessionInputAdmitted
+  | SessionInputWithdrawn
+  | SessionInputSteered
   | SessionInputConsumed
+  | SessionInputDeleted
   | SessionDotsExchangeCreated
   | SessionDotsBindingBound
   | SessionDotsBindingUnbound
@@ -5814,6 +5971,7 @@ export type ServerEvent =
   | FormAssessed
   | TodoUpdated
   | ProviderQuotaPace
+  | SessionInteractionChanged
   | SessionStatus2
   | SessionIdle
   | TuiPromptAppend
@@ -5981,6 +6139,15 @@ export type SessionBusyError = {
 export const isSessionBusyError = (value: unknown): value is SessionBusyError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionBusyError"
 
+export type PendingInputNotFoundError = {
+  readonly _tag: "PendingInputNotFoundError"
+  readonly sessionID: string
+  readonly messageID: string
+  readonly message: string
+}
+export const isPendingInputNotFoundError = (value: unknown): value is PendingInputNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "PendingInputNotFoundError"
+
 export type InstructionEntryValueTooLargeError = {
   readonly _tag: "InstructionEntryValueTooLargeError"
   readonly actualBytes: number
@@ -5992,6 +6159,16 @@ export const isInstructionEntryValueTooLargeError = (value: unknown): value is I
   value !== null &&
   "_tag" in value &&
   value["_tag"] === "InstructionEntryValueTooLargeError"
+
+export type MessageDeleteRefusedError = {
+  readonly _tag: "MessageDeleteRefusedError"
+  readonly sessionID: string
+  readonly messageID: string
+  readonly reason: "read" | "not_owned"
+  readonly message: string
+}
+export const isMessageDeleteRefusedError = (value: unknown): value is MessageDeleteRefusedError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "MessageDeleteRefusedError"
 
 export type GuardrailRequestNotFoundError = {
   readonly _tag: "GuardrailRequestNotFoundError"
@@ -6181,8 +6358,16 @@ export type ServerTelemetryAppendInput = {
             | "session.compact"
             | "session.snapshot"
             | "session.pending.list"
+            | "session.pending.remove"
+            | "session.deleteMessage"
+            | "session.pending.steer"
             | "session.attachment.read"
+            | "session.interaction.status"
+            | "session.interaction.preview"
+            | "session.interaction.stop"
+            | "session.interaction.resume"
             | "session.message.stream"
+            | "session.message.delete"
             | "session.todo.list"
             | "session.subagent.list"
             | "session.pin"
@@ -6208,6 +6393,8 @@ export type ServerTelemetryAppendInput = {
             | "session.guardrail.status"
             | "session.guardrail.request.list"
             | "session.guardrail.reply"
+            | "session.guardrail.cancel"
+            | "session.guardrail.retry"
             | "session.review.list"
             | "session.review.decide"
             | "session.form.list"
@@ -8007,6 +8194,20 @@ export type SessionPendingListInput = { readonly sessionID: { readonly sessionID
 
 export type SessionPendingListOutput = { data: Array<SessionPendingInfo> }["data"]
 
+export type SessionPendingRemoveInput = {
+  readonly sessionID: { readonly sessionID: string; readonly messageID: string }["sessionID"]
+  readonly messageID: { readonly sessionID: string; readonly messageID: string }["messageID"]
+}
+
+export type SessionPendingRemoveOutput = void
+
+export type SessionPendingSteerInput = {
+  readonly sessionID: { readonly sessionID: string; readonly messageID: string }["sessionID"]
+  readonly messageID: { readonly sessionID: string; readonly messageID: string }["messageID"]
+}
+
+export type SessionPendingSteerOutput = void
+
 export type SessionInstructionsEntryListInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
 export type SessionInstructionsEntryListOutput = { data: Array<InstructionEntryInfo> }["data"]
@@ -8091,6 +8292,13 @@ export type SessionMessageInput = {
 
 export type SessionMessageOutput = { data: SessionMessageInfo }["data"]
 
+export type SessionDeleteMessageInput = {
+  readonly sessionID: { readonly sessionID: string; readonly messageID: string }["sessionID"]
+  readonly messageID: { readonly sessionID: string; readonly messageID: string }["messageID"]
+}
+
+export type SessionDeleteMessageOutput = void
+
 export type GuardrailStatusInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
 export type GuardrailStatusOutput = {
@@ -8121,6 +8329,7 @@ export type GuardrailStatusOutput = {
       grades?: Array<GuardrailGrade>
       ruleIDs?: Array<string>
       source?: GuardrailSource
+      reason?: GuardrailClosedReason
     }>
   }
 }["data"]
@@ -8130,6 +8339,7 @@ export type GuardrailRequestListInput = { readonly sessionID: { readonly session
 export type GuardrailRequestListOutput = {
   data: Array<{
     id: string
+    created?: number
     rootSessionID: string
     sessionID: string
     action: string
@@ -8153,6 +8363,38 @@ export type GuardrailRequestReplyInput = {
 }
 
 export type GuardrailRequestReplyOutput = void
+
+export type GuardrailRequestCancelInput = {
+  readonly sessionID: { readonly sessionID: string; readonly requestID: string }["sessionID"]
+  readonly requestID: { readonly sessionID: string; readonly requestID: string }["requestID"]
+}
+
+export type GuardrailRequestCancelOutput = void
+
+export type GuardrailRequestRetryInput = {
+  readonly sessionID: { readonly sessionID: string; readonly requestID: string }["sessionID"]
+  readonly requestID: { readonly sessionID: string; readonly requestID: string }["requestID"]
+}
+
+export type GuardrailRequestRetryOutput = {
+  data: {
+    id: string
+    created?: number
+    rootSessionID: string
+    sessionID: string
+    action: string
+    resources: Array<string>
+    ruleIDs: Array<string>
+    reason: string
+    standard: boolean
+    hardReview?: boolean
+    risk?: GuardrailRisk
+    escalation?: GuardrailEscalation
+    coordinationEscalation?: CoordinationEscalation
+    metadata?: { [x: string]: JsonValue }
+    source?: GuardrailSource
+  }
+}["data"]
 
 export type MessageListInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
@@ -13355,3 +13597,38 @@ export type DotsThreadRespondInput = {
 export type DotsThreadRespondOutput = { data: DotsRespondResult }["data"]
 
 export type DecisionListOutput = { data: Array<DecisionItem> }["data"]
+
+export type SessionInteractionStatusInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type SessionInteractionStatusOutput = { data: InteractionStatus }["data"]
+
+export type SessionInteractionRequestInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly payload:
+    | { readonly platform: "macos"; readonly mode?: never; readonly url?: never }
+    | { readonly platform: "chrome"; readonly mode?: "tab"; readonly url?: never }
+    | { readonly platform: "chrome"; readonly mode: "owned" | "isolated"; readonly url: string }
+}
+
+export type SessionInteractionRequestOutput = { data: InteractionStatus }["data"]
+
+export type SessionInteractionPreviewInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly generation: { readonly generation: string }["generation"]
+}
+
+export type SessionInteractionPreviewOutput = { data: InteractionPreview }["data"]
+
+export type SessionInteractionStopInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly generation: { readonly generation: string }["generation"]
+}
+
+export type SessionInteractionStopOutput = { data: InteractionStatus }["data"]
+
+export type SessionInteractionResumeInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly generation: { readonly generation: string }["generation"]
+}
+
+export type SessionInteractionResumeOutput = { data: InteractionStatus }["data"]

@@ -9,8 +9,8 @@ import type {
   GuardrailStatusOutput,
   SessionInfo,
 } from "@ycoding-ai/client"
-import { SessionMessage } from "@ycoding-ai/core/session/message"
-import { EventRuntime } from "@ycoding-ai/core/event"
+import { Event } from "@ycoding-ai/schema/event"
+import { SessionMessageID } from "@ycoding-ai/schema/session-message-id"
 import { createEffect, onMount, type ParentProps } from "solid-js"
 import { ClientProvider, useClient } from "../../../src/context/client"
 import { DataProvider as DataProviderBase, useData } from "../../../src/context/data"
@@ -371,14 +371,12 @@ test("refreshes resources into reactive getters", async () => {
         [
           {
             id: "msg_second",
-            created: 0,
             type: "user",
             text: "Second",
             time: { created: 2 },
           },
           {
             id: "msg_first",
-            created: 0,
             type: "user",
             text: "First",
             time: { created: 1 },
@@ -895,7 +893,6 @@ test("reconnects the event stream and resyncs active data", async () => {
           id: `model-${requests.model}`,
           providerID: "provider",
           name: `Model ${requests.model}`,
-          api: { type: "native" },
           capabilities: { tools: false, input: [], output: [] },
           cost: [],
           limit: { context: 1, output: 1 },
@@ -939,7 +936,7 @@ test("reconnects the event stream and resyncs active data", async () => {
     events.disconnect()
     await wait(() => client.connection.status() === "reconnecting")
     expect(client.connection.attempt()).toBe(1)
-    expect(client.connection.error()).toBe("Event stream disconnected")
+    expect(client.connection.error()).toBe("Socket disconnected")
 
     await wait(() => requests.active === 2 && client.connection.status() === "connected", 4000)
     resolveActive(json({ data: { "session-new": { type: "running" } } }))
@@ -1164,7 +1161,7 @@ test("removes committed revert messages from local state", async () => {
     await data.session.message.sync(sessionID)
     for (const [seq, inputID] of ["msg_001", "msg_002", "msg_003"].entries()) {
       emitEvent(events, {
-        id: EventRuntime.ID.create(),
+        id: Event.ID.create(),
         created: seq,
         type: "session.input.admitted",
         durable: durable(sessionID, seq),
@@ -1178,7 +1175,7 @@ test("removes committed revert messages from local state", async () => {
     await wait(() => data.session.message.list(sessionID).length === 3)
 
     emitEvent(events, {
-      id: EventRuntime.ID.create(),
+      id: Event.ID.create(),
       created: 3,
       type: "session.revert.committed",
       durable: durable(sessionID, 3),
@@ -1195,31 +1192,8 @@ test("removes committed revert messages from local state", async () => {
 })
 
 test("distinguishes initial connection from reconnection", async () => {
-  const encoder = new TextEncoder()
-  let stream: ReadableStreamDefaultController<Uint8Array> | undefined
-  const eventResponse = () =>
-    new Response(
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          stream = controller
-        },
-      }),
-      { headers: { "content-type": "text/event-stream" } },
-    )
-  const connect = () =>
-    stream?.enqueue(
-      encoder.encode(
-        `data: ${JSON.stringify({ id: "evt_connected", created: 0, type: "server.connected", data: {} })}\n\n`,
-      ),
-    )
-  const disconnect = () => {
-    stream?.close()
-    stream = undefined
-  }
-
-  const calls = createFetch((url) => {
-    if (url.pathname === "/api/event") return eventResponse()
-  })
+  const events = createEventStream({ ready: false })
+  const calls = createFetch(undefined, events)
   let client!: ReturnType<typeof useClient>
 
   function Probe() {
@@ -1240,13 +1214,12 @@ test("distinguishes initial connection from reconnection", async () => {
   ))
 
   try {
-    await wait(() => stream !== undefined)
     expect(client.connection.status()).toBe("connecting")
 
-    connect()
+    events.ready()
     await wait(() => client.connection.status() === "connected")
 
-    disconnect()
+    events.disconnect()
     await wait(() => client.connection.status() === "reconnecting")
   } finally {
     app.renderer.destroy()
@@ -2220,7 +2193,7 @@ test("hydrates and updates root-family guardrail reviews", async () => {
     resources: ["git reset --hard"],
     ruleIDs: ["standard.review.git-destructive"],
     reason: "Destructive Git operation",
-    standard: true,
+    standard: true, created: 1_000,
   }
   const calls = createFetch((url) => {
     if (url.pathname === "/api/session/ses_root/guardrail/request") return json({ data: [initial] })
@@ -2278,7 +2251,7 @@ test("hydrates and updates root-family guardrail reviews", async () => {
         resources: ["npm publish"],
         ruleIDs: ["standard.review.release"],
         reason: "Package publishing",
-        standard: true,
+        standard: true, created: 1_000,
       },
     })
     await wait(() => data.session.guardrail.list("ses_root").length === 2)
@@ -2301,6 +2274,144 @@ test("hydrates and updates root-family guardrail reviews", async () => {
   }
 })
 
+function guardrailStatus(rootSessionID: string) {
+  return json({
+    data: { rootSessionID, profile: "standard", customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [], decisions: [] },
+  })
+}
+
+function waitingGuardrail(id: string, rootSessionID = "ses_root", created = 1_000) {
+  return {
+    id,
+    rootSessionID,
+    sessionID: rootSessionID,
+    action: "shell",
+    resources: ["rm -rf ."],
+    ruleIDs: ["standard.review.broad-deletion"],
+    reason: "Recursive deletion includes the current project",
+    standard: true,
+    hardReview: true,
+    created,
+  }
+}
+
+async function mountGuardrails(respond: (url: URL) => Response | undefined) {
+  const events = createEventStream()
+  const calls = createFetch((url) => respond(url), events)
+  let data!: ReturnType<typeof useData>
+  let client!: ReturnType<typeof useClient>
+  function Probe() {
+    data = useData()
+    client = useClient()
+    return <box />
+  }
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+  await wait(() => client.connection.status() === "connected")
+  return { app, events, data: () => data }
+}
+
+for (const reason of [undefined, "cancelled", "expired"] as const) {
+  test(`guardrail.cancelled ${reason === undefined ? "without a reason" : `for ${reason}`} removes the waiting review and keeps the others`, async () => {
+    const pending = [waitingGuardrail("grq_one"), waitingGuardrail("grq_two")]
+    const view = await mountGuardrails((url) =>
+      url.pathname === "/api/session/ses_root/guardrail/request"
+        ? json({ data: pending })
+        : url.pathname === "/api/session/ses_root/guardrail"
+          ? guardrailStatus("ses_root")
+          : undefined,
+    )
+    try {
+      await view.data().session.guardrail.sync("ses_root")
+      expect(view.data().session.guardrail.list("ses_root").map((request) => request.id)).toEqual(["grq_one", "grq_two"])
+      emitEvent(view.events, {
+        id: "evt_guardrail_cancelled",
+        created: 0,
+        type: "guardrail.cancelled",
+        data: { rootSessionID: "ses_root", sessionID: "ses_root", requestID: "grq_one", ...(reason ? { reason } : {}) },
+      })
+      await wait(() => view.data().session.guardrail.list("ses_root").length === 1)
+      expect(view.data().session.guardrail.list("ses_root")[0]?.id).toBe("grq_two")
+    } finally {
+      view.app.renderer.destroy()
+    }
+  })
+}
+
+test("reconnect re-lists pending guardrail reviews for every cached root so a missed event leaves no ghost card", async () => {
+  let pending = [waitingGuardrail("grq_ghost", "ses_other")]
+  const view = await mountGuardrails((url) =>
+    url.pathname === "/api/session/ses_other/guardrail/request"
+      ? json({ data: pending })
+      : url.pathname === "/api/session/ses_other/guardrail"
+        ? guardrailStatus("ses_other")
+        : undefined,
+  )
+  try {
+    await view.data().session.guardrail.sync("ses_other")
+    expect(view.data().session.guardrail.list("ses_other").map((request) => request.id)).toEqual(["grq_ghost"])
+    pending = []
+    view.events.disconnect()
+    await wait(() => view.data().session.guardrail.list("ses_other").length === 0)
+  } finally {
+    view.app.renderer.destroy()
+  }
+})
+
+test("re-presenting a pending review keeps one card with its original age, with or without created", async () => {
+  const withAge = waitingGuardrail("grq_aged", "ses_root", 1_000)
+  const { created: _created, ...legacy } = waitingGuardrail("grq_legacy", "ses_root")
+  const view = await mountGuardrails((url) =>
+    url.pathname === "/api/session/ses_root/guardrail/request"
+      ? json({ data: [withAge, legacy] })
+      : url.pathname === "/api/session/ses_root/guardrail"
+        ? guardrailStatus("ses_root")
+        : undefined,
+  )
+  try {
+    await view.data().session.guardrail.sync("ses_root")
+    emitEvent(view.events, { id: "evt_asked_again", created: 5_000, type: "guardrail.asked", data: withAge })
+    emitEvent(view.events, { id: "evt_asked_legacy_again", created: 5_001, type: "guardrail.asked", data: legacy })
+    await view.data().session.guardrail.refresh("ses_root")
+    const list = view.data().session.guardrail.list("ses_root")
+    expect(list.map((request) => request.id)).toEqual(["grq_aged", "grq_legacy"])
+    expect(list[0]?.created).toBe(1_000)
+    expect(list[1]).not.toHaveProperty("created")
+  } finally {
+    view.app.renderer.destroy()
+  }
+})
+
+test("remove drops one settled review without touching the others and refresh re-reads the pending list", async () => {
+  let pending = [waitingGuardrail("grq_one"), waitingGuardrail("grq_two")]
+  const view = await mountGuardrails((url) =>
+    url.pathname === "/api/session/ses_root/guardrail/request"
+      ? json({ data: pending })
+      : url.pathname === "/api/session/ses_root/guardrail"
+        ? guardrailStatus("ses_root")
+        : undefined,
+  )
+  try {
+    await view.data().session.guardrail.sync("ses_root")
+    view.data().session.guardrail.remove("ses_root", "grq_one")
+    expect(view.data().session.guardrail.list("ses_root").map((request) => request.id)).toEqual(["grq_two"])
+    pending = [waitingGuardrail("grq_two", "ses_root", 9_000)]
+    await view.data().session.guardrail.refresh("ses_root")
+    expect(view.data().session.guardrail.list("ses_root")[0]?.created).toBe(9_000)
+  } finally {
+    view.app.renderer.destroy()
+  }
+})
+
 test("retains decision grades, rule IDs and source through hydration, live replies and refresh", async () => {
   const events = createEventStream()
   const statusGate = Promise.withResolvers<void>()
@@ -2317,6 +2428,8 @@ test("retains decision grades, rule IDs and source through hydration, live repli
   }
   const decisions = [restored]
   const calls = createFetch(async (url) => {
+    if (url.pathname === "/api/session/ses_root/snapshot")
+      return sessionSnapshot("ses_root", [{ id: "msg_tool", type: "user", text: "Run the release", time: { created: 1 } }])
     if (["/api/session/ses_root/guardrail/request", "/api/session/ses_child/guardrail/request"].includes(url.pathname))
       return json({ data: [] })
     if (["/api/session/ses_root/guardrail", "/api/session/ses_child/guardrail"].includes(url.pathname)) {
@@ -2396,7 +2509,7 @@ test("retains decision grades, rule IDs and source through hydration, live repli
     data.session.guardrail.invalidate("ses_root")
     await data.session.guardrail.sync("ses_root")
     expect(data.session.guardrail.decided("ses_root")).toEqual([restored, live])
-    const displayed = { ...live, sessionID: "ses_root", requestID: "grq_displayed" }
+    const displayed = { ...live, sessionID: "ses_root", requestID: "grq_displayed", reply: "reject" as const }
     decisions.push(displayed)
     data.session.guardrail.invalidate("ses_root")
     await data.session.guardrail.sync("ses_root")
@@ -2602,7 +2715,7 @@ test("hydrates review items, follows review events, and drops deferred live requ
     resources: ["rm -rf build"],
     ruleIDs: ["standard.review.outside-repository"],
     reason: "Outside work",
-    standard: true,
+    standard: true, created: 1_000,
   }
   const calls = createFetch(async (url) => {
     if (url.pathname === "/api/session/ses_root") {
@@ -3493,6 +3606,100 @@ test("renders admitted prompts immediately and tracks them until promoted", asyn
   }
 })
 
+async function pendingControlFixture(sessionID: string) {
+  const events = createEventStream()
+  const calls = createFetch((url) => {
+    if (url.pathname === `/api/session/${sessionID}/snapshot`) return sessionSnapshot(sessionID, [])
+  }, events)
+  let sync!: ReturnType<typeof useData>
+  let ready!: () => void
+  const mounted = new Promise<void>((resolve) => {
+    ready = resolve
+  })
+
+  function Probe() {
+    sync = useData()
+    onMount(ready)
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+  await mounted
+  await sync.session.message.sync(sessionID)
+  const admit = (inputID: string, delivery: "steer" | "queue", seq: number) =>
+    emitEvent(events, {
+      id: `evt_admitted_${inputID}`,
+      created: seq,
+      type: "session.input.admitted",
+      durable: durable(sessionID, seq),
+      data: { sessionID, inputID, input: { type: "user", data: { text: inputID }, delivery } },
+    })
+  return { app, events, sync, admit }
+}
+
+test.each(["withdrawn", "deleted"] as const)("a %s pending input leaves the pending list, input tracking and transcript", async (kind) => {
+  const sessionID = "session-withdrawn"
+  const { app, events, sync, admit } = await pendingControlFixture(sessionID)
+  try {
+    admit("msg_withdrawn", "queue", 0)
+    admit("msg_kept", "queue", 1)
+    await wait(() => sync.session.pending.list(sessionID).length === 2)
+
+    emitEvent(events, {
+      id: "evt_withdrawn",
+      created: 2,
+      type: `session.input.${kind}`,
+      durable: durable(sessionID, 2),
+      data: { sessionID, inputID: "msg_withdrawn" },
+    })
+
+    await wait(() => sync.session.pending.list(sessionID).length === 1)
+    expect(sync.session.pending.list(sessionID).map((item) => item.id)).toEqual(["msg_kept"])
+    expect(sync.session.input.list(sessionID)).toEqual(["msg_kept"])
+    expect(sync.session.message.list(sessionID).map((message) => message.id)).toEqual(["msg_kept"])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a steered pending input stays pending and becomes a steer", async () => {
+  const sessionID = "session-steered"
+  const { app, events, sync, admit } = await pendingControlFixture(sessionID)
+  try {
+    admit("msg_queued", "queue", 0)
+    admit("msg_other", "queue", 1)
+    await wait(() => sync.session.pending.list(sessionID).length === 2)
+
+    emitEvent(events, {
+      id: "evt_steered",
+      created: 2,
+      type: "session.input.steered",
+      durable: durable(sessionID, 2),
+      data: { sessionID, inputID: "msg_queued" },
+    })
+
+    await wait(() => sync.session.pending.list(sessionID).find((item) => item.id === "msg_queued")?.delivery === "steer")
+    expect(sync.session.pending.list(sessionID).map((item) => [item.id, item.delivery])).toEqual([
+      ["msg_queued", "steer"],
+      ["msg_other", "queue"],
+    ])
+    expect(sync.session.input.list(sessionID)).toEqual(["msg_queued", "msg_other"])
+    expect(sync.session.message.list(sessionID).map((message) => message.id)).toEqual(["msg_queued", "msg_other"])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("does not remove a resident promoted user message when canonical projection is stale", async () => {
   const events = createEventStream()
   const sessionID = "session-race"
@@ -3764,7 +3971,7 @@ test("skips initial instruction state and projects later updates with their mess
     await wait(() => sync.session.message.list("session-1")?.some((message) => message.time.created === 1))
     expect(sync.session.message.list("session-1")).toHaveLength(1)
     expect(sync.session.message.list("session-1")?.[0]).toMatchObject({
-      id: SessionMessage.ID.fromEvent(EventRuntime.ID.make("evt_instructions_2")),
+      id: SessionMessageID.ID.fromEvent(Event.ID.make("evt_instructions_2")),
       type: "system",
       text: "Instructions updated: core/date",
       time: { created: 1 },
@@ -3785,7 +3992,7 @@ test("places an instruction notice before a resident assistant and keeps it ther
     time: { created: 8 },
   }
   const notice = {
-    id: SessionMessage.ID.fromEvent(EventRuntime.ID.make("evt_instruction_date")),
+    id: SessionMessageID.ID.fromEvent(Event.ID.make("evt_instruction_date")),
     type: "system" as const,
     text: "Instructions updated: core/date",
     time: { created: 3 },
@@ -4808,8 +5015,8 @@ test("indexes subagents that are already running when the stream connects", asyn
   const events = createEventStream()
   const calls = createFetch((url) => {
     if (url.pathname === "/api/session/active") return json({ data: { ses_child: { type: "running" } } })
-    const match = url.pathname.match(/^\/api\/session\/([^/]+)$/)
-    if (match && match[1] !== "active")
+    const match = url.pathname.match(/^\/api\/session\/(ses_[^/]+)$/)
+    if (match)
       return json({
         data: sessionInfo(match[1], match[1] === "ses_child" ? "ses_parent" : undefined),
       })

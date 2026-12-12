@@ -15,6 +15,7 @@ import { App } from "../src/app"
 import { pwaInstall } from "../src/pwa/install"
 import { readAutonomyMode, type AutonomyMode, type AutonomyModes } from "../src/remote/autonomy"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
+import { createSessionView } from "../src/remote/projection"
 import { remoteKeys } from "../src/remote/queries"
 import { createRemoteTransport } from "../src/remote/transport"
 import { OFFICE_PREFERENCES_KEY, WORKSPACE_PRESENTATION_KEY } from "../src/remote/office/storage"
@@ -25,7 +26,7 @@ import type {
   RemoteTransportHandlers,
   RemoteTransportStatus,
 } from "../src/remote/transport"
-import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticeOperation, type RemoteOperation } from "@ycoding-ai/remote"
+import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame } from "@ycoding-ai/remote"
 import { remoteScenario, type WireSession } from "./remote-scenarios"
 import { createProviderAuthFixture } from "./provider-auth-fixture"
 import type { Form } from "../../../packages/schema/src/form"
@@ -487,6 +488,8 @@ const guardrails = requestMode === "form" || ledger ? [] : remoteScenarioData?.g
 let pendingInputs: readonly unknown[] = accountParams.get("queued") === "1" || ledger && accountParams.get("queued") !== "0"
   ? [{ id: "msg_queued", sessionID, type: "user", delivery: "queue", timeCreated: Date.now(), data: { text: ledger ? "Also check the light theme at 1800px." : "After that, also run the remote integration suite and report anything flaky." } }]
   : []
+const pendingOperations: { readonly operation: string; readonly sessionID: string; readonly input?: Readonly<Record<string, unknown>> }[] = []
+const staleInputs = new Set<string>()
 const imageDigests = ["a", "b", "c"].map((letter) => `${letter}${"0".repeat(63)}`)
 if (accountParams.get("images") === "1") messages = [...messages,
   { id: "msg_images", type: "user", text: "Compare [Image 1] with [Image 2] and keep the spacing from the second one.", files: imageDigests.slice(0, 2).map((digest, index) => ({ name: `layout-${index + 1}.png`, mime: "image/png", content: { type: "managed", digest, bytes: 2_048 } })), time: { created: ago(1), consumed: ago(1) } },
@@ -537,10 +540,7 @@ async function fixtureImage(digest: string) {
   context.fillStyle = "rgb(255 255 255 / .85)"
   context.fillRect(48, 48, 300, 36)
   context.fillRect(48, 112, 220, 24)
-  const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer())
-  let binary = ""
-  for (let offset = 0; offset < bytes.length; offset += 8_192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8_192))
-  return Response.json({ mime: "image/png", bytes: bytes.length, data: btoa(binary) })
+  return new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer())
 }
 const form = {
   id: "frm_fixture",
@@ -734,6 +734,7 @@ function createFixtureStore(): Fixture {
   let open = true
   let streamed = false
   let nextSeq = 43
+  let nextSubscriptionID = 0
   let snapshotWatermark = 42
   let sourceEpoch = "epoch_fixture"
   let probeStarted = false
@@ -1041,6 +1042,19 @@ function createFixtureStore(): Fixture {
   let fixtureNotices: readonly RemoteNotice[] = []
   let previousStatus = { running: new Set(statusRunning), attention: new Set<string>() }
   let noticeSerial = 0
+  const interaction: { status: Record<string, unknown>; preview?: ReturnType<typeof Promise.withResolvers<RemoteRequestOutcome>> } | undefined =
+    accountParams.has("interaction") ? { status: { state: "unavailable" } } : undefined
+  if (interaction) Object.assign(window, { interactionFixture: {
+    change: (status: Record<string, unknown>, owner = sessionID) => {
+      if (owner === sessionID) interaction.status = status
+      handlers?.onEvents?.(owner, [{ type: "session.interaction.changed", data: { sessionID: owner, generation: status.generation } }])
+    },
+    holdPreview: () => { interaction.preview = Promise.withResolvers<RemoteRequestOutcome>() },
+    releasePreview: (value: unknown) => {
+      interaction.preview?.resolve({ status: "ok", value: { data: value } })
+      interaction.preview = undefined
+    },
+  } })
 
   const storedLatency: { receivedAt: number; sample: RemoteLatencySample }[] = [{ receivedAt: Date.now(), sample: {
     kind: "request", at: new Date().toISOString(), operation: "session.list", outcome: "ok", queueMs: 0, settlementMs: 8, totalMs: 8,
@@ -1051,10 +1065,30 @@ function createFixtureStore(): Fixture {
     } })
 
   const outcome = (
-    operation: RemoteOperation | RemoteNoticeOperation,
+    operation: string,
     input?: Readonly<Record<string, unknown>>,
     targetSessionID = sessionID,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (operation === "session.attachment.read") {
+      const digest = input?.digest
+      if (typeof digest !== "string" || !imageDigests.includes(digest)) return { status: "failed", error: { code: "not_found", message: "Attachment not found" } }
+      return fixtureImage(digest).then((data) => ({ status: "ok", value: { data, mime: "image/png", release: () => {} } }))
+    }
+    if (interaction && operation.startsWith("session.interaction.")) {
+      if (targetSessionID !== sessionID) return { status: "failed", error: { code: "session_not_allowed", message: "Session not found" } }
+      if (operation === "session.interaction.status") return { status: "ok", value: { data: interaction.status } }
+      if (operation === "session.interaction.preview") return interaction.preview?.promise ?? { status: "ok", value: { data: { state: "unavailable", generation: input?.generation } } }
+      if (operation === "session.interaction.stop") {
+        interaction.status = { state: "stopped", platform: "chrome", generation: input?.generation, cleanup: "pending", reason: "stopped" }
+        return { status: "ok", value: { data: interaction.status } }
+      }
+      if (operation === "session.interaction.resume") {
+        if (interaction.status.state !== "paused" || interaction.status.generation !== input?.generation)
+          return { status: "failed", error: { code: "invalid_message", message: "The backend rejected a conflicting request" } }
+        interaction.status = { state: "active", platform: interaction.status.platform, generation: input?.generation, label: interaction.status.label }
+        return { status: "ok", value: { data: interaction.status } }
+      }
+    }
     if (paletteAcceptance && ["provider.auth.list", "workspace.list", "session.list"].includes(operation)) {
       const mode = acceptanceReadModes.get(operation)
       if (mode === "held") return new Promise<void>((resolve) => {
@@ -1142,7 +1176,7 @@ function createFixtureStore(): Fixture {
     ].includes(operation)) {
       mutationRequests.push({ operation, input })
     }
-    if (operation === "session.catalog" || operation === "workspace.catalog") return { status: "ok", value: catalog }
+    if (operation === "catalog.get") return { status: "ok", value: catalog }
     if (operation === "session.file.find" || operation === "workspace.file.find") {
       const query = typeof input?.query === "string" ? input.query.toLowerCase() : ""
       const limit = typeof input?.limit === "number" ? input.limit : 20
@@ -1243,7 +1277,7 @@ function createFixtureStore(): Fixture {
             return [{ id, title: `Inventory Session ${number}`, projectID: number % 2 === 1 ? "prj_other" : "prj_remote",
               location: { directory: number % 2 === 1 ? "/workspace/other" : "/workspace/ycoding" }, time: { created: number, updated: inventoryCount - number } }]
           }).filter((session) => input.workspace === undefined || groupOf(session).id === input.workspace)
-          return { status: "ok", value: { data: data.slice(0, Number(input.limit ?? 50)), cursor: {} } }
+          return { status: "ok", value: { data: { data: data.slice(0, Number(input.limit ?? 50)), cursor: {} } } }
         }
         const limit = inventoryPageRows > 0 ? inventoryPageRows : Math.min(50, Number(input?.limit ?? 50))
         const odd = input?.workspace === "workspace_other"
@@ -1261,14 +1295,14 @@ function createFixtureStore(): Fixture {
           return { id: `ses_inventory_${number}`, title: `Inventory Session ${number}`, projectID: other ? "prj_other" : "prj_remote",
             location: { directory: other ? "/workspace/other" : "/workspace/ycoding" }, time: { created: number, updated: inventoryCount - number } }
         })
-        const result = { status: "ok" as const, value: { data, cursor: { ...(offset > 0 ? { previous: String(Math.max(0, offset - limit)) } : {}),
-          ...(offset + data.length < count ? { next: String(offset + data.length) } : {}) } } }
+        const result = { status: "ok" as const, value: { data: { data, cursor: { ...(offset > 0 ? { previous: String(Math.max(0, offset - limit)) } : {}),
+          ...(offset + data.length < count ? { next: String(offset + data.length) } : {}) } } } }
         if (input?.workspace !== undefined && accountParams.get("sessionListGate") === "1" && sessionListsHeld)
           return new Promise<RemoteRequestOutcome>((resolve) => heldSessionLists.push(() => resolve(result)))
         return input?.workspace !== undefined && sessionListDelayMs > 0
           ? new Promise<RemoteRequestOutcome>((resolve) => setTimeout(() => resolve(result), sessionListDelayMs)) : result
       }
-      return { status: "ok", value: { data: [...createdSessions.values(), ...(emptyBackend ? [] : sessions)]
+      const data = [...createdSessions.values(), ...(emptyBackend ? [] : sessions)]
         .filter((session) => input?.workspace === undefined || groupOf(session).id === input.workspace)
         .filter((session) => !paletteAcceptance || typeof input?.search !== "string" || `${session.title} ${session.id}`.toLowerCase().includes(input.search.toLowerCase()))
         .filter((session) => input?.parentID !== null || Reflect.get(session, "parentID") === undefined)
@@ -1283,7 +1317,8 @@ function createFixtureStore(): Fixture {
           const group = (id: string) => (statusAttention?.has(id) ?? (id === sessionID && unreplied(permissions).length + unreplied(guardrails).length > 0)) && !statusFailed.has(id) && !statusLost.has(id) ? 0 : statusRunning.has(id) ? 1 : 2
           return group(left.id) - group(right.id) || (Reflect.get(right.time, "active") ?? right.time.updated) - (Reflect.get(left.time, "active") ?? left.time.updated) || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
         })
-        .slice(0, typeof input?.limit === "number" ? input.limit : undefined) } }
+        .slice(0, typeof input?.limit === "number" ? input.limit : undefined)
+      return { status: "ok", value: { data: { data, cursor: {} } } }
     }
     if (operation === "session.active") return { status: "ok", value: { data: { [sessionID]: { type: "running" } } } }
     if (operation === "session.subagent.list") {
@@ -1292,7 +1327,10 @@ function createFixtureStore(): Fixture {
         const children = targetSessionID === "ses_child"
           ? [{ sessionID: "ses_grandchild", description: "Verify descendant", state: "waiting" }, { sessionID: "ses_grand_sibling", description: "Review sibling work", state: "completed" }]
           : targetSessionID === "ses_grandchild" ? [{ sessionID: "ses_deep", description: "Inspect deeper work", state: "running" }] : []
-        return { status: "ok", value: { data: children.map(child => ({ ...child, parentID: targetSessionID, agent: "builder", model, background: true, revision: 1, time: { created: ago(10), updated: ago(1) }, ...(child.state === "waiting" ? { question: { id: "qst_grandchild", text: "May I proceed?" } } : {}) })), summary: { total: children.length }, cursor: {} } }
+        const data = children.map(child => ({ ...child, parentID: targetSessionID, agent: "builder", model, background: true, revision: 1, time: { created: ago(10), updated: ago(1) }, ...(child.state === "waiting" ? { question: { id: "qst_grandchild", text: "May I proceed?" } } : {}) }))
+        const running = data.filter((task) => task.state === "running").length
+        const waiting = data.filter((task) => task.state === "waiting").length
+        return { status: "ok", value: { data: { data, summary: { total: data.length, active: running + waiting, running, waiting }, cursor: {} } } }
       }
       if (accountParams.get("team") === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } }
       const tasks = targetSessionID === sessionID && accountParams.get("team") !== "none" ? [{
@@ -1315,7 +1353,10 @@ function createFixtureStore(): Fixture {
         state: "running", revision: 1, time: { created: ago(25 - index), updated: ago(3) },
       })) : []
       tasks.push(...officeTasks)
-      return { status: "ok", value: { data: tasks, summary: { total: tasks.length }, cursor: {} } }
+      const running = tasks.filter((task) => task.state === "running" || task.state === "supervising").length
+      const waiting = tasks.filter((task) => task.state === "waiting").length
+      const active = running + waiting + tasks.filter((task) => task.state === "cancelling").length
+      return { status: "ok", value: { data: { data: tasks, summary: { total: tasks.length, active, running, waiting }, cursor: {} } } }
     }
     if (operation === "session.taskCosts") {
       const variant = accountParams.get("taskCosts") ?? "known"
@@ -1370,7 +1411,7 @@ function createFixtureStore(): Fixture {
         if (firstRead && childTranscript === "unavailable") return { status: "unavailable", reason: "request-limit" }
         if (firstRead && childTranscript === "failed") return { status: "failed", error: { code: "unknown_operation", message: "Child snapshots are unavailable on this connector." } }
         const returnedID = firstRead && childTranscript === "mismatched" ? "ses_wrong_child" : targetSessionID
-        return { status: "ok", value: {
+        return { status: "ok", value: { data: {
           sourceEpoch,
           session: { ...sessions.find(item => item.id === targetSessionID), ...(accountParams.has("descendants") && ["ses_grandchild", "ses_grand_sibling", "ses_deep"].includes(targetSessionID) ? { title: `Child: ${targetSessionID}`, parentID: targetSessionID === "ses_deep" ? "ses_grandchild" : "ses_child", agent: "builder", time: { created: ago(10), updated: ago(1) } } : {}), id: returnedID },
           messages: [
@@ -1381,11 +1422,11 @@ function createFixtureStore(): Fixture {
             ], time: { created: ago(2), completed: ago(1) } },
           ],
           watermark: { type: "log.synced", aggregateID: targetSessionID, seq: 0 },
-        } }
+        } } }
       }
       return {
         status: "ok",
-        value: {
+        value: { data: {
           sourceEpoch,
           session: createdSessions.get(targetSessionID) ?? sessions.find((item) => item.id === targetSessionID),
           messages: targetSessionID === "ses_lead" ? [
@@ -1404,7 +1445,7 @@ function createFixtureStore(): Fixture {
             ...(projectChain === undefined ? [] : [{ id: "project_escalated", type: "synthetic", text: "Project notification", description: "Project notification", metadata: { source: "project_notification", groupID: "cgrp_release", memberSessionID: "ses_api", title: "Update checkout API", event: "escalated", requestID: "per_api", kind: "permission", excerpt: "Needs production credentials.", escalatedBy: { sessionID: "ses_driver", title: "Migration agent" } }, time: { created: ago(2) } }]),
           ] : targetSessionID === sessionID ? structuredClone(messages) : targetSessionID === "ses_child" && accountParams.has("childTranscript") ? structuredClone(accountParams.get("childTranscript") === "images" ? messages : defaultMessages) : [],
           watermark: { type: "log.synced", aggregateID: targetSessionID, seq: targetSessionID === sessionID ? snapshotWatermark : 0 },
-        },
+        } },
       }
     }
     if (operation === "session.autonomy.get") {
@@ -1505,20 +1546,51 @@ function createFixtureStore(): Fixture {
       })
     }
     if (operation === "session.goal.stop") return autonomyResponse({ mode: "normal" })
-    if (operation === "session.pending.list" && pendingInputs.length > 0) return { status: "ok", value: { data: pendingInputs } }
-    if (operation === "session.log") return { status: "ok", value: { data: [] } }
+    if (operation === "session.message.delete") {
+      const messageID = input?.messageID
+      const message = messages.find((item) => item && typeof item === "object" && Reflect.get(item, "id") === messageID)
+      if (!message || typeof message !== "object") return { status: "failed", error: { code: "not_found", message: "This message is no longer available." } }
+      const time: unknown = Reflect.get(message, "time")
+      if (time && typeof time === "object" && typeof Reflect.get(time, "consumed") === "number") return { status: "failed", error: { code: "message_read", message: "YCoding has already read this message." } }
+      messages = messages.filter((item) => item !== message)
+      emitEvent(sessionID, { type: "session.input.deleted", data: { sessionID, inputID: messageID } })
+      return { status: "ok", value: null }
+    }
+    if (operation === "session.pending.remove" || operation === "session.pending.steer") {
+      pendingOperations.push({ operation, sessionID: targetSessionID, input })
+      const row = pendingInputs.find((entry) => typeof entry === "object" && entry !== null && Reflect.get(entry, "id") === input?.messageID)
+      if (row === undefined || staleInputs.has(String(input?.messageID))) {
+        pendingInputs = pendingInputs.filter((entry) => entry !== row)
+        return { status: "failed", error: { code: "not_found", message: "That input is no longer pending" } }
+      }
+      pendingInputs = operation === "session.pending.remove" ? pendingInputs.filter((entry) => entry !== row) : pendingInputs.map((entry) => entry === row ? { ...Object(entry), delivery: "steer" } : entry)
+      return { status: "ok", value: null }
+    }
+    if (operation === "session.pending.list" && (pendingInputs.length > 0 || pendingOperations.length > 0)) return { status: "ok", value: { data: pendingInputs } }
+    if (operation === "event.subscribe") return { status: "ok", value: { subscription_id: `sub_fixture_${++nextSubscriptionID}` } }
+    if (operation === "session.log") return { status: "ok", value: { data: [], watermark: snapshotWatermark } }
     return { status: "ok", value: null }
   }
 
   const emitEvent = (sessionID: string, event: unknown) => handlers?.onEvents?.(sessionID, [event])
-  Object.assign(window, { remoteEmit: (event: unknown) => emitEvent(sessionID, event), remoteSetPendingInputs: (rows: readonly unknown[]) => { pendingInputs = rows; return store.reloadMessages() } })
+  Object.assign(window, {
+    remoteSetSentMessages: (rows: readonly unknown[]) => { messages = rows; return store.reloadMessages() },
+    remoteReadSentMessage: (inputID: string) => {
+      messages = messages.map((entry) => {
+        if (!entry || typeof entry !== "object" || Reflect.get(entry, "id") !== inputID) return entry
+        return { ...entry, time: { ...Object(Reflect.get(entry, "time")), consumed: Date.now() } }
+      })
+      emitEvent(sessionID, { type: "session.input.consumed", data: { sessionID, inputIDs: [inputID] } })
+    },
+  })
+  Object.assign(window, { remotePendingOperations: pendingOperations, remoteStaleInput: (id: string) => staleInputs.add(id), remoteEmit: (event: unknown) => emitEvent(sessionID, event), remoteSetPendingInputs: (rows: readonly unknown[]) => { pendingInputs = rows; return store.reloadMessages() } })
 
   const laptopSession = { id: "ses_laptop", title: "Laptop release check", projectID: "prj_laptop", location: { directory: "/workspace/laptop" }, agent: "god", model, time: { created: ago(20), updated: ago(2) } }
   const laptopGroup = { id: "workspace_laptop", projectID: "prj_laptop", directory: "/workspace/laptop", name: "Laptop repository" }
   let laptopNotices: readonly RemoteNotice[] = [{ id: "ntc_7", category: "agent-completed", sessionID: laptopSession.id, createdAt: ago(1) }]
   const machineStatuses: { readonly deviceID: string; readonly kind: RemoteTransportStatus["kind"] }[] = []
   Object.assign(window, { remoteMachineStatuses: machineStatuses })
-  const laptopOutcome = (operation: RemoteOperation | RemoteNoticeOperation, input: Readonly<Record<string, unknown>> | undefined, targetSessionID: string | undefined,
+  const laptopOutcome = (operation: string, input: Readonly<Record<string, unknown>> | undefined, targetSessionID: string | undefined,
     own: RemoteTransportHandlers): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
     if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_laptop")
     if (operation === "notice.subscribe" || operation === "notice.list")
@@ -1532,12 +1604,12 @@ function createFixtureStore(): Fixture {
     if (targetSessionID !== undefined && targetSessionID !== laptopSession.id) return { status: "failed", error: { code: "session_not_allowed", message: "Session not found" } }
     if (operation === "workspace.list") return { status: "ok", value: { data: [laptopGroup] } }
     if (operation === "session.status") return { status: "ok", value: { running: [], attention: [], failed: [], lost: [] } }
-    if (operation === "session.list") return { status: "ok", value: { data: input?.status === undefined || input.status === "idle" ? [laptopSession] : [], cursor: {} } }
+    if (operation === "session.list") return { status: "ok", value: { data: { data: input?.status === undefined || input.status === "idle" ? [laptopSession] : [], cursor: {} } } }
     if (operation === "session.get") return { status: "ok", value: { data: laptopSession } }
-    if (operation === "session.snapshot") return { status: "ok", value: { sourceEpoch: "epoch_laptop", session: laptopSession, messages: [
+    if (operation === "session.snapshot") return { status: "ok", value: { data: { sourceEpoch: "epoch_laptop", session: laptopSession, messages: [
       { id: "msg_laptop_user", type: "user", text: "Check the laptop release build.", time: { created: ago(19), consumed: ago(19) } },
       { id: "msg_laptop_assistant", type: "assistant", agent: "god", model, content: [{ type: "text", text: "The laptop release build passed." }], time: { created: ago(18), completed: ago(17) } },
-    ], watermark: { type: "log.synced", aggregateID: laptopSession.id, seq: 0 } } }
+    ], watermark: { type: "log.synced", aggregateID: laptopSession.id, seq: 0 } } } }
     if (operation === "session.subagent.list") return { status: "ok", value: { data: [], summary: { total: 0 }, cursor: {} } }
     if (operation === "session.autonomy.get") return autonomyResponse({ mode: "normal" }, { permissions: "manual", guardrails: "manual", answers: "manual" })
     if (targetSessionID !== undefined && operation.endsWith(".list")) return { status: "ok", value: { data: [], cursor: {} } }
@@ -1592,10 +1664,6 @@ function createFixtureStore(): Fixture {
 
   const store = createRemoteStore({
     http: syntheticHttp,
-    ...((accountParams.get("images") === "1" || ledger) ? { fetch: async (input: string) => {
-      const digest = input.split("/attachments/")[1] ?? ""
-      return imageDigests.includes(digest) ? fixtureImage(digest) : new Response(null, { status: 404 })
-    } } : {}),
     ...(accountParams.has("latencyUploadMs") ? { latencyUploadIntervalMs: Number(accountParams.get("latencyUploadMs")) } : {}),
     ...(transcriptProbe || responseProbe ? { now: () => Date.now() + probeClock, schedule: (callback: () => void, ms: number) => {
       const timer = setTimeout(callback, ms >= 1_000 ? 1 : ms)
@@ -1708,9 +1776,32 @@ function createFixtureStore(): Fixture {
     if (!pushDelivered) handlers?.onNotices?.({ type: "notice.present", items: added.map((notice) => ({ kind: "notice", notice })) })
   }
 
+  const repositoryOptional = accountParams.get("repositoryOptional") === "1"
+  const exposedStore: RemoteStore = repositoryOptional ? {
+    ...store,
+    repositoryRequired: false,
+    createSession: async (input) => {
+      if (input.workspaceID !== undefined) return store.createSession(input)
+      const id = `ses_standalone_${Date.now()}`
+      const created = { id, title: "Standalone chat", projectID: "global", location: { directory: "/workspace/standalone" }, time: { created: Date.now(), updated: Date.now() }, ...(input.agent ? { agent: input.agent } : {}), ...(input.model ? { model: input.model } : {}) }
+      createdSessions.set(id, created)
+      requestLog.push({ at: Math.round(performance.now()), operation: "session.create", input: { id, directory: "/workspace/standalone", ...(input.agent ? { agent: input.agent } : {}), ...(input.model ? { model: input.model } : {}), ...(input.prompt ? { prompt: input.prompt } : {}) } })
+      const promptText = input.prompt && "text" in input.prompt ? input.prompt.text : undefined
+      store.container.setState((state) => ({
+        ...state,
+        activeSessionID: id,
+        selectedSessionInfo: { id, title: created.title, directory: created.location.directory, updatedAt: created.time.updated, archived: false, ...(input.agent ? { agent: input.agent } : {}), ...(input.model ? { model: input.model } : {}) },
+        view: { ...createSessionView(id), messages: promptText ? [{ kind: "user", id: "msg_standalone", text: promptText, state: "pending", created: Date.now() }] : [] },
+        sessions: [{ id, title: created.title, directory: created.location.directory, updatedAt: created.time.updated, archived: false }, ...state.sessions],
+      }))
+      handlers?.onSessions?.()
+      return id
+    },
+  } : store
+
   return {
     noticeFrame: (frame: RemoteNoticeFrame) => handlers?.onNotices?.(frame),
-    store, drop, stream, team, invalidateSessions: () => handlers?.onSessions?.(), missTerminal: () => {
+    store: exposedStore, drop, stream, team, invalidateSessions: () => handlers?.onSessions?.(), missTerminal: () => {
       emitEvent(sessionID, { type: "session.execution.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID } })
       statusRunning = new Set()
       snapshotWatermark = nextSeq++

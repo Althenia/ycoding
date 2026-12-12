@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionView } from "../projection"
 import type { SessionInfoView } from "../store"
-import { groupRailSessions, reconcilePresence, sessionFilterCounts, sessionRowSignal, settlePresence, transcriptContextMessages } from "./shell-model"
+import { groupRailSessions, reconcilePresence, remoteActivityDestinations, sessionFilterCounts, sessionRowSignal, settlePresence, transcriptContextMessages } from "./shell-model"
 
 const session = (patch: Partial<SessionInfoView> = {}): SessionInfoView => ({
   id: "ses_a",
@@ -72,11 +72,13 @@ describe("transcript context messages", () => {
   test("lists loaded user and assistant turns with a one-line excerpt and skips other entries", () => {
     expect(transcriptContextMessages([
       { kind: "user", id: "msg_u", text: "Fix the\n  header", state: "consumed", created: 1 },
+      { kind: "synthetic", id: "msg_dot", description: "Steer title", text: "Inspect Work config", created: 1.5 },
       { kind: "assistant", id: "msg_a", agent: "build", parts: [{ kind: "reasoning", ordinal: 0, text: "hidden" }, { kind: "text", ordinal: 1, text: "Moved both" }, { kind: "text", ordinal: 2, text: "into one row." }], created: 2 },
       { kind: "assistant", id: "msg_b", parts: [], created: 3 },
       { kind: "system", id: "msg_s", text: "Notice", created: 4 },
     ])).toEqual([
       { id: "msg_u", role: "User", summary: "Fix the header" },
+      { id: "msg_dot", role: "Dot steer", summary: "Inspect Work config" },
       { id: "msg_a", role: "build", summary: "Moved both into one row." },
       { id: "msg_b", role: "Assistant", summary: "No text" },
     ])
@@ -110,5 +112,33 @@ describe("request card presence", () => {
     const shown = reconcilePresence([], [item("a", "first")], (entry) => entry.id)
     expect(ids(settlePresence(shown, "a"))).toEqual(["a:open"])
     expect(reconcilePresence(shown, [item("a", "second")], (entry) => entry.id)[0]?.item.text).toBe("second")
+  })
+})
+
+describe("remote activity bar destinations", () => {
+  test("labels Chat, Sessions, Projects, Workspaces, Usage and an end-pinned Settings, marking only the current one", () => {
+    const items = remoteActivityDestinations({ view: "/remote/usage", requests: 0, waiting: 0 })
+    expect(items.map((item) => [item.label, item.route, item.current, item.placement ?? "start"])).toEqual([
+      ["Chat", "/remote", false, "start"],
+      ["Sessions", "/remote/sessions", false, "start"],
+      ["Projects", "/remote/projects", false, "start"],
+      ["Workspaces", "/remote/workspaces", false, "start"],
+      ["Usage", "/remote/usage", true, "start"],
+      ["Settings", "/remote/settings", false, "end"],
+    ])
+    expect(items.every((item) => item.badge === undefined && item.ariaLabel === item.label)).toBe(true)
+  })
+
+  test("routes Chat to the selected Session and keeps it current on the landing and the conversation", () => {
+    expect(remoteActivityDestinations({ view: "/remote/session", sessionID: "ses_a", requests: 0, waiting: 0 })[0]).toMatchObject({ route: "/remote/session", current: true })
+    expect(remoteActivityDestinations({ view: "/remote", requests: 0, waiting: 0 })[0]).toMatchObject({ route: "/remote", current: true })
+    expect(remoteActivityDestinations({ view: "/remote/sessions", sessionID: "ses_a", requests: 0, waiting: 0 }).filter((item) => item.current).map((item) => item.id)).toEqual(["sessions"])
+  })
+
+  test("counts pending requests on Chat and waiting Sessions on Sessions with spoken names", () => {
+    const items = remoteActivityDestinations({ view: "/remote/session", sessionID: "ses_a", requests: 2, waiting: 0 })
+    expect(items[0]).toMatchObject({ ariaLabel: "Chat, waiting for your decision", badge: { count: 2, hue: "amber", label: "2 requests waiting" } })
+    expect(items[1]).toMatchObject({ ariaLabel: "Sessions, waiting for your decision", badge: { count: 1, label: "1 Session waiting" } })
+    expect(remoteActivityDestinations({ view: "/remote", requests: 0, waiting: 3 })[1]?.badge).toEqual({ count: 3, hue: "amber", label: "3 Sessions waiting" })
   })
 })

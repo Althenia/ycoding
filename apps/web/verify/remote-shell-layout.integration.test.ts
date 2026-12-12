@@ -30,19 +30,50 @@ afterAll(async () => {
 
 describe("remote shell layout", () => {
   test("Settings uses one balanced measure for machine, preference, and account rows", async () => {
-    const page = await fixture("view=settings", 1600, "Keep machine awake", "dark", 900)
+    const page = await fixture("view=settings", 1440, "Keep machine awake", "dark", 900)
     try {
       const measure = () => page.evaluate(`(() => {
         const settings = document.querySelector('.app--settings .route-panel:not([inert]) .settings'), pane = settings.closest('.pane'), main = settings.closest('.workspace__scroll'), heading = settings.closest('.route-panel').querySelector('.page-head');
         const bounds = node => node.getBoundingClientRect(), box = bounds(pane), parent = bounds(main);
-        const rows = ['.machine-row', '[aria-labelledby="keep-awake-settings"] .defs__row', '[aria-labelledby="appearance-settings"] .list'].map(selector => settings.querySelector(selector));
-        return { centered: Math.abs((box.left - parent.left) - (parent.right - box.right)) <= 16, bounded: box.width < 1050, headline: Math.abs(bounds(heading).left - box.left) <= 1, fullRows: rows.every(row => row && Math.abs(bounds(row).width - box.width) <= 1), sections: [...settings.children].filter(row => row.matches('section')).every(row => Math.abs(bounds(row).left - box.left) <= 1 && Math.abs(bounds(row).right - box.right) <= 1), fits: document.documentElement.scrollWidth <= innerWidth && main.scrollWidth <= main.clientWidth };
+        const rows = ['.machine-row', '.machine-awake', '[aria-labelledby="appearance-settings"] .list'].map(selector => settings.querySelector(selector));
+        const inset = innerWidth < 768 ? 17 : 21;
+        const cards = [...settings.children].filter(node => node.matches('section'));
+        const cardEdges = cards.map(card => ({ card: bounds(card), head: bounds(card.querySelector('.settings__head')), ink: getComputedStyle(card) }));
+        return { centered: Math.abs((box.left - parent.left) - (parent.right - box.right)) <= 16, bounded: box.width < 1050, headline: Math.abs(bounds(heading).left - box.left) <= 1, fullRows: rows.every(row => row && Math.abs(bounds(row).left - box.left - inset) <= 1 && Math.abs(box.right - bounds(row).right - inset) <= 1), sections: cardEdges.every(({ card, head, ink }) => Math.abs(card.left - box.left) <= 1 && Math.abs(card.right - box.right) <= 1 && head.left - card.left === inset && head.top - card.top === inset && ink.backgroundColor !== 'rgba(0, 0, 0, 0)' && ink.borderTopWidth === '1px'), fits: document.documentElement.scrollWidth <= innerWidth && main.scrollWidth <= main.clientWidth };
       })()`, decodeRecord)
+      const rhythm = () => page.evaluate(`(() => {
+        const machine = document.getElementById('machine-settings').closest('section');
+        const awake = document.querySelector('.machine-awake');
+        const device = document.querySelector('.device-table .device');
+        const deviceHead = document.querySelector('.device-table__head');
+        const rect = node => node.getBoundingClientRect();
+        return {
+          awakeInMachine: machine.contains(awake),
+          awakeGap: rect(awake).top - rect(document.getElementById('machine-row-scope')).bottom,
+          sectionGap: rect(document.getElementById('appearance-settings').closest('section')).top - rect(machine).bottom,
+          deviceInset: rect(device.firstElementChild).left - rect(device).left,
+          deviceColumnAligned: !deviceHead.getClientRects().length || Math.abs(rect(deviceHead.firstElementChild).left - rect(device.firstElementChild).left) <= 1,
+        };
+      })()`)
+      const desktop = await rhythm()
       expect(await measure()).toEqual({ centered: true, bounded: true, headline: true, fullRows: true, sections: true, fits: true })
+      expect(await page.evaluate(`(() => {
+        const rows = [...document.querySelectorAll('.machine-row__item')];
+        return rows.length > 0 && rows.every(row => {
+          const name = row.querySelector('.machine-row__name'), range = document.createRange();
+          range.selectNodeContents(name);
+          const edit = row.querySelector('.machine-row__edit').getBoundingClientRect();
+          return edit.left - range.getBoundingClientRect().right <= 24 && edit.height >= 44 && row.querySelector('.machine-row__connect').getBoundingClientRect().height >= 44;
+        });
+      })()`)).toBe(true)
       await page.setCoarsePointer(true)
       await page.setViewport(390, 844)
       await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
       expect(await measure()).toEqual({ centered: true, bounded: true, headline: true, fullRows: true, sections: true, fits: true })
+      expect([desktop, await rhythm()]).toEqual([
+        { awakeInMachine: true, awakeGap: 16, sectionGap: 32, deviceInset: 16, deviceColumnAligned: true },
+        { awakeInMachine: true, awakeGap: 16, sectionGap: 24, deviceInset: 12, deviceColumnAligned: true },
+      ])
     } finally { await page.close() }
   })
 
@@ -499,7 +530,7 @@ describe("remote shell layout", () => {
         const container = ".overlay--sessions-sheet[open]"
         for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.app--empty') !== null && document.querySelector('.new-session-composer') !== null`); attempt += 1) await Bun.sleep(50)
         if (width! >= 768) {
-          const tablet = await page.evaluate(`(() => { const main = document.querySelector('.workspace__main').getBoundingClientRect(), empty = document.querySelector('.new-session-composer').getBoundingClientRect(); return { links: [...document.querySelectorAll('.workspace__rail .remote-nav a')].filter(link => link.getBoundingClientRect().width > 0).map(link => link.getAttribute('href')), contextPanel: document.querySelector('.workspace__rail .session-row') !== null, centered: Math.abs((empty.left + empty.right - main.left - main.right) / 2) <= 1, overflow: document.documentElement.scrollWidth > innerWidth } })()`)
+          const tablet = await page.evaluate(`(() => { const main = document.querySelector('.workspace__main').getBoundingClientRect(), empty = document.querySelector('.new-session-composer').getBoundingClientRect(); return { links: [...document.querySelectorAll('.activity-bar a')].filter(link => link.getBoundingClientRect().width > 0).map(link => link.getAttribute('href')), contextPanel: document.querySelector('.workspace__rail .session-row') !== null, centered: Math.abs((empty.left + empty.right - main.left - main.right) / 2) <= 1, overflow: document.documentElement.scrollWidth > innerWidth } })()`)
           expect(tablet).toEqual({ links: ["/remote/sessions", "/remote/usage", "/remote/settings"], contextPanel: false, centered: true, overflow: false })
           await Bun.write(new URL(`../../../.cache/tmp/sessions-no-selection-${theme}-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
           continue
@@ -675,31 +706,31 @@ describe("remote shell layout", () => {
         const initial = await geometry()
         expect(initial.rail).toBeGreaterThan(200)
         expect(initial.overflow).toBe(false)
-        expect(await page.evaluate(`document.querySelector('.workspace__rail button[aria-label="Hide workspace sidebar"]')?.getBoundingClientRect().width >= 44`)).toBe(true)
+        const toggle = `.workspace__topbar .session-list-toggle`
+        expect(await page.evaluate(`document.querySelector('${toggle}[aria-label="Hide session list"]')?.getBoundingClientRect().width >= 44`)).toBe(true)
         expect(await page.evaluate(`document.querySelector('.app-header__rail-toggle') === null`)).toBe(true)
         expect(initial.transition).toBe("0s")
         const settle = () => page.evaluate(`Promise.all(document.querySelector('.workspace').getAnimations().map(animation => animation.finished))`)
-        await page.evaluate(`document.querySelector('.workspace__rail button[aria-label="Hide workspace sidebar"]')?.click()`)
+        await page.evaluate(`document.querySelector('${toggle}')?.focus(); document.querySelector('${toggle}')?.click()`)
         await settle()
         const collapsed = await geometry()
-        expect(collapsed.rail).toBeGreaterThanOrEqual(44)
-        expect(collapsed.rail).toBeLessThanOrEqual(72)
-        expect(collapsed.main).toBeGreaterThanOrEqual(initial.main + initial.rail - collapsed.rail - 2)
+        expect(collapsed.rail).toBe(0)
+        expect(collapsed.main).toBeGreaterThanOrEqual(initial.main + initial.rail - 2)
         expect(collapsed.overflow).toBe(false)
-        const narrowRail = () => page.evaluate(`(() => { const rail = document.querySelector('.workspace__rail'), box = rail.getBoundingClientRect(), expand = rail.querySelector('button[aria-label="Show workspace sidebar"][aria-expanded="false"]'), button = expand?.getBoundingClientRect(); return { panelHidden: rail.querySelector('.pane')?.getClientRects().length === 0, railInteractive: !rail.inert && rail.getAttribute('aria-hidden') !== 'true', expandInside: button !== undefined && button.width >= 44 && button.height >= 44 && button.left >= box.left && button.right <= box.right && button.top >= box.top, focused: document.activeElement === expand, bodyInert: rail.querySelector('.workspace__rail-body')?.inert === true } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, panelHidden: (decodeBoolean)(record["panelHidden"]), railInteractive: (decodeBoolean)(record["railInteractive"]), expandInside: (decodeBoolean)(record["expandInside"]), focused: (decodeBoolean)(record["focused"]), bodyInert: (decodeBoolean)(record["bodyInert"]) } })
-        expect(await narrowRail()).toEqual({ panelHidden: true, railInteractive: true, expandInside: true, focused: true, bodyInert: true })
+        const hiddenRail = () => page.evaluate(`(() => { const rail = document.querySelector('.workspace__rail'), button = document.querySelector('${toggle}'); return { railGone: rail.getClientRects().length === 0, bodyInert: rail.querySelector('.workspace__rail-body')?.inert === true, label: button?.getAttribute('aria-label'), expanded: button?.getAttribute('aria-expanded'), visible: button !== null && button.getBoundingClientRect().width >= 44 } })()`)
+        expect(await hiddenRail()).toEqual({ railGone: true, bodyInert: true, label: "Show session list", expanded: "false", visible: true })
         await Bun.write(new URL(`../../../.cache/tmp/rail-collapsed-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
         await page.navigate(address)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.conversation-breadcrumb') !== null`); attempt += 1) await Bun.sleep(50)
-        expect((await geometry()).rail).toBeLessThanOrEqual(72)
-        expect(await narrowRail()).toMatchObject({ panelHidden: true, railInteractive: true, expandInside: true })
-        await page.evaluate(`document.querySelector('.workspace__rail button[aria-label="Show workspace sidebar"]')?.click()`)
+        expect((await geometry()).rail).toBe(0)
+        expect(await hiddenRail()).toMatchObject({ railGone: true, label: "Show session list", visible: true })
+        await page.evaluate(`document.querySelector('${toggle}')?.click()`)
         await settle()
         const restored = await geometry()
         expect(restored.rail).toBeGreaterThan(200)
         expect(Math.abs(restored.main - initial.main)).toBeLessThanOrEqual(2)
         expect(restored.overflow).toBe(false)
-        expect(await page.evaluate(`document.querySelector('.workspace__rail button[aria-label="Show workspace sidebar"]') === null && document.activeElement === document.querySelector('.workspace__rail button[aria-label="Hide workspace sidebar"]')`)).toBe(true)
+        expect(await page.evaluate(`document.querySelector('${toggle}')?.getAttribute('aria-label')`)).toBe("Hide session list")
         await Bun.write(new URL(`../../../.cache/tmp/rail-restored-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
         await page.setReducedMotion(true)
         expect((await geometry()).transition).toBe("0s")
@@ -1099,7 +1130,7 @@ describe("remote shell layout", () => {
           for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .session-row') !== null`); attempt += 1) await Bun.sleep(50)
           await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].find(row => row.textContent.includes('Archived: release notes'))?.click()`)
         } else {
-          await page.evaluate(`document.querySelector('.remote-nav a[href="/remote/sessions"]')?.click()`)
+          await page.evaluate(`document.querySelector('.activity-bar a[href="/remote/sessions"]')?.click()`)
           for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.route-panel:not([inert]) .sessions-page') !== null`); attempt += 1) await Bun.sleep(50)
           await page.evaluate(`[...document.querySelectorAll('.sessions-table__row')].find(row => row.querySelector('.sessions-table__name')?.textContent.trim() === 'Archived: release notes')?.querySelector('.sessions-table__select')?.click()`)
         }
@@ -1549,15 +1580,15 @@ describe("remote shell layout", () => {
   test("marks the active route in desktop and mobile navigation and follows keyboard activation", async () => {
     for (const [width, path, label] of [[1440, "/remote/sessions", "Sessions"], [390, "/remote/settings", "Settings"]] as const) {
       const page = await fixture(`view=${path.slice("/remote/".length)}&sessions=empty`, width, label)
-      const active = await page.evaluate(`[...document.querySelectorAll('.remote-nav a[aria-current="page"], .bottom-nav a[aria-current="page"]')].find(link => link.getBoundingClientRect().width > 0)?.textContent?.trim() ?? null`)
+      const active = await page.evaluate(`[...document.querySelectorAll('.activity-bar a[aria-current="page"], .bottom-nav a[aria-current="page"]')].find(link => link.getBoundingClientRect().width > 0)?.textContent?.trim() ?? null`)
       expect(active).toBe(label)
       if (width === 390) {
         const material = await page.evaluate(`(()=>{const style=getComputedStyle(document.querySelector('.bottom-nav'));return{supported:CSS.supports('backdrop-filter: blur(1px)')||CSS.supports('-webkit-backdrop-filter: blur(1px)'),filter:style.getPropertyValue('backdrop-filter')||style.getPropertyValue('-webkit-backdrop-filter'),background:style.backgroundColor}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, supported: (decodeBoolean)(record["supported"]), filter: (decodeString)(record["filter"]), background: (decodeString)(record["background"]) } })
         expect(material.supported).toBe(true)
-        expect(material.filter).toBe("blur(16px) saturate(1.4)")
-        expect(material.background).toMatch(/\/ 0\.92\)$/)
+        expect(material.filter).toBe("blur(12px)")
+        expect(material.background).toMatch(/\/ 0\.94\)$/)
       }
-      await page.evaluate(`document.querySelector('${width === 1440 ? ".remote-nav" : ".bottom-nav"} a[href="/remote/usage"]')?.focus()`)
+      await page.evaluate(`document.querySelector('${width === 1440 ? ".activity-bar" : ".bottom-nav"} a[href="/remote/usage"]')?.focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`location.pathname === '/remote/usage'`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`location.pathname === '/remote/usage'`)).toBe(true)
@@ -1646,26 +1677,25 @@ describe("remote shell layout", () => {
       const state = await page.evaluate(`(() => {
         const composer=document.querySelector('.composer');
         const root=getComputedStyle(document.documentElement), hit=parseFloat(root.getPropertyValue('--yc-hit-min')), space=parseFloat(root.getPropertyValue('--yc-space-1')), border=parseFloat(root.getPropertyValue('--yc-border-width'));
-        const dock=composer.querySelector('.composer__dock').getBoundingClientRect(), summary=composer.querySelector('.composer__summary'), summaryRect=summary.getBoundingClientRect(), input=composer.querySelector('.composer__input').getBoundingClientRect(), actions=composer.querySelector('.composer__actions').getBoundingClientRect(), transcript=document.querySelector('.workspace__scroll').getBoundingClientRect();
+        const dock=composer.querySelector('.composer__dock').getBoundingClientRect(), summary=composer.querySelector('.composer__summary'), input=composer.querySelector('.composer__input').getBoundingClientRect(), actions=composer.querySelector('.composer-toolbar').getBoundingClientRect(), transcript=document.querySelector('.workspace__scroll').getBoundingClientRect();
         return {
           height:composer?.getBoundingClientRect().height ?? 0,
           budget:4*hit+4*space+2*border,hit,space,
-          rows:[dock.height,summaryRect.height,input.height,actions.height],
-          ordered:summaryRect.bottom<=input.top && input.bottom<=actions.top && actions.bottom<=dock.top,
+          rows:[dock.height,input.height,actions.height],
+          ordered:input.bottom<=actions.top && actions.bottom<=dock.top,
           summaryNamed:['.composer__mobile-trigger','.session-status__autonomous-trigger','.session-status__goal-trigger'].every(selector=>!!summary.querySelector(selector)?.getAttribute('aria-label')),
-          transcriptVisible:transcript.height>=2*hit && transcript.top>=0 && transcript.bottom<=composer.getBoundingClientRect().top+1 && composer.getBoundingClientRect().bottom<=innerHeight,
+          transcriptVisible:Math.min(transcript.bottom, composer.getBoundingClientRect().top)-transcript.top>=2*hit && transcript.top>=0 && composer.getBoundingClientRect().bottom<=innerHeight,
           input:composer?.querySelector('.composer__input')?.getBoundingClientRect().height ?? 0,
-          mobileTrigger:document.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height ?? 0,
-          actions:[...composer?.querySelectorAll('button') ?? []].filter(button=>button.getBoundingClientRect().width>0).map(button=>({label:button.getAttribute('aria-label') ?? button.textContent.trim(),height:button.getBoundingClientRect().height})),
+          mobileTrigger:composer.querySelector('.composer-toolbar__more')?.getBoundingClientRect().height ?? 0,
+          actions:[...composer.querySelectorAll('button')].filter(button=>button.checkVisibility({checkVisibilityCSS:true})).map(button=>({label:button.getAttribute('aria-label') ?? button.textContent.trim(),height:button.getBoundingClientRect().height})),
           messages:document.querySelectorAll('.transcript > .transcript-navigation__item > .transcript-message').length,
           overflow:document.documentElement.scrollWidth > innerWidth,
         };
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), budget: (decodeNumber)(record["budget"]), hit: (decodeNumber)(record["hit"]), space: (decodeNumber)(record["space"]), rows: (decodeArray(decodeNumber))(record["rows"]), ordered: (decodeBoolean)(record["ordered"]), summaryNamed: (decodeBoolean)(record["summaryNamed"]), transcriptVisible: (decodeBoolean)(record["transcriptVisible"]), input: (decodeNumber)(record["input"]), mobileTrigger: (decodeNumber)(record["mobileTrigger"]), actions: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, label: (decodeString)(record["label"]), height: (decodeNumber)(record["height"]) } }))(record["actions"]), messages: (decodeNumber)(record["messages"]), overflow: (decodeBoolean)(record["overflow"]) } })
       expect(state.height).toBeLessThanOrEqual(state.budget)
       expect(state.rows[0]).toBeLessThanOrEqual(state.hit)
-      expect(state.rows[1]).toBeLessThanOrEqual(state.hit + state.space)
-      expect(state.rows[2]).toBeLessThanOrEqual(state.hit)
-      expect(state.rows[3]).toBeLessThanOrEqual(state.hit + state.space)
+      expect(state.rows[1]).toBeLessThanOrEqual(state.hit)
+      expect(state.rows[2]).toBeLessThanOrEqual(state.hit + state.space)
       expect(state.ordered).toBe(true)
       expect(state.summaryNamed).toBe(true)
       expect(state.transcriptVisible).toBe(true)
@@ -1676,7 +1706,7 @@ describe("remote shell layout", () => {
       expect(state.messages).toBe(2)
       expect(state.overflow).toBe(false)
       await page.setCoarsePointer(true)
-      expect(await page.evaluate(`[...document.querySelectorAll('.composer button,.composer__mobile-trigger')].filter(button => button.getBoundingClientRect().width > 0).every(button => button.getBoundingClientRect().height >= 44)`)).toBe(true)
+      expect(await page.evaluate(`[...document.querySelectorAll('.composer button')].filter(button => button.checkVisibility({checkVisibilityCSS:true})).every(button => button.getBoundingClientRect().height >= 44)`)).toBe(true)
       await page.evaluate(`(() => { const field = document.querySelector('.composer__input'); field.value = 'Keep this phone draft'; field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
       await page.evaluate(`document.querySelector('.composer__delivery-toggle')?.click()`)
       expect(await page.evaluate(`document.querySelector('.composer__delivery-toggle')?.getAttribute('aria-pressed') ?? null`)).toBe("true")

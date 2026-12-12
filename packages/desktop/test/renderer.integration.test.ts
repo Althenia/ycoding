@@ -12,6 +12,8 @@ import { populatedDraft, populatedLongLine, populatedToolError, populatedTranscr
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME to the repository-provisioned Chrome for Testing executable.")
 const title = "Synthetic Session with a complete readable title ".repeat(4).trim()
+const darkPalette = (Bun.YAML.parse((await Bun.file(path.join(import.meta.dir, "../DESIGN.md")).text()).split("---")[1]!) as { colors: Record<string, string> }).colors
+const rgb = (role: string) => `rgb(${darkPalette[role]!.match(/[\da-f]{2}/gi)!.map(value => parseInt(value, 16)).join(", ")})`
 const unbroken = "UnbrokenSyntheticSessionTitle".repeat(5)
 const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
 const clipboard: string[] = []
@@ -64,8 +66,8 @@ const location = { directory: "/synthetic/repo", project: { id: "global", direct
 const transcript = () => {
   if (populatedKind) return populatedTranscript(populatedKind, replyText, running)
   const messages = [
-  ...Array.from({ length: 240 }, (_, index) => ({ id: `msg_prompt_${index}`, sessionID: "ses_test", type: "user", text: `Synthetic prompt ${index}. ${"Retained history ".repeat(16)}`, files: index === 239 ? [{ content: { type: "managed", digest: "a".repeat(64), bytes: 4, path: `attachments/sha256/aa/${"a".repeat(64)}` }, mime: "text/plain", name: "restored-notes.txt" }] : [], agents: index === 239 ? [{ name: "reviewer" }] : [], time: { created: index + 1 } })),
-  { id: "msg_response", sessionID: "ses_test", type: "assistant", agent: "build", model: { id: "synthetic", providerID: "synthetic" }, content: [...(presentationParts ? [{ id: "part_reasoning", type: "reasoning", text: "Synthetic reasoning summary", time: { created: 500, completed: 500 } }, { id: "part_read", type: "tool", name: "read", state: { status: "completed", input: { path: "src/a.ts" }, content: [], structured: {} }, time: { created: 500 } }, { id: "part_grep", type: "tool", name: "grep", state: { status: "completed", input: { pattern: "synthetic" }, content: [], structured: {} }, time: { created: 500 } }] : []), { id: "part_response", type: "text", text: replyText, time: { created: 500 } }], time: { created: 500, ...(!running ? { completed: 501 } : {}) } },
+  ...Array.from({ length: 240 }, (_, index) => ({ id: `msg_prompt_${index}`, type: "user", text: `Synthetic prompt ${index}. ${"Retained history ".repeat(16)}`, files: index === 239 ? [{ content: { type: "managed", digest: "a".repeat(64), bytes: 4, path: `attachments/sha256/aa/${"a".repeat(64)}` }, mime: "text/plain", name: "restored-notes.txt" }] : [], agents: index === 239 ? [{ name: "reviewer" }] : [], time: { created: index + 1 } })),
+  { id: "msg_response", type: "assistant", agent: "build", model: { id: "synthetic", providerID: "synthetic" }, content: [...(presentationParts ? [{ type: "reasoning", text: "Synthetic reasoning summary", time: { created: 500, completed: 500 } }, { id: "part_read", type: "tool", name: "read", state: { status: "completed", input: { path: "src/a.ts" }, content: [], structured: {} }, time: { created: 500 } }, { id: "part_grep", type: "tool", name: "grep", state: { status: "completed", input: { pattern: "synthetic" }, content: [], structured: {} }, time: { created: 500 } }] : []), { type: "text", text: replyText, time: { created: 500 } }], time: { created: 500, ...(!running ? { completed: 501 } : {}) } },
   ]
   return referenceScene ? messages.slice(-2).map(message => message.type === "user" ? { ...message, text: "Please execute the virtual scroll test suite and verify that cursor pagination does not break reverse sorting when filter tags are updated. Then run the build step to confirm tree-shaking works." } : captureScene ? { ...message, tokens: { input: 4000, output: 600, reasoning: 200, cache: { read: 8000, write: 0 } }, diagnostics: { contextLimit: 200000, contextBreakdown: { system: 1000, tools: 1000, user: 2000, assistant: 600, reasoning: 200, toolCalls: 0, other: 0 } } } : message) : messages
 }
@@ -75,7 +77,7 @@ const sceneParticipant = (sessionID: string) => ({ sessionID, title: sessionID =
 const sceneGroup = { id: "cgrp_synthetic", name: "Synthetic project", revision: 1, active: true, master: sceneParticipant("ses_test"), members: [sceneParticipant("ses_other")], settings: { concurrency: 2 }, time: { created: 1, updated: 2 } }
 const sceneAutonomy = { mode: "normal", permissions: "manual", guardrails: "auto", answers: "manual", goal: { text: "Verify the synthetic pagination change", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3, lastProgressDigest: null }, defer: null, effective: { permissions: "manual", guardrails: "auto", answers: "manual", inherited: {}, deferred: false, guardrailsEnabled: true } }
 const scenePermission = { id: "per_scene", sessionID: "ses_test", action: "edit", resources: ["src/pagination.ts"], save: ["src/**"] }
-const sceneGuardrail = { id: "grq_scene", rootSessionID: "ses_test", sessionID: "ses_test", action: "shell", resources: ["bun test test/pagination.test.ts"], ruleIDs: ["synthetic.review"], reason: "Review the synthetic verification command", standard: true, hardReview: true }
+const sceneGuardrail = { id: "grq_scene", created: 1, rootSessionID: "ses_test", sessionID: "ses_test", action: "shell", resources: ["bun test test/pagination.test.ts"], ruleIDs: ["synthetic.review"], reason: "Review the synthetic verification command", standard: true, hardReview: true }
 const scenePatch = { path: "src/pagination.ts", patch: "@@ -1 +1 @@\n-const pageSize = 10\n+const pageSize = 20", additions: 1, deletions: 1 }
 const scenePty = { id: "pty_scene", title: "Synthetic terminal", command: "sh", args: [], cwd: "/synthetic/repo", sessionID: "ses_test", status: "running", pid: 101, generation: 1, size: { rows: 24, cols: 80 }, control: { owner: "user", fence: 1 }, output: { startOffset: 0, endOffset: 27, truncated: false }, limits: { maxRuntimeSeconds: 60, maxRetainedBytes: 1024, maxInputBytes: 1024 } }
 
@@ -180,7 +182,7 @@ beforeAll(async () => {
     if (call.route.endsWith("/subagent")) return { data: familyEnabled && call.route === "/api/session/ses_test/subagent" ? ["ses_child_a", "ses_child_b"].map((sessionID) => ({ sessionID, parentID: "ses_test", description: sessionID, agent: "build", model: selection(), background: true, state: "running", revision: 1, time: { created: 1, updated: 2 } })) : [], summary: { total: familyEnabled && call.route === "/api/session/ses_test/subagent" ? 2 : 0, active: familyEnabled && call.route === "/api/session/ses_test/subagent" ? 2 : 0 }, cursor: {} }
     if (call.route.endsWith("/snapshot")) {
       const sessionID = call.route.split("/")[3]!
-      const messages = transcript().map((message) => ({ ...message, sessionID }))
+      const messages = transcript()
       const end = Number(call.query.get("before") ?? messages.length)
       const start = Math.max(0, end - Number(call.query.get("limit") ?? 100))
       return { sourceEpoch: "synthetic", session: session(sessionID), messages: messages.slice(start, end), watermark: { type: "log.synced", aggregateID: sessionID, seq: 1000 }, ...(start > 0 ? { before: String(start) } : {}) }
@@ -291,6 +293,7 @@ async function command(page: Page, label: string, capture?: string) {
 }
 
 async function message(page: Page, text: string) {
+  await wait(page, `document.querySelector('.rl-capsule textarea') && !document.querySelector('.rl-capsule textarea').readOnly`)
   await page.evaluate(`(() => { const input = document.querySelector('.rl-capsule textarea'); input.value = ${JSON.stringify(text)}; input.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
 }
 
@@ -375,12 +378,12 @@ test("Stitch reference geometry preserves the rail, transcript, dock and inspect
     if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, "stitch-streaming.png"), Buffer.from(await page.screenshot(), "base64"))
     const geometry = await page.evaluate(`(() => {
       const rect = selector => document.querySelector(selector).getBoundingClientRect();
-      const rail = rect('.rl-nav'), brand = rect('.rl-nav-brand'), newChat = rect('.rl-new-chat'), head = rect('.rl-top'), companion = rect('.rl-companion'), capsule = rect('.rl-capsule'), column = rect('.conversation__column'), user = rect('.rl-me .transcript-message__bubble'), assistant = rect('.rl-them');
-      return { rail: rail.width, separateNewChat: newChat.top >= brand.bottom, header: head.height, companion: companion.width, fullColumnComposer: Math.abs(capsule.width - column.width) <= 1, dockedSurface: getComputedStyle(document.querySelector('.rl-dock')).backgroundColor !== 'rgba(0, 0, 0, 0)', trailingBubble: Math.abs(user.right - assistant.right) <= 1 && user.left > assistant.left, metadataVisible: getComputedStyle(document.querySelector('.workspace__status')).visibility === 'visible', connectionFooter: !!document.querySelector('.workspace__rail-footer')?.textContent.includes('Connected') };
+      const rail = rect('.rl-nav'), brand = rect('.activity-bar'), newChat = rect('.rl-new-chat'), head = rect('.rl-top'), companion = rect('.rl-companion'), capsule = rect('.rl-capsule'), column = rect('.conversation__column'), user = rect('.rl-me .transcript-message__bubble'), assistant = rect('.rl-them');
+      return { rail: rail.width, separateNewChat: newChat.left >= brand.right, header: head.height, companion: companion.width, fullColumnComposer: Math.abs(capsule.width - column.width) <= 1, flatDock: getComputedStyle(document.querySelector('.rl-dock')).backgroundColor === 'rgba(0, 0, 0, 0)', trailingBubble: Math.abs(user.right - assistant.right) <= 1 && user.left > assistant.left, metadataVisible: getComputedStyle(document.querySelector('.rl-session-row-meta')).visibility === 'visible', noStatusBar: !document.querySelector('.status-bar') && !document.querySelector('.workspace__rail-footer') };
     })()`)
     console.log("Stitch geometry", JSON.stringify(geometry))
-    expect(geometry).toEqual({ rail: 256, separateNewChat: true, header: 40, companion: 320, fullColumnComposer: true, dockedSurface: true, trailingBubble: true, metadataVisible: true, connectionFooter: true })
-    expect(await page.evaluate(`['.rl-nav-brand', '.desktop-companion-head'].map(selector => document.querySelector(selector).getBoundingClientRect().height)`, decodeArray(decodeNumber))).toEqual([40, 40])
+    expect(geometry).toEqual({ rail: 280, separateNewChat: true, header: 40, companion: 320, fullColumnComposer: true, flatDock: true, trailingBubble: true, metadataVisible: true, noStatusBar: true })
+    expect(await page.evaluate(`['.rl-top', '.desktop-companion-head'].map(selector => document.querySelector(selector).getBoundingClientRect().height)`, decodeArray(decodeNumber))).toEqual([40, 40])
     expect(await page.evaluate(`(() => { const pane = document.querySelector('.rl-companion').getBoundingClientRect(); return [...document.querySelectorAll('.rl-companion .companion__header button, .rl-companion [role="tab"]')].every(element => { const bounds = element.getBoundingClientRect(); return bounds.left >= pane.left && bounds.right <= pane.right; }); })()`, decodeBoolean)).toBe(true)
     expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
     expect(owned!.calls.filter(call => call.method !== "GET" && !call.route.endsWith('/web-latency'))).toEqual([])
@@ -445,6 +448,198 @@ async function clickText(page: Page, selector: string, label: string) {
   await wait(page, `[...document.querySelectorAll(${JSON.stringify(selector)})].some(element => element.textContent.trim() === ${JSON.stringify(label)})`)
   await page.evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(element => element.textContent.trim() === ${JSON.stringify(label)}).click()`)
 }
+
+test("Interaction row is hidden when unavailable or errored and palette actions stay reachable", async () => {
+  const route = "/api/session/ses_test/interaction"
+  let state: Record<string, unknown> = { state: "unavailable" }
+  let fail = false
+  sceneRead = (call) => {
+    if (call.route !== route) return undefined
+    if (call.method === "POST") {
+      state = { state: "pending", platform: "macos", generation: "cf3aa01e-85ca-42fd-af3a-dd706075cb34" }
+      return { data: state }
+    }
+    if (fail) throw new Error("unavailable")
+    return { data: state }
+  }
+  await owned!.controller.connect({ mode: "shared", server: "http://127.0.0.1:1234" })
+  const page = await open()
+  try {
+    const status = `document.querySelector('[aria-label="Interaction control"]')`
+    await wait(page, `document.querySelector('.conversation__scroll') !== null`)
+    expect(await page.evaluate(`${status} === null`)).toBe(true)
+    expect(await page.evaluate(`document.body.textContent.includes('Interaction unavailable') || document.body.textContent.includes('Interaction status unavailable')`)).toBe(false)
+
+    await page.evaluate(`document.querySelector('button.desktop__palette').click()`)
+    await wait(page, `document.querySelector('dialog[open]')?.textContent.includes('Request Chrome control')`)
+    expect(await page.evaluate(`document.querySelector('dialog[open]')?.textContent.includes('Request macOS control')`)).toBe(true)
+    await clickContaining(page, 'dialog[open] [role="option"]', 'Request macOS control')
+    await wait(page, `${status}?.textContent.includes('Awaiting approval in macOS')`)
+
+    fail = true
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.interaction.changed', data: { sessionID: 'ses_test', generation: 'b6559809-6be6-4483-a5a1-5c6046cdfd7b' } })`)
+    await wait(page, `${status} === null`)
+    expect(await page.evaluate(`document.body.textContent.includes('Interaction status unavailable')`)).toBe(false)
+
+    const statusCallsBefore = owned!.calls.filter((call) => call.route === route && call.method === "GET").length
+    await page.evaluate(`document.querySelector('button.desktop__palette').click()`)
+    await wait(page, `document.querySelector('dialog[open]')?.textContent.includes('Refresh interaction status')`)
+    await clickContaining(page, 'dialog[open] [role="option"]', 'Refresh interaction status')
+    await wait(page, `window.__desktopFixture.completed.interactionStatus > 0`)
+    expect(owned!.calls.filter((call) => call.route === route && call.method === "GET").length).toBeGreaterThan(statusCallsBefore)
+  } finally { await page.close(); await owned!.controller.connect({ mode: "shared", server: "http://synthetic.invalid" }) }
+}, 30_000)
+
+test("Interaction request and Stop cross the Desktop RPC with the selected Session and exact generation", async () => {
+  const generation = "cf3aa01e-85ca-42fd-af3a-dd706075cb34"
+  const route = "/api/session/ses_test/interaction"
+  const pixels = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+  let state: Record<string, unknown> = { state: "stopped", platform: "macos", generation: "00000000-0000-4000-8000-000000000001", reason: "stopped", cleanup: "complete" }
+  sceneRead = (call) => {
+    if (call.route === route && call.method === "GET") return { data: state }
+    if (call.route === route && call.method === "POST") {
+      state = { state: "pending", platform: "macos", generation }
+      return { data: state }
+    }
+    if (call.route === `${route}/preview`) return { data: { state: "ready", generation, frame: { mimeType: "image/png", base64: pixels, width: 1, height: 1 } } }
+    if (call.route === `${route}/stop` && call.method === "POST") {
+      state = { state: "stopped", platform: "macos", generation, reason: "stopped", cleanup: "failed" }
+      return { data: state }
+    }
+    return undefined
+  }
+  await owned!.controller.connect({ mode: "shared", server: "http://127.0.0.1:1234" })
+  const page = await open()
+  try {
+    const status = `document.querySelector('[aria-label="Interaction control"]')`
+    await wait(page, `${status}?.textContent.includes('Cleanup complete')`)
+    await clickText(page, '[aria-label="Interaction control"] button', 'Request macOS control')
+    await wait(page, `${status}?.textContent.includes('Awaiting approval in macOS')`)
+    state = { state: "active", platform: "macos", generation, label: "Synthetic window" }
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.interaction.changed', data: { sessionID: 'ses_test', generation: ${JSON.stringify(generation)} } })`)
+    await wait(page, `${status}?.textContent.includes('Synthetic window')`)
+    expect(owned!.calls.filter((call) => call.route === `${route}/preview`)).toEqual([])
+    await page.evaluate(`const reveal = document.querySelector('button[aria-label="Show interaction preview"]'); reveal.focus(); reveal.click()`)
+    await wait(page, `document.querySelector('.rl-companion [aria-label="Interaction preview"] img')?.naturalWidth === 1`)
+    expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label')`)).toBe("Hide interaction preview")
+    expect(owned!.calls.filter((call) => call.route === `${route}/preview`).map((call) => call.query.get("generation"))).toEqual([generation])
+    await page.evaluate(`const stop = document.querySelector('button[aria-label="Stop interaction"]'); stop.click(); stop.click()`)
+    await wait(page, `${status}?.textContent.includes('Cleanup failed')`)
+    expect(await page.evaluate(`document.querySelector('[aria-label="Interaction preview"]') === null`)).toBe(true)
+    expect(owned!.calls.filter((call) => call.method === "POST" && call.route.startsWith(route)).map((call) => [call.route, call.body])).toEqual([
+      [route, { platform: "macos" }], [`${route}/stop`, { generation }],
+    ])
+  } finally { await page.close(); await owned!.controller.connect({ mode: "shared", server: "http://synthetic.invalid" }) }
+}, 30_000)
+
+test("Interaction Resume crosses the Desktop RPC with the paused generation and returns to active", async () => {
+  const generation = "cf3aa01e-85ca-42fd-af3a-dd706075cb34"
+  const route = "/api/session/ses_test/interaction"
+  let state: Record<string, unknown> = { state: "paused", platform: "macos", generation, label: "Synthetic window", reason: "file_chooser" }
+  sceneRead = (call) => {
+    if (call.route === route && call.method === "GET") return { data: state }
+    if (call.route === `${route}/resume` && call.method === "POST") {
+      state = { state: "active", platform: "macos", generation, label: "Synthetic window" }
+      return { data: state }
+    }
+    return undefined
+  }
+  await owned!.controller.connect({ mode: "shared", server: "http://127.0.0.1:1234" })
+  const page = await open()
+  try {
+    const status = `document.querySelector('[aria-label="Interaction control"]')`
+    await wait(page, `${status}?.querySelector('button[aria-label="Resume interaction"]') !== null`)
+    await page.evaluate(`const resume = ${status}.querySelector('button[aria-label="Resume interaction"]'); resume.click(); resume.click()`)
+    await wait(page, `${status}?.textContent.includes('macOS control active') && ${status}.querySelector('button[aria-label="Resume interaction"]') === null`)
+    expect(owned!.calls.filter((call) => call.method === "POST" && call.route.startsWith(route)).map((call) => [call.route, call.body])).toEqual([
+      [`${route}/resume`, { generation }],
+    ])
+  } finally { await page.close(); await owned!.controller.connect({ mode: "shared", server: "http://synthetic.invalid" }) }
+}, 30_000)
+
+test("Interaction Stop revokes pending consent without revealing a preview", async () => {
+  const generation = "cf3aa01e-85ca-42fd-af3a-dd706075cb34"
+  const route = "/api/session/ses_test/interaction"
+  const proposal = { state: "pending", platform: "chrome", generation }
+  const requestEntered = Promise.withResolvers<void>()
+  const requestReply = Promise.withResolvers<{ data: typeof proposal }>()
+  let proposed = false
+  let stopped = false
+  sceneRead = (call) => {
+    if (call.route === route && call.method === "POST") { proposed = true; requestEntered.resolve(); return requestReply.promise }
+    if (call.route === `${route}/stop` && call.method === "POST") stopped = true
+    if (call.route !== route && call.route !== `${route}/stop`) return undefined
+    return { data: stopped ? { state: "stopped", platform: "chrome", generation, reason: "stopped", cleanup: "complete" } : proposed ? proposal : { state: "stopped", platform: "chrome", generation: "00000000-0000-4000-8000-000000000001", reason: "stopped", cleanup: "complete" } }
+  }
+  await owned!.controller.connect({ mode: "shared", server: "http://127.0.0.1:1234" })
+  const page = await open()
+  try {
+    const status = `document.querySelector('[aria-label="Interaction control"]')`
+    await wait(page, `${status}?.textContent.includes('Cleanup complete')`)
+    await clickText(page, '[aria-label="Interaction control"] button', "Request Chrome control")
+    await clickText(page, 'dialog[open] button', "Request approval")
+    await requestEntered.promise
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.interaction.changed', data: { sessionID: 'ses_test', generation: ${JSON.stringify(generation)} } })`)
+    await wait(page, `${status}?.textContent.includes('Awaiting local approval')`)
+    expect(await page.evaluate(`Array.from(${status}.querySelectorAll('button'), button => [button.getAttribute('aria-label'), button.getAttribute('aria-disabled')])`)).toEqual([["Stop interaction", "false"]])
+    await page.evaluate(`const stop = ${status}.querySelector('button[aria-label="Stop interaction"]'); stop.click(); stop.click()`)
+    await wait(page, `${status}?.textContent.includes('Cleanup complete')`)
+    const reads = () => owned!.calls.filter((call) => call.route === route && call.method === "GET").length
+    const readsBeforeReply = reads()
+    requestReply.resolve({ data: proposal })
+    await wait(page, `window.__desktopFixture.completed.interactionRequest === 1`)
+    expect(await page.evaluate(`${status}?.textContent.includes('Cleanup complete')`)).toBe(true)
+    expect(reads()).toBe(readsBeforeReply)
+    expect(owned!.calls.filter((call) => call.route.startsWith(route) && (call.method !== "GET" || call.route !== route)).map((call) => [call.method, call.route, call.body])).toEqual([
+      ["POST", route, { platform: "chrome", mode: "tab" }], ["POST", `${route}/stop`, { generation }],
+    ])
+  } finally {
+    requestReply.resolve({ data: proposal })
+    await page.close()
+    await owned!.controller.connect({ mode: "shared", server: "http://synthetic.invalid" })
+  }
+}, 30_000)
+
+test("Chrome Interaction proposes three local modes and sends a URL only for new tabs", async () => {
+  const route = "/api/session/ses_test/interaction"
+  sceneRead = (call) => call.route === route ? { data: { state: "stopped", platform: "chrome", generation: "00000000-0000-4000-8000-000000000001", reason: "stopped", cleanup: "complete" } } : undefined
+  await owned!.controller.connect({ mode: "shared", server: "http://127.0.0.1:1234" })
+  const page = await open()
+  try {
+    const dialog = `document.querySelector('dialog[open]')`
+    const requests = () => owned!.calls.filter((call) => call.method === "POST" && call.route === route).map((call) => call.body)
+    const openProposal = async () => {
+      await clickText(page, '[aria-label="Interaction control"] button', "Request Chrome control")
+      await wait(page, `${dialog}?.textContent.includes('Request Chrome control')`)
+    }
+    const submit = () => clickText(page, "dialog[open] button", "Request approval")
+    const fillURL = (value: string) => page.evaluate(`(() => { const input = ${dialog}.querySelector('input[type="url"]'); input.value = ${JSON.stringify(value)}; input.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
+    await openProposal()
+    expect(await page.evaluate(`${dialog}.querySelector('input[type="url"]') === null`)).toBe(true)
+    expect(requests()).toEqual([])
+    await submit()
+    await wait(page, `window.__desktopFixture.completed.interactionRequest === 1`)
+    expect(requests()).toEqual([{ platform: "chrome", mode: "tab" }])
+    for (const [label, mode, url] of [["Owned tab", "owned", "https://example.test/owned"], ["Isolated Chrome", "isolated", "https://example.test/isolated"]] as const) {
+      await openProposal()
+      await clickText(page, 'dialog[open] [role="radio"]', label)
+      expect(await page.evaluate(`${dialog}.textContent.toLowerCase().includes(${JSON.stringify(mode === "owned" ? "approve the target in chrome" : "approve the target in the macos system prompt")})`)).toBe(true)
+      if (mode === "owned") {
+        await fillURL("https://fixture-user@example.test/")
+        await submit()
+        await wait(page, `${dialog}.textContent.includes('Use a credential-free HTTP or HTTPS URL.')`)
+        expect(requests()).toHaveLength(1)
+      }
+      await fillURL(url)
+      await submit()
+      await wait(page, `window.__desktopFixture.completed.interactionRequest === ${mode === "owned" ? 2 : 3}`)
+    }
+    expect(requests()).toEqual([
+      { platform: "chrome", mode: "tab" }, { platform: "chrome", mode: "owned", url: "https://example.test/owned" },
+      { platform: "chrome", mode: "isolated", url: "https://example.test/isolated" },
+    ])
+  } finally { await page.close(); await owned!.controller.connect({ mode: "shared", server: "http://synthetic.invalid" }) }
+}, 30_000)
 
 test("Desktop provider cards switch the default credential through the existing integration route", async () => {
   prepareImplementedSurface()
@@ -538,11 +733,106 @@ test("Desktop shows the full Companion breakdown and wraps long Activity rows", 
   } finally { await page.close() }
 }, 30_000)
 
+test("pending tray removes and steers real user messages and refreshes after a stale input", async () => {
+  pending = false
+  const input = (id: string, text: string, type = "user") => ({ id, sessionID: "ses_test", type, delivery: "queue", admittedSeq: 1, timeCreated: 1, data: { text } })
+  let items = [input("msg_pend_one", "Synthetic first pending"), input("msg_pend_two", "Synthetic second pending"), input("msg_pend_gone", "Synthetic stale pending"), input("msg_pend_three", "Synthetic third pending"), input("msg_pend_notice", "Subagent notification: done", "synthetic")]
+  const withdrawn = (id: string) => { items = items.filter(item => item.id !== id) }
+  sceneRead = call => {
+    if (call.method === "GET" && call.route === "/api/session/ses_test/pending") return { data: items }
+    const action = call.route.match(/^\/api\/session\/ses_test\/pending\/(msg_[a-z_]+)(\/steer)?$/)
+    if (!action) return undefined
+    withdrawn(action[1]!)
+    if (action[1] === "msg_pend_gone") return new Response(JSON.stringify({ _tag: "PendingInputNotFoundError", sessionID: "ses_test", messageID: action[1], message: "Synthetic backend detail" }), { status: 404, headers: { "content-type": "application/json" } })
+    return new Response(null, { status: 204 })
+  }
+  const page = await open()
+  const rows = `[...document.querySelectorAll('.pending-tray__text')].map(element => element.textContent)`
+  try {
+    await wait(page, `document.querySelector('.pending-tray')?.textContent.includes('4 pending')`)
+    await page.evaluate(`document.querySelector('.pending-tray__toggle').click()`)
+    expect(await page.evaluate(rows, decodeArray(decodeString))).toEqual(["Synthetic first pending", "Synthetic second pending", "Synthetic stale pending", "Synthetic third pending"])
+    await page.evaluate(`document.querySelector('.pending-tray__item [aria-label="Delete"]').click()`)
+    await wait(page, `document.querySelector('.pending-tray')?.textContent.includes('3 pending')`)
+    await page.evaluate(`document.querySelector('.pending-tray__item [aria-label="Steer now"]').click()`)
+    await wait(page, `document.querySelector('.pending-tray')?.textContent.includes('2 pending')`)
+    expect(owned!.calls.filter(call => call.method !== "GET").map(call => `${call.method} ${call.route}`)).toEqual(["DELETE /api/session/ses_test/pending/msg_pend_one", "POST /api/session/ses_test/pending/msg_pend_two/steer"])
+    items = [input("msg_pend_gone", "Synthetic stale pending"), input("msg_pend_three", "Synthetic third pending")]
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.input.admitted', data: { sessionID: 'ses_test', inputID: 'msg_pend_gone' } })`)
+    await wait(page, `document.querySelector('.pending-tray')?.textContent.includes('2 pending') && document.querySelector('.pending-tray__item')`)
+    await page.evaluate(`document.querySelector('.pending-tray__item [aria-label="Steer now"]').click()`)
+    await wait(page, `document.querySelector('.pending-tray__note')?.textContent.includes('may no longer be pending') && document.querySelector('.pending-tray')?.textContent.includes('1 pending')`)
+    expect(await page.evaluate(`document.body.textContent.includes('Synthetic backend detail')`, decodeBoolean)).toBe(false)
+    expect(await page.evaluate(rows, decodeArray(decodeString))).toEqual(["Synthetic third pending"])
+    items = []
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.input.withdrawn', data: { sessionID: 'ses_test', inputID: 'msg_pend_three' } })`)
+    await wait(page, `!document.querySelector('.pending-tray')`)
+    expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
+test.each([1024, 1440])("Desktop pending previews keep both controls visible at %i pixels", async (width) => {
+  pending = false
+  const input = (id: string, text: string) => ({ id, sessionID: "ses_test", type: "user", delivery: "queue", admittedSeq: 1, timeCreated: 1, data: { text } })
+  const short = "Synthetic short preview"
+  const long = "Synthetic queued preview ".repeat(90).trim()
+  sceneRead = call => call.route.endsWith("/pending") ? { data: [input("msg_pending_long", long), input("msg_pending_short", short)] } : undefined
+  const page = await open()
+  try {
+    await page.setViewport(width, 850)
+    await wait(page, `document.querySelector('.pending-tray__preview')?.textContent.endsWith('..')`)
+    await page.evaluate(`document.querySelector('.pending-tray__toggle').click()`)
+    await wait(page, `document.querySelector('.pending-tray__text')?.textContent.endsWith('..')`)
+    expect(await page.evaluate(`(() => {
+      const [a, b] = document.querySelectorAll('.pending-tray__text');
+      return a.textContent.endsWith('..') && !a.textContent.includes('…') && b.textContent === ${JSON.stringify(short)} && [...document.querySelectorAll('.pending-tray__item')].every(row => {
+        const r = row.getBoundingClientRect();
+        return ['Steer now', 'Delete'].every(label => {
+          const button = row.querySelector('[aria-label="' + label + '"]');
+          const b = button?.getBoundingClientRect();
+          return !!b && b.width > 0 && b.left >= r.left && b.right <= Math.min(r.right, innerWidth);
+        });
+      });
+    })()`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop sent message actions preserve a read message when a previously open menu deletes", async () => {
+  pending = false
+  const user = (id: string, origin: string, consumed?: number) => ({ id, type: "user", text: `Synthetic ${id}`, metadata: { inputOrigin: origin }, time: { created: 501, ...(consumed === undefined ? {} : { consumed }) } })
+  let rows = [user("msg_already_read", "direct", 502), user("msg_peer", "plugin"), user("msg_unread", "direct"), user("msg_race", "direct")]
+  sceneRead = call => {
+    if (call.route.endsWith("/snapshot")) return desktopSnapshot(rows)
+    if (call.method !== "DELETE") return undefined
+    if (call.route.endsWith("/msg_unread")) {
+      rows = rows.filter(row => row.id !== "msg_unread")
+      return new Response(null, { status: 204 })
+    }
+    if (call.route.endsWith("/msg_race") && rows.find(row => row.id === "msg_race")?.time.consumed !== undefined)
+      return Response.json({ _tag: "MessageDeleteRefusedError", sessionID: "ses_test", messageID: "msg_race", reason: "read", message: "YCoding has already read this message." }, { status: 409 })
+    return undefined
+  }
+  const page = await open(`document.querySelector('#turn-msg_race')`)
+  try {
+    expect(await page.evaluate(`document.querySelectorAll('.message-delete__menu-button').length === 2 && !document.querySelector('#turn-msg_already_read .message-delete__menu-button') && !document.querySelector('#turn-msg_peer .message-delete__menu-button')`, decodeBoolean)).toBe(true)
+    await page.evaluate(`document.querySelector('#turn-msg_unread .message-delete__menu-button').click(); document.querySelector('.message-delete__menu button').click()`)
+    await wait(page, `!document.querySelector('#turn-msg_unread')`)
+    await page.evaluate(`document.querySelector('#turn-msg_race .message-delete__menu-button').click()`)
+    rows = rows.map(row => row.id === "msg_race" ? user(row.id, "direct", 504) : row)
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.input.consumed', data: { sessionID: 'ses_test', inputIDs: ['msg_race'] } })`)
+    await wait(page, `document.querySelector('#turn-msg_race [data-state="read"]')`)
+    await page.evaluate(`document.querySelector('#turn-msg_race .message-delete__menu button').click()`)
+    await wait(page, `document.querySelector('#turn-msg_race .message-delete__error')?.textContent === 'YCoding has already read this message.'`)
+    expect(await page.evaluate(`!document.querySelector('#turn-msg_race .message-delete__menu-button') && !!document.querySelector('#turn-msg_race [data-state="read"]')`, decodeBoolean)).toBe(true)
+    expect(owned!.calls.filter(call => call.method === "DELETE").map(call => call.route)).toEqual(["/api/session/ses_test/message/msg_unread", "/api/session/ses_test/message/msg_race"])
+  } finally { await page.close() }
+}, 30_000)
+
 test("Desktop transcript omits routine notices and keeps actionable messages and trailing prompts", async () => {
   referenceScene = true
   pending = false
   const long = "UnbrokenPrompt".repeat(90)
-  const notice = (id: string, text: string, description: string | undefined, metadata: Record<string, unknown>) => ({ id, type: "synthetic", sessionID: "ses_test", text, description, metadata, time: { created: 503 } })
+  const notice = (id: string, text: string, description: string | undefined, metadata: Record<string, unknown>) => ({ id, type: "synthetic", text, description, metadata, time: { created: 503 } })
   sceneRead = call => call.route === "/api/session/ses_test/snapshot" ? {
     sourceEpoch: "synthetic", session: session("ses_test"), watermark: { type: "log.synced", aggregateID: "ses_test", seq: 1000 },
     messages: [...transcript().map(entry => entry.type === "user" ? { ...entry, text: `\`\`\`txt\n${long}\n\`\`\`` } : entry),
@@ -558,8 +848,8 @@ test("Desktop transcript omits routine notices and keeps actionable messages and
     await wait(page, `document.querySelector('#turn-msg_goal_steer')`)
     expect(await page.evaluate(`!document.querySelector('#turn-msg_repeated_child, #turn-msg_project_progress') && document.querySelector('#turn-msg_project_review a')?.getAttribute('href').endsWith('/sessions/ses_other') && document.querySelector('#turn-msg_parent_answer').textContent.includes('Use the retained cursor') && document.querySelector('#turn-msg_goal_steer').textContent.includes('Verify the new cursor')`, decodeBoolean)).toBe(true)
     expect(await page.evaluate(`(() => {
-      const turn = document.querySelector('#turn-msg_prompt_239[data-speaker="user"]'), bubble = turn.querySelector('.transcript-message__bubble'), attachment = turn.querySelector('.conversation__chip'), receipt = turn.querySelector('[aria-label="Message created"]'), right = element => element.getBoundingClientRect().right;
-      return { noAuthor: !turn.querySelector('.transcript-message__author'), sized: bubble.clientWidth <= turn.clientWidth * .78 + 1, trailing: [bubble, attachment, receipt].map(el => Math.abs(right(el) - right(turn)) <= 1), fits: [turn, bubble, bubble.querySelector('pre')].map(el => el.scrollWidth <= el.clientWidth), attachment: attachment.textContent, border: getComputedStyle(bubble).borderTopWidth };
+      const turn = document.querySelector('#turn-msg_prompt_239[data-speaker="user"]'), bubble = turn.querySelector('.transcript-message__bubble'), attachment = turn.querySelector('.conversation__chip'), receipt = turn.querySelector('.transcript-message__delivery'), right = element => element.getBoundingClientRect().right;
+      return { noAuthor: !turn.querySelector('.transcript-message__author'), sized: bubble.clientWidth <= turn.clientWidth * .78 + 1, trailing: [bubble, attachment, receipt].map(el => Math.abs(right(el) - right(turn)) <= 1), fits: [turn, bubble].map(el => el.scrollWidth <= el.clientWidth).concat(bubble.querySelector('pre').getBoundingClientRect().right <= bubble.getBoundingClientRect().right + 1 && getComputedStyle(bubble.querySelector('pre')).overflowX === 'auto'), attachment: attachment.textContent, border: getComputedStyle(bubble).borderTopWidth };
     })()`, decodeRecord)).toEqual({ noAuthor: true, sized: true, trailing: [true, true, true], fits: [true, true, true], attachment: "restored-notes.txt", border: "0px" })
     const header = await page.evaluate(`(() => { const title = document.querySelector('.rl-top .rl-title'), status = document.querySelector('.rl-presence'), actions = document.querySelector('.rl-top-actions'), head = document.querySelector('.rl-top'); const range = document.createRange(); range.selectNodeContents(status); const ink = range.getBoundingClientRect(), bounds = status.getBoundingClientRect(); return { connected: status.textContent.includes('Connected · Shared backend'), gap: Math.round(bounds.left - title.getBoundingClientRect().right), overflow: ink.right - bounds.right, rendered: bounds.width, scroll: status.scrollWidth, trailing: Math.round(head.getBoundingClientRect().right - actions.getBoundingClientRect().right - parseFloat(getComputedStyle(head).paddingRight)) }; })()`, decodeRecord)
     expect(header).toMatchObject({ connected: true, gap: 12, trailing: 0 })
@@ -591,26 +881,87 @@ test("Desktop rotates only the Working arc and keeps it static when motion is di
   } finally { await page.close() }
 }, 30_000)
 
-test("Desktop copies fenced code through native clipboard without a browser clipboard", async () => {
+test("Desktop renders Markdown and fenced code cards with wrap, highlighting and native copy", async () => {
   referenceScene = true
   pending = false
-  const code = "  function cursor() {\n\n    return retained\n  }"
-  replyText = `# Safe sample\n\n\`\`\`typescript\n${code}\n\`\`\``
+  const code = `const answer: number = 42 // ${"retained".repeat(180)}\n\nfunction cursor() {\n  return "retained"\n}`
+  replyText = `# Sample heading\n\n- first item\n- second \`inline\` item\n\n\`\`\`ts\n${code}\n\`\`\``
   const page = await open()
   try {
-    const button = `document.querySelector('#turn-msg_response .transcript-md__code-head button')`
+    const turn = `document.querySelector('#turn-msg_response')`
+    const card = `${turn}.querySelector('.transcript-md__code')`
+    const wrap = `${card}.querySelector('[data-action="wrap"]')`
+    const copy = `${card}.querySelector('[data-action="copy"]')`
     await page.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })`)
-    expect(await page.evaluate(`(() => { const pre = document.querySelector('#turn-msg_response .transcript-md__code pre'); return pre.textContent === ${JSON.stringify(code)} && [pre, pre.querySelector('code'), pre.closest('.transcript-md')].every(el => getComputedStyle(el).userSelect === 'text') && ${button}.querySelector('svg') !== null; })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => { const root = ${turn}.querySelector('.transcript-md'); return { heading: root.querySelector('.transcript-md__heading--1')?.textContent, items: [...root.querySelectorAll('li')].map(item => item.textContent), inline: root.querySelector('li code')?.textContent, label: ${card}.querySelector('.transcript-md__code-lang').textContent.trim(), icon: ${card}.querySelector('.transcript-md__code-lang svg') !== null, buttons: [...${card}.querySelectorAll('.transcript-md__code-button')].map(button => button.textContent.trim()) }; })()`, decodeRecord)).toEqual({ heading: "Sample heading", items: ["first item", "second inline item"], inline: "inline", label: "TypeScript", icon: true, buttons: ["Wrap lines", "Copy code"] })
+    expect(await page.evaluate(`(() => { const pre = ${card}.querySelector('pre'); const kinds = [...new Set([...pre.querySelectorAll('span.code-token')].map(span => [...span.classList].find(name => name.startsWith('code-token--'))))].sort(); return { raw: pre.textContent === ${JSON.stringify(code)}, kinds, selectable: [pre, pre.querySelector('code'), pre.closest('.transcript-md')].every(el => getComputedStyle(el).userSelect === 'text'), html: pre.querySelectorAll('script, style').length }; })()`, decodeRecord)).toEqual({ raw: true, kinds: ["code-token--comment", "code-token--function", "code-token--keyword", "code-token--number", "code-token--string"], selectable: true, html: 0 })
+    expect(await page.evaluate(`(() => { const parse = value => value.match(/\\d+(\\.\\d+)?/g).slice(0, 3).map(Number); const light = value => parse(value).map(channel => channel / 255).map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4).reduce((total, channel, index) => total + channel * [0.2126, 0.7152, 0.0722][index], 0); const ratio = (a, b) => (Math.max(light(a), light(b)) + 0.05) / (Math.min(light(a), light(b)) + 0.05); const background = getComputedStyle(${card}).backgroundColor; return [...${card}.querySelectorAll('pre span.code-token')].filter(span => ratio(getComputedStyle(span).color, background) < 4.5).length; })()`, decodeNumber)).toBe(0)
+    expect(await page.evaluate(`(() => { const pre = ${card}.querySelector('pre'); return [${wrap}.getAttribute('aria-pressed'), pre.getAttribute('data-wrap'), getComputedStyle(pre).whiteSpace]; })()`, decodeArray(decodeNullable(decodeString)))).toEqual(["false", null, "pre"])
+    expect(await page.evaluate(`(() => { const pre = ${card}.querySelector('pre'); pre.scrollLeft = pre.scrollWidth; const scrolled = pre.scrollLeft > 0; pre.scrollLeft = 0; return scrolled && ${card}.scrollWidth === ${card}.clientWidth; })()`, decodeBoolean)).toBe(true)
+    await page.evaluate(`${wrap}.click()`)
+    expect(await page.evaluate(`(() => { const pre = ${card}.querySelector('pre'); return [${wrap}.getAttribute('aria-pressed'), pre.getAttribute('data-wrap'), getComputedStyle(pre).whiteSpace]; })()`, decodeArray(decodeNullable(decodeString)))).toEqual(["true", "true", "pre-wrap"])
+    expect(await page.evaluate(`(() => { const pre = ${card}.querySelector('pre'); return pre.scrollWidth === pre.clientWidth; })()`, decodeBoolean)).toBe(true)
+    await page.evaluate(`${wrap}.click()`)
+    expect(await page.evaluate(`[${wrap}.getAttribute('aria-pressed'), ${card}.querySelector('pre').getAttribute('data-wrap')]`, decodeArray(decodeNullable(decodeString)))).toEqual(["false", null])
     clipboardFailure = true
-    await page.evaluate(`${button}.focus()`)
+    await page.evaluate(`${copy}.focus()`)
     await page.pressKey("Enter", "Enter", 13, "\r")
-    await wait(page, `${button}.textContent.trim() === 'Copy failed'`)
+    await wait(page, `${copy}.textContent.trim() === 'Copy failed'`)
     expect(clipboard).toEqual([])
     clipboardFailure = false
     await page.pressKey("Enter", "Enter", 13, "\r")
-    await wait(page, `${button}.textContent.trim() === 'Copied'`)
+    await wait(page, `${copy}.textContent.trim() === 'Copied'`)
     expect(clipboard).toEqual([code])
   } finally { await page.close() }
+}, 30_000)
+
+test("Desktop renders a pending-send receipt and honors both motion preferences", async () => {
+  pending = false
+  referenceScene = true
+  for (const animations of [true, false]) {
+    const release = Promise.withResolvers<void>()
+    const admission = Promise.withResolvers<string>()
+    const text = "Keep the send receipt visible while admission settles."
+    const sessionID = "ses_test"
+    let id: string | undefined
+    sceneRead = call => {
+      if (call.method === "POST" && call.route === `/api/session/${sessionID}/prompt`) {
+        id = decodeString(call.body.id)
+        admission.resolve(id)
+        return release.promise.then(() => ({ data: { id, sessionID, type: "user", delivery: "steer", admittedSeq: 1001, timeCreated: 600, data: { text } } }))
+      }
+      if (id !== undefined && call.route === `/api/session/${sessionID}/snapshot`) return { sourceEpoch: "synthetic", session: session(sessionID), messages: [...transcript(), { id, type: "user", text, time: { created: 600 } }], watermark: { type: "log.synced", aggregateID: sessionID, seq: 1001 } }
+      return undefined
+    }
+    const page = await open()
+    try {
+      await page.setViewport(1440, 900)
+      await page.setReducedMotion(false)
+      await page.evaluate(`localStorage.setItem('ycoding.desktop.theme', 'dark'); localStorage.setItem('ycoding.desktop.animations', '${animations}'); location.reload()`)
+      await wait(page, `document.documentElement.dataset.animations === '${animations ? "on" : "off"}' && document.querySelector('#turn-msg_response') && document.fonts.status === 'loaded'`)
+      await message(page, text)
+      await page.evaluate(`document.querySelector('.rl-send').click()`)
+      await wait(page, `document.querySelector('.rl-send[aria-label="Sending"]')`)
+      const messageID = await admission.promise
+      const receipt = `document.getElementById(${JSON.stringify(`turn-${messageID}`)})?.querySelector('.transcript-message__delivery')`
+      await page.evaluate(`window.__desktopFixture.resync()`)
+      await wait(page, `${receipt}?.dataset.state === 'sending'`)
+      await page.evaluate(`${receipt}.scrollIntoView({ block: 'nearest', behavior: 'instant' })`)
+      const dots = `[...${receipt}.querySelectorAll('.delivery-dots i')]`
+      const readDots = `(() => { const receipt = ${receipt}, box = receipt.getBoundingClientRect(); return { label: receipt.getAttribute('aria-label'), visible: receipt.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)), moving: ${dots}.map(dot => dot.getAnimations().some(animation => animation.playState === 'running')) }; })()`
+      expect(await page.evaluate(readDots, decodeRecord)).toEqual({ label: "Sending", visible: true, moving: Array(3).fill(animations) })
+      const output = process.env.YCODING_DESKTOP_CAPTURE_DIR
+      if (output) await Bun.write(path.join(output, `pending-send-${animations ? "animated" : "static"}-dark-1440.png`), Buffer.from(await page.screenshot(), "base64"))
+      if (animations) {
+        await page.setReducedMotion(true)
+        await wait(page, `${dots}.length === 3 && ${dots}.every(dot => getComputedStyle(dot).animationName === 'none' && dot.getAnimations().length === 0)`)
+        expect(await page.evaluate(readDots, decodeRecord)).toEqual({ label: "Sending", visible: true, moving: [false, false, false] })
+      }
+      release.resolve()
+      await wait(page, `${receipt}?.dataset.state === 'sent' && !!${receipt}.querySelector('svg')`)
+      expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
+    } finally { release.resolve(); await page.close() }
+  }
 }, 30_000)
 
 test("Desktop opens a 600-model catalog from both composer chips and applies selections", async () => {
@@ -676,7 +1027,7 @@ async function captureReference(page: Page, id: string, expected: string, writes
     const main = document.querySelector('.rl-main').getBoundingClientRect();
     return { railWidth: rail.width, alignedTop: rail.top === main.top, adjacentColumns: Math.abs(rail.right - main.left) <= 1, conversation: !!document.querySelector('.conversation'), headerHeight: document.querySelector('.rl-top')?.getBoundingClientRect().height ?? null };
   })()`, (value: unknown) => { const result = decodeRecord(value); return { railWidth: (decodeNumber)(result["railWidth"]), alignedTop: (decodeBoolean)(result["alignedTop"]), adjacentColumns: (decodeBoolean)(result["adjacentColumns"]), conversation: (decodeBoolean)(result["conversation"]), headerHeight: (decodeNullable(decodeNumber))(result["headerHeight"]) } })
-  expect({ railWidth: geometry.railWidth, alignedTop: geometry.alignedTop, adjacentColumns: geometry.adjacentColumns }).toEqual({ railWidth: 256, alignedTop: true, adjacentColumns: true })
+  expect({ railWidth: geometry.railWidth, alignedTop: geometry.alignedTop, adjacentColumns: geometry.adjacentColumns }).toEqual({ railWidth: await page.evaluate(`innerWidth`, decodeNumber) <= 1180 ? 256 : 280, alignedTop: true, adjacentColumns: true })
   if (geometry.conversation) expect(geometry.headerHeight).toBe(40)
   expect(await page.evaluate(`[...document.querySelectorAll('dialog[open]')].every(dialog => { const bounds = dialog.getBoundingClientRect(); return bounds.width > 0 && bounds.height > 0 && bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight; })`, decodeBoolean)).toBe(true)
   expect(owned!.calls.filter(call => call.method !== "GET" && !call.route.endsWith("/web-latency")).map(call => `${call.method} ${call.route}`)).toEqual([...writes])
@@ -710,13 +1061,13 @@ async function captureReference(page: Page, id: string, expected: string, writes
     "70ca078090f64321b1f264ab4cdc88e2": [[".rl-page-head", "height", 48], [".ws-workspaces-detail", "width", 420]],
     "9121b2a17ffb4d81a7f021e6325329f4": [[".rl-page-head", "height", 44], [".desktop-project-inspector", "width", 400]],
     "825f05dcc7724e0fb83ffb3667c0d627": [[".desktop-diff > nav", "width", 340], [".desktop-dialog", "width", 1080], [".desktop-dialog", "height", 720], [".desktop-dialog__head", "height", 57]],
-    "3028c78f000946fca0c223267169bffd": [[".desktop-diff > nav", "width", 240], [".desktop-diff > nav", "left", 256]],
-    "54caadddf8524b49911de95d58636e7a": [[".desktop-diff > nav", "width", 220], [".desktop-diff > nav", "left", 256]],
+    "3028c78f000946fca0c223267169bffd": [[".desktop-diff > nav", "width", 240], [".desktop-diff > nav", "left", 360]],
+    "54caadddf8524b49911de95d58636e7a": [[".desktop-diff > nav", "width", 220], [".desktop-diff > nav", "left", 360]],
     "9715087f99c9431a938a353cb05ca9a9": [[".rl-page-head", "height", 40]],
     "d870471b750a42df8e17ff0fb5d29e67": [[".rl-top", "height", 40], [".desktop-selected-inspector", "width", 320]],
     "adedc0ab360c471d9996962413cf247d": [[".rl-page-head", "height", 56], [".desktop-selected-inspector", "width", 320]],
     "37f0351447f34e448556eb9d7b6276c9": [[".desktop-dialog__head", "height", 48], [".desktop-dialog", "width", 1080], [".desktop-agent-list", "width", 320]],
-    "80928cfab4bc4b20b3042c2f089574ef": [[".desktop-dialog__head", "height", 44], [".desktop-dialog", "width", 660]],
+    "80928cfab4bc4b20b3042c2f089574ef": [[".desktop-dialog__head", "height", 40], [".desktop-dialog", "width", 880]],
     "d584aabe84d942089c45a938ed4d4c8c": [[".desktop-dialog__head", "height", 48], [".desktop-dialog", "width", 960]],
     "6fc8e392a42b4433a08a7a1564e4b7d3": [[".desktop-dialog__head", "height", 88], [".desktop-dialog", "width", 980]],
     "f4476b36068c4c41adbb0f97a88e33d8": [[".desktop-dialog", "width", 580]],
@@ -725,7 +1076,7 @@ async function captureReference(page: Page, id: string, expected: string, writes
     "6ac6a9dd73b6451fa41dfa46d4d18b8b": [[".desktop-dialog__head", "height", 48], [".desktop-dialog", "width", 920]],
   }
   for (const [selector, dimension, value] of independent[id] ?? []) expect(components[selector]?.[dimension]).toBe(value)
-  if (["825f05dcc7724e0fb83ffb3667c0d627", "3028c78f000946fca0c223267169bffd", "54caadddf8524b49911de95d58636e7a"].includes(id)) expect(await page.evaluate(`['.desktop-diff__file', '.desktop-diff__hunk'].map(selector => getComputedStyle(document.querySelector(selector)).backgroundColor)`, decodeArray(decodeString))).toEqual(["rgb(11, 17, 21)", "rgb(14, 21, 26)"])
+  if (["825f05dcc7724e0fb83ffb3667c0d627", "3028c78f000946fca0c223267169bffd", "54caadddf8524b49911de95d58636e7a"].includes(id)) expect(await page.evaluate(`['.desktop-diff__file', '.desktop-diff__hunk'].map(selector => getComputedStyle(document.querySelector(selector)).backgroundColor)`, decodeArray(decodeString))).toEqual([rgb("plane-canvas"), rgb("plane-hover")])
   if (id === "825f05dcc7724e0fb83ffb3667c0d627") {
     expect(await page.evaluate(`(() => { const head = document.querySelector('dialog[open] header'), box = head.getBoundingClientRect(); return { scope: !!head.querySelector('[role="radiogroup"][aria-label="Diff scope"]'), totals: [...head.querySelectorAll('[aria-label="Diff totals"] > span')].map(span => span.textContent), refresh: [...head.querySelectorAll('button')].some(button => button.textContent.trim() === 'Refresh'), contained: [...head.querySelectorAll('button, [role="radiogroup"], output')].every(element => { const bounds = element.getBoundingClientRect(); return bounds.left >= box.left && bounds.right <= box.right && bounds.top >= box.top && bounds.bottom <= box.bottom; }) }; })()`, decodeRecord)).toEqual({ scope: true, totals: ["2 files", "+2", "−2"], refresh: true, contained: true })
   }
@@ -775,6 +1126,12 @@ const referenceCases: readonly ReferenceCase[] = [
     id: "936d17691f6241e3819c91d4870c9aa6", label: "model and reported reasoning variants",
     show: async page => { await wait(page, `document.querySelector('.composer-chip--model')`); await page.evaluate(`document.querySelector('.composer-chip--model').click()`) },
     expected: `!!document.querySelector('.model-popover') && !!document.querySelector('[role="slider"]')`,
+    afterCapture: async page => {
+      const center = await page.evaluate(`(() => { const r = document.querySelector('.composer-chip--model').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`, decodeArray(decodeNumber))
+      await page.mouse("mouseMoved", center[0]!, center[1]!)
+      expect(await page.evaluate(`(() => { const chip = document.querySelector('.composer-chip--model'); return { hovered: chip.matches(':hover'), expanded: chip.getAttribute('aria-expanded'), tooltip: getComputedStyle(chip, '::after').display }; })()`, decodeRecord)).toEqual({ hovered: true, expanded: "true", tooltip: "none" })
+      await page.mouse("mouseMoved", 0, 0)
+    },
   },
   {
     id: "2c66dd75095b4881a87b9a76eb7374b6", label: "reported goal and autonomy without applying changes",
@@ -1056,11 +1413,10 @@ for (const name of ["composer", "settings", "keyboard", "projects", "project-sta
   const failures: string[] = []
   sceneRead = undefined; pending = false; referenceScene = true; captureScene = true; presentationParts = true; currentVariant = "high"
   if (name === "project-states") sceneRead = call => call.route === `/api/coordination/${sceneGroup.id}` ? { data: { ...sceneGroup, master: { ...sceneGroup.master, state: "running" }, members: ["idle", "waiting", "failed", "idle", "running"].map((state, index) => ({ ...sceneParticipant(`ses_state_${index}`), state, title: `Synthetic ${state} member ${index + 1}` })) } } : undefined
-  for (const theme of ["dark", "light"]) for (const width of [390, 768, 1440, 1920]) {
+  for (const theme of ["dark", "light"]) for (const width of [1000, 1440, 1920]) {
     const page = await openReference()
     try {
-      await page.setViewport(width, width <= 768 ? 844 : 900)
-      await page.setCoarsePointer(width <= 768)
+      await page.setViewport(width, width === 1000 ? 600 : 900)
       await page.evaluate(`localStorage.setItem('ycoding.desktop.theme', ${JSON.stringify(theme)}); location.reload()`)
       await wait(page, `document.querySelector('#turn-msg_response') && document.fonts.status === 'loaded'`)
       if (name === "composer") {
@@ -1082,7 +1438,7 @@ for (const name of ["composer", "settings", "keyboard", "projects", "project-sta
             else {
               const pane = document.querySelector('.conversation__scroll');
               const left = transcript.left - main.left - pane.clientLeft, right = pane.clientWidth - left - transcript.width;
-              if (Math.abs(transcript.width - ${maximum}) > 1 || left < 24 || right < 24 || Math.abs(left - right) > 1) findings.push('Conversation maximum or balanced gutters');
+              if (Math.abs(transcript.width - Math.min(${maximum}, pane.clientWidth - 96)) > 1 || left < 48 || right < 48 || Math.abs(left - right) > 1) findings.push('Conversation maximum or balanced gutters');
               if (Math.abs(transcript.left - composer.left) > 1 || Math.abs(transcript.right - composer.right) > 1) findings.push('Transcript/composer track mismatch');
             }
           }
@@ -1140,11 +1496,10 @@ for (const [name, id] of [
     const scene = referenceCases.find(scene => scene.id === id)
     sceneRead = undefined; pending = false; referenceScene = true; captureScene = true; presentationParts = true; familyEnabled = name === "team"; directoryStatus = false
     scene?.prepare?.()
-    for (const theme of ["dark", "light"] as const) for (const width of [320, 390, 700, 768, 1280, 1440, 1920, 2560]) {
+    for (const theme of ["dark", "light"] as const) for (const width of [1000, 1280, 1440, 1920, 2560]) {
       const page = await openReference()
       try {
-        await page.setViewport(width, width <= 700 ? 844 : 900)
-        await page.setCoarsePointer(width <= 768)
+        await page.setViewport(width, width === 1000 ? 600 : 900)
         await page.evaluate(`localStorage.setItem('ycoding.desktop.theme', ${JSON.stringify(theme)}); location.reload()`)
         await wait(page, `document.querySelector('#turn-msg_response') && document.fonts.status === 'loaded'`)
         if (name === "conversation") {
@@ -1166,15 +1521,25 @@ for (const [name, id] of [
             const pane = document.querySelector('.conversation__scroll'), frame = pane.getBoundingClientRect(), track = rect('.rl-col'), composer = rect('.rl-dock .rl-col');
             const left = track.left - frame.left - pane.clientLeft, right = pane.clientWidth - left - track.width;
             if (Math.abs(frame.left - rect('.rl-nav').right) > 1) layout.push('Conversation pane alignment');
-            if (left < 24 || right < 24 || Math.abs(left - right) > 1) layout.push('Balanced transcript gutters');
-            if (track.width > ${maximum} + 1 || (${width >= 1440} && Math.abs(track.width - ${maximum}) > 1)) layout.push('Documented conversation maximum');
+            if (left < 48 || right < 48 || Math.abs(left - right) > 1) layout.push('Balanced transcript gutters');
+            if (Math.abs(track.width - Math.min(${maximum}, pane.clientWidth - 96)) > 1) layout.push('Conversation track fits available width up to the documented cap');
             if (Math.abs(track.left - composer.left) > 1 || Math.abs(track.right - composer.right) > 1) layout.push('Composer alignment');
+          }
+          if (${name === "popover"}) {
+            const layer = rect('.model-popover'), close = rect('.model-popover__heading button'), anchor = rect('.model-popover').bottom;
+            const trigger = rect('.composer-anchor:has(.model-popover)');
+            if (layer.top < visualViewport.offsetTop || close.top < visualViewport.offsetTop || close.bottom > visualViewport.offsetTop + visualViewport.height) layout.push('Model picker heading and Close must stay in the viewport');
+            if (anchor >= trigger.top || trigger.top - anchor > 16) layout.push('Model picker must remain beside the composer control');
           }
           return { audit: auditRender(), designAudit: auditRender({ controlHeights: ${JSON.stringify(controlHeights)} }), geometry, layout, errors: window.__desktopFixture.errors };
         })()`, (value: unknown) => { const result = decodeRecord(value); return { audit: ((value: unknown) => { const result = decodeRecord(value); return { findings: (decodeArray((value: unknown) => { const result = decodeRecord(value); return { code: (decodeString)(result["code"]), level: (decodeString)(result["level"]) } }))(result["findings"]) } })(result["audit"]), designAudit: ((value: unknown) => { const result = decodeRecord(value); return { findings: (decodeArray((value: unknown) => { const result = decodeRecord(value); return { code: (decodeString)(result["code"]), level: (decodeString)(result["level"]) } }))(result["findings"]) } })(result["designAudit"]), layout: (decodeArray(decodeString))(result["layout"]) } })
         const key = `${name}-${theme}-${width}`
         await Bun.write(path.join(output, `${key}.png`), Buffer.from(await page.screenshot(), "base64"))
         await Bun.write(path.join(output, `${key}.audit.json`), JSON.stringify(results, null, 2))
+        if (name === "popover" && width === 1000) {
+          await page.evaluate(`document.querySelector('.model-popover__foot button').focus()`)
+          expect(await page.evaluate(`(() => { const button = document.querySelector('.model-popover__foot button'), rect = button.getBoundingClientRect(); return document.activeElement === button && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)); })()`, decodeBoolean)).toBe(true)
+        }
         expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
         const contractCodes = new Set(["page-overflow-x", "icon-control-unnamed", "target-too-small", "text-below-floor"])
         const contractFindings = [...results.audit.findings, ...results.designAudit.findings].filter(finding => contractCodes.has(finding.code))
@@ -1205,6 +1570,45 @@ for (const scene of referenceCases) test(`Stitch scene ${scene.id} ${scene.label
     expect(saved).toEqual([])
   } finally { await page.close() }
 }, 30_000)
+
+const floorReviewScenes = new Set([
+  "247859938ae742cea7c31d352e62ea80", "2ff9628be7764a1080d725abc44e8591", "fb201f4e896b4fe4be502d02228c6766",
+  "309bc47fe0d642a2a9775391b92c1451", "936d17691f6241e3819c91d4870c9aa6", "2c66dd75095b4881a87b9a76eb7374b6",
+  "9715087f99c9431a938a353cb05ca9a9", "70ca078090f64321b1f264ab4cdc88e2", "4bff4148cf26491587127a52f9570dcf",
+  "6fc8e392a42b4433a08a7a1564e4b7d3", "37f0351447f34e448556eb9d7b6276c9", "072ae46f74714289a7e13cb9bec036ac",
+  "35bf71933d5945eeb63ac9605785664d", "bf4de94bc265448a87ae20d91c0c5109", "fea2212a85a649968cdb4852537cec6d",
+  "6ac6a9dd73b6451fa41dfa46d4d18b8b", "825f05dcc7724e0fb83ffb3667c0d627", "359f63a0638846f6b5f764c0a9e44c38",
+])
+
+for (const scene of referenceCases.filter(scene => floorReviewScenes.has(scene.id))) test(`Desktop 1000x600 floor surface ${scene.id} ${scene.label}`, async () => {
+  prepareImplementedSurface()
+  scene.prepare?.()
+  const page = await openReference(scene.ready)
+  try {
+    await polishTheme(page, "light")
+    await page.setViewport(1000, 600)
+    await page.setReducedMotion(true)
+    const opener = '.conversation .desktop__palette'
+    const fromConversation = await page.evaluate(`!!document.querySelector(${JSON.stringify(opener)})`, decodeBoolean)
+    if (fromConversation) await page.evaluate(`document.querySelector(${JSON.stringify(opener)}).focus({preventScroll:true})`)
+    await scene.show(page)
+    await wait(page, scene.expected)
+    await settleR7(page)
+    const geometry = await page.evaluate(`(() => {
+      const all = [...document.querySelectorAll('.rl-shell, main, dialog:modal, dialog:modal .desktop-dialog__body, dialog:modal .desktop-dialog__head, .model-popover, .rl-policy-panel')].filter(node=>node.getClientRects().length);
+      return {regions:all.map(node=>({class:node.className, client:node.clientWidth, scroll:node.scrollWidth, rect:node.getBoundingClientRect().toJSON()})), visibleModal:!!document.querySelector('dialog:modal'), rootOverflow:document.documentElement.scrollWidth - innerWidth, errors:window.__desktopFixture.errors};
+    })()`, decodeRecord)
+    await polishGeometry(page, `${scene.id}-light-1000`, geometry)
+    const spill = decodeArray(decodeRecord)(geometry.regions).filter(zone => decodeNumber(zone.client) > 0 && decodeNumber(zone.scroll) > decodeNumber(zone.client))
+    expect({ spill, rootOverflow: geometry.rootOverflow, errors: geometry.errors }).toEqual({spill: [], rootOverflow: 0, errors: []})
+    if (geometry.visibleModal) {
+      await page.pressEscape()
+      await wait(page, '!document.querySelector("dialog:modal")')
+    }
+    const writes = owned!.calls.filter(call => call.method !== "GET" && !call.route.endsWith("/web-latency"))
+    expect<readonly string[]>(writes.map(call => `${call.method} ${call.route}`)).toEqual(scene.writes ?? [])
+  } finally { await page.close() }
+}, 40_000)
 
 test("Stitch scene 207018d81f6940b0ad9fcc75e1b6a8c4 transcript loading before the snapshot resolves", async () => {
   pending = false
@@ -1254,8 +1658,8 @@ test("Stitch scene 80928cfab4bc4b20b3042c2f089574ef pending authorization stays 
     expect(await page.evaluate(`(() => { const body = document.querySelector('dialog[open] .desktop-dialog__body').getBoundingClientRect(); const provider = document.querySelector('dialog[open] [aria-label="Providers"] button').getBoundingClientRect(); return provider.width > 0 && provider.height > 0 && provider.top >= body.top && provider.bottom <= body.bottom && provider.left >= body.left && provider.right <= body.right; })()`, decodeBoolean)).toBe(true)
     await captureReference(page, "80928cfab4bc4b20b3042c2f089574ef", `document.querySelector('dialog[open]')?.textContent.includes('Authorization · pending') && document.querySelector('dialog[open]')?.textContent.includes('No browser was opened.')`, ["POST /api/integration/synthetic/connect/oauth"])
     expect(await page.evaluate(`window.__desktopFixture.completed.openExternalUrl`)).toBeUndefined()
-    await page.setViewport(650, 900)
-    expect(await page.evaluate(`(() => { const list = document.querySelector('dialog[open] [aria-label="Provider list"]').getBoundingClientRect(); const detail = document.querySelector('dialog[open] [aria-label="Provider connection"]').getBoundingClientRect(); const provider = document.querySelector('dialog[open] [aria-label="Providers"] button').getBoundingClientRect(); return list.height >= 80 && detail.height > 0 && list.bottom <= detail.top && provider.top >= list.top && provider.bottom <= list.bottom && document.documentElement.scrollWidth <= innerWidth; })()`, decodeBoolean)).toBe(true)
+    await page.setViewport(1000, 600)
+    expect(await page.evaluate(`(() => { const list = document.querySelector('dialog[open] [aria-label="Provider list"]').getBoundingClientRect(); const detail = document.querySelector('dialog[open] [aria-label="Provider connection"]').getBoundingClientRect(); const provider = document.querySelector('dialog[open] [aria-label="Providers"] button').getBoundingClientRect(); return list.height >= provider.height && detail.height > 0 && list.right <= detail.left + 1 && provider.top >= list.top && provider.bottom <= list.bottom && document.documentElement.scrollWidth <= innerWidth; })()`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
 
@@ -1321,14 +1725,18 @@ test("Desktop component chrome stacks directory inspectors at their breakpoint a
       expect(await page.evaluate(`(() => { const list = document.querySelector(${JSON.stringify(list)}).getBoundingClientRect(), pane = document.querySelector(${JSON.stringify(inspector)}).getBoundingClientRect(); return Math.abs(list.right - pane.left) <= 1 && pane.width > 0; })()`, decodeBoolean)).toBe(true)
       await page.setViewport(1100, 900)
       expect(await page.evaluate(`(() => { const list = document.querySelector(${JSON.stringify(list)}).getBoundingClientRect(), pane = document.querySelector(${JSON.stringify(inspector)}).getBoundingClientRect(); return pane.top >= list.bottom && Math.abs(list.left - pane.left) <= 1; })()`, decodeBoolean)).toBe(true)
+      if (route === "projects") {
+        await page.setViewport(1000, 600)
+        expect(await page.evaluate(`(() => { const list = document.querySelector(${JSON.stringify(list)}).getBoundingClientRect(), pane = document.querySelector(${JSON.stringify(inspector)}).getBoundingClientRect(); return pane.top >= list.bottom && list.height >= 200 && Math.abs(list.left - pane.left) <= 1; })()`, decodeBoolean)).toBe(true)
+      }
     }
     await page.navigate(`${origin}/#/sessions/ses_test`)
     await wait(page, `document.querySelector('#turn-msg_response')`)
     await command(page, "/agents")
     await wait(page, `document.querySelector('dialog[data-kind="agents"][open]')`)
-    await page.setViewport(701, 900)
+    await page.setViewport(1000, 600)
     expect(await page.evaluate(`document.querySelector('dialog[open]').getBoundingClientRect().right <= innerWidth`, decodeBoolean)).toBe(true)
-    await page.setMobileViewport(700, 900)
+    await page.setMobileViewport(1000, 600)
     expect(await page.evaluate(`matchMedia('(pointer: coarse)').matches && document.querySelector('dialog[open] .desktop-dialog__head').getBoundingClientRect().height >= 44 && [...document.querySelectorAll('dialog[open] .desktop-dialog__head button, dialog[open] [role="tab"]')].every(button => { const box = button.getBoundingClientRect(); return box.width >= 44 && box.height >= 44; })`, decodeBoolean)).toBe(true)
     await page.pressKey("Escape", "Escape", 27)
     await wait(page, `!document.querySelector('dialog[open]')`)
@@ -1342,10 +1750,10 @@ function prepareImplementedSurface() {
   referenceScene = true
 }
 
-async function compactPage() {
+async function coarsePage() {
   prepareImplementedSurface()
   const page = await openReference()
-  await page.setViewport(390, 844)
+  await page.setViewport(1000, 600)
   await page.setCoarsePointer(true)
   await wait(page, `matchMedia('(pointer: coarse)').matches`)
   return page
@@ -1483,9 +1891,22 @@ async function captureR7(page: Page, name: string) {
     const rect = element => { const box = element.getBoundingClientRect(); return { x: box.x, y: box.y, width: box.width, height: box.height, right: box.right, bottom: box.bottom }; };
     const visible = element => { const box = element.getBoundingClientRect(); return box.width > 1 && box.height > 1 && getComputedStyle(element).visibility !== 'hidden' && !element.closest('details:not([open]) > :not(summary)'); };
     const label = element => element.getAttribute('aria-label') || element.className || element.tagName;
-    const selectors = 'html, body, .rl-main, .conversation, .conversation__scroll, .rl-scroll .rl-col, .rl-dock, .rl-dock .rl-col, .rl-capsule, .composer-bar, .composer-attachments, .composer-attachments > *, .conversation__chip, .composer-chip, .composer-policy-chip, .transcript-message__text, .transcript-md pre, .rl-output, .rl-tools-card, .rl-step-card, .rl-step-head, .rl-reason, .transcript-reasoning, .desktop-diff, .desktop-diff__files, .desktop-diff table, .desktop-diff td, .desktop-diff pre, .desktop-diff code, .desktop-project-settings, .desktop-project-overview, .desktop-project-inspector, .desktop-project-roster, .desktop-project-roster > li';
+    const selectors = 'html, body, .rl-main, .conversation, .conversation__scroll, .rl-scroll .rl-col, .rl-dock, .rl-dock .rl-col, .rl-capsule, .composer-bar, .composer-attachments, .composer-attachments > *, .conversation__chip, .composer-chip, .composer-policy-chip, .transcript-message__text, .transcript-md__code, .transcript-md pre, .rl-output, .rl-tools-card, .rl-step-card, .rl-step-head, .rl-reason, .transcript-reasoning, .desktop-diff, .desktop-diff__files, .desktop-diff table, .desktop-diff td, .desktop-diff pre, .desktop-diff code, .desktop-project-settings, .desktop-project-overview, .desktop-project-inspector, .desktop-project-roster, .desktop-project-roster > li';
     const innerCodeViewports = [...document.querySelectorAll('.desktop-diff__file *')].filter(element => /^(auto|scroll)$/.test(getComputedStyle(element).overflowX) && (element.matches('table, pre, code') || element.querySelector('table, pre, code')));
-    const allowedNoWrapViewport = element => { const file = element.closest('.desktop-diff[data-wrap="none"] .desktop-diff__file'); if (!file) return false; const pane = file.closest('.desktop-diff__files'); for (let owner = element; owner && owner !== file; owner = owner.parentElement) { if (!innerCodeViewports.includes(owner) || owner.clientWidth === 0) continue; const box = rect(owner); const parent = rect(file); const bounds = rect(pane); return box.x >= parent.x && box.right <= parent.right && parent.x >= bounds.x && parent.right <= bounds.right; } return false; };
+    const withinInline = (element, container) => { const box = rect(element), bounds = rect(container); return box.x >= bounds.x && box.right <= bounds.right; };
+    const allowedNoWrapViewport = element => {
+      if (element.matches('.transcript-md__code pre:not([data-wrap="true"])')) {
+        const card = element.closest('.transcript-md__code'), track = card.closest('.rl-col'), style = getComputedStyle(element);
+        return track !== null && style.whiteSpace === 'pre' && /^(auto|scroll)$/.test(style.overflowX) && withinInline(element, card) && withinInline(card, track);
+      }
+      const file = element.closest('.desktop-diff[data-wrap="none"] .desktop-diff__file');
+      if (!file) return false;
+      const pane = file.closest('.desktop-diff__files');
+      for (let owner = element; owner && owner !== file; owner = owner.parentElement) {
+        if (innerCodeViewports.includes(owner) && owner.clientWidth > 0) return withinInline(owner, file) && withinInline(file, pane);
+      }
+      return false;
+    };
     const regions = [...new Set([...document.querySelectorAll(selectors), ...innerCodeViewports])].filter(visible).map(element => ({ label: label(element), rect: rect(element), scrollWidth: element.scrollWidth, clientWidth: element.clientWidth, overflowX: getComputedStyle(element).overflowX, border: getComputedStyle(element).border, fontSize: getComputedStyle(element).fontSize, allowedInnerNoWrap: allowedNoWrapViewport(element) }));
     const controls = [...document.querySelectorAll('.rl-capsule button, .rl-capsule input, .rl-capsule textarea, .desktop-project-settings button, .desktop-project-settings input, .transcript-tools__button, .transcript-reasoning summary')].filter(visible);
     const pane = document.querySelector('.conversation__scroll'); const column = document.querySelector('.rl-scroll .rl-col'); const composer = document.querySelector('.rl-dock .rl-col');
@@ -1513,7 +1934,7 @@ async function captureR7(page: Page, name: string) {
       columns: pane && column && composer ? { left: rect(column).x - rect(pane).x - pane.clientLeft, right: pane.clientWidth - (rect(column).right - rect(pane).x - pane.clientLeft), ratio: rect(column).width / pane.clientWidth, composerLeft: rect(composer).x - rect(column).x, composerRight: rect(composer).right - rect(column).right } : null,
       readingTrack: card && column && pane ? { outer: rect(card), viewport: rect(pane), rows: trackSelectors.flatMap(([kind, selector]) => [...document.querySelectorAll(selector)].filter(visible).map(element => ({ kind, turn: element.closest('.transcript__turn')?.id ?? '', bounds: rect(element) }))), controls: [...document.querySelectorAll('.rl-disclosure-head .rl-disclosure-chev, .rl-disclosure-head .rl-disclosure-time')].filter(visible).map(element => ({ kind: label(element), bounds: rect(element), row: rect(element.closest('summary, button')) })), floating: [...document.querySelectorAll('.transcript-navigation__rail, .transcript-navigation__controls')].filter(visible).map(element => ({ label: label(element), bounds: rect(element) })), turnGaps: turns.slice(1).map((element, index) => rect(element).y - rect(turns[index]).bottom) } : null,
       composerCluster: card && send && delivery && metrics && leading ? { card: rect(card), send: rect(send), delivery: rect(delivery), metrics: rect(metrics), leading: rect(leading), leftInset: rect(leading).x - rect(card).x, rightInset: rect(card).right - rect(send).right, bottomInset: rect(card).bottom - rect(send).bottom, autoSendGap: rect(send).x - rect(delivery).right, targets: [...card.querySelectorAll('.composer-bar button')].filter(visible).map(element => ({ label: label(element), bounds: rect(element) })) } : null,
-      coordination: projectPane && projectMain && projectFooter && projectList && visible(projectMain) ? { pane: rect(projectPane), viewportBottom: document.documentElement.clientHeight, main: rect(projectMain), mainFlexColumn: getComputedStyle(projectMain).display === 'flex' && getComputedStyle(projectMain).flexDirection === 'column' && getComputedStyle(projectMain).minHeight === '0px', sidebar: projectSidebar && visible(projectSidebar) ? rect(projectSidebar) : null, sidebarBackground: projectSidebar && visible(projectSidebar) ? getComputedStyle(projectSidebar).backgroundColor : null, sidebarBorder: projectSidebar && visible(projectSidebar) ? parseFloat(getComputedStyle(projectSidebar).borderLeftWidth) : null, footer: rect(projectFooter), footerBorder: parseFloat(getComputedStyle(projectFooter).borderTopWidth), list: rect(projectList), listClientHeight: projectList.clientHeight, listScrollHeight: projectList.scrollHeight, listOverflow: getComputedStyle(projectList).overflowY, listFlex: parseFloat(getComputedStyle(projectList).flexGrow) > 0 && getComputedStyle(projectList).minHeight === '0px' } : null,
+      coordination: projectPane && projectMain && projectFooter && projectList && visible(projectMain) ? { pane: rect(projectPane), viewportBottom: innerHeight, main: rect(projectMain), mainFlexColumn: getComputedStyle(projectMain).display === 'flex' && getComputedStyle(projectMain).flexDirection === 'column' && getComputedStyle(projectMain).minHeight === '0px', sidebar: projectSidebar && visible(projectSidebar) ? rect(projectSidebar) : null, sidebarBackground: projectSidebar && visible(projectSidebar) ? getComputedStyle(projectSidebar).backgroundColor : null, sidebarBorder: projectSidebar && visible(projectSidebar) ? parseFloat(getComputedStyle(projectSidebar).borderLeftWidth) : null, footer: rect(projectFooter), footerBorder: parseFloat(getComputedStyle(projectFooter).borderTopWidth), list: rect(projectList), listClientHeight: projectList.clientHeight, listScrollHeight: projectList.scrollHeight, listOverflow: getComputedStyle(projectList).overflowY, listFlex: parseFloat(getComputedStyle(projectList).flexGrow) > 0 && getComputedStyle(projectList).minHeight === '0px' } : null,
       roster: roster && visible(roster) ? { height: rect(roster).height, rowHeights: [...roster.children].map(element => rect(element).height), gap: parseFloat(getComputedStyle(roster).rowGap) || 0, padding: parseFloat(getComputedStyle(roster).paddingTop) + parseFloat(getComputedStyle(roster).paddingBottom) } : null,
       prose: [...document.querySelectorAll('.transcript-message__text .transcript-md > p')].map(element => ({ rect: rect(element), textLength: element.textContent.length })),
       errors: window.__desktopFixture.errors,
@@ -1533,8 +1954,7 @@ async function captureR7(page: Page, name: string) {
 async function openR7(width: number, reduce = false) {
   const page = await open()
   try {
-    await page.setViewport(width, width === 390 ? 844 : 900)
-    await page.setCoarsePointer(width === 390)
+    await page.setViewport(width, width === 1000 ? 600 : 900)
     await page.setReducedMotion(reduce)
     await page.evaluate(`(() => { localStorage.setItem('ycoding.desktop.theme', 'dark'); localStorage.setItem('ycoding.desktop.animations', 'true'); location.reload(); })()`)
     await wait(page, `document.querySelector('#turn-msg_response') && document.fonts.status === 'loaded'`)
@@ -1563,7 +1983,7 @@ function r8ConversationFailures(geometry: R7Geometry, name: string, width: numbe
   const reading = geometry.readingTrack
   if (!reading) failures.push(`${name}: reading track is missing`)
   else {
-    if (width === 1440 && Math.abs(reading.outer.width - maximum) > 1) failures.push(`${name}: wide outer track is ${reading.outer.width}px, expected the documented ${maximum}px maximum`)
+    if (reading.outer.width > maximum + 1) failures.push(`${name}: outer track is ${reading.outer.width}px, beyond the documented ${maximum}px maximum`)
     for (const kind of ['assistant head', 'Thought', 'Ran tools', 'Step provenance', 'Shell finished', 'user bubble', 'markdown', 'prose']) if (!reading.rows.some(row => row.kind === kind)) failures.push(`${name}: required ${kind} row is missing`)
     for (const row of reading.rows) {
       const leftFits = row.kind === 'user bubble' ? row.bounds.width <= reading.outer.width * .78 + 1 : Math.abs(row.bounds.x - reading.outer.x) <= 1
@@ -1579,7 +1999,6 @@ function r8ConversationFailures(geometry: R7Geometry, name: string, width: numbe
     if (cluster.autoSendGap < 8 || cluster.autoSendGap > 10 || Math.abs(cluster.delivery.bottom - cluster.send.bottom) > 1) failures.push(`${name}: Auto-to-Send gap is ${cluster.autoSendGap}px, expected 8–10px on one baseline`)
     if (cluster.rightInset < 10 || cluster.rightInset > 12 || cluster.bottomInset < 10 || cluster.bottomInset > 12 || Math.abs(cluster.leftInset - cluster.rightInset) > 1) failures.push(`${name}: composer insets are not symmetric 10–12px: ${JSON.stringify({ left: cluster.leftInset, right: cluster.rightInset, bottom: cluster.bottomInset })}`)
     if (cluster.metrics.right > cluster.delivery.x || cluster.delivery.right > cluster.send.x) failures.push(`${name}: metrics/delivery/Send order is not retained`)
-    if (width === 390) for (const target of cluster.targets) if (target.bounds.width < 44 || target.bounds.height < 44) failures.push(`${name}: compact target is below 44px: ${target.label}`)
   }
   return failures
 }
@@ -1588,7 +2007,9 @@ function r8CoordinationFailures(geometry: R7Geometry, name: string, width: numbe
   const layout = geometry.coordination
   if (!layout) return [`${name}: Coordination pane geometry is missing`]
   const failures: string[] = []
-  if (!layout.mainFlexColumn || Math.abs(layout.pane.bottom - layout.viewportBottom) > 1 || Math.abs(layout.main.y - layout.pane.y) > 1 || Math.abs(layout.main.bottom - layout.pane.bottom) > 1 || Math.abs(layout.footer.bottom - layout.pane.bottom) > 1) failures.push(`${name}: Coordination main/footer do not fill the pane: ${JSON.stringify(layout)}`)
+  const stacked = !!layout.sidebar && layout.sidebar.y >= layout.main.bottom - 1
+  if (stacked && (!layout.mainFlexColumn || Math.abs(layout.main.y - layout.pane.y) > 1 || Math.abs(layout.footer.bottom - layout.main.bottom) > 1)) failures.push(`${name}: stacked Coordination main does not own its footer: ${JSON.stringify(layout)}`)
+  if (!stacked && (!layout.mainFlexColumn || Math.abs(layout.pane.bottom - layout.viewportBottom) > 1 || Math.abs(layout.main.y - layout.pane.y) > 1 || Math.abs(layout.main.bottom - layout.pane.bottom) > 1 || Math.abs(layout.footer.bottom - layout.pane.bottom) > 1)) failures.push(`${name}: Coordination main/footer do not fill the pane: ${JSON.stringify(layout)}`)
   if (!layout.listFlex || layout.footerBorder < 1 || layout.list.bottom > layout.footer.y + 1 || !['auto', 'scroll'].includes(layout.listOverflow)) failures.push(`${name}: member list does not own the remaining scroll region above a bordered footer: ${JSON.stringify(layout)}`)
   if (width === 1440 && (!layout.sidebar || Math.abs(layout.sidebar.y - layout.pane.y) > 1 || Math.abs(layout.sidebar.bottom - layout.pane.bottom) > 1 || layout.sidebarBorder === null || layout.sidebarBorder < 1 || !layout.sidebarBackground || layout.sidebarBackground === 'rgba(0, 0, 0, 0)')) failures.push(`${name}: Add-existing/New-member sidebar does not fill the pane with its surface and left border: ${JSON.stringify(layout)}`)
   return failures
@@ -1632,8 +2053,8 @@ test("Desktop r7 commentary, ordinary prose and final results restart intermedia
   const messages = ids.map((id, index) => {
     const created = 1000 + index * 10
     const prose = index === 1 ? commentary : index === 3 ? ordinary : index === 5 ? final : undefined
-    return { id, sessionID: "ses_test", type: "assistant", agent: "reviewer", model: { id: "synthetic", providerID: "synthetic", variant: "high", profile }, finish: index === 5 ? "stop" : "tool-calls", content: prose ? [{ id: id + "_text", type: "text", text: prose, ...(index === 1 ? { phase: "commentary" } : index === 5 ? { phase: "final_answer" } : {}), time: { created } }] : [
-      { id: id + "_reasoning", type: "reasoning", text: "Reasoning retained for " + id, time: { created, completed: created + 1 } },
+    return { id, type: "assistant", agent: "reviewer", model: { id: "synthetic", providerID: "synthetic", variant: "high", profile }, finish: index === 5 ? "stop" : "tool-calls", content: prose ? [{ type: "text", text: prose, ...(index === 1 ? { phase: "commentary" } : index === 5 ? { phase: "final_answer" } : {}), time: { created } }] : [
+      { type: "reasoning", text: "Reasoning retained for " + id, time: { created, completed: created + 1 } },
       { id: id + "_read", type: "tool", name: "read", state: { status: "completed", input: { path: "src/synthetic-cursor.ts" }, structured: {}, content: [{ type: "text", text: "Read output retained for " + id }] }, time: { created: created + 1, completed: created + 2 } },
     ], time: { created, completed: created + 3 } }
   })
@@ -1667,10 +2088,10 @@ test("Desktop r7 populated transcripts retain centered tracks and long evidence"
   expect(maximum).toBeGreaterThanOrEqual(960)
   expect(maximum).toBeLessThanOrEqual(1040)
   const failures: string[] = []
-  for (const kind of ["multiagent", "tool-heavy", "thought-heavy"] as const) for (const width of [1440, 390]) {
+  for (const kind of ["multiagent", "tool-heavy", "thought-heavy"] as const) for (const width of [1440, 1000]) {
     prepareImplementedSurface(); referenceScene = false; populatedKind = kind; sessionCost = 3.21
     replyText = "Selected checks remain read-only. Native execution is not established by this fixture."
-    const messages = () => [...transcript(), { id: "r8_shell_finished", sessionID: "ses_test", type: "synthetic", text: "The selected cursor boundary check finished without changing files.", description: "The selected cursor boundary check finished without changing files.", metadata: { source: "shell", state: "completed" }, time: { created: 1600 } }]
+    const messages = () => [...transcript(), { id: "r8_shell_finished", type: "synthetic", text: "The selected cursor boundary check finished without changing files.", description: "The selected cursor boundary check finished without changing files.", metadata: { source: "shell", state: "completed" }, time: { created: 1600 } }]
     sceneRead = call => call.route.endsWith('/snapshot') ? { sourceEpoch: "synthetic", session: session("ses_test"), messages: messages(), watermark: { type: "log.synced", aggregateID: "ses_test", seq: 1000 } } : call.route.endsWith('/message') ? { data: messages() } : call.route === "/api/vcs/diff" ? { location, data: [{ file: "src/session/cursor-pagination-and-retained-message-boundaries.ts", patch: `@@ -1 +1 @@\n-${populatedLongLine}\n+${populatedLongLine.replace("updated-descending", "created-ascending")}`, additions: 1, deletions: 1, status: "modified" }] } : call.route === "/api/session/ses_test/subagent" ? { data: ["ses_child_a", "ses_child_b"].map((sessionID, index) => ({ sessionID, parentID: "ses_test", description: index === 0 ? "Trace cursor ownership and retained history" : "Review keyboard focus and streaming layout", agent: index === 0 ? "planner" : "reviewer", model: selection(), background: true, state: index === 0 ? "running" : "waiting", revision: 1, time: { created: 1, updated: 2 } })), summary: { total: 2, active: 2 }, cursor: {} } : undefined
     const page = await openR7(width)
     const name = `r7-${kind}-${width}`
@@ -1688,7 +2109,7 @@ test("Desktop r7 populated transcripts retain centered tracks and long evidence"
       failures.push(...r7Failures(collapsed, `${name}-collapsed`))
       failures.push(...r8ConversationFailures(collapsed, `${name}-collapsed`, width, maximum))
       const columns = collapsed.columns
-      if (!columns || Math.abs(columns.left - columns.right) > 1 || columns.left < (width === 390 ? 12 : 24) || columns.right < (width === 390 ? 12 : 24) || columns.ratio < 0.75 || Math.abs(columns.composerLeft) > 1 || Math.abs(columns.composerRight) > 1) failures.push(`${name}: transcript/composer tracks are not balanced and aligned: ${JSON.stringify(columns)}`)
+      if (!columns || Math.abs(columns.left - columns.right) > 1 || columns.left < 24 || columns.right < 24 || columns.ratio < 0.75 || Math.abs(columns.composerLeft) > 1 || Math.abs(columns.composerRight) > 1) failures.push(`${name}: transcript/composer tracks are not balanced and aligned: ${JSON.stringify(columns)}`)
       const metadata = collapsed.visibleMetadata.map(value => value.split(' · ').slice(0, 3).join(' · '))
       if (!metadata.length || (kind === "multiagent" && !["planner", "build", "reviewer"].every(actor => metadata.some(value => value.startsWith(actor + " · "))))) failures.push(`${name}: changed actor/model provenance is missing`)
       expect(await page.evaluate(`document.querySelector('#turn-msg_response .transcript-message__text').textContent.includes('Final result:') && document.querySelectorAll('.transcript-tools__button[aria-expanded="false"]').length > 0`, decodeBoolean)).toBe(true)
@@ -1703,7 +2124,6 @@ test("Desktop r7 populated transcripts retain centered tracks and long evidence"
       if (kind === "tool-heavy") {
         await command(page, "/diff")
         await wait(page, `document.querySelector('dialog[data-kind="diff"] .desktop-diff')`)
-        if (width === 390) await tap(page, '.desktop-diff nav button[aria-label="src/session/cursor-pagination-and-retained-message-boundaries.ts"]')
         await wait(page, `document.querySelector('.desktop-diff__files')?.textContent.includes('created-ascending')`)
         for (const wrap of ["none", "word"] as const) {
           await page.evaluate(`(() => { const input = [...document.querySelectorAll('.desktop-diff label')].find(label => label.textContent.trim() === 'Wrap diff lines').querySelector('input'); if (input.checked !== ${wrap === "word"}) input.click(); })()`)
@@ -1725,7 +2145,6 @@ test("Desktop r7 populated transcripts retain centered tracks and long evidence"
           failures.push(...r7Failures(diff, `${name}-diff-${wrap}`))
         }
         await page.pressEscape()
-        if (width === 390) await page.pressEscape()
         await wait(page, `!document.querySelector('dialog[open]')`)
       }
       expect(owned!.calls.filter(call => call.method !== "GET" && !call.route.endsWith("/web-latency"))).toEqual([])
@@ -1734,9 +2153,9 @@ test("Desktop r7 populated transcripts retain centered tracks and long evidence"
   expect(failures).toEqual([])
 }, 120_000)
 
-test("Desktop r7 sparse and populated Projects keep natural member rows and compact back navigation", async () => {
+test("Desktop r7 sparse and populated Projects keep natural member rows and a persistent inspector", async () => {
   const failures: string[] = []
-  for (const count of [1, 7]) for (const width of [1440, 390]) {
+  for (const count of [1, 7]) for (const width of [1440, 1000]) {
     prepareImplementedSurface(); populatedKind = "multiagent"
     const names = ["Build cursor reconciliation", "Review keyboard focus", "Verify long code wrapping", "Inspect retained history", "Reconcile tool failures", "Check streaming anchors", "Consolidate final findings"]
     const group = { ...sceneGroup, name: "Cursor pagination", master: { ...sceneParticipant("ses_test"), title: "Pagination workstream" }, members: Array.from({ length: count }, (_, index) => ({ ...sceneParticipant(`ses_member_${index}`), title: names[index]!, state: ["running", "waiting", "idle", "failed"][index % 4]! })) }
@@ -1752,6 +2171,10 @@ test("Desktop r7 sparse and populated Projects keep natural member rows and comp
       failures.push(...r8CoordinationFailures(geometry, name, width))
       const roster = geometry.roster
       if (!roster || roster.rowHeights.some(height => height > 96)) failures.push(`${name}: member rows stretch beyond natural height: ${JSON.stringify(roster)}`)
+      if (width === 1440) {
+        const gap = await page.evaluate(`(() => { const row = document.querySelector('[data-project-roster] > li'); return document.querySelector('.desktop-project-inspector').getBoundingClientRect().left - row.lastElementChild.getBoundingClientRect().right; })()`, decodeNumber)
+        if (gap < 0 || gap > 32) failures.push(`${name}: member actions end ${gap}px from the inspector`)
+      }
       if (geometry.coordination && geometry.coordination.listScrollHeight > geometry.coordination.listClientHeight) {
         const before = geometry.coordination.footer.bottom
         expect(await page.evaluate(`(() => { const footer = document.querySelector('.desktop-project-options'); for (let node = document.querySelector('[data-project-roster]'); node && node !== document.querySelector('.desktop-project-overview'); node = node.parentElement) { if (!node.contains(footer) && ['auto', 'scroll'].includes(getComputedStyle(node).overflowY)) { node.scrollTop = node.scrollHeight; return node.scrollTop > 0; } } return false; })()`, decodeBoolean)).toBe(true)
@@ -1759,17 +2182,8 @@ test("Desktop r7 sparse and populated Projects keep natural member rows and comp
       }
       expect(await page.evaluate(`[...document.querySelectorAll('[data-project-roster] button')].every(button => button.getAttribute('aria-label') && button.querySelector('svg') && button.getAttribute('data-tooltip'))`, decodeBoolean)).toBe(true)
       const button = '.desktop-project-overview .rl-list > button[aria-pressed]'
-      if (width === 390) {
-        await tap(page, button)
-        await wait(page, `document.querySelector('[aria-label="Back to project list"]')?.getClientRects().length`)
-        failures.push(...r7Failures(await captureR7(page, `${name}-inspector`), `${name}-inspector`))
-        await page.pressEscape()
-        await wait(page, `document.querySelector(${JSON.stringify(button)}).getClientRects().length > 0`)
-        expect(await page.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(button)})`, decodeBoolean)).toBe(true)
-      }
       await page.evaluate(`document.querySelectorAll(${JSON.stringify(button)})[1].click()`)
-      await wait(page, `document.querySelector('.desktop-project-detail h3')?.textContent === 'Keyboard accessibility' || (document.querySelector('[aria-label="Back to project list"]')?.getClientRects().length > 0 && document.body.textContent.includes('Keyboard accessibility'))`)
-      if (width === 390) await page.pressEscape()
+      await wait(page, `document.querySelector('.desktop-project-detail h3')?.textContent === 'Keyboard accessibility'`)
       await wait(page, `document.querySelectorAll('[data-project-roster] > li').length === 2`)
       const selected = await captureR7(page, `${name}-selected`)
       failures.push(...r7Failures(selected, `${name}-selected`), ...r8CoordinationFailures(selected, `${name}-selected`, width))
@@ -1781,7 +2195,7 @@ test("Desktop r7 sparse and populated Projects keep natural member rows and comp
 
 test("Desktop r7 disclosure motion retains focus, mounted streaming content and detached reader position", async () => {
   const failures: string[] = []
-  for (const reduce of [false, true]) for (const width of [1440, 390]) {
+  for (const reduce of [false, true]) for (const width of [1440, 1000]) {
     prepareImplementedSurface(); referenceScene = false; populatedKind = "thought-heavy"; running = true
     replyText = "Streaming review checkpoint: retain the reader and the draft."
     const page = await openR7(width, reduce)
@@ -1797,6 +2211,15 @@ test("Desktop r7 disclosure motion retains focus, mounted streaming content and 
       await settleR7(page)
       const attachedDistance = await page.evaluate(`(() => { const scroll = document.querySelector('.conversation__scroll'); return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight; })()`, decodeNumber)
       if (attachedDistance > 1) failures.push(`${name}: attached reader left the latest response by ${attachedDistance}px`)
+      if (!reduce && width === 1440) {
+        const spill = await page.evaluate(`(() => {
+          const animation = document.querySelector('.rl-top .trace__run').getAnimations()[0];
+          animation.pause(); animation.currentTime = animation.effect.getTiming().duration * 0.95;
+          const widths = ['.rl-top', '.conversation', '.rl-main'].map(selector => { const node = document.querySelector(selector); return node.scrollWidth - node.clientWidth; });
+          animation.play(); return widths;
+        })()`, decodeArray(decodeNumber))
+        if (spill.some(width => width > 0)) failures.push(`${name}: running header trace widens the header, conversation or workspace by ${spill.join(', ')}px`)
+      }
       failures.push(...r7Failures(await captureR7(page, `${name}-attached`), name))
       await page.wheel(point[0], point[1], 0, -700)
       await wait(page, `document.querySelector('[aria-label="Jump to latest"]')`)
@@ -1840,12 +2263,6 @@ test("Desktop r7 disclosure motion retains focus, mounted streaming content and 
       if (!reduce && project.content === 0) failures.push(`${name}: Project selection has no observable content transition`)
       if (reduce && (project.spatial > 0 || project.slowEffects > 0)) failures.push(`${name}: reduced-motion Project selection retains spatial or slow effects`)
       failures.push(...r7Failures(await captureR7(page, `${name}-project-selected`), name))
-      if (width === 390) {
-        await page.pressEscape()
-        await wait(page, `document.querySelector('.desktop-project-overview .rl-list > button[aria-pressed="true"]').getClientRects().length > 0`)
-        expect(await page.evaluate(`document.activeElement === document.querySelector('.desktop-project-overview .rl-list > button[aria-pressed="true"]')`, decodeBoolean)).toBe(true)
-        failures.push(...r7Failures(await captureR7(page, `${name}-project-back`), name))
-      }
       const detail = { motion, exit, project, attachedDistance, ...stable }
       const output = process.env.YCODING_DESKTOP_CAPTURE_DIR
       if (output) { const file = path.join(output, `${name}.motion.json`); if (await Bun.file(file).exists()) throw new Error(`Capture already exists: ${name}`); await Bun.write(file, JSON.stringify(detail, null, 2)) }
@@ -1868,10 +2285,10 @@ async function compactCapture(page: Page, name: string) {
   expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth && document.body.scrollWidth <= innerWidth`, decodeBoolean)).toBe(true)
 }
 
-test("compact coarse navigation, model, policy, delivery and companion preserve drafts and dismiss by touch", async () => {
-  const page = await compactPage()
+test("coarse model, policy and delivery sheets preserve drafts and dismiss by touch beside a persistent rail at the 1000x600 floor", async () => {
+  const page = await coarsePage()
   try {
-    await message(page, "Retain this compact draft")
+    await message(page, "Retain this floor draft")
     await page.setCoarsePointer(false); await page.setViewport(1440, 900)
     await wait(page, `innerWidth === 1440 && !matchMedia('(pointer: coarse)').matches`)
     const dialogs: { role: string | null; name: string | null }[] = []
@@ -1888,22 +2305,11 @@ test("compact coarse navigation, model, policy, delivery and companion preserve 
       if (trigger === '.composer-chip--model') expect(await page.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(trigger)})`, decodeBoolean)).toBe(true)
     }
     expect(dialogs).toEqual([{ role: "dialog", name: "Model and reasoning effort" }, { role: "dialog", name: "Goal and autonomy" }])
-    await page.setViewport(390, 844); await page.setCoarsePointer(true)
-    await wait(page, `innerWidth === 390 && matchMedia('(pointer: coarse)').matches`)
+    await page.setViewport(1000, 600); await page.setCoarsePointer(true)
+    await wait(page, `innerWidth === 1000 && matchMedia('(pointer: coarse)').matches`)
     expect(await page.evaluate(`[...document.querySelectorAll('.rl-capsule .composer-bar button')].filter(button => button.getClientRects().length).every(button => { const box = button.getBoundingClientRect(); return box.width >= 44 && box.height >= 44; })`, decodeBoolean)).toBe(true)
     expect(await page.evaluate(`(() => { const header = document.querySelector('.rl-top'); return header.getBoundingClientRect().height <= 64 && [...header.querySelectorAll('button')].filter(button => button.getClientRects().length).every(button => { const box = button.getBoundingClientRect(); return box.width >= 44 && box.height >= 44; }); })()`, decodeBoolean)).toBe(true)
-    await tap(page, '.rl-mobile-menu')
-    await wait(page, `document.querySelector('#session-rail:modal')`)
-    expect(await page.evaluate(`document.querySelector('[aria-label="Close navigation"]').getBoundingClientRect().height >= 44`, decodeBoolean)).toBe(true)
-    await compactCapture(page, "drawer")
-    await page.touch("touchStart", 210, 420); await page.touch("touchMove", 60, 422); await page.touch("touchEnd")
-    await wait(page, `!document.querySelector('#session-rail:modal')`)
-    expect(await page.evaluate(`document.activeElement.matches('.rl-mobile-menu')`, decodeBoolean)).toBe(true)
-    await tap(page, '.rl-mobile-menu'); await wait(page, `document.querySelector('#session-rail:modal')`)
-    await page.touch("touchStart", 380, 420); await page.touch("touchEnd")
-    await wait(page, `!document.querySelector('#session-rail:modal')`)
-    await tap(page, '.rl-mobile-menu'); await wait(page, `document.querySelector('#session-rail:modal')`)
-    await page.pressEscape(); await wait(page, `!document.querySelector('#session-rail:modal')`)
+    expect(await page.evaluate(`(() => { const rail = document.querySelector('#session-rail'); const main = document.querySelector('#remote-main'); return rail.tagName === 'ASIDE' && rail.getClientRects().length > 0 && Math.abs(rail.getBoundingClientRect().right - main.getBoundingClientRect().left) <= 1 && !main.closest('[inert]') && !document.querySelector('[aria-label="Open navigation"], [aria-label="Close navigation"]'); })()`, decodeBoolean)).toBe(true)
     await tap(page, '.composer-chip--model')
     await wait(page, `document.querySelector('.model-popover:modal')`)
     expect(await page.evaluate(`document.querySelector('.model-popover:modal').getAttribute('aria-label')`, decodeString)).toBe("Model and reasoning effort")
@@ -1924,85 +2330,108 @@ test("compact coarse navigation, model, policy, delivery and companion preserve 
     await page.evaluate(`(() => {const field=document.querySelector('.rl-policy-panel textarea');field.value='Retain this staged goal';field.dispatchEvent(new Event('input',{bubbles:true}));})()`)
     await page.setCoarsePointer(false); await page.setViewport(1100, 844)
     await wait(page, `document.querySelector('.rl-policy-panel:not(dialog)')`)
-    await page.setViewport(390, 844); await page.setCoarsePointer(true)
+    await page.setViewport(1000, 600); await page.setCoarsePointer(true)
     await wait(page, `document.querySelector('.rl-policy-panel:modal')`)
     expect(await page.evaluate(`document.querySelector('.rl-policy-panel textarea').value`, decodeString)).toBe("Retain this staged goal")
-    await page.setViewport(390, 480)
-    expect(await page.evaluate(`document.querySelector('.rl-policy-panel').getBoundingClientRect().bottom <= 480 && [...document.querySelectorAll('.rl-policy-panel textarea')].every(e=>parseFloat(getComputedStyle(e).fontSize)>=16)`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.rl-policy-panel').getBoundingClientRect().bottom <= innerHeight && [...document.querySelectorAll('.rl-policy-panel textarea')].every(e=>parseFloat(getComputedStyle(e).fontSize)>=16)`, decodeBoolean)).toBe(true)
     await page.pressEscape(); await wait(page, `!document.querySelector('.rl-policy-panel')`)
-    await page.setViewport(390, 844)
     await tap(page, '[aria-label="Send mode"]')
     await wait(page, `document.querySelector('.desktop-select__list:modal')`)
     expect(await page.evaluate(`[...document.querySelectorAll('.desktop-select__option')].every(e=>e.getBoundingClientRect().height>=44)`, decodeBoolean)).toBe(true)
     await compactCapture(page, "delivery-sheet")
     await page.pressEscape(); await wait(page, `!document.querySelector('.desktop-select__list')`)
     const scroll = await page.evaluate(`document.querySelector('.conversation__scroll').scrollTop`, decodeNumber)
-    await tap(page, '.rl-companion-toggle'); await wait(page, `document.querySelector('.rl-companion:modal')`)
+    await tap(page, '.rl-companion-toggle'); await wait(page, `document.querySelector('aside.rl-companion')?.getClientRects().length`)
+    expect(await page.evaluate(`!document.querySelector('.rl-companion:modal')`, decodeBoolean)).toBe(true)
     await compactCapture(page, "companion")
     await tap(page, '.rl-companion [aria-label="Close companion"]'); await wait(page, `!document.querySelector('.rl-companion')`)
     expect(await page.evaluate(`document.querySelector('.conversation__scroll').scrollTop`, decodeNumber)).toBe(scroll)
-    expect(await page.evaluate(`document.querySelector('.rl-capsule textarea').value`, decodeString)).toBe("Retain this compact draft")
+    expect(await page.evaluate(`document.querySelector('.rl-capsule textarea').value`, decodeString)).toBe("Retain this floor draft")
     expect(owned!.calls.filter(call=>call.method!=="GET"&&!call.route.endsWith("/web-latency"))).toEqual([])
   } finally { await page.close() }
 }, 40_000)
 
-test("compact directory, coordination and diff inspectors use dismissible single-pane drill-ins", async () => {
+test("directory, coordination, Team and diff inspectors stay beside or below their lists without drill-ins at the 1000x600 floor", async () => {
   familyEnabled = true
-  const page = await compactPage()
+  prepareImplementedSurface()
+  const page = await openReference()
   try {
-    for (const [route, option, back] of [["workspaces", '.ws-workspaces-list [role="option"]', '[aria-label="Back to workspace list"]'], ["projects", '.desktop-project-overview .rl-list > button[aria-pressed]', '[aria-label="Back to project list"]']] as const) {
+    await page.setViewport(1000, 600)
+    const persistent = (list: string, inspector: string) => `(() => { const list = document.querySelector(${JSON.stringify(list)}), inspector = document.querySelector(${JSON.stringify(inspector)}); return !!list?.getClientRects().length && !!inspector?.getClientRects().length && !document.querySelector('.compact-inspector-back, dialog:modal'); })()`
+    for (const [route, option, list, inspector] of [["workspaces", '.ws-workspaces-list [role="option"]', '.ws-workspaces-list', '.ws-workspaces-detail'], ["projects", '.desktop-project-overview .rl-list > button[aria-pressed]', '.desktop-project-settings > .relay-settings', '.desktop-project-inspector']] as const) {
       await page.navigate(`${origin}/#/${route}`); await wait(page, `document.querySelector(${JSON.stringify(option)})`)
-      await tap(page, option)
-      await wait(page, `document.querySelector(${JSON.stringify(back)})?.getClientRects().length`)
+      await page.evaluate(`document.querySelector(${JSON.stringify(option)}).click()`)
+      await wait(page, persistent(list, inspector))
       await compactCapture(page, `${route}-inspector`)
-      await tap(page, back)
-      expect(await page.evaluate(`document.querySelector(${JSON.stringify(option)}).getClientRects().length > 0`, decodeBoolean)).toBe(true)
     }
     await clickText(page, 'button', 'Coordination')
-    await tap(page, '.desktop-coordination .desktop-row-select')
-    await wait(page, `document.querySelector('[aria-label="Back to member list"]')?.getClientRects().length`)
+    await page.evaluate(`document.querySelector('.desktop-coordination .desktop-row-select').click()`)
+    await wait(page, persistent('.desktop-coordination-main', '[aria-label="Selected member"]'))
     await compactCapture(page, "coordination-inspector")
-    await page.pressEscape()
-    expect(await page.evaluate(`document.querySelector('.desktop-coordination-main').getClientRects().length > 0`, decodeBoolean)).toBe(true)
     await page.navigate(`${origin}/#/sessions/ses_test`); await wait(page, `document.querySelector('#turn-msg_response')`)
     await clickText(page, '.rl-top button', "Team")
     await wait(page, `document.querySelector('.desktop-team .desktop-row-select')`)
-    await tap(page, '.desktop-team .desktop-row-select')
-    await wait(page, `document.querySelector('[aria-label="Back to child list"]')?.getClientRects().length`)
+    await page.evaluate(`document.querySelector('.desktop-team .desktop-row-select').click()`)
+    await wait(page, persistent('.desktop-team-main', '[aria-label="Selected child"]'))
     await compactCapture(page, "team-inspector")
-    await page.pressEscape()
     await clickText(page, '.rl-top button', "Conversation")
     await command(page, "/diff")
-    await wait(page, `document.querySelector('dialog[data-kind="diff"]')`)
-    await wait(page, `document.querySelector('.desktop-diff nav [aria-label="a.ts"]')`)
-    await tap(page, '.desktop-diff nav [aria-label="a.ts"]')
-    await wait(page, `document.querySelector('[aria-label="Back to changed files"]')?.getClientRects().length`)
+    await wait(page, `document.querySelector('dialog[data-kind="diff"] .desktop-diff nav [aria-label="a.ts"]')`)
+    await page.evaluate(`document.querySelector('.desktop-diff nav [aria-label="a.ts"]').click()`)
     await clickText(page, 'dialog[data-kind="diff"] button[aria-label="Mark reviewed: a.ts"]', 'Mark reviewed')
+    expect(await page.evaluate(`(() => { const nav = document.querySelector('dialog[data-kind="diff"] .desktop-diff nav'), files = document.querySelector('dialog[data-kind="diff"] .desktop-diff__files'); return nav.getClientRects().length > 0 && files.getClientRects().length > 0 && nav.getBoundingClientRect().right <= files.getBoundingClientRect().left + 1 && !document.querySelector('.compact-inspector-back') && document.querySelector('dialog[data-kind="diff"] [aria-label="Reviewed files"]').textContent === "1 reviewed"; })()`, decodeBoolean)).toBe(true)
     await compactCapture(page, "diff-inspector")
-    await tap(page, '[aria-label="Back to changed files"]')
-    expect(await page.evaluate(`document.querySelector('.desktop-diff nav [role="status"]').textContent`, decodeString)).toBe("1 reviewed")
-    await tap(page, '.desktop-diff nav [aria-label="a.ts"]')
-    await wait(page, `document.querySelector('[aria-label="Back to changed files"]')?.getClientRects().length`)
-    await page.pressEscape()
-    expect(await page.evaluate(`document.querySelector('dialog[data-kind="diff"][open] .desktop-diff nav').getClientRects().length > 0`, decodeBoolean)).toBe(true)
     await page.pressEscape(); await wait(page, `!document.querySelector('dialog[open]')`)
     expect(owned!.calls.filter(call=>call.method!=="GET"&&!call.route.endsWith("/web-latency"))).toEqual([])
   } finally { await page.close() }
 }, 40_000)
 
-test("compact 320px boundary contains page, composer, code and sheet overflow", async () => {
-  const page = await compactPage()
+test("the 1000x600 floor contains page, composer, code and coarse sheet overflow", async () => {
+  const page = await coarsePage()
   try {
-    await page.setViewport(320, 844)
-    await compactCapture(page, "boundary-320")
+    await compactCapture(page, "boundary-1000")
     expect(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('.rl-capsule textarea')).fontSize)>=16`, decodeBoolean)).toBe(true)
     await tap(page, '.composer-chip--model'); await wait(page, `document.querySelector('.model-popover:modal')`)
-    await compactCapture(page, "model-320")
+    await compactCapture(page, "model-1000")
     await page.pressEscape()
     for (const route of ['workspaces','projects']) {
       await page.navigate(`${origin}/#/${route}`); await wait(page, `document.querySelector('main[data-surface="${route}"]')`)
-      await compactCapture(page, `${route}-320`)
+      await compactCapture(page, `${route}-1000`)
     }
+  } finally { await page.close() }
+}, 30_000)
+
+test("coarse Workspaces, Coordination Manage members, and Settings hit-targets stay inset and bounded at the 1000x600 floor", async () => {
+  prepareImplementedSurface()
+  sceneRead = call => call.route === "/api/server/telemetry/consent" ? { noticeVersion: 1 } : undefined
+  const page = await openReference()
+  try {
+    await page.setViewport(1000, 600)
+    await page.setCoarsePointer(true)
+    await page.navigate(`${origin}/#/workspaces`)
+    await wait(page, `document.querySelector('[data-part="ws-folder-actions"] button')`)
+    expect(await page.evaluate(`(() => { const pane = document.querySelector('main[data-surface="workspaces"]').getBoundingClientRect(), bar = document.querySelector('[data-part="ws-folder-actions"]').getBoundingClientRect(), btn = document.querySelector('[data-part="ws-folder-actions"] button').getBoundingClientRect(); return bar.left >= pane.left + 12 && btn.left >= bar.left && bar.right <= pane.right - 12 && btn.height >= 44 && document.documentElement.scrollWidth <= innerWidth; })()`, decodeBoolean)).toBe(true)
+
+    await page.navigate(`${origin}/#/projects`)
+    await wait(page, `document.querySelector('.desktop-coordination-switch button')`)
+    await clickText(page, '.desktop-coordination-switch button', "Coordination")
+    await wait(page, `document.querySelector('.desktop-coordination')`)
+    const members = `[...document.querySelectorAll('.rl-page-content > details.st-section')].find(el => el.textContent.includes('Manage members'))`
+    expect(await page.evaluate(`(() => { const pane = document.querySelector('.rl-page-content').getBoundingClientRect(), details = ${members}, r = details.getBoundingClientRect(), s = details.querySelector('summary').getBoundingClientRect(); return r.left >= pane.left + 12 && r.right <= pane.right - 12 && s.height >= 44 && document.documentElement.scrollWidth <= innerWidth; })()`, decodeBoolean)).toBe(true)
+    await page.evaluate(`(${members}).open = true`)
+    await wait(page, `document.querySelector('.desktop-project-workflows')`)
+    expect(await page.evaluate(`(() => { const pane = document.querySelector('.rl-page-content').getBoundingClientRect(), wf = document.querySelector('.desktop-project-workflows').getBoundingClientRect(); return wf.left >= pane.left + 12 && wf.right <= pane.right - 12 && document.documentElement.scrollWidth <= innerWidth; })()`, decodeBoolean)).toBe(true)
+
+    await page.navigate(`${origin}/#/settings`)
+    await wait(page, `document.querySelector('[data-action-id="st-open-notifications"]')`)
+    const coarseSettings = await page.evaluate(`(() => { const labels = ['Open notifications', 'Review saved rules', 'Close app', "Don't share"]; const nodes = [...document.querySelectorAll('.st-ledger .st-actions > .rl-btn')].filter(el => labels.includes(el.textContent.trim())); return { count: nodes.length, heights: nodes.map(el => Math.round(el.getBoundingClientRect().height)), overflow: document.documentElement.scrollWidth > innerWidth }; })()`, decodeRecord)
+    expect(coarseSettings).toEqual({ count: 4, heights: [44, 44, 44, 44], overflow: false })
+
+    await page.setCoarsePointer(false)
+    await page.setViewport(1440, 900)
+    await settleR7(page)
+    const desktopSettings = await page.evaluate(`(() => { const labels = ['Open notifications', 'Review saved rules', 'Close app', "Don't share"]; const nodes = [...document.querySelectorAll('.st-ledger .st-actions > .rl-btn')].filter(el => labels.includes(el.textContent.trim())); return { count: nodes.length, heights: nodes.map(el => Math.round(el.getBoundingClientRect().height)) }; })()`, decodeRecord)
+    expect(desktopSettings).toEqual({ count: 4, heights: [36, 36, 36, 36] })
   } finally { await page.close() }
 }, 30_000)
 
@@ -2013,13 +2442,14 @@ test("Stitch approved source typography, palette and dense chrome load from owne
     const actual = await page.evaluate(`(() => {
       const root = getComputedStyle(document.documentElement);
       const style = selector => getComputedStyle(document.querySelector(selector));
-      return { mono: root.getPropertyValue('--yc-font-mono').trim(), border: root.getPropertyValue('--yc-border').trim(), muted: root.getPropertyValue('--yc-text-muted').trim(), sunken: root.getPropertyValue('--yc-surface-sunken').trim(), header: document.querySelector('.rl-top').getBoundingClientRect().height, radius: style('.rl-capsule').borderRadius, loaded: [...document.fonts].some(face => face.family.replaceAll('"', '') === 'JetBrains Mono' && face.status === 'loaded') };
+      return { mono: root.getPropertyValue('--yc-font-mono').trim(), border: root.getPropertyValue('--yc-line-subtle').trim(), muted: root.getPropertyValue('--yc-ink-secondary').trim(), sunken: root.getPropertyValue('--yc-plane-hover').trim(), header: document.querySelector('.rl-top').getBoundingClientRect().height, radius: style('.rl-capsule').borderRadius, loaded: [...document.fonts].some(face => face.family.replaceAll('"', '') === 'JetBrains Mono' && face.status === 'loaded') };
     })()`)
-    expect(actual).toEqual({ mono: '"JetBrains Mono", monospace', border: '#263039', muted: '#99A2AD', sunken: '#0E151A', header: 40, radius: '4px', loaded: true })
+    const design = Bun.YAML.parse((await Bun.file(path.join(import.meta.dir, "../DESIGN.md")).text()).split("---")[1]!) as { colors: Record<string, string>; rounded: Record<string, string> }
+    expect(actual).toEqual({ mono: '"JetBrains Mono", monospace', border: design.colors["line-subtle"], muted: design.colors["ink-secondary"], sunken: design.colors["plane-hover"], header: 40, radius: design.rounded.composer, loaded: true })
     if (!await page.evaluate(`!!document.querySelector('.rl-companion')`, decodeBoolean)) await page.evaluate(`document.querySelector('[aria-label="Open Session companion"]').click()`)
     await wait(page, `document.querySelector('.desktop-companion-head')`)
     expect(await page.evaluate(`(() => { const pane = document.querySelector('.rl-companion').getBoundingClientRect(), header = document.querySelector('.desktop-companion-head').getBoundingClientRect(), tabs = document.querySelector('.desktop-companion-head [role="tablist"]').getBoundingClientRect(), close = document.querySelector('[aria-label="Close companion"]').getBoundingClientRect(); return { width: pane.width, height: header.height, oneRow: tabs.top >= header.top && tabs.bottom <= header.bottom && close.left >= tabs.right && close.bottom <= header.bottom }; })()`, (value: unknown) => { const result = decodeRecord(value); return { width: (decodeNumber)(result["width"]), height: (decodeNumber)(result["height"]), oneRow: (decodeBoolean)(result["oneRow"]) } })).toEqual({ width: 320, height: 40, oneRow: true })
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.rl-top')).backgroundColor`, decodeString)).toBe("rgb(17, 24, 29)")
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.rl-top')).backgroundColor`, decodeString)).toBe(rgb("plane-canvas"))
     expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
     if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, "approved-source-foundation.png"), Buffer.from(await page.screenshot(), "base64"))
   } finally { await page.close() }
@@ -2280,9 +2710,9 @@ test("Stitch implemented surface ba7c7489375448f99efdeacb0b49b3ea native inline 
     if (call.route === "/api/remote") return { data: remote }
     const parts: NonNullable<Extract<Messages[number], { type: "assistant" }>["content"]> = phase === "reasoning" ? [{ type: "reasoning", text: "Checking the synthetic cursor boundary", time: { created: 501 } }] : phase === "tool" ? [{ id: "part_live_read", type: "tool", name: "read", state: { status: "running", input: { path: "src/pagination.ts" }, structured: {}, content: [] }, time: { created: 501 } }] : []
     if (call.route.endsWith("/snapshot")) return { sourceEpoch: "synthetic", session: session("ses_test"), messages: [...transcript().map(message => "content" in message && Array.isArray(message.content) ? { ...message, content: [...message.content, ...parts] } : message),
-      { id: "msg_dots", sessionID: "ses_test", type: "synthetic", text: "External pagination note", description: "External pagination note", metadata: { dots: peer }, time: { created: 502 } },
-      { id: "msg_exchange", sessionID: "ses_test", type: "user", text: "Review the synthetic task", metadata: { inputOrigin: "plugin", remoteMcp: { requestID: "synthetic-request", epoch: "synthetic-epoch", principal: { ownerID: "synthetic-owner", deviceID: "synthetic-device", clientID: "synthetic-client" } }, dotsExchange: exchange }, time: { created: 503 } },
-      { id: "msg_not_peer", sessionID: "ses_test", type: "synthetic", text: "Ordinary pagination note", description: "Ordinary pagination note", metadata: { dots: { operation: "invented-operation", path: "invented-path", processId: "invented-process" } }, time: { created: 504 } },
+      { id: "msg_dots", type: "synthetic", text: "External pagination note", description: "External pagination note", metadata: { dots: peer }, time: { created: 502 } },
+      { id: "msg_exchange", type: "user", text: "Review the synthetic task", metadata: { inputOrigin: "plugin", remoteMcp: { requestID: "synthetic-request", epoch: "synthetic-epoch", principal: { ownerID: "synthetic-owner", deviceID: "synthetic-device", clientID: "synthetic-client" } }, dotsExchange: exchange }, time: { created: 503 } },
+      { id: "msg_not_peer", type: "synthetic", text: "Ordinary pagination note", description: "Ordinary pagination note", metadata: { dots: { operation: "invented-operation", path: "invented-path", processId: "invented-process" } }, time: { created: 504 } },
     ], watermark: { type: "log.synced", aggregateID: "ses_test", seq: sequence } }
     return undefined
   }
@@ -2398,7 +2828,7 @@ test("Stitch observed execution status distinguishes unknown, running, idle and 
     await wait(page, `${status}?.endsWith(', Status unknown')`)
     await page.evaluate(`window.__desktopFixture.emit({ type: 'session.execution.started', data: { sessionID: 'ses_test' } })`)
     await wait(page, `${status}?.endsWith(', Running')`)
-    expect(await page.evaluate(`${row}.textContent.trim()`, decodeString)).toBe(title)
+    expect(await page.evaluate(`${row}.querySelector('.rl-session-row-title').textContent.trim()`, decodeString)).toBe(title)
     expect(await page.evaluate(idleCount, decodeString)).toBe("Idle 0")
     expect(await page.evaluate(`!!document.querySelector('.rl-rail-filter[aria-label="Running 1"]')`, decodeBoolean)).toBe(true)
     await page.evaluate(`window.__desktopFixture.emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_test' } })`)
@@ -2448,6 +2878,390 @@ test("Stitch Settings navigation scrolls and focuses sections and opens its owne
     expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
   } finally { await page.close() }
 }, 30_000)
+
+test("Desktop polish keeps visible context values in a compact meter", async () => {
+  prepareImplementedSurface()
+  const page = await openReference()
+  try {
+    const meter = '.rl-context-ring'
+    await wait(page, `document.querySelector('${meter} small')?.textContent.includes('%')`)
+    const cells: unknown[] = []
+    for (const width of [1440, 1000]) {
+      await page.setViewport(width, width === 1000 ? 600 : 900)
+      await captureR7(page, `polish-meter-${width}`)
+      cells.push(await page.evaluate(`(() => { const meter = document.querySelector('${meter}'), ring = meter.querySelector('svg'), amount = meter.querySelector('strong'), percent = meter.querySelector('small'); return { smallRing: ring.getBoundingClientRect().width <= 24, valuesVisible: [amount, percent].every(node => node?.textContent && node.getBoundingClientRect().width > 0), named: !!meter.getAttribute('aria-label'), overflow: meter.scrollWidth > meter.clientWidth }; })()`))
+    }
+    expect(cells).toEqual(Array.from({ length: 2 }, () => ({ smallRing: true, valuesVisible: true, named: true, overflow: false })))
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop polish aligns Settings navigation and keeps the shortcut editor compact", async () => {
+  prepareImplementedSurface()
+  const page = await openReference()
+  try {
+    await page.navigate(`${origin}/#/settings`)
+    await wait(page, `document.querySelector('.desktop-keyboard-editor input')`)
+    const cells: unknown[] = []
+    for (const width of [1440, 1000]) {
+      await page.setViewport(width, width === 1000 ? 600 : 900)
+      await captureR7(page, `polish-settings-${width}`)
+      cells.push(await page.evaluate(`(() => {
+        const route = document.querySelector('.activity-bar__item[data-destination="settings"][aria-current="page"]'), sections = [...document.querySelectorAll('.st-settings-nav .rl-btn')], section = document.querySelector('.st-settings-nav [aria-current="location"]'), editor = document.querySelector('.desktop-keyboard-editor'), card = editor.closest('.st-section'), control = editor.querySelector('button[aria-haspopup]'), input = editor.querySelector('input');
+        const css = getComputedStyle, px = node => node.getBoundingClientRect();
+        return { icons: !!route && sections.every(item => css(item.querySelector('svg')).width === '16px'), inset: sections.every(item => css(item).paddingInlineStart === css(section).paddingInlineStart), card: parseFloat(css(card).paddingInlineStart) >= 12, compact: px(input).width <= 320 && Math.abs(px(input).bottom - px(control).bottom) <= 1, overflow: editor.scrollWidth > editor.clientWidth };
+      })()`))
+    }
+    expect(cells).toEqual(Array.from({ length: 2 }, () => ({ icons: true, inset: true, card: true, compact: true, overflow: false })))
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop polish fits provider columns and returns focus from management dialogs", async () => {
+  prepareImplementedSurface()
+  const longID = "synthetic-provider-" + "catalog".repeat(24)
+  sceneRead = call => call.route === "/api/integration" ? { location, data: [{ id: longID, name: "Synthetic Provider " + "Catalog".repeat(18), methods: [{ type: "key", label: "Synthetic API key", env: ["SYNTHETIC_" + "KEY".repeat(30)] }], connections: [] }] } : undefined
+  const page = await openReference()
+  try {
+    await page.navigate(`${origin}/#/settings`)
+    const nav = 'nav[aria-label="Settings sections"] button'
+    const open = async (label: string) => {
+      await wait(page, `document.querySelector(${JSON.stringify(nav)})`)
+      await page.evaluate(`(() => { const button = [...document.querySelectorAll(${JSON.stringify(nav)})].find(button => button.textContent.trim() === ${JSON.stringify(label)}); button.focus(); button.click(); })()`)
+      await wait(page, `document.querySelector('dialog[open]')`)
+    }
+    await open("Models & Providers")
+    await clickContaining(page, '.provider-picker button', "Synthetic Provider")
+    await wait(page, `document.querySelector('[aria-label="Provider connection"] input[type="password"]')`)
+    const providerCells: unknown[] = []
+    for (const width of [1440, 1000]) {
+      await page.setViewport(width, width === 1000 ? 600 : 900)
+      await captureR7(page, `polish-providers-${width}`)
+      providerCells.push(await page.evaluate(`(() => {
+        const dialog = document.querySelector('dialog[open]'), list = dialog.querySelector('[aria-label="Provider list"]'), detail = dialog.querySelector('[aria-label="Provider connection"]'), bounds = el => el.getBoundingClientRect();
+        return { geometry: bounds(dialog).width >= 840 && bounds(list).right <= bounds(detail).left, overflow: [list, detail, list.firstElementChild].some(el => el.scrollWidth > el.clientWidth) };
+      })()`))
+    }
+    await page.pressEscape()
+    await wait(page, `!document.querySelector('dialog[open]') && document.activeElement.textContent.trim() === 'Models & Providers'`)
+    await open("MCP")
+    await wait(page, `document.querySelector('.desktop-mcp-server li')`)
+    const mcp: unknown[] = []
+    for (const width of [1440, 1000]) {
+      await page.setViewport(width, width === 1000 ? 600 : 900)
+      await page.setReducedMotion(width === 1000)
+      await captureR7(page, `polish-mcp-${width}`)
+      mcp.push(await page.evaluate(`(() => { const dialog = document.querySelector('dialog[open]'), refresh = dialog.querySelector('header button[aria-label="Refresh servers"]'), rows = Array.from(dialog.querySelectorAll('.desktop-mcp-server > header')); return { header: !!refresh && refresh.getBoundingClientRect().width <= 44, rows: rows.length === 2 && rows.every(row => row.scrollWidth <= row.clientWidth), reduced: !matchMedia('(prefers-reduced-motion: reduce)').matches || getComputedStyle(dialog).transitionDuration.split(', ').every(value => parseFloat(value) <= .15) }; })()`))
+    }
+    const serverType = 'button[aria-label="Server type"]'
+    await tap(page, serverType)
+    await wait(page, `document.querySelector('[role="listbox"][aria-label="Server type"]')`)
+    await page.pressEscape()
+    await wait(page, `document.querySelector('dialog[data-kind="mcp"][open]') && !document.querySelector('[role="listbox"][aria-label="Server type"]') && document.activeElement.matches(${JSON.stringify(serverType)})`)
+    await page.pressEscape()
+    await wait(page, `!document.querySelector('dialog[open]') && document.activeElement.textContent.trim() === 'MCP'`)
+    for (const width of [1440, 1000]) {
+      await page.setViewport(width, width === 1000 ? 600 : 900)
+      await open("Appearance")
+      const geometry = await captureR7(page, `polish-appearance-${width}`)
+      expect(geometry.overflow).toEqual([])
+      await page.pressEscape()
+      await wait(page, `!document.querySelector('dialog[open]') && document.activeElement.textContent.trim() === 'Appearance'`)
+    }
+    expect(providerCells).toEqual(Array.from({ length: 2 }, () => ({ geometry: true, overflow: false })))
+    expect(mcp).toEqual(Array.from({ length: 2 }, () => ({ header: true, rows: true, reduced: true })))
+    expect(owned!.calls.filter(call => call.method !== "GET" && !call.route.endsWith("/web-latency"))).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop polish closes Goal and autonomy and Commands with Escape and restores focus at 1000x600 and 1440x900", async () => {
+  prepareImplementedSurface()
+  const page = await openReference()
+  try {
+    for (const [width, height] of [[1000, 600], [1440, 900]] as const) {
+      await page.setViewport(width, height)
+      await settleR7(page)
+      await page.evaluate(`document.querySelector('.composer-policy-chip').click()`)
+      await wait(page, `document.querySelector('.rl-policy-panel') && document.querySelector('.rl-policy-panel').contains(document.activeElement)`)
+      await page.pressEscape()
+      await wait(page, `!document.querySelector('.rl-policy-panel') && document.activeElement?.matches('.composer-policy-chip')`)
+      await page.evaluate(`document.querySelector('.desktop__palette').click()`)
+      await wait(page, `document.querySelector('.palette[open]') && document.activeElement?.matches('.palette__input')`)
+      await page.pressEscape()
+      await wait(page, `!document.querySelector('.palette[open]') && document.activeElement?.matches('.desktop__palette')`)
+    }
+    expect(owned!.calls.filter(call => call.method !== "GET" && !call.route.endsWith("/web-latency"))).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop polish renders genuine Dot steer events as right-aligned prompt bubbles without fallback cards or markup leakage", async () => {
+  prepareImplementedSurface()
+  const peer = { origin: "dots-peer", profile: "synthetic", dotID: "dot-1", threadID: "thread-1", itemID: "item-1" }
+  const dotMessages = [
+    { id: "msg_human", type: "user", text: "Check the claim decisions and readiness log.", time: { created: 1 } },
+    { id: "msg_reply_before", type: "assistant", agent: "god", model: { providerID: "synthetic", id: "echo" }, content: [{ type: "text", text: "Checked the claim log." }], time: { created: 2, completed: 3 } },
+    { id: "msg_subagent_notice", type: "synthetic", text: "Subagent updated", description: "Subagent updated", metadata: { source: "subagent_notification", type: "updated", childID: "ses_task_c6de7f60e010244c053d4832" }, time: { created: 4 } },
+    { id: "msg_dot_steer_argo", type: "synthetic", description: "Install and verify the pinned official Argo CD MCP in Work project config", text: "<shared-context>\nUser evidence:\nprior turn\n</shared-context>\n\n<system-update>{\"autonomy\":{\"mode\":\"normal\"}}</system-update>\nInstall and verify the pinned official Argo CD MCP in Work project config by checking the project settings and docs first.\n<!-- hidden:trace -->", time: { created: 5 } },
+    { id: "msg_dot_steer_empty", type: "synthetic", description: "Hidden empty steer title", text: "<system-update>{}</system-update>", time: { created: 6 } },
+    { id: "msg_goal_steer", type: "synthetic", description: "Goal · steer", text: "Continue remaining work", metadata: { autonomy: { goal: true } }, time: { created: 7 } },
+    { id: "msg_dot_peer", type: "synthetic", description: "Peer message", text: "Room peer message", metadata: { dots: peer }, time: { created: 8 } },
+    { id: "msg_shell_done", type: "synthetic", description: "Shell command completed", text: "Shell command completed", metadata: { source: "shell", state: "completed" }, time: { created: 9 } },
+    { id: "msg_reply_after", type: "assistant", agent: "god", model: { providerID: "synthetic", id: "echo" }, content: [{ type: "text", text: "Verified the pinned Argo CD MCP configuration." }], time: { created: 10, completed: 11 } },
+  ]
+  sceneRead = call => call.route === "/api/session/ses_test/snapshot"
+    ? { sourceEpoch: "synthetic", session: session("ses_test"), watermark: { type: "log.synced", aggregateID: "ses_test", seq: 1000 }, messages: dotMessages }
+    : undefined
+  const page = await open("document.querySelector('#turn-msg_reply_after')")
+  try {
+    for (const [width, height] of [[1440, 900], [1000, 600]] as const) {
+      await page.setViewport(width, height)
+      await settleR7(page)
+      await wait(page, `document.querySelector('#turn-msg_dot_steer_argo .transcript-message__bubble')`)
+      const state = await page.evaluate(`(() => {
+        const human = document.querySelector('#turn-msg_human')
+        const humanArticle = human?.querySelector('article')
+        const humanBubble = human?.querySelector('.transcript-message__bubble')
+        const steer = document.querySelector('#turn-msg_dot_steer_argo')
+        const steerArticle = steer?.querySelector('article')
+        const steerLabeled = steerArticle?.querySelector('[aria-label="Dot steer prompt"]')
+        const steerBubble = steer?.querySelector('.transcript-message__bubble')
+        const track = document.querySelector('.transcript')?.getBoundingClientRect()
+        const hRect = humanBubble?.getBoundingClientRect()
+        const sRect = steerBubble?.getBoundingClientRect()
+        const goal = document.querySelector('#turn-msg_goal_steer')
+        const peerTurn = document.querySelector('#turn-msg_dot_peer')
+        const shellTurn = document.querySelector('#turn-msg_shell_done')
+        const ticks = [...document.querySelectorAll('.transcript-navigation__ticks .transcript-navigation__tick')].map(btn => btn.getAttribute('aria-label') ?? '')
+        return {
+          steerTurnClass: steer?.className ?? '',
+          steerSpeaker: steer?.getAttribute('data-speaker') ?? '',
+          steerLayout: steer?.getAttribute('data-layout') ?? '',
+          steerArticleClasses: steerArticle ? [...steerArticle.classList] : [],
+          steerHasUserClass: Boolean(steerArticle?.classList.contains('transcript-message--user') || steerLabeled?.classList.contains('transcript-message--user')),
+          steerLabel: (steerArticle?.getAttribute('aria-label') || steerLabeled?.getAttribute('aria-label')) ?? '',
+          steerText: steerBubble?.querySelector('.transcript-message__bubble-text')?.textContent?.trim() ?? '',
+          steerMarker: steerBubble?.querySelector('.transcript-message__steer')?.textContent?.trim() ?? '',
+          steerReceipt: steer?.querySelector('.transcript-message__receipt')?.textContent?.trim() ?? '',
+          steerReceiptLabel: steer?.querySelector('.transcript-message__receipt')?.getAttribute('aria-label') ?? '',
+          steerBg: steerBubble ? getComputedStyle(steerBubble).backgroundColor : '',
+          humanBg: humanBubble ? getComputedStyle(humanBubble).backgroundColor : '',
+          steerRightDelta: hRect && sRect ? Math.abs(sRect.right - hRect.right) : 999,
+          trackRightDelta: track && sRect ? Math.abs(sRect.right - track.right) : 999,
+          steerWidthLessThanTrack: Boolean(track && sRect && sRect.width < track.width),
+          hasPill: steer?.querySelector('.transcript-notice-pill') !== null,
+          hasNoticeCard: steer?.querySelector('.transcript-notice-card') !== null,
+          hasHiddenEmpty: document.querySelector('#turn-msg_dot_steer_empty') !== null,
+          hasSubagentNotice: document.querySelector('#turn-msg_subagent_notice') !== null,
+          goalCard: Boolean(goal?.querySelector('.transcript-notice-card[data-kind="goal"]') && !goal?.querySelector('.transcript-message__bubble')),
+          peerRow: Boolean(peerTurn?.dataset.layout === 'activity' && peerTurn?.querySelector('[data-dots-message]') && !peerTurn?.querySelector('.transcript-message__bubble')),
+          shellPill: Boolean(shellTurn?.querySelector('.transcript-notice-pill') && !shellTurn?.querySelector('.transcript-message__bubble')),
+          humanAuthorHidden: !humanArticle?.querySelector('.transcript-message__author'),
+          steerAuthorHidden: !steerArticle?.querySelector('.transcript-message__author'),
+          ticks,
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        }
+      })()`, decodeRecord)
+      expect(state.steerTurnClass).toContain("rl-me")
+      expect(state.steerSpeaker).toBe("synthetic")
+      expect(state.steerLayout).toBe("block")
+      expect(state.steerArticleClasses).toContain("transcript-message--synthetic")
+      expect(state.steerHasUserClass).toBe(true)
+      expect(state.steerLabel).toBe("Dot steer prompt")
+      expect(state.steerMarker).toBe("Steer")
+      expect(state.steerText).toBe("Install and verify the pinned official Argo CD MCP in Work project config by checking the project settings and docs first.")
+      expect(state.steerText).not.toContain("<shared-context>")
+      expect(state.steerText).not.toContain("<system-update>")
+      expect(state.steerText).not.toContain("hidden:trace")
+      expect(state.steerReceipt).toBe("")
+      expect(state.steerReceiptLabel).toBe("")
+      expect(state.steerBg).toBe(state.humanBg)
+      expect(decodeNumber(state.steerRightDelta)).toBeLessThanOrEqual(1)
+      expect(decodeNumber(state.trackRightDelta)).toBeLessThanOrEqual(1)
+      expect(state.steerWidthLessThanTrack).toBe(true)
+      expect(state.hasPill).toBe(false)
+      expect(state.hasNoticeCard).toBe(false)
+      expect(state.hasHiddenEmpty).toBe(false)
+      expect(state.hasSubagentNotice).toBe(false)
+      expect(state.goalCard).toBe(true)
+      expect(state.peerRow).toBe(true)
+      expect(state.shellPill).toBe(true)
+      expect(state.humanAuthorHidden).toBe(true)
+      expect(state.steerAuthorHidden).toBe(true)
+      expect(decodeArray(decodeString)(state.ticks)).toEqual([
+        "Go to prompt: Check the claim decisions and readiness log.",
+        "Go to prompt: Install and verify the pinned official Argo CD MCP in Work project config by checking the…",
+      ])
+      expect(state.overflow).toBe(false)
+    }
+  } finally { await page.close() }
+}, 30_000)
+
+async function polishTheme(page: Page, theme: "light" | "dark") {
+  if (theme === "dark") return
+  await page.evaluate(`localStorage.setItem('ycoding.desktop.theme', 'light'); location.reload()`)
+  await wait(page, `document.documentElement.dataset.theme === 'light' && document.fonts.status === 'loaded'`)
+}
+
+async function polishGeometry(page: Page, name: string, metrics: unknown) {
+  const output = process.env.YCODING_DESKTOP_CAPTURE_DIR
+  if (!output) return
+  await Bun.write(path.join(output, `${name}.png`), Buffer.from(await page.screenshot(), "base64"))
+  await Bun.write(path.join(output, `${name}.geometry.json`), JSON.stringify(metrics, null, 2))
+}
+
+const pseudoBox = `((element, pseudo) => {
+  const box = element.getBoundingClientRect(), style = getComputedStyle(element, pseudo), host = getComputedStyle(element), number = value => parseFloat(value) || 0;
+  const outer = (axis, start, end) => number(style[axis]) + (style.boxSizing === 'border-box' ? 0 : number(style['padding' + start]) + number(style['padding' + end]) + number(style['border' + start + 'Width']) + number(style['border' + end + 'Width']));
+  const width = outer('width', 'Left', 'Right'), height = outer('height', 'Top', 'Bottom'), transform = new DOMMatrixReadOnly(style.transform === 'none' ? undefined : style.transform);
+  const left = (style.left === 'auto' ? box.right - number(host.borderRightWidth) - number(style.right) - width : box.left + number(host.borderLeftWidth) + number(style.left)) + transform.m41;
+  const top = (style.top === 'auto' ? box.bottom - number(host.borderBottomWidth) - number(style.bottom) - height : box.top + number(host.borderTopWidth) + number(style.top)) + transform.m42;
+  return {left, top, right:left+width, bottom:top+height, width,height,radius:number(style.borderTopLeftRadius), shown: style.display !== 'none' && style.content !== 'none'};
+})`
+
+test("Desktop v0.11.12 Settings cards share framed insets and align shortcut controls", async () => {
+  prepareImplementedSurface()
+  const failures: string[] = []
+  for (const theme of ["dark", "light"] as const) {
+    const page = await openReference()
+    try {
+      await polishTheme(page, theme)
+      await page.navigate(`${origin}/#/settings`)
+      await wait(page, `document.querySelector('[data-part="st-permissions"]') && document.querySelector('.desktop-shortcut-list kbd')`)
+      for (const width of [1440, 1000]) {
+        await page.setViewport(width, width === 1000 ? 600 : 900)
+        await page.evaluate(`document.querySelector('.desktop-keyboard-editor input').focus({ preventScroll: true })`)
+        await settleR7(page)
+        const metrics = await page.evaluate(`(() => {
+          const names = ['Machine & Backend','Updates','Keyboard shortcuts','Session display','Permissions','Models & Providers','MCP'];
+          const rect = el => { const r = el.getBoundingClientRect(); return { left:r.left, right:r.right, top:r.top, bottom:r.bottom, width:r.width }; };
+          const cards = names.map(name => { const el = [...document.querySelectorAll('.st-ledger .st-section')].find(el => el.getAttribute('aria-label') === name || el.querySelector('h3')?.textContent.trim() === name); if (!el) return {name}; const css = getComputedStyle(el); return { name, inset: parseFloat(css.paddingInlineStart), frame: css.borderInlineStartWidth, color: css.borderInlineStartColor, rect: rect(el) }; });
+          const editor = document.querySelector('.desktop-keyboard-editor'), command = editor.querySelector('button[aria-haspopup]'), shortcut = editor.querySelector('input'), selected = document.querySelector('.desktop-shortcut-list [aria-pressed="true"]'), pill = selected.querySelector('kbd');
+          const updates = document.querySelector('.st-updates'), last = Math.max(...[...updates.children].map(el => rect(el).bottom));
+          return { cards, updatesTail: Math.round(rect(updates).bottom - last), overflow: editor.scrollWidth - editor.clientWidth, controlDelta: Math.abs(rect(command).bottom - rect(shortcut).bottom), focused: document.activeElement === shortcut, selectedMark: getComputedStyle(selected).backgroundColor !== 'rgba(0, 0, 0, 0)', pillRadius: parseFloat(getComputedStyle(pill).borderRadius) };
+        })()`, value => { const obj = decodeRecord(value); return { cards: decodeArray(decodeRecord)(obj.cards), updatesTail: decodeNumber(obj.updatesTail), overflow: decodeNumber(obj.overflow), controlDelta: decodeNumber(obj.controlDelta), focused: decodeBoolean(obj.focused), selectedMark: decodeBoolean(obj.selectedMark), pillRadius: decodeNumber(obj.pillRadius) } })
+        const name = `settings-${theme}-${width}`
+        await polishGeometry(page, name, metrics)
+        if (metrics.cards.some(card => card.inset !== 20 || card.frame !== "1px")) failures.push(`${name}: ${JSON.stringify(metrics.cards.map(({name, inset, frame}) => ({name, inset, frame})))}`)
+        const left = decodeRecord(metrics.cards[0]?.rect), right = decodeRecord(metrics.cards[1]?.rect)
+        if (width === 1440 && (left.top !== right.top || left.width !== right.width || metrics.updatesTail !== 21)) failures.push(`${name}: Machine/Updates row ${JSON.stringify([left, right])}; Updates tail ${metrics.updatesTail}px`)
+        if (metrics.overflow !== 0 || metrics.controlDelta > 1 || !metrics.focused || !metrics.selectedMark || metrics.pillRadius < 12) failures.push(`${name}: shortcut controls ${JSON.stringify(metrics)}`)
+        if (width === 1000) {
+          await page.setCoarsePointer(true)
+          await page.setReducedMotion(true)
+          await page.evaluate(`document.querySelector('.st-switch').focus({preventScroll:true})`)
+          await settleR7(page)
+          const narrow = await page.evaluate(`(() => {
+            const box = el => el.getBoundingClientRect(), center = r => (r.top+r.bottom)/2, button = document.querySelector('.st-switch'), track = ${pseudoBox}(button,'::before'), thumb = button.querySelector('i'), field = document.querySelector('.desktop-keyboard-editor input'), editor = field.closest('.desktop-keyboard-editor');
+            const actions = [...editor.querySelectorAll('.desktop-dialog__actions button')].map(el=>({name:el.getAttribute('aria-label'), ...box(el).toJSON()}));
+            return {hit:[box(button).width,box(button).height], track:[track.width,track.height,track.radius], centering:[center(track)-center(box(button)),center(box(thumb))-center(track)], switchFocused:button.matches(':focus-visible'), reduced:!getComputedStyle(thumb).transitionProperty.includes('transform'), actions, field:box(field).toJSON(), overflow:editor.scrollWidth-editor.clientWidth};
+          })()`, decodeRecord)
+          await polishGeometry(page, `${name}-coarse`, narrow)
+          const actions = decodeArray(decodeRecord)(narrow.actions), field = decodeRecord(narrow.field), first = actions[0]!
+          if (decodeArray(decodeNumber)(narrow.hit).some(size=>size<44) || JSON.stringify(narrow.track)!==JSON.stringify([32,18,999]) || decodeArray(decodeNumber)(narrow.centering).some(delta=>Math.abs(delta)>.5) || !narrow.switchFocused || !narrow.reduced || narrow.overflow!==0 || actions.length!==3 || actions.some(action=>!action.name || decodeNumber(action.width)<44 || decodeNumber(action.height)<44 || Math.abs(decodeNumber(action.bottom)-decodeNumber(field.bottom))>1) || decodeNumber(first.left)-decodeNumber(field.right)>16 || decodeNumber(first.left)<decodeNumber(field.right)) failures.push(`${name}: coarse switch and shortcut actions ${JSON.stringify(narrow)}`)
+          await page.setCoarsePointer(false)
+        }
+      }
+      if (theme === "light") for (const [name, kind] of [["Models & Providers", "providers"], ["MCP", "mcp"]]) {
+        const trigger = `.st-ledger section[aria-label="${name}"] button`
+        await page.evaluate(`(() => { const button = document.querySelector(${JSON.stringify(trigger)}); if (!button) return; button.focus(); button.click(); })()`)
+        await wait(page, `document.querySelector('dialog[data-kind="${kind}"][open]')`)
+        await page.pressEscape()
+        await wait(page, `!document.querySelector('dialog[open]') && document.activeElement.matches(${JSON.stringify(trigger)})`)
+      }
+    } finally { await page.close() }
+  }
+  expect(failures).toEqual([])
+}, 40_000)
+
+test("Desktop v0.11.12 providers keep search inline and contain long identity and form content", async () => {
+  prepareImplementedSurface()
+  sceneRead = call => call.route === "/api/integration" ? { location, data: [{ id: "synthetic-" + "registry".repeat(24), name: "Synthetic Provider " + "Registry".repeat(14), methods: [{ type: "key", label: "Synthetic API key" }], connections: [{ type: "credential", id: "cred_scene", label: "Synthetic credential", active: true, kind: "key" }] }] } : undefined
+  const failures: string[] = []
+  for (const theme of ["dark", "light"] as const) {
+    const page = await openReference()
+    try {
+      await polishTheme(page, theme)
+      await command(page, "Connect providers")
+      await clickContaining(page, '.provider-picker button', "Synthetic Provider")
+      await wait(page, `document.querySelector('.desktop-credential-card')`)
+      for (const width of [1440, 1000]) {
+        await page.setViewport(width, width === 1000 ? 600 : 900)
+        await page.evaluate(`document.querySelector('dialog[data-kind="providers"] input[type="search"]').focus({ preventScroll:true })`)
+        await settleR7(page)
+        const metrics = await page.evaluate(`(() => {
+          const dialog = document.querySelector('dialog[data-kind="providers"]'), list = dialog.querySelector('.desktop-provider-list'), detail = dialog.querySelector('.desktop-provider-detail'), search = dialog.querySelector('input[type="search"]'), refresh = dialog.querySelector('.desktop-provider-tools button'), add = detail.querySelector('input[type="url"]').closest('form'), ref = el => el.getBoundingClientRect(), rect = el => { const r = ref(el); return [r.left,r.top,r.right,r.bottom]; };
+          return { width: ref(dialog).width, columns: [rect(list), rect(detail)], stacks: ref(list).bottom <= ref(detail).top, inline: Math.abs(ref(search).bottom-ref(refresh).bottom)<=1 && ref(search).right < ref(refresh).left, overflow: [list, detail, list.firstElementChild, list.querySelector('button')].map(el=>[el.clientWidth,el.scrollWidth]), pads: [detail.querySelector('.st-section'), detail.querySelector('.desktop-credential-card'), add].map(el=>parseFloat(getComputedStyle(el).paddingInlineStart)), addGap: ref(add.querySelector('button')).top-ref(add.querySelector('input')).bottom, focused: search === document.activeElement };
+        })()`, decodeRecord)
+        const name = `providers-${theme}-${width}`
+        await polishGeometry(page, name, metrics)
+        const overflows = decodeArray(decodeArray(decodeNumber))(metrics.overflow)
+        if (metrics.width !== 880 || metrics.stacks || !metrics.inline || !metrics.focused || overflows.some(([client, scroll]) => (scroll ?? 0) > (client ?? 0)) || decodeNumber(metrics.addGap) < 8 || decodeArray(decodeNumber)(metrics.pads).some(pad => pad < 16)) failures.push(`${name}: ${JSON.stringify(metrics)}`)
+      }
+    } finally { await page.close() }
+  }
+  expect(failures).toEqual([])
+}, 40_000)
+
+test("Desktop v0.11.12 Team clears the last row and progress card at the scroll boundary", async () => {
+  prepareImplementedSurface()
+  referenceScene = false
+  const now = Date.now()
+  const tasks = Array.from({ length: 18 }, (_, index) => ({ sessionID: `ses_child_${index}`, parentID: "ses_test", description: `Review synthetic pagination sample ${index + 1} and report the last check.`, agent: `worker-${index + 1}`, state: "supervising", model: selection(), background: true, revision: 1, time: { created: now - 120_000, updated: now }, progress: { text: `Synthetic progress for sample ${index + 1}. ` + "The cursor and retained results scroll without hiding the next action. ".repeat(21), time: now } }))
+  sceneRead = call => call.route === "/api/session/ses_test/subagent" ? { data: tasks, summary: { total: tasks.length, active: tasks.length, running: 0, waiting: 0 }, cursor: {} } : undefined
+  const failures: string[] = []
+  for (const theme of ["dark", "light"] as const) {
+    const page = await openReference()
+    try {
+      await polishTheme(page, theme)
+      await wait(page, `document.querySelector('#turn-msg_response')`)
+      await page.evaluate(`(() => { const pane = document.querySelector('.conversation__scroll'); pane.scrollTop = pane.scrollHeight; })()`)
+      await clickText(page, '.rl-top button', "Team")
+      await wait(page, `document.querySelectorAll('.desktop-team tbody tr').length === 18 && document.querySelector('.desktop-child-progress')`)
+      for (const width of [1440, 1000]) {
+        await page.setViewport(width, width === 1000 ? 600 : 900)
+        await page.setReducedMotion(width === 1000)
+        await page.evaluate(`(() => { const row = document.querySelector('.desktop-team tbody tr:last-child'); row.scrollIntoView({block:'end'}); row.querySelector('button').focus({preventScroll:true}); })()`)
+        await page.pressKey("Enter", "Enter", 13, "\r")
+        await wait(page, `document.querySelector('.desktop-child-progress')?.textContent.includes('sample 18')`)
+        await page.evaluate(`(() => { const team = document.querySelector('.desktop-team'), main = team.querySelector('.desktop-team-main'); const owner = main.scrollHeight > main.clientHeight && getComputedStyle(main).overflowY === 'auto' ? main : team; if (innerWidth > 1000) owner.scrollTop = owner.scrollHeight; else document.querySelector('.desktop-team tbody tr:last-child').scrollIntoView({block:'center'}); })()`)
+        await settleR7(page)
+        const row = await page.evaluate(`(() => { const team = document.querySelector('.desktop-team'), row = team.querySelector('tbody tr:last-child'), main = team.querySelector('.desktop-team-main'), dock = document.querySelector('.rl-dock'), rect = el => el.getBoundingClientRect(), headers = [...team.querySelectorAll('th')], cells = [...row.cells], edge = el => rect(el).left + parseFloat(getComputedStyle(el).paddingLeft); return { gap: Math.min(rect(team).bottom, rect(main).bottom, rect(dock).top)-rect(row).bottom, aligned: headers.map((header, i)=>Math.abs(edge(header)-edge(cells[i]))), selected: row.getAttribute('aria-selected'), focus:row.contains(document.activeElement) }; })()`, decodeRecord)
+        const name = `team-${theme}-${width}`
+        await polishGeometry(page, `${name}-last-row`, row)
+        await page.evaluate(`document.querySelector('.desktop-child-progress').closest('section').scrollIntoView({block:'end'})`)
+        await settleR7(page)
+        const progress = await page.evaluate(`(() => { const card = document.querySelector('.desktop-child-progress').closest('section'), jump = document.querySelector('button[aria-label="Scroll Team to top"]') ?? document.querySelector('.transcript-navigation__controls--visible button[aria-label="Jump to top"]'), r = el => el.getBoundingClientRect(), a = r(card), b = jump && r(jump); return { button: jump?.getAttribute('aria-label') ?? null, intersects: !!b && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top, gap: b ? b.top - a.bottom : null, insets: [document.querySelector('.desktop-blockers > summary'),...document.querySelectorAll('.desktop-selected-inspector section:nth-of-type(n+2):nth-of-type(-n+4)')].map(el=>parseFloat(getComputedStyle(el).paddingInlineStart)) }; })()`, decodeRecord)
+        await polishGeometry(page, `${name}-progress`, progress)
+        if (decodeNumber(row.gap) < 16 || decodeArray(decodeNumber)(row.aligned).some(delta => delta > 1) || row.selected !== "true" || !row.focus || progress.button !== "Scroll Team to top" || progress.intersects || decodeArray(decodeNumber)(progress.insets).some(pad => pad !== 16)) failures.push(`${name}: ${JSON.stringify({ row, progress })}`)
+        if (progress.button === "Scroll Team to top") {
+          const jump = 'button[aria-label="Scroll Team to top"]'
+          if (width === 1000) {
+            const center = await page.evaluate(`(() => { const r=document.querySelector(${JSON.stringify(jump)}).getBoundingClientRect(); return [r.x+r.width/2,r.y+r.height/2]; })()`, decodeArray(decodeNumber))
+            await page.mouse("mouseMoved", center[0]!, center[1]!)
+            for (const state of ["hover", "focus"] as const) {
+              if (state === "focus") {
+                await page.mouse("mouseMoved", 0, 0)
+                await page.evaluate(`document.querySelector('.desktop-child-open').focus({preventScroll:true})`)
+                await page.pressKey("Tab", "Tab", 9)
+              }
+              await settleR7(page)
+              const paint = await page.evaluate(`(() => { const button=document.querySelector(${JSON.stringify(jump)}), composer=document.querySelector('.rl-capsule').getBoundingClientRect(), tip=${pseudoBox}(button,'::after'), overlap = (a,b)=>a.left<b.right && a.right>b.left && a.top<b.bottom && a.bottom>b.top; return {tip, button:button.getBoundingClientRect().toJSON(), composer:composer.toJSON(), intersects:overlap(tip,composer), buttonIntersects:overlap(button.getBoundingClientRect(),composer), hovered:button.matches(':hover'), focused:button.matches(':focus-visible'), color:getComputedStyle(button,'::after').backgroundColor}; })()`, decodeRecord)
+              await polishGeometry(page, `${name}-tooltip-${state}`, paint)
+              if (!decodeRecord(paint.tip).shown || paint.intersects || paint.buttonIntersects || (state === "hover" ? !paint.hovered : !paint.focused || paint.hovered)) failures.push(`${name} ${state}: ${JSON.stringify(paint)}`)
+            }
+          }
+          await tap(page, jump)
+          await wait(page, `[...document.querySelectorAll('.desktop-team,.desktop-team-main')].every(pane => pane.scrollTop <= 1)`)
+        }
+      }
+      await page.navigate(`${origin}/#/projects`)
+      await wait(page, `document.querySelector('[data-project-roster] > li')`)
+      for (const width of [1440, 1000]) {
+        await page.setViewport(width, width === 1000 ? 600 : 900)
+        await captureR7(page, `projects-${theme}-${width}`)
+      }
+    } finally { await page.close() }
+  }
+  expect(failures).toEqual([])
+}, 40_000)
 
 test("Desktop structured correction system diagnostics expose reported labels without raw primary JSON", async () => {
   prepareImplementedSurface()
@@ -2556,11 +3370,11 @@ test("Desktop structured correction dialog textarea owns editable prose and keyb
     await message(page, "Synthetic editable draft")
     await command(page, "Edit the full prompt draft")
     await wait(page, `document.querySelector('dialog[open] textarea')`)
-    expect(await page.evaluate(`(() => { const area = document.querySelector('dialog[open] textarea'), style = getComputedStyle(area); return style.fontFamily.includes('Geist') && !style.fontFamily.includes('Mono') && style.backgroundColor === 'rgb(11, 17, 21)' && style.borderTopWidth === '1px' && Number.parseFloat(style.paddingTop) > 0 && style.resize === 'vertical'; })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => { const area = document.querySelector('dialog[open] textarea'), style = getComputedStyle(area); return style.fontFamily.includes('Geist') && !style.fontFamily.includes('Mono') && (() => { const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--yc-plane-canvas)'; area.parentElement.append(probe); const canvas = getComputedStyle(probe).backgroundColor; probe.remove(); return style.backgroundColor === canvas; })() && style.borderTopWidth === '1px' && Number.parseFloat(style.paddingTop) > 0 && style.resize === 'vertical'; })()`, decodeBoolean)).toBe(true)
     await page.evaluate(`document.querySelector('dialog[open] textarea').focus()`)
     await page.pressKey("End", "End", 35)
     await page.pressKey("x", "KeyX", 88, "x")
-    expect(await page.evaluate(`(() => { const area = document.querySelector('dialog[open] textarea'); return area === document.activeElement && area.value === 'Synthetic editable draftx' && getComputedStyle(area).borderTopColor === 'rgb(103, 215, 164)' && getComputedStyle(area).boxShadow !== 'none'; })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => { const area = document.querySelector('dialog[open] textarea'); return area === document.activeElement && area.value === 'Synthetic editable draftx' && getComputedStyle(area).borderTopColor === '${rgb("focus")}' && getComputedStyle(area).boxShadow !== 'none'; })()`, decodeBoolean)).toBe(true)
     if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, "dialog-owned-textarea.png"), Buffer.from(await page.screenshot(), "base64"))
     await clickText(page, 'dialog[open] button', "Save draft")
     await wait(page, `!document.querySelector('dialog[open]')`)
@@ -2577,7 +3391,7 @@ test("Desktop visual correction long rail titles retain their names within two v
       const title = [...document.querySelectorAll('.rl-session-row-title')].find(node => node.textContent === ${JSON.stringify(unbroken)}), row = title.closest('.workspace__row'), link = title.closest('a'), status = row.querySelector('.rl-rail-status');
       link.focus();
       const bounds = title.getBoundingClientRect(), metadata = status.getBoundingClientRect(), pin = row.querySelector('.workspace__pin');
-      return title.textContent === ${JSON.stringify(unbroken)} && link.textContent.trim() === ${JSON.stringify(unbroken)} && link.getAttribute('aria-label').startsWith(title.textContent + ', ') && bounds.height <= Number.parseFloat(getComputedStyle(title).lineHeight) * 2 + 1 && metadata.right <= bounds.left + 1 && metadata.height > 0 && getComputedStyle(pin).visibility === 'visible';
+      return title.textContent === ${JSON.stringify(unbroken)} && link.textContent.trim().startsWith(${JSON.stringify(unbroken)}) && link.querySelector('.rl-session-row-meta').textContent.length > 0 && link.getAttribute('aria-label').startsWith(title.textContent + ', ') && bounds.height <= Number.parseFloat(getComputedStyle(title).lineHeight) * 2 + 1 && metadata.right <= bounds.left + 1 && metadata.height > 0 && getComputedStyle(pin).visibility === 'visible';
     })()`, decodeBoolean)).toBe(true)
     await page.evaluate(`[...document.querySelectorAll('.workspace__row')].find(row => row.textContent.includes(${JSON.stringify(unbroken)})).querySelector('.workspace__pin').focus()`)
     expect(await page.evaluate(`document.activeElement.matches('.workspace__pin') && !!document.activeElement.getAttribute('aria-label')`, decodeBoolean)).toBe(true)
@@ -2637,21 +3451,21 @@ test("Desktop floating composer keeps one Send or Stop slot and preserves steeri
   prepareImplementedSurface()
   const page = await openReference()
   try {
-    expect(await page.evaluate(`(() => { const label = document.querySelector('.composer-bar > .composer-chip[aria-haspopup="dialog"] span'); return label.textContent.includes('Mixed') && label.scrollWidth <= label.clientWidth; })()`, decodeBoolean)).toBe(true)
-    expect(await page.evaluate(`(() => { const dock = document.querySelector('.rl-dock'), style = getComputedStyle(dock); return style.backgroundColor === 'rgba(0, 0, 0, 0)' && parseFloat(style.borderTopWidth) === 0 && !dock.innerText.includes('Working') && parseFloat(getComputedStyle(dock.querySelector('.rl-capsule')).borderTopLeftRadius) === 16 && dock.querySelector('.rl-send').getAttribute('aria-label') === 'Send prompt'; })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => { const label = document.querySelector('.composer-bar .composer-policy-chip span'); return label.textContent.includes('Mixed') && label.scrollWidth <= label.clientWidth; })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => { const dock = document.querySelector('.rl-dock'), style = getComputedStyle(dock); return style.backgroundColor === 'rgba(0, 0, 0, 0)' && parseFloat(style.borderTopWidth) === 0 && !dock.innerText.includes('Working') && parseFloat(getComputedStyle(dock.querySelector('.rl-capsule')).borderTopLeftRadius) === 12 && dock.querySelector('.rl-send').getAttribute('aria-label') === 'Send prompt'; })()`, decodeBoolean)).toBe(true)
     if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, "composer-ready.png"), Buffer.from(await page.screenshot(), "base64"))
     await page.evaluate(`(() => { const capsule = document.querySelector('.rl-capsule').getBoundingClientRect(); window.__fixedExecutionSlots = ['.rl-send', '.composer-bar button[aria-label="Send mode"]'].map(selector => { const rect = document.querySelector(selector).getBoundingClientRect(); return [rect.left - capsule.left, rect.top - capsule.top, rect.width, rect.height]; }); })()`)
     running = true
     await page.evaluate(`window.__desktopFixture.resync(); window.__desktopFixture.emit({ type: 'session.execution.started', data: { sessionID: 'ses_test' } })`)
     await wait(page, `document.querySelector('.rl-send[data-stopping="true"]') && document.querySelector('[aria-label="Current activity"]')`)
     expect(await page.evaluate(`(() => {
-      const capsule = document.querySelector('.rl-capsule').getBoundingClientRect(), stop = document.querySelector('.rl-send[data-stopping="true"]'), bounds = stop.getBoundingClientRect(), label = document.querySelector('.composer-bar > .composer-chip[aria-haspopup="dialog"] span');
+      const capsule = document.querySelector('.rl-capsule').getBoundingClientRect(), stop = document.querySelector('.rl-send[data-stopping="true"]'), bounds = stop.getBoundingClientRect(), label = document.querySelector('.composer-bar .composer-policy-chip span');
       const selectors = ['.rl-send', '.composer-bar button[aria-label="Send mode"]'], controls = selectors.map(selector => document.querySelector(selector).getBoundingClientRect());
       const stable = JSON.stringify(window.__fixedExecutionSlots) === JSON.stringify(controls.map(rect => [rect.left - capsule.left, rect.top - capsule.top, rect.width, rect.height]));
       const contained = bounds.left >= capsule.left && bounds.right <= capsule.right && bounds.top >= capsule.top && bounds.bottom <= capsule.bottom && bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight;
       const separate = [controls[1], label.getBoundingClientRect()].every(rect => bounds.right <= rect.left || bounds.left >= rect.right || bounds.bottom <= rect.top || bounds.top >= rect.bottom);
       const reachable = bounds.width >= 32 && bounds.height >= 32 && !stop.disabled && document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)?.closest('.rl-send') === stop;
-      const danger = document.createElement('span'); danger.style.color = 'var(--yc-danger)'; stop.parentElement.append(danger); const red = getComputedStyle(stop).color === getComputedStyle(danger).color; danger.remove();
+      const danger = document.createElement('span'); danger.style.color = 'var(--yc-coral-ink)'; stop.parentElement.append(danger); const red = getComputedStyle(stop).color === getComputedStyle(danger).color; danger.remove();
       return stable && contained && separate && reachable && red && !document.querySelector('.composer-live-action--stop') && !document.querySelector('.rl-dock').innerText.includes('Working') && label.textContent.includes('Mixed') && label.scrollWidth <= label.clientWidth && !!document.querySelector('.composer-bar button[aria-label="Send mode"]') && !!document.querySelector('[aria-label="Send and steer now"]');
     })()`, decodeBoolean)).toBe(true)
     if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, "composer-readable-autonomy.png"), Buffer.from(await page.screenshot(), "base64"))
@@ -2668,6 +3482,42 @@ test("Desktop floating composer keeps one Send or Stop slot and preserves steeri
   } finally { await page.close() }
 }, 30_000)
 
+test("Desktop composer toolbar keeps one row and retains draft and focus when controls overflow", async () => {
+  pending = false
+  const page = await open()
+  const field = `document.querySelector('.rl-capsule textarea')`
+  const toggle = `document.querySelector('.composer-bar button[aria-label="More composer controls"]')`
+  const oneRow = `(() => { const bar = document.querySelector('.composer-bar'), send = bar.querySelector('.rl-send'), s = send.getBoundingClientRect(), b = bar.getBoundingClientRect(), buttons = [...bar.querySelectorAll('button')].filter(e => e.checkVisibility() && !e.closest('[inert]')); return buttons.length >= 3 && buttons.every(e => { const r = e.getBoundingClientRect(); return Math.abs(r.top + r.height / 2 - s.top - s.height / 2) < 1 && r.left >= b.left && r.right <= b.right + 1 }) && Math.abs(s.right - b.right) < 1 && document.elementFromPoint(s.x + s.width / 2, s.y + s.height / 2)?.closest('button') === send; })()`
+  try {
+    await page.setViewport(1440, 900)
+    await wait(page, `document.querySelector('.composer-chip--model:not([disabled])') && document.fonts.status === 'loaded'`)
+    await message(page, "Synthetic toolbar draft")
+    await page.evaluate(`${field}.setSelectionRange(2, 7); window.toolbarField = ${field}`)
+    expect(await page.evaluate(oneRow)).toBe(true)
+    await page.setViewport(1000, 600)
+    await page.evaluate(`document.querySelector('#session-rail .list-column__resize').focus()`)
+    await page.pressKey("End", "End", 35)
+    await page.evaluate(`${field}.focus()`)
+    await wait(page, `${toggle}?.checkVisibility()`)
+    expect(await page.evaluate(oneRow)).toBe(true)
+    expect(await page.evaluate(`${field} === window.toolbarField && ${field}.selectionStart === 2 && ${field}.selectionEnd === 7 && document.activeElement === ${field}`)).toBe(true)
+    await page.evaluate(`${toggle}.focus()`)
+    await page.pressKey(" ", "Space", 32, " ")
+    await wait(page, `${toggle}.getAttribute('aria-expanded') === 'true'`)
+    expect(await page.evaluate(`(() => { const t = ${toggle}, p = document.getElementById(t.getAttribute('aria-controls')), r = p.getBoundingClientRect(), b = t.getBoundingClientRect(); return t.getAttribute('aria-haspopup') === 'dialog' && p.contains(document.activeElement) && r.top >= 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= b.top; })()`)).toBe(true)
+    const first = await page.evaluate(`document.activeElement.textContent`)
+    await page.pressKey("ArrowDown", "ArrowDown", 40)
+    expect(await page.evaluate(`document.activeElement.textContent`)).not.toEqual(first)
+    await page.pressKey("Tab", "Tab", 9)
+    await page.pressKey("Escape", "Escape", 27)
+    expect(await page.evaluate(`document.activeElement === ${toggle} && ${toggle}.getAttribute('aria-expanded') === 'false'`)).toBe(true)
+    await page.setViewport(1440, 900)
+    await wait(page, `!${toggle}.checkVisibility()`)
+    expect(await page.evaluate(oneRow)).toBe(true)
+    expect(await page.evaluate(`${field} === window.toolbarField && ${field}.value === 'Synthetic toolbar draft' && ${field}.selectionStart === 2 && ${field}.selectionEnd === 7`)).toBe(true)
+  } finally { await page.close() }
+}, 30_000)
+
 test("Ledger Dark owns its palette and keeps the unified composer usable through resize", async () => {
   pending = false
   const page = await open()
@@ -2677,9 +3527,10 @@ test("Ledger Dark owns its palette and keeps the unified composer usable through
     await message(page, "Retained Ledger draft")
     await wait(page, `document.querySelector('.rl-capsule textarea').getBoundingClientRect().height === 44`)
     if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, "ledger-desktop.png"), Buffer.from(await page.screenshot(), "base64"))
-    const palette = await page.evaluate(`(() => { const style = getComputedStyle(document.documentElement); return Object.fromEntries(['--yc-bg', '--yc-surface', '--yc-surface-raised', '--yc-surface-overlay', '--yc-text', '--yc-primary-bg', '--yc-focus'].map(name => [name, style.getPropertyValue(name).trim().toLowerCase()])); })()`, decodeDictionary(decodeString))
+    const roles = ['plane-chrome', 'plane-canvas', 'plane-raised', 'plane-hover', 'plane-selected', 'ink', 'ink-secondary', 'ink-tertiary', 'line-subtle', 'line-field', 'green-solid', 'on-green', 'focus', 'mint-graphic']
+    const palette = await page.evaluate(`(() => { const style = getComputedStyle(document.documentElement); return Object.fromEntries(${JSON.stringify(roles)}.map(name => [name, style.getPropertyValue('--yc-' + name).trim().toLowerCase()])); })()`, decodeDictionary(decodeString))
     const design = Bun.YAML.parse((await Bun.file(path.join(import.meta.dir, "../DESIGN.md")).text()).split("---")[1]!) as { colors: Record<string, string>; typography: { body: { fontFamily: string }; mono: { fontFamily: string } } }
-    expect(palette).toEqual({ "--yc-bg": design.colors.bg!.toLowerCase(), "--yc-surface": design.colors.surface!.toLowerCase(), "--yc-surface-raised": design.colors["surface-raised"]!.toLowerCase(), "--yc-surface-overlay": design.colors["surface-overlay"]!.toLowerCase(), "--yc-text": design.colors.text!.toLowerCase(), "--yc-primary-bg": design.colors["primary-bg"]!.toLowerCase(), "--yc-focus": design.colors.focus!.toLowerCase() })
+    expect(palette).toEqual(Object.fromEntries(roles.map(name => [name, design.colors[name]!.toLowerCase()])))
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.rl')).fontFamily.includes(${JSON.stringify(design.typography.body.fontFamily)}) && getComputedStyle(document.querySelector('.composer-chip')).fontFamily.includes(${JSON.stringify(design.typography.body.fontFamily)})`, decodeBoolean)).toBe(true)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.rl-capsule')).filter`, decodeString)).toBe("none")
     await page.evaluate(`document.querySelector('.composer-bar button[aria-label="Send mode"]').focus()`)
@@ -2693,14 +3544,87 @@ test("Ledger Dark owns its palette and keeps the unified composer usable through
     await page.pressKey("ArrowDown", "ArrowDown", 40)
     await page.pressKey("Enter", "Enter", 13, "\r")
     expect(await page.evaluate(`document.querySelector('.composer-bar button[aria-label="Send mode"]').textContent.trim()`, decodeString)).toBe("Queue")
-    await page.setViewport(840, 760)
-    await wait(page, `innerWidth === 840`)
+    await page.setViewport(1000, 760)
+    await wait(page, `innerWidth === 1000`)
     const layout = await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => { const capsule = document.querySelector('.rl-capsule').getBoundingClientRect(); const controls = [...document.querySelectorAll('.composer-bar button')].filter(node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible'); resolve({ fits: controls.every(node => { const rect = node.getBoundingClientRect(); return rect.left >= capsule.left && rect.right <= capsule.right && rect.top >= capsule.top && rect.bottom <= capsule.bottom; }), draft: document.querySelector('.rl-capsule textarea').value, send: !document.querySelector('.rl-send').disabled }); })))`, (value: unknown) => { const result = decodeRecord(value); return { fits: (decodeBoolean)(result["fits"]), draft: (decodeString)(result["draft"]), send: (decodeBoolean)(result["send"]) } })
     expect(layout).toEqual({ fits: true, draft: "Retained Ledger draft", send: true })
     if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, "ledger-narrow.png"), Buffer.from(await page.screenshot(), "base64"))
     expect(owned?.calls.filter(call => call.method === "POST" && call.route.endsWith("/prompt"))).toHaveLength(0)
     expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
   } finally { await page.close() }
+}, 30_000)
+
+test("R9-SHELL activity bar, resizable Session list, header toggle and trace follow the reported Session", async () => {
+  pending = false
+  const page = await open()
+  const handle = `document.querySelector('#session-rail .list-column__resize')`
+  const listWidth = `Math.round(document.querySelector('#session-rail').getBoundingClientRect().width)`
+  try {
+    for (const [width, height, list] of [[1440, 900, 280], [1000, 600, 256]] as const) {
+      await page.setViewport(width, height)
+      await wait(page, `${listWidth} === ${list} && document.querySelector('.rl-list-toggle')`)
+      expect(await page.evaluate(`(() => {
+        const bar = document.querySelector('.activity-bar'), items = [...bar.querySelectorAll('.activity-bar__item')], rail = document.querySelector('#session-rail');
+        const labels = items.map(item => item.querySelector('.activity-bar__label').textContent);
+        const usage = items[4].getBoundingClientRect(), settings = items[5].getBoundingClientRect();
+        return JSON.stringify(labels) === JSON.stringify(["Chat", "Team", "Projects", "Workspaces", "Usage", "Settings"])
+          && Math.round(bar.getBoundingClientRect().width) === 80
+          && items.every(item => { const rect = item.getBoundingClientRect(); return Math.round(rect.width) === 72 && Math.round(rect.height) === 56 && item.textContent.trim().length > 0; })
+          && settings.top > usage.bottom + 8 && items[0].getAttribute('aria-current') === 'page' && items.slice(1).every(item => !item.hasAttribute('aria-current'))
+          && items.filter(item => getComputedStyle(item, '::before').content !== 'none').length === 1
+          && getComputedStyle(items[0], '::before').inlineSize === '2px'
+          && getComputedStyle(rail.querySelector('.rl-session-row[aria-current="page"]'), '::before').inlineSize === '2px'
+          && Math.abs(rail.getBoundingClientRect().left - bar.getBoundingClientRect().right) <= 1
+          && !document.querySelector('.status-bar') && Math.round(rail.getBoundingClientRect().bottom) === innerHeight
+          && Math.round(document.querySelector('.rl-main').getBoundingClientRect().width) === innerWidth - 80 - ${list}
+          && document.querySelector('.conversation__head .rl-list-toggle, [data-new-chat] .rl-list-toggle') !== null
+          && document.documentElement.scrollWidth <= innerWidth;
+      })()`, decodeBoolean)).toBe(true)
+    }
+    await page.evaluate(`${handle}.focus()`)
+    expect(await page.evaluate(`(() => { const rail = document.querySelector('#session-rail'); rail.scrollLeft = 8; return rail.scrollLeft; })()`, decodeNumber)).toBe(0)
+    await page.pressKey("ArrowRight", "ArrowRight", 39)
+    await wait(page, `${handle}.getAttribute('aria-valuenow') === '264' && ${listWidth} === 264`)
+    await page.pressKey("End", "End", 35)
+    await wait(page, `${handle}.getAttribute('aria-valuenow') === '360' && ${listWidth} === 360`)
+    await page.pressKey("Home", "Home", 36)
+    await wait(page, `${handle}.getAttribute('aria-valuenow') === '232' && ${listWidth} === 232 && localStorage.getItem('ycoding.desktop.list-width') === '232'`)
+    await page.evaluate(`document.querySelectorAll('.rl-rail-filter')[1].click()`)
+    await wait(page, `document.querySelectorAll('.rl-rail-filter')[1].getAttribute('aria-pressed') === 'true'`)
+    await page.evaluate(`document.querySelector('.rl-list-toggle[aria-label="Hide session list"]').click()`)
+    await wait(page, `!document.querySelector('#session-rail') && document.querySelector('.rl-list-toggle[aria-label="Show session list"]')`)
+    await page.evaluate(`document.querySelector('.rl-list-toggle[aria-label="Show session list"]').click()`)
+    await wait(page, `document.querySelectorAll('.rl-rail-filter')[1]?.getAttribute('aria-pressed') === 'true' && ${listWidth} === 232`)
+    await page.evaluate(`document.querySelectorAll('.rl-rail-filter')[0].click()`)
+    running = true
+    await page.evaluate(`window.__desktopFixture.resync(); window.__desktopFixture.emit({ type: 'session.execution.started', data: { sessionID: 'ses_test' } })`)
+    await wait(page, `document.querySelector('.conversation__head .trace')?.dataset.run === 'true' && document.querySelector('.conversation__head .trace').getAttribute('aria-hidden') === 'true'`)
+    await page.evaluate(`document.documentElement.dataset.animations = 'on'`)
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.conversation__head .trace__run')).animationName`, decodeString)).toBe("trace-run")
+    await page.setReducedMotion(true)
+    await wait(page, `matchMedia('(prefers-reduced-motion: reduce)').matches`)
+    const calm = `document.getAnimations().every(animation => { const timing = animation.effect.getComputedTiming(); return timing.iterations !== Infinity && timing.duration <= 150; })`
+    const still = `[...document.querySelectorAll('.trace__run')].every(run => { const style = getComputedStyle(run); return style.animationName === 'none' && style.opacity === '0.5' && Math.round(run.getBoundingClientRect().width) === Math.round(run.parentElement.getBoundingClientRect().width); })`
+    await wait(page, `${still} && ${calm}`)
+    await page.setReducedMotion(false)
+    await page.evaluate(`document.documentElement.dataset.animations = 'off'`)
+    await wait(page, `!matchMedia('(prefers-reduced-motion: reduce)').matches`)
+    await wait(page, `${still} && ${calm}`)
+    if (process.env.YCODING_DESKTOP_CAPTURE_DIR) await Bun.write(path.join(process.env.YCODING_DESKTOP_CAPTURE_DIR, "shell-1000.png"), Buffer.from(await page.screenshot(), "base64"))
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.execution.interrupted', data: { sessionID: 'ses_test', reason: 'user' } })`)
+    await page.navigate(`${origin}/#/chat`)
+    await wait(page, `document.querySelector('[data-new-chat] .rl-title')`)
+    expect(await page.evaluate(`(() => { const title = document.querySelector('[data-new-chat] .rl-title'), presence = document.querySelector('[data-new-chat] .rl-presence'), ident = presence.parentElement; return { width: innerWidth, title: title.scrollWidth <= title.clientWidth, presence: presence.scrollWidth > presence.clientWidth && presence.getBoundingClientRect().right <= ident.getBoundingClientRect().right + 1 }; })()`, decodeRecord)).toEqual({ width: 1000, title: true, presence: true })
+    for (const destination of ["projects", "workspaces", "usage", "settings"]) {
+      await page.evaluate(`document.querySelector('.activity-bar__item[data-destination="${destination}"]').click()`)
+      await wait(page, `location.hash === '#/${destination}' && document.querySelector('.activity-bar__item[data-destination="${destination}"]')?.getAttribute('aria-current') === 'page'`)
+    }
+    expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
+  } finally {
+    running = false
+    await page.evaluate(`(() => { localStorage.removeItem('ycoding.desktop.list-width'); delete document.documentElement.dataset.animations; })()`)
+    await page.close()
+  }
 }, 30_000)
 
 test("layout stability keeps streaming disclosures mounted and follows only the attached reader", async () => {
@@ -2763,24 +3687,24 @@ test("layout stability bounds live counters and waiting badges without moving ad
   } finally { await page.close() }
 }, 30_000)
 
-test("layout stability coalesces composer growth and preserves bottom anchoring on shrink", async () => {
+test("layout stability keeps the composer one fixed line while typing and pasting", async () => {
   pending = false
   const page = await open()
   try {
+    const bottom = await page.evaluate(`document.querySelector('.rl-capsule').getBoundingClientRect().bottom`)
     const reads = await page.evaluate(`(() => {
       const input = document.querySelector('.rl-capsule textarea');
       const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight');
       let reads = 0;
       Object.defineProperty(input, 'scrollHeight', { configurable: true, get() { reads++; return descriptor.get.call(this); } });
       for (let index = 0; index < 30; index++) { input.value = ('Synthetic line ' + index + '\\n').repeat(index + 1); input.dispatchEvent(new InputEvent('input', { bubbles: true })); }
-      delete input.scrollHeight;
-      return reads;
+      return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => { delete input.scrollHeight; resolve(reads); })));
     })()`)
-    expect(reads).toBeLessThanOrEqual(1)
-    await wait(page, `document.querySelector('.rl-capsule textarea').getBoundingClientRect().height >= 160`)
-    const bottom = await page.evaluate(`document.querySelector('.rl-capsule').getBoundingClientRect().bottom`)
+    expect(reads).toBe(0)
+    expect(await page.evaluate(`(() => { const input = document.querySelector('.rl-capsule textarea'); return [input.getBoundingClientRect().height, input.style.height, input.getAttribute('wrap'), getComputedStyle(input).resize]; })()`)).toEqual([44, "", "off", "none"])
+    expect(await page.evaluate(`document.querySelector('.rl-capsule').getBoundingClientRect().bottom`)).toBe(bottom)
     await message(page, "Short draft")
-    await wait(page, `document.querySelector('.rl-capsule textarea').getBoundingClientRect().height === 44`)
+    expect(await page.evaluate(`document.querySelector('.rl-capsule textarea').getBoundingClientRect().height`)).toBe(44)
     expect(await page.evaluate(`document.querySelector('.rl-capsule').getBoundingClientRect().bottom`)).toBe(bottom)
     expect(await page.evaluate(`(() => { const scroller = document.querySelector('.conversation__scroll'); return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop; })()`)).toBe(0)
   } finally { await page.close() }
@@ -2799,15 +3723,30 @@ test("layout stability reserves composer actions through live metadata and runni
     expect(await page.evaluate(geometry, decodeArray((value: unknown) => value))).toEqual(original)
     running = true
     await page.evaluate(`window.__desktopFixture.emit({ type: 'session.execution.started', data: { sessionID: 'ses_test' } })`)
-    await wait(page, `document.querySelector('[aria-label="Stop"]')`)
+    await wait(page, `document.querySelector('[aria-label="Stop generation"]')`)
     expect(await page.evaluate(geometry, decodeArray((value: unknown) => value))).toEqual(original)
-    expect(await page.evaluate(`(() => { const stop = document.querySelector('[aria-label="Stop"]').getBoundingClientRect(), send = document.querySelector('.rl-send').getBoundingClientRect(), card = document.querySelector('.rl-capsule').getBoundingClientRect(); return stop.width >= send.width && stop.height >= send.height && stop.left >= card.left && stop.right <= card.right && stop.top >= card.top && stop.bottom <= card.bottom && (stop.right <= send.left || stop.left >= send.right || stop.bottom <= send.top || stop.top >= send.bottom); })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => { const action = document.querySelector('.composer-bar .rl-send'), stop = action.getBoundingClientRect(), delivery = document.querySelector('.composer-bar [aria-label="Send mode"]').getBoundingClientRect(), card = document.querySelector('.rl-capsule').getBoundingClientRect(); return action.getAttribute('aria-label') === 'Stop generation' && document.querySelectorAll('[aria-label="Stop generation"]').length === 1 && delivery.right < stop.left && stop.right <= card.right && stop.top >= card.top && stop.bottom <= card.bottom; })()`, decodeBoolean)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.rl-capsule textarea').value`, decodeString)).toBe("Retained synthetic draft")
     running = false
     await page.evaluate(`window.__desktopFixture.emit({ type: 'session.idle', data: { sessionID: 'ses_test' } })`)
-    await wait(page, `!document.querySelector('[aria-label="Stop"]')`)
+    await wait(page, `!document.querySelector('[aria-label="Stop generation"]')`)
     expect(await page.evaluate(geometry)).toEqual(original)
     expect(await page.evaluate(`window.__desktopFixture.errors`)).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
+test("a browser_script permission card shows the run mode, source preview and short digest", async () => {
+  pending = false
+  sceneRead = (call) => call.method === "GET" && call.route === "/api/session/ses_test/permission" ? { data: [{ id: "per_script", sessionID: "ses_test", action: "browser_script", resources: ["https://example.test/cart"], save: ["https://example.test/cart"],
+    metadata: { operation: "run", operationDigest: "private", mode: "script", sourceDigest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", sourcePreview: "return document.title" } }] } : undefined
+  const page = await open()
+  try {
+    await wait(page, `document.querySelector('#permission-per_script')`)
+    const text = await page.evaluate(`document.querySelector('#permission-per_script').closest('article').textContent`, decodeString)
+    expect(text).toContain("Mode: Script")
+    expect(text).toContain("Source: return document.title")
+    expect(text).toContain("Digest: 9f86d081884c")
+    expect(text).not.toContain("operationDigest")
   } finally { await page.close() }
 }, 30_000)
 
@@ -3146,7 +4085,7 @@ test("rendered rail titles keep two visible lines, complete names and keyboard-o
       const rows = [...document.querySelectorAll('.rl-nav .workspace__row')], rail = document.querySelector('.rl-nav-scroll');
       const titles = rows.map(row => row.querySelector('.rl-session-row-title'));
       const rects = rows.map(row => { const title = row.querySelector('.rl-session-row-title'), status = row.querySelector('.rl-rail-status'), pin = row.querySelector('.workspace__pin'); return { row: row.getBoundingClientRect(), title: title.getBoundingClientRect(), status: status.getBoundingClientRect(), pin: pin.getBoundingClientRect(), line: parseFloat(getComputedStyle(title).lineHeight) }; });
-      return { contained: rects.every(r => r.title.left >= r.row.left && r.title.right <= r.row.right && r.title.bottom <= r.row.bottom && r.status.left >= r.row.left && r.status.right <= r.row.right && r.status.bottom <= r.row.bottom && r.pin.right <= r.row.right), separate: rects.every(r => r.status.right <= r.title.left + 1 && r.status.right <= r.pin.left + 1), clamped: rects.every(r => r.title.height > r.line && r.title.height <= r.line * 2 && r.row.height >= r.title.height), overflow: rail.scrollWidth > rail.clientWidth, fullText: ${JSON.stringify([title, unbroken])}.every(expected => titles.some(node => node.textContent === expected && node.closest('a').getAttribute('aria-label') === expected + ', Waiting')) };
+      return { contained: rects.every(r => r.title.left >= r.row.left && r.title.right <= r.row.right && r.title.bottom <= r.row.bottom && r.status.left >= r.row.left && r.status.right <= r.row.right && r.status.bottom <= r.row.bottom && r.pin.right <= r.row.right), separate: rects.every(r => r.status.right <= r.title.left + 1 && r.status.right <= r.pin.left + 1), clamped: rects.every(r => r.title.height > r.line && r.title.height <= r.line * 2 && r.row.height >= r.title.height), overflow: rail.scrollWidth > rail.clientWidth, fullText: ${JSON.stringify([title, unbroken])}.every(expected => titles.some(node => node.textContent === expected && node.closest('a').getAttribute('aria-label').startsWith(expected + ', ') && node.closest('a').getAttribute('aria-label').endsWith(', Waiting'))) };
     })()`, (value: unknown) => { const result = decodeRecord(value); return { contained: (decodeBoolean)(result["contained"]), separate: (decodeBoolean)(result["separate"]), clamped: (decodeBoolean)(result["clamped"]), overflow: (decodeBoolean)(result["overflow"]), fullText: (decodeBoolean)(result["fullText"]) } })
     expect(geometry).toEqual({ contained: true, separate: true, clamped: true, overflow: false, fullText: true })
     await page.evaluate(`document.querySelector('.rl-session-row[aria-current="page"]').focus()`)
@@ -3610,7 +4549,7 @@ test("rendered parity stages reasoning while running and applies it before admit
     await page.pressKey("Escape", "Escape", 27)
     running = false
     await page.evaluate(`window.__desktopFixture.emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_test' } })`)
-    await wait(page, `!document.querySelector('[aria-label="Stop"]')`)
+    await wait(page, `!document.querySelector('[aria-label="Stop generation"]')`)
     await message(page, "Use the staged synthetic effort")
     await page.evaluate(`document.querySelector('.rl-send').click()`)
     await wait(page, `document.querySelector('.rl-capsule textarea').value === ''`)
@@ -3697,3 +4636,122 @@ test("rendered parity discards a file lookup after its mention closes and never 
     expect(await page.evaluate(`document.querySelector('.composer-suggestions').textContent.includes('src/slow.ts')`)).toBe(false)
   } finally { slow.resolve(); fast.resolve(); fileGate = undefined; await page.close() }
 }, 30_000)
+
+const desktopSnapshot = (messages: readonly unknown[]) => ({ sourceEpoch: "synthetic", session: session("ses_test"), watermark: { type: "log.synced", aggregateID: "ses_test", seq: 1000 }, messages })
+const desktopReply = { id: "msg_response", type: "assistant", agent: "god", model: { providerID: "synthetic", id: "echo" }, content: [{ type: "text", text: "Reviewed." }], time: { created: 90, completed: 91 } }
+
+test("Desktop sent image thumbnails open a modal full-size preview that closes by button, backdrop and Escape and returns focus to the thumbnail", async () => {
+  prepareImplementedSurface()
+  const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="#2f7a55"/></svg>`).toString("base64")
+  const bytes = Buffer.from(svg, "base64").length
+  const digest = "c".repeat(64)
+  sceneRead = call => call.route === "/api/session/ses_test/snapshot"
+    ? desktopSnapshot([{ id: "msg_image", type: "user", text: "See the screenshot", files: [{ content: { type: "managed", digest, bytes, path: `attachments/sha256/cc/${digest}` }, mime: "image/svg+xml", name: "screen.svg" }], time: { created: 1 } }, desktopReply])
+    : call.route === `/api/session/ses_test/attachment/${digest}` ? { mime: "image/svg+xml", bytes, data: svg } : undefined
+  const page = await open(`document.querySelector('#turn-msg_image .transcript-message__image-button img')?.complete`)
+  try {
+    await page.setViewport(1440, 900)
+    const opened = `document.querySelector('dialog.desktop-dialog[data-kind="image"][open] .desktop-image-preview')?.complete`
+    const thumbnail = `document.querySelector('#turn-msg_image .transcript-message__image-button')`
+    expect(await page.evaluate(`(() => { const button = ${thumbnail}; return { label: button.getAttribute('aria-label'), popup: button.getAttribute('aria-haspopup'), alt: button.querySelector('img').alt } })()`, decodeRecord)).toEqual({ label: "Open image screen.svg", popup: "dialog", alt: "screen.svg" })
+    for (const dismiss of ["close", "backdrop", "escape"] as const) {
+      await page.evaluate(`${thumbnail}.click()`)
+      await wait(page, opened)
+      expect(await page.evaluate(`(() => { const dialog = document.querySelector('dialog.desktop-dialog[data-kind="image"]'); const image = dialog.querySelector('.desktop-image-preview'); return { name: document.getElementById(dialog.getAttribute('aria-labelledby')).textContent, modal: dialog.matches(':modal'), alt: image.alt, natural: [image.naturalWidth, image.naturalHeight], shown: [image.width, image.height] } })()`, decodeRecord)).toEqual({ name: "Image: screen.svg", modal: true, alt: "screen.svg", natural: [640, 400], shown: [640, 400] })
+      if (dismiss === "close") await page.evaluate(`document.querySelector('dialog.desktop-dialog[data-kind="image"] .desktop-dialog__close').click()`)
+      if (dismiss === "backdrop") { await page.mouse("mousePressed", 6, 6); await page.mouse("mouseReleased", 6, 6) }
+      if (dismiss === "escape") await page.pressKey("Escape", "Escape", 27, "")
+      await wait(page, `!document.querySelector('dialog.desktop-dialog[data-kind="image"]') && document.activeElement === ${thumbnail}`)
+    }
+    expect(await page.evaluate(`window.__desktopFixture.errors`)).toEqual([])
+  } finally { await page.close() }
+})
+
+test("Desktop marks Dot-originated steer prompts with a Steer marker beside the Dot mark while queued Dot input and ordinary prompts stay unmarked", async () => {
+  prepareImplementedSurface()
+  const dots = (delivery: string, origin = "dots-native") => ({ inputOrigin: "direct", dotsInput: { origin, delivery } })
+  sceneRead = call => call.route === "/api/session/ses_test/snapshot" ? desktopSnapshot([
+    { id: "msg_human", type: "user", text: "Ordinary typed prompt", time: { created: 1 } },
+    { id: "msg_dot_steer", type: "user", text: "Steer from the Dot", metadata: dots("steer"), time: { created: 2 } },
+    { id: "msg_dot_queue", type: "user", text: "Queued from the Dot", metadata: dots("queue"), time: { created: 3 } },
+    { id: "msg_forged", type: "user", text: "Caller-supplied origin", metadata: dots("steer", "remote"), time: { created: 4 } },
+    { id: "msg_dot_synthetic", type: "synthetic", description: "Dot steer", text: "Synthetic Dot steer text", time: { created: 5 } },
+    desktopReply,
+  ]) : undefined
+  const page = await open()
+  try {
+    await page.setViewport(1440, 900)
+    await settleR7(page)
+    expect(await page.evaluate(`Object.fromEntries(["msg_human", "msg_dot_steer", "msg_dot_queue", "msg_forged", "msg_dot_synthetic"].map(id => {
+      const row = document.getElementById('turn-' + id)
+      const avatar = row?.querySelector('.transcript-message__origin'), marker = row?.querySelector('.transcript-message__steer')
+      const a = avatar?.getBoundingClientRect(), m = marker?.getBoundingClientRect()
+      return [id, { avatar: avatar?.getAttribute('aria-label') ?? null, marker: marker?.textContent.trim() ?? null, text: row?.querySelector('.transcript-message__bubble-text')?.textContent.trim() ?? null, beside: Boolean(a && m && m.left >= a.right && m.left - a.right <= 8 && Math.abs((m.top + m.bottom) / 2 - (a.top + a.bottom) / 2) <= 1) }]
+    }))`, decodeRecord)).toEqual({
+      msg_human: { avatar: null, marker: null, text: "Ordinary typed prompt", beside: false },
+      msg_dot_steer: { avatar: "ChatGPT", marker: "Steer", text: "Steer from the Dot", beside: true },
+      msg_dot_queue: { avatar: "ChatGPT", marker: null, text: "Queued from the Dot", beside: false },
+      msg_forged: { avatar: null, marker: null, text: "Caller-supplied origin", beside: false },
+      msg_dot_synthetic: { avatar: "ChatGPT", marker: "Steer", text: "Synthetic Dot steer text", beside: true },
+    })
+  } finally { await page.close() }
+})
+
+test("Desktop hard review cards show waiting age, stale state and identities, recover by Retry and Cancel, and drop on not-found and cancellation", async () => {
+  prepareImplementedSurface()
+  const stale = { ...sceneGuardrail, id: "grq_stale", created: Date.now() - 16 * 60_000 }
+  let guardrails: unknown[] = [stale]
+  let decisions: unknown[] = []
+  sceneRead = call => {
+    if (call.method === "GET" && call.route === "/api/session/ses_test/guardrail/request") return { data: guardrails }
+    if (call.method === "GET" && call.route === "/api/session/ses_test/guardrail") return { data: { rootSessionID: "ses_test", profile: "standard", customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [], decisions } }
+    if (call.method === "POST" && call.route === "/api/session/ses_test/guardrail/request/grq_stale/retry") return { data: stale }
+    if (call.method === "POST" && call.route === "/api/session/ses_test/guardrail/request/grq_stale/cancel") { guardrails = []; decisions = [{ sessionID: "ses_test", created: 3, requestID: "grq_stale", reply: "reject", reason: "cancelled", ruleIDs: ["synthetic.review"] }]; return new Response(null, { status: 204 }) }
+    return undefined
+  }
+  const card = `document.querySelector('[data-guardrail-request="grq_stale"]')`
+  const posts = () => owned!.calls.filter(call => call.method === "POST" && call.route.includes("/guardrail/request/")).map(call => call.route)
+  const page = await open(card)
+  try {
+    expect(await page.evaluate(`(() => { const card = ${card}; return { age: card.querySelector('[data-guardrail-age]').textContent.trim(), stale: card.querySelector('[data-guardrail-stale]')?.textContent.trim() ?? '', ids: [...card.querySelectorAll('.request__ids dd')].map(item => item.textContent.trim()), recovery: [...card.querySelectorAll('.request__recovery button')].map(button => button.textContent.trim()), decisions: [...card.querySelectorAll('.desktop__actions button')].map(button => button.textContent.trim()) } })()`, decodeRecord)).toEqual({ age: "Waiting 16 min", stale: "Stale", ids: ["ses_test", "grq_stale"], recovery: ["Cancel", "Retry"], decisions: ["Approve", "Deny"] })
+    const recover = (label: string) => page.evaluate(`[...${card}.querySelectorAll('.request__recovery button')].find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`)
+    await recover("Retry")
+    await wait(page, `${card} && [...${card}.querySelectorAll('.request__recovery button')].every(button => !button.disabled)`)
+    expect(posts()).toEqual(["/api/session/ses_test/guardrail/request/grq_stale/retry"])
+    const reads = await page.evaluate(`window.__desktopFixture.completed.requests`)
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'guardrail.asked', data: ${JSON.stringify(stale)} })`)
+    await wait(page, `window.__desktopFixture.completed.requests > ${JSON.stringify(reads)}`)
+    expect(await page.evaluate(`(() => { const cards = document.querySelectorAll('[data-guardrail-request="grq_stale"]'); return { cards: cards.length, age: cards[0]?.querySelector('[data-guardrail-age]')?.textContent.trim() ?? '', stale: cards[0]?.querySelector('[data-guardrail-stale]')?.textContent.trim() ?? '', notices: [...document.querySelectorAll('.requests [role="status"], .requests [role="alert"]')].map(item => item.textContent) } })()`, decodeRecord)).toEqual({ cards: 1, age: "Waiting 16 min", stale: "Stale", notices: [] })
+    await recover("Cancel")
+    await wait(page, `!${card} && document.querySelector('[data-guardrail-closed]')?.textContent === 'Guardrail review cancelled. The action did not run.'`)
+    expect(posts()).toEqual(["/api/session/ses_test/guardrail/request/grq_stale/retry", "/api/session/ses_test/guardrail/request/grq_stale/cancel"])
+
+    guardrails = [stale]; decisions = []
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'guardrail.asked', data: { ...${JSON.stringify(stale)} } })`)
+    await wait(page, card)
+    guardrails = []
+    await recover("Cancel")
+    await wait(page, `!${card} && [...document.querySelectorAll('.requests [role="status"]')].some(item => item.textContent.includes('no longer pending'))`)
+    expect(posts()).toHaveLength(2)
+
+    guardrails = [stale]
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'guardrail.asked', data: { ...${JSON.stringify(stale)} } })`)
+    await wait(page, card)
+    guardrails = []
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'guardrail.cancelled', data: { rootSessionID: 'ses_test', sessionID: 'ses_test', requestID: 'grq_stale' } })`)
+    await wait(page, `!${card}`)
+    expect(posts()).toHaveLength(2)
+    expect(await page.evaluate(`window.__desktopFixture.errors`)).toEqual([])
+  } finally { await page.close() }
+})
+
+test("Desktop renders a pending hard review without a creation time with its reason, IDs and actions and no waiting age", async () => {
+  prepareImplementedSurface()
+  const { created: _created, ...legacy } = { ...sceneGuardrail, id: "grq_legacy" }
+  sceneRead = call => call.method === "GET" && call.route === "/api/session/ses_test/guardrail/request" ? { data: [legacy] } : undefined
+  const card = `document.querySelector('[data-guardrail-request="grq_legacy"]')`
+  const page = await open(card)
+  try {
+    expect(await page.evaluate(`(() => { const card = ${card}; return { age: card.querySelector('[data-guardrail-age]') !== null, stale: card.querySelector('[data-guardrail-stale]') !== null, reason: card.textContent.includes('Review the synthetic verification command'), ids: [...card.querySelectorAll('.request__ids dd')].map(item => item.textContent.trim()), recovery: [...card.querySelectorAll('.request__recovery button')].map(button => button.textContent.trim()), decisions: [...card.querySelectorAll('.desktop__actions button')].map(button => button.textContent.trim()), errors: window.__desktopFixture.errors } })()`, decodeRecord)).toEqual({ age: false, stale: false, reason: true, ids: ["ses_test", "grq_legacy"], recovery: ["Cancel", "Retry"], decisions: ["Approve", "Deny"], errors: [] })
+  } finally { await page.close() }
+})

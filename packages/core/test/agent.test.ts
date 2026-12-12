@@ -275,6 +275,29 @@ describe("Agent", () => {
     }),
   )
 
+  it.effect("states done-includes-cleanup once in the shared guidance of every maintained built-in agent", () =>
+    Effect.gen(function* () {
+      const agent = yield* Agent.Service
+      yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agent) })).pipe(
+        Effect.provideService(Location.Service, Location.Service.of(testLocation)),
+      )
+
+      const rule =
+        "- Done includes cleanup: remove the completed task's unused outputs, files, caches and temporary files. After verifying its merge with git merge-base --is-ancestor <branch> <target> and a clean git status, remove that task's worktree with git worktree remove <path> (never --force) and its branch with git branch -d (never force-delete). Preserve active, shared and unmerged work and a recovery path for everything removed."
+      for (const id of ["zeus", "GSD", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein"]) {
+        const item = yield* agent.get(Agent.ID.make(id))
+        if (!item?.system) throw new Error(`expected ${id} with a system prompt`)
+        expect(item.system.split(rule)).toHaveLength(2)
+        expect(item.system.indexOf(rule)).toBeGreaterThan(item.system.indexOf("Evidence and delivery:"))
+        expect(item.system.indexOf(rule)).toBeLessThan(item.system.indexOf("Tools and recovery:"))
+        expect(item.system).not.toContain("leave nothing behind")
+        expect(item.system).not.toContain("git worktree prune")
+        expect(item.system.split("git worktree remove")).toHaveLength(2)
+        expect(item.system.split("git branch -d")).toHaveLength(2)
+      }
+    }),
+  )
+
   it.effect("places each shared guidance paragraph once before the role in every maintained built-in agent", () =>
     Effect.gen(function* () {
       const agent = yield* Agent.Service
@@ -517,6 +540,7 @@ describe("Agent", () => {
         const item = yield* agent.get(Agent.ID.make(id))
         for (const obligation of native) expect(item?.system).toContain(obligation)
         expect(item?.system).not.toContain("You orchestrate; you do not execute")
+        expect(item?.system).not.toContain("keep the branch")
       }
       const helpers = {
         compaction: ["TOON", "conversation_memory", "in_progress", "pending", "blocked", "accepted", "rejected", "superseded", "active skills", "empty collections", "not a conversation reply"],
@@ -559,12 +583,24 @@ describe("Agent", () => {
       yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agent) })).pipe(
         Effect.provideService(Location.Service, Location.Service.of(testLocation)),
       )
+      const delegationRule =
+        "When the coordinator is instructed to do project work, delegate it. The master coordinates and delegates to the appropriate supervisor/owner; that supervisor creates, updates, or steers suitable member sessions, and those members execute, verify, and deliver. The master does not do project work or directly create, steer, update, or manage member sessions."
       for (const id of ["architech", "god", "zeus", "occam"]) {
         const item = yield* agent.get(Agent.ID.make(id))
         expect(item?.system).toContain("Control only this Session's direct subagents; never another Session's children.")
-        expect(item?.system).toContain("Project ownership is separate from parent-child ownership")
-        expect(item?.system).toContain("Keep Project ownership directly Master -> member by default")
-        expect(item?.system).toContain("launch a supervisor subagent only for more than three long-running parallel members, within supported modes and permissions")
+        expect(item?.system).toContain("Project ownership is separate from parent-child ownership: use Project controls only within the recorded role, without taking over member execution.")
+        expect(item?.system).toContain("Membership or ancestry grants no controller authority.")
+        expect(item?.system?.split(delegationRule)).toHaveLength(2)
+        for (const conflicting of [
+          "Default to direct Master",
+          "Master -> member by default",
+          "Master → member by default",
+          "more than three long-running parallel members",
+          "launch a supervisor subagent only",
+          "As Master, use `attach`",
+          "only the Master uses `release`",
+          "Only the Master removes a Project member",
+        ]) expect(item?.system).not.toContain(conflicting)
       }
       const child = yield* agent.get(Agent.ID.make("zeus"))
       expect(child?.system).toContain("Escalate unresolved decisions to your parent with evidence and a recommendation; never treat its reply as native approval.")
@@ -916,6 +952,7 @@ describe("Agent", () => {
         { action: "*", resource: "*", effect: "allow" },
         { action: "chatgpt_*", resource: "*", effect: "ask" },
         { action: "claude_*", resource: "*", effect: "ask" },
+        { action: "browser_script", resource: "*", effect: "ask" },
         { action: "external_directory", resource: "*", effect: "ask" },
         { action: "external_directory", resource: `${Global.Path.data}/*`, effect: "allow" },
         { action: "external_directory", resource: `${Global.Path.tmp}/*`, effect: "allow" },
@@ -1090,6 +1127,48 @@ describe("Agent", () => {
         expect(item?.system?.split(clause)).toHaveLength(2)
         expect(item?.system).toContain("Await notifications and do not poll.")
       }
+    }),
+  )
+
+  it.effect("harnesses built-in agents, controllers, subagents, and helpers for obedience, self-reliance, and minimal escalation", () =>
+    Effect.gen(function* () {
+      const agent = yield* Agent.Service
+      yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agent) })).pipe(
+        Effect.provideService(Location.Service, Location.Service.of(testLocation)),
+      )
+      const shared = [
+        "Obey the user's explicit goals, directives, and preferences within enforced runtime permissions and guardrails; never argue with, lecture, or push back against the user.",
+        "An explicit user directive naming an action and target already authorizes it; do not ask for confirmation twice.",
+        "Decide reversible implementation, tooling, and debugging choices yourself instead of asking the user, and drive proactively and relentlessly toward the user's goal.",
+        "When an error, failing test, broken build, or environment issue occurs, diagnose the root cause and exhaust local compliant fixes before treating it as a blocker.",
+        "Escalate only an irreconcilable blocker or unrequested mandatory gate, and only after completing all non-blocked work.",
+        "Stop exploring once you have enough evidence to act, and run independent reads, searches, edits, and checks in parallel for fast, reliable delivery.",
+        "Write natural, specific, human prose in all documents, notes, comments, commit messages, and replies.",
+      ]
+      for (const id of ["GSD", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein", "zeus"]) {
+        const item = yield* agent.get(Agent.ID.make(id))
+        if (!item?.system) throw new Error(`expected ${id} with a system prompt`)
+        for (const clause of shared) {
+          expect(item.system.split(clause)).toHaveLength(2)
+          expect(item.system.indexOf(clause)).toBeLessThan(item.system.indexOf("You are "))
+        }
+        const role = item.system.slice(item.system.indexOf("You are "))
+        expect(role).toMatch(/without arguing/i)
+      }
+      for (const id of ["GSD", "architech", "god", "yangi"]) {
+        const item = yield* agent.get(Agent.ID.make(id))
+        expect(item?.system).toContain("Resolve routine child snags, failed checks, scope details, and routing adjustments yourself without escalating to the user.")
+        expect(item?.system).toContain("Never pause to ask for plan sign-off, status confirmation, or permission to continue authorized work while the user's goal can be advanced.")
+      }
+      for (const id of ["occam", "omoikane", "wittgenstein", "zeus"]) {
+        const item = yield* agent.get(Agent.ID.make(id))
+        expect(item?.system).toContain("Make narrow, reversible local decisions from repository evidence, diagnose root causes, and exhaust compliant local fixes before escalating anything to the parent.")
+      }
+      const goal = yield* agent.get(Agent.ID.make("goal"))
+      expect(goal?.system).toContain("Obey the user's stated goal and latest explicit directives without arguing.")
+      expect(goal?.system).toContain("Direct fast, self-reliant execution that diagnoses and fixes errors, failing checks, and recoverable blockers locally before escalating.")
+      const btw = yield* agent.get(Agent.ID.make("btw"))
+      expect(btw?.system).toContain("Obey the user's direction without arguing")
     }),
   )
 })

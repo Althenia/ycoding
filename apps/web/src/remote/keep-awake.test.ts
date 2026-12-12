@@ -68,8 +68,8 @@ test("machine status sizes to its content and owns error tones", async () => {
   const css = await Bun.file(new URL("../styles/remote.css", import.meta.url)).text()
   expect(css).toMatch(/\.machine-awake__status\s*\{[^}]*line-height:\s*var\(--yc-leading-xs\)/)
   expect(css).not.toMatch(/\.machine-awake__status\s*\{[^}]*min-block-size:/)
-  expect(css).toMatch(/\.machine-awake__status\[data-tone="danger"\]\s*\{[^}]*color:\s*var\(--yc-danger\)/)
-  expect(css).toMatch(/\.machine-awake__status\[data-tone="attention"\]\s*\{[^}]*color:\s*var\(--yc-yellow-strong\)/)
+  expect(css).toMatch(/\.machine-awake__status\[data-tone="danger"\]\s*\{[^}]*color:\s*var\(--yc-coral-ink\)/)
+  expect(css).toMatch(/\.machine-awake__status\[data-tone="attention"\]\s*\{[^}]*color:\s*var\(--yc-amber-ink\)/)
 })
 
 test("a machine that is not reachable or not read yet never shows Off", () => {
@@ -119,7 +119,6 @@ test("every machine state keeps the macOS and lifetime caveats visible", () => {
   for (const keepAwake of [
     { read: "idle" },
     { read: "loading" },
-    { read: "outdated" },
     { read: "unanswered" },
     { read: "error" },
     ready("unsupported"),
@@ -137,10 +136,7 @@ test("every machine state keeps the macOS and lifetime caveats visible", () => {
   }
 })
 
-test("an older or silent machine is asked to update instead of showing Off, and an outright failure offers Retry", () => {
-  const outdated = keepAwakeView({ keepAwake: { read: "outdated" }, reachable: true })
-  expect(outdated).toMatchObject({ checked: false, disabled: true, retry: false })
-  expect(outdated.detail).toMatch(/update YCoding on this machine/i)
+test("a silent machine is asked to update instead of showing Off, and an outright failure offers Retry", () => {
   const silent = keepAwakeView({ keepAwake: { read: "unanswered" }, reachable: true })
   expect(silent).toMatchObject({ disabled: true, retry: true })
   expect(silent.detail).toMatch(/did not answer/i)

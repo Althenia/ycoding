@@ -2,23 +2,32 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { BrowserExtension } from "../packages/core/src/browser/extension"
+import { interactionApplication, interactionExtensionDirectory, interactionExtensionFiles, usesInteractionLayout, usesNativeReleaseLayout } from "../packages/cli/src/update/interaction-layout"
 
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
 type Target = typeof targets[number]
-const application = "YCoding Computer Use.app"
+const computerUseApplication = {
+  name: "YCoding Computer Use.app",
+  executable: "ycoding-computer-use",
+  identifier: "app.ycoding.computer-use",
+  displayName: "YCoding Computer Use",
+}
 const desktopApplication = "YCoding Desktop.app"
 
-function payload(target: Target, withApplication: boolean) {
+function payload(binary: string, withApplication: boolean, version: string) {
+  const interaction = usesInteractionLayout(version)
+  const app = interaction ? interactionApplication : computerUseApplication
+  const extension = interaction ? interactionExtensionFiles : BrowserExtension.files
   return [
-    target === "windows-x64" ? "ycoding.exe" : "ycoding",
-    "ycoding-chrome-extension/",
-    "ycoding-chrome-extension/icons/",
-    ...BrowserExtension.files.map((file) => `ycoding-chrome-extension/${file}`),
+    binary,
+    `${interactionExtensionDirectory}/`,
+    ...extension.map((file) => `${interactionExtensionDirectory}/${file}`),
+    ...new Set(extension.filter((file) => file.includes("/")).map((file) => `${interactionExtensionDirectory}/${file.slice(0, file.lastIndexOf("/"))}/`)),
     ...(withApplication ? [
-      `${application}/`, `${application}/Contents/`, `${application}/Contents/Info.plist`,
-      `${application}/Contents/MacOS/`, `${application}/Contents/MacOS/ycoding-computer-use`,
-      `${application}/Contents/Resources/`, `${application}/Contents/Resources/YCoding.icns`,
-      `${application}/Contents/_CodeSignature/`, `${application}/Contents/_CodeSignature/CodeResources`,
+      `${app.name}/`, `${app.name}/Contents/`, `${app.name}/Contents/Info.plist`,
+      `${app.name}/Contents/MacOS/`, `${app.name}/Contents/MacOS/${app.executable}`,
+      `${app.name}/Contents/Resources/`, `${app.name}/Contents/Resources/YCoding.icns`,
+      `${app.name}/Contents/_CodeSignature/`, `${app.name}/Contents/_CodeSignature/CodeResources`,
     ] : []),
   ].sort()
 }
@@ -34,8 +43,20 @@ function filename(target: Target, version: string) {
   return `ycoding-${version}-${target}.${target === "windows-x64" ? "zip" : "tar.gz"}`
 }
 
+function executable(target: Target) {
+  return target === "windows-x64" ? "ycoding.exe" : "ycoding"
+}
+
+function archiveExecutable(target: Target, version: string) {
+  return target !== "windows-x64" && usesNativeReleaseLayout(version) ? "ycoding-native" : executable(target)
+}
+
 function desktopFilename(version: string) {
   return `YCoding-Desktop-v${version}-darwin-arm64.zip`
+}
+
+export function releaseArchives(version: string) {
+  return [...targets.map((target) => filename(target, version)), desktopFilename(version)]
 }
 
 function desktopPayload(hash: string) {
@@ -50,7 +71,7 @@ function desktopHash(metadata: string, plist: string) {
   const fields = parsed as Record<string, unknown>
   if (fields.identifier !== "app.ycoding.desktop" || fields.name !== "YCoding Desktop" || fields.channel !== "stable" || typeof fields.hash !== "string" || !/^[0-9a-z]+$/.test(fields.hash))
     throw new Error("Invalid desktop release payload: metadata")
-  for (const [key, value] of [["CFBundleIdentifier", "app.ycoding.desktop"], ["CFBundleExecutable", "launcher"], ["CFBundleIconFile", "AppIcon"]])
+  for (const [key, value] of [["CFBundleIdentifier", "app.ycoding.desktop"], ["CFBundleExecutable", "launcher"], ["CFBundleIconFile", "AppIcon"]] as const)
     if (!new RegExp(`<key>${key}</key>\\s*<string>${value.replaceAll(".", "\\.")}</string>`).test(plist)) throw new Error(`Invalid desktop release payload: ${key}`)
   return fields.hash
 }
@@ -71,35 +92,39 @@ async function tree(directory: string, prefix = ""): Promise<string[]> {
   }))).flat().sort()
 }
 
-async function validatePayload(directory: string, target: Target) {
+async function validatePayload(directory: string, target: Target, version: string) {
   const withApplication = target.startsWith("darwin")
-  if (JSON.stringify(await tree(directory)) !== JSON.stringify(payload(target, withApplication)))
+  const app = usesInteractionLayout(version) ? interactionApplication : computerUseApplication
+  if (JSON.stringify(await tree(directory)) !== JSON.stringify(payload(executable(target), withApplication, version)))
     throw new Error("Invalid release payload: unexpected or missing entries")
-  for (const file of [target === "windows-x64" ? undefined : "ycoding", withApplication ? `${application}/Contents/MacOS/ycoding-computer-use` : undefined].filter((file) => file !== undefined))
+  for (const file of [target === "windows-x64" ? undefined : "ycoding", withApplication ? `${app.name}/Contents/MacOS/${app.executable}` : undefined].filter((file) => file !== undefined))
     if (((await fs.stat(path.join(directory, file))).mode & 0o111) === 0) throw new Error(`Invalid release payload: ${file} is not executable`)
   if (!withApplication) return
-  const plist = await Bun.file(path.join(directory, application, "Contents/Info.plist")).text()
-  for (const [key, value] of [["CFBundleIdentifier", "app.ycoding.computer-use"], ["CFBundleDisplayName", "YCoding Computer Use"], ["CFBundleIconFile", "YCoding.icns"]])
+  const plist = await Bun.file(path.join(directory, app.name, "Contents/Info.plist")).text()
+  for (const [key, value] of [["CFBundleIdentifier", app.identifier], ["CFBundleDisplayName", app.displayName], ["CFBundleIconFile", "YCoding.icns"]])
     if (!plist.includes(`<key>${key}</key><string>${value}</string>`)) throw new Error(`Invalid release payload: ${key}`)
 }
 
 async function validateArchive(file: string, target: Target, version: string) {
   const info = await fs.lstat(file)
   if (!info.isFile() || info.isSymbolicLink() || info.size === 0) throw new Error("Invalid release archive file")
-  const expected = payload(target, includesApplication(target, version))
-  if (process.platform === "win32") {
-    const listing = run(["7z", "l", "-slt", file]).split(/\n-{10,}\n/)[1]
-    if (!listing) throw new Error("Invalid release archive listing")
+  const binary = archiveExecutable(target, version)
+  const expected = payload(binary, includesApplication(target, version), version)
+  const zip = target === "windows-x64"
+  if (zip && process.platform === "win32") {
+    const [header, listing] = run(["7z", "l", "-slt", file]).split(/\n-{10,}\n/)
+    if (!listing || !/^Type = zip$/m.test(header!)) throw new Error("Invalid release archive listing")
     const entries = listing.trim().split(/\n\n+/).map((entry) => {
-      const name = /^Path = (.+)$/m.exec(entry)?.[1]?.replaceAll("\\", "/")
-      if (!name || /^Symbolic Link =|^Hard Link =/m.test(entry)) throw new Error("Invalid release archive entry")
-      return `${name}${/^Folder = \+$/m.test(entry) || /^Attributes = D/m.test(entry) ? "/" : ""}`
+      const name = /^Path = (.+)$/m.exec(entry)?.[1]
+      const folder = /^Folder = \+$/m.test(entry) || /^Attributes = D/m.test(entry)
+      if (!name || /^Symbolic Link =|^Hard Link =|^Attributes = .*\blrwx/m.test(entry) ||
+        !folder && !/^Size = [1-9]\d*$/m.test(entry)) throw new Error("Invalid release archive entry")
+      return `${name.replaceAll("\\", "/").replace(/\/$/, "")}${folder ? "/" : ""}`
     })
     if (JSON.stringify(entries.sort()) !== JSON.stringify(expected)) throw new Error("Invalid release archive entries")
     run(["7z", "t", file])
     return
   }
-  const zip = target === "windows-x64"
   const names = run(zip ? ["unzip", "-Z1", file] : ["tar", "-tzf", file]).trimEnd().split("\n")
   if (JSON.stringify([...names].sort()) !== JSON.stringify(expected)) throw new Error("Invalid release archive entries")
   const modes = run(zip ? ["unzip", "-Z", "-l", file] : ["tar", "-tzvf", file]).split("\n").filter((line) => /^[bcdhlps-][rwx-]/.test(line))
@@ -107,7 +132,8 @@ async function validateArchive(file: string, target: Target, version: string) {
   for (const [index, name] of names.entries()) {
     const mode = modes[index]!.split(/\s/)[0]!
     if (mode[0] !== (name.endsWith("/") ? "d" : "-")) throw new Error("Invalid release archive entry type")
-    if (!zip && (name === "ycoding" || name.endsWith("/ycoding-computer-use")) && !mode.includes("x")) throw new Error("Invalid release archive executable mode")
+    if (!zip && (name === binary || name.includes("/Contents/MacOS/") && !name.endsWith("/")) && !mode.includes("x")) throw new Error("Invalid release archive executable mode")
+    if (zip && !name.endsWith("/") && !(Number(modes[index]!.trim().split(/\s+/)[3]) > 0)) throw new Error("Invalid release archive empty entry")
   }
   if (zip) run(["unzip", "-t", file])
 }
@@ -148,18 +174,32 @@ async function createDesktop(version: string, app: string, output: string) {
 }
 
 async function create(target: Target, version: string, directory: string, output: string) {
-  await validatePayload(directory, target)
+  await validatePayload(directory, target, version)
   await fs.mkdir(output, { recursive: true })
   const file = path.join(output, filename(target, version))
   if (await Bun.file(file).exists()) throw new Error("Release archive already exists")
-  const entries = [target === "windows-x64" ? "ycoding.exe" : "ycoding", "ycoding-chrome-extension", ...(includesApplication(target, version) ? [application] : [])]
-  run(target === "windows-x64" ? ["7z", "a", "-tzip", "-mm=Deflate", file, ...entries] : ["tar", "-czf", file, ...entries], directory)
+  const app = usesInteractionLayout(version) ? interactionApplication : computerUseApplication
+  const binary = archiveExecutable(target, version)
+  const entries = [interactionExtensionDirectory, ...(includesApplication(target, version) ? [app.name] : [])]
+  if (binary !== executable(target)) {
+    const staging = await fs.mkdtemp(path.join(output, ".native-release-"))
+    try {
+      await fs.copyFile(path.join(directory, executable(target)), path.join(staging, binary))
+      run(["tar", "-czf", file, "-C", staging, binary, "-C", directory, ...entries])
+    } finally {
+      await fs.rm(staging, { recursive: true, force: true })
+    }
+  } else {
+    run(target !== "windows-x64" ? ["tar", "-czf", file, binary, ...entries]
+      : process.platform === "win32" ? ["7z", "a", "-tzip", "-mm=Deflate", file, binary, ...entries]
+      : ["zip", "-qr", file, binary, ...entries], directory)
+  }
   await validateArchive(file, target, version)
   console.log(`Prepared ${filename(target, version)}`)
 }
 
 async function finalize(version: string, directory: string, output: string) {
-  const expected = [...targets.map((target) => filename(target, version)), desktopFilename(version)]
+  const expected = releaseArchives(version)
   if (JSON.stringify((await fs.readdir(directory)).sort()) !== JSON.stringify([...expected].sort())) throw new Error("Expected exactly five release archives")
   await fs.mkdir(output, { recursive: true })
   if ((await fs.readdir(output)).length !== 0) throw new Error("Release output must be empty")
@@ -172,16 +212,17 @@ async function finalize(version: string, directory: string, output: string) {
   console.log("Validated five release archives and all seven asset checksums")
 }
 
-await main()
+if (import.meta.main) await main()
 
 async function main() {
   const args = process.argv.slice(2)
-  const version = args[args[0] === "create" ? 2 : 1]
+  const version = args[args[0] === "create" || args[0] === "executable" ? 2 : 1]
   if (!version || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/.test(version)) throw new Error("Invalid release version")
-  if (args[0] === "create" && args.length === 5) {
+  if ((args[0] === "create" && args.length === 5) || (args[0] === "executable" && args.length === 3)) {
     const target = targets.find((target) => target === args[1])
     if (!target) throw new Error("Invalid release target")
-    await create(target, version, path.resolve(args[3]!), path.resolve(args[4]!))
+    if (args[0] === "executable") console.log(archiveExecutable(target, version))
+    else await create(target, version, path.resolve(args[3]!), path.resolve(args[4]!))
     return
   }
   if (args[0] === "create-desktop" && args.length === 4) {
@@ -192,5 +233,5 @@ async function main() {
     await finalize(version, path.resolve(args[2]!), path.resolve(args[3]!))
     return
   }
-  throw new Error("Use create <target> <version> <source> <output>, create-desktop <version> <application> <output> or finalize <version> <source> <output>")
+  throw new Error("Use executable <target> <version>, create <target> <version> <source> <output>, create-desktop <version> <application> <output> or finalize <version> <source> <output>")
 }

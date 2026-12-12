@@ -10,7 +10,7 @@ type KeepAwakeChange = {
 }
 
 export type KeepAwakeState = {
-  readonly read: "idle" | "loading" | "ready" | "outdated" | "unanswered" | "error"
+  readonly read: "idle" | "loading" | "ready" | "unanswered" | "error"
   readonly status?: KeepAwakeStatus
   readonly message?: string
   readonly change?: KeepAwakeChange
@@ -51,7 +51,6 @@ export function keepAwakeAnswer(outcome: RemoteRequestOutcome, kept: Pick<KeepAw
       ? { read: "error", message: "Keep machine awake: the machine returned an unreadable answer.", ...kept }
       : { read: "ready", status, ...kept }
   }
-  if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return { read: "outdated", ...kept }
   if (outcome.status === "unknown") return { read: "unanswered", ...kept }
   return { read: "error", message: describeOutcome(outcome, "Keep machine awake"), ...kept }
 }
@@ -68,8 +67,9 @@ export type KeepAwakeView = {
   readonly retry: boolean
 }
 
+export const keepAwakeBatteryCaution = "On battery this drains the battery and a closed lid traps heat."
 const caveat =
-  "Available on macOS. Controls idle sleep and lid-closed sleep when each part reports On; an unreported part is unconfirmed. Display holds idle display sleep; activity reports renewed user-activity assertions, not an unlocked screen. Verify automatic-lock prevention and lid behavior on this Mac; deliberate locks and managed policy apply. Choosing Sleep still sleeps unless system sleep is On; with system sleep On, a closed lid on battery stays awake until the battery dies and Sleep does not sleep. On battery this drains the battery and a closed lid traps heat. The manual preference resets when YCoding stops or restarts; sleeping families rehydrate their holds."
+  `Available on macOS. Controls idle sleep and lid-closed sleep when each part reports On; an unreported part is unconfirmed. Display holds idle display sleep; activity reports renewed user-activity assertions, not an unlocked screen. Verify automatic-lock prevention and lid behavior on this Mac; deliberate locks and managed policy apply. Choosing Sleep still sleeps unless system sleep is On; with system sleep On, a closed lid on battery stays awake until the battery dies and Sleep does not sleep. ${keepAwakeBatteryCaution} The manual preference resets when YCoding stops or restarts; sleeping families rehydrate their holds.`
 const systemText = {
   off: "System sleep control off.",
   on: "System sleep disabled: a closed lid on battery stays awake until the battery dies, and Sleep does not sleep.",
@@ -116,8 +116,6 @@ function baseView(input: {
     case "idle":
     case "loading":
       return view({ label: "Checking", busy: true, detail: "Checking this machine…" })
-    case "outdated":
-      return view({ label: "Unavailable", detail: updateAdvice })
     case "unanswered":
       return view({ label: "Unavailable", retry: true, detail: `This machine did not answer. ${updateAdvice}` })
     case "error":

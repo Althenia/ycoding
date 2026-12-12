@@ -1,9 +1,9 @@
-.overlay--provider-connect .overlay__body {
-  padding: var(--yc-space-5);
+.overlay--provider-connect .overlay__head {
+  padding-inline: var(--yc-space-5);
 }
 
-.overlay--provider-connect .overlay__body > .stack {
-  gap: var(--yc-space-4);
+.overlay--provider-connect .overlay__body {
+  padding: var(--yc-space-5);
 }
 
 .overlay--provider-connect .field {
@@ -33,47 +33,80 @@
 }
 
 .provider-profile {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--yc-space-1) var(--yc-space-3);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  padding: var(--yc-space-4);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-raised);
+}
+
+.provider-profile__identity,
+.provider-profile__metadata {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: var(--yc-space-2) var(--yc-space-3);
-  overflow-wrap: anywhere;
-  padding-block: var(--yc-space-3);
+  align-items: baseline;
+  gap: var(--yc-space-1) var(--yc-space-2);
+  min-inline-size: 0;
+}
+
+.provider-profile__metadata {
+  column-gap: var(--yc-space-1);
 }
 
 .provider-profile__name {
-  font-weight: 600;
+  font-weight: var(--yc-weight-semibold);
 }
 
 .provider-profile__kind {
-  color: var(--yc-text-muted);
+  color: var(--yc-ink-secondary);
   font-size: var(--yc-size-2xs);
   letter-spacing: var(--yc-tracking-wide);
   text-transform: uppercase;
 }
 
+.provider-profile__state {
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+}
+
 .provider-profile__state--warning {
-  color: var(--yc-yellow-strong);
+  color: var(--yc-amber-ink);
 }
 
 .provider-profile__state--danger {
-  color: var(--yc-danger);
+  color: var(--yc-coral-ink);
 }
 
 .provider-profile__actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--yc-space-2);
-  margin-inline-start: auto;
 }
 
 @media (max-width: 767px) {
+  .overlay--provider-connect .overlay__head {
+    padding-inline: var(--yc-space-4);
+  }
+
   .overlay--provider-connect .overlay__body {
     padding: var(--yc-space-4);
   }
 
+  .provider-profile {
+    grid-template-columns: minmax(0, 1fr);
+    padding: var(--yc-space-3);
+  }
+
+  .provider-profile__identity {
+    flex-direction: column;
+    align-items: start;
+  }
+
   .provider-profile__actions {
-    inline-size: 100%;
-    margin-inline-start: 0;
+    margin-block-start: var(--yc-space-2);
   }
 }

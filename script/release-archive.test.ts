@@ -4,30 +4,138 @@ import os from "node:os"
 import path from "node:path"
 
 const script = path.join(import.meta.dir, "release-archive.ts")
-const version = "9.9.9"
-const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
+const version = "0.12.0"
+const targets = ["darwin-arm64", "darwin-x64", "linux-x64"] as const
 const extension = ["icons/ycoding-128.png", "icons/ycoding-16.png", "icons/ycoding-32.png", "icons/ycoding-48.png", "manifest.json", "popup.css", "popup.html", "popup.js", "protocol.js", "service-worker.js"]
 const app = "YCoding Computer Use.app"
+const interactionFiles = ["icons/active-16.png", "icons/active-32.png", "icons/idle-128.png", "icons/idle-16.png", "icons/idle-32.png", "icons/idle-48.png",
+  "manifest.json", "panel.css", "panel.html", "panel.js", "popup.css", "popup.html", "popup.js", "service-worker.js"]
 const desktop = "YCoding Desktop.app"
 const desktopArchive = `YCoding-Desktop-v${version}-darwin-arm64.zip`
+const windowsArchive = `ycoding-${version}-windows-x64.zip`
+
+async function windowsFixture(root: string) {
+  const source = path.join(root, "windows-x64")
+  await Bun.write(path.join(source, "ycoding.exe"), "synthetic Windows executable\n")
+  for (const file of interactionFiles) await Bun.write(path.join(source, "ycoding-chrome-extension", file), "synthetic extension\n")
+  return source
+}
+
+test("Windows archive create yields a ZIP with ycoding.exe and exactly the fourteen compatible extension files", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-windows-release-"))
+  try {
+    const source = await windowsFixture(root)
+    const result = execute(root, ["create", "windows-x64", version, source, "prepared"])
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    expect(await fs.readdir(path.join(root, "prepared"))).toEqual([windowsArchive])
+    const archive = path.join(root, "prepared", windowsArchive)
+    const listing = Bun.spawnSync(["unzip", "-Z1", archive], { stdout: "pipe" })
+    expect(listing.exitCode).toBe(0)
+    expect(listing.stdout.toString().trim().split("\n").sort()).toEqual([
+      "ycoding.exe", "ycoding-chrome-extension/", "ycoding-chrome-extension/icons/",
+      ...interactionFiles.map((name) => `ycoding-chrome-extension/${name}`),
+    ].sort())
+    const extract = path.join(root, "extracted")
+    expect(Bun.spawnSync(["unzip", "-q", archive, "-d", extract]).exitCode).toBe(0)
+    expect(await Bun.file(path.join(extract, "ycoding.exe")).text()).toBe("synthetic Windows executable\n")
+    for (const file of interactionFiles) expect(await Bun.file(path.join(extract, "ycoding-chrome-extension", file)).text()).toBe("synthetic extension\n")
+    await fs.rename(path.join(source, "ycoding.exe"), path.join(source, "ycoding"))
+    const missing = execute(root, ["create", "windows-x64", version, source, "missing"])
+    expect(missing.exitCode).not.toBe(0)
+    expect(missing.stderr.toString()).toContain("unexpected or missing entries")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("Interaction archives use the replacement extension and reject a coexistence payload", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-interaction-archive-"))
+  try {
+    const source = path.join(root, "payload")
+    const directory = path.join(source, "ycoding-chrome-extension")
+    await Bun.write(path.join(source, "ycoding"), "synthetic executable\n")
+    await fs.chmod(path.join(source, "ycoding"), 0o755)
+    for (const file of interactionFiles) await Bun.write(path.join(directory, file), "synthetic extension\n")
+    const application = path.join(source, "YCoding Interaction.app", "Contents")
+    await Bun.write(path.join(application, "MacOS/ycoding-interaction"), "synthetic helper\n")
+    await fs.chmod(path.join(application, "MacOS/ycoding-interaction"), 0o755)
+    await Bun.write(path.join(application, "Resources/YCoding.icns"), "synthetic icon\n")
+    await Bun.write(path.join(application, "_CodeSignature/CodeResources"), "synthetic signature\n")
+    await Bun.write(path.join(application, "Info.plist"), "<key>CFBundleIdentifier</key><string>app.ycoding.interaction</string><key>CFBundleDisplayName</key><string>YCoding Interaction</string><key>CFBundleIconFile</key><string>YCoding.icns</string>")
+    const args = ["create", "darwin-arm64", "0.12.0-rc.1", source, "prepared"]
+    const created = execute(root, args)
+    expect(created.exitCode, created.stderr.toString()).toBe(0)
+    await Bun.write(path.join(directory, "protocol.js"), "legacy artifact\n")
+    const coexistence = execute(root, [...args.slice(0, -1), "coexistence"])
+    expect(coexistence.exitCode).not.toBe(0)
+    expect(coexistence.stderr.toString()).toContain("unexpected or missing entries")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+test("Interaction archives require the panel and icons", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-interaction-panel-archive-"))
+  try {
+    const source = path.join(root, "payload")
+    const directory = path.join(source, "ycoding-chrome-extension")
+    await Bun.write(path.join(source, "ycoding"), "synthetic executable\n")
+    await fs.chmod(path.join(source, "ycoding"), 0o755)
+    for (const file of ["manifest.json", "popup.html", "popup.css", "popup.js", "service-worker.js"])
+      await Bun.write(path.join(directory, file), "synthetic extension\n")
+    const compact = execute(root, ["create", "linux-x64", "0.12.0", source, "compact"])
+    expect(compact.exitCode).not.toBe(0)
+    expect(compact.stderr.toString()).toContain("unexpected or missing entries")
+    for (const file of ["panel.html", "panel.css", "panel.js", "icons/active-16.png", "icons/active-32.png", "icons/idle-16.png",
+      "icons/idle-32.png", "icons/idle-48.png", "icons/idle-128.png"]) await Bun.write(path.join(directory, file), "synthetic extension\n")
+    const panel = execute(root, ["create", "linux-x64", "0.12.0", source, "panel"])
+    expect(panel.exitCode, panel.stderr.toString()).toBe(0)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
 const desktopEntries = ["", "Contents/", "Contents/Frameworks/", "Contents/Info.plist", "Contents/MacOS/", "Contents/MacOS/launcher", "Contents/Resources/", "Contents/Resources/AppIcon.icns", "Contents/Resources/metadata.json", "Contents/Resources/1z1pg577pmla1.tar.zst", "Contents/_CodeSignature/", "Contents/_CodeSignature/CodeResources"].map((entry) => `${desktop}/${entry}`).sort()
 
 function execute(root: string, args: string[]) {
   return Bun.spawnSync([process.execPath, script, ...args], { cwd: root, stdout: "pipe", stderr: "pipe" })
 }
 
-async function fixture(root: string, target: string) {
+test("archive executable command prints the canonical member for its target and version", () => {
+  for (const [target, release, expected] of [
+    ["darwin-arm64", "0.12.1", "ycoding"],
+    ["darwin-x64", "0.13.0", "ycoding-native"],
+    ["linux-x64", "0.13.0-rc.1", "ycoding-native"],
+    ["windows-x64", "0.13.0", "ycoding.exe"],
+  ] as const) {
+    const result = execute(import.meta.dir, ["executable", target, release])
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    expect(result.stdout.toString()).toBe(`${expected}\n`)
+  }
+  for (const [target, release, error] of [["darwin", "0.13.0", "target"], ["darwin-arm64", "v0.13.0", "version"]] as const) {
+    const result = execute(import.meta.dir, ["executable", target, release])
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr.toString()).toContain(`Invalid release ${error}`)
+    expect(result.stdout.toString()).toBe("")
+  }
+})
+
+async function fixture(root: string, target: string, release = "0.11.12") {
+  const current = release === version
+  const application = current ? "YCoding Interaction.app" : app
+  const helper = current ? "ycoding-interaction" : "ycoding-computer-use"
+  const display = current ? "YCoding Interaction" : "YCoding Computer Use"
+  const identifier = current ? "app.ycoding.interaction" : "app.ycoding.computer-use"
   const source = path.join(root, target)
   await fs.mkdir(source)
-  await Bun.write(path.join(source, target === "windows-x64" ? "ycoding.exe" : "ycoding"), "synthetic executable\n")
-  await fs.chmod(path.join(source, target === "windows-x64" ? "ycoding.exe" : "ycoding"), 0o755)
-  for (const file of extension) await Bun.write(path.join(source, "ycoding-chrome-extension", file), "synthetic extension\n")
+  await Bun.write(path.join(source, "ycoding"), "synthetic executable\n")
+  await fs.chmod(path.join(source, "ycoding"), 0o755)
+  for (const file of current ? interactionFiles : extension) await Bun.write(path.join(source, "ycoding-chrome-extension", file), "synthetic extension\n")
   if (target.startsWith("darwin")) {
-    await Bun.write(path.join(source, app, "Contents/MacOS/ycoding-computer-use"), "synthetic helper\n")
-    await fs.chmod(path.join(source, app, "Contents/MacOS/ycoding-computer-use"), 0o755)
-    await Bun.write(path.join(source, app, "Contents/Resources/YCoding.icns"), "synthetic icon\n")
-    await Bun.write(path.join(source, app, "Contents/_CodeSignature/CodeResources"), "synthetic signature\n")
-    await Bun.write(path.join(source, app, "Contents/Info.plist"), "<key>CFBundleIdentifier</key><string>app.ycoding.computer-use</string><key>CFBundleDisplayName</key><string>YCoding Computer Use</string><key>CFBundleIconFile</key><string>YCoding.icns</string>")
+    await Bun.write(path.join(source, application, `Contents/MacOS/${helper}`), "synthetic helper\n")
+    await fs.chmod(path.join(source, application, `Contents/MacOS/${helper}`), 0o755)
+    await Bun.write(path.join(source, application, "Contents/Resources/YCoding.icns"), "synthetic icon\n")
+    await Bun.write(path.join(source, application, "Contents/_CodeSignature/CodeResources"), "synthetic signature\n")
+    await Bun.write(path.join(source, application, "Contents/Info.plist"), `<key>CFBundleIdentifier</key><string>${identifier}</string><key>CFBundleDisplayName</key><string>${display}</string><key>CFBundleIconFile</key><string>YCoding.icns</string>`)
   }
   return source
 }
@@ -45,24 +153,79 @@ async function desktopFixture(root: string) {
   return source
 }
 
-async function archives(root: string) {
+async function archives(root: string, release = version) {
   const input = path.join(root, "downloaded")
   await fs.mkdir(input)
   for (const target of targets) {
-    const source = await fixture(root, target)
-    const filename = path.join(input, `ycoding-${version}-${target}.${target === "windows-x64" ? "zip" : "tar.gz"}`)
-    const result = target === "windows-x64"
-      ? Bun.spawnSync(["zip", "-qr", filename, "ycoding.exe", "ycoding-chrome-extension"], { cwd: source })
-      : Bun.spawnSync(["tar", "-czf", filename, "ycoding", "ycoding-chrome-extension", ...(target.startsWith("darwin") ? [app] : [])], { cwd: source, env: { ...process.env, COPYFILE_DISABLE: "1" } })
+    const source = await fixture(root, target, version)
+    const filename = path.join(input, `ycoding-${release}-${target}.tar.gz`)
+    const result = Bun.spawnSync(["tar", "-czf", filename, "ycoding", "ycoding-chrome-extension", ...(target.startsWith("darwin") ? ["YCoding Interaction.app"] : [])], { cwd: source, env: { ...process.env, COPYFILE_DISABLE: "1" } })
     expect(result.exitCode).toBe(0)
   }
+  const windows = await windowsFixture(root)
+  expect(Bun.spawnSync(["zip", "-qr", path.join(input, `ycoding-${release}-windows-x64.zip`), "ycoding.exe", "ycoding-chrome-extension"], { cwd: windows }).exitCode).toBe(0)
   await desktopFixture(root)
-  expect(Bun.spawnSync(["zip", "-qr", path.join(input, desktopArchive), desktop], { cwd: path.join(root, "desktop") }).exitCode).toBe(0)
+  expect(Bun.spawnSync(["zip", "-qr", path.join(input, `YCoding-Desktop-v${release}-darwin-arm64.zip`), desktop], { cwd: path.join(root, "desktop") }).exitCode).toBe(0)
   return input
 }
 
-for (const target of targets.filter((target) => target !== "windows-x64"))
+test("0.13 Unix archive create renames only the archived executable, preserving Windows layout and public filenames", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-release-layout-"))
+  try {
+    const release = "0.13.0-rc.1"
+    for (const target of targets) {
+      const source = await fixture(root, target, version)
+      const result = execute(root, ["create", target, release, source, "prepared"])
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      const archive = path.join(root, "prepared", `ycoding-${release}-${target}.tar.gz`)
+      const listing = Bun.spawnSync(["tar", "-tzf", archive])
+      expect(listing.exitCode).toBe(0)
+      const entries = listing.stdout.toString().trim().split("\n")
+      expect(entries).toContain("ycoding-native")
+      expect(entries).not.toContain("ycoding")
+      expect(await Bun.file(path.join(source, "ycoding")).text()).toBe("synthetic executable\n")
+      expect(await Bun.file(path.join(source, "ycoding-native")).exists()).toBe(false)
+      const extract = path.join(root, `${target}-extract`)
+      await fs.mkdir(extract)
+      expect(Bun.spawnSync(["tar", "-xzf", archive, "-C", extract]).exitCode).toBe(0)
+      expect(await Bun.file(path.join(extract, "ycoding-native")).text()).toBe("synthetic executable\n")
+      expect((await fs.stat(path.join(extract, "ycoding-native"))).mode & 0o111).not.toBe(0)
+    }
+    const windows = await windowsFixture(root)
+    const result = execute(root, ["create", "windows-x64", release, windows, "prepared"])
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    const listing = Bun.spawnSync(["unzip", "-Z1", path.join(root, "prepared", `ycoding-${release}-windows-x64.zip`)])
+    expect(listing.exitCode).toBe(0)
+    expect(listing.stdout.toString().trim().split("\n")).toContain("ycoding.exe")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("0.13 Unix archive finalize rejects the legacy executable but finalizes native archives", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-finalize-layout-"))
+  try {
+    const release = "0.13.0"
+    const input = await archives(root, release)
+    const wrong = execute(root, ["finalize", release, input, "rejected"])
+    expect(wrong.exitCode).not.toBe(0)
+    expect(wrong.stderr.toString()).toContain("Invalid release archive entries")
+    for (const target of targets) {
+      await fs.rm(path.join(input, `ycoding-${release}-${target}.tar.gz`))
+      const result = execute(root, ["create", target, release, path.join(root, target), input])
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+    }
+    const result = execute(root, ["finalize", release, input, "release"])
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    expect(await Bun.file(path.join(root, "release", `ycoding-${release}-checksums.txt`)).text()).toContain(`  ycoding-${release}-linux-x64.tar.gz\n`)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+for (const target of targets)
   test(`native archive create preserves the complete ${target} payload and executable modes`, async () => {
+    const version = "0.11.12"
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-archive-"))
     try {
       const source = await fixture(root, target)
@@ -95,6 +258,7 @@ for (const [release, included] of [["0.7.0", false], ["0.7.1-rc.1", false], ["0.
   })
 
 if (process.platform === "darwin") test("native archive create excludes macOS extended-attribute metadata", async () => {
+  const version = "0.11.12"
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-xattr-"))
   try {
     const source = await fixture(root, "darwin-arm64")
@@ -153,6 +317,7 @@ for (const invalid of ["nonexecutable launcher", "extra file", "missing icon", "
 
 for (const invalid of ["missing executable", "nonexecutable", "extra LICENSE", "extra NOTICE", "extra unknown", "extra nested extension", "extra app file", "missing icon", "empty signature", "invalid plist", "symlink"])
   test(`native archive create rejects ${invalid} before writing an archive`, async () => {
+    const version = "0.11.12"
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-invalid-"))
     try {
       const source = await fixture(root, "darwin-arm64")
@@ -180,12 +345,12 @@ test("native archive finalize needs no installed dependencies and publishes only
   try {
     const input = await archives(root)
     const checkout = path.join(root, "checkout")
-    for (const file of ["script/release-archive.ts", "packages/core/src/browser/extension.ts", "LICENSE", "NOTICE"])
+    for (const file of ["script/release-archive.ts", "packages/core/src/browser/extension.ts", "packages/cli/src/update/interaction-layout.ts", "LICENSE", "NOTICE"])
       await Bun.write(path.join(checkout, file), Bun.file(path.join(import.meta.dir, "..", file)))
     const result = Bun.spawnSync([process.execPath, path.join(checkout, "script/release-archive.ts"), "finalize", version, input, "release"], { cwd: root, stdout: "pipe", stderr: "pipe" })
     expect(result.exitCode, result.stderr.toString()).toBe(0)
     const files = await fs.readdir(path.join(root, "release"))
-    expect(files.sort()).toEqual(["LICENSE", "NOTICE", `ycoding-${version}-checksums.txt`, desktopArchive, ...targets.map((target) => `ycoding-${version}-${target}.${target === "windows-x64" ? "zip" : "tar.gz"}`)].sort())
+    expect(files.sort()).toEqual(["LICENSE", "NOTICE", `ycoding-${version}-checksums.txt`, desktopArchive, windowsArchive, ...targets.map((target) => `ycoding-${version}-${target}.tar.gz`)].sort())
     const lines = (await Bun.file(path.join(root, "release", `ycoding-${version}-checksums.txt`)).text()).trim().split("\n")
     expect(lines).toHaveLength(7)
     for (const line of lines) {
@@ -198,12 +363,12 @@ test("native archive finalize needs no installed dependencies and publishes only
   }
 })
 
-for (const target of [...targets, "desktop"])
+for (const target of [...targets, "windows-x64", "desktop"])
   test(`native archive finalize rejects the missing ${target} target`, async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-missing-"))
     try {
       const input = await archives(root)
-      await fs.unlink(path.join(input, target === "desktop" ? desktopArchive : `ycoding-${version}-${target}.${target === "windows-x64" ? "zip" : "tar.gz"}`))
+      await fs.unlink(path.join(input, target === "desktop" ? desktopArchive : target === "windows-x64" ? windowsArchive : `ycoding-${version}-${target}.tar.gz`))
       const result = execute(root, ["finalize", version, input, "release"])
       expect(result.exitCode).not.toBe(0)
       expect(result.stderr.toString()).toContain("Expected exactly five release archives")
@@ -213,7 +378,7 @@ for (const target of [...targets, "desktop"])
     }
   })
 
-for (const invalid of ["wrong version", "extra file", "corrupt archive", "nonexecutable archive", "missing archive app", "extra archive entry", "oversized archive listing", "symlink archive entry", "linked archive", "nonempty output", "extra desktop entry", "nonexecutable desktop launcher", "desktop payload hash mismatch", "unsigned desktop bundle"])
+for (const invalid of ["wrong version", "extra file", "corrupt archive", "nonexecutable archive", "missing archive app", "extra archive entry", "oversized archive listing", "symlink archive entry", "linked archive", "nonempty output", "extra windows entry", "symlink windows entry", "extra desktop entry", "nonexecutable desktop launcher", "desktop payload hash mismatch", "unsigned desktop bundle"])
   test(`native archive finalize rejects ${invalid} without a checksum manifest`, async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-received-"))
     try {
@@ -242,6 +407,17 @@ for (const invalid of ["wrong version", "extra file", "corrupt archive", "nonexe
         await fs.symlink(path.join(root, "outside.tar.gz"), linux)
       }
       if (invalid === "nonempty output") await Bun.write(path.join(root, "release/private.json"), "{}")
+      if (invalid.includes("windows")) {
+        const cwd = path.join(root, "windows-x64")
+        const archive = path.join(input, windowsArchive)
+        await fs.unlink(archive)
+        if (invalid === "extra windows entry") await Bun.write(path.join(cwd, "ycoding-chrome-extension/extra.js"), "unexpected\n")
+        else {
+          await fs.unlink(path.join(cwd, "ycoding.exe"))
+          await fs.symlink("ycoding-chrome-extension/manifest.json", path.join(cwd, "ycoding.exe"))
+        }
+        expect(Bun.spawnSync(["zip", "-qry", archive, "ycoding.exe", "ycoding-chrome-extension"], { cwd }).exitCode).toBe(0)
+      }
       if (invalid.includes("desktop")) {
         const source = path.join(root, "desktop", desktop)
         if (invalid === "extra desktop entry") await Bun.write(path.join(source, "Contents/Resources/update.json"), "{}")

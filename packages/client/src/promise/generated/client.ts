@@ -117,6 +117,10 @@ import type {
   SessionFileChangeListOutput,
   SessionPendingListInput,
   SessionPendingListOutput,
+  SessionPendingRemoveInput,
+  SessionPendingRemoveOutput,
+  SessionPendingSteerInput,
+  SessionPendingSteerOutput,
   SessionInstructionsEntryListInput,
   SessionInstructionsEntryListOutput,
   SessionInstructionsEntryPutInput,
@@ -137,12 +141,18 @@ import type {
   SessionBackgroundOutput,
   SessionMessageInput,
   SessionMessageOutput,
+  SessionDeleteMessageInput,
+  SessionDeleteMessageOutput,
   GuardrailStatusInput,
   GuardrailStatusOutput,
   GuardrailRequestListInput,
   GuardrailRequestListOutput,
   GuardrailRequestReplyInput,
   GuardrailRequestReplyOutput,
+  GuardrailRequestCancelInput,
+  GuardrailRequestCancelOutput,
+  GuardrailRequestRetryInput,
+  GuardrailRequestRetryOutput,
   MessageListInput,
   MessageListOutput,
   MessageCapturedInputsInput,
@@ -447,6 +457,16 @@ import type {
   DotsThreadRespondInput,
   DotsThreadRespondOutput,
   DecisionListOutput,
+  SessionInteractionStatusInput,
+  SessionInteractionStatusOutput,
+  SessionInteractionRequestInput,
+  SessionInteractionRequestOutput,
+  SessionInteractionPreviewInput,
+  SessionInteractionPreviewOutput,
+  SessionInteractionStopInput,
+  SessionInteractionStopOutput,
+  SessionInteractionResumeInput,
+  SessionInteractionResumeOutput,
 } from "./types"
 import { ClientError } from "./client-error"
 
@@ -1381,6 +1401,28 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ).then((value) => value.data),
+        remove: (input: SessionPendingRemoveInput, requestOptions?: RequestOptions) =>
+          request<SessionPendingRemoveOutput>(
+            {
+              method: "DELETE",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/pending/${encodeURIComponent(input.messageID)}`,
+              successStatus: 204,
+              declaredStatuses: [404, 400, 401],
+              empty: true,
+            },
+            requestOptions,
+          ),
+        steer: (input: SessionPendingSteerInput, requestOptions?: RequestOptions) =>
+          request<SessionPendingSteerOutput>(
+            {
+              method: "POST",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/pending/${encodeURIComponent(input.messageID)}/steer`,
+              successStatus: 204,
+              declaredStatuses: [404, 400, 401],
+              empty: true,
+            },
+            requestOptions,
+          ),
       },
       instructions: {
         entry: {
@@ -1501,6 +1543,17 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+      deleteMessage: (input: SessionDeleteMessageInput, requestOptions?: RequestOptions) =>
+        request<SessionDeleteMessageOutput>(
+          {
+            method: "DELETE",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/message/${encodeURIComponent(input.messageID)}`,
+            successStatus: 204,
+            declaredStatuses: [404, 409, 400, 401],
+            empty: true,
+          },
+          requestOptions,
+        ),
     },
     guardrail: {
       status: (input: GuardrailStatusInput, requestOptions?: RequestOptions) =>
@@ -1538,6 +1591,28 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        cancel: (input: GuardrailRequestCancelInput, requestOptions?: RequestOptions) =>
+          request<GuardrailRequestCancelOutput>(
+            {
+              method: "POST",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/guardrail/request/${encodeURIComponent(input.requestID)}/cancel`,
+              successStatus: 204,
+              declaredStatuses: [404, 400, 401],
+              empty: true,
+            },
+            requestOptions,
+          ),
+        retry: (input: GuardrailRequestRetryInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: GuardrailRequestRetryOutput }>(
+            {
+              method: "POST",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/guardrail/request/${encodeURIComponent(input.requestID)}/retry`,
+              successStatus: 200,
+              declaredStatuses: [404, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
       },
     },
     message: {
@@ -3638,6 +3713,67 @@ export function make(options: ClientOptions) {
       list: (requestOptions?: RequestOptions) =>
         request<{ readonly data: DecisionListOutput }>(
           { method: "GET", path: `/api/decision`, successStatus: 200, declaredStatuses: [401, 400], empty: false },
+          requestOptions,
+        ).then((value) => value.data),
+    },
+    sessionInteraction: {
+      status: (input: SessionInteractionStatusInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionInteractionStatusOutput }>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/interaction`,
+            successStatus: 200,
+            declaredStatuses: [404, 403, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      request: (input: SessionInteractionRequestInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionInteractionRequestOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/interaction`,
+            body: input["payload"],
+            successStatus: 200,
+            declaredStatuses: [404, 403, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      preview: (input: SessionInteractionPreviewInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionInteractionPreviewOutput }>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/interaction/preview`,
+            query: { generation: input["generation"] },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      stop: (input: SessionInteractionStopInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionInteractionStopOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/interaction/stop`,
+            body: { generation: input["generation"] },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      resume: (input: SessionInteractionResumeInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionInteractionResumeOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/interaction/resume`,
+            body: { generation: input["generation"] },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 401, 400],
+            empty: false,
+          },
           requestOptions,
         ).then((value) => value.data),
     },

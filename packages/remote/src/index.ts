@@ -1,42 +1,17 @@
-/**
- * YCoding remote transport contract.
- *
- * This module is the single source of truth shared by the Cloudflare relay
- * (`infra/cloudflare`), the local agent transport, and the remote web client.
- * It depends on nothing outside the standard library so it can run unchanged in
- * workerd and in the browser.
- *
- * Two WebSocket surfaces use one envelope vocabulary:
- *
- * - Browser: `GET /ws/v4/client?device=<deviceID>` authenticated by the browser
- *   session cookie, then device selection. Client frames are `request` and `ping`
- *   (plus the `pong` heartbeat reply).
- * - Local agent: `GET /ws/v4/agent` authenticated by `Authorization: Bearer <access
- *   token>` from the device challenge flow. Agent frames are `response`, `event`,
- *   `sessions`, and `ping`/`pong`.
- *
- * The relay never invents session semantics: it authenticates both sides,
- * enforces authenticated device ownership, bounds work, and forwards
- * frames. Authorization decisions for individual operations remain with the
- * local YCoding server that serves `packages/protocol`.
- *
- * Parsing here is deliberately hand-written and strict, mirroring the existing
- * `packages/cli/src/remote-transport.ts` precedent for this same wire.
- */
-
-/** Envelope revision. Bump only with a coordinated relay/agent/client release. */
 import { parseProviderAuthInput, providerAuthOperations } from "./provider-auth.ts"
 import { isSessionDirectoryPath } from "./session-directory.ts"
 export { parseProviderAuthInput, providerAuthOperations, isProviderAuthorizationURL, type ProviderAuthOperation, type ProviderAuthInput, type ProviderAuthTarget, type ProviderAuthInfo, type ProviderAuthAttempt, type ProviderAuthStatus, type ProviderAuthRefresh, type ProviderAuthPrompt } from "./provider-auth.ts"
+export { RemoteProtocolVersion, RemoteWebSocketPath, RelayLimits, remoteDescriptors, relayDescriptors, remoteEventTypes, createRelayConnection, receiveBinary, frameReservation, handoffBinary, Connection, ReservationBudget, FailureCategory, PeerRole, WireLimit } from "./binary"
+export { takeAsset } from "./asset"
+export { httpBulkQuery, readHttpBulk } from "./http"
+export { quotaFromWire, quotaToWire } from "./quota"
+export { createRemoteConnection, remotePayloadCodecs, encodeRemoteRequest, decodeRemoteResult, decodeRemoteEvent, encodeRemoteScope, decodeRemoteScope } from "./client"
+export type { RemoteConnectionOptions, RemotePayload } from "./client"
+export * from "./payloads"
+export type { Decision, Options, EventMetadata, Prepared, Incoming } from "@ycoding-ai/protocol/v5/connection"
+export { create, encodeStrict, decodeStrict, encodeLossless, decodeLossless, FrameSchema, ScopeSchema, LosslessStringSchema, ControlSchema, TypedPayloadSchema, ResultSchema, PublicEventSchema, SessionLogItemSchema, EventRecordSchema, EventBatchSchema, StreamEndSchema, BulkStartSchema, BulkPieceSchema, BulkEndSchema, LedgerClass, ContentKind, Streaming, MutationClass, Settlement, ScopeKind, PriorityMode, AttentionNeed, NoticeCategory } from "@ycoding-ai/protocol/v5"
+export type { Frame, Scope, LosslessString, Control, TypedPayload, PublicEvent, SessionLogItem, EventRecord, EventBatch, BulkStart, BulkPiece, BulkEnd, AssetMetadataResult, OperationDescriptor, Notice, Presentation, Status, Completion } from "@ycoding-ai/protocol/v5"
 export { isSessionDirectoryPath } from "./session-directory.ts"
-
-export const RemoteProtocolVersion = 4
-
-/** Versioned WebSocket routes derived from the envelope revision. */
-export const RemoteWebSocketPath = {
-  client: `/ws/v${RemoteProtocolVersion}/client`,
-  agent: `/ws/v${RemoteProtocolVersion}/agent`,
-} as const
 
 /** Operations the relay proxies. Every other operation is rejected. */
 export const remoteOperations = [
@@ -53,7 +28,14 @@ export const remoteOperations = [
   "session.compact",
   "session.snapshot",
   "session.pending.list",
+  "session.pending.remove",
+  "session.pending.steer",
+  "session.message.delete",
   "session.attachment.read",
+  "session.interaction.status",
+  "session.interaction.preview",
+  "session.interaction.stop",
+  "session.interaction.resume",
   "session.message.stream",
   "session.todo.list",
   "session.subagent.list",
@@ -80,6 +62,8 @@ export const remoteOperations = [
   "session.guardrail.status",
   "session.guardrail.request.list",
   "session.guardrail.reply",
+  "session.guardrail.cancel",
+  "session.guardrail.retry",
   "session.review.list",
   "session.review.decide",
   "session.form.list",
@@ -144,7 +128,14 @@ export const remoteSessionOperations = [
   "session.compact",
   "session.snapshot",
   "session.pending.list",
+  "session.pending.remove",
+  "session.pending.steer",
+  "session.message.delete",
   "session.attachment.read",
+  "session.interaction.status",
+  "session.interaction.preview",
+  "session.interaction.stop",
+  "session.interaction.resume",
   "session.message.stream",
   "session.todo.list",
   "session.subagent.list",
@@ -171,6 +162,8 @@ export const remoteSessionOperations = [
   "session.guardrail.status",
   "session.guardrail.request.list",
   "session.guardrail.reply",
+  "session.guardrail.cancel",
+  "session.guardrail.retry",
   "session.review.list",
   "session.review.decide",
   "session.form.list",
@@ -318,7 +311,14 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.compact": "mutation",
   "session.snapshot": "read",
   "session.pending.list": "read",
+  "session.pending.remove": "mutation",
+  "session.pending.steer": "mutation",
+  "session.message.delete": "mutation",
   "session.attachment.read": "read",
+  "session.interaction.status": "read",
+  "session.interaction.preview": "read",
+  "session.interaction.stop": "mutation",
+  "session.interaction.resume": "mutation",
   "session.message.stream": "read",
   "session.todo.list": "read",
   "session.subagent.list": "read",
@@ -345,6 +345,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.guardrail.status": "read",
   "session.guardrail.request.list": "read",
   "session.guardrail.reply": "mutation",
+  "session.guardrail.cancel": "mutation",
+  "session.guardrail.retry": "mutation",
   "session.review.list": "read",
   "session.review.decide": "mutation",
   "session.form.list": "read",
@@ -541,6 +543,8 @@ export type RemoteErrorCode =
   | "session_not_allowed"
   | "subagent_read_only"
   | "not_found"
+  | "message_read"
+  | "message_not_owned"
   | "not_subscribed"
   | "rate_limited"
   | "agent_unavailable"
@@ -558,6 +562,8 @@ const remoteErrorCodes: readonly RemoteErrorCode[] = [
   "session_not_allowed",
   "subagent_read_only",
   "not_found",
+  "message_read",
+  "message_not_owned",
   "not_subscribed",
   "rate_limited",
   "agent_unavailable",
@@ -983,6 +989,9 @@ function validUsageReportInput(input: unknown): boolean {
 }
 
 function validOperationInput(operation: RemoteOperation, input: unknown): boolean {
+  if (operation === "session.interaction.status") return input === undefined
+  if (operation === "session.interaction.preview" || operation === "session.interaction.stop" || operation === "session.interaction.resume")
+    return isRecord(input) && Object.keys(input).length === 1 && isInteractionGeneration(input.generation)
   if (operation === "dots.get") return input === undefined
   if (operation === "dots.set") return isRecord(input) && Object.keys(input).length === 2 &&
     typeof input.enabled === "boolean" && typeof input.expectedRevision === "number" &&
@@ -998,6 +1007,7 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
   if (operation.startsWith("coordination.")) return validCoordinationInput(operation, input)
   if (operation === "session.list") return input === undefined || isRecord(input) &&
     (input.status === undefined || input.status === "waiting" || input.status === "running" || input.status === "idle") &&
+    (input.background === undefined || input.background === "include" || input.background === "exclude") &&
     (input.around === undefined && input.before === undefined || isSessionID(input.around) && input.order === "active" && input.cursor === undefined &&
       (input.limit === undefined || typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= RemoteLimits.maxSessionListPage) &&
       (input.before === undefined || typeof input.before === "number" && Number.isSafeInteger(input.before) && input.before >= 0 && input.before < (typeof input.limit === "number" ? input.limit : 50)))
@@ -1023,6 +1033,8 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     Object.keys(input).every((key) => key === "limit" || key === "before"))
   if (operation === "session.attachment.read") return isRecord(input) && typeof input.digest === "string" &&
     /^[0-9a-f]{64}$/.test(input.digest) && Object.keys(input).length === 1
+  if (operation === "session.pending.remove" || operation === "session.pending.steer" || operation === "session.message.delete") return isRecord(input) && typeof input.messageID === "string" &&
+    /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
   if (operation === "session.message.stream") return isRecord(input) && typeof input.messageID === "string" &&
     /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
   if (operation === "session.attachment.upload")
@@ -1587,6 +1599,10 @@ export function isSessionID(value: unknown): value is string {
     value.length <= RemoteLimits.maxSessionIDChars &&
     /^ses[A-Za-z0-9_-]+$/.test(value)
   )
+}
+
+export function isInteractionGeneration(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
 }
 
 const remoteErrorCodeSet: ReadonlySet<string> = new Set(remoteErrorCodes)

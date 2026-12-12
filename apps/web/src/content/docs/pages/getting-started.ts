@@ -37,7 +37,7 @@ export const gettingStartedPages: readonly DocPage[] = [
           {
             kind: "list",
             items: [
-              "Use a supported release platform: macOS arm64 or x64, Linux x64, or Windows x64.",
+              "Use a supported release platform: macOS arm64 or x64, or Linux x64. Windows release builds are paused until the native runtime supports Windows.",
               "Have credentials for a model provider you can use. YCoding's `/connect` flow stores a provider profile; provider access and model availability come from that provider.",
               "Start YCoding in the repository or project folder you want to work in. The current directory supplies the local project context.",
             ],
@@ -62,6 +62,10 @@ export const gettingStartedPages: readonly DocPage[] = [
             tone: "info",
             title: "Run in the project folder",
             text: "For example, change to the repository directory before running `ycoding`. The remote workspace also works with Sessions created on that machine; it does not let a browser choose an arbitrary folder.",
+          },
+          {
+            kind: "paragraph",
+            text: "Open `/remote` for a device running Bun 0.12.x or `/remote/rust` for a device running Rust. Both remote workspaces use the same Web sign-in.",
           },
         ],
       },
@@ -104,7 +108,7 @@ export const gettingStartedPages: readonly DocPage[] = [
     slug: "installation",
     title: "Installation",
     group: "Get started",
-    description: "Install a verified YCoding release on macOS, Linux, or Windows and learn how updates work.",
+    description: "Install a verified YCoding release on macOS or Linux and learn how updates work.",
     sections: [
       {
         heading: "Requirements",
@@ -116,7 +120,6 @@ export const gettingStartedPages: readonly DocPage[] = [
               ["macOS Apple silicon", "arm64", "Shell installer or release archive."],
               ["macOS Intel", "x64", "Shell installer or release archive."],
               ["Linux", "x64", "Shell installer or release archive."],
-              ["Windows", "x64", "Download and extract the release ZIP."],
             ],
           },
           {
@@ -130,7 +133,7 @@ export const gettingStartedPages: readonly DocPage[] = [
         blocks: [
           {
             kind: "paragraph",
-            text: "The installer resolves the newest GitHub release, checks the downloaded archive against its SHA-256 checksum, and installs `ycoding` under `~/.local/bin`. It adds that directory to a recognized shell profile only when needed; if your shell is not recognized, add it to PATH yourself.",
+            text: "On a new installation, the installer selects the highest stable release version. It verifies the Rust archive checksum and installs `ycoding` in `~/.local/bin`. It adds that directory to a recognized shell profile only when needed; if your shell is not recognized, add it to PATH yourself.",
           },
           { kind: "code", language: "sh", label: "macOS or Linux x64", code: "curl -fsSL https://ycoding.althenia.app/install.sh | sh" },
           {
@@ -160,43 +163,36 @@ export const gettingStartedPages: readonly DocPage[] = [
           },
           {
             kind: "paragraph",
-            text: "macOS releases sign the computer-use app with a self-signed release identity; the signature is not an Apple Developer ID and does not notarize it. An archive downloaded with a web browser carries the `com.apple.quarantine` attribute, so after extracting it, clear that attribute before the first run. The curl installer and `ycoding update` download without it.",
+            text: "The macOS release signs the CLI and the `YCoding Interaction.app` helper with the same YCoding release certificate. The shell installer verifies both before installing either. This self-signed certificate is not an Apple Developer ID, and the package is not notarized. For a browser download, verify the archive against the release checksum before clearing its quarantine attribute.",
           },
           { kind: "code", language: "sh", label: "Clear quarantine on a browser-downloaded macOS archive", code: "xattr -dr com.apple.quarantine <extracted-folder>" },
-        ],
-      },
-      {
-        heading: "Install on Windows",
-        blocks: [
-          {
-            kind: "steps",
-            items: [
-              { title: "Download the Windows x64 ZIP", text: "Open the latest YCoding release and download the asset named `ycoding-<version>-windows-x64.zip`. The release also publishes a checksum file for its archives." },
-              { title: "Extract the archive", text: "Save the ZIP in your Downloads folder and use the PowerShell command below. It extracts into a `ycoding` folder under your home directory; the archive contains `ycoding.exe` and the Chrome extension folder." },
-              { title: "Run the executable", text: "Open PowerShell in the extracted folder and run `./ycoding.exe --version`. To start YCoding, run `./ycoding.exe` from your project directory." },
-            ],
-          },
-          { kind: "code", language: "powershell", label: "Extract the downloaded archive", code: 'Expand-Archive -Path "$HOME\\Downloads\\ycoding-0.7.2-windows-x64.zip" -DestinationPath "$HOME\\ycoding"' },
-          { kind: "code", language: "powershell", label: "Verify from the extracted folder", code: '& "$HOME\\ycoding\\ycoding.exe" --version' },
-          {
-            kind: "paragraph",
-            text: "Replace `0.7.2` in the extraction command with the version number in the ZIP you downloaded. Expected result: PowerShell prints `ycoding` and the installed version. If extraction says the file cannot be found, check the Downloads filename and update the version in `-Path`. The Windows release is x64; to use `ycoding` without typing its full path, add the extracted folder to your user PATH and open a new PowerShell window.",
-          },
         ],
       },
       {
         heading: "Update an installation",
         blocks: [
           {
+            kind: "callout",
+            tone: "warning",
+            title: "Keep an existing Bun installation",
+            text: "The default installer refuses to replace an existing Bun executable or start over when it finds Bun data and no Rust store. GitHub Latest stays on Bun 0.12.2, so the existing Bun updater stays on Bun. You can also choose Bun explicitly with the downloaded shell installer.",
+          },
+          { kind: "code", language: "sh", label: "Stay on Bun", code: "YCODING_VERSION=0.12.2 sh install.sh" },
+          {
             kind: "paragraph",
-            text: "Run the explicit update command to install the newest release. It verifies the archive checksum and contents before replacing an installed binary. Self-update supports macOS arm64/x64 and Linux x64; on Windows, close YCoding and replace the executable manually with the release ZIP contents. On macOS, releases sign `YCoding Computer Use.app` with the same release identity, so its code requirement stays the same across those releases; macOS and you still decide whether a Privacy & Security grant applies. An earlier ad-hoc signed release has a different requirement, so after updating from one, macOS may ask for authorization again. If a computer operation still reports a denied permission, remove the existing YCoding Computer Use entries in Privacy & Security and allow the new ones when the next operation asks.",
+            text: "To switch to Rust, let active Sessions finish and pass `--replace-bun` to the downloaded installer. Rust uses its own `core.redb` store. It leaves Bun's SQLite database on disk and does not import its Sessions or Usage.",
+          },
+          { kind: "code", language: "sh", label: "Replace Bun with a clean Rust install", code: "sh install.sh --replace-bun" },
+          {
+            kind: "paragraph",
+            text: "On macOS or Linux, use `ycoding update` to update an existing Rust installation. Without `--version` it does not install a release older than the one running. It verifies the archive checksum and contents before replacement. On macOS it also verifies the signatures on the CLI and the Interaction helper. On Windows, close YCoding and replace it with the contents of the release ZIP.",
           },
           { kind: "code", language: "sh", label: "Install the newest release", code: "ycoding update" },
           {
             kind: "code",
             language: "sh",
             label: "Install one published version",
-            code: "ycoding update --version 0.7.2",
+            code: "ycoding update --version 0.13.0",
           },
           {
             kind: "paragraph",
@@ -220,8 +216,8 @@ export const gettingStartedPages: readonly DocPage[] = [
           {
             kind: "callout",
             tone: "warning",
-            title: "Back up before a major upgrade",
-            text: "The first startup after an upgrade can reclaim SQLite space and may need temporary free disk space up to twice the database size. Back up session data before a large upgrade and close other writers for its first start.",
+            title: "Back up before changing editions",
+            text: "Keep the Bun database and the Bun release package if you may need to switch back. Rust Sessions stay in the Rust store and do not appear in Bun.",
           },
           { kind: "related", slugs: ["getting-started", "quickstart", "configuration", "troubleshooting"] },
         ],

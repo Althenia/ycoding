@@ -1,7 +1,9 @@
-import { contextWindowDisplay, modelLabel, type ModelRefView, type RemoteMessageView, type SessionView } from "../projection"
+import { contextWindowDisplay, dotSteerDisplay, modelLabel, type ModelRefView, type RemoteMessageView, type SessionView } from "../projection"
 import { autonomySummary } from "../autonomy"
 import type { SessionInfoView } from "../store"
 import type { RemoteTransportStatus } from "../transport"
+import type { IconName } from "../../ui/icon"
+import { WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import {
   connectionBanner,
   lostResultLabel,
@@ -19,6 +21,44 @@ import {
 export const views = ["/remote", "/remote/sessions", "/remote/session", "/remote/projects", "/remote/workspaces", "/remote/usage", "/remote/settings"] as const
 
 export type RemoteView = (typeof views)[number]
+
+export type RemoteActivityDestination = {
+  readonly id: "chat" | "sessions" | "projects" | "workspaces" | "usage" | "settings"
+  readonly label: string
+  readonly icon: IconName
+  readonly route: RemoteView
+  readonly current: boolean
+  readonly ariaLabel: string
+  readonly placement?: "end"
+  readonly badge?: { readonly count: number; readonly hue: "amber"; readonly label: string }
+}
+
+export function remoteActivityDestinations(input: { readonly view: RemoteView; readonly sessionID?: string; readonly requests: number; readonly waiting: number }): readonly RemoteActivityDestination[] {
+  const waiting = Math.max(input.waiting, input.requests > 0 ? 1 : 0)
+  const chat: RemoteActivityDestination = {
+    id: "chat",
+    label: "Chat",
+    icon: "chat",
+    route: input.sessionID === undefined ? "/remote" : "/remote/session",
+    current: input.view === "/remote" || input.view === "/remote/session",
+    ariaLabel: input.requests > 0 ? "Chat, waiting for your decision" : "Chat",
+    ...(input.requests > 0 ? { badge: { count: input.requests, hue: "amber" as const, label: input.requests === 1 ? "1 request waiting" : `${input.requests} requests waiting` } } : {}),
+  }
+  const destinations = [...WORKSPACE_DESTINATIONS.filter((item) => item.id === "sessions"), ...WORKSPACE_DESTINATIONS.filter((item) => item.id !== "sessions")].map((item): RemoteActivityDestination => {
+    const flagged = item.id === "sessions" && waiting > 0
+    return {
+      id: item.id,
+      label: item.label,
+      icon: item.icon,
+      route: item.route,
+      current: input.view === item.route,
+      ariaLabel: flagged ? `${item.label}, waiting for your decision` : item.label,
+      ...(item.id === "settings" ? { placement: "end" as const } : {}),
+      ...(flagged ? { badge: { count: waiting, hue: "amber" as const, label: waiting === 1 ? "1 Session waiting" : `${waiting} Sessions waiting` } } : {}),
+    }
+  })
+  return [chat, ...destinations]
+}
 
 export function remoteSurfaceComposition(path: RemoteView, hasSession: boolean) {
   const selectedConversation = path === "/remote/session" && hasSession
@@ -152,9 +192,13 @@ export function transcriptContextMessages(messages: readonly RemoteMessageView[]
     const line = text.replace(/\s+/g, " ").trim()
     return line.length === 0 ? "No text" : line.length > 96 ? `${line.slice(0, 95)}…` : line
   }
-  return messages.flatMap((message) => message.kind === "user" ? [{ id: message.id, role: "User", summary: excerpt(message.text) }]
-    : message.kind === "assistant" ? [{ id: message.id, role: message.agent ?? "Assistant", summary: excerpt(message.parts.flatMap((part) => part.kind === "text" ? [part.text] : []).join(" ")) }]
-    : [])
+  return messages.flatMap((message) => {
+    if (message.kind === "user") return [{ id: message.id, role: "User", summary: excerpt(message.text) }]
+    const steer = dotSteerDisplay(message)
+    if (steer !== undefined) return [{ id: message.id, role: "Dot steer", summary: excerpt(steer.text) }]
+    if (message.kind === "assistant") return [{ id: message.id, role: message.agent ?? "Assistant", summary: excerpt(message.parts.flatMap((part) => part.kind === "text" ? [part.text] : []).join(" ")) }]
+    return []
+  })
 }
 
 export type PresenceEntry<T> = { readonly key: string; readonly item: T; readonly open: boolean }

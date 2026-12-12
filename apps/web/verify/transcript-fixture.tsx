@@ -50,6 +50,18 @@ const pendingOversized = new URLSearchParams(location.search).get("oversized") =
 const compactionMode = new URLSearchParams(location.search).get("compaction")
 const fileChangesMode = new URLSearchParams(location.search).get("file-changes")
 const costsMode = new URLSearchParams(location.search).has("costs")
+const dotSteerMode = new URLSearchParams(location.search).has("dot-steer")
+const dotSteerMessages: readonly RemoteMessageView[] = [
+  { kind: "user", id: "msg_human", text: "Check the claim decisions and readiness log.", state: "consumed", created: 1 },
+  { kind: "assistant", id: "msg_reply_before", agent: "god", model: { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" }, parts: [{ kind: "text", ordinal: 0, text: "This session can't write files, so today's work log isn't updated." }], created: 2, completed: 3_000 },
+  { kind: "synthetic", id: "msg_subagent_notice", text: "Subagent updated", description: "Subagent updated", metadata: { source: "subagent_notification", type: "updated", childID: "ses_task_c6de7f60e010244c053d4832" }, created: 3_500 },
+  { kind: "synthetic", id: "msg_dot_steer_argo", description: "Install and verify the pinned official Argo CD MCP in Work project config", text: "<system-update>{\"autonomy\":{\"mode\":\"normal\"}}</system-update>\nInstall and verify the pinned official Argo CD MCP in Work project config by checking the project settings and docs first.", created: 4_000 },
+  { kind: "synthetic", id: "msg_dot_steer_empty", description: "Hidden empty steer title", text: "<system-update>{}</system-update>", created: 4_100 },
+  { kind: "synthetic", id: "msg_goal_steer", description: "Goal · steer", text: "Continue remaining work", metadata: { autonomy: { goal: true } }, created: 4_200 },
+  { kind: "synthetic", id: "msg_dot_peer", description: "Peer message", text: "Room peer message", metadata: { dots: { origin: "dots-peer", profile: "synthetic", dotID: "dot-1", threadID: "thread-1", itemID: "item-1" } }, created: 4_300 },
+  { kind: "synthetic", id: "msg_side_snapshot", description: "Parent session history snapshot", text: "Recent parent session history:\nUser: Earlier context", created: 4_400 },
+  { kind: "assistant", id: "msg_reply_after", agent: "god", model: { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" }, parts: [{ kind: "reasoning", ordinal: 0, text: "Inspecting project config", started: 4_500, completed: 8_500 }, { kind: "tool", callID: "call_project", name: "project", status: "completed", content: [{ kind: "text", text: "Checked" }], started: 8_500, completed: 8_520 }, { kind: "text", ordinal: 1, text: "Verified the pinned Argo CD MCP configuration." }], created: 4_500, completed: 10_500 },
+]
 const costUnit = (inputID: string, partial: boolean) => {
   const task = accountedTask("ses_a", 0.25, 20)
   const cost = partial ? { known: 0.25, pricedRequests: 1, unpricedRequests: 1, provenance: "recorded" as const } : task.total.cost
@@ -176,21 +188,7 @@ const longMessages = (prefix: string, count: number): readonly RemoteMessageView
   { kind: "assistant", id: `${prefix}_answer_${index}`, agent: "god", parts: [{ kind: "text", ordinal: 0, text: `Response ${index}\n\n${Array.from({ length: 1 + index % 5 }, () => "A detailed paragraph of work. ".repeat(6)).join("\n\n")}` }], created: index * 2 + 1, completed: index * 2 + 2 },
 ]).flat()
 let imageFetches = 0
-if (imagesMode) {
-  const originalFetch = window.fetch.bind(window)
-  window.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : input instanceof URL ? input.href : input
-    if (url.endsWith(`/attachments/${"a".repeat(64)}`)) {
-      imageFetches += 1
-      await new Promise((resolve) => setTimeout(resolve, 35))
-      return new Response(JSON.stringify({ mime: "image/png", bytes: 4_096, data: plot.toDataURL("image/png").split(",")[1] }), { headers: { "content-type": "application/json" } })
-    }
-    if (url.endsWith(`/attachments/${"c".repeat(64)}`)) return new Response(null, { status: 404 })
-    if (new URLSearchParams(location.search).has("imageCache") && /\/attachments\/[a-f0-9]{64}$/.test(url))
-      return Response.json({ mime: "image/png", bytes: 4_096, data: plot.toDataURL("image/png").split(",")[1] })
-    return originalFetch(input, init)
-  }, { preconnect: window.fetch.preconnect })
-}
+const imageBytes = Uint8Array.from(atob(plot.toDataURL("image/png").split(",")[1]!), (char) => char.charCodeAt(0))
 let streamedImageText = ""
 const imageSnapshot = () => readSnapshot({ sourceEpoch: "epoch_1", session: { id: "ses_a" }, watermark: { type: "log.synced", aggregateID: "ses_a", seq: 12 }, messages: [
   { id: "msg_image", type: "user", text: "Review these files", time: { created: 1, consumed: 2 }, files: [
@@ -206,7 +204,7 @@ const imageSnapshot = () => readSnapshot({ sourceEpoch: "epoch_1", session: { id
     ...(streamedImageText ? [{ type: "text", text: streamedImageText }] : []),
   ] },
 ] })?.messages ?? imageMessages
-const [messages, setMessages] = createSignal(markdown ? markdownMessages : longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput === "long-lines" ? shellLayoutMessages : toolOutput !== null ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
+const [messages, setMessages] = createSignal(markdown ? markdownMessages : dotSteerMode ? dotSteerMessages : longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput === "long-lines" ? shellLayoutMessages : toolOutput !== null ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
 const [compactionHistory, setCompactionHistory] = createSignal(compactionMode && compactionMode !== "old" ? {
   data: [{ jobID: "cmp_old", trigger: "auto", status: "completed" as const, metrics: { ...compressionMetrics, inputTokens: 500, retainedTokens: 200 }, created: 2 }, { jobID: "cmp_live", trigger: "manual", status: "running" as const, created: 3 }],
   truncated: compactionMode === "truncated", completedBefore: compactionMode === "truncated" ? 2 : 0, completedCount: compactionMode === "truncated" ? 3 : 1, totalSavedTokens: compactionMode === "truncated" ? 900 : 300,
@@ -221,7 +219,28 @@ function syntheticMessages(compacted: boolean): readonly RemoteMessageView[] {
 }
 const root = document.getElementById("app")
 if (!root) throw new Error("Missing transcript root")
-const store = createRemoteStore({ http: createRemoteHttp({ fetch: Object.assign(async () => new Response(null, { status: 401 }), { preconnect: () => {} }) }), createTransport: () => { throw new Error("Fixture transport must not connect") } })
+const store = createRemoteStore({
+  http: createRemoteHttp({ fetch: Object.assign(async () => imagesMode
+    ? Response.json({ user: { id: "user_fixture" }, session: { expiresAt: Date.now() + 60_000 }, devices: [{ id: "dev_1", name: "Fixture", createdAt: 1, status: "active", online: true }] })
+    : new Response(null, { status: 401 }), { preconnect: () => {} }) }),
+  createTransport: (_id, handlers) => {
+    if (!imagesMode) throw new Error("Fixture transport must not connect")
+    return {
+      connect: () => handlers.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }),
+      request: async (operation, input) => {
+        const digest = input?.input?.digest
+        if (operation !== "session.attachment.read" || typeof digest !== "string" || digest === "c".repeat(64))
+          return { status: "failed", error: { code: "not_found", message: "Attachment not found" } }
+        if (digest === "a".repeat(64)) {
+          imageFetches++
+          await new Promise((resolve) => setTimeout(resolve, 35))
+        }
+        return { status: "ok", value: { data: imageBytes, mime: "image/png", release: () => {} } }
+      },
+    }
+  },
+})
+if (imagesMode) store.connect("dev_1")
 const fixtureState = { ...store.state(), activeSessionID: "ses_a", activeDeviceID: "dev_1" }
 const fixtureSnapshot = () => ({ ...fixtureState, history: history(), view: costsMode ? { ...createSessionView("ses_a"), messages: messages(), promptCosts: [costUnit("msg_cost_known", false), costUnit("msg_cost_partial", true)], promptCostState: "ready" as const } : fileChangesMode ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages(), capturedChanges } : compactionMode ? { ...createSessionView("ses_a"), compactionHistory: compactionHistory() } : fileChangeStatus() === "running" ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages() } : fixtureState.view })
 Object.defineProperty(store, "container", { value: new Store(fixtureSnapshot()) })
