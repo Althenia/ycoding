@@ -456,6 +456,89 @@ async fn runtime_search_follows_the_current_catalog() {
 }
 
 #[tokio::test]
+async fn execute_project_calls_and_exact_search_skip_unrelated_schema_materialization() {
+    use std::time::{Duration, Instant};
+
+    struct SlowCatalog(Arc<AtomicU64>);
+    impl Tool for SlowCatalog {
+        fn definition(&self, name: &str) -> ycoding_ai::llm::ToolDefinition {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(40));
+            echo("mcp fixture").definition(name)
+        }
+
+        fn permission(&self) -> Option<&str> {
+            None
+        }
+
+        fn settle(
+            &self,
+            _: JsonValue,
+            _: Context,
+        ) -> ycoding_core::tools::registry::ToolFuture<'_> {
+            Box::pin(async {
+                Ok(ToolOutput {
+                    structured: JsonValue::String("mcp fixture".into()),
+                    content: vec![],
+                })
+            })
+        }
+    }
+
+    let registry = registry();
+    let definitions = Arc::new(AtomicU64::new(0));
+    let _builtin = registry
+        .register(vec![("project".into(), echo("listed"))], Options::direct())
+        .unwrap();
+    let _peer = registry
+        .register(
+            vec![("echo".into(), Arc::new(SlowCatalog(definitions.clone())))],
+            Options {
+                namespace: Some("peer".into()),
+                codemode: true,
+            },
+        )
+        .unwrap();
+
+    let start = Instant::now();
+    let result = execute(
+        &registry,
+        r#"
+        const path = (await search({query: 'project'})).items[0].path;
+        const lists = await Promise.all([
+            tools.project({action: 'list'}),
+            tools.project({action: 'list'}),
+            tools.project({action: 'list'}),
+        ]);
+        return [path, ...lists];
+    "#,
+    )
+    .await;
+    let elapsed = start.elapsed();
+    eprintln!("three project calls and exact search: {elapsed:?}");
+    let output = text(&result);
+    assert_eq!(
+        parse_json(&output).unwrap_or_else(|_| panic!("{output}")),
+        parse_json(r#"["tools.project","listed","listed","listed"]"#).unwrap()
+    );
+    assert_eq!(
+        definitions.load(Ordering::Relaxed),
+        0,
+        "an unrelated MCP signature waited on the tool path"
+    );
+
+    let searched = execute(
+        &registry,
+        "return (await search({namespace: 'peer', query: 'peer.echo'})).items[0].signature",
+    )
+    .await;
+    assert!(text(&searched).starts_with("tools.peer.echo(input:"));
+    assert_eq!(definitions.load(Ordering::Relaxed), 1);
+    let called = execute(&registry, "return await tools.peer.echo({})").await;
+    assert_eq!(text(&called), "mcp fixture");
+}
+
+#[tokio::test]
 async fn failed_programs_flag_the_error_and_report_only_the_message() {
     let registry = registry();
     let _scope = namespaced(&registry, "github", "issue", "github");
@@ -605,5 +688,33 @@ async fn builtin_search_and_a_registered_search_tool_are_each_recorded_once() {
             r#"{"toolCalls":[{"tool":"search","status":"completed","input":{"query":"search"}},{"tool":"search","name":"search","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",0]","index":0,"input":{},"status":"completed","structured":7}]}"#
         )
         .unwrap()
+    );
+}
+
+#[test]
+fn execute_advertises_the_release_call_and_discovery_guidance() {
+    let registry = registry();
+    let _scope = registry
+        .register(vec![("echo".into(), echo("hello"))], Options::direct())
+        .unwrap();
+    let request = registry.materialize(&[]);
+    let execute = request
+        .definitions
+        .iter()
+        .find(|definition| definition.name.as_str() == Some("execute"))
+        .unwrap();
+    assert_eq!(
+        execute.description.as_str(),
+        Some(
+            r#"Prefer execute for multiple calls, fanout, filtering, or aggregation, such as reading or grepping many files. A direct single full-output call remains supported.
+
+Discover tools at runtime with `return search({ query: "<intent + key nouns>" })`. Search results contain exact callable paths, descriptions, and TypeScript signatures. Copy a returned path exactly in a later execution; do not infer or normalize tool names.
+
+Call built-ins as `tools.<name>` and MCP tools as `tools.<server>.<tool>`, using the exact paths and signatures returned by search. The same approvals apply as direct calls. Run independent calls with `Promise.all`, await calls whose completion matters, and return only needed fields.
+
+The language supports common JavaScript data operations, functions, control flow, selected standard-library methods, and awaited tool calls. Modules, imports, classes, generators, timers, fetch, eval, prototype access, and unlisted methods are unavailable.
+
+Only tools returned by runtime search or already known from the same execution context are available. Catalog contents may change without changing this tool definition."#
+        )
     );
 }

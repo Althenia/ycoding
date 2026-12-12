@@ -1,3 +1,5 @@
+#[path = "provider_contract_support/openai_http.rs"]
+mod openai_http;
 #[path = "provider_contract_support/replay.rs"]
 mod replay;
 #[path = "provider_contract_support/structured.rs"]
@@ -6,9 +8,12 @@ mod structured;
 use replay::{Replay, Reply};
 use std::sync::{Arc, Mutex};
 use ycoding_ai::{
+    antigravity,
     auth::{Auth, Credential, ProviderAuth},
     cache::{Hint, MessageStrategy, Policy},
-    llm::{Event, Media, MediaData, Message, Model, Part, Request, Role, ToolDefinition},
+    llm::{
+        Event, FinishReason, Media, MediaData, Message, Model, Part, Request, Role, ToolDefinition,
+    },
     providers::{self, Api, Config, OpenAIConfig, OpenRouterConfig, Transport},
     route::{Attempt, AttemptPhase, Executor, Route},
 };
@@ -29,6 +34,75 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "/v1/messages?beta=true",
     ),
 ];
+
+#[tokio::test]
+async fn antigravity_http_finishes_with_trailing_usage_and_keeps_reasoning_signatures_local() {
+    let body = [
+        r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"First thought","thought":true,"thoughtSignature":"sig-first"}]}}]}}"#,
+        r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Answer"}]}}]}}"#,
+        r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Unsigned thought","thought":true}]}}]}}"#,
+        r#"{"response":{"candidates":[{"finishReason":"STOP"}]}}"#,
+        r#"{"response":{"usageMetadata":{"promptTokenCount":5,"cachedContentTokenCount":0,"candidatesTokenCount":2,"thoughtsTokenCount":1,"totalTokenCount":8}}}"#,
+    ]
+    .iter()
+    .map(|frame| format!("data: {frame}\n\n"))
+    .collect::<String>();
+    let gateway = Replay::start(vec![Reply::stream(
+        "/v1internal:streamGenerateContent?alt=sse",
+        body,
+    )])
+    .await;
+    let route = antigravity::route(antigravity::Config {
+        access: Some(Credential::value("synthetic-key")),
+        base_url: Some(gateway.base.clone()),
+        ..Default::default()
+    });
+    let mut request = Request::new(route.model("claude-sonnet-5-5"));
+    request.messages.push(Message::user("Hi"));
+    let response = Executor::new(gateway.client()).generate(&request).await;
+    let requests = gateway.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .headers
+            .contains("authorization: Bearer synthetic-key\r\n")
+    );
+    assert!(requests[0].body.contains(r#""model":"claude-sonnet-5-5""#));
+
+    let response = response.unwrap();
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    assert_eq!(response.text().as_str(), Some("Answer"));
+    let usage = response.usage.as_ref().unwrap();
+    assert_eq!(usage.cache_read_input_tokens, Some(0.0));
+    assert_eq!(usage.reasoning_tokens, Some(1.0));
+    assert_eq!(usage.visible_output_tokens(), 2.0);
+    assert_eq!(usage.total_tokens, Some(8.0));
+    let thinking: Vec<_> = response
+        .message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            Part::Reasoning(part) => Some((part.text.as_str(), part.provider_metadata.as_ref())),
+            _ => None,
+        })
+        .collect();
+    let signature = parse_json(r#"{"google":{"thoughtSignature":"sig-first"}}"#).unwrap();
+    assert_eq!(
+        thinking,
+        [
+            (Some("First thought"), Some(&signature)),
+            (Some("Unsigned thought"), None)
+        ]
+    );
+
+    request.messages.push(response.message);
+    request.messages.push(Message::user("Continue"));
+    let replay = request.model.route.prepare(&request).unwrap().encoded_body;
+    assert!(
+        replay.contains(r#""text":"First thought","thought":true,"thoughtSignature":"sig-first""#)
+    );
+    assert!(!replay.contains("Unsigned thought"));
+}
 
 struct SyntheticClaudeAccount;
 impl ycoding_ai::claude_code::Account for SyntheticClaudeAccount {
@@ -522,6 +596,45 @@ fn test_041_lossless_canonical_request_bytes_and_digest_restore_after_overlay_ch
     input.tools.clear();
     assert_eq!(route.prepare(&input).unwrap().encoded_body, baseline);
     assert_eq!(stringify_json(&parse_json(&baseline).unwrap()), baseline);
+}
+
+#[tokio::test]
+async fn openai_websocket_reuses_assistant_output_from_terminal_snapshot() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{accept_async, tungstenite::Message as Frame};
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut common = Config::new(Auth::bearer(Credential::value("synthetic-key")));
+        common.base_url = Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(socket).await.unwrap();
+            let initial = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(!initial.contains("previous_response_id"));
+            socket.send(Frame::Text(r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","id":"msg","status":"completed","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}}"#.into())).await.unwrap();
+            let followup = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let body: serde_json::Value = serde_json::from_str(&followup).unwrap();
+            assert_eq!(body["previous_response_id"], "resp_1");
+            assert_eq!(body["input"].as_array().unwrap().len(), 1);
+            assert_eq!(body["input"][0]["content"][0]["text"], "next");
+            socket.send(Frame::Text(r#"{"type":"response.completed","response":{"id":"resp_2"}}"#.into())).await.unwrap();
+        });
+        let mut request = Request::new(providers::openai("gpt-5.6", OpenAIConfig {
+            common, organization: None, project: None, transport: Transport::WebSocket,
+        }));
+        let options = |boundary| Some(parse_json(&format!(r#"{{"openai":{{"store":false,"responsesWebSocket":{{"sessionKey":"fixture-session","fingerprint":"same","messageBoundary":{boundary}}}}}}}"#)).unwrap());
+        request.messages.push(Message::user("hello"));
+        request.provider_options = options(1);
+        let executor = Executor::new(Executor::http_client().unwrap());
+        let response = executor.generate(&request).await.unwrap();
+        assert_eq!(response.text().as_str(), Some("answer"));
+        request.messages.push(response.message);
+        request.messages.push(Message::user("next"));
+        request.provider_options = options(3);
+        executor.generate(&request).await.unwrap();
+        server.await.unwrap();
+    }).await.unwrap();
 }
 
 #[tokio::test]

@@ -51,7 +51,7 @@ YCoding resolves directories through `xdg-basedir` and appends the `ycoding` nam
 
 ### Native Interaction helper
 
-On macOS, the built executable resolves `YCoding Interaction.app` beside itself. The helper must match the pinned YCoding release certificate and its bundle identifier `app.ycoding.interaction`; there is no runtime path or trust override. Chrome profile enrollment requires the service on `127.0.0.1` and this helper, which shows the consent panel for each new Chrome profile. When the YCoding service runs as a launchd agent, macOS attributes the helper's Accessibility access to `ycoding`, the CLI binary that starts the helper: **Privacy & Security > Accessibility** lists and controls the grant under `ycoding`, not under YCoding Interaction. Enable `ycoding` there before approving a macOS window. See [Chrome setup](./browser-extension.md#connect-chrome) for setup and [Session Interaction](../specs/interaction.md) for approval and control.
+On macOS, the built executable resolves `YCoding Interaction.app` beside itself. The helper must match the pinned YCoding release certificate and its bundle identifier `app.ycoding.interaction`; there is no runtime path or trust override. The Chrome extension connection is available only on `127.0.0.1` and only if the helper passes its startup check. The helper shows the consent panel for each new Chrome profile. When the YCoding service runs as a launchd agent, macOS attributes the helper's Accessibility access to `ycoding`, the CLI binary that starts the helper: **Privacy & Security > Accessibility** lists and controls the grant under `ycoding`, not under YCoding Interaction. Enable `ycoding` there before approving a macOS window. See [Chrome setup](./browser-extension.md#connect-chrome) for setup and [Session Interaction](../specs/interaction.md) for approval and control.
 
 `bun run build:tui` builds the executable, the signed macOS Interaction helper, and the bundled Chrome extension in `dist/tui/<target>/bin`. `bun run install:local` installs that build under `~/.local/bin` on macOS and Linux. On macOS both signatures must match the release certificate before replacement. `--preserve-computer-helper` retains the existing signed Interaction helper without copying, replacing or launching it; its signature must verify before staging. An incomplete build or an invalid signature leaves the existing installation in place.
 
@@ -236,7 +236,9 @@ The run holds every `session.step.failed` event of error type `provider.invalid-
 
 ## Terminal installation and commands
 
-On a new installation, `curl -fsSL https://ycoding.althenia.app/install.sh | sh` selects the highest stable release and installs a checksum-verified Rust executable in `~/.local/bin`. The installer refuses to replace a Bun executable or start over when it finds Bun data without a Rust store. Use `YCODING_VERSION=0.12.2 sh install.sh` to keep Bun, or `sh install.sh --replace-bun` for a clean Rust install that leaves Bun data on disk. Run these commands with the downloaded installer. Installation does not require a separate Bun runtime. The installer adds the binary directory to PATH only when needed; unsupported shells receive manual PATH guidance.
+The maintained installer and CLI updater require Apple Silicon for v0.13.0 and for v0.13.2 or later. On Intel macOS or Linux x64, select a historical version with a matching archive, such as v0.13.1. The shell installer takes `YCODING_VERSION`; `ycoding update` takes `--version`.
+
+On a new installation, `curl -fsSL https://ycoding.althenia.app/install.sh | sh` selects the newest stable Rust release and installs a checksum-verified executable in `~/.local/bin`. It stops if no stable Rust release is available. The installer refuses to replace a Bun executable or start over when it finds Bun data without a Rust store. Use `YCODING_VERSION=0.12.2 sh install.sh` to keep Bun, or `sh install.sh --replace-bun` for a clean Rust install that leaves Bun data on disk. Run these commands with the downloaded installer. Installation does not require a separate Bun runtime. The installer adds the binary directory to PATH only when needed; unsupported shells receive manual PATH guidance.
 
 `ycoding` opens the interactive terminal interface. `ycoding --model <[profile#]provider/model[#variant]> "prompt"` executes a direct non-interactive run instead. `ycoding run --help` lists the explicit run command's options; `--config <file>` and `--isolated` give one run its own configuration document and data directory (see [per-run configuration and isolated runs](#per-run-configuration-and-isolated-runs)). These paths share the existing durable Session execution and permission handling.
 
@@ -247,6 +249,8 @@ Managed and private servers run the native runtime payload, not an in-process Ja
 Packaged frontends validate and extract their embedded runtime payload. Source execution uses `YCODING_RUNTIME_EXECUTABLE` when explicitly supplied; otherwise it reads the configured Cargo target directory and selects the platform's debug runtime executable. Runtime selection never builds an executable or substitutes a different toolchain, target, or cache location. Missing metadata or an unavailable executable fails startup.
 
 Rust uses `core.redb` in the stable runtime data directory, `ycoding.redb` in the beta data directory, and `ycoding-<channel>.redb` in other channels. Creating the Rust store does not import Sessions from `ycoding.db` or change Bun's database or its sidecars. `YCODING_DISABLE_CHANNEL_DB=1` or `true` selects the stable store name for a named channel; beta keeps its own slot. `YCODING_DB` selects an explicit native store path (relative paths resolve from the runtime data directory) or `:memory:`. An existing SQLite file at an explicitly selected path is rejected without migration.
+
+After an unclean shutdown, startup recovers a temporary copy of the native store in the same directory. It replaces the original only after recovery and store validation succeed. A current-format pre-prune backup with a matching completion marker and store identity is valid on its own. When a pre-upgrade copy is present, startup also verifies the backup against that copy.
 
 `ycoding decision list [--json]` lists [pending decisions](#pending-decisions) and their decide commands.
 
@@ -315,9 +319,11 @@ Settled, family, and timeout results include a bounded work assessment, refreshe
 
 **Keep machine awake** controls the backend, not the viewing browser. Toggle its manual preference with `/keep-awake`, the TUI palette, or web **Settings → Machine**. Effective keep-awake is the manual preference OR any deferred Session family. Turning the preference off while defer is active retains the hold until the last family wakes. The manual preference starts off on every backend start; durable deferred families rehydrate their holds.
 
-On macOS, `/usr/bin/caffeinate -d -i -w <pid>` holds idle system and display sleep. While effective keep-awake is on, YCoding declares user activity immediately and every second through `IOPMAssertionDeclareUserActivity`, tracking its returned assertion ID. This API can power on a dark display. Each process owns its display and activity assertions independently of the shared lid lock. Disable, inhibitor failure, and shutdown release its activity assertion. Status `display` reports the display inhibitor; `activity` reports native declaration success, failure, or unavailable support. Neither field reports whether the screen is unlocked. Missing fields are unreported, not active. Deliberate locks, an already-locked screen, and managed security policy remain authoritative; YCoding sends no synthetic input, unlock request, or security-preference write. Automatic-lock prevention requires verification against this Mac's existing idle screensaver and lock settings; assertion success alone does not establish it.
+On macOS, `/usr/bin/caffeinate -d -i -w <pid>` holds idle system and display sleep for the backend. Status `display` reports the display inhibitor independently of lid control. The Bun backend also declares user activity immediately and every second while keep-awake is active. It releases that assertion on disable, inhibitor failure, and shutdown. Bun reports native activity assertion results in `activity`; Rust leaves that field unreported. A display hold does not show whether the screen is unlocked. Deliberate locks, an already-locked screen, and managed security policy remain in effect. YCoding sends no synthetic input or unlock request.
 
-Unprivileged IOKit selector `kPMSetClamshellSleepState` (12) on `IOPMrootDomain` controls lid-closed sleep and is reapplied every second on AC or battery. Only the exclusive global-state lid-lock owner arms or disarms lid control. Disable and shutdown release its claim; startup restores normal lid sleep before rehydration only for an armed record left by a dead holder. A non-owner never changes a live owner's lid control. An unavailable Node FFI reports unsupported without preventing Session construction. With the one-time sudoers rule installed by `ycoding keep-awake setup`, the lid-lock owner also runs `sudo -n /usr/bin/pmset -a disablesleep 1` when effective keep-awake turns on and `... disablesleep 0` when it turns off or the backend stops. The rule permits only those two commands without a password; removal is `sudo rm /etc/sudoers.d/ycoding-keep-awake`. While the system part is `on`, choosing Sleep and low-battery sleep do not sleep the machine. Without the rule the system part reads `setup`; macOS can clear the unprivileged lid flag during power-source, display, or wake changes and sleep immediately. The armed record stores the system hold; startup restores system sleep for a record left by a dead holder, and a failed restore reports `error` with the restore command. Physical closed-lid operation on AC, battery, and power transitions requires device verification. Protection requires a powered, running Mac and healthy backend; shutdown or depleted power stops execution. Battery operation drains the battery and a closed lid traps heat. Linux and Windows report unsupported.
+On macOS, the backend that owns the shared lid lock sets an unprivileged lid-sleep flag and clears it when keep-awake ends. macOS can clear this flag during power-source, display, or wake changes. Rust reports the result of setting the flag in `lid` and does not hold system sleep. A `lid` value of `on` does not confirm that the Mac will stay awake with its lid closed. Physical closed-lid operation on AC, battery, and power transitions requires device verification. Battery operation drains the battery and a closed lid traps heat. Linux and Windows report keep-awake as unsupported.
+
+The Bun backend also supports an optional system sleep hold. With the sudoers rule installed by `ycoding keep-awake setup`, the lid-lock owner runs `sudo -n /usr/bin/pmset -a disablesleep 1` when keep-awake turns on and `... disablesleep 0` when it turns off or the backend stops. The rule permits only those two commands without a password; removal is `sudo rm /etc/sudoers.d/ycoding-keep-awake`. While `system` is `on`, choosing Sleep and low-battery sleep do not sleep the machine. Without the rule `system` reads `setup`. The armed record stores the system hold so startup can restore normal sleep after an owner exits unexpectedly.
 
 
 Web **Settings → Machine** presents machines in a horizontal row with their online state and a Connect action. Double-click a displayed name or activate its **Edit name** button to edit it in place; Enter or Save applies the name after account confirmation and Escape or Cancel discards it. Empty input or the hostname clears the alias. Display aliases are trimmed, single-line names of 1–48 characters stored against the stable device ID in the owner's account and shared across browsers through account reads. Saving requires an authenticated same-origin request for a nonrevoked device; offline devices can be renamed. The real hostname remains unchanged and visible. Failed saves preserve the draft and reported name; uncertain requests are not replayed automatically. Browser-local names are not read or imported.
@@ -339,6 +345,8 @@ The TUI palette, Status dialog, and web control report **Checking** until the ba
 After `ycoding update` installs a release, it applies the release to the running background server without opening the TUI. It looks for a background server of any version; when none is running it prints `No background server is running; nothing to restart`. Otherwise it reads the server's work with `GET /api/session/outstanding` and counts the Sessions in its `running` list: Sessions with an executing drain or a live background shell. When none is running it restarts the server through the managed restart that `ycoding service restart` uses, so the replacement starts from the newly installed executable, and prints `Restarted the background server`. Admitted inputs, settled shell notices, subagent notices, and active goals that are not running do not delay the restart. A restart interrupts executing Sessions and a server start never resumes them, so a server with running Sessions keeps running: the command prints how many Sessions have running work and that `ycoding service restart` applies the update once they finish. `ycoding update --force` (`-f`) restarts the server even while Sessions are running: it prints `Interrupting <n> running Session(s) to restart the background server...` with the number of running Sessions read just before the restart, then `Restarted the background server`; without running Sessions the flag changes nothing. When the outstanding-work read fails or takes longer than five seconds, an unforced update leaves the server running and reports `ycoding service restart`. With `--force`, the command reports that running work could not be checked and restarts anyway, potentially interrupting it. Neither outcome changes the exit status. A failed restart leaves the update installed, reports the failure and `ycoding service restart` on standard error, and exits with status 1. A failed or rolled-back install, and an installation that is already current, never query or restart the server. The executable that runs `ycoding update` performs these steps, not the release it installs, so an update run by a release without them requires `ycoding service restart` to apply the installed release to a running server.
 
 The background update check resolves the newest release from the same GitHub Releases source and only announces its availability with the explicit `ycoding update` command. It never downloads release assets, installs an update, replaces executables, or restarts the application. An omitted `autoupdate`, `true`, and `"notify"` all enable notice-only checks for patch, minor, and major releases; `false` disables the check. Installation requires the user to run `ycoding update`.
+
+After the managed service accepts a stop, `ycoding service stop` and `ycoding service restart` wait up to two minutes for the process to exit. The HTTP listener can close before the service finishes writing and releases the store. If the process is still running at the deadline, the command fails without killing it or starting a replacement.
 
 ### Desktop client transport
 
@@ -1151,6 +1159,16 @@ YCoding reads the `ycoding` configuration namespace only. Copy required MCP defi
 
 ## Providers and models
 
+Connect menus list **OpenAI** (`openai`), **Claude** (`anthropic`), **Antigravity**
+(`antigravity`), **OpenRouter** (`openrouter`), and **Custom OpenAI-compatible Endpoint**, in
+that order. Configure a custom endpoint with its own provider ID, an OpenAI-compatible package,
+and an explicit `settings.baseURL`. Desktop and Web can connect profiles for endpoints already
+configured on the machine; add a new endpoint in the machine’s configuration or terminal `/connect`.
+A compatible endpoint can use an API key, or no credential if the endpoint allows it. An explicit
+compatible route under `openai` requires a base URL and cannot use a ChatGPT OAuth profile.
+Unavailable provider selections fail instead of changing the configured selection. Stored credentials,
+Session history, and catalog metadata for other provider IDs remain readable without migrating their IDs.
+
 Provider entries support:
 
 - `name`;
@@ -1159,7 +1177,7 @@ Provider entries support:
 - request `settings`, `headers`, and `body` overlays;
 - named `models`.
 
-The TUI's `/connect` menu includes a Custom OpenAI-compatible endpoint option. Its dialog writes a provider into the existing global
+The terminal’s `/connect` menu includes **Custom OpenAI-compatible Endpoint**. Its dialog writes a provider into the existing global
 `ycoding.json` or `ycoding.jsonc` (preferring JSON when both exist), or creates `ycoding.json`
 when neither exists. It preserves unrelated provider fields and model entries, and allows an
 optional `openai-models` catalog source plus model entries with required IDs and optional names,
@@ -1507,26 +1525,11 @@ Schema-invalid calls return tool errors identifying the field path, expected sha
 
 ### Muse (Meta)
 
-The builtin `muse` provider supports a **Meta Muse Code account** or a **Meta Model API key**. Run `ycoding`, open `/connect`, choose **Muse (Meta)**, and name the profile:
-
-- **Meta Muse Code account** starts Meta's OAuth device flow. Open the displayed verification URL and enter the code; YCoding polls until authorization succeeds, is denied, or expires. Access tokens and optional refresh tokens stay in YCoding's credential store.
-- **Meta Model API key** stores a direct key; alternatively set `META_API_KEY` in the server process environment. Direct keys use `https://api.meta.ai/v1` and skip account key minting.
-
-Native and Node builds embed `YCODING_MUSE_CLIENT_ID` and optional `YCODING_MUSE_CLIENT_SECRET` from the build environment; runtime values are ignored. The TUI release build receives the same-name GitHub Actions secrets. An empty or omitted secret selects a public client that sends only `client_id`; a nonempty secret also sends `client_secret`. Source runs without an embedded client ID reject device sign-in before making an HTTP request. Embedded credentials can be extracted from distributed artifacts.
-
-For an account, YCoding lazily mints an inference key with `POST https://api.meta.ai/muse-code/key` using the Meta access token and `{"onboard":false}`. A response requiring payment or reporting an inactive subscription fails with a subscription/payment setup message and the action URL when supplied. The key and returned base URL are cached only in memory for that credential ID and generation. An inference HTTP 401 remints once and retries once; a second rejection requires re-login. Direct-key requests do not remint.
-
-Model discovery reads `GET <origin of base URL>/muse-code/models` on connection startup or change and reconciles stored credentials every minute. OAuth discovery remints the key on HTTP 401 with a bounded retry. Base URLs are normalized, falling back to `https://api.meta.ai/v1` when unrecognized. Model data comes from each row's `metadata["muse-code"]`: names use `name` when present, otherwise the row's `id`, release dates use `release_date`, and input/output capabilities use `modalities`. Hidden models, non-tool models, models without text output, and rows without integer `limit.context` and `limit.output` are skipped with a warning; limits are never inferred. Failed discovery retains only the same account's existing inventory and retries on reconciliation. Effort choices follow the catalog's `variants` keys in catalog order, including `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra` when advertised. Each variant sends its catalog `reasoningEffort`; the default effort comes from `options.reasoningEffort` and is omitted when absent. Catalog temperature and top-p hints are not sent.
-
-Inference uses streaming OpenAI Responses with `store: false`, encrypted reasoning, automatic reasoning summaries, full-input replay, and YCoding's Session-scoped prompt cache key. The surface maps `x-client-id` to `tbh:tui`, `tbh:exec`, `tbh:desktop`, or `tbh:serve`. Muse session and thread UUID headers derive from the Session, with a process UUID fallback outside a Session; internal YCoding headers are stripped. `x-tbh-contributor-mode` is `1` for `-contributor` models, `0` for standard models, and omitted for `-internal` models. `tool_choice` is normalized to `auto` only on live `/responses`. Provider thoughts remain reasoning in the transcript. Commentary message phases, function tool calls, cached-input usage, and reasoning-token usage use the Responses adapter. Trailing `response.subscription_usage` events update subscription quota without changing inference bytes: the reported window duration supplies its label (300 minutes is a **5-hour window**), alongside **Weekly** usage and reset times. These snapshots have source `response_stream` and stability `observed`; they are isolated per credential profile, while environment-key observations remain unbound.
-
-Tool use differs by credential type. For a Meta Muse Code account, YCoding function tool declarations are sent under a private wire namespace; replayed tool calls use the same namespace, and incoming tool calls are mapped back to the canonical YCoding tool names. Runtime tool names, Session transcript, and history stay canonical. Direct Meta Model API key requests send canonical tool names unchanged. Offline fixtures establish this request and stream mapping, not live gateway acceptance.
-
-Limits: account token refresh is unsupported. Tokens with a reported expiry, or tokens rejected by Meta, require re-login through `/connect` → **Muse (Meta)**. When authorization reports no expiry, YCoding stores expiry as unknown. Minted key lifetime is unknown; YCoding relies on the bounded HTTP 401 remint rather than a guessed expiry. Model cost is unreported. Key minting supplies initial `subs_usage` windows and `subs_tier_name`; the latter appears in the safe label `Muse (Meta) · <tier>`, never from `subscription.tier`. Trailing stream observations update quota, preserving overage percentages above 100%. Observations are retained only in memory; account-bound observations are shared across Locations on the same backend, while environment-key observations stay Location-local. Ordinary quota reads do not mint keys. Explicit quota refresh for a stored OAuth account mints at most once every 60 seconds; direct keys never mint. The quota view keeps Muse visible before its first observation with a next-response message and no numeric quota. Missing metrics stay absent rather than becoming zero; catalog rows do not establish pricing or remaining usage.
+Muse uses the build-time `YCODING_MUSE_CLIENT_ID` and optional `YCODING_MUSE_CLIENT_SECRET` for account sign-in. Release builds embed these values in the native runtime and TUI from same-name GitHub Actions secrets.
 
 ### Antigravity
 
-The builtin `antigravity` provider runs models from a Google account's Antigravity subscription through Antigravity's Cloud Code gateway, presenting the Antigravity Hub client identity (`antigravity/hub/2.28.2`). Use it only with a Google account you own; Google may change or restrict that gateway without notice. Native and Node builds embed the nonempty `YCODING_ANTIGRAVITY_CLIENT_ID` and `YCODING_ANTIGRAVITY_CLIENT_SECRET` values supplied in the build environment, using a Google OAuth client authorized for that gateway. Authorization, code exchange, and refresh use only that embedded pair; runtime environment values are ignored. Changing the pair requires rebuilding. The TUI release build receives the same-name GitHub Actions secrets. Embedded credentials are extractable from distributed artifacts and are not secure secret storage. To connect, run `ycoding`, open `/connect`, choose **Antigravity**, and name the profile:
+The builtin `antigravity` provider runs models from a Google account's Antigravity subscription through Antigravity's Cloud Code gateway, presenting the Antigravity Hub client identity (`antigravity/hub/2.28.2`). Use it only with a Google account you own; Google may change or restrict that gateway without notice. Native and Node builds embed the nonempty `YCODING_ANTIGRAVITY_CLIENT_ID` and `YCODING_ANTIGRAVITY_CLIENT_SECRET` values supplied in the build environment, using a Google OAuth client authorized for that gateway. Authorization, code exchange, and refresh use only that embedded pair; runtime environment values are ignored. Changing the pair requires rebuilding. The native runtime and TUI release builds embed these values and the Muse client values from same-name GitHub Actions secrets. The release build fails if the Antigravity pair or Muse client ID is missing or not embedded in the staged native runtime; the Muse client secret is optional. Embedded credentials are extractable from distributed artifacts and are not secure secret storage. To connect, run `ycoding`, open `/connect`, choose **Antigravity**, and name the profile:
 
 - **Google account (Antigravity subscription)** starts Google's OAuth flow with the embedded client, PKCE (S256), offline access, and the `cloud-platform`, `userinfo.email`, `userinfo.profile`, `cclog`, and `experimentsandconfigs` scopes. The browser returns to a one-time listener on `http://localhost:51121/oauth-callback`. Missing, partial, or empty embedded configuration permits startup but rejects sign-in before opening the listener and rejects code exchange or token refresh before an HTTP request. Source runs without build-time injection have the same connection-time rejection. Access and refresh tokens stay in YCoding's credential store, and YCoding refreshes the access token before expiry.
 
@@ -1548,23 +1551,7 @@ Subscription quota appears in the TUI and web Usage views with source `provider_
 
 ### Cursor
 
-The `cursor` provider runs models from a Cursor subscription through YCoding's native Cursor client, which speaks Cursor's private Connect-RPC agent protocol with a CLI-shaped client identity. Use it only with a Cursor account you own; Cursor may change or restrict that protocol without notice.
-
-Connect it with `ycoding auth login` (or `/connect`) and choose **Cursor**:
-
-- **Cursor account (browser login)** opens Cursor's PKCE sign-in page and stores the returned access and refresh tokens; YCoding refreshes the access token within five minutes of its expiry.
-- **Cursor API key (crsr\_…)** stores a key from cursor.com settings; the package exchanges it for an access token and refreshes that token itself.
-- `CURSOR_API_KEY` in the environment is used as a connection without storing it.
-
-Credentials stay in YCoding's integration store; YCoding never writes them to Protocol, events, or logs. Model discovery, the model cache (`cursor-models.json`), Cursor project metadata (`projects/<slug>/`), and 24-hour conversation snapshots (`cursor-conversations/`) live under `$XDG_CACHE_HOME/ycoding/cursor`.
-
-The Cursor request context reads project `.ycoding` configuration up to the filesystem root and YCoding's global configuration, including `ycoding.json` and `ycoding.jsonc`. It can discover `.claude/skills` and `.agents/skills` from the project ancestry and home directory, but sends only skill paths and descriptions in provider context: activated skill content still comes from the Session's instructions. This filesystem collector does not see inline or explicit `YCODING_CONFIG` sources or Location-scoped configuration overrides, so those sources may not appear in provider-side resource hints. Cursor's project metadata stays in YCoding's cache, not in the repository. These context sources do not grant tool authority or replace the Session's Location.
-
-The Cursor adapter appends a stable SYSTEM instruction after the existing system content: identify as an AI agent rather than Cursor, follow user instructions within higher-priority instructions, permissions and guardrails, and use only declared tools and MCP capabilities. It requires task-relevant authorized use before claiming a declared capability is unavailable, distinguishes permission denial from unavailability, and prohibits unrelated probes, repeated denied actions and invented capabilities. This supplement applies only to the Cursor provider package; it does not change durable Session instructions, tool discovery or permissions.
-
-YCoding discovers the account's models when the connection starts or changes, and reconciles the stored connection every minute, so a connection made by another YCoding process is picked up without restarting. A failed discovery keeps the models already published and is retried by the next reconcile; with no usable connection, or after failed discovery with no cached list and nothing published yet, the provider has no models. Each advertised context size is a distinct catalog model: the base size uses `<model>`, and alternatives use a size suffix such as `<model>-500k` or `<model>-1m`. When Cursor offers effort choices, their IDs are `low`, `medium`, `high`, or `xhigh`; selecting one sends its full source-offered parameter tuple, including context size. A single non-effort tuple is the model's setting rather than an extra picker choice. Fast tuples use a separate `<model>-fast` entry, with a distinct cost only when Cursor publishes one. Base entries use Cursor's advertised context (200,000 when unpublished, 256,000 for `default`) and a 32,000 output limit; 1M entries use a 128,000 output limit. An explicitly saved old variant label that is not offered remains unavailable until the user selects a current choice; YCoding does not silently remap it. Image input is advertised only when Cursor's model list reports image support. Costs are the package's published Cursor token rates; they are local estimates, not Cursor billing.
-
-Limits: Cursor-native interactions without a YCoding tool (interactive background-shell input, image generation, native web, pull-request, MCP-resource download, and source-control requests) are declined to Cursor and the Run continues. Web search and fetch reach Cursor only when the agent advertises `websearch` or `webfetch` as direct tools. A Run held open with no tool result for 10 minutes is closed and the next step rebuilds from history.
+The `cursor` identity remains in stored credentials and Session history. It is not a runnable provider.
 
 Model entries support:
 
@@ -1596,93 +1583,7 @@ connection change, or `POST /api/provider/refresh` discovers again.
 
 ### Runpod Serverless Jobs workers
 
-Select **Runpod Serverless endpoint** from `/connect` to add each Jobs endpoint as a
-separate provider ID. Enter its endpoint-root URL, choose the `vllm` or `ollama`
-worker, and add the served model ID. The dialog highlights the selected worker
-with a filled background. For vLLM, use the exact name served by the
-worker (including any served-name override); for Ollama, the model entry labels
-the worker-configured model. Enable tool calling for the entry only when the
-deployed model and worker support it. Name the endpoint's credential profile and
-enter a Runpod API key; additional profiles for that provider can be selected
-and activated through `/connect`. Give each endpoint a distinct provider ID to
-show all configured endpoint models in the model picker and switch between them
-without changing the endpoint configuration. Endpoint registration does not
-enumerate an account's deployments or discover model IDs automatically.
-
-For Runpod Serverless Jobs endpoints running `runpod-workers/worker-ollama` or
-`runpod-workers/worker-vllm`, select `@ycoding-ai/ai/providers/runpod` and
-set `settings.worker` explicitly to `ollama` or `vllm`. Set `settings.baseURL` to the
-endpoint root `https://api.runpod.ai/v2/<ENDPOINT_ID>` (not `/runsync`, `/openai/v1`,
-or a load-balancer URL). Supply `RUNPOD_API_KEY` in the process environment or
-configure `settings.apiKey`. Example for the Ollama worker:
-
-```jsonc
-{
-  "providers": {
-    "runpod": {
-      "package": "@ycoding-ai/ai/providers/runpod",
-      "settings": { "worker": "ollama", "baseURL": "https://api.runpod.ai/v2/<ENDPOINT_ID>" },
-      "models": {
-        "worker": {
-          "name": "Ollama worker",
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
-          "limit": { "context": 32768, "output": 4096 },
-        },
-      },
-    },
-  },
-}
-```
-
-For the vLLM worker, use the same package and endpoint-root format:
-
-```jsonc
-{
-  "providers": {
-    "runpod-vllm": {
-      "package": "@ycoding-ai/ai/providers/runpod",
-      "settings": { "worker": "vllm", "baseURL": "https://api.runpod.ai/v2/<ENDPOINT_ID>" },
-      "models": {
-        "worker": {
-          "modelID": "<SERVED_MODEL_NAME>",
-          "name": "vLLM worker",
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
-        },
-      },
-    },
-  },
-}
-```
-
-Set `modelID` to the model name served by vLLM and set `capabilities.tools`
-according to the deployed model. Tool calling requires the worker's vLLM server
-to be configured for the model's tool format, including `ENABLE_AUTO_TOOL_CHOICE`
-and an appropriate `TOOL_CALL_PARSER` for automatic tool calls. Set model
-context/output limits to the deployed model's actual limits; the Ollama example
-numbers are illustrative, not discovered by the adapter.
-
-Both worker types send non-streaming text chat through `POST /runsync` and yield
-output only when the job completes. Ollama uses `input.messages` and `input.options`,
-supports automatic function tools when the deployed model supports them, and uses
-the worker-configured `HF_MODEL`/`OLLAMA_MODEL`. It sends the initial system
-instruction first and represents later instruction updates as escaped user text
-in their chronological positions. vLLM uses its generic
-`input.route: "/v1/chat/completions"` proxy and an OpenAI Chat request body:
-model name, messages, tool definitions, tool-call history, tool results, and
-generation options. It parses vLLM's non-streaming Chat completion response and
-normalizes tool calls and usage. Ollama does not support required/named tool choice;
-structured output, media, and streaming are unsupported in this adapter. When
-`/runsync` returns `IN_QUEUE` or `IN_PROGRESS`, the adapter polls
-`GET /status/<job-id>` once per second until the job completes or fails; it
-does not resubmit the prompt. Interrupting the Session stops the wait.
-
-The Jobs routes send no OpenAI prompt-cache options. vLLM's automatic prefix
-cache is configured on the worker, not through this client; YCoding reports
-cached prompt tokens only when the worker includes `usage.prompt_tokens_details.cached_tokens`.
-Ollama's model store/keep-alive and Runpod's cached model downloads are distinct
-from prompt-prefix caching; Ollama worker responses do not report cache-hit tokens.
-
-OpenCode Zen and OpenCode Go remain external provider identities. Their provider IDs, URLs, credentials, and model selectors are not renamed to YCoding.
+Runpod Jobs routes, OpenCode Zen, and OpenCode Go are not runnable provider choices. Their existing IDs and stored history are unchanged. An endpoint that directly exposes an OpenAI-compatible API can be configured as a custom endpoint with its own ID.
 
 ## Formatter, LSP, attachment, and output settings
 

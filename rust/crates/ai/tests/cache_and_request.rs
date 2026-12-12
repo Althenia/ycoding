@@ -36,6 +36,116 @@ fn markers(body: &ycoding_schema::JsonValue) -> usize {
 }
 
 #[test]
+fn openai_fast_model_preserves_effort_and_other_model_ids() {
+    for family in ["sol", "astra"] {
+        let base = format!("gpt-6.2-{family}");
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let route = Route::openai_responses();
+            let mut request = Request::new(route.model(format!("{base}-fast")));
+            request.provider_options = Some(
+                parse_json(&format!(r#"{{"openai":{{"reasoningEffort":"{effort}"}}}}"#)).unwrap(),
+            );
+            let body = route.prepare(&request).unwrap().encoded_body;
+            assert!(body.contains(&format!("\"model\":\"{base}\"")), "{body}");
+            assert!(body.contains("\"service_tier\":\"priority\""), "{body}");
+            assert!(body.contains(&format!("\"effort\":\"{effort}\"")), "{body}");
+        }
+        for suffix in ["", "-pro", "-ultrafast"] {
+            let route = Route::openai_responses();
+            let id = format!("{base}{suffix}");
+            let body = route
+                .prepare(&Request::new(route.model(id.clone())))
+                .unwrap()
+                .encoded_body;
+            assert!(body.contains(&format!("\"model\":\"{id}\"")), "{body}");
+            assert!(!body.contains("\"service_tier\":\"priority\""), "{body}");
+        }
+    }
+    for id in ["other-fast", "gpt-6.2-other-fast", "gpt-6.2-sol-pro-fast"] {
+        let route = Route::openai_responses();
+        let body = route
+            .prepare(&Request::new(route.model(id)))
+            .unwrap()
+            .encoded_body;
+        assert!(body.contains(&format!("\"model\":\"{id}\"")), "{body}");
+        assert!(!body.contains("\"service_tier\":\"priority\""), "{body}");
+    }
+    let mut route = Route::openai_responses();
+    route.id = "openai-codex-responses".into();
+    let mut request = Request::new(route.model("gpt-6.1-terra-fast"));
+    request.provider_options = Some(parse_json(r#"{"openai":{"serviceTier":"flex"}}"#).unwrap());
+    let body = route.prepare(&request).unwrap().encoded_body;
+    assert!(body.contains("\"model\":\"gpt-6.1-terra\""), "{body}");
+    assert!(body.contains("\"service_tier\":\"flex\""), "{body}");
+    let mut route = Route::openai_responses();
+    route.id = "openai-compatible-responses".into();
+    let body = route
+        .prepare(&Request::new(route.model("gpt-6.2-sol-fast")))
+        .unwrap()
+        .encoded_body;
+    assert!(body.contains("\"model\":\"gpt-6.2-sol-fast\""), "{body}");
+    assert!(!body.contains("\"service_tier\":\"priority\""), "{body}");
+}
+
+#[test]
+fn gpt_62_responses_effort_updates_respect_mode_and_provider() {
+    for family in ["sol", "astra"] {
+        let base = format!("gpt-6.2-{family}");
+        assert_eq!(ycoding_ai::effort::default_effort(&base), None);
+        assert_eq!(
+            ycoding_ai::effort::default_effort(&format!("{base}-fast")),
+            None
+        );
+        for suffix in ["", "-fast"] {
+            for next in ["low", "medium", "high", "xhigh", "max"] {
+                let route = Route::openai_responses();
+                let mut request = Request::new(route.model(format!("{base}{suffix}")));
+                request.provider_options =
+                    Some(parse_json(r#"{"openai":{"reasoningEffort":"low"}}"#).unwrap());
+                let mut update = Message::new(Role::System, vec![]);
+                update.native = Some(
+                    parse_json(&format!(r#"{{"openai":{{"reasoningEffort":"{next}"}}}}"#)).unwrap(),
+                );
+                request.messages = vec![Message::user("first"), update, Message::user("second")];
+                let body = route.prepare(&request).unwrap().encoded_body;
+                assert!(
+                    body.contains(&format!(
+                        r#""type":"configuration_update","reasoning":{{"effort":"{next}"}}"#
+                    )),
+                    "{body}"
+                );
+                assert!(body.contains(r#""reasoning":{"effort":"low""#), "{body}");
+                assert!(!body.contains("context_management"), "{body}");
+            }
+        }
+        let route = Route::openai_responses();
+        let mut request = Request::new(route.model(base));
+        let mut update = Message::new(Role::System, vec![]);
+        update.native = Some(parse_json(r#"{"openai":{"reasoningEffort":"high"}}"#).unwrap());
+        request.messages = vec![Message::user("first"), update, Message::user("second")];
+        request.http.body = Some(parse_json(r#"{"service_tier":"ultrafast"}"#).unwrap());
+        assert!(
+            route
+                .prepare(&request)
+                .unwrap()
+                .encoded_body
+                .contains("configuration_update")
+        );
+        request.http.body = Some(parse_json(r#"{"reasoning":{"mode":"pro"}}"#).unwrap());
+        assert!(route.prepare(&request).is_err());
+        request.http.body = None;
+        request.model = ycoding_ai::providers::openrouter(
+            format!("openai/gpt-6.2-{family}"),
+            ycoding_ai::providers::OpenRouterConfig {
+                common: ycoding_ai::providers::Config::new(Auth::None),
+                reasoning: None,
+            },
+        );
+        assert!(request.model.route.prepare(&request).is_err());
+    }
+}
+
+#[test]
 fn cache_direct_compatible_auto_manual_cap_and_order() {
     let mut request = Request::new(Route::anthropic().model("claude-sonnet-4-5"));
     request.tools = vec![tool("lookup")];
@@ -455,6 +565,128 @@ fn public_openai_responses_endpoint_marks_every_candidate_without_prefix_reserve
             assert_eq!(marked(&request), (0..70).collect::<Vec<_>>());
             assert!(request.system[0].cache.is_some());
         }
+    }
+}
+
+#[test]
+fn volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes() {
+    use ycoding_ai::{antigravity, providers};
+
+    let config = providers::Config::new(Auth::bearer(Credential::value("fixture")));
+    let routes = [
+        (Route::openai_responses().model("gpt-5.5"), "input"),
+        (Route::openai_responses().model("gpt-6-luna"), "input"),
+        (Route::anthropic().model("claude-sonnet-4-5"), "messages"),
+        (
+            providers::openrouter(
+                "openai/gpt-6-luna",
+                providers::OpenRouterConfig {
+                    common: config.clone(),
+                    reasoning: None,
+                },
+            ),
+            "input",
+        ),
+        (
+            providers::compatible(
+                "fixture-model",
+                ycoding_schema::provider::Id("custom-fixture".into()),
+                providers::Config {
+                    base_url: Some("https://fixture.invalid/v1".into()),
+                    ..config
+                },
+                providers::Api::Chat,
+            )
+            .unwrap(),
+            "messages",
+        ),
+        (
+            antigravity::route(antigravity::Config {
+                access: Some(Credential::value("fixture")),
+                project: Some("fixture-project".into()),
+                session_id: Some("fixture-affinity".into()),
+                ..Default::default()
+            })
+            .model("gemini-4-hydrogen"),
+            "contents",
+        ),
+    ];
+    for (model, field) in routes {
+        let mut request = Request::new(model);
+        request.system = vec!["Required startup instructions".into()];
+        request.messages = vec![Message::user("Reusable task context")];
+        let route = request.model.route.clone();
+        let prepare = |request: &Request| {
+            let prepared = route.prepare(request).unwrap();
+            let body = serde_json::from_str::<serde_json::Value>(&prepared.encoded_body).unwrap();
+            let inner = if field == "contents" {
+                assert_eq!(body["project"], "fixture-project");
+                assert_eq!(
+                    body["request"]["sessionId"],
+                    antigravity::session_id("fixture-affinity", "gemini-4-hydrogen")
+                );
+                &body["request"]
+            } else {
+                &body
+            };
+            inner[field].as_array().unwrap().clone()
+        };
+        let prefix = prepare(&request);
+        for suffix in ["Current state: first", "Current state: changed"] {
+            let mut observation = Message::system(suffix);
+            observation.volatile = true;
+            request.messages.truncate(1);
+            request.messages.push(observation);
+            let wire = prepare(&request);
+            assert_eq!(wire.len(), prefix.len() + 1, "{}: {wire:?}", route.id);
+            assert_eq!(&wire[..prefix.len()], &prefix, "{}", route.id);
+            assert!(wire.last().unwrap().to_string().contains(suffix));
+        }
+    }
+}
+
+#[test]
+fn direct_responses_stored_chain_contains_one_system_item_and_keeps_its_key() {
+    use ycoding_ai::providers;
+
+    for transport in [providers::Transport::Http, providers::Transport::WebSocket] {
+        let mut request = Request::new(providers::openai(
+            "gpt-6-luna",
+            providers::OpenAIConfig {
+                common: providers::Config::new(Auth::bearer(Credential::value("fixture"))),
+                organization: None,
+                project: None,
+                transport,
+            },
+        ));
+        request.system = vec!["Required startup instructions".into()];
+        request.messages = vec![Message::user("First turn")];
+        request.tools = vec![tool("lookup")];
+        request.provider_options = Some(parse_json(r#"{"openai":{"store":true,"promptCacheKey":"session-fixture","promptCacheOptions":{"mode":"implicit","ttl":"30m"},"instructions":"Keep answers brief"}}"#).unwrap());
+        let shape = |request: &Request| {
+            let wire = request.model.route.prepare(request).unwrap();
+            assert_eq!(wire.url.host_str(), Some("api.openai.com"));
+            assert_eq!(wire.headers["authorization"], "Bearer fixture");
+            serde_json::from_str::<serde_json::Value>(&wire.encoded_body).unwrap()
+        };
+        let first = shape(&request);
+        request
+            .messages
+            .push(Message::assistant(vec![Part::Text("Reply".into())]));
+        request.messages.push(Message::user("Second turn"));
+        request.provider_options = Some(parse_json(r#"{"openai":{"store":true,"previousResponseId":"resp_fixture","continuationInputStart":2,"promptCacheKey":"session-fixture","promptCacheOptions":{"mode":"implicit","ttl":"30m"},"instructions":"Keep answers brief"}}"#).unwrap());
+        let second = shape(&request);
+        assert_eq!(second["previous_response_id"], "resp_fixture");
+        assert_eq!(first["input"][0]["role"], "system");
+        assert_eq!(second["input"].as_array().unwrap().len(), 1);
+        assert_eq!(second["input"][0]["content"][0]["text"], "Second turn");
+        assert_eq!(second["prompt_cache_key"], first["prompt_cache_key"]);
+        assert_eq!(
+            second["prompt_cache_options"],
+            first["prompt_cache_options"]
+        );
+        assert_eq!(second["tools"], first["tools"]);
+        assert_eq!(second["instructions"], "Keep answers brief");
     }
 }
 

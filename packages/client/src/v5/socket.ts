@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer"
 import type { WebSocketOptions } from "bun"
 import { Connection, defaultBudgets } from "@ycoding-ai/protocol/v5/connection"
 import type { Decision, ConfigurableBudgets } from "@ycoding-ai/protocol/v5/connection"
+import { sameScope } from "@ycoding-ai/protocol/v5/connection/subscription"
 import {
   create,
   encodeStrict,
@@ -67,6 +68,7 @@ type Owner = {
   timer?: ReturnType<typeof setInterval>
   detach?: () => void
   pending: Map<string, Pending>
+  normalSentAt: number[]
   streams: Map<
     string,
     { stream: DeliveryStream<unknown>; operation: OperationDescriptor; scope: Scope; closing: boolean }
@@ -180,6 +182,7 @@ export class LocalTransport {
       resolve: deferred.resolve,
       reject: deferred.reject,
       pending: new Map(),
+      normalSentAt: [],
       streams: new Map(),
       opening: 0,
     }
@@ -336,6 +339,10 @@ export class LocalTransport {
     if (options?.signal?.aborted) abortOpening()
     try {
       await Promise.race([owner.ready, aborted.promise])
+    } catch (error) {
+      if (error instanceof V5ClientError && error.status !== "protocol")
+        throw new V5ClientError("unsent", binding.method, error.reason)
+      throw error
     } finally {
       owner.opening--
       options?.signal?.removeEventListener("abort", abortOpening)
@@ -615,8 +622,8 @@ export class LocalTransport {
       }
       if (decision.type === "resync") {
         owner.streams.forEach((subscription, id) => {
-          if (!decision.subscriptionID || decision.subscriptionID === id)
-            subscription.stream.fail(
+          if (decision.subscriptionID ? decision.subscriptionID === id : sameScope(subscription.scope, decision.scope))
+            subscription.stream.invalidate(
               new V5ClientError("resync", subscription.operation.diagnosticName, "Canonical snapshot is required"),
             )
         })
@@ -627,16 +634,31 @@ export class LocalTransport {
   private pump(owner: Owner) {
     if (this.#pumping || !owner.active || owner !== this.#owner || owner.socket?.readyState !== 1 || !owner.connection)
       return
+    const { connection, normalSentAt } = owner
+    const { clientRate, agentRate, rateWindowMs } = connection.budgets
+    const normalRate = Math.min(clientRate, agentRate)
     this.#pumping = true
     try {
       for (;;) {
-        const prepared = owner.connection.prepareHandoff(performance.now())
-        this.process(owner, owner.connection.takeDecisions())
+        const now = performance.now()
+        const prepared = connection.prepareHandoff(now)
+        this.process(owner, connection.takeDecisions())
         if (!prepared || !owner.active) break
-        const bytes = encodeStrict(FrameSchema, prepared.frame)
-        const decisions = owner.connection.handoff(prepared, bytes.length, performance.now())
+        const { frame } = prepared
+        const normal = frame.ledger === LedgerClass.NORMAL && frame.body.case !== "hello" && frame.body.case !== "ready"
+        const oldest = normalSentAt[0]
+        if (normal && normalSentAt.length === normalRate && oldest !== undefined && now - oldest < rateWindowMs) {
+          connection.abortPrepared(prepared)
+          break
+        }
+        const bytes = encodeStrict(FrameSchema, frame)
+        const decisions = connection.handoff(prepared, bytes.length, now)
         this.process(owner, decisions)
         if (!owner.active) break
+        if (normal) {
+          if (normalSentAt.length === normalRate) normalSentAt.shift()
+          normalSentAt.push(now)
+        }
         owner.socket.send(new Uint8Array(bytes))
       }
     } catch {

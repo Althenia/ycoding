@@ -428,9 +428,8 @@ impl Core {
             global.directory = global.roots.config.clone();
         }
         global.project = false;
-        let global = Arc::new(
-            config::Configuration::load(global).map_err(|_| unavailable("global configuration"))?,
-        );
+        let global =
+            Arc::new(config::Configuration::load(global).map_err(global_configuration_error)?);
         let configuration = factory.configuration(&global)?;
         let sessions = Service::new(client.clone());
         reconcile(&sessions, &client).await?;
@@ -986,6 +985,7 @@ impl Core {
             lifetime: None,
         };
         let mut core = snapshot.clone();
+        core.locations.restore_forms().await?;
         snapshot.shutdown = Arc::new(Shutdown::with_parent(context.parent_owner()));
         core.lifetime = Some(context.retain(
             context.production_retirement(),
@@ -1014,6 +1014,7 @@ impl Core {
         }
         let events = self.remote.as_ref().map(|remote| remote.server());
         if let Some(maintenance) = &self.maintenance {
+            let checkpoint = self.locations.checkpoint_forms().await;
             let released = release(
                 &maintenance.globals,
                 &maintenance.credentials,
@@ -1028,7 +1029,7 @@ impl Core {
                 Some(events) => events.shutdown().await,
                 None => Ok(()),
             };
-            return cleanup_results([released, events]);
+            return cleanup_results([checkpoint, released, events]);
         }
         let dots = match &self.dots {
             Some(dots) => dots.shutdown().await,
@@ -1940,20 +1941,6 @@ impl Factory {
                         }
                     }),
             );
-            let plugin_runtime = self
-                .options
-                .env
-                .get(crate::launch::FRONTEND_EXECUTABLE_KEY)
-                .map(|frontend| {
-                    Ok::<_, Failure>(ycoding_core::extension::PluginRuntime {
-                        executable: frontend.into(),
-                        args: crate::launch::plugin_arguments(&self.options.env)
-                            .map_err(|_| unavailable("plugin host arguments"))?,
-                        cache: roots.cache.join("plugins"),
-                        setup: std::time::Duration::from_secs(120),
-                    })
-                })
-                .transpose()?;
             let activation = ycoding_core::extension::Activation::new(
                 directory.clone(),
                 ycoding_core::extension::Options::default(),
@@ -2042,10 +2029,7 @@ impl Factory {
                 Some(parent) => activation.with_parent_plugins(parent.clone()),
                 None => activation,
             };
-            let activation = Arc::new(match plugin_runtime {
-                Some(runtime) => activation.with_plugins(runtime),
-                None => activation,
-            });
+            let activation = Arc::new(activation);
             staged_activation = Some(activation.clone());
             providers
                 .bind_plugins(&activation)
@@ -2496,15 +2480,17 @@ impl Factory {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(tokio::spawn(watcher));
-            composed
-                .tasks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(tokio::spawn(self.forward_plugin_events(
-                    composed.activation.clone(),
-                    reference.clone(),
-                    composed.watch_stop.subscribe(),
-                )));
+            if !composed.activation.extensions().await.is_empty() {
+                composed
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(tokio::spawn(self.forward_plugin_events(
+                        composed.activation.clone(),
+                        reference.clone(),
+                        composed.watch_stop.subscribe(),
+                    )));
+            }
             if boot {
                 let copies = composed.platform.copies.clone();
                 let project = services.info.project.id.as_lossless().clone();
@@ -2642,6 +2628,15 @@ impl Factory {
                     .any(|directory| file.starts_with(directory))
             })
             .collect::<Vec<_>>();
+        let legacy = disk
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                config::Entry::Directory(path) => Some(path),
+                _ => None,
+            })
+            .flat_map(|directory| [directory.join("plugin"), directory.join("plugins")])
+            .collect::<Vec<_>>();
         let subscriptions = directories
             .into_iter()
             .map(|path| (path, Kind::Directory))
@@ -2650,9 +2645,13 @@ impl Factory {
                 self.globals
                     .watcher
                     .subscribe(Input {
+                        ignore: legacy
+                            .iter()
+                            .filter(|directory| directory.starts_with(&path))
+                            .map(|directory| directory.to_string_lossy().into_owned())
+                            .collect(),
                         path,
                         kind,
-                        ignore: vec![],
                     })
                     .map_err(
                         |error| tracing::warn!(%error, "configuration source cannot be watched"),
@@ -2920,9 +2919,7 @@ fn retention_settings(
         config::Configuration::load(options)
             .map(|configuration| retention::settings(&configuration))
     };
-    let last = Arc::new(Mutex::new(
-        load().map_err(|_| unavailable("global configuration"))?,
-    ));
+    let last = Arc::new(Mutex::new(load().map_err(global_configuration_error)?));
     Ok(Arc::new(move || {
         let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
         match load() {
@@ -3802,4 +3799,34 @@ fn field<'a>(value: Option<&'a JsonValue>, key: &str) -> Option<&'a JsonValue> {
 fn unavailable(service: &'static str) -> Failure {
     eprintln!("production composition diagnostic: stage={service}; category=unavailable");
     Failure::Unavailable(format!("{service} unavailable"))
+}
+
+pub(crate) const GLOBAL_CONFIGURATION: &str = "global configuration";
+
+fn global_configuration_error(error: config::Error) -> Failure {
+    use std::error::Error as _;
+
+    eprintln!(
+        "production composition diagnostic: stage={GLOBAL_CONFIGURATION}; category=unavailable"
+    );
+    let cause = match error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+    {
+        Some(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+            "a configuration file or referenced file was not found"
+        }
+        Some(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => {
+            "a configuration file or referenced file could not be read because access was denied"
+        }
+        Some(cause) if cause.kind() == std::io::ErrorKind::IsADirectory => {
+            "a configuration file or referenced file points to a directory"
+        }
+        Some(_) => "a configuration file or referenced file could not be read",
+        None => "the configuration could not be loaded",
+    };
+    Failure::ServiceUnavailable {
+        service: GLOBAL_CONFIGURATION,
+        message: format!("{cause}. Check the global configuration and any files it references."),
+    }
 }

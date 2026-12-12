@@ -30,6 +30,7 @@ function github(
     readonly assets: ReadonlyArray<{ name: string; content: string; state?: Asset["state"] }>
     readonly fault?: (call: Call) => Fault | undefined
     readonly digests?: "present" | "null"
+    readonly latestTag?: string
     readonly latest?: () => number
     readonly tag?: string
   } = { assets: [] },
@@ -50,7 +51,7 @@ function github(
       { id: index + 1, name: asset.name, state: asset.state ?? "uploaded", content: bytes(asset.content) },
     ]),
   )
-  let latest = options.tag === "v0.13.0" ? otherID : releaseID
+  let latest = options.latestTag ? otherID : releaseID
   const view = (asset: Asset) => ({
     id: asset.id,
     name: asset.name,
@@ -82,7 +83,7 @@ function github(
       if (request.method === "GET" && route === `/releases/tags/${release.tag_name}`) return Response.json(releaseView())
       if (request.method === "GET" && route === "/releases/latest") {
         const id = options.latest?.() ?? latest
-        return Response.json({ ...releaseView(), id, tag_name: id === otherID ? "v0.12.2" : release.tag_name })
+        return Response.json({ ...releaseView(), id, tag_name: id === otherID ? options.latestTag ?? "v0.12.2" : release.tag_name })
       }
       if (request.method === "GET" && route === `/releases/${releaseID}/assets`)
         return Response.json(
@@ -149,6 +150,7 @@ function github(
     assets,
     names: () => Object.fromEntries([...assets.values()].map((asset) => [asset.name, asset.id])),
     mutations: () => calls.filter((call) => call.method !== "GET"),
+    latest: async () => (await fetch(`${base}/repos/${repository}/releases/latest`)).json(),
     base,
   }
 }
@@ -263,21 +265,59 @@ test("a verified swap points every public name at a new asset, renames the check
   expect(manifest.original.map((asset) => asset.id).toSorted((left, right) => left - right)).toEqual([1, 2, 3])
 })
 
-test("Rust publication sends make_latest false and keeps Bun Latest", async () => {
-  const server = github({ assets: original, tag: "v0.13.0" })
-  const { result } = await run(server)
-  expect(result.status).toBe("published")
-  expect(server.release).toMatchObject({ draft: false, prerelease: false, tag_name: "v0.13.0" })
-  expect(server.mutations().filter((call) => call.path === `/releases/${releaseID}`).map((call) => call.makeLatest)).toEqual(["false"])
-  const latest = await fetch(`${server.base}/repos/${repository}/releases/latest`)
-  expect(await latest.json()).toMatchObject({ id: otherID, tag_name: "v0.12.2" })
+test("the publication command selects Latest only for stable Rust at least as new as the current Rust release", () => {
+  const cases = [
+    ["v0.13.1", "v0.12.2", "true"],
+    ["v0.13.1", "v0.13.1", "true"],
+    ["v0.13.10", "v0.13.2", "true"],
+    ["v0.13.2", "v0.13.10", "false"],
+    ["v0.12.2", "v0.13.1", "false"],
+    ["v0.14.0-beta.1", "v0.13.1", "false"],
+  ] as const
+  for (const [tag, latest, expected] of cases) {
+    const result = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "release-publish.ts"), "latest", tag, latest])
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout.toString().trim()).toBe(expected)
+  }
 })
 
-test("Rust publication refuses before uploading when Bun v0.12.2 is not Latest", async () => {
-  const server = github({ assets: original, tag: "v0.13.0", latest: () => releaseID })
+test("a verified Rust release replaces the Bun release as GitHub Latest", async () => {
+  const server = github({ assets: original, tag: "v0.13.1", latestTag: "v0.12.2" })
   const { result } = await run(server)
-  expect(result.status).toBe("refused")
-  expect(server.mutations()).toEqual([])
+  expect(result.status).toBe("published")
+  expect(server.release).toMatchObject({ draft: false, prerelease: false, tag_name: "v0.13.1" })
+  expect(await server.latest()).toMatchObject({ id: releaseID, tag_name: "v0.13.1" })
+})
+
+test("repairing a historical Bun or older Rust release keeps the newer Rust release as Latest", async () => {
+  for (const [tag, assets, successor] of [["v0.12.2", original, replacement], ["v0.13.0", oldRust, appleSilicon]] as const) {
+    const server = github({ assets, tag, latestTag: "v0.13.1" })
+    const { result } = await run(server, successor)
+    expect(result.status).toBe("published")
+    expect(await server.latest()).toMatchObject({ id: otherID, tag_name: "v0.13.1" })
+    expect(server.mutations().some((call) => call.makeLatest === "true")).toBe(false)
+  }
+})
+
+test("a Rust prerelease stays out of Latest when its assets are repaired", async () => {
+  const server = github({ assets: original, tag: "v0.14.0-beta.1", latestTag: "v0.13.1" })
+  const { result } = await run(server)
+  expect(result.status).toBe("published")
+  expect(server.release.prerelease).toBe(true)
+  expect(await server.latest()).toMatchObject({ id: otherID, tag_name: "v0.13.1" })
+})
+
+test("a lost Latest update response is reconciled without issuing a second update", async () => {
+  const server = github({
+    assets: original,
+    tag: "v0.13.1",
+    latestTag: "v0.12.2",
+    fault: (call) => call.makeLatest === "true" ? "applied-reject" : undefined,
+  })
+  const { result } = await run(server)
+  expect(result.status).toBe("published")
+  expect(await server.latest()).toMatchObject({ id: releaseID, tag_name: "v0.13.1" })
+  expect(server.mutations().filter((call) => call.makeLatest === "true")).toHaveLength(1)
 })
 
 test("a rename failure restores every public name to its original asset", async () => {
@@ -361,17 +401,20 @@ test("a failed metadata update restores the original public names", async () => 
 })
 
 test("a final verification failure restores the original assets and metadata", async () => {
-  const server = github({ assets: original, latest: () => otherID })
+  const server = github({ assets: original, tag: "v0.13.1", latestTag: "v0.12.2", latest: () => otherID })
   const { result, manifest } = await run(server)
   expect(result.status).toBe("restored")
   expectOriginalPublicNames(server)
   expect(server.release).toMatchObject({ name: "YCoding 0.11.0", body: "old notes" })
-  expect(manifest.error).toContain("latest")
+  expect(manifest.error).toMatch(/latest/i)
+  expect(await server.latest()).toMatchObject({ id: otherID, tag_name: "v0.12.2" })
 })
 
 test("a public asset that no longer matches its verified digest after the swap restores the original assets", async () => {
   const server = github({
     assets: original,
+    tag: "v0.13.1",
+    latestTag: "v0.12.2",
     fault: (call) =>
       call.method === "PATCH" && call.name === "LICENSE" && Number(call.path.split("/").at(-1)) >= 1000
         ? "corrupt"
@@ -382,6 +425,8 @@ test("a public asset that no longer matches its verified digest after the swap r
   expectOriginalPublicNames(server)
   expect(server.release).toMatchObject({ name: "YCoding 0.11.0", body: "old notes" })
   expect(manifest.error).toContain("LICENSE")
+  expect(server.mutations().some((call) => call.makeLatest === "true")).toBe(false)
+  expect(await server.latest()).toMatchObject({ id: otherID, tag_name: "v0.12.2" })
 })
 
 test("another replacement retains both generations of prior assets", async () => {
@@ -411,12 +456,12 @@ test("leftover staged assets from an earlier run stop publication before any cha
 })
 
 const publicChecksums = "ycoding-0.12.0-checksums.txt"
-function fullRelease(label: string) {
-  const covered = ["ycoding-0.12.0-darwin-arm64.tar.gz", "ycoding-0.12.0-darwin-x64.tar.gz",
-    "ycoding-0.12.0-linux-x64.tar.gz", "ycoding-0.12.0-windows-x64.zip", "YCoding-Desktop-v0.12.0-darwin-arm64.zip",
-    "LICENSE", "NOTICE"].map((name) => ({ name, content: `${label}: ${name}\n` }))
-  return [...covered, { name: tag + ".md", content: `${label}: release notes\n` }, {
-    name: publicChecksums, content: covered.map(({ name, content }) => `${sha256(bytes(content))}  ${name}\n`).join(""),
+function fullRelease(label: string, version = "0.12.0", arm64Only = false) {
+  const covered = [`ycoding-${version}-darwin-arm64.tar.gz`,
+    ...(arm64Only ? [] : [`ycoding-${version}-darwin-x64.tar.gz`, `ycoding-${version}-linux-x64.tar.gz`, `ycoding-${version}-windows-x64.zip`]),
+    `YCoding-Desktop-v${version}-darwin-arm64.zip`, "LICENSE", "NOTICE"].map((name) => ({ name, content: `${label}: ${name}\n` }))
+  return [...covered, { name: `v${version}.md`, content: `${label}: release notes\n` }, {
+    name: `ycoding-${version}-checksums.txt`, content: covered.map(({ name, content }) => `${sha256(bytes(content))}  ${name}\n`).join(""),
   }]
 }
 
@@ -427,6 +472,57 @@ const historical = fullRelease("historical").map((asset) => ({ ...asset, name: `
 function snapshot(server: ReturnType<typeof github>) {
   return [...server.assets.values()].map((asset) => ({ id: asset.id, name: asset.name, digest: `sha256:${sha256(asset.content)}` }))
 }
+
+const oldRust = fullRelease("published", "0.13.0")
+const appleSilicon = fullRelease("candidate", "0.13.0", true)
+
+test("tag publication archives all nine older Rust assets and does not move Latest backward", async () => {
+  const server = github({ tag: "v0.13.0", assets: oldRust, latestTag: "v0.13.4" })
+  const before = snapshot(server)
+  expect((await run(server, appleSilicon)).result.status).toBe("published")
+  const after = snapshot(server)
+  expect(after.slice(0, 9)).toEqual(before.map((asset) => ({ ...asset, name: `prior-77-1-${asset.name}` })))
+  expect(after.slice(9).map(({ name, digest }) => ({ name, digest }))).toEqual(appleSilicon.map(({ name, content }) => ({ name, digest: `sha256:${sha256(bytes(content))}` })))
+  expect(server.release.tag_name).toBe("v0.13.0")
+  expect(server.release.body).toBe("new notes")
+  expect(await server.latest()).toMatchObject({ id: otherID, tag_name: "v0.13.4" })
+  expect(server.mutations().filter((call) => call.path.startsWith("/releases/assets/")).at(-1)?.name).toBe("ycoding-0.13.0-checksums.txt")
+  expect(server.mutations().some((call) => call.method === "DELETE")).toBe(false)
+  expect((await run(server, fullRelease("next", "0.13.0", true), "78-1")).result.status).toBe("published")
+  expect(snapshot(server).slice(0, 9)).toEqual(after.slice(0, 9))
+})
+
+test("a failed Apple Silicon replacement restores all nine old assets, metadata and Latest", async () => {
+  let latestChanged = false
+  let injectMismatch = true
+  const server = github({ tag: "v0.13.0", assets: oldRust, latestTag: "v0.12.2", fault: (call) => {
+    if (call.method === "PATCH" && call.path === `/releases/${releaseID}` && call.makeLatest === "true") latestChanged = true
+    if (latestChanged && injectMismatch && call.method === "GET" && call.path === "/releases/latest") {
+      injectMismatch = false
+      return "reject"
+    }
+    return undefined
+  } })
+  const before = snapshot(server)
+  const releaseBefore = { ...server.release }
+  const { result } = await run(server, appleSilicon)
+  expect(result.status).toBe("restored")
+  expect(latestChanged).toBe(true)
+  expect(snapshot(server)).toEqual(before)
+  expect(server.release).toEqual(releaseBefore)
+  expect(await server.latest()).toMatchObject({ id: otherID, tag_name: "v0.12.2" })
+})
+
+test.each(["incomplete", "mixed", "corrupt", "unexpected"])("tag publication rejects %s retained Rust asset sets before writing", async (kind) => {
+  const prior = oldRust.map((asset) => ({ ...asset, name: `prior-76-1-${asset.name}` }))
+  if (kind === "incomplete") prior.shift()
+  if (kind === "mixed") prior[0]!.name = prior[0]!.name.replace("0.13.0", "0.13.4")
+  if (kind === "corrupt") prior[0]!.content = "other archive bytes"
+  if (kind === "unexpected") prior.push({ name: "prior-76-1-unknown.txt", content: "unknown" })
+  const server = github({ tag: "v0.13.0", assets: [...oldRust, ...prior], latestTag: "v0.13.4" })
+  expect((await run(server, appleSilicon)).result.status).toBe("refused")
+  expect(server.mutations()).toEqual([])
+})
 
 test("a complete successor swaps nine public files and leaves the nine older backups untouched", async () => {
   const server = github({ assets: [...active, ...historical] })

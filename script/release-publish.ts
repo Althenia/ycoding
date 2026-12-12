@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto"
 import path from "node:path"
-import { releaseArchives } from "./release-archive"
+import { historicalRustArchives, releaseArchives } from "./release-archive"
 import { usesNativeReleaseLayout } from "../packages/cli/src/update/interaction-layout"
 
-const bunLatestTag = "v0.12.2"
+const stableTag = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
-function makeLatest(tag: string) {
-  return usesNativeReleaseLayout(tag.slice(1)) ? "false" : "true"
+function makeLatest(tag: string, current: string) {
+  return stableTag.test(tag) && usesNativeReleaseLayout(tag.slice(1)) &&
+    (!stableTag.test(current) || !usesNativeReleaseLayout(current.slice(1)) || Bun.semver.order(tag.slice(1), current.slice(1)) >= 0)
 }
 
 export type PublishInput = {
@@ -23,7 +24,7 @@ export type PublishInput = {
 }
 
 type RemoteAsset = { id: number; name: string; state: string; size: number; digest: string | null }
-type RemoteRelease = { id: number; tag: string | undefined; name: string | null; body: string | null; draft: boolean; prerelease: boolean }
+type RemoteRelease = { id: number; tag: string | undefined; name: string | null; body: string | null; draft: boolean; prerelease: boolean; immutable: boolean }
 type Rename = { id: number; from: string; to: string }
 type LocalAsset = { name: string; content: Uint8Array; sha256: string; size: number }
 type OriginalAsset = RemoteAsset & { sha256: string }
@@ -39,7 +40,7 @@ export type Manifest = {
     body: string | null
     draft: boolean
     prerelease: boolean
-    latestID?: number
+    latestID: number
   }
   original: Array<{ id: number; name: string; size: number; digest: string | null }>
   staged: Array<{ name: string; staged: string; sha256: string; size: number; id?: number }>
@@ -49,6 +50,7 @@ export type Manifest = {
 }
 
 export async function publish(input: PublishInput) {
+  const { notes } = input
   const manifest: Manifest = {
     repository: input.repository,
     tag: input.tag,
@@ -69,22 +71,22 @@ export async function publish(input: PublishInput) {
   )
   const release = await github.release()
   const latest = await github.latest()
+  if (!latest.tag) throw new Error("GitHub Latest response is missing its release tag")
+  const expectedLatest = makeLatest(input.tag, latest.tag) ? release.id : latest.id
+  const prerelease = input.tag.split("+", 1)[0]!.includes("-")
   manifest.release = {
     id: release.id,
     name: release.name,
     body: release.body,
     draft: release.draft,
     prerelease: release.prerelease,
-    latestID: latest?.id,
+    latestID: latest.id,
   }
   const before = await github.assets(release.id)
   manifest.original = before.map(describe)
   let originals: OriginalAsset[]
   try {
-    if (makeLatest(input.tag) === "false" && (latest?.tag !== bunLatestTag || latest.id === release.id)) {
-      throw new Error(`Publish ${bunLatestTag} as GitHub Latest before publishing Rust`)
-    }
-    originals = await preflight(github, input, release, before, local)
+    originals = await preflight(github, input, release, before, local, prerelease)
   } catch (error) {
     manifest.status = "refused"
     manifest.error = error instanceof Error ? error.message : String(error)
@@ -102,15 +104,23 @@ export async function publish(input: PublishInput) {
 
   const failure = await stage(github, release.id, local, manifest, save)
     .then(() => swap(github, originals, manifest, save))
-    .then(() => metadata(github, release.id, input))
-    .then(() => verify(github, release.id, input, originals, manifest))
+    .then(() => metadata(github, release.id, input.title, notes, prerelease, latest.id === release.id))
+    .then(() => verify(github, release.id, input.title, notes, originals, manifest, prerelease))
+    .then(async (assets) => {
+      if (expectedLatest !== latest.id) {
+        await github.edit(release.id, { make_latest: "true" }).catch(async (error: unknown) => {
+          if ((await github.latest()).id !== release.id) throw error
+        })
+      }
+      if ((await github.latest()).id !== expectedLatest) throw new Error("GitHub Latest does not match the expected release")
+      manifest.final = assets.map(describe)
+    })
     .then(
       () => undefined,
       (error: unknown) => (error instanceof Error ? error.message : String(error)),
     )
   if (failure === undefined) {
     manifest.status = "published"
-    manifest.final = (await github.assets(release.id)).map(describe)
     await save()
     return { status: manifest.status, manifest }
   }
@@ -133,25 +143,29 @@ async function preflight(
   release: RemoteRelease,
   before: ReadonlyArray<RemoteAsset>,
   local: ReadonlyArray<LocalAsset>,
+  prerelease: boolean,
 ) {
   if (!/^[1-9]\d*-[1-9]\d*$/.test(input.run)) throw new Error("Publication run must include a numeric run ID and attempt")
+  if (release.immutable) throw new Error("Release is immutable")
+  if (release.tag !== input.tag) throw new Error("Release does not match the requested tag")
   const names = before.map((asset) => asset.name)
   if (new Set(names).size !== names.length || new Set(before.map((asset) => asset.id)).size !== before.length)
     throw new Error("Release has duplicate asset identities")
   const staged = names.filter((name) => name.startsWith("staged-"))
   if (staged.length) throw new Error(`Release has residual staged assets: ${staged.join(", ")}`)
   const historical = before.filter((asset) => asset.name.startsWith("prior-"))
-  if (historical.length) {
-    const version = input.tag.slice(1)
-    const covered = [...releaseArchives(version), "LICENSE", "NOTICE"]
+  const version = input.tag.slice(1)
+  const legacy = historicalRustArchives(version)
+  if (legacy || historical.length) {
     const checksumName = `ycoding-${version}-checksums.txt`
-    const canonical = [...covered, `${input.tag}.md`, checksumName].sort()
-    const complete = (files: readonly { name: string }[]) =>
-      JSON.stringify(files.map((file) => file.name).sort()) === JSON.stringify(canonical)
+    const selected = [...releaseArchives(version), "LICENSE", "NOTICE"]
+    const layouts = legacy ? [selected, [...legacy, "LICENSE", "NOTICE"]] : [selected]
+    const matches = (files: readonly { name: string }[], covered: readonly string[]) =>
+      JSON.stringify(files.map((file) => file.name).sort()) === JSON.stringify([...covered, `${input.tag}.md`, checksumName].sort())
     const current = before.filter((asset) => !asset.name.startsWith("prior-"))
-    if (release.draft || release.prerelease || !complete(current) || !complete(local))
+    if (release.draft || release.prerelease !== prerelease || !matches(local, selected))
       throw new Error("Retained backups require a complete public release and a complete successor")
-    validateChecksums(local.find((file) => file.name === checksumName)!.content, local, covered, "successor")
+    validateChecksums(local.find((file) => file.name === checksumName)!.content, local, selected, "successor")
     const groups = new Map<string, RemoteAsset[]>()
     for (const asset of historical) {
       const match = /^prior-([1-9]\d*-[1-9]\d*)-(.+)$/.exec(asset.name)
@@ -160,9 +174,9 @@ async function preflight(
       group.push({ ...asset, name: match[2]! })
       groups.set(match[1]!, group)
     }
-    for (const [run, group] of groups)
-      if (!complete(group)) throw new Error(`Retained asset set ${run} is incomplete`)
     return (await Promise.all([["current", current] as const, ...groups].map(async ([label, group]) => {
+      const covered = layouts.find((layout) => matches(group, layout))
+      if (!covered) throw new Error(`Retained asset set ${label} is incomplete or unexpected`)
       const snapshots = await snapshotAssets(github, group)
       const checksum = snapshots.find((asset) => asset.name === checksumName)!
       const content = await github.download(checksum.id)
@@ -246,40 +260,46 @@ async function swap(
   manifest: Manifest,
   save: () => Promise<number>,
 ) {
-  const order = manifest.staged.toSorted(
-    (left, right) => Number(left.name.endsWith("-checksums.txt")) - Number(right.name.endsWith("-checksums.txt")),
+  const legacy = historicalRustArchives(manifest.tag.slice(1)) ?? []
+  const order = [...new Set([
+    ...manifest.staged.map(({ name }) => name),
+    ...before.filter(({ name }) => legacy.includes(name)).map(({ name }) => name),
+  ])].sort(
+    (left, right) => Number(left.endsWith("-checksums.txt")) - Number(right.endsWith("-checksums.txt")),
   )
-  for (const entry of order) {
-    const prior = before.find((asset) => asset.name === entry.name)
+  for (const name of order) {
+    const prior = before.find((asset) => asset.name === name)
     if (prior) {
-      const rename = { id: prior.id, from: entry.name, to: `prior-${manifest.run}-${entry.name}` }
+      const rename = { id: prior.id, from: name, to: `prior-${manifest.run}-${name}` }
       await github.rename(rename)
       manifest.renames.push(rename)
       await save()
     }
-    const rename = { id: entry.id!, from: entry.staged, to: entry.name }
+    const entry = manifest.staged.find((asset) => asset.name === name)
+    if (!entry) continue
+    const rename = { id: entry.id!, from: entry.staged, to: name }
     await github.rename(rename)
     manifest.renames.push(rename)
     await save()
   }
 }
 
-async function metadata(github: ReturnType<typeof client>, releaseID: number, input: PublishInput) {
+async function metadata(github: ReturnType<typeof client>, releaseID: number, title: string, notes: string, prerelease: boolean, alreadyLatest: boolean) {
   await github
-    .edit(releaseID, { name: input.title, body: input.notes, draft: false, prerelease: false, make_latest: makeLatest(input.tag) })
+    .edit(releaseID, { name: title, body: notes, draft: false, prerelease, make_latest: String(alreadyLatest && !prerelease) })
     .catch(async (error: unknown) => {
       const current = await github.release()
-      if (current.name === input.title && current.body === input.notes && !current.draft && !current.prerelease) return
+      if (current.name === title && current.body === notes && !current.draft && current.prerelease === prerelease) return
       throw error
     })
 }
 
 async function verify(
-  github: ReturnType<typeof client>, releaseID: number, input: PublishInput,
-  before: ReadonlyArray<OriginalAsset>, manifest: Manifest,
+  github: ReturnType<typeof client>, releaseID: number, title: string, notes: string,
+  before: ReadonlyArray<OriginalAsset>, manifest: Manifest, prerelease: boolean,
 ) {
   const release = await github.release()
-  if (release.name !== input.title || release.body !== input.notes || release.draft || release.prerelease)
+  if (release.id !== releaseID || release.tag !== manifest.tag || release.name !== title || release.body !== notes || release.draft || release.prerelease !== prerelease)
     throw new Error("Release metadata does not match the published title and notes")
   const assets = await github.assets(releaseID)
   for (const entry of manifest.staged) {
@@ -291,12 +311,7 @@ async function verify(
   }
   await verifyOriginals(github, assets, before, (asset) => manifest.renames.find((rename) => rename.id === asset.id)?.to ?? asset.name)
   if (assets.length !== before.length + manifest.staged.length) throw new Error("Release has unexpected assets after publication")
-  const latest = await github.latest()
-  if (makeLatest(input.tag) === "true") {
-    if (latest?.id !== releaseID) throw new Error("Release is not the latest release after publication")
-  } else if (latest?.id !== manifest.release?.latestID || latest?.tag !== bunLatestTag) {
-    throw new Error(`GitHub Latest is no longer ${bunLatestTag} after publication`)
-  }
+  return assets
 }
 
 async function restore(
@@ -319,16 +334,17 @@ async function restore(
       body: release.body ?? "",
       draft: release.draft,
       prerelease: release.prerelease,
+      make_latest: String(manifest.release?.latestID === release.id),
     })
   const latest = manifest.release?.latestID
-  if (latest !== undefined && (await github.latest())?.id !== latest) await github.edit(latest, { make_latest: "true" })
+  if (latest !== undefined && (await github.latest()).id !== latest) await github.edit(latest, { make_latest: "true" })
   for (const entry of manifest.staged.filter((staged) => staged.id !== undefined)) await github.remove(entry.id!)
   const assets = await github.assets(release.id)
   await verifyOriginals(github, assets, before, (asset) => asset.name)
   if (assets.length !== before.length) throw new Error("Release has unexpected assets after restoration")
   const after = await github.release()
-  if (after.name !== release.name || after.body !== release.body || after.draft !== release.draft || after.prerelease !== release.prerelease ||
-    latest !== undefined && (await github.latest())?.id !== latest) throw new Error("Release metadata was not restored")
+  if (after.id !== release.id || after.tag !== release.tag || after.name !== release.name || after.body !== release.body || after.draft !== release.draft || after.prerelease !== release.prerelease ||
+    latest !== undefined && (await github.latest()).id !== latest) throw new Error("Release metadata was not restored")
 }
 
 function client(input: PublishInput) {
@@ -357,11 +373,7 @@ function client(input: PublishInput) {
   }
   return {
     release: async () => readRelease(await read(api(`/releases/tags/${encodeURIComponent(input.tag)}`))),
-    latest: () =>
-      read(api("/releases/latest")).then(
-        readRelease,
-        () => undefined,
-      ),
+    latest: () => read(api("/releases/latest")).then(readRelease),
     assets: async (releaseID: number) => {
       const pages: RemoteAsset[] = []
       for (let page = 1; ; page++) {
@@ -442,6 +454,7 @@ function readRelease(value: unknown): RemoteRelease {
     body: "body" in value && typeof value.body === "string" ? value.body : null,
     draft: "draft" in value && value.draft === true,
     prerelease: "prerelease" in value && value.prerelease === true,
+    immutable: "immutable" in value && value.immutable === true,
   }
 }
 
@@ -455,8 +468,8 @@ function sha256(content: Uint8Array) {
 
 if (import.meta.main) {
   const args = process.argv.slice(2)
-  if (args[0] === "latest" && args.length === 2) {
-    console.log(makeLatest(args[1]!))
+  if (args[0] === "latest" && args.length === 3) {
+    console.log(makeLatest(args[1]!, args[2]!))
     process.exit(0)
   }
   const option = (name: string) => {
@@ -470,6 +483,7 @@ if (import.meta.main) {
   const notes = await Bun.file(option("notes-file")).text()
   const run = option("run")
   const manifest = option("manifest")
+  if (args.some((arg) => arg.startsWith("--"))) throw new Error("Unexpected publication option")
   const token = process.env.GH_TOKEN
   if (!token) throw new Error("GH_TOKEN is required")
   const result = await publish({

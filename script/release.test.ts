@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 
 const workflow = await Bun.file(path.join(import.meta.dir, "../.github/workflows/release.yml")).text()
 const testWorkflow = await Bun.file(path.join(import.meta.dir, "../.github/workflows/test.yml")).text()
@@ -10,23 +11,26 @@ const workflowJob = (content: string, name: string) =>
     .split("\njobs:\n")[1]!
     .split(new RegExp(`(?:^|\\n)  ${name}:\\n`))[1]
     ?.split(/\n  [\w-]+:\n/)[0] ?? ""
+const darwinJob = "build-desktop-runtime"
+const darwinBuild = workflowJob(workflow, darwinJob)
+const darwinStep = (name: string) => darwinBuild.split(`      - name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
 
 test("native archive finalization preserves both TUI shards and every accepted command exactly once", () => {
   const verify = workflowJob(workflow, "verify-source")
   expect([...verify.matchAll(/- suite: (\S+)/g)].map((match) => match[1])).toEqual([
-    "types", "web", "cli", "tui-project", "tui-runtime",
+    "types", "web", "cli", "cli-antigravity", "cli-muse", "tui-project", "tui-runtime",
   ])
   for (const [name, shard, hash] of [
     ["Verify transcript and approval suites", "tui-project", "f131e4462bff135d8cfd8a8a55acd1415019649c260364bf590f923992b446b2"],
     ["Verify goal continuation", "tui-project", "eba471157159a351c38806fed91e1b202a1614b594b5f2c5942eb40e1ee07129"],
-    ["Verify typed decision suites", "tui-runtime", "cff504b51cc79572eee39b1ca2a3796a57f654b8cd4aff685289d7882904be2e"],
+    ["Verify typed decision suites", "tui-project", "cff504b51cc79572eee39b1ca2a3796a57f654b8cd4aff685289d7882904be2e"],
     ["Verify Project ownership and native routing", "tui-project", "b2c051fad3b6237567b352b72d7fd8a05d3dea54f2b66649b51388d041936ba1"],
     ["Verify ownership upgrade and native decision boundaries", "tui-project", "10cb8dcc5dbb20e82da03b82faeaccf2b3f31da1f68841ac9f2c066093bc12ee"],
-    ["Verify footer state and short-terminal controls", "tui-runtime", "01be3653bc1191ba5f3db6120255da2f8f04379edaa62add22258ccad823fb67"],
-    ["Verify compact Project and transcript layouts", "tui-runtime", "7b817f020dc3bbccb9d2e63e342377564c8395f551a9453b967c4be65a363528"],
-    ["Verify native Dots access and retirement boundaries", "tui-runtime", "938f5cd2eabcaa6c31134de20750085823a44b06f93467e1e2041ddac65a83e9"],
-    ["Verify question grading and native Form views", "tui-runtime", "ddaed34f767789cff87f5d822d5b2d5b1df5df47ac88e081b37f250969825d98"],
-    ["Verify subagent model selection boundaries", "tui-runtime", "a08d919abbe6505424fab1af1ecc2626e53f917794d330ace37dbf537ddd1749"],
+    ["Verify footer state and short-terminal controls", "tui-project", "01be3653bc1191ba5f3db6120255da2f8f04379edaa62add22258ccad823fb67"],
+    ["Verify compact Project and transcript layouts", "tui-project", "7b817f020dc3bbccb9d2e63e342377564c8395f551a9453b967c4be65a363528"],
+    ["Verify native Dots access and retirement boundaries", "tui-project", "938f5cd2eabcaa6c31134de20750085823a44b06f93467e1e2041ddac65a83e9"],
+    ["Verify question grading and native Form views", "tui-project", "ddaed34f767789cff87f5d822d5b2d5b1df5df47ac88e081b37f250969825d98"],
+    ["Verify subagent model selection boundaries", "tui-project", "a08d919abbe6505424fab1af1ecc2626e53f917794d330ace37dbf537ddd1749"],
   ] as const) {
     const steps = verify.split("\n      - name: ").slice(1).filter((step) => step.startsWith(`${name}\n`))
     expect(steps).toHaveLength(1)
@@ -35,6 +39,61 @@ test("native archive finalization preserves both TUI shards and every accepted c
     expect("if" in step ? step.if : undefined).toBe(`matrix.suite == '${shard}'`)
     expect(new Bun.CryptoHasher("sha256").update(JSON.stringify({ run: step.run, cwd: "working-directory" in step ? step["working-directory"] : null })).digest("hex")).toBe(hash)
   }
+})
+
+test("the Linux runtime shard runs the three exact native recovery cases after the existing contracts", () => {
+  const verify = workflowJob(workflow, "verify-source")
+  expect(verify).toContain("- suite: tui-runtime\n            runner: ubuntu-24.04")
+  const steps = verify.split("\n      - name: ").slice(1).filter((step) => step.startsWith("Verify native contract boundaries\n"))
+  expect(steps).toHaveLength(1)
+  const cargo = "cargo test --locked --manifest-path rust/Cargo.toml -p"
+  expect(Bun.YAML.parse(`name: ${steps[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
+    name: "Verify native contract boundaries",
+    if: "matrix.suite == 'tui-runtime'",
+    run: [
+      `${cargo} ycoding-schema --test autonomy_review`,
+      `${cargo} ycoding-protocol --test wire_session`,
+      `${cargo} ycoding-protocol --test connection ac_wire_002_handshake_invalid_input_matrix_dispatches_nothing`,
+      `${cargo} ycoding-core --test coordination_admission admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement -- --exact`,
+      `${cargo} ycoding-runtime --test daily_workflows restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resuming -- --exact`,
+      `${cargo} ycoding-runtime --test events reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity -- --exact`,
+    ].join("\n") + "\n",
+  })
+})
+
+test("release source verification selects the native startup diagnostic regressions", () => {
+  const verify = workflowJob(workflow, "verify-source")
+  const steps = verify.split("\n      - name: ").slice(1)
+  const selected = steps.filter((step) => step.startsWith("Verify native startup diagnostics\n"))
+  expect(selected).toHaveLength(1)
+  const cargo = "cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-runtime"
+  expect(Bun.YAML.parse(`name: ${selected[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
+    name: "Verify native startup diagnostics",
+    if: "matrix.suite == 'tui-runtime'",
+    run: [
+      `${cargo} --test service_failed_boot failed_composition_registration_deletion_stops_owner_and_releases_listener -- --exact`,
+      `${cargo} --test service_failed_boot failed_store_boot_retains_native_owner_until_authenticated_exact_instance_stop -- --exact`,
+      `${cargo} --lib production::tests::retention_settings_fail_startup_when_the_first_load_fails -- --exact`,
+    ].join("\n") + "\n",
+  })
+  expect(steps.indexOf(selected[0]!)).toBeGreaterThan(steps.findIndex((step) => step.startsWith("Build and verify native runtime receipt\n")))
+})
+
+test("release source verification selects duplicate-pin and reclaim durability cases", () => {
+  const verify = workflowJob(workflow, "verify-source")
+  const steps = verify.split("\n      - name: ").slice(1)
+  const selected = steps.filter((step) => step.startsWith("Verify Session pin durability\n"))
+  expect(selected).toHaveLength(1)
+  const cargo = "cargo test --locked --manifest-path rust/Cargo.toml -p"
+  expect(Bun.YAML.parse(`name: ${selected[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
+    name: "Verify Session pin durability",
+    if: "matrix.suite == 'tui-runtime'",
+    run: [
+      `${cargo} ycoding-core --test session_lifecycle duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin -- --exact`,
+      `${cargo} ycoding-core --test session_lifecycle pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats -- --exact`,
+      `${cargo} ycoding-store --lib engine::tests::ordinary_empty_submissions_and_both_reclaim_passes_sync -- --exact`,
+    ].join("\n") + "\n",
+  })
 })
 
 test("source verification runs the native decision follow regression files in the CLI suite", async () => {
@@ -55,15 +114,15 @@ test("source verification runs the native decision follow regression files in th
   for (const file of files) expect(await Bun.file(path.join(import.meta.dir, "../packages/cli", file)).exists()).toBe(true)
 })
 
-test("native builders upload each archive once and the finalizer checks the complete set", () => {
-  const build = workflowJob(workflow, "build")
-  expect(build).toContain("timeout-minutes: ${{ matrix.platform == 'linux' && 30 || 60 }}")
+test("the Darwin job uploads each archive once and the finalizer checks the complete set", () => {
+  expect(darwinBuild).toContain("timeout-minutes: 60")
   const release = workflowJob(workflow, "finalize-release")
   expect(workflow).not.toContain("\n  package:")
-  expect(build).toContain('bun script/release-archive.ts create "${{ matrix.target }}" "$RELEASE_VERSION"')
-  expect(build).toContain("compression-level: 0")
-  expect(build).toContain("name: release-archive-${{ matrix.target }}")
-  expect(release).toContain("needs: [verify-source, build, build-desktop]")
+  expect(darwinBuild).toContain('bun script/release-archive.ts create darwin-arm64 "$RELEASE_VERSION"')
+  expect([...darwinBuild.matchAll(/^          name: (release-archive-\S+)$/gm)].map((match) => match[1])).toEqual([
+    "release-archive-darwin-arm64", "release-archive-desktop-darwin-arm64",
+  ])
+  expect(release).toContain(`needs: [verify-source, ${darwinJob}]`)
   expect(release).toContain("pattern: release-archive-*")
   expect(release).toContain("merge-multiple: true")
   expect(release).toContain('bun script/release-archive.ts finalize "$RELEASE_VERSION" downloaded release')
@@ -93,51 +152,38 @@ test("release workflow ships no Godot desktop client", () => {
   expect(workflow).not.toMatch(/\boffice\b/i)
 })
 
-test("release workflow packages and checksums every CLI archive", () => {
-  const build = workflowJob(workflow, "build")
-  expect([...build.matchAll(/- target: (\S+)/g)].map((match) => match[1])).toEqual(["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"])
-  expect(build).toContain("fail-fast: false")
+test("release workflow packages and checksums only the Apple Silicon CLI archive", () => {
+  const build = darwinBuild
+  expect(darwinStep("Verify native build host")).toContain('process.platform !== "darwin" || process.arch !== "arm64"')
   expect(build.indexOf("Verify build metadata")).toBeLessThan(build.indexOf("Create and validate native archive"))
   expect(build.indexOf("Stage native executables")).toBeLessThan(build.indexOf("Create and validate native archive"))
   expect(build.indexOf("Create and validate native archive")).toBeLessThan(build.indexOf("Upload native archive"))
   expect(workflowJob(workflow, "finalize-release")).toContain('bun script/release-archive.ts finalize "$RELEASE_VERSION" downloaded release')
 })
 
-test("the Windows release and independent PR gate compile and verify an embedded native x64 executable", () => {
-  const release = workflowJob(workflow, "build")
-  expect(release).toContain("- target: windows-x64\n            runner: windows-2025\n            platform: win32\n            arch: x64")
-  expect(release.indexOf("uses: ./.github/actions/setup-rust")).toBeLessThan(release.indexOf("name: Build TUI artifact"))
-  expect(release).toContain("--runtime-receipt=")
-  expect(release).toContain("'.exe'")
-  const verify = release.split("- name: Verify packaged Windows runtime")[1]?.split("- name: Upload native archive")[0] ?? ""
-  expect(verify).toContain("if: runner.os == 'Windows'")
-  expect(verify).toContain("7z x")
-  expect(verify).toContain("verify-embedded")
-  expect(verify).toContain("/ycoding.exe")
-  expect(release.indexOf("Create and validate native archive")).toBeLessThan(release.indexOf("Verify packaged Windows runtime"))
-  expect(release.indexOf("Verify packaged Windows runtime")).toBeLessThan(release.indexOf("Upload native archive"))
+test("the independent Windows PR gate still verifies a native x64 executable", () => {
   const pr = workflowJob(testWorkflow, "native-windows")
   expect(pr).toContain("name: native runtime build (windows)")
   expect(pr).toContain("runs-on: windows-2025")
-  expect(pr).not.toMatch(/^    (?:if|needs):|continue-on-error:/m)
+  expect(pr).toContain("    needs: build-inputs\n    if: ${{ !cancelled() }}\n")
+  expect(pr).not.toContain("continue-on-error")
   const steps = ["uses: ./.github/actions/setup-rust", "--runtime-receipt=", "verify-embedded"].map((text) => pr.indexOf(text))
   expect(steps.every((index) => index >= 0)).toBe(true)
   expect(steps).toEqual([...steps].sort((a, b) => a - b))
 })
 
 test("compressed release assets are uploaded without an additional compression pass", () => {
-  const upload = workflowJob(workflow, "build").split("      - name: Upload native archive\n")[1] ?? ""
+  const upload = darwinStep("Upload native archive")
   expect(upload).toContain("compression-level: 0")
   expect(upload).toContain("if-no-files-found: error")
 })
 
 test("macOS release builds sign the app with the pinned release certificate and never fall back to ad hoc", () => {
-  const build = workflowJob(workflow, "build")
+  const build = darwinBuild
   const importStep = build.split("      - name: Import macOS signing identity")[1]?.split("      - name: Build TUI artifact")[0] ?? ""
   const stage = build.split("      - name: Verify packaged macOS signatures")[1]?.split("      - name: Upload native archive")[0] ?? ""
   expect(build).toContain("      YCODING_MACOS_SIGNING_IDENTITY: YCoding Code Signing")
   expect(build).toContain("      YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85\n")
-  expect(importStep).toContain("if: runner.os == 'macOS'")
   expect(importStep).toContain("YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}")
   expect(importStep).toContain("YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}")
   expect(importStep).toContain('test -n "$YCODING_MACOS_SIGNING_P12" || { echo "Missing YCODING_MACOS_SIGNING_P12 Actions secret" >&2; exit 1; }')
@@ -157,7 +203,7 @@ test("macOS release builds sign the app with the pinned release certificate and 
   expect(build.indexOf("- name: Import macOS signing identity")).toBeLessThan(build.indexOf("- name: Build TUI artifact"))
   expect(stage).toContain("codesign --verify --strict -R")
   expect(stage).toContain("codesign --verify --deep --strict -R")
-  expect(build).toContain("if: ${{ always() && runner.os == 'macOS' }}")
+  expect(build).toContain("- name: Remove macOS signing keychain\n        if: always()")
   expect(build).toContain('security list-keychains -d user -s "${original[@]}"')
   expect(build).toContain('security delete-keychain "$keychain"')
   expect(workflow).not.toContain("codesign --force --sign -")
@@ -182,15 +228,15 @@ test("local browser acceptance accepts installed Chrome 152 or newer", async () 
 })
 
 test("release archives include the Chrome extension beside the executable", () => {
-  expect(workflow).toContain('cp -R "dist/tui/tui-${{ matrix.target }}/bin/ycoding-chrome-extension" "$staging/"')
-  expect(workflow).toContain('"dist/release-bin/${{ matrix.target }}" "dist/release-archive/${{ matrix.target }}"')
+  expect(darwinBuild).toContain('cp -R dist/tui/tui-darwin-arm64/bin/ycoding-chrome-extension "$staging/"')
+  expect(darwinBuild).toContain('dist/release-bin/darwin-arm64 dist/release-archive/darwin-arm64')
 })
 
 test("macOS release archives stage the signed app and preserve its bundle tree", () => {
-  expect(workflow).toContain('cp -R "dist/tui/tui-${{ matrix.target }}/bin/YCoding Interaction.app" "$staging/"')
+  expect(darwinBuild).toContain('cp -R "dist/tui/tui-darwin-arm64/bin/YCoding Interaction.app" "$staging/"')
   expect(workflow).toContain('"$payload/YCoding Interaction.app"')
   expect(workflow).not.toContain("bin/ycoding-computer-use")
-  expect(workflowJob(workflow, "build")).toContain("Create and validate native archive")
+  expect(darwinBuild).toContain("Create and validate native archive")
 })
 
 test.each([
@@ -198,7 +244,7 @@ test.each([
   ["interaction", "YCoding Interaction.app", " --deep"],
 ])("the release verifies the archived %s against the pinned certificate before upload", (identifier, entry, deep) => {
   const stage = workflow.split("      - name: Verify packaged macOS signatures")[1]?.split("      - name: Upload native archive")[0] ?? ""
-  expect(stage).toContain('executable="$(bun script/release-archive.ts executable "${{ matrix.target }}" "$RELEASE_VERSION")"')
+  expect(stage).toContain('executable="$(bun script/release-archive.ts executable darwin-arm64 "$RELEASE_VERSION")"')
   expect(stage).toContain(
     String.raw`codesign --verify${deep} --strict -R "=identifier \"app.ycoding.${identifier}\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/${entry}"`,
   )
@@ -208,28 +254,27 @@ test("release archives keep the layout installed updaters accept and ship the li
   expect(workflow).not.toContain('cp LICENSE NOTICE "$staging/"')
   expect(workflow).not.toMatch(/ycoding-chrome-extension LICENSE/)
   expect(workflow).toContain('bun script/release-archive.ts finalize "$RELEASE_VERSION" downloaded release')
-  expect(workflow.split("\n  release-tui:")[1]).toContain("gh release create \"v$version\" release/*")
+  expect(workflowJob(workflow, "release-tui")).toContain('gh release create "$tag" release/* "$notes"')
 })
 
 test("one v tag verifies a shared note and publishes only the TUI GitHub release", () => {
-  const verify = workflow.split("\n  verify-source:")[1]?.split("\n  build:")[0]
+  const verify = workflowJob(workflow, "verify-source")
   const tui = workflow.split("\n  release-tui:")[1]?.split("\n  deploy-web:")[0]
   expect(workflow).toContain("      - v*")
   expect(Bun.YAML.parse(workflow)).toHaveProperty("on.push.tags", ["v*"])
   expect(workflow).not.toContain("      - tui-v*")
   expect(workflow).not.toContain("      - web-v*")
-  expect(verify).toContain('release_notes="docs/releases/v$RELEASE_VERSION.md"')
+  expect(verify).toContain("run: bash script/release-version.sh")
   expect(verify).toContain("bun test --cwd apps/web ./src/content/changelog.test.ts")
   expect(verify).toContain("bun test --cwd packages/remote ./test/contract.test.ts")
   expect(verify).toContain("bun test --cwd apps/web ./test/remote-store-container.test.ts")
   expect(verify).not.toContain("bun run test:integration:remote")
   expect(verify).toContain("bun run build:cloudflare")
-  expect(tui).toContain("if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}")
-  expect(tui).toContain('gh release create "v$version"')
+  expect(tui).toContain("if: ${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v') }}")
+  expect(tui).toContain('gh release create "$tag"')
   expect(tui?.match(/--title "[^"]+"/g)).toEqual(['--title "YCoding $version"', '--title "YCoding $version"'])
-  expect(tui).toContain('"docs/releases/v$version.md" --verify-tag')
+  expect(tui).toContain('notes="docs/releases/$tag.md"')
   expect(tui).toContain('test("^v[0-9]")')
-  expect(tui).toContain('test(\\"^v[0-9]\\")')
   expect(tui).toContain("contents: write")
   expect((workflow.match(/gh release create /g) ?? []).length).toBe(1)
 })
@@ -241,9 +286,9 @@ test("the first unified release has nonempty shared notes", async () => {
 })
 
 test("same v tag deploys web after the GitHub release is published, without GitHub write access", () => {
-  const deploy = workflow.split("\n  deploy-web:")[1]
+  const deploy = workflowJob(workflow, "deploy-web")
   expect(deploy).toContain("needs: release-tui")
-  expect(deploy).toContain("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
+  expect(deploy).toContain("github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')")
   expect(deploy).toContain("name: verified-web")
   expect(deploy).toContain("bun run deploy:cloudflare")
   expect(deploy?.indexOf("name: verified-web")).toBeLessThan(deploy?.indexOf("bun run deploy:cloudflare") ?? -1)
@@ -254,7 +299,7 @@ test("same v tag deploys web after the GitHub release is published, without GitH
 })
 
 test("app preview Worker deploys only after the relay and only when the repository variable opts in", () => {
-  const deploy = workflow.split("\n  deploy-web:")[1] ?? ""
+  const deploy = workflowJob(workflow, "deploy-web")
   const step = deploy.split("- name: Deploy app preview Worker")[1] ?? ""
   expect(step).toContain("if: vars.YCODING_APP_PREVIEW_DEPLOY == 'true'")
   expect(step).toContain('test -n "$CLOUDFLARE_API_TOKEN"')
@@ -263,37 +308,100 @@ test("app preview Worker deploys only after the relay and only when the reposito
   expect(workflow.split("\n  deploy-web:")[0]).not.toContain("deploy:cloudflare-preview")
 })
 
-test("GitHub Release publication waits for every check and web deployment waits for publication", () => {
-  const tui = workflow.split("\n  release-tui:")[1]?.split("\n  deploy-web:")[0]
-  expect(workflowJob(workflow, "finalize-release")).toContain("needs: [verify-source, build, build-desktop]")
-  expect(tui).toContain("needs: finalize-release")
-  expect(tui).toContain("github.event_name == 'push'")
-  expect(workflow.split("\n  deploy-web:")[1]).toContain("needs: release-tui")
+test("publish and deploy consume only digest-checked artifacts from the current run", () => {
+  const finalizer = workflowJob(workflow, "finalize-release")
+  const release = workflowJob(workflow, "release-tui")
+  const deploy = workflowJob(workflow, "deploy-web")
+  for (const [job, downloads] of [[finalizer, 1], [release, 2], [deploy, 1]] as const) {
+    expect(job).not.toMatch(/run-id:|github-token:|artifact-ids:/)
+    expect(job.match(/digest-mismatch: error/g)).toHaveLength(downloads)
+  }
+  expect(finalizer).toContain("name: release-checksums-")
+  expect(finalizer).not.toMatch(/gh release|release-publish-manifest/)
+  expect(release).toContain("needs.finalize-release.outputs.checksums-sha256")
+  expect(release).toContain("cp LICENSE NOTICE release/")
+  expect(release.match(/sha256sum --check --strict/g)).toHaveLength(2)
+  expect(release).toContain("contents: write")
+  expect(deploy).toContain("test -s apps/web/dist/index.html ||")
+  expect(deploy).not.toContain("_bun")
 })
 
-test("an existing release is replaced through staged, verified publication with a retained recovery manifest", () => {
-  const tui = workflow.split("\n  release-tui:")[1]?.split("\n  deploy-web:")[0] ?? ""
-  const publish = tui.split("- name: Publish GitHub release")[1]?.split("\n      - name:")[0] ?? ""
-  expect(publish).not.toContain("already exists")
-  expect(publish.indexOf('if gh release view "$RELEASE_TAG"')).toBeLessThan(publish.indexOf("bun script/release-publish.ts --repository"))
-  expect(publish).toContain('--run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --manifest release-publish-manifest.json release/* "docs/releases/v$version.md"')
-  expect(publish.indexOf("bun script/release-publish.ts --repository")).toBeLessThan(publish.indexOf('gh release create "v$version"'))
-  expect(tui.indexOf("- name: Install Bun")).toBeLessThan(tui.indexOf("- name: Publish GitHub release"))
-  const manifest = tui.split("- name: Upload release publication manifest")[1] ?? ""
-  expect(manifest).toContain("if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}")
+test("publication checks the tag at the write boundary and retains a replacement recovery manifest", () => {
+  const release = workflowJob(workflow, "release-tui")
+  expect(release).toContain("persist-credentials: false")
+  expect(release).toContain('bash script/release-version.sh --verify-tag\n            bun script/release-publish.ts')
+  expect(release).toContain('bash script/release-version.sh --verify-tag\n            gh release create')
+  expect(release).toContain('--run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --manifest release-publish-manifest.json release/* "$notes"')
+  expect(release.indexOf("- name: Install Bun")).toBeLessThan(release.indexOf("- name: Publish GitHub release"))
+  const manifest = release.split("- name: Upload release publication manifest")[1] ?? ""
+  expect(manifest).toContain("if: always()")
   expect(manifest).toContain("path: release-publish-manifest.json")
-  expect(workflow).not.toContain('"$GITHUB_WORKSPACE/script/release-publish.test.ts"')
 })
 
-test("Rust publication keeps Bun v0.12.2 as GitHub Latest", () => {
-  const publish = workflow.split("- name: Publish GitHub release")[1]?.split("\n      - name:")[0] ?? ""
-  const latestGuard = '"$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" != "v0.12.2"'
-  expect(publish).toContain('latest="$(bun script/release-publish.ts latest "$RELEASE_TAG")"')
-  expect(publish).toContain(latestGuard)
-  expect(publish.indexOf(latestGuard)).toBeLessThan(publish.indexOf('if gh release view "$RELEASE_TAG"'))
-  expect(publish).toContain('gh release create "v$version" release/* "docs/releases/v$version.md" --verify-tag --latest="$latest"')
-  expect(publish.lastIndexOf(latestGuard)).toBeGreaterThan(publish.indexOf('gh release create "v$version"'))
-  expect(publish).not.toMatch(/--draft|--prerelease/)
+test.each([
+  ["existing", "0.13.2", [[{ tag_name: "v0.12.2", draft: false }], [{ tag_name: "v0.13.2", draft: true }]], "v0.12.2", true],
+  ["new stable", "0.13.2", [[{ tag_name: "v0.12.2", draft: false }]], "v0.13.2", true],
+  ["new prerelease", "0.13.2-rc.1", [[{ tag_name: "v0.12.2", draft: false }]], "v0.12.2", true],
+  ["wrong Latest", "0.13.2", [[]], "v0.12.2", false],
+  ["incomplete API response", "0.13.2", [], "v0.13.2", false],
+  ["invalid API records", "0.13.2", [[{ message: "Bad credentials" }]], "v0.13.2", false],
+  ["failed API request", "0.13.2", null, "v0.13.2", false],
+] as const)("the publication step handles %s without guessing release state", (scenario, version, pages, latestAfter, success) => {
+  const publish = workflowJob(workflow, "release-tui").split("- name: Publish GitHub release")[1]?.split("\n      - name:")[0] ?? ""
+  const command = /^ {8}run: \|\n([\s\S]*)/m.exec(publish)?.[1]
+  expect(command).toBeDefined()
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-step-"))
+  try {
+    const notes = `docs/releases/v${version}.md`
+    fs.mkdirSync(path.join(directory, "docs/releases"), { recursive: true })
+    fs.mkdirSync(path.join(directory, "script"))
+    fs.mkdirSync(path.join(directory, "release"))
+    fs.writeFileSync(path.join(directory, "release/asset"), "archive")
+    fs.writeFileSync(path.join(directory, notes), "Tagged notes\n")
+    fs.writeFileSync(path.join(directory, "script/release-version.sh"), '[ "$1" = --verify-tag ] || exit 2\nprintf "checked tag\\n" >> calls\n')
+    fs.writeFileSync(path.join(directory, "calls"), "")
+    fs.writeFileSync(path.join(directory, "gh"), [
+      '#!/bin/sh',
+      'case "$1 $2" in',
+      '  "api --paginate") [ "$3" = --slurp ] && [ -n "$RELEASE_PAGES" ] || exit 1; printf "%s\\n" "$RELEASE_PAGES" ;;',
+      '  "api repos/example/ycoding/releases/latest") if [ -e created ]; then printf "%s\\n" "$LATEST_AFTER"; else echo v0.12.2; fi ;;',
+      '  "release create") printf "create %s\\n" "$*" >> calls; touch created ;;',
+      '  *) exit 2 ;;',
+      'esac',
+    ].join("\n"), { mode: 0o755 })
+    fs.writeFileSync(path.join(directory, "bun"), [
+      '#!/bin/sh',
+      'case "$2" in',
+      '  latest) exec "$REAL_BUN" "$PUBLISHER" latest "$3" "$4" ;;',
+      '  --repository) printf "replace %s\\n" "$*" >> calls ;;',
+      '  *) exit 2 ;;',
+      'esac',
+    ].join("\n"), { mode: 0o755 })
+    const result = Bun.spawnSync(["bash", "-c", command!], {
+      cwd: directory,
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, GH_TOKEN: "fixture", GH_REPO: "example/ycoding",
+        RELEASE_VERSION: version, GITHUB_RUN_ID: "77", GITHUB_RUN_ATTEMPT: "1", LATEST_AFTER: latestAfter,
+        RELEASE_PAGES: pages === null ? "" : JSON.stringify(pages), REAL_BUN: process.execPath, PUBLISHER: path.join(import.meta.dir, "release-publish.ts") },
+    })
+    expect(result.success, result.stderr.toString()).toBe(success)
+    const calls = fs.readFileSync(path.join(directory, "calls"), "utf8")
+    if (scenario === "existing") {
+      expect(calls).toStartWith("checked tag\nreplace ")
+      expect(calls).toContain(`--tag v${version}`)
+      expect(calls).not.toContain("create ")
+    } else if (scenario.startsWith("new") || scenario === "wrong Latest") {
+      expect(calls).toStartWith(`checked tag\ncreate release create v${version} `)
+      expect(calls).toContain(`release/asset ${notes} --verify-tag --latest=${scenario !== "new prerelease"}`)
+      expect(calls.includes(" --prerelease ")).toBe(scenario === "new prerelease")
+    } else {
+      expect(calls).toBe("")
+    }
+    if (success) expect(fs.readFileSync(path.join(directory, "release-notes.md"), "utf8")).toBe(
+      `Tagged notes\n\n**Full Changelog**: https://github.com/example/ycoding/compare/v0.12.2...v${version}\n`,
+    )
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 test("Cloudflare deployment requires a scoped Actions token before Wrangler runs", () => {
@@ -303,25 +411,6 @@ test("Cloudflare deployment requires a scoped Actions token before Wrangler runs
   expect(deploy?.indexOf('test -n "$CLOUDFLARE_API_TOKEN"')).toBeLessThan(
     deploy?.indexOf("bun run deploy:cloudflare") ?? -1,
   )
-})
-
-test("manual release runs prepare assets without publishing or deploying", () => {
-  const prepare = workflow.split("\n  build:")[1]?.split("\n  release-tui:")[0]
-  expect(prepare).toContain("github.event_name == 'workflow_dispatch'")
-  expect(workflow).toContain("workflow_dispatch:")
-  expect(workflow.split("\n  release-tui:")[1]).toContain("github.event_name == 'push'")
-  expect(workflow.split("\n  deploy-web:")[1]).toContain("github.event_name == 'push'")
-})
-
-test("release dispatch finalizes with read-only contents access and never schedules publication", () => {
-  const parsed: unknown = Bun.YAML.parse(workflow)
-  const tagPush = "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
-  expect(parsed).toHaveProperty("jobs.finalize-release.permissions.contents", "read")
-  expect(parsed).toHaveProperty("jobs.release-tui.if", tagPush)
-  expect(parsed).toHaveProperty("jobs.release-tui.needs", "finalize-release")
-  expect(parsed).toHaveProperty("jobs.release-tui.permissions.contents", "write")
-  expect(workflowJob(workflow, "finalize-release")).not.toMatch(/gh release|release-publish-manifest/)
-  expect(workflowJob(workflow, "release-tui")).toContain("sha256sum --check")
 })
 
 test("release contexts stay out of the version resolver's shell source", () => {
@@ -351,12 +440,22 @@ test("release source checks cover Interaction and stored OpenAI Responses withou
   }
 })
 
+function resolveReleaseVersion(directory: string, envFile: string, input: Record<string, string>) {
+  return Bun.spawnSync(["bash", path.join(import.meta.dir, "release-version.sh")], {
+    cwd: directory,
+    env: { PATH: process.env.PATH, GITHUB_ENV: envFile, ...input },
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+}
+
 test.each([
   ["0.12.0-rc.1+build.2", "preview", "branch", "0.12.0-rc.1+build.2"],
   ["", "v0.12.0", "tag", "0.12.0"],
   ["", "v0.13.0", "tag", "0.13.0"],
-  ["", "v0.11.0-preview", "branch", "0.13.0"],
+  ["", "v0.11.0-preview", "branch", "0.13.1"],
   ["0.12.04", "preview", "branch", null],
+  ["0.12.0-rc.01", "preview", "branch", null],
   ["0.12.0\nANOTHER=value", "preview", "branch", null],
   ["0.12.0$(printf unexpected)", "preview", "branch", null],
   ["", "v0.12.0/invalid", "tag", null],
@@ -366,10 +465,12 @@ test.each([
     const envFile = path.join(directory, "github-env")
     const initial = "EXISTING=value\n"
     fs.writeFileSync(envFile, initial)
-    const result = Bun.spawnSync(["bash", "script/release-version.sh"], {
-      cwd: path.join(import.meta.dir, ".."),
-      env: { ...process.env, REQUESTED_RELEASE_VERSION: requested, RELEASE_REF_NAME: ref, RELEASE_REF_TYPE: type, GITHUB_ENV: envFile },
-      stdout: "pipe", stderr: "pipe",
+    fs.mkdirSync(path.join(directory, "docs/releases"), { recursive: true })
+    for (const version of ["0.12.0", "0.12.0-rc.1+build.2", "0.12.2", "0.13.1", "0.13.0"]) {
+      fs.writeFileSync(path.join(directory, `docs/releases/v${version}.md`), "Release notes\n")
+    }
+    const result = resolveReleaseVersion(directory, envFile, {
+      REQUESTED_RELEASE_VERSION: requested, RELEASE_REF_NAME: ref, RELEASE_REF_TYPE: type,
     })
     expect(result.exitCode, result.stderr.toString()).toBe(expected === null ? 1 : 0)
     expect(result.stdout.toString()).toBe("")
@@ -377,6 +478,44 @@ test.each([
     expect(fs.readFileSync(envFile, "utf8")).toBe(
       expected === null ? initial : `${initial}RELEASE_VERSION=${expected}\nYCODING_VERSION=${expected}\n`,
     )
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test.each(["missing", "empty"])("a release with %s notes fails before exporting its version", (notes) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-notes-"))
+  try {
+    const envFile = path.join(directory, "github-env")
+    fs.writeFileSync(envFile, "")
+    if (notes === "empty") {
+      fs.mkdirSync(path.join(directory, "docs/releases"), { recursive: true })
+      fs.writeFileSync(path.join(directory, "docs/releases/v0.13.0.md"), "")
+    }
+    const result = resolveReleaseVersion(directory, envFile, { REQUESTED_RELEASE_VERSION: "0.13.0" })
+    expect(result.exitCode, result.stderr.toString()).toBe(1)
+    expect(fs.readFileSync(envFile, "utf8")).toBe("")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  ["refs/tags/v0.13.0", 0, ""],
+  ["refs/tags/v0.12.2", 1, "Release version does not match the pushed tag\n"],
+])("release version binds exports to a synthetic tag push for %s", (ref, exitCode, diagnostic) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-tag-version-"))
+  try {
+    const envFile = path.join(directory, "github-env")
+    fs.writeFileSync(envFile, "")
+    fs.mkdirSync(path.join(directory, "docs/releases"), { recursive: true })
+    fs.writeFileSync(path.join(directory, "docs/releases/v0.13.0.md"), "Release notes\n")
+    const result = resolveReleaseVersion(directory, envFile, {
+      GITHUB_EVENT_NAME: "push", GITHUB_REF: ref, RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "v0.13.0",
+    })
+    expect(result.exitCode, result.stderr.toString()).toBe(exitCode)
+    expect(result.stderr.toString()).toBe(diagnostic)
+    expect(fs.readFileSync(envFile, "utf8")).toBe(exitCode === 0 ? "RELEASE_VERSION=0.13.0\nYCODING_VERSION=0.13.0\n" : "")
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
@@ -394,14 +533,12 @@ test("release workflow verifies the web application and relay before the Cloudfl
   expect(workflow).not.toContain("isolated-browser-smoke.ts")
 })
 
-test("the verified Web artifact includes the published Bun v0.12.2 site", () => {
+test("the verified Web artifact contains only the current Web build", () => {
   const source = workflowJob(workflow, "verify-source")
-  const compose = source.split("- name: Add Bun Web to the production build")[1]?.split("\n      - name:")[0] ?? ""
-  expect(compose).toContain("if: matrix.suite == 'web'")
-  expect(compose).toContain("BUN_WEB_SOURCE: 14936fbcd50a5afacaf168f2db23e12732312802")
-  expect(compose).toContain('git archive "$BUN_WEB_SOURCE"')
-  expect(compose).toContain('bun script/build-web-assets.ts --bun-dist "$source_dir/apps/web/dist"')
-  expect(source.indexOf("- name: Add Bun Web to the production build")).toBeLessThan(source.indexOf("name: verified-web"))
+  expect(source).not.toContain("BUN_WEB_SOURCE")
+  expect(source).not.toContain("--bun-dist")
+  expect(source.indexOf("bun run build:web")).toBeLessThan(source.indexOf("name: verified-web"))
+  expect(source.match(/name: verified-web/g)).toHaveLength(1)
 })
 
 test("active source checks select named files without package-wide test commands", () => {
@@ -424,11 +561,11 @@ test("active source checks select named files without package-wide test commands
 })
 
 test("active test manifests resolve every selected file in its owning directory", async () => {
-  const source = [workflowJob(workflow, "verify-source"), workflowJob(workflow, "build"), workflowJob(testWorkflow, "source"), workflowJob(testWorkflow, "build")].join("\n      - name:")
+  const source = [workflowJob(workflow, "verify-source"), darwinBuild, workflowJob(testWorkflow, "source"), workflowJob(testWorkflow, "build")].join("\n      - name:")
   for (const step of source.split("\n      - name:")) {
     for (const command of step.split("\n").filter((line) => /\bbun test\b/.test(line))) {
       const cwd = /--cwd\s+(\S+)/.exec(command)?.[1] ?? /\n        working-directory: (\S+)/.exec(step)?.[1] ?? "."
-      const files = command.match(/(?:\.\/|test\/|\$GITHUB_WORKSPACE\/script\/)[\w/.-]+\.test\.[jt]sx?/g) ?? []
+      const files = command.match(/(?:\.\/|test\/|\$GITHUB_WORKSPACE\/)[\w/.-]+\.test\.[jt]sx?/g) ?? []
       expect(files.length).toBeGreaterThan(0)
       for (const file of files) {
         const selected = file.startsWith("$GITHUB_WORKSPACE/")
@@ -533,9 +670,9 @@ test("global Dots release gates select current mocks once and leave listener acc
   const verify = workflowJob(workflow, "verify-source")
   const steps = verify.split("\n      - name: ").slice(1)
   for (const [file, suite] of [
-    ["./test/dots-connection.test.ts", "tui-runtime"],
-    ["./test/dots-connection-dialog.test.tsx", "tui-runtime"],
-    ["./test/dots-native.test.ts", "tui-runtime"],
+    ["./test/dots-connection.test.ts", "tui-project"],
+    ["./test/dots-connection-dialog.test.tsx", "tui-project"],
+    ["./test/dots-native.test.ts", "tui-project"],
     ["./test/remote-control-native.test.ts", "cli"],
     ["./test/remote-control-sequence.test.ts", "cli"],
   ] as const) {
@@ -578,7 +715,7 @@ test("release source gates select native task delegation and question grading", 
   )
   const questionGate =
     verify.split("      - name: Verify question grading and native Form views\n")[1]?.split("\n      - name: ")[0] ?? ""
-  expect(questionGate).toContain("if: matrix.suite == 'tui-runtime'")
+  expect(questionGate).toContain("if: matrix.suite == 'tui-project'")
   expect(questionGate).toContain(
     'bun test --cwd packages/tui --timeout 40000 ./test/cli/tui/inline-tool-wrap-snapshot.test.tsx -t "filters malformed nested tool wire data|preserves native question selection modes|renders parsed multi-choice recommendations"',
   )
@@ -612,7 +749,7 @@ test("release source gates select Form, access clients, model-selection and runn
   ).toBe(true)
   expect(verify).toContain("Verify subagent model selection boundaries")
   expect(verify).toContain(
-    "- name: Verify subagent model selection boundaries\n        if: matrix.suite == 'tui-runtime'\n        run: |",
+    "- name: Verify subagent model selection boundaries\n        if: matrix.suite == 'tui-project'\n        run: |",
   )
   for (const command of [
     "bun test --cwd packages/schema ./test/subagent-model-selection.test.ts",
@@ -666,7 +803,7 @@ test("release source gates include ownership, chronology and compact-footer regr
     "./test/form-contract.test.ts",
     "./test/cli/tui/session-rows-chronology.test.tsx",
   ]) expect(verify).toContain(file)
-  expect(workflowJob(workflow, "build")).toContain("bun test --cwd packages/cli ./test/import-boundaries.test.ts")
+  expect(darwinBuild).toContain("bun test --cwd packages/cli ./test/import-boundaries.test.ts")
 })
 
 test("test workflow verifies the web application and relay before the Cloudflare build", () => {
@@ -694,7 +831,6 @@ test("release and test workflows keep both relay versions in source verification
       "./test/http-bulk.test.ts",
       "./src/pwa/offline.test.ts",
       "./src/service-worker.push.test.ts",
-      "bun run typecheck:cloudflare",
       "bun run build:cloudflare",
     ]) expect(source).toContain(check)
     expect(source).not.toContain("wrangler dev")
@@ -703,9 +839,20 @@ test("release and test workflows keep both relay versions in source verification
   const deploy = workflowJob(workflow, "deploy-web")
   expect(deploy).toContain("needs: release-tui")
   expect(workflow).toContain("\npermissions:\n  contents: read\n")
-  expect(deploy).not.toContain("permissions:")
+  expect(deploy).toContain("    permissions:\n      contents: read\n    steps:")
   expect(deploy).toContain("name: verified-web\n          path: apps/web/dist")
   expect(deploy).toContain("bun run deploy:cloudflare")
+})
+
+test("release verification runs the Cloudflare typecheck through the required types leg once", () => {
+  const source = workflowJob(workflow, "verify-source")
+  const types = source.split("      - name: Check workspace and types\n")[1]?.split("\n      - name: ")[0] ?? ""
+  const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "../package.json"), "utf8"))
+  expect(types).toContain("if: matrix.suite == 'types'")
+  expect(types).toContain("bun run typecheck\n")
+  expect(pkg.scripts.typecheck).toEndWith(" && bun run typecheck:cloudflare")
+  expect(source).not.toContain("bun run typecheck:cloudflare")
+  expect(workflowJob(testWorkflow, "source")).toContain("bun run typecheck:cloudflare")
 })
 
 test("active verification selects unit and mock boundaries without browser, listener or runtime suites", () => {
@@ -773,16 +920,18 @@ test("Chrome pin selector names an existing source case", async () => {
 })
 
 test("source verification legs start in parallel with the native builds", () => {
-  const verify = workflow.split("\n  verify-source:")[1]?.split("\n  build:")[0] ?? ""
-  const build = workflowJob(workflow, "build")
-  expect(verify).not.toContain("needs:")
-  expect(build).not.toContain("needs:")
+  const verify = workflowJob(workflow, "verify-source")
+  const build = darwinBuild
+  expect(workflowJob(workflow, "verify-source")).not.toContain("needs:")
+  expect(workflowJob(workflow, "build-desktop-runtime")).not.toContain("needs:")
   expect(verify).toContain("fail-fast: false")
   expect(verify).toContain("runs-on: ${{ matrix.runner }}")
   expect([...verify.matchAll(/- suite: (\S+)/g)].map((match) => match[1])).toEqual([
     "types",
     "web",
     "cli",
+    "cli-antigravity",
+    "cli-muse",
     "tui-project",
     "tui-runtime",
   ])
@@ -794,7 +943,7 @@ test("source verification legs start in parallel with the native builds", () => 
     ["Verify CLI suites", "matrix.suite == 'cli'"],
     ["Verify Chrome extension suites", "matrix.suite == 'cli'"],
     ["Verify transcript and approval suites", "matrix.suite == 'tui-project'"],
-    ["Verify typed decision suites", "matrix.suite == 'tui-runtime'"],
+    ["Verify typed decision suites", "matrix.suite == 'tui-project'"],
     ["Verify installer and web assets", "matrix.suite == 'web'"],
   ])
     expect(verify).toContain(`      - name: ${step}\n        if: ${condition}\n`)
@@ -811,40 +960,183 @@ test("source verification legs start in parallel with the native builds", () => 
   expect(build).not.toMatch(/smoke:|service-smoke|isolated-browser-smoke|test:integration:/)
 })
 
-test("packaging overlaps source verification without bypassing publication or deployment gates", () => {
+test("one release run gates publication and deployment on its own verification and archives", () => {
+  const parsed: unknown = Bun.YAML.parse(workflow)
+  expect(parsed).toHaveProperty("on.workflow_dispatch.inputs", {
+    version: { description: expect.any(String), required: false, default: "" },
+  })
+  expect(parsed).toHaveProperty("on.push.tags", ["v*"])
+  expect(parsed).toHaveProperty("concurrency", { group: "release", "cancel-in-progress": false })
+  expect(parsed).toHaveProperty("permissions", { contents: "read" })
   const jobs = workflow.split("\njobs:\n")[1]!.split(/(?:^|\n)  ([\w-]+):\n/).slice(1)
   const dependencies = [
     ["verify-source", undefined],
-    ["build", undefined],
-    ["build-desktop", undefined],
-    ["finalize-release", "[verify-source, build, build-desktop]"],
+    [darwinJob, undefined],
+    ["finalize-release", `[verify-source, ${darwinJob}]`],
     ["release-tui", "finalize-release"],
     ["deploy-web", "release-tui"],
   ] as const
   expect(jobs.filter((_, index) => index % 2 === 0).sort()).toEqual(dependencies.map(([name]) => name).sort())
+  const tagPush = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')"
   for (const [name, needs] of dependencies) {
     const job = jobs[jobs.indexOf(name) + 1] ?? ""
     expect(/^    needs: (.+)$/m.exec(job)?.[1]).toBe(needs)
-    expect(/^    if: (.+)$/m.exec(job)?.[1]).toBe(
-      name === "deploy-web" || name === "release-tui"
-        ? "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
-        : "${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}",
-    )
+    expect(/^    if: (.+)$/m.exec(job)?.[1]).toBe(name === "release-tui" || name === "deploy-web"
+      ? `\${{ ${tagPush} }}` : `\${{ github.event_name == 'workflow_dispatch' || (${tagPush}) }}`)
+    expect(job).not.toMatch(/^    environment:/m)
+    if (name !== "release-tui") expect(job).not.toContain("contents: write")
   }
   expect(workflow).not.toContain("continue-on-error:")
   expect(workflow).toContain("permissions:\n  contents: read\n")
-  const verify = workflow.split("\n  verify-source:")[1]?.split("\n  build:")[0] ?? ""
+  const verify = workflowJob(workflow, "verify-source")
   expect(verify).not.toContain("secrets.")
   expect(verify).not.toContain("token:")
   expect(verify).not.toContain("permissions:")
-  expect(verify).toMatch(/- name: Checkout release source\n[^\n]+\n        with:\n          fetch-depth: 0\n/)
   expect(verify).toContain("persist-credentials: false")
-  expect(verify).toContain("git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main")
-  expect(verify).toContain("      - name: Verify tag is reachable from main\n        if: github.event_name == 'push'\n")
+})
+
+test("both Darwin packagers use the local runtime and receipt digest from their own dispatch attempt", () => {
+  expect(darwinBuild.match(/^    runs-on: macos-26$/gm)).toHaveLength(1)
+  expect(darwinBuild).not.toContain("actions/download-artifact@")
+  for (const name of ["Checkout repository", "Setup Bun", "Setup Rust", "Stage Apple Silicon release runtime", "Upload Apple Silicon release runtime", "Import macOS signing identity", "Build TUI artifact", "Build desktop app", "Remove macOS signing keychain"])
+    expect(darwinBuild.split(`      - name: ${name}\n`)).toHaveLength(2)
+  const stage = darwinStep("Stage Apple Silicon release runtime")
+  expect(stage).toContain("id: runtime")
+  expect(stage).toContain('bun packages/cli/script/runtime.ts stage-release "$RUNNER_TEMP/release-runtime"')
+  expect(stage).toContain('shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json"')
+  expect(stage).toContain(`printf 'receipt-sha256=%s\\n' "$digest" >> "$GITHUB_OUTPUT"`)
+  const upload = darwinStep("Upload Apple Silicon release runtime")
+  expect(upload).toContain("uses: actions/upload-artifact@")
+  expect(upload).toContain("name: release-runtime-darwin-arm64-${{ github.run_attempt }}")
+  expect(upload).toContain("if-no-files-found: error")
+  expect(upload).toContain("path: ${{ runner.temp }}/release-runtime/")
+  const order = ["Stage Apple Silicon release runtime", "Upload Apple Silicon release runtime", "Import macOS signing identity", "Build TUI artifact", "Build desktop app", "Remove macOS signing keychain"].map((name) => darwinBuild.indexOf(`- name: ${name}\n`))
+  expect(order).toEqual([...order].sort((a, b) => a - b))
+  const producer = darwinBuild.slice(0, order[2])
+  const oauth = ["YCODING_ANTIGRAVITY_CLIENT_ID", "YCODING_ANTIGRAVITY_CLIENT_SECRET", "YCODING_MUSE_CLIENT_ID", "YCODING_MUSE_CLIENT_SECRET"]
+  expect([...producer.matchAll(/secrets\.([A-Z_]+)/g)].map((match) => match[1])).toEqual(oauth)
+  for (const name of oauth) expect(stage).toContain(`${name}: \${{ secrets.${name} }}`)
+  for (const name of ["YCODING_MACOS_SIGNING_P12", "YCODING_MACOS_SIGNING_PASSWORD"]) {
+    expect([...darwinBuild.matchAll(new RegExp(`secrets\\.${name}`, "g"))]).toHaveLength(1)
+    expect(darwinStep("Import macOS signing identity")).toContain(`secrets.${name}`)
+  }
+  const required = "YCODING_ANTIGRAVITY_CLIENT_ID YCODING_ANTIGRAVITY_CLIENT_SECRET YCODING_MUSE_CLIENT_ID"
+  const check = `for name in ${required}; do`
+  expect(stage.split(check)).toHaveLength(3)
+  expect(stage).toContain('test -n "${!name}" || { echo "Missing $name Actions secret" >&2; exit 1; }')
+  expect(stage).toContain('LC_ALL=C grep -qaF -- "${!name}" "$RUNNER_TEMP/release-runtime/ycoding-runtime" || { echo "The release runtime does not embed $name" >&2; exit 1; }')
+  expect(stage.match(/test -n "\$\{!name\}"/g)).toHaveLength(1)
+  expect(stage.match(/grep -qaF -- "\$\{!name\}"/g)).toHaveLength(1)
+  expect(stage).not.toMatch(/echo[^\n]*\$\{!name\}"[^\n]*>&2|printf[^\n]*\$\{!name\}"[^\n]*>>/)
+  const buildIndex = stage.indexOf('bun packages/cli/script/runtime.ts stage-release')
+  expect(stage.indexOf(check)).toBeLessThan(buildIndex)
+  expect(stage.lastIndexOf(check)).toBeGreaterThan(buildIndex)
+  for (const name of ["Build TUI artifact", "Build desktop app"]) {
+    const packaging = darwinStep(name)
+    expect(packaging).toContain("YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime\n")
+    expect(packaging).toContain("RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}")
+  }
+})
+
+test("release runtime uses a versioned compiler cache and uploads build timings", () => {
+  const outside = workflow.replace(darwinBuild, "")
+  for (const name of ["sccache-store", 'sccache: "true"', "release-cache: writer", "Save Apple Silicon release dependencies"]) {
+    expect(outside).not.toContain(name)
+    expect(testWorkflow).not.toContain(name)
+  }
+  expect(testWorkflow).not.toContain('sccache: "true"')
+  expect(testWorkflow).not.toContain("release-cache:")
+  expect(darwinBuild).toContain("    env:\n      SCCACHE_CACHE_SIZE: 3G\n      RUSTC_WRAPPER: sccache\n    defaults:\n")
+  expect(darwinBuild).not.toContain("CARGO_INCREMENTAL")
+  expect(darwinStep("Setup Rust")).toContain('sccache: "true"')
+  for (const content of [workflow, testWorkflow]) {
+    const jobEnvironments = [...content.matchAll(/^    env:\n((?: {6}.+\n)+)/gm)].map((match) => match[1]!)
+    expect(jobEnvironments.length).toBeGreaterThan(0)
+    for (const environment of jobEnvironments) {
+      expect(environment).not.toContain("SCCACHE_DIR")
+      expect(environment).not.toContain("${{ runner.")
+    }
+  }
+  const restore = darwinStep("Restore release compiler cache")
+  const save = darwinStep("Save release compiler cache")
+  const key = '${{ runner.os }}-${{ runner.arch }}-sccache-0.19.0-${{ github.run_id }}-${{ github.run_attempt }}'
+  expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
+  expect(restore).toContain(`key: ${key}`)
+  expect(restore).toContain('restore-keys: |\n            ${{ runner.os }}-${{ runner.arch }}-sccache-0.19.0-')
+  expect(save).toContain("uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
+  expect(save).toContain("if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
+  expect(save).not.toContain("always()")
+  expect(save).toContain(`key: ${key}`)
+  for (const cache of [restore, save]) expect(cache).toContain('path: ${{ runner.temp }}/sccache-store')
+  const stage = darwinStep("Stage Apple Silicon release runtime")
+  expect(stage).toContain("SAVES_RELEASE_CACHES: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}")
+  const embed = stage.lastIndexOf('LC_ALL=C grep -qaF -- "${!name}"')
+  const stats = stage.indexOf("sccache --show-stats")
+  const guarded = stage.indexOf('if [ "$SAVES_RELEASE_CACHES" = true ]; then')
+  const stop = stage.indexOf("sccache --stop-server")
+  const purge = ['rm -f "$release/ycoding-runtime" "$release/ycoding-runtime.d"', 'find "$release/deps" -maxdepth 1 -name \'ycoding_runtime-*\' -exec rm -rf {} +', "bin-ycoding-runtime*"].map((text) => stage.indexOf(text))
+  const scan = stage.indexOf('for cached in "$HOME/.cargo/registry/index" "$HOME/.cargo/registry/cache" "$HOME/.cargo/git/db" "$release" "$SCCACHE_DIR"; do')
+  const refusal = stage.indexOf('A provider client value is present in the release cache path $leaked" >&2; exit 1')
+  const digest = stage.indexOf("digest=$(shasum")
+  expect([embed, stats, guarded, stop, ...purge, scan, refusal, digest].every((index) => index >= 0)).toBe(true)
+  expect([embed, stats, guarded, stop, ...purge, scan, refusal, digest]).toEqual([embed, stats, guarded, stop, ...purge, scan, refusal, digest].sort((a, b) => a - b))
+  expect(stage).toContain("if [ -n \"${!name}\" ]; then values+=(\"${!name}\"); fi")
+  expect(stage).toContain('LC_ALL=C grep -rlaF -f /dev/stdin "$cached"')
+  const timings = darwinStep("Upload release build timings")
+  expect(timings).toContain("uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a")
+  expect(timings).toContain('name: release-runtime-timings-${{ github.run_attempt }}')
+  expect(timings).toContain("path: rust/target/cargo-timings/\n")
+  expect(timings).toContain("if-no-files-found: error")
+  expect(timings).toContain("retention-days: 1")
+  expect(timings).not.toContain("always()")
+  const names = ["Setup Rust", "Restore release compiler cache", "Stage Apple Silicon release runtime", "Upload release build timings", "Upload Apple Silicon release runtime", "Save Apple Silicon release dependencies", "Save release compiler cache"]
+  const order = names.map((name) => darwinBuild.indexOf(`- name: ${name}\n`))
+  expect(order.every((index) => index >= 0)).toBe(true)
+  expect(order).toEqual([...order].sort((a, b) => a - b))
+  for (const name of ["Save Apple Silicon release dependencies", "Save release compiler cache"])
+    expect(darwinStep(name)).toContain("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
+  expect(darwinStep("Save Apple Silicon release dependencies")).not.toContain("always()")
+})
+
+test("test workflow saves generic Rust dependency caches only after workspace artifacts are removed", () => {
+  const saves = [
+    ["build", "Save Rust dependencies", "needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'", "steps.rust"],
+    ["native-windows", "Save Rust dependencies", "needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success'", "steps.rust"],
+  ] as const
+  for (const [job, name, condition, id] of saves) {
+    const step = workflowJob(testWorkflow, job).split(`      - name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
+    expect(step).toContain(`if: always() && ${condition}`)
+    expect(step).toContain("uses: ./.github/actions/setup-rust/save")
+    expect(step).toContain(`cache-key: \${{ ${id}.outputs.cargo-cache-key }}`)
+    expect(step).toContain(`cache-hit: \${{ ${id}.outputs.cargo-cache-hit }}`)
+  }
+  const build = workflowJob(testWorkflow, "build")
+  expect(build.indexOf("- name: Build native executable")).toBeLessThan(build.indexOf("- name: Verify Node build"))
+  expect(build.indexOf("- name: Verify Node build")).toBeLessThan(build.indexOf("- name: Save Rust dependencies"))
+  const verify = workflowJob(workflow, "verify-source")
+  const save = verify.split("      - name: Save native contract dependencies\n")[1]?.split("\n      - name: ")[0] ?? ""
+  expect(save).toContain("if: always() && matrix.suite == 'tui-runtime' && steps.native-rust.outcome == 'success'")
+  expect(save).toContain("uses: ./.github/actions/setup-rust/save")
+  expect(save).toContain("cache-key: ${{ steps.native-rust.outputs.cargo-cache-key }}")
+  expect(save).toContain("cache-hit: ${{ steps.native-rust.outputs.cargo-cache-hit }}")
+  expect(verify).toContain("      - name: Setup Rust for native contracts\n        id: native-rust\n")
+  expect(verify).not.toContain("secrets.")
+  for (const job of ["build", "native-windows"]) expect(workflowJob(testWorkflow, job)).not.toContain("secrets.")
+})
+
+test("source and package jobs reject unsafe tags and missing notes before setup", () => {
+  for (const job of [workflowJob(workflow, "verify-source"), darwinBuild]) {
+    const order = ["ref: ${{ github.sha }}", "persist-credentials: false", "- name: Verify release tag provenance",
+      "bash script/release-version.sh --verify-tag", "run: bash script/release-version.sh\n", "- name: Setup Bun"].map((step) => job.indexOf(step))
+    expect(order.every((index) => index >= 0)).toBe(true)
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+  }
+  expect(darwinBuild.indexOf("- name: Setup Bun")).toBeLessThan(darwinBuild.indexOf("- name: Setup Rust"))
+  expect(darwinBuild.indexOf("- name: Setup Rust")).toBeLessThan(darwinBuild.indexOf("- name: Import macOS signing identity"))
 })
 
 test("release workflow builds and archives the macOS desktop app from the locked Electrobun package", () => {
-  const desktop = workflowJob(workflow, "build-desktop")
+  const desktop = darwinBuild
   expect(desktop).toContain("timeout-minutes: 60")
   const pinned = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "../packages/desktop/package.json"), "utf8")).dependencies.electrobun as string
   const base = `https://github.com/blackboardsh/electrobun/releases/download/v${pinned}`
@@ -856,7 +1148,7 @@ test("release workflow builds and archives the macOS desktop app from the locked
   expect(desktop).toContain(`${base}/electrobun-core-darwin-arm64.tar.gz`)
   expect(desktop).toContain('echo "1ef4a4b42a957d3349f491f7fbe53153d1d5f427bacbda340c8d7fadce6b58d9  electrobun-cli-darwin-arm64.tar.gz" | shasum -a 256 -c -')
   expect(desktop).toContain('echo "474c24f3af26eb5d59ce9fa90483fef2a35974fcdedebb8df969aebc4350e62f  electrobun-core-darwin-arm64.tar.gz" | shasum -a 256 -c -')
-  expect(desktop).not.toMatch(/^    env:/m)
+  expect(desktop).toContain("    env:\n      SCCACHE_CACHE_SIZE: 3G\n      RUSTC_WRAPPER: sccache\n    defaults:\n")
   const build = '/bin/sh packages/desktop/script/build.sh --outdir="$RUNNER_TEMP/desktop" --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85'
   const archive = 'bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$RUNNER_TEMP/desktop/YCoding Desktop.app" dist/release-archive/desktop-darwin-arm64'
   expect(desktop).toContain(build)
@@ -871,15 +1163,31 @@ test("release workflow builds and archives the macOS desktop app from the locked
   expect(order).toEqual([...order].sort((a, b) => a - b))
 })
 
-const desktopStep = (name: string) => workflowJob(workflow, "build-desktop").split(`      - name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
+test("Desktop stages its actual CLI distribution for candidate checks without changing release archives", () => {
+  const desktop = darwinBuild
+  const readback = darwinStep("Verify and archive the Desktop CLI distribution")
+  const upload = darwinStep("Upload Desktop CLI distribution for verification")
+  expect(readback).toContain('dist="packages/cli/dist/cli-darwin-arm64"')
+  expect(readback).toContain('"$GITHUB_WORKSPACE/$dist/package.json"')
+  expect(readback).toContain('cmp "$dist/bin/ycoding" "$backend/ycoding"')
+  expect(readback).toContain('tar -czf "$RUNNER_TEMP/cli-darwin-arm64.tar.gz" -C packages/cli/dist cli-darwin-arm64')
+  expect(upload).toContain("name: desktop-cli-distribution-darwin-arm64-${{ github.run_attempt }}")
+  expect(upload).toContain("${{ runner.temp }}/desktop/build-receipt.json")
+  expect(upload).toContain("if-no-files-found: error")
+  const order = ["Build desktop app", "Verify desktop signature", "Verify and archive the Desktop CLI distribution", "Upload Desktop CLI distribution for verification", "Upload desktop archive"].map((name) => desktop.indexOf(`- name: ${name}\n`))
+  expect(order.every((index) => index >= 0)).toBe(true)
+  expect(order).toEqual([...order].sort((a, b) => a - b))
+  expect(workflowJob(workflow, "finalize-release")).not.toContain("desktop-cli-distribution")
+  expect(workflowJob(workflow, "release-tui")).not.toContain("desktop-cli-distribution")
+})
 
 test("release workflow signs the desktop app with the pinned self-signed identity, verifies it and always removes the keychain", () => {
-  const desktop = workflowJob(workflow, "build-desktop")
-  const importStep = desktopStep("Import macOS signing identity")
-  const build = desktopStep("Build desktop app")
-  const verify = desktopStep("Verify desktop signature")
-  const cleanup = desktopStep("Remove macOS signing keychain")
-  expect(desktop).not.toMatch(/^    env:/m)
+  const desktop = darwinBuild
+  const importStep = darwinStep("Import macOS signing identity")
+  const build = darwinStep("Build desktop app")
+  const verify = darwinStep("Verify desktop signature")
+  const cleanup = darwinStep("Remove macOS signing keychain")
+  expect(desktop).toContain("    env:\n      SCCACHE_CACHE_SIZE: 3G\n      RUSTC_WRAPPER: sccache\n    defaults:\n")
   expect(importStep).toContain("        env:\n          YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}\n          YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}\n          YCODING_MACOS_SIGNING_IDENTITY: YCoding Code Signing\n          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85\n")
   for (const command of [
     'security create-keychain -p "$keychain_password" "$keychain"',
@@ -893,14 +1201,21 @@ test("release workflow signs the desktop app with the pinned self-signed identit
   expect(importStep).not.toContain("|| true")
   expect(importStep).not.toContain("login.keychain")
   const outside = desktop.replace(importStep, "")
-  expect(outside).not.toContain("secrets.")
+  expect(outside.replace(darwinStep("Build TUI artifact"), "").replace(darwinStep("Stage Apple Silicon release runtime"), "")).not.toContain("secrets.")
   expect(outside).not.toContain("YCODING_MACOS_SIGNING_P12")
   expect(outside).not.toContain("YCODING_MACOS_SIGNING_PASSWORD")
   expect(build).toContain('/bin/sh packages/desktop/script/build.sh --outdir="$RUNNER_TEMP/desktop" --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85')
-  expect(build).not.toContain("env:")
+  expect([...build.matchAll(/^          ([A-Z0-9_]+):/gm)].map((match) => match[1]).sort()).toEqual([
+    "RECEIPT_SHA256", "YCODING_RELEASE_RUNTIME_DIR",
+  ])
   expect(verify).toContain('codesign --verify --deep --strict "$RUNNER_TEMP/desktop/YCoding Desktop.app"')
   expect(verify).toContain('codesign -d -r- "$RUNNER_TEMP/desktop/YCoding Desktop.app" 2>&1 | grep -Ex "designated => identifier \\"app\\.ycoding\\.desktop\\" and certificate (leaf|root) = H\\"9dd524184b0db949ffac7f0ada0ae860ac7f5f85\\""')
   expect(cleanup).toContain("        if: always()\n")
+  const archived = darwinStep("Verify archived Desktop signatures")
+  expect(archived).toContain('certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"')
+  expect(archived).toContain('codesign --verify --deep --strict -R "$requirement" "$app"')
+  expect(archived).toContain('codesign --verify --deep --strict -R "$requirement" "$payload/inner/YCoding Desktop.app"')
+  expect(desktop.indexOf("- name: Verify archived Desktop signatures")).toBeLessThan(desktop.indexOf("- name: Upload desktop archive"))
   for (const command of ['security list-keychains -d user -s "${original[@]}"', 'security delete-keychain "$keychain"', 'rm -f "$RUNNER_TEMP/ycoding-signing.p12"'])
     expect(cleanup).toContain(command)
   const order = ["- name: Provision Electrobun native assets", "- name: Import macOS signing identity", "- name: Build desktop app", "- name: Verify desktop signature", "- name: Upload desktop archive", "- name: Remove macOS signing keychain"].map((marker) => desktop.indexOf(marker))
@@ -917,45 +1232,59 @@ test.each([
   ["a different identifier", 'identifier "app.ycoding.computer-use" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"', false],
   ["an unanchored identifier only", 'identifier "app.ycoding.desktop"', false],
 ])("the desktop signature check accepts only the pinned certificate: %s", (_, requirement, accepted) => {
-  const check = desktopStep("Verify desktop signature").split("\n").find((line) => line.includes("codesign -d -r-"))?.trim()
+  const check = darwinStep("Verify desktop signature").split("\n").find((line) => line.includes("codesign -d -r-"))?.trim()
   expect(check).toBeDefined()
   const command = check!.replace(/^codesign -d -r- "[^"]+" 2>&1/, 'printf "%s\\n" "designated => $REQUIREMENT"')
   const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", command], { env: { ...process.env, REQUIREMENT: requirement }, stdout: "pipe", stderr: "pipe" })
   expect(result.exitCode === 0, result.stderr.toString()).toBe(accepted)
 })
 
-test.each([
-  ["ancestor", 0],
-  ["nonancestor", 1],
-  ["missing main", 128],
-] as const)("release ancestry guard uses checkout refs without a remote: %s", (scenario, status) => {
-  const guard = workflowJob(workflow, "verify-source")
-    .split("      - name: Verify tag is reachable from main\n")[1]
-    ?.split("\n      - name:")[0] ?? ""
-  const command = /\n {8}run: \|\n([\s\S]*)/.exec(guard)?.[1]
-  expect(command).toBeDefined()
+test.each(["lightweight", "annotated", "moved", "deleted", "off main", "wrong checkout"])("release provenance reads main and the exact incoming tag: %s", (scenario) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-ancestry-"))
   try {
-    const git = (args: string[], stdin = "") => {
-      const result = Bun.spawnSync(["git", ...args], { cwd: directory, stdin: Buffer.from(stdin), stdout: "pipe", stderr: "pipe" })
+    const git = (cwd: string, args: string[], stdin = "") => {
+      const result = Bun.spawnSync(["git", ...args], { cwd, stdin: Buffer.from(stdin), stdout: "pipe", stderr: "pipe" })
       if (result.exitCode !== 0) throw new Error(result.stderr.toString())
       return result.stdout.toString().trim()
     }
-    git(["init", "--quiet"])
-    const tree = git(["mktree"])
-    const commit = (parent?: string) => git(["hash-object", "-t", "commit", "-w", "--stdin"],
-      `tree ${tree}\n${parent ? `parent ${parent}\n` : ""}author Release Fixture <release@example.test> 0 +0000\ncommitter Release Fixture <release@example.test> 0 +0000\n\nfixture\n`)
-    const ancestor = commit()
-    const descendant = commit(ancestor)
-    if (scenario !== "missing main")
-      git(["update-ref", "refs/remotes/origin/main", scenario === "nonancestor" ? ancestor : descendant])
-    const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", command!], {
-      cwd: directory,
-      env: { ...process.env, GITHUB_SHA: scenario === "nonancestor" ? descendant : ancestor, GIT_TERMINAL_PROMPT: "0" },
-      stdout: "pipe",
-      stderr: "pipe",
+    const remote = path.join(directory, "origin.git")
+    git(directory, ["init", "--quiet", "--bare", remote])
+    const tree = git(remote, ["mktree"])
+    const author = "Release Fixture <release@example.test> 0 +0000"
+    const commit = (label: string, parent?: string) => git(remote, ["hash-object", "-t", "commit", "-w", "--stdin"],
+      [`tree ${tree}`, ...(parent ? [`parent ${parent}`] : []), `author ${author}`, `committer ${author}`, "", label, ""].join("\n"))
+    const released = commit("release")
+    const main = commit("main", released)
+    const outside = commit("other branch", released)
+    const sha = scenario === "off main" ? outside : released
+    const ref = "refs/tags/v0.13.2"
+    git(remote, ["update-ref", "refs/heads/main", main])
+    git(remote, ["update-ref", "refs/heads/other", outside])
+    git(remote, ["update-ref", "refs/tags/v0.13.1", main])
+    if (scenario !== "deleted") {
+      const tag = scenario === "annotated"
+        ? git(remote, ["mktag"], `object ${sha}\ntype commit\ntag v0.13.2\ntagger ${author}\n\nRelease\n`)
+        : scenario === "moved" ? main : sha
+      git(remote, ["update-ref", ref, tag])
+    }
+    const checkout = path.join(directory, "checkout")
+    git(directory, ["init", "--quiet", checkout])
+    git(checkout, ["remote", "add", "origin", pathToFileURL(remote).href])
+    git(checkout, ["fetch", "--depth=1", "--no-tags", "origin", scenario === "wrong checkout" ? main : sha])
+    git(checkout, ["checkout", "--quiet", "--detach", "FETCH_HEAD"])
+    const result = Bun.spawnSync(["bash", path.join(import.meta.dir, "release-version.sh"), "--verify-tag"], {
+      cwd: checkout,
+      env: { ...process.env, GITHUB_EVENT_NAME: "push", GITHUB_REF: ref, GITHUB_SHA: sha, GIT_TERMINAL_PROMPT: "0" },
+      stdout: "pipe", stderr: "pipe",
     })
-    expect(result.exitCode, result.stderr.toString()).toBe(status)
+    const accepted = scenario === "lightweight" || scenario === "annotated"
+    expect(result.exitCode === 0, result.stderr.toString()).toBe(accepted)
+    if (accepted) {
+      expect(git(checkout, ["for-each-ref", "--format=%(refname)", "refs/tags"])).toBe(ref)
+      expect(git(checkout, ["rev-parse", "refs/remotes/origin/main"])).toBe(main)
+    } else if (scenario === "deleted" || scenario === "wrong checkout") {
+      expect(git(checkout, ["for-each-ref", "--format=%(refname)", "refs/remotes/origin", "refs/tags"])).toBe("")
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
@@ -991,7 +1320,7 @@ test("every Bun-installing job installs the pinned Bun through the hardened inst
   expect(setupBun).not.toContain("oven-sh/setup-bun")
   expect(setupBun.indexOf("uses: ./.github/actions/install-bun")).toBeLessThan(setupBun.indexOf("Install dependencies"))
   for (const job of ["finalize-release", "release-tui"]) expect(workflowJob(workflow, job)).toContain("      - name: Install Bun\n        uses: ./.github/actions/install-bun\n")
-  for (const job of ["verify-source", "build", "deploy-web"]) expect(workflowJob(workflow, job)).toContain("uses: ./.github/actions/setup-bun")
+  for (const job of ["verify-source", darwinJob, "deploy-web"]) expect(workflowJob(workflow, job)).toContain("uses: ./.github/actions/setup-bun")
 })
 
 test("install pins one Bun version for the release download, the setup action and the npm fallback", () => {
@@ -1031,38 +1360,26 @@ test("install retries the pinned Bun action once, then installs the same pinned 
   expect(installBun).not.toContain("bun install")
 })
 
-test("setup caches the Bun package store by OS, arch and lockfile before installing dependencies without a cache-warming workflow", async () => {
-  const steps = (Bun.YAML.parse(setupBun) as { runs: { steps: { name: string; if?: string; uses?: string; with?: Record<string, string> }[] } }).runs.steps
-  const names = steps.map((step) => step.name)
-  const install = names.indexOf("Install dependencies")
-  const pin = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-  const key = "${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}"
-  const restore = "${{ runner.os }}-${{ runner.arch }}-bun-"
-  const caches = steps.filter((step) => step.uses === pin)
-  expect(caches).toHaveLength(2)
-  for (const step of caches) expect(names.indexOf(step.name)).toBeLessThan(install)
-  const unix = caches.find((step) => step.if === "runner.os != 'Windows'")
-  const windows = caches.find((step) => step.if === "runner.os == 'Windows'")
-  expect(unix?.with?.path).toBe("~/.bun/install/cache")
-  expect(windows?.with?.path).toBe("${{ runner.temp }}/bun-install-cache")
-  for (const step of [unix, windows]) {
-    expect(step?.with?.key).toBe(key)
-    expect(step?.with?.["restore-keys"]?.trim()).toBe(restore)
-  }
-  expect(setupBun.split(`${pin} # v6.1.0`)).toHaveLength(3)
+test("Bun setup installs dependencies without transferring the remote package store", async () => {
+  expect(setupBun).not.toContain("actions/cache")
+  expect(setupBun).not.toContain("BUN_INSTALL_CACHE_DIR")
   expect(setupBun).toContain("bun install ${{ inputs.install-flags }}")
+  expect(setupBun).toContain("bun install --linker hoisted ${{ inputs.install-flags }}")
   expect(await Bun.file(path.join(import.meta.dir, "../.github/workflows/bun-cache.yml")).exists()).toBe(false)
 })
 
-test("Windows keeps the Bun cache on the runner's workspace disk before installing dependencies", () => {
-  const beforeInstall = setupBun.split("- name: Install dependencies")[0] ?? ""
-  expect(beforeInstall).toContain("if: runner.os == 'Windows'")
-  expect(beforeInstall).toContain("BUN_INSTALL_CACHE_DIR=$RUNNER_TEMP/bun-install-cache")
+test("Turbo restore keys are shared across CI without hashing installed packages", async () => {
+  const types = await Bun.file(path.join(import.meta.dir, "../.github/workflows/typecheck.yml")).text()
+  const key = "turbo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.json', 'tsconfig.json', 'bun.lock') }}-"
+  for (const content of [workflow, testWorkflow, types]) {
+    const cache = content.split("- name: Cache Turbo\n")[1]?.split("\n      - name: ")[0] ?? ""
+    expect(cache).toContain(`key: ${key}\${{ github.sha }}`)
+    expect(cache).toContain(`\n            ${key}\n`)
+    expect(cache).not.toContain("**/")
+  }
 })
 
-test("PR verification uses the same standard hosted runners as release", async () => {
-  expect(workflow).toContain("runner: ubuntu-24.04")
-  expect(workflow).toContain("runner: windows-2025")
+test("PR verification retains the standard Linux and Windows runners", async () => {
   for (const runner of ["ubuntu-24.04", "windows-2025"]) expect(testWorkflow).toContain(`host: ${runner}`)
   const types = await Bun.file(path.join(import.meta.dir, "../.github/workflows/typecheck.yml")).text()
   expect(types).toContain("runs-on: ubuntu-24.04")
@@ -1104,7 +1421,7 @@ test("source contracts and production builds run independently while legacy jobs
   expect(unit).toContain("run: GITHUB_ACTIONS=false bun turbo test")
   expect(unit).toContain("name: Cache Turbo")
   expect(source).toContain("    needs: build-inputs\n    if: ${{ !cancelled() }}\n")
-  expect(build).not.toMatch(/^    (?:if|needs):/m)
+  expect(build).toContain("    needs: build-inputs\n    if: ${{ !cancelled() }}\n")
   for (const job of [source, build]) {
     expect(job).not.toContain("continue-on-error:")
     expect(job).not.toContain("actions/cache")
@@ -1168,8 +1485,8 @@ test("the independent build matrix retains native and Node compilations on Linux
   expect(compiled).toContain("working-directory: packages/cli")
   expect(compiled).toContain("run: bun run script/build.ts --single")
   const node = lifecycle.split("      - name: Verify Node build\n")[1] ?? ""
-  expect(node).toContain("if: always()")
-  expect(node).toContain("timeout-minutes: 15")
+  expect(node).toContain("if: always() && needs.build-inputs.outputs.native != 'false'")
+  expect(node).toContain("timeout-minutes: 10")
   expect(node).toContain("run: bun run script/build-node.ts --single --skip-install --outdir=dist/node")
   expect(lifecycle).not.toContain("service-smoke")
   expect(lifecycle).toContain('node-version: "24"')
@@ -1177,6 +1494,20 @@ test("the independent build matrix retains native and Node compilations on Linux
   expect(lifecycle.indexOf('node-version: "24"')).toBeLessThan(lifecycle.indexOf('node-version: "26.4.0"'))
   expect(lifecycle.indexOf("Verify compiled service lifecycle")).toBeLessThan(lifecycle.indexOf('node-version: "26.4.0"'))
   expect(lifecycle.indexOf('node-version: "26.4.0"')).toBeLessThan(lifecycle.indexOf("Verify Node build"))
+})
+
+test("native build jobs run only for native inputs and report each skip", () => {
+  expect(testWorkflow).toContain("      native: ${{ steps.select.outputs.native }}")
+  for (const name of ["build", "native-windows"]) {
+    const job = workflowJob(testWorkflow, name)
+    const steps = job.split("\n      - name: ").slice(1)
+    const skip = steps.filter((step) => step.startsWith("Report native build skip\n"))
+    expect(skip).toHaveLength(1)
+    expect(skip[0]).toContain("if: needs.build-inputs.outputs.native == 'false'")
+    expect(skip[0]).toContain('run: echo "Native runtime build inputs are unchanged."')
+    for (const step of steps.filter((step) => !step.startsWith("Report native build skip\n")))
+      expect(step, step.split("\n")[0]).toMatch(/if: (?:always\(\) && )?needs\.build-inputs\.outputs\.native != 'false'/)
+  }
 })
 
 test("every external action in the test workflow is pinned to a full commit", () => {
@@ -1188,7 +1519,7 @@ test("every external action in the test workflow is pinned to a full commit", ()
 test("release source verification runs the typed decision suites and the guardrail failure-reason regression in the TUI leg", () => {
   const verify = workflowJob(workflow, "verify-source")
   const step = verify.split("      - name: Verify typed decision suites\n")[1]?.split("\n      - name:")[0] ?? ""
-  expect(step).toContain("if: matrix.suite == 'tui-runtime'")
+  expect(step).toContain("if: matrix.suite == 'tui-project'")
   expect(step).toContain("working-directory: packages/core")
   expect(step).toContain(
     "run: bun test test/decision-agent-provider.test.ts test/decision-agent.test.ts test/decision-judgment.test.ts test/decision.test.ts test/session-guardrail-service.test.ts",
@@ -1198,4 +1529,40 @@ test("release source verification runs the typed decision suites and the guardra
   expect(transcript).toContain("test/cli/tui/permission.test.ts test/cli/tui/guardrail.test.tsx")
   expect(verify).not.toContain("continue-on-error")
   expect(workflow).not.toContain("continue-on-error:")
+})
+
+test("OAuth source checks run in separate Linux legs before release finalization", () => {
+  const parsed = Bun.YAML.parse(workflow) as {
+    jobs: {
+      "verify-source": {
+        needs?: unknown
+        strategy: { "fail-fast": boolean; matrix: { include: { suite: string; runner: string }[] } }
+        steps: { name?: string; if?: string; run?: string; "working-directory"?: string }[]
+      }
+      "finalize-release": { needs: string[] }
+    }
+  }
+  const verifyConfig = parsed.jobs["verify-source"]
+  expect(verifyConfig.needs).toBeUndefined()
+  expect(verifyConfig.strategy["fail-fast"]).toBe(false)
+  expect(verifyConfig.strategy.matrix.include).toContainEqual({ suite: "cli-antigravity", runner: "ubuntu-24.04" })
+  expect(verifyConfig.strategy.matrix.include).toContainEqual({ suite: "cli-muse", runner: "ubuntu-24.04" })
+
+  for (const [suite, commands] of Object.entries({
+    "cli-antigravity": [
+      "bun test --cwd packages/core ./test/plugin/provider-antigravity.test.ts ./test/plugin/provider-antigravity-signature-replay.test.ts",
+      "bun test --cwd packages/cli/script ./antigravity-build-env.test.ts ./antigravity-build.test.ts",
+    ],
+    "cli-muse": [
+      "bun test --cwd packages/core ./test/plugin/provider-muse.test.ts ./test/plugin/provider-muse-tools.test.ts ./test/provider-usage-muse.test.ts",
+      "bun test --cwd packages/cli/script ./muse-build-env.test.ts ./muse-build.test.ts",
+    ],
+  })) {
+    const checks = verifyConfig.steps.filter((step) => commands.some((command) => step.run?.includes(command)))
+    expect(checks, suite).toHaveLength(1)
+    expect(checks[0], suite).toMatchObject({ if: `matrix.suite == '${suite}'`, run: `${commands.join("\n")}\n` })
+    expect(checks[0]?.["working-directory"], suite).toBeUndefined()
+  }
+
+  expect(parsed.jobs["finalize-release"].needs).toEqual(["verify-source", darwinJob])
 })

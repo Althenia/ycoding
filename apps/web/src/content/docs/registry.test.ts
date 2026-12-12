@@ -60,11 +60,12 @@ describe("public docs allowlist", () => {
     expect(text).not.toMatch(/usage_anchor|usageAnchor|session_provider_request|credential IDs|CREATE TABLE/)
   })
 
-  test("documents Muse account and key setup with current authentication limits", () => {
-    const section = findDocPage("configuration/providers")?.sections.find((section) => section.heading === "Muse (Meta)")
+  test("documents selectable providers without advertising retired providers for new work", () => {
+    const section = findDocPage("configuration/providers")?.sections.find((section) => section.heading === "Provider choices")
     const text = section?.blocks.flatMap((block) => block.kind === "paragraph" ? [block.text] : []).join(" ") ?? ""
-    for (const required of ["muse", "Meta Muse Code account", "Meta Model API key", "META_API_KEY", "YCODING_MUSE_CLIENT_ID", "YCODING_MUSE_CLIENT_SECRET", "public client", "minimal", "max", "ultra", "metadata", "catalog", "hidden", "non-tool", "re-login", "unknown", "x-client-id", "x-tbh-contributor-mode", "tool_choice", "subs_usage", "subs_tier_name", "response stream observations", "Weekly", "above 100%", "Quota reads do not mint keys", "60 seconds"])
-      expect(text).toContain(required)
+    expect(text).toContain("OpenAI, Claude, Antigravity, OpenRouter, and Custom OpenAI-compatible Endpoint in that order")
+    expect(text).toContain("remain in stored credentials and Session history but cannot be selected for new work")
+    expect(findDocPage("configuration/providers")?.sections.some((section) => section.heading === "Muse (Meta)")).toBe(false)
   })
 
   test("publishes exactly the approved routes", () => {
@@ -315,11 +316,19 @@ describe("remote recovery documentation", () => {
 })
 
 describe("page structure", () => {
-  test("the installation guide preserves Bun by default and requires opting in to Rust", () => {
+  test("the installation guide selects Rust on a new install and preserves existing Bun data", () => {
     const page = findDocPage("installation")
+    const install = page?.sections.find((section) => section.heading === "Install on Apple Silicon")
+    const requirements = page?.sections.find((section) => section.heading === "Requirements")
+    expect(requirements?.blocks.find((block) => block.kind === "table")?.rows.map((row) => row[1])).toEqual(["darwin-arm64"])
+    expect(JSON.stringify(requirements?.blocks)).toContain("historical release that has a matching archive")
+    expect(JSON.stringify(requirements?.blocks)).toContain("YCODING_VERSION=0.12.2 sh install.sh")
+    expect(install?.blocks).toContainEqual(expect.objectContaining({
+      kind: "paragraph", text: expect.stringMatching(/newest stable Rust release and stops if none is available/),
+    }))
     const update = page?.sections.find((section) => section.heading === "Update an installation")
     const warning = update?.blocks.find((block) => block.kind === "callout" && block.title === "Keep an existing Bun installation")
-    expect(warning).toMatchObject({ kind: "callout", text: expect.stringMatching(/refuses to replace an existing Bun executable.*GitHub Latest stays on Bun 0\.12\.2/) })
+    expect(warning).toMatchObject({ kind: "callout", text: expect.stringMatching(/refuses to replace an existing Bun executable.*install Bun 0\.12\.2 explicitly/) })
     expect(update?.blocks).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "code", code: "YCODING_VERSION=0.12.2 sh install.sh" }),
       expect.objectContaining({ kind: "code", code: "sh install.sh --replace-bun" }),
@@ -329,11 +338,30 @@ describe("page structure", () => {
     expect(JSON.stringify(page?.sections)).not.toContain("YCoding Computer Use.app")
   })
 
-  test("getting started distinguishes Bun and Rust Web addresses", () => {
+  test("getting started identifies the canonical Web workspace and legacy bookmarks", () => {
     const blocks = findDocPage("getting-started")?.sections.flatMap(({ blocks }) => blocks) ?? []
     expect(blocks).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "paragraph", text: expect.stringMatching(/`\/remote`.*Bun 0\.12\.x.*`\/remote\/rust`.*Rust.*same Web sign-in/) }),
+      expect.objectContaining({ kind: "paragraph", text: expect.stringMatching(/`\/remote`.*enrolled device running the Rust runtime.*`\/remote\/rust`.*same workspace/) }),
     ]))
+  })
+
+  test("documents the saved manual keep-awake preference separately from Session holds", () => {
+    for (const slug of ["configuration", "usage/remote"]) {
+      const text = JSON.stringify(findDocPage(slug)?.sections)
+      expect(text).toMatch(/manual.*until you turn it off/)
+      expect(text).toMatch(/no manual hold while YCoding is stopped/)
+      expect(text).toMatch(/restores the manual choice at startup/)
+      expect(text).toMatch(/deferred Session.*restore their.*holds/i)
+    }
+  })
+
+  test("documents native plugin selection and process extensions separately from Bun modules", () => {
+    const text = JSON.stringify(findDocPage("configuration/plugins")?.sections)
+    expect(text).toContain("ycoding.tool.websearch")
+    expect(text).toContain("process extensions")
+    expect(text).toContain("`extensions`")
+    expect(text).toMatch(/JavaScript and TypeScript.*npm packages.*Bun 0\.12\.x/)
+    expect(text).not.toContain(".ycoding/plugins/project.ts")
   })
 
   test("the remote guide describes family-finished and attention categories", () => {
