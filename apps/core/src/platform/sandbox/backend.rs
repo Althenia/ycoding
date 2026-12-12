@@ -63,7 +63,7 @@ pub struct Unavailable {
 
 impl From<Unavailable> for io::Error {
     fn from(error: Unavailable) -> Self {
-        io::Error::new(io::ErrorKind::Unsupported, error.message)
+        io::Error::new(io::ErrorKind::Unsupported, error)
     }
 }
 
@@ -140,7 +140,7 @@ pub fn confine(command: Command, policy: &Policy) -> Result<Command, Unavailable
 fn unavailable(reason: String) -> Unavailable {
     Unavailable {
         message: format!(
-            "{reason} Sandboxed mode never runs commands unconfined; switch to Full Access to run commands without the sandbox."
+            "{reason} Sandboxed mode runs a command unconfined only after an approved sandbox escalation; switch to Full Access to run commands without the sandbox."
         ),
     }
 }

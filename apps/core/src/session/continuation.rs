@@ -118,7 +118,11 @@ impl Service {
             .await
     }
 
-    pub async fn clear_continuation(&self, session: &session::Id, now: i64) -> Result<(), Error> {
+    pub async fn clear_continuation(
+        &self,
+        session: &session::Id,
+        now: i64,
+    ) -> Result<ContinuationGeneration, Error> {
         let id = session.as_lossless().clone();
         self.client
             .submit(move |tx| {
@@ -130,8 +134,7 @@ impl Service {
                         .get::<ContextStateTable>(&key(&id))?
                         .map_or(0, |state| state.revision),
                 };
-                ycoding_store::resources::invalidate_continuation(tx, &id, revision, now)?;
-                Ok(())
+                ycoding_store::resources::invalidate_continuation(tx, &id, revision, now)
             })?
             .await
     }
@@ -302,7 +305,12 @@ pub fn options_digest(request: &ycoding_ai::llm::Request) -> String {
                 for (name, value) in fields.iter().filter(|(name, _)| {
                     !matches!(
                         name.as_str(),
-                        Some("previousResponseId" | "continuationInputStart" | "promptCacheKey")
+                        Some(
+                            "previousResponseId"
+                                | "continuationInputStart"
+                                | "promptCacheKey"
+                                | "responsesWebSocket"
+                        )
                     )
                 }) {
                     semantic.insert(name.clone(), value.clone());

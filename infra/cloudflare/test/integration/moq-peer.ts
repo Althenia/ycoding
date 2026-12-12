@@ -159,8 +159,25 @@ export class MoqPeer {
     this.socket.close(code, reason)
   }
 
+  consumeEvents(decision: Extract<Decision, { type: "events" }>, log = false) {
+    const target = decision.batch.scope?.target
+    const trackID =
+      target?.case === "session"
+        ? log
+          ? `session/${target.value}/log/${decision.batch.subscriptionId}`
+          : `session/${target.value}/live`
+        : "index"
+    this.collect(
+      this.connection.tracks
+        ? this.connection.consumeTrack(trackID, LedgerClass.EVENT, decision.ordinal!, performance.now())
+        : this.connection.consume(LedgerClass.EVENT, decision.ordinal!, performance.now()),
+    )
+    this.flush()
+  }
+
   private start() {
     this.started = true
+    if (this.carrier.mode) this.connection.setTracks(this.carrier.mode === "tracks")
     this.collect(this.connection.start(performance.now()))
     if (!this.hello) return
     const prepared = this.connection.prepareHandoff(performance.now())!

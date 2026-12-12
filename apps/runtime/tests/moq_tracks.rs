@@ -449,7 +449,9 @@ async fn session_log_track_follow_emits_synced_once_across_wakes() {
         ))
         .unwrap();
 
-    // Drain initial hydration until we observe log.synced (Value52).
+    // Drain initial hydration until we observe log.synced (Value52), proving evt_log_init was not
+    // lost to a premature legacy feed_subs pass before the track subscribed.
+    let mut saw_init = false;
     let mut synced_count = 0usize;
     loop {
         let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut log_track).await else {
@@ -457,12 +459,19 @@ async fn session_log_track_follow_emits_synced_once_across_wakes() {
         };
         assert_eq!(subgroup, 0);
         let (_, batch) = decode_batch(&payload);
+        if batch.events[0].event_id == "evt_log_init" {
+            saw_init = true;
+        }
         let item = v5::SessionLogItem::decode(batch.events[0].event.payload.as_slice()).unwrap();
         if matches!(item.kind, Some(v5::session_log_item::Kind::Value52(_))) {
             synced_count += 1;
             break;
         }
     }
+    assert!(
+        saw_init,
+        "initial durable event must be delivered on the log track"
+    );
     assert_eq!(synced_count, 1);
 
     // Emit two separate follow wakes; neither should emit another log.synced.
@@ -851,6 +860,150 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
         }
     }
     assert!(seen, "legacy peer did not receive session event");
+
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongside_control_rpcs() {
+    let _serial = SERIAL.lock().await;
+    insert_session("ses_tracks_direct_log", "/project", None).await;
+    append_batch_renames("ses_tracks_direct_log", "evt_direct_log", 80).await;
+
+    let server = start(
+        services(LocalAuth::with_password("secret"), true),
+        standard().unwrap(),
+    )
+    .await;
+    let origin = format!("http://{}", server.address());
+    let client = ycoding_client::Client::connect(
+        ycoding_client::Endpoint::explicit(&origin, Some("secret".into())).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(client.supports_tracks());
+
+    let mut log = client
+        .subscribe_session_log("ses_tracks_direct_log")
+        .await
+        .unwrap();
+    let health = client
+        .call(
+            "health.get",
+            ycoding_client::Scope::Machine,
+            ycoding_client::from_json(parse_json("{}").unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(health, ycoding_client::Domain::Null);
+
+    let mut renames = 0usize;
+    let mut synced = false;
+    while let Some(event) = timeout(WAIT, log.next()).await.unwrap().unwrap() {
+        let json = ycoding_client::to_json(event).unwrap();
+        if let ycoding_core::ycoding_schema::JsonValue::Object(map) = json
+            && let Some(ycoding_core::ycoding_schema::JsonValue::String(kind)) =
+                map.get(&LosslessString::from("type"))
+        {
+            match kind.as_str() {
+                Some("session.renamed") => renames += 1,
+                Some("log.synced") => synced = true,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(renames, 80);
+    assert!(synced);
+
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_pending_list_handlers_do_not_boot_cold_location() {
+    let _serial = SERIAL.lock().await;
+    insert_session("ses_cold_lists", "/cold-unloaded-location", None).await;
+    let configured = services(LocalAuth::disabled(), true);
+    let locations = configured.core.as_ref().unwrap().locations.clone();
+    let before = locations.memory_counts();
+    let server = start(configured, standard().unwrap()).await;
+
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let scope = session_scope("ses_cold_lists");
+    let form_scope = v5::Scope {
+        target: Some(v5::scope::Target::Form("ses_cold_lists".into())),
+    };
+
+    let perms: v5::SessionPermissionListResult = success(
+        client
+            .call(
+                "session.permission.list",
+                scope.clone(),
+                v5::SessionPermissionListRequest {
+                    params: v5::SessionPermissionListRequestParams {
+                        session_id: text("ses_cold_lists"),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    assert!(perms.data.items.is_empty());
+
+    let questions: v5::SessionQuestionListResult = success(
+        client
+            .call(
+                "session.question.list",
+                scope.clone(),
+                v5::SessionQuestionListRequest {
+                    params: v5::SessionQuestionListRequestParams {
+                        session_id: text("ses_cold_lists"),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    assert!(questions.data.items.is_empty());
+
+    let guardrails: v5::SessionGuardrailRequestListResult = success(
+        client
+            .call(
+                "session.guardrail.request.list",
+                scope,
+                v5::SessionGuardrailRequestListRequest {
+                    params: v5::SessionGuardrailRequestListRequestParams {
+                        session_id: text("ses_cold_lists"),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    assert!(guardrails.data.items.is_empty());
+
+    let forms: v5::SessionFormListResult = success(
+        client
+            .call(
+                "session.form.list",
+                form_scope,
+                v5::SessionFormListRequest {
+                    params: v5::SessionFormListRequestParams {
+                        session_id: text("ses_cold_lists"),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    assert!(forms.data.items.is_empty());
+
+    assert_eq!(
+        locations.memory_counts(),
+        before,
+        "session pending list handlers must not boot a cold Location"
+    );
 
     drop(client);
     server.shutdown().await.unwrap();

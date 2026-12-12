@@ -1,43 +1,20 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { rm } from "node:fs/promises"
 import path from "node:path"
+import type { Subprocess } from "bun"
+import { createLocalWorker, reservePort, startLocalWorker, type LocalWorker } from "../support/local-worker"
 
 test("local workerd refuses retired MCP ingress and internal dispatch without a D1 schema", async () => {
   const root = new URL("../../../../", import.meta.url).pathname
-  const home = await mkdtemp(path.join(root, "infra/cloudflare/test/.mcp-boundary-"))
-  const config = path.join(home, "wrangler.json")
-  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 404 }) })
-  const port = listener.port
-  listener.stop(true)
+  const port = await reservePort()
   const origin = `http://127.0.0.1:${port}`
-  let child: ReturnType<typeof Bun.spawn> | undefined
+  let local: LocalWorker | undefined
+  let child: Subprocess | undefined
   let output = Promise.resolve("")
   try {
-    await writeFile(path.join(home, ".dev.vars"), "")
-    await writeFile(config, JSON.stringify({
-      name: "ycoding-mcp-boundary-local",
-      main: path.join(root, "infra/cloudflare/test/support/mcp-boundary-worker.ts"),
-      compatibility_date: "2026-09-20",
-      assets: { directory: path.join(root, "apps/web/dist"), binding: "ASSETS", not_found_handling: "single-page-application", run_worker_first: true },
-      d1_databases: [{ binding: "DB", database_name: "boundary-local", database_id: "00000000-0000-0000-0000-000000000001" }],
-      durable_objects: { bindings: [{ name: "DEVICE_RELAY", class_name: "DeviceRelay" }, { name: "PREVIEW_DIRECTORY", class_name: "PreviewDirectory" }] },
-      exports: { DeviceRelay: { type: "durable-object", storage: "sqlite" }, PreviewDirectory: { type: "durable-object", storage: "sqlite" } },
-    }))
-    child = Bun.spawn([
-      path.join(root, "node_modules/.bin/wrangler"), "dev", "--config", config, "--local",
-      "--persist-to", path.join(home, "state"), "--ip", "127.0.0.1", "--port", String(port),
-    ], {
-      cwd: home,
-      env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: home, TMPDIR: home, CI: "true", WRANGLER_SEND_METRICS: "false" },
-      stdout: "ignore", stderr: "pipe",
-    })
-    output = new Response(child.stderr).text()
-    let ready = false
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      if (await fetch(`${origin}/health`).then((response) => response.ok, () => false)) { ready = true; break }
-      await Bun.sleep(100)
-    }
-    expect(ready).toBe(true)
+    local = await createLocalWorker({ name: "ycoding-mcp-boundary-local", entrypoint: path.join(root, "infra/cloudflare/test/support/mcp-boundary-worker.ts") })
+    child = await startLocalWorker(local, port, "pipe")
+    if (child.stderr instanceof ReadableStream) output = new Response(child.stderr).text()
     const paths = [
       "/api/mcp", "/api/mcp/", "/api/mcp/devices/device", "/api/mcp/device/device",
       ...["register", "authorize", "login", "google/callback", "consent", "token", "revoke"].map((name) => `/api/mcp/oauth/${name}`),
@@ -74,7 +51,7 @@ test("local workerd refuses retired MCP ingress and internal dispatch without a 
     child?.kill()
     if (child) await child.exited
     const diagnostics = await output
-    await rm(home, { recursive: true, force: true })
+    if (local) await rm(local.root, { recursive: true, force: true })
     expect(diagnostics).not.toContain("Uncaught")
   }
 }, 60_000)

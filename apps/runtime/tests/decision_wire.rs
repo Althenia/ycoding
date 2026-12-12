@@ -1,6 +1,6 @@
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use support::{wire::*, *};
 use tokio::time::timeout;
 use v5::form_field::Kind as FieldKind;
@@ -95,7 +95,6 @@ fn review_input(session: &str, request: &str) -> OpenInput {
         resources: vec!["outside.txt".into()],
         workdir: "/project".into(),
         rule_ids: vec![],
-        hard_review: false,
         metadata: None,
     });
     OpenInput {

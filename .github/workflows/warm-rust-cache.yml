@@ -35,16 +35,11 @@ jobs:
             cache_profile: pr-release
             components: ""
             timeout: 45
-          - name: linux-clients
+          - name: linux-debug
             os: ubuntu-24.04
-            cache_profile: clients
+            cache_profile: linux-debug
             components: "rustfmt clippy"
-            timeout: 25
-          - name: linux-dev
-            os: ubuntu-24.04
-            cache_profile: dev
-            components: ""
-            timeout: 35
+            timeout: 50
           - name: macos-desktop
             os: macos-26
             cache_profile: desktop-macos-1.100.0
@@ -90,12 +85,10 @@ jobs:
               CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
                 cargo build --locked --release --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui
               ;;
-            linux-clients)
-              cargo clippy --locked --manifest-path Cargo.toml -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
+            linux-debug)
+              cargo clippy --locked --manifest-path Cargo.toml -p ycoding-crash -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
               cargo clippy --locked --manifest-path Cargo.toml -p ycoding-desktop --all-targets
-              cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop
-              ;;
-            linux-dev)
+              cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-crash -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop
               cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
               cargo test --no-run --locked --manifest-path Cargo.toml \
                 -p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol \

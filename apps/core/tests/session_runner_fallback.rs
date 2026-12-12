@@ -513,16 +513,18 @@ async fn a_content_policy_rejection_fails_the_step_as_content_filter_without_a_f
 
 #[tokio::test]
 async fn a_failure_after_observable_output_never_switches_models() {
+    let mut replies = vec![Reply::Truncated(PARTIAL); 10];
+    replies.push(Reply::Stream(TEXT));
     let mut fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
-        replies: vec![Reply::Truncated(PARTIAL), Reply::Stream(TEXT)],
+        replies,
         ..Setup::default()
     })
     .await;
     admit(&fixture.service, "input", "Fail after output").await;
     assert!(fixture.coordinator.run(&id()).await.is_err());
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&mut fixture.requests), vec!["fake-model"; 10]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.rerouted"), 0);
     assert_eq!(terminals(&events), ["session.step.failed"]);
@@ -1990,4 +1992,36 @@ fn incidents(store: &Store) -> Vec<Incident> {
         .unwrap();
     rows.sort_by_key(|row| row.time_created);
     rows
+}
+
+#[tokio::test]
+async fn should_retry_false_header_stops_retry_immediately_and_preserves_diagnostic_message() {
+    let mut fixture = fixture(Setup {
+        fallbacks: "{}",
+        replies: vec![Reply::Status(
+            429,
+            "x-should-retry: false\r\nx-request-id: req_no_retry_1\r\n",
+            RATE_LIMITED,
+        )],
+        ..Setup::default()
+    })
+    .await;
+    admit(&fixture.service, "input", "Honor x-should-retry false").await;
+    let outcome = fixture.coordinator.run(&id()).await;
+    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert!(fixture.slept.lock().unwrap().is_empty());
+    let Err(Error::Runner(failure)) = outcome else {
+        panic!("expected provider.rate-limit runner error, got {outcome:?}");
+    };
+    assert_eq!(failure.r#type.as_str(), Some("provider.rate-limit"));
+    let message = failure.message.to_utf8().unwrap();
+    assert!(
+        message.contains("rate limited"),
+        "expected preserved rate-limit message, got: {message}"
+    );
+    assert!(
+        message.contains("req_no_retry_1"),
+        "expected request_id context in diagnostic message, got: {message}"
+    );
+    finish(fixture).await;
 }

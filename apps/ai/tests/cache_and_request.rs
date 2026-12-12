@@ -857,7 +857,7 @@ fn wire_messages(route: &Route, request: &Request) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn anthropic_mid_conversation_system_does_not_flip_retroactively_when_followed_by_non_assistant() {
+fn anthropic_mid_conversation_system_keeps_prefix_while_valid_and_authority_when_moved() {
     let route = Route::anthropic();
     let prepare = |messages: Vec<Message>| {
         let mut request = Request::new(route.model("claude-opus-5-5"));
@@ -872,47 +872,43 @@ fn anthropic_mid_conversation_system_does_not_flip_retroactively_when_followed_b
     assert_eq!(base.len(), 2, "{base:?}");
     assert_eq!(base[1]["role"], "system", "{base:?}");
 
-    let followed_by_user = prepare(vec![
-        Message::user("u1"),
-        Message::system("session-state-1"),
-        Message::user("TeamView update"),
-    ]);
-    assert!(
-        followed_by_user.len() > base.len(),
-        "expected prefix preservation, got {followed_by_user:?}"
-    );
-    assert_eq!(&followed_by_user[..base.len()], base.as_slice());
-
     let followed_by_system = prepare(vec![
         Message::user("u1"),
         Message::system("session-state-1"),
         Message::system("step-limit"),
     ]);
-    assert!(
-        followed_by_system.len() > base.len(),
-        "expected prefix preservation, got {followed_by_system:?}"
-    );
     assert_eq!(&followed_by_system[..base.len()], base.as_slice());
 
-    let mut recall = Message::user("recall");
-    recall.volatile = true;
-    let with_volatile = prepare(vec![
-        Message::user("u1"),
-        Message::system("session-state-1"),
-        recall,
-    ]);
     let with_assistant = prepare(vec![
         Message::user("u1"),
         Message::system("session-state-1"),
         Message::assistant(vec![Part::Text("a1".into())]),
     ]);
-    assert!(
-        with_volatile.len() > base.len() && with_assistant.len() > base.len(),
-        "volatile={with_volatile:?} assistant={with_assistant:?}"
-    );
-    assert_eq!(&with_volatile[..base.len()], base.as_slice());
     assert_eq!(&with_assistant[..base.len()], base.as_slice());
-    assert_eq!(&with_volatile[..base.len()], &with_assistant[..base.len()]);
+
+    let mut recall = Message::user("recall");
+    recall.volatile = true;
+    for (next, users) in [(Message::user("TeamView update"), 1), (recall, 2)] {
+        let followed_by_user = prepare(vec![
+            Message::user("u1"),
+            Message::system("session-state-1"),
+            next,
+        ]);
+        assert_eq!(followed_by_user.len(), users + 1, "{followed_by_user:?}");
+        assert!(
+            followed_by_user[..users]
+                .iter()
+                .all(|message| message["role"] == "user"),
+            "{followed_by_user:?}"
+        );
+        assert_eq!(followed_by_user[users], base[1], "{followed_by_user:?}");
+        assert!(
+            !followed_by_user
+                .iter()
+                .any(|message| message.to_string().contains("<system-update>")),
+            "{followed_by_user:?}"
+        );
+    }
 }
 
 #[test]
@@ -1173,5 +1169,110 @@ fn gpt_cache_eviction_does_not_count_disallowed_assistant_marks() {
     assert_eq!(
         marked_users, 50,
         "disallowed assistant marks must not evict eligible user breakpoints"
+    );
+}
+
+#[test]
+fn gemini_3_6_flash_profile_responses_12h_ttl_ultrafast_and_gpt62_stripping() {
+    assert_eq!(
+        cache::profile("gemini-3.6-flash"),
+        Some(cache::Profile {
+            minimum_tokens: 4096,
+            extended_ttl: false,
+        })
+    );
+
+    for route in [
+        Route::openai_responses(),
+        Route::openai_responses_websocket(),
+    ] {
+        let mut request = Request::new(route.model("gpt-5.6"));
+        request.provider_options = Some(
+            parse_json(
+                r#"{"openai":{"promptCacheOptions":{"mode":"explicit","ttl":"12h"},"serviceTier":"ultrafast"}}"#,
+            )
+            .unwrap(),
+        );
+        let body = route.prepare(&request).unwrap().encoded_body;
+        assert!(
+            body.contains(r#""prompt_cache_options":{"mode":"explicit","ttl":"12h"}"#),
+            "{body}"
+        );
+        assert!(body.contains(r#""service_tier":"ultrafast""#), "{body}");
+    }
+
+    let chat = Route::openai_chat();
+    let mut chat_req = Request::new(chat.model("gpt-5.6"));
+    chat_req.provider_options = Some(
+        parse_json(r#"{"openai":{"promptCacheOptions":{"mode":"explicit","ttl":"12h"}}}"#).unwrap(),
+    );
+    let chat_body = chat.prepare(&chat_req).unwrap().encoded_body;
+    assert!(
+        chat_body.contains(r#""prompt_cache_options":{"mode":"explicit"}"#),
+        "{chat_body}"
+    );
+    assert!(!chat_body.contains("\"12h\""), "{chat_body}");
+
+    let responses = Route::openai_responses();
+    let mut gpt62 = Request::new(responses.model("gpt-6.2-sol"));
+    gpt62.generation.temperature = Some(0.4);
+    gpt62.generation.top_p = Some(0.9);
+    gpt62.provider_options = Some(
+        parse_json(
+            r#"{"openai":{"reasoningEffort":"none","include":["reasoning.encrypted_content","message.output_text.logprobs"]}}"#,
+        )
+        .unwrap(),
+    );
+    let gpt62_body = responses.prepare(&gpt62).unwrap().encoded_body;
+    assert!(!gpt62_body.contains("\"temperature\""), "{gpt62_body}");
+    assert!(!gpt62_body.contains("\"top_p\""), "{gpt62_body}");
+    assert!(
+        !gpt62_body.contains("message.output_text.logprobs"),
+        "{gpt62_body}"
+    );
+    assert!(
+        gpt62_body.contains("reasoning.encrypted_content"),
+        "{gpt62_body}"
+    );
+
+    let mut gpt56 = Request::new(responses.model("gpt-5.6"));
+    gpt56.generation.temperature = Some(0.4);
+    gpt56.generation.top_p = Some(0.9);
+    gpt56.provider_options = Some(
+        parse_json(
+            r#"{"openai":{"reasoningEffort":"none","include":["reasoning.encrypted_content","message.output_text.logprobs"]}}"#,
+        )
+        .unwrap(),
+    );
+    let gpt56_body = responses.prepare(&gpt56).unwrap().encoded_body;
+    assert!(gpt56_body.contains("\"temperature\":0.4"), "{gpt56_body}");
+    assert!(gpt56_body.contains("\"top_p\":0.9"), "{gpt56_body}");
+    assert!(
+        gpt56_body.contains("message.output_text.logprobs"),
+        "{gpt56_body}"
+    );
+}
+
+#[test]
+fn anthropic_breakpoints_downgrade_1h_after_5m_and_sonnet_5_5_disabled_thinking() {
+    let route = Route::anthropic();
+    let mut request = Request::new(route.model("claude-sonnet-4-5"));
+    request.cache = Policy::None;
+    request.tools = vec![tool("lookup")];
+    request.tools[0].cache = Some(Hint::ephemeral(None));
+    request.system = vec!["prefix".into()];
+    request.system[0].cache = Some(Hint::ephemeral(Some(3600.0)));
+    request.messages = vec![Message::user("hello")];
+    let body = route.prepare(&request).unwrap().encoded_body;
+    assert_eq!(body.matches("cache_control").count(), 2, "{body}");
+    assert!(!body.contains(r#""ttl":"1h""#), "{body}");
+
+    let mut sonnet = Request::new(route.model("claude-sonnet-5-5"));
+    sonnet.provider_options =
+        Some(parse_json(r#"{"anthropic":{"thinking":{"type":"disabled"}}}"#).unwrap());
+    let body = route.prepare(&sonnet).unwrap().encoded_body;
+    assert!(
+        body.contains(r#""thinking":{"type":"between_tools"}"#),
+        "{body}"
     );
 }

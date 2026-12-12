@@ -1,4 +1,5 @@
-import { spawn, type WebSocketOptions } from "bun"
+import type { Subprocess, WebSocketOptions } from "bun"
+import { rm } from "node:fs/promises"
 import path from "node:path"
 import {
   create,
@@ -8,7 +9,6 @@ import {
   decodeLossless,
   ScopeSchema,
   PeerRole,
-  LedgerClass,
   EmptySchema,
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
@@ -44,16 +44,14 @@ import {
 import { sha256Hex, randomToken, base64UrlEncode } from "../../../infra/cloudflare/src/auth/crypto"
 import { generateVapidKeys } from "../../../infra/cloudflare/script/vapid-keys"
 import { deriveWebPushKeys } from "../../../infra/cloudflare/src/push/crypto"
+import { createLocalWorker, migrateLocal, queryLocal, startLocalWorker, type LocalWorker } from "../../../infra/cloudflare/test/support/local-worker"
 
 const root = path.resolve(import.meta.dir, "../../..")
 const scratch = process.argv[2]!
-const configPath = path.join(scratch, "wrangler.json")
-const persist = path.join(scratch, "worker-state")
-const wranglerBin = path.join(root, "node_modules/.bin/wrangler")
 const peers: MoqPeer[] = []
 const NativeSocket = WebSocket as typeof WebSocket & { new (url: string, options: WebSocketOptions): WebSocket }
-let worker: Bun.Subprocess<"ignore", "pipe", "inherit"> | undefined
-let workerOutput: Promise<string> | undefined
+let worker: Subprocess | undefined
+let local: LocalWorker | undefined
 const standin = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ keys: [] }) })
 const reservation = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("reserved") })
 const receiver = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])
@@ -126,17 +124,6 @@ async function command<T = { deviceID: string; sourceEpoch: string }>() {
   if (next.done) throw new Error("Rust connector owner closed stdin")
   return next.value as T
 }
-async function run(args: string[]) {
-  const child = spawn([wranglerBin, ...args], { cwd: root, stdout: "pipe", stderr: "pipe" })
-  const timeout = setTimeout(() => child.kill(), 60_000)
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ])
-  clearTimeout(timeout)
-  if (code !== 0) throw new Error(`Wrangler failed (${code})\n${stdout}\n${stderr}`)
-}
 const session = create(ScopeSchema, { target: { case: "session", value: "ses_real_connector" } })
 function peerRequest(peer: MoqPeer, operation: string, scope: typeof session, payload: Uint8Array) {
   const codec = remotePayloadCodecs.get(operation)
@@ -183,8 +170,7 @@ async function events(client: MoqPeer, count: number, sourceEpoch: string, subsc
       "Event identity or canonical epoch changed",
     )
     values.push(...entry.batch.events.map((event) => decodeStrict(PublicEventSchema, event.event!.payload)))
-    client.connection.consume(LedgerClass.EVENT, entry.ordinal!, performance.now())
-    client.flush()
+    client.consumeEvents(entry)
   }
   expect(values.length === count, "Unexpected extra events")
   return values
@@ -477,88 +463,30 @@ async function relayBoundaryMatrix() {
 }
 try {
   await Bun.write(path.join(scratch, "assets/index.html"), "<!doctype html><title>Connector relay fixture</title>")
-  const config = await Bun.file(path.join(root, "infra/cloudflare/wrangler.jsonc")).json()
-  await Bun.write(
-    configPath,
-    JSON.stringify({
-      ...config,
-      main: path.join(root, "infra/cloudflare/test/integration/push-stub-worker.ts"),
-      routes: [],
-      assets: { ...config.assets, directory: path.join(scratch, "assets") },
-      d1_databases: config.d1_databases.map(
-        (database: { binding: string; database_name: string; database_id: string }) => ({
-          ...database,
-          migrations_dir: path.join(root, "infra/cloudflare/migrations"),
-        }),
-      ),
-    }),
-  )
-  await run([
-    "d1",
-    "migrations",
-    "apply",
-    "ycoding-prod-db",
-    "--local",
-    "--config",
-    configPath,
-    "--persist-to",
-    persist,
-  ])
+  local = await createLocalWorker({
+    name: "ycoding-connector-relay-local",
+    entrypoint: path.join(root, "infra/cloudflare/test/integration/push-stub-worker.ts"),
+    publicDir: path.join(scratch, "assets"),
+    define: { PUSH_STUB_PORT: pushStub.port ?? 0 },
+    vars: {
+      GOOGLE_CLIENT_ID: "local-connector",
+      GOOGLE_CLIENT_SECRET: "synthetic",
+      GOOGLE_ALLOWED_EMAILS: "connector@example.invalid",
+      GOOGLE_ISSUER: `http://127.0.0.1:${standin.port}`,
+      GOOGLE_TOKEN_ENDPOINT: `http://127.0.0.1:${standin.port}/token`,
+      GOOGLE_JWKS_URI: `http://127.0.0.1:${standin.port}/certs`,
+      VAPID_PUBLIC_KEY: vapid.VAPID_PUBLIC_KEY,
+      VAPID_PRIVATE_KEY: vapid.VAPID_PRIVATE_KEY,
+      VAPID_SUBJECT: "mailto:local-test@example.invalid",
+    },
+  })
+  await migrateLocal(local, path.join(root, "infra/cloudflare/migrations"))
   const now = Date.now()
-  await run([
-    "d1",
-    "execute",
-    "ycoding-prod-db",
-    "--local",
-    "--config",
-    configPath,
-    "--persist-to",
-    persist,
-    "--command",
+  await queryLocal(
+    local,
     `INSERT INTO "user" VALUES ('usr_connector', ${now}); INSERT INTO browser_session (id,user_id,created_at,expires_at) VALUES ('${await sha256Hex(cookie)}','usr_connector',${now},${now + 600_000});`,
-  ])
-  worker = spawn(
-    [
-      wranglerBin,
-      "dev",
-      "--local",
-      "--config",
-      configPath,
-      "--persist-to",
-      persist,
-      "--port",
-      new URL(origin).port,
-      "--var",
-      "GOOGLE_CLIENT_ID:local-connector",
-      "--var",
-      "GOOGLE_CLIENT_SECRET:synthetic",
-      "--var",
-      "GOOGLE_ALLOWED_EMAILS:connector@example.invalid",
-      "--var",
-      `GOOGLE_ISSUER:http://127.0.0.1:${standin.port}`,
-      "--var",
-      `GOOGLE_TOKEN_ENDPOINT:http://127.0.0.1:${standin.port}/token`,
-      "--var",
-      `GOOGLE_JWKS_URI:http://127.0.0.1:${standin.port}/certs`,
-      "--define",
-      `PUSH_STUB_PORT:${pushStub.port}`,
-      "--var",
-      `VAPID_PUBLIC_KEY:${vapid.VAPID_PUBLIC_KEY}`,
-      "--var",
-      `VAPID_PRIVATE_KEY:${vapid.VAPID_PRIVATE_KEY}`,
-      "--var",
-      "VAPID_SUBJECT:mailto:local-test@example.invalid",
-    ],
-    { cwd: root, stdout: "pipe", stderr: "inherit" },
   )
-  workerOutput = new Response(worker.stdout).text()
-  const readyDeadline = Date.now() + 90_000
-  while (true) {
-    const response = await fetch(`${origin}/health`).catch(() => undefined)
-    if (response?.status === 200) break
-    if (Date.now() > readyDeadline) throw new Error("workerd readiness timed out")
-    await Bun.sleep(100)
-  }
+  worker = await startLocalWorker(local, Number(new URL(origin).port))
   await relayBoundaryMatrix()
   const enrollmentResponse = await fetch(`${origin}/api/devices/enrollments`, {
     method: "POST",
@@ -632,8 +560,7 @@ try {
     const synchronized = batch.batch.events.some(
       (record) => decodeStrict(SessionLogItemSchema, record.event!.payload).kind.case === "value52",
     )
-    peers[0]!.connection.consume(LedgerClass.EVENT, batch.ordinal!, performance.now())
-    peers[0]!.flush()
+    peers[0]!.consumeEvents(batch, true)
     if (synchronized) break
   }
   for (let read = 0; read < 2; read++) {
@@ -646,7 +573,11 @@ try {
       ),
     )
     const result = await peerSettled(peers[0]!, id)
-    expect(result.status === "success", "Native captured read failed through the real relay")
+    if (result.status === "unknown") console.error("Captured reader closed", JSON.stringify(await peers[0]!.closed))
+    expect(
+      result.status === "success",
+      `Native captured read failed through the real relay: status=${result.status}${result.payload?.typeName === Connector_ErrorSchema.typeName ? ` code=${decodeStrict(Connector_ErrorSchema, result.payload.payload).code}` : ""}`,
+    )
     const captured = decodeStrict(session_capturedChanges_list_ResultSchema, result.payload!.payload)
     expect(
       captured.data?.items.length === 1 &&
@@ -901,7 +832,7 @@ try {
   peers.forEach((peer) => peer.stop())
   worker?.kill()
   if (worker) await worker.exited
-  if (workerOutput) console.error(await workerOutput)
+  if (local) await rm(local.root, { recursive: true, force: true })
   standin.stop(true)
   pushStub.stop(true)
 }

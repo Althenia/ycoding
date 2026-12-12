@@ -319,6 +319,170 @@ async fn location_catalogs_preserve_provider_model_fields_and_private_values_sta
     .await;
 }
 
+fn openai_picker_catalog() -> Catalog {
+    let model = |id: &str, model_id: &str, family: &str, released: u64, body: &str| {
+        ycoding_core::ycoding_schema::model::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","modelID":"{model_id}","providerID":"openai","family":"{family}","name":"{id}","package":"@ycoding-ai/ai/providers/openai","body":{body},"capabilities":{{"tools":true,"input":["text"],"output":["text"]}},"variants":[],"time":{{"released":{released}}},"cost":[],"status":"active","enabled":true,"limit":{{"context":4096,"output":96}}}}"#)).unwrap()).unwrap()
+    };
+    let mut catalog = base_catalog();
+    catalog.providers[0].provider.id = provider::Id("openai".into());
+    catalog.providers[0].provider.integration_id = None;
+    catalog.providers[0].models = vec![
+        model(
+            "gpt-6.2-sol-healthcare",
+            "gpt-6.2-sol-healthcare",
+            "gpt-sol",
+            20,
+            "{}",
+        ),
+        model(
+            "gpt-6.2-sol-healthcare-fast",
+            "gpt-6.2-sol-healthcare",
+            "gpt-sol",
+            20,
+            r#"{"service_tier":"priority"}"#,
+        ),
+        model("gpt-5.5-pro", "gpt-5.5-pro", "gpt-pro", 19, "{}"),
+        model(
+            "text-embedding-3-large",
+            "text-embedding-3-large",
+            "text-embedding",
+            18,
+            "{}",
+        ),
+        model("sol", "sol", "gpt-sol", 12, "{}"),
+        model(
+            "sol-fast",
+            "sol",
+            "gpt-sol",
+            12,
+            r#"{"service_tier":"priority"}"#,
+        ),
+        model(
+            "sol-ultrafast",
+            "sol",
+            "gpt-sol",
+            12,
+            r#"{"service_tier":"ultrafast"}"#,
+        ),
+        model(
+            "sol-flex",
+            "sol",
+            "gpt-sol",
+            12,
+            r#"{"service_tier":"flex"}"#,
+        ),
+        model(
+            "sol-pro",
+            "sol",
+            "gpt-sol",
+            12,
+            r#"{"reasoning":{"mode":"pro"}}"#,
+        ),
+        model("terra", "terra", "gpt-terra", 11, "{}"),
+        model("terra", "terra", "gpt-terra", 11, "{}"),
+    ];
+    catalog
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_model_list_offers_standard_openai_bases_with_supported_speeds_only() {
+    bounded(async {
+        let server = start(
+            settings(fixture(openai_picker_catalog(), task(Ok(()))), None),
+            standard().unwrap(),
+        )
+        .await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let listed: v5::ModelListResult = ask(
+            &mut client,
+            "model.list",
+            location_scope("/project"),
+            v5::ModelListRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        let mut ids = listed
+            .data
+            .items
+            .iter()
+            .map(|model| units(&model.id))
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["sol", "sol-fast", "sol-ultrafast", "terra"]);
+        let speeds = listed
+            .data
+            .items
+            .iter()
+            .filter_map(|model| {
+                model
+                    .speed
+                    .as_ref()
+                    .map(|speed| (units(&model.id), units(&speed.base), speed.tier))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            speeds,
+            [
+                ("sol-fast".to_owned(), "sol".to_owned(), 1),
+                ("sol-ultrafast".to_owned(), "sol".to_owned(), 2)
+            ]
+        );
+        let default: v5::ModelDefaultResult = ask(
+            &mut client,
+            "model.default",
+            location_scope("/project"),
+            v5::ModelDefaultRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        let Some(v5::model_default_result_data::Kind::Value1(selected)) = default.data.kind else {
+            panic!("implicit default must select a standard OpenAI base model");
+        };
+        assert_eq!(units(&selected.model_id), "sol");
+        drop(client);
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_default_preserves_configured_specialty_selection() {
+    bounded(async {
+        let mut catalog = openai_picker_catalog();
+        catalog.set_default(Some(ycoding_core::ycoding_schema::model::Ref {
+            provider_id: provider::Id("openai".into()),
+            id: "gpt-6.2-sol-healthcare".into(),
+            variant: None,
+            profile: None,
+        }));
+        let server = start(
+            settings(fixture(catalog, task(Ok(()))), None),
+            standard().unwrap(),
+        )
+        .await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let default: v5::ModelDefaultResult = ask(
+            &mut client,
+            "model.default",
+            location_scope("/project"),
+            v5::ModelDefaultRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        let Some(v5::model_default_result_data::Kind::Value1(selected)) = default.data.kind else {
+            panic!("configured specialty default must stay intact");
+        };
+        assert_eq!(units(&selected.provider_id), "openai");
+        assert_eq!(units(&selected.model_id), "gpt-6.2-sol-healthcare");
+        drop(client);
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn integrations_include_unconnected_but_exclude_disabled_and_denied_and_refresh_reloads_once()
 {
@@ -338,7 +502,7 @@ async fn integrations_include_unconnected_but_exclude_disabled_and_denied_and_re
         let server = start(settings(fixture(catalog, refresh), None), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let mappings: v5::ProviderIntegrationsResult = ask(&mut client, "provider.integrations", location_scope("/project"), v5::ProviderIntegrationsRequest { query: query("/project", None) }).await;
-        assert_eq!(mappings.data.items.iter().map(|mapping| units(&mapping.provider_id)).collect::<Vec<_>>(), ["openai", "anthropic", "openrouter", "fixture", "unconnected"]);
+        assert_eq!(mappings.data.items.iter().map(|mapping| units(&mapping.provider_id)).collect::<Vec<_>>(), ["openai", "anthropic", "antigravity", "openrouter", "fixture", "unconnected"]);
         let _: v5::ProviderRefreshResult = ask(&mut client, "provider.refresh", location_scope("/project"), v5::ProviderRefreshRequest { query: query("/project", None) }).await;
         assert_eq!(refreshed.load(Ordering::SeqCst), 1);
         drop(client); server.shutdown().await.unwrap();
@@ -368,49 +532,27 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
             },
         )
         .await;
-        assert_eq!(agents.data.items.len(), 19);
+        assert_eq!(agents.data.items.len(), 16);
         let decision = agents
             .data
             .items
             .iter()
             .find(|agent| units(&agent.id) == "decision")
             .unwrap();
+        assert!(decision.hidden, "decision is hidden");
         let denied = decision.permissions.items.last().unwrap();
         assert_eq!(
             (units(&denied.action), units(&denied.resource)),
             ("*".to_owned(), "*".to_owned())
         );
-        for (id, name, purpose) in [
-            (
-                "yolo-permission",
-                "Yolo Permission",
-                "Purpose: permission review.",
-            ),
-            (
-                "yolo-guardrail",
-                "Yolo Guardrail",
-                "Purpose: guardrail review.",
-            ),
-            ("yolo-answer", "Yolo Answer", "Purpose: answer evaluation."),
-        ] {
-            let agent = agents
-                .data
-                .items
-                .iter()
-                .find(|agent| units(&agent.id) == id)
-                .unwrap_or_else(|| panic!("{id} is listed"));
-            assert_eq!(units(&agent.name), name);
-            assert!(agent.hidden, "{id} is hidden");
-            assert_eq!(agent.mode, decision.mode, "{id} is a primary helper");
-            let system = units(agent.system.as_ref().unwrap());
+        for retired in ["yolo-permission", "yolo-guardrail", "yolo-answer"] {
             assert!(
-                system.starts_with(&units(decision.system.as_ref().unwrap())),
-                "{id} extends the decision prompt"
-            );
-            assert!(system.contains(purpose), "{id}");
-            assert_eq!(
-                agent.permissions, decision.permissions,
-                "{id} denies every tool"
+                agents
+                    .data
+                    .items
+                    .iter()
+                    .all(|agent| units(&agent.id) != retired),
+                "{retired} is not listed"
             );
         }
         assert_eq!(units(&agents.data.items[0].id), "yangi");
@@ -423,15 +565,17 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
         assert_eq!(units(&god.name), "God");
         assert_eq!(god.mode, 2);
         assert!(units(god.system.as_ref().unwrap()).contains("Main-session controls:"));
-        assert_eq!(god.permissions.items.len(), 17);
-        let browser_script = god
-            .permissions
-            .items
-            .iter()
-            .find(|rule| units(&rule.action) == "browser_script")
-            .unwrap();
-        assert_eq!(units(&browser_script.resource), "*");
-        assert_eq!(browser_script.effect, v5::PermissionEffect::Ask as i32);
+        assert_eq!(god.permissions.items.len(), 18);
+        for action in ["browser_script", "sandbox_escalation"] {
+            let rule = god
+                .permissions
+                .items
+                .iter()
+                .find(|rule| units(&rule.action) == action)
+                .unwrap_or_else(|| panic!("{action} rule is present"));
+            assert_eq!(units(&rule.resource), "*");
+            assert_eq!(rule.effect, v5::PermissionEffect::Ask as i32);
+        }
         let commands: v5::CommandListResult = ask(
             &mut client,
             "command.list",

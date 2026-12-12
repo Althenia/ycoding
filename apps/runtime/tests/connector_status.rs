@@ -98,19 +98,22 @@ async fn authoritative_family_requests_failures_and_reconnect_publish_status() {
             ycoding_core::ycoding_store::session::SessionTable::insert(tx, &row)
         }).unwrap().await.unwrap();
         world().core.sessions.change(&root, ycoding_core::session::lifecycle::Change::Rename(format!("\u{202e} Review\n{}", "🦀".repeat(130)).into())).await.unwrap();
+        let core = connector_status_support::with_guardrail(&world().core, &world().store);
         let mut relay = Relay::start(5, false, Budgets::default()).await;
         let directory = std::env::temp_dir().join(format!("connector-status-{}", std::process::id()));
         let control = Control::open(&directory).await.unwrap();
         let mut settings = Settings::new(Arc::new(Access(relay.origin())));
         settings.reconnect_initial = Duration::from_millis(10);
-        let connector = Connector::start(control.clone(), settings, Arc::new(Environment { services: services(LocalAuth::disabled(), true), urls: vec![], subscriptions: Subscriptions::default(), uploads: Default::default() }), Arc::new(standard().unwrap())).unwrap();
+        let mut relay_services = services(LocalAuth::disabled(), true);
+        relay_services.core = Some(core.clone());
+        let connector = Connector::start(control.clone(), settings, Arc::new(Environment { services: relay_services, urls: vec![], subscriptions: Subscriptions::default(), uploads: Default::default() }), Arc::new(standard().unwrap())).unwrap();
         control.set(true).await.unwrap();
         let first = relay.opening().await;
         assert!(status(&mut relay, first.generation, &[]).await.running.is_empty());
         world().core.execution.prompt(Request { id: session_message::Id::new("msg_status_child").unwrap(), session_id: child.clone(), input: session_pending::Message::decode(&parse_json(r#"{"type":"user","data":{"text":"queued"},"delivery":"queue"}"#).unwrap()).unwrap(), event_id: event::Id::new("evt_status_child").unwrap(), created: 10 }, Some(false)).await.unwrap();
         world().core.execution.wake(&child).unwrap();
         world().active_children.started(&child).await;
-        let (_, location) = world().core.locations.session(&child).unwrap();
+        let (_, location) = core.locations.session(&child).unwrap();
         let question = question::Request::decode(&parse_json(r#"{"id":"que_status","sessionID":"ses_status_child","questions":[{"question":"Continue?","header":"Status","options":[]}]}"#).unwrap()).unwrap();
         let question_wait = location.questions.ask(question.clone()).unwrap();
         let asked = status(&mut relay, first.generation, &["ses_get"]).await;
@@ -153,7 +156,7 @@ async fn authoritative_family_requests_failures_and_reconnect_publish_status() {
         assert!(matches!(resent.body, Some(v5::frame::Body::Control(_))));
         let replay = relay.matching(third.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Completions(value)) })) if value.items.iter().any(|item| item.session_id == "ses_other" && item.title.is_some()))).await;
         assert!(matches!(replay.body, Some(v5::frame::Body::Control(_))));
-        let (_, idle) = world().core.locations.session(&root).unwrap();
+        let (_, idle) = core.locations.session(&root).unwrap();
         let form = form::Info::decode(&parse_json(r#"{"id":"frm_status_idle","sessionID":"ses_get","title":"Idle request","fields":[{"key":"approve","type":"boolean"}]}"#).unwrap()).unwrap();
         idle.forms.create(form.clone()).unwrap();
         relay.matching(third.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Status(value)) })) if value.details.as_ref().is_some_and(|details| details.items.iter().any(|item| item.session_id == "ses_get" && item.need == Some(v5::AttentionNeed::Question as i32))))).await;

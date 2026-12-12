@@ -2145,6 +2145,7 @@ message Model_Info {
   optional Model_Info_daybreak daybreak = 17;
   optional Model_API api = 18;
   required Model_Info_limit limit = 19;
+  optional Model_Speed speed = 20;
 }
 
 message Model_Info_settings {

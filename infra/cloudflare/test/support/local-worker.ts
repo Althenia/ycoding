@@ -27,6 +27,9 @@ export function isolatedCloudflareEnvironment(home: string) {
 export async function createLocalWorker(input: {
   name: string
   entrypoint?: string
+  entrypointSource?: string
+  define?: Record<string, string | number>
+  publicDir?: string
   databaseID?: string
   vars?: Record<string, string>
   env?: Record<string, Binding>
@@ -50,20 +53,22 @@ export async function createLocalWorker(input: {
   const worker = {
     name: input.name,
     compatibilityDate: relay.worker.compatibilityDate,
-    entrypoint: input.entrypoint ?? relayEntrypoint,
+    entrypoint: input.entrypointSource === undefined ? input.entrypoint ?? relayEntrypoint : join(root, "worker.ts"),
     workersDev: false,
     previewUrls: false,
     env: bindings,
     exports: input.exports ?? relay.worker.exports,
     ...(withAssets ? { assets: relay.worker.assets } : {}),
   }
+  if (input.entrypointSource !== undefined) await writeFile(join(root, "worker.ts"), input.entrypointSource)
+  const define = Object.fromEntries(Object.entries(input.define ?? {}).map(([name, value]) => [name, JSON.stringify(value)]))
   await writeFile(join(root, "package.json"), JSON.stringify({ name: input.name, private: true, type: "module", devDependencies: { "@cloudflare/vite-plugin": "2.0.0-rc.8" } }))
   await symlink(join(cloudflareRoot, "node_modules"), join(root, "node_modules"))
   await writeFile(join(root, "cloudflare.config.ts"), `export default ${JSON.stringify({ worker }, null, 2)}\n`)
   await writeFile(join(root, "vite.config.ts"), [
     `import { cloudflare } from "@cloudflare/vite-plugin"`,
     `import { defineConfig } from "vite"`,
-    `export default defineConfig({ ${withAssets ? `publicDir: ${JSON.stringify(webDistribution)}, ` : ""}plugins: [cloudflare({ persistState: { path: ${JSON.stringify(persist)} }${withAssets ? ", experimental: { headersAndRedirectsDevModeSupport: true }" : ""} })] })`,
+    `export default defineConfig({ server: { cors: false }, define: ${JSON.stringify(define)}, ${withAssets ? `publicDir: ${JSON.stringify(input.publicDir ?? webDistribution)}, ` : ""}plugins: [cloudflare({ persistState: { path: ${JSON.stringify(persist)} }${withAssets ? ", experimental: { headersAndRedirectsDevModeSupport: true }" : ""} })] })`,
     "",
   ].join("\n"))
   return { root, persist, databaseID, environment: isolatedCloudflareEnvironment(root) }
@@ -96,8 +101,8 @@ export async function queryLocal(worker: LocalWorker, sql: string): Promise<stri
   return JSON.stringify(batches.map((batch) => ({ ...batch, results: rowObjects(batch.results) })))
 }
 
-export async function startLocalWorker(worker: LocalWorker, port: number): Promise<Subprocess> {
-  const process = spawn([cfBin, "dev", "--host", "127.0.0.1", "--port", String(port)], { cwd: worker.root, env: worker.environment, stdout: "ignore", stderr: "ignore" })
+export async function startLocalWorker(worker: LocalWorker, port: number, stderr: "ignore" | "pipe" = "ignore"): Promise<Subprocess> {
+  const process = spawn([cfBin, "dev", "--host", "127.0.0.1", "--port", String(port)], { cwd: worker.root, env: worker.environment, stdout: "ignore", stderr })
   const origin = `http://127.0.0.1:${port}`
   for (let attempt = 0; attempt < 300; attempt += 1) {
     if (await fetch(`${origin}/health`).then((response) => response.status > 0, () => false)) return process

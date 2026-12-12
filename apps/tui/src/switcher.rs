@@ -112,6 +112,7 @@ pub(crate) struct State {
     roots: Vec<Value>,
     waiting: BTreeSet<String>,
     running: BTreeSet<String>,
+    live_running: BTreeSet<String>,
     pub dot_threads: Vec<DotThreadSummary>,
     pub dot_threads_loading: bool,
     pub dot_threads_error: Option<String>,
@@ -159,26 +160,141 @@ pub(crate) fn open(app: &mut App) {
     let dot_threads = std::mem::take(&mut app.switcher.dot_threads);
     let dot_threads_loading = app.switcher.dot_threads_loading;
     let dot_threads_error = app.switcher.dot_threads_error.take();
-    let running = app
-        .id
-        .iter()
-        .filter(|_| app.transcript.running)
-        .filter(|id| {
-            app.list
-                .iter()
-                .any(|session| field(session, "id") == Some(id.as_str()))
-        })
-        .cloned()
-        .collect();
+    let live_running = if app.online {
+        std::mem::take(&mut app.switcher.live_running)
+    } else {
+        BTreeSet::new()
+    };
+    let mut running = live_running.clone();
+    if app.online
+        && app.transcript.running
+        && let Some(id) = &app.id
+    {
+        running.insert(id.clone());
+    }
     app.switcher = State {
         search_serial: app.switcher.search_serial,
         running,
+        live_running,
         dot_threads,
         dot_threads_loading,
         dot_threads_error,
         ..State::default()
     };
     focus(app);
+}
+
+pub(crate) fn disconnected(app: &mut App) {
+    app.switcher.live_running.clear();
+    app.switcher.running.clear();
+    app.switcher.waiting.clear();
+}
+
+pub(crate) fn known_roots(app: &App) -> Vec<Value> {
+    let mut roots = Vec::new();
+    for session in app
+        .list
+        .iter()
+        .chain(&app.switcher.pinned)
+        .chain(&app.switcher.roots)
+    {
+        if field(session, "id").is_some()
+            && session["parentID"].is_null()
+            && !roots.iter().any(|item: &Value| item["id"] == session["id"])
+        {
+            roots.push(session.clone());
+        }
+    }
+    roots
+}
+
+pub(crate) fn observe(app: &mut App, event: &Value) -> bool {
+    let kind = field(event, "type").unwrap_or_default();
+    let data = &event["data"];
+    let root_id = field(data, "rootSessionID");
+    let session_id = field(data, "sessionID");
+    let target = root_id.or(session_id);
+    let is_child = root_id.is_some() && session_id.is_some() && root_id != session_id;
+    enum Change {
+        Started,
+        Stopped,
+        Refresh,
+    }
+    let change = match kind {
+        "session.execution.started" => Some(Change::Started),
+        "session.status" => match field(&data["status"], "type") {
+            Some("busy" | "retry") => Some(Change::Started),
+            Some("idle") => Some(Change::Stopped),
+            _ => None,
+        },
+        "session.execution.succeeded"
+        | "session.execution.failed"
+        | "session.execution.interrupted"
+        | "session.work.completed"
+        | "session.deleted"
+        | "session.idle" => Some(Change::Stopped),
+        "session.created"
+        | "session.updated"
+        | "session.renamed"
+        | "session.archived"
+        | "session.unarchived"
+        | "session.pinned"
+        | "session.unpinned"
+        | "permission.asked"
+        | "permission.replied"
+        | "permission.rejected"
+        | "permission.cancelled"
+        | "permission.deferred"
+        | "question.asked"
+        | "question.replied"
+        | "question.rejected"
+        | "question.timed_out"
+        | "question.deferred"
+        | "guardrail.asked"
+        | "guardrail.replied"
+        | "guardrail.cancelled"
+        | "guardrail.decided"
+        | "guardrail.deferred"
+        | "session.review.deferred"
+        | "session.review.decided"
+        | "session.review.withdrawn"
+        | "session.review.consumed"
+        | "form.created"
+        | "form.replied"
+        | "form.cancelled"
+        | "form.timed_out"
+        | "form.deferred" => Some(Change::Refresh),
+        _ => None,
+    };
+    let Some(change) = change else {
+        return false;
+    };
+    if app.online {
+        match (&change, target) {
+            (Change::Started, Some(id)) => {
+                app.switcher.live_running.insert(id.to_owned());
+            }
+            (Change::Stopped, Some(id)) if !is_child => {
+                app.switcher.live_running.remove(id);
+            }
+            _ => {}
+        }
+    }
+    if !matches!(app.modal, Modal::Sessions(_)) {
+        return false;
+    }
+    if app.online {
+        match (change, target) {
+            (Change::Started, Some(id)) => {
+                app.switcher.running.insert(id.to_owned());
+            }
+            (Change::Stopped, Some(id)) if !is_child => {
+                app.switcher.running.remove(id);
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 pub(crate) fn reload(app: &mut App, items: Vec<Value>) {
@@ -550,7 +666,12 @@ pub(crate) fn renamed(app: &mut App, next: &crate::actions::Next) -> Option<Op> 
     Some(Op::Rename(id, title.clone()))
 }
 
-pub(crate) async fn perform(client: &Client, location: &Location, op: Op) -> Outcome {
+pub(crate) async fn perform(
+    client: &Client,
+    location: &Location,
+    op: Op,
+    known: Vec<Value>,
+) -> Outcome {
     let change = |operation: &'static str, id: &str, payload: Option<Value>| {
         let mut request = json!({"params":{"sessionID":id}});
         if let Some(payload) = payload {
@@ -580,13 +701,13 @@ pub(crate) async fn perform(client: &Client, location: &Location, op: Op) -> Out
                 result: found.map_err(|error| error.to_string()),
             };
         }
-        Op::Activity => return Outcome::Activity(activity(client, location).await),
+        Op::Activity => return Outcome::Activity(activity(client, known).await),
     };
     Outcome::Changed(op, result)
 }
 
-async fn activity(client: &Client, location: &Location) -> Activity {
-    let (pinned, decisions, outstanding, dots) = tokio::join!(
+async fn activity(client: &Client, mut known: Vec<Value>) -> Activity {
+    let (pinned, decisions, outstanding) = tokio::join!(
         wire::read(
             client,
             "session.list",
@@ -600,20 +721,27 @@ async fn activity(client: &Client, location: &Location) -> Activity {
             Scope::Machine,
             json!({"query":{}})
         ),
-        wire::read(
-            client,
-            "dots.threads",
-            Scope::Location(location.clone()),
-            json!({})
-        ),
     );
+    let pinned = pinned
+        .ok()
+        .and_then(|mut value| value["data"]["data"].as_array_mut().map(std::mem::take));
+    if let Some(items) = &pinned {
+        for session in items {
+            if field(session, "id").is_some()
+                && session["parentID"].is_null()
+                && !known.iter().any(|item| item["id"] == session["id"])
+            {
+                known.push(session.clone());
+            }
+        }
+    }
     let ids = |value: &Value, key: &str| {
         value[key].as_array().map(|items| {
             items
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
-                .collect::<Vec<_>>()
+                .collect::<BTreeSet<_>>()
         })
     };
     let decided = decisions.ok().and_then(|value| {
@@ -621,63 +749,72 @@ async fn activity(client: &Client, location: &Location) -> Activity {
             items
                 .iter()
                 .filter_map(|item| field(item, "sessionID").map(str::to_owned))
-                .collect::<Vec<_>>()
+                .collect::<BTreeSet<_>>()
         })
     });
     let outstanding = outstanding.ok();
     let queued = outstanding.as_ref().and_then(|value| ids(value, "waiting"));
     let busy = outstanding.as_ref().and_then(|value| ids(value, "running"));
-    let mut roots = Vec::<Value>::new();
-    let mut resolve = async |list: Option<Vec<String>>| {
+    let cache = std::sync::Mutex::new(std::collections::HashMap::<String, Option<Value>>::new());
+    let resolve = async |list: Option<BTreeSet<String>>| {
         let list = list?;
-        let mut found = BTreeSet::new();
-        for id in list {
-            if let Some(root) = root(client, &id, &roots).await {
-                if let Some(at) = field(&root, "id") {
-                    found.insert(at.to_owned());
+        let loaded = futures_util::future::join_all(list.iter().map(|id| {
+            resolve_root(id, &known, |current| {
+                let cache = &cache;
+                async move {
+                    if let Some(known) = cache.lock().ok()?.get(&current) {
+                        return known.clone();
+                    }
+                    let info = session_info(client, &current).await;
+                    cache.lock().ok()?.insert(current, info.clone());
+                    info
                 }
-                if !roots.iter().any(|item| item["id"] == root["id"]) {
-                    roots.push(root);
-                }
-            }
-        }
-        Some(found)
+            })
+        }))
+        .await;
+        Some(loaded.into_iter().flatten().collect::<Vec<_>>())
     };
-    let waiting = match (decided, queued) {
+    let waiting_ids = match (decided, queued) {
         (None, None) => None,
-        (decided, queued) => {
-            resolve(Some(decided.into_iter().chain(queued).flatten().collect())).await
-        }
+        (decided, queued) => Some(decided.into_iter().chain(queued).flatten().collect()),
     };
-    let running = resolve(busy).await;
+    let (waiting, running) = tokio::join!(resolve(waiting_ids), resolve(busy));
+    let mut roots = Vec::<Value>::new();
+    let mut ids_of = |found: Option<Vec<Value>>| {
+        found.map(|found| {
+            found
+                .into_iter()
+                .filter_map(|root| {
+                    let id = field(&root, "id")?.to_owned();
+                    if !roots.iter().any(|item| item["id"] == root["id"]) {
+                        roots.push(root);
+                    }
+                    Some(id)
+                })
+                .collect::<BTreeSet<_>>()
+        })
+    };
+    let waiting = ids_of(waiting);
+    let running = ids_of(running);
     Activity {
-        pinned: pinned
-            .ok()
-            .and_then(|mut value| value["data"]["data"].as_array_mut().map(std::mem::take)),
+        pinned,
         roots,
         waiting,
         running,
-        dot_threads: Some(
-            dots.ok()
-                .map(|value| parse_dot_threads(&value))
-                .unwrap_or_default(),
-        ),
+        dot_threads: None,
     }
 }
 
-async fn root(client: &Client, id: &str, known: &[Value]) -> Option<Value> {
-    resolve_root(id, known, |current| async move {
-        wire::read(
-            client,
-            "session.get",
-            Scope::Session(current.clone()),
-            json!({"params":{"sessionID":current}}),
-        )
-        .await
-        .ok()
-        .map(|mut response| response["data"].take())
-    })
+async fn session_info(client: &Client, id: &str) -> Option<Value> {
+    wire::read(
+        client,
+        "session.get",
+        Scope::Session(id.to_owned()),
+        json!({"params":{"sessionID":id}}),
+    )
     .await
+    .ok()
+    .map(|mut response| response["data"].take())
 }
 
 async fn resolve_root<F, Fut>(id: &str, known: &[Value], mut load: F) -> Option<Value>
@@ -727,11 +864,16 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             if let Some(pinned) = activity.pinned {
                 app.switcher.pinned = pinned;
             }
-            app.switcher.roots = activity.roots;
+            if activity.waiting.is_some() || activity.running.is_some() {
+                app.switcher.roots = activity.roots;
+            }
             if let Some(waiting) = activity.waiting {
                 app.switcher.waiting = waiting;
             }
             if let Some(running) = activity.running {
+                if app.online {
+                    app.switcher.live_running = running.clone();
+                }
                 app.switcher.running = running;
             }
             if let Some(dot_threads) = activity.dot_threads {
@@ -773,6 +915,15 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             );
             true
         }
+    }
+}
+
+pub(crate) fn apply_stale_activity(app: &mut App, activity: Activity) {
+    if let Some(pinned) = activity.pinned {
+        app.switcher.pinned = pinned;
+    }
+    if let Some(dot_threads) = activity.dot_threads {
+        app.switcher.dot_threads = dot_threads;
     }
 }
 
@@ -1088,6 +1239,177 @@ mod tests {
         app.transcript.running = false;
         open(&mut app);
         assert!(app.switcher.running.is_empty());
+    }
+
+    fn categories(app: &App) -> Vec<(String, String)> {
+        options(app, "", 10)
+            .into_iter()
+            .map(|option| (option.title, option.category))
+            .collect()
+    }
+
+    fn event(kind: &str, session: &str) -> Value {
+        json!({"type":kind,"data":{"sessionID":session}})
+    }
+
+    fn open_with_two() -> App {
+        let mut app = crate::browse::sample();
+        app.id = Some("current".into());
+        app.list = vec![
+            json!({"id":"other", "title":"Other", "time":{"updated":3}}),
+            json!({"id":"current", "title":"Current", "time":{"updated":1}}),
+        ];
+        open(&mut app);
+        app
+    }
+
+    #[test]
+    fn execution_started_event_moves_a_listed_session_to_running_in_an_open_switcher() {
+        let mut app = open_with_two();
+        assert_eq!(categories(&app)[0].1, "Recent");
+        assert!(observe(
+            &mut app,
+            &event("session.execution.started", "other")
+        ));
+        assert_eq!(
+            categories(&app),
+            [
+                ("Other".to_owned(), "Running".to_owned()),
+                ("Current".to_owned(), "Recent".to_owned())
+            ]
+        );
+        assert!(observe(
+            &mut app,
+            &event("session.execution.succeeded", "other")
+        ));
+        assert!(
+            categories(&app)
+                .iter()
+                .all(|(_, category)| category == "Recent")
+        );
+        assert_eq!(categories(&app).len(), 2);
+    }
+
+    #[test]
+    fn unknown_session_start_requests_a_refresh_without_inventing_a_row() {
+        let mut app = open_with_two();
+        assert!(observe(
+            &mut app,
+            &event("session.execution.started", "created_elsewhere")
+        ));
+        assert_eq!(categories(&app).len(), 2);
+        assert!(app.switcher.running.contains("created_elsewhere"));
+    }
+
+    #[test]
+    fn switcher_ignores_events_when_closed_or_unrelated() {
+        let mut app = open_with_two();
+        assert!(!observe(&mut app, &event("message.part.updated", "other")));
+        app.modal = Modal::None;
+        assert!(!observe(
+            &mut app,
+            &event("session.execution.started", "other")
+        ));
+        assert!(app.switcher.running.is_empty());
+    }
+
+    #[test]
+    fn attention_events_request_a_refresh_of_waiting() {
+        let mut app = open_with_two();
+        assert!(observe(&mut app, &event("permission.asked", "other")));
+        assert!(observe(&mut app, &event("question.replied", "other")));
+    }
+
+    #[test]
+    fn index_running_events_before_open_display_running_and_spinner_immediately_on_open() {
+        let mut app = crate::browse::sample();
+        app.id = Some("current".into());
+        app.transcript.clock = Some(0);
+        app.list = vec![
+            json!({"id":"other", "title":"Other", "time":{"updated":3}}),
+            json!({"id":"current", "title":"Current", "time":{"updated":1}}),
+        ];
+        app.modal = Modal::None;
+        assert!(!observe(
+            &mut app,
+            &json!({
+                "type": "session.status",
+                "data": {"sessionID": "other", "rootSessionID": "other", "status": {"type": "busy"}}
+            })
+        ));
+        assert!(app.switcher.running.is_empty());
+
+        open(&mut app);
+        assert_eq!(
+            categories(&app),
+            [
+                ("Other".to_owned(), "Running".to_owned()),
+                ("Current".to_owned(), "Recent".to_owned())
+            ]
+        );
+        let Modal::Sessions(select) = &app.modal else {
+            panic!("expected open switcher modal");
+        };
+        let rendered = panel(&app, select, (100, 40));
+        let lines = rendered
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(lines.contains("Running"), "{lines}");
+        assert!(lines.contains("Other"), "{lines}");
+        let other_row = rendered
+            .lines
+            .iter()
+            .find(|line| line.text.contains("Other"))
+            .unwrap();
+        assert_eq!(
+            terminal::cells(other_row, rendered.width)[3].1,
+            crate::projects::SPINNER[0]
+        );
+
+        assert!(observe(
+            &mut app,
+            &json!({
+                "type": "session.execution.succeeded",
+                "data": {"sessionID": "other_child", "rootSessionID": "other"}
+            })
+        ));
+        assert!(
+            app.switcher.running.contains("other"),
+            "child completion must not clear root Running before authoritative Activity confirms"
+        );
+
+        apply_stale_activity(
+            &mut app,
+            Activity {
+                running: Some(BTreeSet::new()),
+                waiting: Some(BTreeSet::new()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            app.switcher.running.contains("other"),
+            "stale Activity must not overwrite newer live Running state"
+        );
+
+        app.online = false;
+        disconnected(&mut app);
+        let Modal::Sessions(select) = &app.modal else {
+            panic!("expected open switcher modal");
+        };
+        let offline = panel(&app, select, (100, 40));
+        let offline_lines = offline
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !offline_lines.contains("Running"),
+            "disconnected switcher must not render stale Running: {offline_lines}"
+        );
     }
 
     #[test]

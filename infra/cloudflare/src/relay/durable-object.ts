@@ -70,12 +70,12 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
     return this.#adapter.webSocketMessage(socket, message)
   }
 
-  override webSocketClose(socket: WebSocket): Promise<void> {
-    return this.#adapter.webSocketClose(socket)
+  override webSocketClose(socket: WebSocket, code: number): Promise<void> {
+    return this.#adapter.webSocketClose(socket, code)
   }
 
   override webSocketError(socket: WebSocket): Promise<void> {
-    return this.#adapter.webSocketClose(socket)
+    return this.#adapter.webSocketClose(socket, 1006)
   }
 
   override alarm(): Promise<void> {

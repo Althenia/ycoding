@@ -185,9 +185,14 @@ test("deleting a redeemed invite closes every machine and removes every account-
     }
     h.sqlite.prepare("INSERT INTO push_subscription (endpoint, account_id, p256dh, auth, created_at) VALUES ('https://push.test', ?, 'key', 'auth', 1)").run(userID)
     const deleted = await h.admin("DELETE", `/api/admin/invites/${created.id}`)
-    expect(h.closed).toHaveLength(2)
+    expect(h.closed).toHaveLength(4)
     expect(deleted.status).toBe(204)
-    expect(h.closed).toEqual([`${userID}:dev_one:/_ycoding/close-device`, `${userID}:dev_two:/_ycoding/close-device`])
+    expect(h.closed).toEqual([
+      `${userID}:dev_one:/_ycoding/close-device`,
+      `v5:${userID}:dev_one:/_ycoding/v5/close-device`,
+      `${userID}:dev_two:/_ycoding/close-device`,
+      `v5:${userID}:dev_two:/_ycoding/v5/close-device`,
+    ])
     for (const table of ["invite", "user", "identity", "browser_session", "device", "device_credential", "device_challenge", "enrollment", "push_subscription", "oauth_transaction"])
       expect({ table, count: h.sqlite.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get()?.count }).toEqual({ table, count: 0 })
   } finally { h.sqlite.close() }
@@ -208,7 +213,10 @@ test("a new invite or access-key cookie revokes an existing browser session and 
     const invited = await (await h.call("GET", "/api/me", undefined, { cookie: firstCookie })).json()
     expect(invited.user.id).not.toBe(previous.userID)
     expect((await h.call("GET", "/api/me", undefined, { cookie: `yc_session=${previous.token}` })).status).toBe(401)
-    expect(h.closed).toEqual([`${previous.userID}:dev_prior:/_ycoding/revoke-session`])
+    expect(h.closed).toEqual([
+      `${previous.userID}:dev_prior:/_ycoding/revoke-session`,
+      `v5:${previous.userID}:dev_prior:/_ycoding/v5/revoke-session`,
+    ])
     const key = (await accepted.json()).accessKey
     const next = await h.signIn(key, { cookie: firstCookie })
     expect(next.status).toBe(204)

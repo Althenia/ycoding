@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -75,6 +75,7 @@ struct Shared {
     config: Config,
     cache: VectorCache,
     status: AtomicU8,
+    probing: AtomicBool,
     model: Mutex<Option<Box<dyn Embedder>>>,
     queued: Mutex<HashSet<String>>,
     owners: Mutex<HashMap<u64, HashSet<String>>>,
@@ -83,7 +84,7 @@ struct Shared {
 
 pub struct Semantic {
     shared: Arc<Shared>,
-    sender: Mutex<Option<mpsc::Sender<Job>>>,
+    sender: Arc<Mutex<Option<mpsc::Sender<Job>>>>,
 }
 
 pub fn embedding_chunks(doc: &Document) -> Vec<(String, String)> {
@@ -114,7 +115,7 @@ pub fn embedding_text(fields: &Fields) -> String {
 
 impl Semantic {
     pub fn new(config: Config) -> Arc<Self> {
-        let cache = VectorCache::open(
+        let cache = VectorCache::open_lazy(
             config.vectors.clone(),
             &format!("{}@{}", provision::MODEL_ID, config.pin.revision),
         );
@@ -123,12 +124,13 @@ impl Semantic {
                 config,
                 cache,
                 status: AtomicU8::new(0),
+                probing: AtomicBool::new(false),
                 model: Mutex::new(None),
                 queued: Mutex::default(),
                 owners: Mutex::default(),
                 next_owner: AtomicU64::new(1),
             }),
-            sender: Mutex::new(None),
+            sender: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -187,28 +189,44 @@ impl Semantic {
     }
 
     fn send(&self, job: Job) {
-        let Ok(mut sender) = self.sender.lock() else {
-            return;
-        };
-        if self.status() == Status::Failed {
-            return;
-        }
-        let tx = sender.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::channel();
-            let shared = self.shared.clone();
-            if self.status() != Status::Ready {
-                self.shared.status.store(1, Ordering::Release);
-            }
-            let _ = std::thread::Builder::new()
-                .name("cue-embedding".into())
-                .spawn(move || worker(shared, rx));
-            tx
-        });
-        let _ = tx.send(job);
+        send_job(&self.shared, &self.sender, job);
     }
 
     pub fn warm(&self) {
         self.send(Job::Warm);
+    }
+
+    pub fn warm_if_provisioned(&self) {
+        if self.status() != Status::Idle {
+            return;
+        }
+        let dir = provision::directory(&self.shared.config.models, &self.shared.config.pin);
+        if !dir.join("model.onnx").is_file() {
+            return;
+        }
+        if self
+            .shared
+            .probing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let shared = self.shared.clone();
+        let sender = self.sender.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cue-warm-probe".into())
+            .spawn(move || {
+                let provisioned = provision::is_provisioned(&dir, &shared.config.pin);
+                shared.probing.store(false, Ordering::Release);
+                if provisioned {
+                    shared.cache.load();
+                    send_job(&shared, &sender, Job::Warm);
+                }
+            });
+        if spawned.is_err() {
+            self.shared.probing.store(false, Ordering::Release);
+        }
     }
 
     pub async fn install(&self) -> Result<PathBuf, Error> {
@@ -333,6 +351,27 @@ fn load(config: &Config) -> Result<Box<dyn Embedder>, Error> {
     Ok(Box::new(Onnx(embedder)))
 }
 
+fn send_job(shared: &Arc<Shared>, sender: &Mutex<Option<mpsc::Sender<Job>>>, job: Job) {
+    let Ok(mut sender) = sender.lock() else {
+        return;
+    };
+    if shared.status.load(Ordering::Acquire) == 3 {
+        return;
+    }
+    let tx = sender.get_or_insert_with(|| {
+        let (tx, rx) = mpsc::channel();
+        let shared = shared.clone();
+        if shared.status.load(Ordering::Acquire) != 2 {
+            shared.status.store(1, Ordering::Release);
+        }
+        let _ = std::thread::Builder::new()
+            .name("cue-embedding".into())
+            .spawn(move || worker(shared, rx));
+        tx
+    });
+    let _ = tx.send(job);
+}
+
 fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
     let loaded = shared.model.lock().is_ok_and(|model| model.is_some());
     match if loaded {
@@ -341,6 +380,7 @@ fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
         load(&shared.config).map(Some)
     } {
         Ok(model) => {
+            shared.cache.load();
             if let Some(model) = model
                 && let Ok(mut slot) = shared.model.lock()
             {
@@ -415,5 +455,37 @@ mod tests {
         assert_eq!(directory, provision::directory(&root.0, &FIXTURE));
         assert!(provision::is_provisioned(&directory, &FIXTURE));
         assert_eq!(semantic.status(), Status::Idle);
+    }
+
+    #[tokio::test]
+    async fn new_is_lazy_and_warm_if_provisioned_stays_idle_when_unprovisioned() {
+        let root = scratch("semantic-warm-if-provisioned");
+        let vectors = root.0.join("vectors.bin");
+        let mut config = Config::new(root.0.clone(), Some(vectors.clone()));
+        config.pin = FIXTURE;
+        let started = Instant::now();
+        let semantic = Semantic::new(config);
+        semantic.warm_if_provisioned();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(semantic.status(), Status::Idle);
+
+        let dir = provision::directory(&root.0, &FIXTURE);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.onnx"), b"tampered").unwrap();
+        let probe_started = Instant::now();
+        semantic.warm_if_provisioned();
+        assert!(probe_started.elapsed() < Duration::from_millis(200));
+        let wait = Instant::now();
+        while semantic.shared.probing.load(Ordering::Acquire) {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(semantic.status(), Status::Idle);
+
+        let revision = format!("{}@{}", provision::MODEL_ID, FIXTURE.revision);
+        let writer = VectorCache::open(Some(vectors), &revision);
+        writer.insert("lazy-doc", vec![1.0; provision::DIMENSIONS]);
+        writer.persist().unwrap();
+        assert!(semantic.cache().contains("lazy-doc"));
     }
 }

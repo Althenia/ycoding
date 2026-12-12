@@ -207,13 +207,23 @@ fn subscription_context_does_not_treat_prompt_totals_as_window_occupancy() {
                 model,
             ),
         );
-        assert!(
-            service
-                .diagnostics(&id("ses_one"), None, &activity)
-                .unwrap()
-                .is_none(),
+        let unsampled = service
+            .diagnostics(&id("ses_one"), None, &activity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unsampled.context.limit.map(|limit| limit.get()),
+            None,
             "{provider}"
         );
+        assert_eq!(unsampled.context.total.get(), 0, "{provider}");
+        assert_eq!(
+            (unsampled.context.percent, unsampled.context.remaining),
+            (None, None),
+            "{provider}"
+        );
+        assert_eq!(unsampled.tokens.uncached_input.get(), 1000, "{provider}");
+        assert_eq!(unsampled.cache.hit_ratio, None, "{provider}");
     }
 }
 
@@ -617,6 +627,7 @@ fn cache_diagnostics_mechanism_recognizes_all_cache_capable_routes() {
         ("openai-codex-responses", "openai"),
         ("openai-compatible-chat", "local"),
         ("gemini", "google"),
+        ("antigravity-interactions", "antigravity"),
         ("claude-agent", "anthropic"),
         ("antigravity-acp", "antigravity"),
     ];
@@ -631,4 +642,41 @@ fn cache_diagnostics_mechanism_recognizes_all_cache_capable_routes() {
         unrecognized.is_empty(),
         "cache-capable routes reported mechanism \"none\": {unrecognized:?}"
     );
+    assert_eq!(
+        cache_diagnostics::reported("antigravity-interactions", "antigravity", None).mechanism,
+        "gemini-prefix-cache"
+    );
+}
+
+#[test]
+fn antigravity_interactions_estimates_occupancy_without_context_sample() {
+    let (store, service) = setup();
+    put(
+        &store,
+        "msg_interactions",
+        "assistant",
+        0,
+        &assistant(
+            &measured(
+                100,
+                Some("0"),
+                Some(
+                    r#"{"contextLimit":1000,"providerCache":{"mechanism":"gemini-prefix-cache","readReported":true,"writeReported":false}}"#,
+                ),
+            ),
+            "antigravity",
+            "gemini-4-neon",
+        ),
+    );
+    let info = service
+        .diagnostics(
+            &id("ses_one"),
+            None,
+            &ycoding_core::generation_activity::Service::new(0, 0),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.context.total.get(), 110);
+    assert_eq!(info.context.limit.map(|limit| limit.get()), Some(1000));
+    assert_eq!(info.cache.mechanism.0.as_str(), Some("gemini-prefix-cache"));
 }

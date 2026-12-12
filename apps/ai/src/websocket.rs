@@ -254,7 +254,7 @@ impl JsonTransport {
             let mut socket = match open_socket(prepared).await {
                 Ok(socket) => socket,
                 Err(error) => {
-                    tracker.settle(false, false, None);
+                    tracker.settle(false, false, error.status);
                     return Err(error);
                 }
             };
@@ -352,7 +352,7 @@ impl JsonTransport {
                 Ok(socket) => socket,
                 Err(error) => {
                     slot.active.store(false, Ordering::Release);
-                    tracker.settle(false, false, None);
+                    tracker.settle(false, false, error.status);
                     return Err(error);
                 }
             };
@@ -468,7 +468,26 @@ async fn open_socket(prepared: &Prepared) -> Result<Socket, Error> {
     tokio_tungstenite::connect_async(request)
         .await
         .map(|(socket, _)| Socket::new(socket))
-        .map_err(|_| Error::transport("Failed to open WebSocket", "open"))
+        .map_err(|error| match error {
+            SocketError::Http(response) => {
+                let status = response.status().as_u16();
+                let raw_body = response
+                    .body()
+                    .as_deref()
+                    .filter(|bytes| !bytes.is_empty())
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+                crate::route::classify_http_error(
+                    &reqwest::Method::GET,
+                    &url,
+                    &prepared.headers,
+                    status,
+                    response.headers(),
+                    raw_body,
+                    None,
+                )
+            }
+            _ => Error::transport("Failed to open WebSocket", "open"),
+        })
 }
 pub struct Connection {
     secrets: Vec<String>,
@@ -610,15 +629,48 @@ impl Connection {
                 .filter_map(json::text)
                 .collect::<Vec<_>>()
                 .join(" ");
-                let lower = text.to_lowercase();
+                let error_types = [
+                    get(&event, "error").and_then(|error| get(error, "type")),
+                    get(&event, "response")
+                        .and_then(|response| get(response, "error"))
+                        .and_then(|error| get(error, "type")),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(json::text)
+                .filter(|value| *value != "error")
+                .collect::<Vec<_>>()
+                .join(" ");
+                let lower = if error_types.is_empty() {
+                    text.to_lowercase()
+                } else {
+                    format!("{text} {error_types}").to_lowercase()
+                };
                 if self.continued
                     && (lower.contains("previous_response") || lower.contains("previous response"))
-                    && ["invalid", "expired", "not found", "unknown", "missing"]
-                        .iter()
-                        .any(|word| lower.contains(word))
+                    && [
+                        "invalid",
+                        "expired",
+                        "not found",
+                        "not_found",
+                        "unknown",
+                        "missing",
+                    ]
+                    .iter()
+                    .any(|word| lower.contains(word))
                 {
                     self.rejected = true;
-                    return Err(Error::transport(text, "websocket-continuation"));
+                    return Err(Error::transport(
+                        if text.is_empty() { error_types } else { text },
+                        "websocket-continuation",
+                    ));
+                }
+                if lower.contains("websocket_connection_limit_reached") {
+                    self.rejected = true;
+                    return Err(Error::transport(
+                        if text.is_empty() { error_types } else { text },
+                        "websocket-reconnect",
+                    ));
                 }
             }
             return Ok(Some(text));

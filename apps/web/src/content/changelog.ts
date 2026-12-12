@@ -22,6 +22,26 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.14.1",
+    date: "2026-12-07",
+    title: "Faster Session switching, model picker tiers, and Antigravity hardening",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "Native processes (`ycoding-runtime`, `ycoding-tui`, `ycoding-desktop`, and `native-executor`) record bounded, redacted main-thread fatal panic lines to `crash.log` in the log directory, and Web records bounded, redacted `boot` and `root_render` fatal errors in `localStorage[\"ycoding.crash\"]`." },
+      { tag: "Added", text: "Web Settings latency reports include a tab-local connection and Session-creation trace of up to 40 redacted events, and the native runtime and v5 relay log matching bounded connection and request diagnostics." },
+      { tag: "Changed", text: "The OpenAI model picker filters to standard base models with typed fast and ultrafast service-tier speed options, excluding specialty and legacy variants." },
+      { tag: "Changed", text: "Antigravity headless (`providers.antigravity.route: \"headless\"`) denies all native `agy` file, command, URL, and subagent actions, removes `--dangerously-skip-permissions`, runs in an isolated workspace and `HOME`, and exposes the Session's permission-filtered tools through a private `ycoding` MCP relay so every tool call runs under YCoding's permissions, guardrails, and transcript." },
+      { tag: "Changed", text: "Antigravity ACP and headless routes require approved `sandbox_escalation` permission before running `agy` in `sandboxed` Sessions, while sandbox policies allow configured external directories and harness paths." },
+      { tag: "Fixed", text: "Switching Sessions in the TUI updates in place without blocking on cold Location boots, preserving composer state, previews, and agent identity in the header while streaming logs over dedicated `session/<id>/log/<subID>` MoQ tracks and showing live running state in the switcher." },
+      { tag: "Fixed", text: "Runtime startup runs non-blocking and domain-scoped, and ordinary database writes no longer trigger multi-minute `core.redb` compaction passes, preventing freezes on large stores while retired attachments are cleaned up by a garbage-collection sweep." },
+      { tag: "Fixed", text: "Anthropic and AI SDK Anthropic requests place content-bearing system updates after preceding user messages so conversations no longer fail with invalid system-message ordering errors." },
+      { tag: "Fixed", text: "Claude ACP routes cleanly in production Locations, and ACP, Claude, and Antigravity streams preserve reported provider usage and validate prompt blocks while keeping current inputs across compaction." },
+      { tag: "Fixed", text: "Dot event delivery separates transport send, receipt, and wake delivery, and Session completion candidates invalidate whenever a newer input is admitted, even if that input is later removed." },
+      { tag: "Fixed", text: "Track-mode relay connections return per-track event credits during session reads." },
+      { tag: "Fixed", text: "Computer use `desktop.stage` moves a window at its current size instead of shrinking it to the agent display, and fails with `background_unavailable` when the window does not fit within the display minus a 16-point margin." },
+    ],
+  },
+  {
     version: "0.14.0",
     date: "2026-12-05",
     title: "Native clients, Dots, and Antigravity",

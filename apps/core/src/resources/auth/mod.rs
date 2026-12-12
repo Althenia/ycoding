@@ -214,6 +214,8 @@ impl Client {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|_| Error::Rejected)?,
             endpoint: url.as_str().trim_end_matches('/').into(),
@@ -341,7 +343,7 @@ impl Client {
         );
         let (status, value) = self.send(request).await?;
         if !status.is_success() {
-            return Err(Error::Rejected);
+            return Err(classify_token_error(status, Some(&value)));
         }
         let user = string(&value, "user_code")?;
         let interval = value
@@ -536,7 +538,7 @@ impl Client {
             ))
             .await?;
         if !status.is_success() {
-            return Err(Error::Rejected);
+            return Err(classify_token_error(status, Some(&tokens)));
         }
         token_secret(
             value
@@ -581,10 +583,41 @@ impl Client {
             if status.is_success() {
                 Error::UnknownOutcome
             } else {
-                Error::Rejected
+                classify_token_error(status, None)
             }
         })?;
         Ok((status, value))
+    }
+}
+
+impl Error {
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::UnknownOutcome)
+    }
+}
+
+pub(crate) fn classify_token_error(status: reqwest::StatusCode, body: Option<&Value>) -> Error {
+    if let Some(code) = body
+        .and_then(|value| value.get("error"))
+        .and_then(Value::as_str)
+    {
+        match code {
+            "invalid_grant"
+            | "invalid_token"
+            | "unauthorized_client"
+            | "access_denied"
+            | "invalid_client"
+            | "invalid_scope" => return Error::Rejected,
+            "temporarily_unavailable" | "server_error" | "slow_down" => {
+                return Error::UnknownOutcome;
+            }
+            _ => {}
+        }
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        Error::UnknownOutcome
+    } else {
+        Error::Rejected
     }
 }
 
@@ -866,7 +899,7 @@ impl DeviceAttempt {
                 ))
                 .await?;
             if !status.is_success() {
-                return Err(Error::Rejected);
+                return Err(classify_token_error(status, Some(&tokens)));
             }
             return Ok(Poll::Complete(token_secret(
                 "chatgpt-headless",
@@ -878,7 +911,7 @@ impl DeviceAttempt {
         if matches!(status.as_u16(), 403 | 404) {
             return Ok(self.wait(now));
         }
-        Err(Error::Rejected)
+        Err(classify_token_error(status, Some(&tokens)))
     }
     fn wait(&mut self, now: i64) -> Poll {
         self.next_poll = now.saturating_add(self.interval).saturating_add(3000);
@@ -1085,7 +1118,7 @@ impl CodeAttempt {
             ))
             .await?;
         if !status.is_success() {
-            return Err(Error::Rejected);
+            return Err(classify_token_error(status, Some(&tokens)));
         }
         token_secret(&self.method, &tokens, now, None)
     }
@@ -1286,4 +1319,53 @@ fn credential_id() -> Result<LosslessString, Error> {
         .ascending(now()? as f64, entropy)
         .map_err(|_| Error::Rejected)?;
     Ok(format!("cred_{}", suffix.as_str().ok_or(Error::Rejected)?).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn token_error_classification_separates_permanent_revocation_from_transient_outages() {
+        for code in [
+            "invalid_grant",
+            "invalid_token",
+            "unauthorized_client",
+            "access_denied",
+        ] {
+            let error =
+                classify_token_error(StatusCode::BAD_REQUEST, Some(&json!({"error": code})));
+            assert_eq!(error, Error::Rejected, "{code}");
+            assert!(!error.is_transient(), "{code}");
+        }
+        for (status, body) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(json!({"error": "rate_limit_exceeded"})),
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(json!({"error": "server_error"})),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(json!({"error": "temporarily_unavailable"})),
+            ),
+            (StatusCode::BAD_GATEWAY, None),
+            (StatusCode::TOO_MANY_REQUESTS, None),
+            (
+                StatusCode::BAD_REQUEST,
+                Some(json!({"error": "temporarily_unavailable"})),
+            ),
+        ] {
+            let error = classify_token_error(status, body.as_ref());
+            assert_eq!(error, Error::UnknownOutcome, "{status:?} {body:?}");
+            assert!(error.is_transient(), "{status:?} {body:?}");
+        }
+        assert_eq!(
+            classify_token_error(StatusCode::BAD_REQUEST, None),
+            Error::Rejected
+        );
+    }
 }

@@ -382,6 +382,128 @@ async fn messages_and_the_oldest_snapshot_page_start_at_the_compaction_checkpoin
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_windows_fit_the_field_bound_and_oversized_reads_fail_alone() {
+    bounded(async {
+        let session = "ses_field_bound";
+        insert_session(session, "/project", None).await;
+        let values = (0..4000).map(|value| value.to_string()).collect::<Vec<_>>().join(",");
+        let rows = (0..12)
+            .map(|index| {
+                message(
+                    session,
+                    &format!("msg_field_{index:02}"),
+                    "agent-switched",
+                    index + 1,
+                    &format!(
+                        r#"{{"time":{{"created":{index}}},"agent":"build","metadata":{{"values":[{values}]}}}}"#
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        world()
+            .store
+            .submit(move |tx| {
+                for row in &rows {
+                    ycoding_core::ycoding_store::session::MessageTable::insert(tx, row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let encoded = |page: &v5::SessionSnapshotResult| page.encode_to_vec();
+
+        let id = client
+            .send(
+                "session.snapshot",
+                session_scope(session),
+                snapshot_request(session, None, None),
+            )
+            .await;
+        let newest: v5::SessionSnapshotResult = success(client.settle(&id).await);
+        assert!(
+            ycoding_protocol::validate_binary(
+                &v5::SessionSnapshotResult::full_name(),
+                &encoded(&newest)
+            )
+            .is_ok()
+        );
+        let window = newest.data.messages.items.len();
+        assert!((1..12).contains(&window), "window {window}");
+        let mut ids = newest
+            .data
+            .messages
+            .items
+            .iter()
+            .map(message_id)
+            .collect::<Vec<_>>();
+        let mut before = newest.data.before.as_ref().map(units);
+        while let Some(cursor) = before {
+            let page: v5::SessionSnapshotResult = success(
+                client
+                    .call(
+                        "session.snapshot",
+                        session_scope(session),
+                        snapshot_request(session, Some(100), Some(&cursor)),
+                    )
+                    .await,
+            );
+            assert!(!page.data.messages.items.is_empty());
+            let mut older = page.data.messages.items.iter().map(message_id).collect::<Vec<_>>();
+            older.append(&mut ids);
+            ids = older;
+            before = page.data.before.as_ref().map(units);
+        }
+        assert_eq!(
+            ids,
+            (0..12)
+                .map(|index| format!("msg_field_{index:02}"))
+                .collect::<Vec<_>>()
+        );
+
+        let payload = rejected(
+            client
+                .call(
+                    "session.messages",
+                    session_scope(session),
+                    messages_request(session),
+                )
+                .await,
+        );
+        assert!(
+            operation("session.messages")
+                .error_types
+                .contains(&payload.type_name)
+        );
+        assert_eq!(payload.type_name, v5::UnknownError::full_name());
+        let error = v5::UnknownError::decode(payload.payload.as_slice()).unwrap();
+        assert!(units(&error.message).contains("typed message bound"));
+
+        let after: v5::SessionSnapshotResult = success(
+            client
+                .call(
+                    "session.snapshot",
+                    session_scope(session),
+                    snapshot_request(session, Some(1), None),
+                )
+                .await,
+        );
+        assert_eq!(after.data.messages.items.len(), 1);
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+fn message_id(info: &v5::SessionMessageInfo) -> String {
+    let Some(v5::session_message_info::Kind::Value1(agent)) = &info.kind else {
+        panic!("expected an agent-switched message");
+    };
+    units(&agent.id)
+}
+
 fn messages_request(session: &str) -> Vec<u8> {
     v5::SessionMessagesRequest {
         params: v5::SessionMessagesRequestParams {

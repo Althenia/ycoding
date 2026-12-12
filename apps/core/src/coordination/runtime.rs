@@ -1897,7 +1897,7 @@ impl Runtime {
                 return Ok(Lookup::Conflict);
             }
             if !crate::session::revert::committed_after(&snapshot, target, receipt.admitted_seq)? {
-                return Ok(Lookup::Used(receipt));
+                return Ok(Lookup::Used(Box::new(receipt)));
             }
         }
         Ok(
@@ -3279,7 +3279,7 @@ impl Notice {
 enum Lookup {
     Vacant,
     Conflict,
-    Used(AdmissionReceipt),
+    Used(Box<AdmissionReceipt>),
 }
 fn has_owned_members(
     snapshot: &Snapshot,

@@ -66,7 +66,14 @@ impl skill::Resolver for Skills {
 
 async fn fixture(endpoint: &str) -> Fixture {
     let mut fixture = Fixture::new().await;
-    let provider = ycoding_core::ycoding_schema::provider::Info::decode(&parse_json(r#"{"id":"fixture","name":"Fixture","package":"@ycoding-ai/ai/providers/openai-compatible"}"#).unwrap()).unwrap();
+    let provider = ycoding_core::ycoding_schema::provider::Info::decode(
+        &parse_json(&format!(
+            r#"{{"id":"fixture","integrationID":"{}","name":"Fixture","package":"@ycoding-ai/ai/providers/openai-compatible"}}"#,
+            fixture.integration
+        ))
+        .unwrap(),
+    )
+    .unwrap();
     let info = |name: &str, context| {
         ycoding_core::ycoding_schema::model::Info::decode(&parse_json(&format!(r#"{{"id":"{name}","modelID":"{name}","providerID":"fixture","name":"Fixture","package":"@ycoding-ai/ai/providers/openai-compatible","capabilities":{{"tools":true,"input":["text"],"output":["text"]}},"variants":[],"time":{{"released":1}},"cost":[],"status":"active","enabled":true,"limit":{{"context":{context},"output":96}}}}"#)).unwrap()).unwrap()
     };
@@ -265,7 +272,7 @@ async fn session_create_binds_profiles_inherits_accounts_and_rejects_unavailable
     let selected = credentials
         .create(
             "cred_create_work".into(),
-            "fixture".into(),
+            fixture.integration.as_str().into(),
             Some("create-work".into()),
             key(),
             1,
@@ -275,7 +282,7 @@ async fn session_create_binds_profiles_inherits_accounts_and_rejects_unavailable
     let default = credentials
         .create(
             "cred_create_default".into(),
-            "fixture".into(),
+            fixture.integration.as_str().into(),
             Some("create-default".into()),
             key(),
             2,
@@ -340,7 +347,11 @@ async fn session_create_binds_profiles_inherits_accounts_and_rejects_unavailable
         selected.account_generation()
     );
     assert_eq!(
-        credentials.active(&"fixture".into()).unwrap().unwrap().id(),
+        credentials
+            .active(&fixture.integration.as_str().into())
+            .unwrap()
+            .unwrap()
+            .id(),
         default.id()
     );
     assert!(
@@ -426,7 +437,7 @@ async fn session_create_binds_profiles_inherits_accounts_and_rejects_unavailable
     credentials
         .create(
             "cred_create_replacement".into(),
-            "fixture".into(),
+            fixture.integration.as_str().into(),
             Some("create-work".into()),
             key(),
             4,
@@ -1515,7 +1526,17 @@ async fn command_attachments_materialize_once_into_managed_files() {
         std::fs::read_dir(path).map_or(0, |entries| {
             entries
                 .map(|entry| entry.unwrap().path())
-                .map(|path| if path.is_dir() { count(&path) } else { 1 })
+                .map(|path| {
+                    if path.is_dir() {
+                        count(&path)
+                    } else if path.file_name().and_then(|name| name.to_str())
+                        == Some(".retirement.lock")
+                    {
+                        0
+                    } else {
+                        1
+                    }
+                })
                 .sum()
         })
     }

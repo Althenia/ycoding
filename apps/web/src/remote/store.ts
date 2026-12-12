@@ -80,7 +80,7 @@ import type {
   RemoteTransportHandlers,
   RemoteTransportStatus,
 } from "./transport"
-import { createLatencyDiagnostics } from "./latency"
+import { createLatencyDiagnostics, outcomeCause } from "./latency"
 import { boundPlacement, childQuestionBlocked, hasWaitingSession, sessionActivityGroup, sessionListRefreshNotice, standalonePlacement, type RemoteConnectionState } from "./view-model"
 import { createInteractionControl, interactionEventGeneration, readInteractionStatus, type InteractionView } from "./interaction-control"
 import type { QueryClient } from "@tanstack/solid-query"
@@ -1658,6 +1658,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (rejected && status.kind === "closed") {
       clearPendingLatency()
       latency.clear()
+      latency.clearTrace()
       goalsInFlight.clear()
       submittedGoals.clear()
       clearImageSources()
@@ -3010,19 +3011,27 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const createSession = async (attempt: SessionCreation, reconcile: boolean) => {
     const active = transport
     if (active === undefined || container.state.transport.kind !== "open" || container.state.connection.kind === "offline" || container.state.activeDeviceID !== attempt.deviceID) {
+      latency.recordCreation("unavailable", active === undefined || container.state.transport.kind !== "open" ? "transport" : container.state.connection.kind === "offline" ? "offline" : "device")
       setState({ sessionCreation: { ...attempt, status: attempt.status === "unknown" ? "unknown" : "failed", message: "Connect to the same machine before creating this session." } })
       return undefined
     }
+    latency.recordCreation(reconcile ? "reconciling" : "started")
     setState({ sessionCreation: { ...attempt, status: "creating", message: undefined } })
-    const owns = () => isCurrentConnection(active) && container.state.sessionCreation?.id === attempt.id
+    const owns = () => {
+      if (isCurrentConnection(active) && container.state.sessionCreation?.id === attempt.id) return true
+      latency.recordCreation("connection-changed")
+      return false
+    }
     const accept = async (value: unknown) => {
       const data = typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined
       const session = readSessionInfo(data)
       const parentID = typeof data === "object" && data !== null ? Reflect.get(data, "parentID") : undefined
       if (!session || session.id !== attempt.id || session.directory !== attempt.workspace.directory || session.projectID !== attempt.workspace.projectID || parentID !== undefined) {
+        latency.recordCreation("mismatch")
         setState({ sessionCreation: { ...attempt, status: "unknown", message: "The returned session does not match this workspace. Check Sessions before retrying." } })
         return undefined
       }
+      latency.recordCreation("accepted")
       openRootInfo = session
       if (!container.state.sessionGroups.some((group) => group.id === attempt.workspace.id)) setState({ sessionGroups: [...container.state.sessionGroups, attempt.workspace] })
       if (container.state.selectedWorkspaceID !== attempt.workspace.id) {
@@ -3049,7 +3058,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const existing = await active.request("session.get", { sessionID: attempt.id })
       if (!owns()) return undefined
       if (existing.status === "ok") return accept(existing.value)
-      if (existing.status !== "failed" || existing.error.code !== "session_not_allowed") {
+      if (existing.status !== "failed" || existing.error.code !== "not_found") {
+        latency.recordCreation("unknown", outcomeCause(existing))
         setState({ sessionCreation: { ...attempt, status: "unknown", message: describeOutcome(existing, "Session check") } })
         return undefined
       }
@@ -3058,6 +3068,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       ...(attempt.agent === undefined ? {} : { agent: attempt.agent }), ...(attempt.model === undefined ? {} : { model: attempt.model }) } })
     if (!owns()) return undefined
     if (outcome.status === "ok") return accept(outcome.value)
+    latency.recordCreation(outcome.status === "unknown" ? "unknown" : "failed", outcomeCause(outcome))
     setState({ sessionCreation: { ...attempt, status: outcome.status === "unknown" ? "unknown" : "failed", message: describeOutcome(outcome, "Session creation") } })
     return undefined
   }
@@ -3712,6 +3723,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       endQueries(currentScope())
       await options.http.logout()
       api.disconnect()
+      latency.clearTrace()
       setState({ owner: undefined, devices: [], sessions: [], advertised: [], activeSessionID: undefined, view: undefined,
         team: undefined, teamCues: [], connection: { kind: "signed-out" }, notice: "Signed out." })
     },
@@ -3757,6 +3769,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (switching && container.state.activeDeviceID !== undefined) {
         clearPendingLatency()
         latency.clear()
+        latency.clearTrace()
       } else {
         cancelLatencyUpload?.()
         cancelLatencyUpload = undefined
@@ -3853,7 +3866,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             recordAgentAnswer(created)
           if (isCurrentConnection(created) && sample.operation !== "telemetry.consent.get" && sample.operation !== "telemetry.consent.set" &&
             sample.operation !== "telemetry.append" && sample.operation !== "telemetry.list") latency.recordRequest(sample)
+          latency.recordTrace(sample)
         },
+        onConnection: (diagnostic) => latency.recordConnection(diagnostic),
         onStatus: (status) => handleStatus(created, status),
         onSessionStatus: (status) => applyStatusFrame(created, status),
         onSubscriptionLost: (sessionID, id, detail) => {
@@ -4341,12 +4356,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return result
     },
     createSession: async (input) => {
-      if (container.state.sessionCreation?.status === "creating" || container.state.sessionCreation?.status === "unknown") return undefined
+      if (container.state.sessionCreation?.status === "creating" || container.state.sessionCreation?.status === "unknown") {
+        latency.recordCreation("unavailable", container.state.sessionCreation.status === "creating" ? "in-flight" : "unresolved")
+        return undefined
+      }
       const scope = currentScope()
       const listed = scope === undefined ? undefined : queryClient.getQueryState<readonly RemoteWorkspaceInfo[]>(remoteKeys.workspaces(scope))
       const workspace = input.workspaceID !== undefined && listed?.status === "success" && listed.fetchStatus === "idle" ? listed.data?.find((item) => item.id === input.workspaceID) : undefined
       const deviceID = container.state.activeDeviceID
       if (!workspace || !deviceID) {
+        latency.recordCreation("unavailable", !deviceID ? "device" : listed?.status !== "success" || listed.fetchStatus !== "idle" ? "workspace-list" : "workspace")
         setState({ notice: "Select an available workspace from the connected machine." })
         return undefined
       }

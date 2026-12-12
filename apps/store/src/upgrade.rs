@@ -142,10 +142,7 @@ fn upgrade_open(
     let predecessor = Predecessor::identify(&manifest)?;
     let metadata = inspect(&read, predecessor.catalog()?)?;
     let mut budget = decimal::Budget::default();
-    let decimals = if predecessor == Predecessor::UsageFacts
-        && path == source
-        && decimal::current_layout(&read)?
-    {
+    let decimals = if predecessor == Predecessor::UsageFacts && decimal::current_layout(&read)? {
         None
     } else {
         decimal::prepare(&read, predecessor.catalog()?, &mut budget)?
@@ -158,7 +155,7 @@ fn upgrade_open(
         predecessor
     };
     let current = manifest == target.manifest() && decimals.is_none();
-    let pruned = Pruned::inspect(path, &metadata, current, path == source, &mut budget)?;
+    let pruned = Pruned::inspect(path, &metadata, current, &mut budget)?;
     if matches!(&pruned, Pruned::UnsealedFirst) {
         backup::seal_first_backup(path, &read, target, &metadata, storage)?;
         return Ok(Outcome::Current);
@@ -276,7 +273,6 @@ impl Pruned {
         database: &Path,
         metadata: &Metadata,
         current: bool,
-        ordinary_open: bool,
         budget: &mut decimal::Budget,
     ) -> Result<Self, Error> {
         let backup = backup::path(database);
@@ -294,8 +290,7 @@ impl Pruned {
         let manifest = stored_manifest(&read)?;
         let target = native::catalog(DatabaseKind::Core);
         let copy = prune_upgrade_copy(&backup, target.version)?;
-        if ordinary_open
-            && current
+        if current
             && sealed == Some(true)
             && manifest == target.manifest()
             && !copy.try_exists()?

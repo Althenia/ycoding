@@ -8,7 +8,7 @@
  *   dialing out with the production transport and a `Bearer` device credential
  * - real browser client: `apps/web` `createRemoteStore` + `createRemoteHttp` +
  *   `createRemoteTransport` pointed at the loopback relay
- * - real relay: `wrangler dev` with real D1, the real `DeviceRelay` Durable Object,
+ * - real relay: `cf dev` with real D1, the real `DeviceRelay` Durable Object,
  *   the built static assets, and a local Google OIDC stand-in
  *
  * The model boundary is a stand-in: an OpenAI-compatible SSE endpoint on localhost
@@ -22,7 +22,7 @@
  * Usage: bun infra/cloudflare/test/integration/real-flow.ts
  */
 
-import { spawn } from "bun"
+import { spawn, type Subprocess } from "bun"
 import { createRequire } from "node:module"
 import { existsSync } from "node:fs"
 import { createHash } from "node:crypto"
@@ -52,12 +52,11 @@ import { createRemoteTransport, type RemoteTransportStatus } from "../../../../a
 import { base64UrlEncode } from "../../src/auth/crypto"
 import { deltaChunk, finishChunk, toolCallChunk } from "../../../../packages/ai/test/lib/openai-chunks"
 import { Global } from "../../../../packages/core/src/global"
+import { createLocalWorker, migrateLocal, queryLocal, startLocalWorker, type LocalWorker } from "../support/local-worker"
 import { Provider } from "../../../../packages/schema/src/provider"
 import { ProviderUsage } from "../../../../packages/schema/src/provider-usage"
 
 const repositoryRoot = new URL("../../../../", import.meta.url).pathname
-const wranglerBin = `${repositoryRoot}node_modules/.bin/wrangler`
-const configPath = "infra/cloudflare/wrangler.jsonc"
 const workerPort = 8807
 const workerOrigin = `http://127.0.0.1:${workerPort}`
 const socketOrigin = `ws://127.0.0.1:${workerPort}`
@@ -74,7 +73,8 @@ const guardSessionID = "ses_real_flow_guard"
 
 const checks: string[] = []
 const diagnostics: string[] = []
-let wrangler: { kill: (signal?: NodeJS.Signals) => unknown; exited: Promise<number> } | undefined
+let dev: Subprocess | undefined
+let local: LocalWorker | undefined
 let google: { stop: (closeActive?: boolean) => unknown } | undefined
 let agent: RemoteAgent | undefined
 let disposals: (() => Promise<void>)[] = []
@@ -86,7 +86,6 @@ try {
   const workspace = join(home, "workspace")
   const openedWorkspace = join(home, "opened-only")
   const serverConfig = join(home, "server-config")
-  const persist = join(home, "wrangler-state")
   await run("mkdir", ["-p", workspace, serverConfig, openedWorkspace])
   await Bun.write(join(openedWorkspace, "find-this.txt"), "Catalog file search")
   await mkdir(join(serverConfig, "skills", "flow-explicit"), { recursive: true })
@@ -298,7 +297,26 @@ try {
   } })
   disposals.push(async () => pushStub.stop(true))
 
-  await run(wranglerBin, ["d1", "migrations", "apply", "ycoding-prod-db", "--local", "--config", configPath, "--persist-to", persist])
+  local = await createLocalWorker({
+    name: "ycoding-real-flow-local",
+    entrypoint: join(repositoryRoot, "infra/cloudflare/test/integration/push-stub-worker.ts"),
+    define: { PUSH_STUB_PORT: pushStub.port ?? 0, PUSH_SERVED_PUBLIC_KEY_HASH: servedPublicKeyHash },
+    vars: {
+      GOOGLE_CLIENT_ID: "flow-client",
+      GOOGLE_CLIENT_SECRET: "flow-secret",
+      GOOGLE_ALLOWED_EMAILS: allowedEmail,
+      CLEANUP_INTERVAL_MS: "86400000",
+      GOOGLE_ISSUER: googleOrigin,
+      GOOGLE_AUTHORIZATION_ENDPOINT: `${googleOrigin}/authorize`,
+      GOOGLE_TOKEN_ENDPOINT: `${googleOrigin}/token`,
+      GOOGLE_JWKS_URI: `${googleOrigin}/certs`,
+      VAPID_PUBLIC_KEY: vapid.VAPID_PUBLIC_KEY,
+      VAPID_PRIVATE_KEY: vapid.VAPID_PRIVATE_KEY,
+      VAPID_SUBJECT: "mailto:push@example.invalid",
+      ADMIN_API_KEY: adminKey,
+    },
+  })
+  await migrateLocal(local, join(repositoryRoot, "infra/cloudflare/migrations"))
   // Refuse to silently reuse a stale dev server on this port: the proof must run
   // against the worker started by this process.
   const occupied = await fetch(`${workerOrigin}/health`).then(
@@ -306,43 +324,7 @@ try {
     () => false,
   )
   expect(!occupied, `port ${workerPort} already serves the relay; stop the other dev server first`)
-  wrangler = spawn(
-    [
-      wranglerBin,
-      "dev",
-      "infra/cloudflare/test/integration/push-stub-worker.ts",
-      "--config",
-      configPath,
-      "--define", `PUSH_STUB_PORT:${pushStub.port}`,
-      "--define", `PUSH_SERVED_PUBLIC_KEY_HASH:${JSON.stringify(servedPublicKeyHash)}`,
-      "--persist-to",
-      persist,
-      "--port",
-      String(workerPort),
-      "--var",
-      "GOOGLE_CLIENT_ID:flow-client",
-      "--var",
-      "GOOGLE_CLIENT_SECRET:flow-secret",
-      "--var",
-      `GOOGLE_ALLOWED_EMAILS:${allowedEmail}`,
-      "--var",
-      "CLEANUP_INTERVAL_MS:86400000",
-      "--var",
-      `GOOGLE_ISSUER:${googleOrigin}`,
-      "--var",
-      `GOOGLE_AUTHORIZATION_ENDPOINT:${googleOrigin}/authorize`,
-      "--var",
-      `GOOGLE_TOKEN_ENDPOINT:${googleOrigin}/token`,
-      "--var",
-      `GOOGLE_JWKS_URI:${googleOrigin}/certs`,
-      "--var", `VAPID_PUBLIC_KEY:${vapid.VAPID_PUBLIC_KEY}`,
-      "--var", `VAPID_PRIVATE_KEY:${vapid.VAPID_PRIVATE_KEY}`,
-      "--var", "VAPID_SUBJECT:mailto:push@example.invalid",
-      "--var", `ADMIN_API_KEY:${adminKey}`,
-    ],
-    { cwd: repositoryRoot, stdout: "inherit", stderr: "inherit" },
-  )
-  await waitForWorker()
+  dev = await startLocalWorker(local, workerPort)
 
   /* --------------------------------------------------- browser sign-in (real) */
 
@@ -356,7 +338,7 @@ try {
   }
 
   const signInInput = { pair: identityKey.pair, token: idTokenHolder, issuer: googleOrigin,
-    subject: `flow-subject-${crypto.randomUUID()}`, persist }
+    subject: `flow-subject-${crypto.randomUUID()}`, local }
   const receiverIdentity = await signInBrowser(signInInput)
   cookie = receiverIdentity.cookie
   checks.push("browser signed in through the real relay with a Google stand-in")
@@ -1760,8 +1742,9 @@ try {
   throw cause
 } finally {
   for (const dispose of disposals.reverse()) await dispose().catch(() => undefined)
-  wrangler?.kill("SIGTERM")
-  if (wrangler) await wrangler.exited
+  dev?.kill("SIGTERM")
+  if (dev) await dev.exited
+  if (local) await rm(local.root, { recursive: true, force: true })
   google?.stop(true)
   if (home) await rm(home, { recursive: true, force: true })
   if (diagnostics.length > 0) console.log(`agent diagnostics: ${diagnostics.slice(-4).join(" | ")}`)
@@ -1790,11 +1773,11 @@ async function sha256Hex(value: string) {
   return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("")
 }
 
-async function signInBrowser(input: { readonly pair: CryptoKeyPair; readonly token: { value: string }; readonly issuer: string; readonly subject: string; readonly persist: string }) {
+async function signInBrowser(input: { readonly pair: CryptoKeyPair; readonly token: { value: string }; readonly issuer: string; readonly subject: string; readonly local: LocalWorker }) {
   const started = await fetch(`${workerOrigin}/api/auth/google/start?redirect_after=/remote/`, { redirect: "manual" })
   const oauthCookie = setCookiePair(started, "yc_oauth")
   const state = new URL(started.headers.get("location") ?? "").searchParams.get("state") ?? ""
-  const nonce = await readNonce(await sha256Hex(cookieValue(oauthCookie)), input.persist)
+  const nonce = await readNonce(await sha256Hex(cookieValue(oauthCookie)), input.local)
   expect(nonce.length > 0, "OAuth transaction was not found in the isolated local D1 state")
   const issuedAt = Math.floor(Date.now() / 1000)
   input.token.value = await signedIdToken(input.pair, { iss: input.issuer, aud: "flow-client", sub: input.subject,
@@ -1820,19 +1803,6 @@ async function run(command: string, args: string[]): Promise<string> {
   ])
   if (code !== 0) throw new Error(`${command} ${args.join(" ")} failed (${code})\n${stdout}\n${stderr}`)
   return stdout
-}
-
-async function waitForWorker(): Promise<void> {
-  const deadline = Date.now() + 90_000
-  while (Date.now() < deadline) {
-    try {
-      if ((await fetch(`${workerOrigin}/health`)).status === 200) return
-    } catch {
-      // Wrangler is still starting.
-    }
-    await Bun.sleep(500)
-  }
-  throw new Error("wrangler dev did not become ready")
 }
 
 async function waitFor<Value>(
@@ -1867,20 +1837,8 @@ function cookieValue(pair: string): string {
 }
 
 /** Reads the one-use OIDC nonce the worker stored, proving the real D1 write. */
-async function readNonce(transactionID: string, persist: string): Promise<string> {
-  const output = await run(wranglerBin, [
-    "d1",
-    "execute",
-    "ycoding-prod-db",
-    "--local",
-    "--config",
-    configPath,
-    "--persist-to",
-    persist,
-    "--json",
-    "--command",
-    `SELECT nonce FROM oauth_transaction WHERE id = '${transactionID}'`,
-  ])
+async function readNonce(transactionID: string, worker: LocalWorker): Promise<string> {
+  const output = await queryLocal(worker, `SELECT nonce FROM oauth_transaction WHERE id = '${transactionID}'`)
   const parsed: unknown = JSON.parse(output)
   const batches = Array.isArray(parsed) ? parsed : [parsed]
   for (const batch of batches) {

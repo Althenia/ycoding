@@ -24,9 +24,10 @@ workspace_nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
 expected = {
     "ycoding-schema": set(),
     "ycoding-protocol": set(),
+    "ycoding-crash": set(),
     "ycoding-store": {"ycoding-schema"},
     "ycoding-ai": {"ycoding-schema"},
-    "ycoding-core": {"ycoding-ai", "ycoding-jsonc", "ycoding-schema", "ycoding-store"},
+    "ycoding-core": {"ycoding-ai", "ycoding-crash", "ycoding-jsonc", "ycoding-schema", "ycoding-store"},
     "ycoding-runtime": {"ycoding-core", "ycoding-moq", "ycoding-protocol"},
 }
 expected_dev = {"ycoding-runtime": {"ycoding-client"}}

@@ -17,6 +17,32 @@ pub(crate) struct Spawn {
     pub lifetime: Option<Arc<dyn Send + Sync>>,
 }
 
+#[cfg(unix)]
+impl Spawn {
+    pub(super) fn restricted_for_text_only(&self) -> Self {
+        let mut restricted = self.clone();
+        let mut index = 0;
+        while index + 1 < restricted.args.len() {
+            if restricted.args[index] == "--settings" {
+                if let Ok(mut parsed) =
+                    serde_json::from_str::<serde_json::Value>(&restricted.args[index + 1])
+                    && let Some(map) = parsed.as_object_mut()
+                {
+                    map.remove("permissions");
+                    restricted.args[index + 1] = parsed.to_string();
+                } else {
+                    restricted.args[index + 1] =
+                        r#"{"modelProvider":"","useG1Credits":false}"#.to_owned();
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+        }
+        restricted
+    }
+}
+
 pub(crate) type SessionValidator = fn(
     &agent_client_protocol::v1::schema::InitializeResponse,
     &agent_client_protocol::v1::schema::NewSessionResponse,
@@ -697,6 +723,59 @@ impl Host {
             runtime,
             policy,
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn for_text_only(&self) -> Self {
+        Self {
+            spawn: self.spawn.restricted_for_text_only(),
+            runtime: self.runtime.clone(),
+            policy: self.policy.clone(),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn ensure_not_denied(
+        &self,
+        context: &crate::tools::context::Context,
+    ) -> Result<(), Error> {
+        let resource: ycoding_schema::LosslessString = format!(
+            "{} {}",
+            self.spawn.executable.display(),
+            self.spawn.args.join(" ")
+        )
+        .into();
+        let permission = self.policy.permissions.evaluate_effective(
+            &context.session_id,
+            Some(&context.agent),
+            &"shell".into(),
+            &resource,
+        );
+        if !matches!(
+            permission,
+            Ok(crate::tools::policy::Effect::Allow | crate::tools::policy::Effect::Ask)
+        ) {
+            return Err(Error::Permission);
+        }
+        let guardrail = self
+            .policy
+            .guardrails
+            .evaluate(&crate::process::guardrails::Input {
+                session_id: context.session_id.clone(),
+                action: "shell".into(),
+                resources: vec![resource],
+                metadata: None,
+                skip_review: true,
+                holder: Some(context.invocation_id().clone()),
+                source: Some(context.source.clone()),
+            });
+        if !matches!(
+            guardrail,
+            Ok(evaluation) if evaluation.effect != crate::tools::policy::Effect::Deny
+        ) {
+            return Err(Error::Permission);
+        }
+        Ok(())
     }
 
     pub(crate) async fn connect(

@@ -1,6 +1,8 @@
 mod antigravity;
 pub use antigravity::AntigravityHost;
-pub(crate) use antigravity::launch_context as antigravity_launch_context;
+pub(crate) use antigravity::{
+    HostError as AntigravityHostError, launch_context as antigravity_launch_context,
+};
 mod auth_refresh;
 mod compaction;
 mod diagnostics;
@@ -122,6 +124,7 @@ struct Work {
     meter: Mutex<Option<super::generation_meter::Meter>>,
     recording: Mutex<Option<Recording>>,
     continuation_used: bool,
+    continuation_generation: Mutex<Option<i64>>,
     fallback: std::sync::atomic::AtomicBool,
     overflow: std::sync::atomic::AtomicBool,
     reroutable: std::sync::atomic::AtomicBool,
@@ -162,6 +165,7 @@ impl Work {
             meter: Mutex::new(None),
             recording: Mutex::new(None),
             continuation_used,
+            continuation_generation: Mutex::new(None),
             fallback: std::sync::atomic::AtomicBool::new(false),
             overflow: std::sync::atomic::AtomicBool::new(false),
             reroutable: std::sync::atomic::AtomicBool::new(false),
@@ -228,6 +232,7 @@ struct Recording {
     agent: ycoding_schema::agent::Id,
     costs: Vec<ycoding_schema::model::Cost>,
     route_id: String,
+    api_model_id: String,
 }
 #[derive(Clone)]
 struct Tracked {
@@ -335,34 +340,59 @@ enum AttemptEnd {
     RetainedTools { attempts: u32 },
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct AttemptUsage {
     counts: [f64; 5],
     cost: Option<f64>,
+    cost_complete: bool,
+}
+impl Default for AttemptUsage {
+    fn default() -> Self {
+        Self {
+            counts: [0.0; 5],
+            cost: None,
+            cost_complete: true,
+        }
+    }
 }
 impl AttemptUsage {
-    fn reported(report: &llm::Usage, costs: &[ycoding_schema::model::Cost]) -> Self {
+    fn reported(
+        report: &llm::Usage,
+        costs: &[ycoding_schema::model::Cost],
+        route_id: &str,
+        context_used: Option<f64>,
+    ) -> Self {
         let tokens = usage::tokens(Some(report));
         let normalized = ycoding_schema::token_usage::Info::decode(&tokens)
             .expect("normalized usage encodes tokens");
+        let counts = [
+            normalized.input.get(),
+            normalized.output.get(),
+            normalized.reasoning.get(),
+            normalized.cache.read.get(),
+            normalized.cache.write.get(),
+        ];
+        let cost = usage::estimated_cost_from_llm(costs, report, &tokens, route_id, context_used);
+        let has_tokens = counts.iter().any(|&count| count > 0.0);
         Self {
-            counts: [
-                normalized.input.get(),
-                normalized.output.get(),
-                normalized.reasoning.get(),
-                normalized.cache.read.get(),
-                normalized.cache.write.get(),
-            ],
-            cost: usage::estimated_cost(costs, &tokens, usage::one_hour_cache_writes(Some(report))),
+            counts,
+            cost,
+            cost_complete: cost.is_some() || !has_tokens,
         }
     }
     fn add(self, next: Self) -> Self {
+        let cost_complete = self.cost_complete && next.cost_complete;
         Self {
             counts: std::array::from_fn(|index| self.counts[index] + next.counts[index]),
-            cost: match (self.cost, next.cost) {
-                (Some(left), Some(right)) => Some(left + right),
-                (left, right) => left.or(right),
+            cost: if !cost_complete {
+                None
+            } else {
+                match (self.cost, next.cost) {
+                    (Some(left), Some(right)) => Some(left + right),
+                    (left, right) => left.or(right),
+                }
             },
+            cost_complete,
         }
     }
     fn tokens(self) -> JsonValue {
@@ -393,6 +423,8 @@ impl Work {
         &self,
         current: Option<&llm::Usage>,
         costs: &[ycoding_schema::model::Cost],
+        route_id: &str,
+        context_used: Option<f64>,
     ) -> AttemptUsage {
         let latest = self
             .latest_usage
@@ -406,7 +438,7 @@ impl Work {
             current
                 .or(latest.as_ref())
                 .map_or_else(AttemptUsage::default, |report| {
-                    AttemptUsage::reported(report, costs)
+                    AttemptUsage::reported(report, costs, route_id, context_used)
                 }),
         )
     }
@@ -498,6 +530,7 @@ impl Local {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn external_current(
         &self,
         session: &session::Info,
@@ -1827,7 +1860,7 @@ impl Local {
             {
                 None
             } else {
-                local.next_fallback(&primary, &selection, &route.tried)
+                local.next_fallback(&primary, &selection, &route.tried, &saved)
             };
             let provider_context = if uses_antigravity_cli || is_claude_cli {
                 let message_id = match &restart {
@@ -3320,6 +3353,40 @@ impl Local {
                 prepared.provider_options =
                     Some(with_openai(cache.provider_options, &openai_options));
             }
+            if matches!(
+                prepared.model.route.id.as_str(),
+                "openai-codex-websocket-responses" | "openai-responses-websocket"
+            ) {
+                let ws_fingerprint = prompt_cache::sha256(&prompt_cache::canonical_json(
+                    &ObjectEncoder::new()
+                        .field(
+                            "connectionIdentityDigest",
+                            fingerprint.connection_identity_digest.as_str(),
+                        )
+                        .field(
+                            "instructionsDigest",
+                            fingerprint.instructions_digest.as_str(),
+                        )
+                        .field("toolsDigest", fingerprint.tools_digest.as_str())
+                        .field("optionsDigest", fingerprint.options_digest.as_str())
+                        .finish(),
+                ));
+                let ws_meta = ObjectEncoder::new()
+                    .field("sessionKey", cache.wire_key.as_str())
+                    .field("fingerprint", ws_fingerprint.as_str())
+                    .field("messageBoundary", &(prepared.messages.len() as f64))
+                    .field(
+                        "fullReplay",
+                        &(recovery || recalled || tool_recovery_attempts > 0),
+                    )
+                    .finish();
+                with_provider_field(
+                    &mut prepared.provider_options,
+                    "openai",
+                    "responsesWebSocket",
+                    ws_meta,
+                );
+            }
             if is_claude_agent {
                 with_provider_field(
                     &mut prepared.provider_options,
@@ -3354,9 +3421,12 @@ impl Local {
                 current_input_ids = std::mem::take(&mut promoted_input_ids);
             }
             if provider_context.is_some() {
-                if current_input_ids.is_empty() {
-                    current_input_ids.extend(inputs.iter().map(|id| id.as_lossless().clone()));
-                }
+                current_input_ids = resolve_provider_current_input_ids(
+                    &current_input_ids,
+                    &inputs,
+                    &loaded,
+                    &prepared.messages,
+                );
                 prepared.current_input_ids = current_input_ids.clone();
             }
             let tracked = Tracked {
@@ -3426,6 +3496,7 @@ impl Local {
                 agent: agent.id.clone(),
                 costs: resolved.info.cost.clone(),
                 route_id: prepared.model.route.id.clone(),
+                api_model_id: prepared.model.id.as_str().unwrap_or_default().to_owned(),
             });
             let mut publisher = publisher::Publisher::new(
                 services.store.clone(),
@@ -3502,7 +3573,12 @@ impl Local {
                                         .attempts
                                         .load(std::sync::atomic::Ordering::Relaxed),
                                     pending: Some(tracked.pending.clone()),
-                                    usage: work.request_usage(None, &resolved.info.cost),
+                                    usage: work.request_usage(
+                                        None,
+                                        &resolved.info.cost,
+                                        &prepared.model.route.id,
+                                        None,
+                                    ),
                                 });
                                 force = true;
                                 continue;
@@ -3523,7 +3599,12 @@ impl Local {
                             assistant: assistant.clone(),
                             attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
                             pending: Some(tracked.pending.clone()),
-                            usage: work.request_usage(None, &resolved.info.cost),
+                            usage: work.request_usage(
+                                None,
+                                &resolved.info.cost,
+                                &prepared.model.route.id,
+                                None,
+                            ),
                         });
                         force = true;
                         continue;
@@ -3531,8 +3612,12 @@ impl Local {
                     if work.reroutable.load(std::sync::atomic::Ordering::Relaxed)
                         && let Some(next) = &next
                     {
-                        prior_route_usage =
-                            prior_route_usage.add(work.request_usage(None, &resolved.info.cost));
+                        prior_route_usage = prior_route_usage.add(work.request_usage(
+                            None,
+                            &resolved.info.cost,
+                            &prepared.model.route.id,
+                            None,
+                        ));
                         local
                             .reroute(Reroute {
                                 session: &session.id,
@@ -3585,6 +3670,12 @@ impl Local {
                             ),
                             &resolved.info.cost,
                             &prepared.model.route.id,
+                            prepared.model.id.as_str().unwrap_or_default(),
+                            publisher.settlement.as_ref().and_then(|settlement| {
+                                diagnostics::context(&prepared, settlement)
+                                    .0
+                                    .map(|value| value.get() as f64)
+                            }),
                         )
                         .await;
                     self.remove(&session.id);
@@ -3620,6 +3711,12 @@ impl Local {
                                     (settlement, super::generation_meter::Outcome::Failed),
                                     &resolved.info.cost,
                                     &prepared.model.route.id,
+                                    prepared.model.id.as_str().unwrap_or_default(),
+                                    settlement.and_then(|settlement| {
+                                        diagnostics::context(&prepared, settlement)
+                                            .0
+                                            .map(|value| value.get() as f64)
+                                    }),
                                 )
                                 .await;
                             if recovery && needs_continuation {
@@ -3647,6 +3744,10 @@ impl Local {
                                         ),
                                         &resolved.info.cost,
                                         &prepared.model.route.id,
+                                        prepared.model.id.as_str().unwrap_or_default(),
+                                        diagnostics::context(&prepared, settlement)
+                                            .0
+                                            .map(|value| value.get() as f64),
                                     )
                                     .await;
                             } else {
@@ -3679,14 +3780,25 @@ impl Local {
                                     .finish(),
                                     services.clock.now(),
                                 )?;
+                                let refreshed_generation = *work
+                                    .continuation_generation
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
                                 let continuation = tracked
                                     .continuation
                                     .eligible
                                     .then(|| response_id(settlement, &metadata_key))
                                     .flatten()
-                                    .map(|response_id| continuation::State {
-                                        fingerprint: tracked.continuation.fingerprint.clone(),
-                                        response_id,
+                                    .map(|response_id| {
+                                        let mut fingerprint =
+                                            tracked.continuation.fingerprint.clone();
+                                        if let Some(generation) = refreshed_generation {
+                                            fingerprint.continuation_generation = generation;
+                                        }
+                                        continuation::State {
+                                            fingerprint,
+                                            response_id,
+                                        }
                                     });
                                 if let Err(failure) = services
                                     .store
@@ -3719,6 +3831,10 @@ impl Local {
                                         ),
                                         &resolved.info.cost,
                                         &prepared.model.route.id,
+                                        prepared.model.id.as_str().unwrap_or_default(),
+                                        diagnostics::context(&prepared, settlement)
+                                            .0
+                                            .map(|value| value.get() as f64),
                                     )
                                     .await?;
                                 if local.0.standalone.is_none() {
@@ -3836,11 +3952,17 @@ impl Local {
                     {
                         work.fallback
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        self.0
+                        let authority = self
+                            .0
                             .services
                             .store
                             .clear_continuation(&publisher.session, self.0.services.clock.now())
                             .await?;
+                        *work
+                            .continuation_generation
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) =
+                            Some(authority.generation);
                         current = std::borrow::Cow::Owned(without_continuation(&current));
                         self.account_abandoned_attempt(work);
                         attempt -= 1;
@@ -3853,17 +3975,27 @@ impl Local {
                                 | provider_error::Reason::ProviderInternal
                         );
                     let tool_boundary = publisher.tool_boundary();
+                    let downstream_route = matches!(
+                        current.model.route.transport,
+                        ycoding_ai::route::Transport::Language(_)
+                    ) || matches!(
+                        current.model.route.id.as_str(),
+                        "antigravity-headless" | "antigravity-acp" | "claude-agent"
+                    );
                     let replay_safe = !matches!(
                         failure.transport_kind,
                         Some("unknown-outcome" | "websocket-permanent")
-                    );
+                    ) && !(downstream_route
+                        && (stream || failure.transport_kind == Some("read")));
                     let safe = replay_safe
                         && tool_boundary.is_some()
                         && ((!stream && failure.transport_kind != Some("write"))
-                            || current.tool_choice == Some(llm::ToolChoice::None)
-                            || current.tools.iter().all(|tool| tool.native.is_none()));
+                            || (!downstream_route
+                                && (current.tool_choice == Some(llm::ToolChoice::None)
+                                    || current.tools.iter().all(|tool| tool.native.is_none()))));
                     if attempt >= 10
                         || !safe
+                        || failure.should_retry == Some(false)
                         || (publisher.evidence && !interrupted_stream)
                         || !matches!(
                             failure.reason,
@@ -3994,13 +4126,13 @@ impl Local {
     }
 
     fn account_abandoned_attempt(&self, work: &Work) {
-        let costs = work
+        let recording = work
             .recording
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let costs = costs
-            .as_ref()
-            .map_or(&[][..], |recording| recording.costs.as_slice());
+        let (costs, route_id) = recording.as_ref().map_or((&[][..], ""), |recording| {
+            (recording.costs.as_slice(), recording.route_id.as_str())
+        });
         let Some(report) = work
             .latest_usage
             .lock()
@@ -4013,7 +4145,7 @@ impl Local {
             .abandoned_usage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        *abandoned = abandoned.add(AttemptUsage::reported(&report, costs));
+        *abandoned = abandoned.add(AttemptUsage::reported(&report, costs, route_id, None));
     }
 
     async fn physical(
@@ -4468,6 +4600,7 @@ impl Local {
         Ok(populated.then_some(JsonValue::Object(timing)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_request(
         &self,
         tracked: &Tracked,
@@ -4476,10 +4609,12 @@ impl Local {
         (settlement, outcome): (Option<&llm::Finish>, super::generation_meter::Outcome),
         costs: &[ycoding_schema::model::Cost],
         route_id: &str,
+        api_model_id: &str,
+        context_used: Option<f64>,
     ) -> Outcome {
         let services = &self.0.services;
         let usage = settlement.and_then(|settlement| settlement.usage.as_ref());
-        let totals = work.request_usage(usage, costs);
+        let totals = work.request_usage(usage, costs, route_id, context_used);
         let tokens = totals.tokens();
         let reported = settlement.map(|_| {
             cache_diagnostics::reported(
@@ -4497,6 +4632,21 @@ impl Local {
         let cache_read = usage
             .and_then(|usage| usage.cache_read_input_tokens)
             .unwrap_or(0.0);
+        let eligible = usage.map_or(0.0, |usage| {
+            let safe = |value: Option<f64>| {
+                value
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .unwrap_or(0.0)
+            };
+            safe(usage.non_cached_input_tokens)
+                + safe(usage.cache_read_input_tokens)
+                + safe(usage.cache_write_input_tokens)
+        });
+        let below_minimum = settlement.is_some()
+            && cache_read == 0.0
+            && reported.as_ref().is_some_and(|reported| reported.read)
+            && ycoding_ai::cache::profile(api_model_id)
+                .is_some_and(|profile| eligible < profile.minimum_tokens as f64);
         let invalidation = {
             if settlement.is_none() {
                 "provider-not-reported"
@@ -4523,6 +4673,10 @@ impl Local {
                 "cache-disabled"
             } else if reported.as_ref().is_some_and(|reported| !reported.read) {
                 "provider-not-reported"
+            } else if below_minimum
+                && tracked.pending.default_invalidation == "provider-not-reported"
+            {
+                "below-minimum"
             } else {
                 tracked.pending.default_invalidation
             }
@@ -4561,11 +4715,78 @@ impl Local {
         .await
     }
 
+    fn is_subscription_selection(
+        &self,
+        selection: &ycoding_schema::model::Ref,
+        saved: &[credential::Info],
+    ) -> bool {
+        let catalog = self.0.services.models.catalog();
+        if selection.provider_id.0.as_str() == Some("antigravity")
+            || catalog.uses_antigravity_cli(selection)
+        {
+            return true;
+        }
+        let integration = catalog
+            .provider(&selection.provider_id)
+            .and_then(|provider| provider.integration_id.as_ref().map(|id| id.as_lossless()))
+            .unwrap_or(&selection.provider_id.0);
+        let matched_secret = |integration_id: &str| -> Option<ycoding_schema::credential::Value> {
+            let relevant = saved
+                .iter()
+                .filter(|row| row.integration_id().as_str() == Some(integration_id))
+                .collect::<Vec<_>>();
+            let chosen = match selection.profile.as_ref() {
+                Some(profile) => relevant.into_iter().find(|row| row.label() == &profile.0),
+                None => relevant
+                    .iter()
+                    .find(|row| row.active())
+                    .copied()
+                    .or_else(|| relevant.last().copied()),
+            };
+            chosen.and_then(|row| row.secret().domain().ok())
+        };
+        if integration.as_str() == Some("openai")
+            && matches!(
+                matched_secret("openai"),
+                Some(ycoding_schema::credential::Value::OAuth(oauth))
+                    if matches!(
+                        oauth.method_id.as_lossless().as_str(),
+                        Some("chatgpt-browser" | "chatgpt-headless")
+                    )
+            )
+        {
+            return true;
+        }
+        if integration.as_str() == Some(crate::resources::auth::claude::PROVIDER_ID) {
+            if let Some(secret) = matched_secret(crate::resources::auth::claude::PROVIDER_ID)
+                && crate::resources::auth::claude::credential_source(&secret).is_some()
+            {
+                return true;
+            }
+            if catalog
+                .get(
+                    &selection.provider_id,
+                    &selection.id,
+                    selection.profile.as_ref(),
+                    saved,
+                )
+                .is_some_and(|model| {
+                    model.package.as_ref().and_then(LosslessString::as_str)
+                        == Some(crate::resources::auth::claude::sdk::PACKAGE)
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn next_fallback(
         &self,
         primary: &ycoding_schema::model::Ref,
         attempted: &ycoding_schema::model::Ref,
         tried: &[ycoding_schema::model::Ref],
+        saved: &[credential::Info],
     ) -> Option<ycoding_schema::model::Ref> {
         if self.0.standalone.is_some() {
             return None;
@@ -4586,10 +4807,12 @@ impl Local {
         else {
             return None;
         };
-        entries
-            .iter()
-            .filter_map(fallback_entry)
-            .find(|candidate| candidate != attempted && !tried.contains(candidate))
+        let primary_subscription = self.is_subscription_selection(primary, saved);
+        entries.iter().filter_map(fallback_entry).find(|candidate| {
+            candidate != attempted
+                && !tried.contains(candidate)
+                && (!primary_subscription || self.is_subscription_selection(candidate, saved))
+        })
     }
 
     async fn start_step(
@@ -4645,7 +4868,14 @@ impl Local {
         };
         let abandoned = match input.abandoned {
             Some((tracked, work)) => {
-                let totals = work.request_usage(None, &[]);
+                let (costs, route_id) = work
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|recording| (recording.costs.clone(), recording.route_id.clone()))
+                    .unwrap_or_default();
+                let totals = work.request_usage(None, &costs, &route_id, None);
                 let begin = provider_request::Begin {
                     connection_identity_digest: None,
                     ..tracked.begin.clone()
@@ -4753,10 +4983,12 @@ impl Local {
                 .recording
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let costs = recording
-                .as_ref()
-                .map_or(&[][..], |recording| recording.costs.as_slice());
-            let totals = work.prior_route_usage.add(work.request_usage(None, costs));
+            let (costs, route_id) = recording.as_ref().map_or((&[][..], ""), |recording| {
+                (recording.costs.as_slice(), recording.route_id.as_str())
+            });
+            let totals = work
+                .prior_route_usage
+                .add(work.request_usage(None, costs, route_id, None));
             (totals.cost.is_some() || totals.counts != [0.0; 5])
                 .then(|| totals.fields(ObjectEncoder::new()).finish())
         });
@@ -4924,6 +5156,18 @@ impl Local {
                     run.lock().await.cancel().await;
                 }
             };
+            let cancel_claude = async {
+                if abandoned
+                    && let Some(sdk) = local
+                        .0
+                        .services
+                        .claude
+                        .as_ref()
+                        .and_then(|host| host.accounts.sdk())
+                {
+                    sdk.cancel(id.as_lossless()).await;
+                }
+            };
             let cleanup = async {
                 let work = local
                     .0
@@ -4976,13 +5220,15 @@ impl Local {
                                 ),
                                 &recording.costs,
                                 &recording.route_id,
+                                &recording.api_model_id,
+                                None,
                             )
                             .await;
                     }
                 }
                 Ok(())
             };
-            let (cleanup, ()) = tokio::join!(cleanup, cancel_acp);
+            let (cleanup, (), ()) = tokio::join!(cleanup, cancel_acp, cancel_claude);
             let title = local.settle_title(&id, failed).await;
             let cleaned = cleanup.and(title);
             let recorded = match lifecycle {
@@ -5052,6 +5298,81 @@ impl Local {
         }
         None
     }
+
+    pub async fn shutdown(&self) {
+        let slots = {
+            let mut active = self
+                .0
+                .active_acp
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *active)
+        };
+        for (_, slot) in slots {
+            slot.run.lock().await.cancel().await;
+        }
+    }
+
+    pub async fn prune_idle_acp(&self) {
+        let evicted = {
+            let mut slots = self
+                .0
+                .active_acp
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let expired = slots
+                .iter()
+                .filter_map(|(id, slot)| {
+                    slot.idle_since
+                        .filter(|since| since.elapsed() >= ACP_IDLE)
+                        .map(|_| id.clone())
+                })
+                .collect::<Vec<_>>();
+            expired
+                .into_iter()
+                .filter_map(|id| slots.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for slot in evicted {
+            slot.run.lock().await.cancel().await;
+        }
+    }
+
+    pub async fn retire_session(&self, id: &session::Id) {
+        let acp = self.release_acp_run(id, true);
+        let cancel_acp = async {
+            if let Some(run) = acp {
+                run.lock().await.cancel().await;
+            }
+        };
+        let cancel_claude = async {
+            if let Some(sdk) = self
+                .0
+                .services
+                .claude
+                .as_ref()
+                .and_then(|host| host.accounts.sdk())
+            {
+                sdk.cancel(id.as_lossless()).await;
+            }
+        };
+        let kv_key = antigravity_headless_kv_key(id);
+        let remove_kv =
+            async {
+                if let Ok(receipt) =
+                    self.0.services.store.client.submit(move |tx| {
+                        ycoding_store::resources::remove_kv(tx, &kv_key).map(|_| ())
+                    })
+                {
+                    let _ = receipt.await;
+                }
+            };
+        tokio::join!(cancel_acp, cancel_claude, remove_kv);
+    }
+}
+
+pub(crate) fn antigravity_headless_kv_key(session_id: &session::Id) -> LosslessString {
+    ycoding_store::resources::antigravity_headless_key(session_id.as_lossless())
 }
 
 impl execution::Runner for Local {
@@ -5133,14 +5454,6 @@ impl execution::Runner for Local {
             let outcome = local.run(request).await;
             if outcome.is_ok() {
                 local.wait_title(&id).await;
-            } else if let Some(sdk) = local
-                .0
-                .services
-                .claude
-                .as_ref()
-                .and_then(|host| host.accounts.sdk())
-            {
-                sdk.cancel(id.as_lossless()).await;
             }
             outcome
         })
@@ -5255,26 +5568,66 @@ pub(crate) fn error(kind: &str, message: &str) -> Error {
     })
 }
 fn ai_error(error_: ycoding_ai::Error) -> Error {
-    error(
-        match error_.reason {
-            provider_error::Reason::Authentication => "provider.auth",
-            provider_error::Reason::RateLimit => "provider.rate-limit",
-            provider_error::Reason::QuotaExceeded => "provider.quota",
-            provider_error::Reason::Transport => "provider.transport",
-            provider_error::Reason::ProviderInternal => "provider.internal",
-            provider_error::Reason::InvalidProviderOutput => "provider.invalid-output",
-            provider_error::Reason::ContentPolicy => "provider.content-filter",
-            provider_error::Reason::Interrupted => "provider.interrupted",
-            provider_error::Reason::UnknownProvider => "provider.unknown",
-            _ => "provider.invalid-request",
-        },
+    let request_id = error_
+        .http
+        .as_deref()
+        .and_then(|http| http.request_id.as_deref())
+        .filter(|id| !id.trim().is_empty());
+    tracing::warn!(
+        reason = ?error_.reason,
+        status = ?error_.status,
+        code = ?error_.code,
+        request_id = ?request_id,
+        "Provider step failure"
+    );
+    let kind = match error_.reason {
+        provider_error::Reason::Authentication => "provider.auth",
+        provider_error::Reason::RateLimit => "provider.rate-limit",
+        provider_error::Reason::QuotaExceeded => "provider.quota",
+        provider_error::Reason::Transport => "provider.transport",
+        provider_error::Reason::ProviderInternal => "provider.internal",
+        provider_error::Reason::InvalidProviderOutput => "provider.invalid-output",
+        provider_error::Reason::ContentPolicy => "provider.content-filter",
+        provider_error::Reason::Interrupted => "provider.interrupted",
+        provider_error::Reason::UnknownProvider => "provider.unknown",
+        _ => "provider.invalid-request",
+    };
+    let base = if !error_.message.trim().is_empty() {
+        error_.message.as_str()
+    } else {
         match error_.reason {
             provider_error::Reason::Authentication => "Provider authentication failed",
             provider_error::Reason::RateLimit => "Provider rate limit reached",
             provider_error::Reason::QuotaExceeded => "Provider quota exhausted",
-            _ => &error_.message,
-        },
-    )
+            _ => error_.message.as_str(),
+        }
+    };
+    let mut details = Vec::new();
+    if let Some(status) = error_.status {
+        let code_text = status.to_string();
+        if !base.contains(&code_text) {
+            details.push(format!("HTTP {status}"));
+        }
+    }
+    if let Some(code) = error_
+        .code
+        .as_deref()
+        .filter(|code| !code.trim().is_empty())
+        && !base.contains(code)
+    {
+        details.push(format!("code: {code}"));
+    }
+    if let Some(id) = request_id
+        && !base.contains(id)
+    {
+        details.push(format!("request_id: {id}"));
+    }
+    let message = if details.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base} ({})", details.join(", "))
+    };
+    error(kind, &message)
 }
 pub(crate) async fn publish(
     store: &Service,
@@ -5403,10 +5756,13 @@ fn with_usage(
     provider: &str,
     work: &Work,
 ) -> ObjectEncoder {
-    let totals = work
-        .prior_route_usage
-        .add(work.request_usage(settlement.usage.as_ref(), costs));
     let (used, limit) = diagnostics::context(request, settlement);
+    let totals = work.prior_route_usage.add(work.request_usage(
+        settlement.usage.as_ref(),
+        costs,
+        &request.model.route.id,
+        used.map(|value| value.get() as f64),
+    ));
     totals
         .fields(encoder)
         .optional("contextLimit", &limit)
@@ -5475,7 +5831,11 @@ fn account_identity_digest(
 fn retains_disabled_tool_definitions(model: &llm::Model) -> bool {
     matches!(
         model.route.protocol.id(),
-        "openai-responses" | "openrouter-responses" | "anthropic-messages" | "gemini"
+        "openai-responses"
+            | "openrouter-responses"
+            | "anthropic-messages"
+            | "gemini"
+            | "google-interactions"
     ) || ["ai-sdk:@ai-sdk/google", "ai-sdk:@ai-sdk/openai"].contains(&model.route.id.as_str())
 }
 
@@ -5514,13 +5874,7 @@ fn without_unfinished_assistant_tail(
 }
 
 fn message_id(message: &session_message::Info) -> Option<ycoding_schema::LosslessString> {
-    let JsonValue::Object(fields) = ycoding_schema::DomainEncode::encode(message) else {
-        return None;
-    };
-    match fields.get(&"id".into())? {
-        JsonValue::String(id) => Some(id.clone()),
-        _ => None,
-    }
+    Some(message.id().as_lossless().clone())
 }
 fn stateless(request: &llm::Request) -> bool {
     let Some(JsonValue::Object(options)) = request.resolved().provider_options else {
@@ -5680,14 +6034,28 @@ fn fallback_entry(value: &JsonValue) -> Option<ycoding_schema::model::Ref> {
 
 fn stale_continuation(failure: &ycoding_ai::Error) -> bool {
     let message = failure.message.to_lowercase();
-    let previous = message.contains("previous_response") || message.contains("previous response");
+    let code = failure
+        .code
+        .as_deref()
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    let previous = message.contains("previous_response")
+        || message.contains("previous response")
+        || code.contains("previous_response");
     (previous
-        && ["invalid", "expired", "not found", "unknown"]
-            .iter()
-            .any(|word| message.contains(word)))
+        && [
+            "invalid",
+            "expired",
+            "not found",
+            "not_found",
+            "unknown",
+            "missing",
+        ]
+        .iter()
+        .any(|word| message.contains(word) || code.contains(word)))
         || (failure.reason == provider_error::Reason::InvalidRequest
             && !failure.context_overflow
-            && message.contains("invalid_prompt"))
+            && (message.contains("invalid_prompt") || code == "invalid_prompt"))
 }
 fn without_continuation(request: &llm::Request) -> llm::Request {
     let mut request = request.clone();
@@ -5703,7 +6071,15 @@ fn without_continuation(request: &llm::Request) -> llm::Request {
                             Some("previousResponseId" | "continuationInputStart")
                         )
                     }) {
-                        openai_options.insert(key.clone(), entry.clone());
+                        if key.as_str() == Some("responsesWebSocket")
+                            && let JsonValue::Object(ws) = entry
+                        {
+                            let mut ws = ws.clone();
+                            ws.insert("fullReplay".into(), JsonValue::Bool(true));
+                            openai_options.insert(key.clone(), JsonValue::Object(ws));
+                        } else {
+                            openai_options.insert(key.clone(), entry.clone());
+                        }
                     }
                     JsonValue::Object(openai_options)
                 }
@@ -5714,6 +6090,60 @@ fn without_continuation(request: &llm::Request) -> llm::Request {
         request.provider_options = Some(JsonValue::Object(options));
     }
     request
+}
+
+fn resolve_provider_current_input_ids(
+    current_input_ids: &[ycoding_schema::LosslessString],
+    unconsumed_user_ids: &[session_message::Id],
+    loaded: &[session_message::Info],
+    messages: &[llm::Message],
+) -> Vec<ycoding_schema::LosslessString> {
+    let visible_users: std::collections::BTreeSet<&ycoding_schema::LosslessString> = messages
+        .iter()
+        .filter(|message| message.role == llm::Role::User)
+        .filter_map(|message| message.id.as_ref())
+        .collect();
+    let retained: Vec<_> = current_input_ids
+        .iter()
+        .filter(|id| visible_users.contains(id))
+        .cloned()
+        .collect();
+    if !retained.is_empty() {
+        return retained;
+    }
+    let unconsumed: Vec<_> = unconsumed_user_ids
+        .iter()
+        .map(session_message::Id::as_lossless)
+        .filter(|id| visible_users.contains(id))
+        .cloned()
+        .collect();
+    if !unconsumed.is_empty() {
+        return unconsumed;
+    }
+    if let Some(id) = loaded.iter().rev().find_map(|message| match message {
+        session_message::Info::User(user) if visible_users.contains(user.id.as_lossless()) => {
+            Some(user.id.as_lossless().clone())
+        }
+        _ => None,
+    }) {
+        return vec![id];
+    }
+    if let Some(id) = loaded.iter().rev().find_map(|message| {
+        if matches!(message, session_message::Info::Skill(_)) {
+            return None;
+        }
+        let id = message_id(message)?;
+        visible_users.contains(&id).then_some(id)
+    }) {
+        return vec![id];
+    }
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == llm::Role::User)
+        .find_map(|message| message.id.clone())
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -5806,5 +6236,224 @@ mod tests {
             assert_eq!(actual.r#type.as_str(), Some(expected), "{reason:?}");
             assert_eq!(actual.message.as_str(), Some("Synthetic provider failure"));
         }
+    }
+
+    #[test]
+    fn ai_error_preserves_safe_diagnostics_and_falls_back_when_empty() {
+        for (reason, expected_kind, fallback) in [
+            (
+                Reason::Authentication,
+                "provider.auth",
+                "Provider authentication failed",
+            ),
+            (
+                Reason::RateLimit,
+                "provider.rate-limit",
+                "Provider rate limit reached",
+            ),
+            (
+                Reason::QuotaExceeded,
+                "provider.quota",
+                "Provider quota exhausted",
+            ),
+        ] {
+            let mut detailed = Error::new(reason, "Upstream account suspended");
+            detailed.status = Some(429);
+            detailed.code = Some("rate_limit_exceeded".into());
+            detailed.http = Some(Box::new(ycoding_ai::provider_error::HttpContext {
+                method: "POST".into(),
+                url: "https://example.invalid/v1".into(),
+                request_headers: Default::default(),
+                status: Some(429),
+                response_headers: Default::default(),
+                body: None,
+                body_truncated: false,
+                request_id: Some("req_diag_42".into()),
+                rate_limit: None,
+            }));
+            let super::Error::Runner(actual) = ai_error(detailed) else {
+                panic!("expected runner error");
+            };
+            assert_eq!(actual.r#type.as_str(), Some(expected_kind));
+            let text = actual.message.to_utf8().unwrap();
+            assert!(text.contains("Upstream account suspended"), "{text}");
+            assert!(text.contains("HTTP 429"), "{text}");
+            assert!(text.contains("code: rate_limit_exceeded"), "{text}");
+            assert!(text.contains("request_id: req_diag_42"), "{text}");
+
+            let super::Error::Runner(empty) = ai_error(Error::new(reason, "   ")) else {
+                panic!("expected runner error");
+            };
+            assert_eq!(empty.message.as_str(), Some(fallback));
+        }
+    }
+
+    #[test]
+    fn stale_continuation_matches_codes_and_missing_responses() {
+        let mut by_code = Error::new(Reason::InvalidRequest, "Bad request");
+        by_code.code = Some("previous_response_not_found".into());
+        assert!(super::stale_continuation(&by_code));
+
+        let mut missing_code = Error::new(Reason::InvalidRequest, "Bad request");
+        missing_code.code = Some("previous_response_missing".into());
+        assert!(super::stale_continuation(&missing_code));
+
+        let missing_message = Error::new(
+            Reason::InvalidRequest,
+            "previous_response_id is missing on server",
+        );
+        assert!(super::stale_continuation(&missing_message));
+    }
+
+    #[test]
+    fn attempt_usage_marks_combined_cost_incomplete_when_nonzero_attempt_is_unpriced() {
+        use ycoding_schema::{DomainDecode, model, parse_json};
+
+        let costs = vec![
+            model::Cost::decode(
+                &parse_json(r#"{"input":1,"output":2,"cache":{"read":0,"write":0}}"#).unwrap(),
+            )
+            .unwrap(),
+        ];
+        let report = ycoding_ai::llm::Usage {
+            non_cached_input_tokens: Some(100.0),
+            output_tokens: Some(50.0),
+            ..Default::default()
+        };
+        let priced = super::AttemptUsage::reported(&report, &costs, "openai-responses", None);
+        let unpriced = super::AttemptUsage::reported(&report, &[], "openai-responses", None);
+        let combined = unpriced.add(priced);
+        assert!(priced.cost.is_some());
+        assert_eq!(unpriced.cost, None);
+        assert_eq!(combined.cost, None);
+        assert_eq!(combined.counts[0], 200.0);
+    }
+
+    #[test]
+    fn google_interactions_retains_disabled_tool_definitions_and_ws_excluded_from_options_digest() {
+        let route =
+            ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
+                access_token: ycoding_ai::auth::Credential::value("fixture"),
+                identity: ycoding_ai::google_interactions::Identity {
+                    user_agent: "fixture".into(),
+                    google_api_client: "fixture".into(),
+                },
+                defaults: Default::default(),
+            });
+        assert!(retains_disabled_tool_definitions(
+            &route.model("gemini-4-neon")
+        ));
+
+        let mut base = ycoding_ai::llm::Request::new(
+            ycoding_ai::route::Route::openai_responses().model("gpt-5.6"),
+        );
+        base.provider_options =
+            Some(ycoding_schema::parse_json(r#"{"openai":{"store":false}}"#).unwrap());
+        let mut with_ws = base.clone();
+        with_ws.provider_options = Some(
+            ycoding_schema::parse_json(
+                r#"{"openai":{"store":false,"responsesWebSocket":{"sessionKey":"k","fingerprint":"f","messageBoundary":3,"fullReplay":false}}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            super::continuation::options_digest(&base),
+            super::continuation::options_digest(&with_ws)
+        );
+    }
+
+    #[test]
+    fn provider_current_input_ids_survive_consumed_resumes_and_compaction_with_skills() {
+        use super::resolve_provider_current_input_ids;
+        use ycoding_ai::llm;
+        use ycoding_schema::{DomainDecode, parse_json, session_message};
+
+        let user_msg = |id: &str, consumed: Option<u64>| {
+            let time = match consumed {
+                Some(consumed) => format!(r#"{{"created":1,"consumed":{consumed}}}"#),
+                None => r#"{"created":1}"#.to_owned(),
+            };
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"user","id":"{id}","text":"hello","time":{time}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let skill_msg = |id: &str| {
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"skill","id":"{id}","skill":"rust-developer","name":"Rust Developer","text":"skill body","time":{{"created":2}}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let checkpoint_msg = |id: &str| {
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"synthetic","id":"{id}","text":"<conversation-checkpoint>summary</conversation-checkpoint>","time":{{"created":1}}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let llm_user = |id: &str| {
+            let mut message = llm::Message::user("body");
+            message.id = Some(id.into());
+            message
+        };
+
+        let resumed_loaded = vec![
+            user_msg("msg_old", Some(2)),
+            user_msg("msg_active", Some(3)),
+        ];
+        let resumed_messages = vec![llm_user("msg_old"), llm_user("msg_active")];
+        assert_eq!(
+            resolve_provider_current_input_ids(&[], &[], &resumed_loaded, &resumed_messages),
+            vec!["msg_active".into()]
+        );
+
+        let compacted_loaded = vec![
+            checkpoint_msg("msg_compaction_abc"),
+            skill_msg("msg_skill_1"),
+        ];
+        let compacted_messages = vec![
+            llm_user("msg_compaction_abc"),
+            llm_user("msg_skill_1"),
+            llm::Message::new(llm::Role::Tool, vec![]),
+        ];
+        assert_eq!(
+            resolve_provider_current_input_ids(
+                &["msg_compacted_away".into()],
+                &[],
+                &compacted_loaded,
+                &compacted_messages,
+            ),
+            vec!["msg_compaction_abc".into()]
+        );
+
+        let follow_up_loaded = vec![
+            checkpoint_msg("msg_compaction_abc"),
+            skill_msg("msg_skill_1"),
+            user_msg("msg_new", None),
+            skill_msg("msg_skill_2"),
+        ];
+        let follow_up_messages = vec![
+            llm_user("msg_compaction_abc"),
+            llm_user("msg_skill_1"),
+            llm_user("msg_new"),
+            llm_user("msg_skill_2"),
+        ];
+        assert_eq!(
+            resolve_provider_current_input_ids(
+                &["msg_new".into()],
+                &[],
+                &follow_up_loaded,
+                &follow_up_messages,
+            ),
+            vec!["msg_new".into()]
+        );
     }
 }

@@ -30,6 +30,7 @@ const TOOL_CALLED: &str = "session.tool.called.1";
 const TOOL_SUCCESS: &str = "session.tool.success.1";
 const TOOL_FAILED: &str = "session.tool.failed.1";
 const TOOL_INVOCATION_SETTLED: &str = "session.tool.invocation-settled.1";
+const INPUT_ADMITTED: &str = "session.input.admitted.1";
 const INPUT_PROMOTED: &str = "session.input.promoted.1";
 const REVERT_COMMITTED: &str = "session.revert.committed.1";
 const HISTORY: [&str; 12] = [
@@ -292,6 +293,12 @@ fn candidate(
     let Some(declared) = declared(&history) else {
         return Ok(None);
     };
+    if reader
+        .latest(session_id.as_lossless(), INPUT_ADMITTED)?
+        .is_some_and(|admitted| admitted.seq > declared.invoking_seq)
+    {
+        return Ok(None);
+    }
     let Some(promoted) = reader.before(
         session_id.as_lossless(),
         INPUT_PROMOTED,

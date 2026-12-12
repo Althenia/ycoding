@@ -321,8 +321,9 @@ pub(crate) fn header(identity: &Identity, status: &Status, width: usize) -> Vec<
     for drop in [
         Segment::Path,
         Segment::Branch,
-        Segment::Agent,
+        Segment::Profile,
         Segment::Variant,
+        Segment::Agent,
     ] {
         if joined(&segments) > available {
             segments.retain(|(key, ..)| *key != drop);
@@ -1223,5 +1224,54 @@ mod tests {
             failures.extend(compare(name, &fixture(&format!("{name}.panel")), &actual));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn header_drops_profile_and_variant_before_agent() {
+        let identity = super::Identity {
+            version: "0.2.21",
+            path: Some("/workspace/project/ycoding"),
+            home: None,
+            branch: Some("fix-session-switch"),
+            agent: Some(("God".into(), super::INFO)),
+            profile: Some("work-account"),
+            model: Some("Anthropic/Claude Opus 4.6".into()),
+            variant: Some("high"),
+            pending: Vec::new(),
+            leader: false,
+        };
+        let status = super::Status {
+            label: "Synchronizing session…".into(),
+            color: super::SUBDUED,
+            spinner: None,
+        };
+        let tight_line = &super::header(&identity, &status, 74)[1].text;
+        assert!(
+            tight_line.contains("God"),
+            "agent should remain visible when variant drops: {tight_line}"
+        );
+        assert!(
+            tight_line.contains("Anthropic/Claude Opus 4.6"),
+            "model should remain visible: {tight_line}"
+        );
+        assert!(
+            !tight_line.contains("high"),
+            "variant should drop before agent: {tight_line}"
+        );
+
+        let wide_status = super::Status {
+            label: "deferred · Synchronizing session…".into(),
+            color: super::SUBDUED,
+            spinner: None,
+        };
+        let wide_constrained = &super::header(&identity, &wide_status, 100)[1].text;
+        assert!(
+            wide_constrained.contains("God"),
+            "agent should remain visible at 100 cols: {wide_constrained}"
+        );
+        assert!(
+            !wide_constrained.contains("work-account"),
+            "profile should drop before agent at 100 cols: {wide_constrained}"
+        );
     }
 }

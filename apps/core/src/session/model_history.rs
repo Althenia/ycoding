@@ -147,7 +147,10 @@ pub(crate) fn prepared_entry(
 
 struct Exclusions {
     through: i64,
-    rows: Vec<ycoding_store::session::Exclusion>,
+    by_message: std::collections::BTreeMap<
+        ycoding_schema::LosslessString,
+        Vec<ycoding_store::session::Exclusion>,
+    >,
 }
 
 impl Plan {
@@ -182,10 +185,29 @@ impl Plan {
             None => None,
         };
         let exclusions = match &state {
-            Some(state) => Some(Exclusions {
-                through: state.covered_through_seq.expect("active boundary exists"),
-                rows: exclusions(snapshot, id, state.revision)?,
-            }),
+            Some(state) => {
+                let mut by_message: std::collections::BTreeMap<
+                    ycoding_schema::LosslessString,
+                    Vec<ycoding_store::session::Exclusion>,
+                > = std::collections::BTreeMap::new();
+                for row in exclusions(snapshot, id, state.revision)? {
+                    let Some(message_id) =
+                        field(row.target_selector.value(), "messageID").and_then(text)
+                    else {
+                        continue;
+                    };
+                    if hash(row.target_selector.value())
+                        != JsonValue::String(row.target_key.clone())
+                    {
+                        continue;
+                    }
+                    by_message.entry(message_id.clone()).or_default().push(row);
+                }
+                Some(Exclusions {
+                    through: state.covered_through_seq.expect("active boundary exists"),
+                    by_message,
+                })
+            }
             None => None,
         };
         Ok(Self {
@@ -205,47 +227,63 @@ impl Plan {
         let Some(exclusions) = &self.exclusions else {
             return entries;
         };
-        let mut filtered = Vec::new();
+        if exclusions.by_message.is_empty() {
+            return entries;
+        }
+        let mut filtered = Vec::with_capacity(entries.len());
         for mut entry in entries {
-            let encoded = entry.message.encode();
-            let targets = exclusions
-                .rows
-                .iter()
-                .filter(|row| {
-                    field(row.target_selector.value(), "messageID") == field(&encoded, "id")
-                        && hash(row.target_selector.value())
-                            == JsonValue::String(row.target_key.clone())
-                })
-                .collect::<Vec<_>>();
-            if entry.seq <= exclusions.through
-                && targets.iter().any(|row| {
-                    row.target_kind.as_str() == Some("message")
-                        && field(row.target_selector.value(), "digest")
-                            == Some(&hash(&data(&entry.message)))
-                })
-            {
+            if entry.seq > exclusions.through {
+                filtered.push(entry);
                 continue;
             }
-            if entry.seq <= exclusions.through
-                && let session_message::Info::Assistant(assistant) = &mut entry.message
-            {
-                assistant.content = assistant
-                    .content
+            let Some(targets) = exclusions.by_message.get(entry.message.id().as_lossless()) else {
+                filtered.push(entry);
+                continue;
+            };
+            let message_targets = targets
+                .iter()
+                .filter(|row| row.target_kind.as_str() == Some("message"))
+                .collect::<Vec<_>>();
+            if !message_targets.is_empty() {
+                let message_digest = hash(&data(&entry.message));
+                if message_targets.iter().any(|row| {
+                    field(row.target_selector.value(), "digest") == Some(&message_digest)
+                }) {
+                    continue;
+                }
+            }
+            if let session_message::Info::Assistant(assistant) = &mut entry.message {
+                let part_targets = targets
                     .iter()
-                    .enumerate()
-                    .filter(|(ordinal, part)| {
-                        !targets.iter().any(|row| {
-                            row.target_kind.as_str() == Some("part")
-                                && field(row.target_selector.value(), "ordinal")
-                                    == Some(&JsonValue::Number(*ordinal as f64))
-                                && field(row.target_selector.value(), "partKind")
-                                    == field(&part.encode(), "type")
-                                && field(row.target_selector.value(), "digest")
-                                    == Some(&hash(&part.encode()))
+                    .filter(|row| row.target_kind.as_str() == Some("part"))
+                    .collect::<Vec<_>>();
+                if !part_targets.is_empty() {
+                    assistant.content = assistant
+                        .content
+                        .iter()
+                        .enumerate()
+                        .filter(|(ordinal, part)| {
+                            let matching_ordinal = part_targets
+                                .iter()
+                                .filter(|row| {
+                                    field(row.target_selector.value(), "ordinal")
+                                        == Some(&JsonValue::Number(*ordinal as f64))
+                                })
+                                .collect::<Vec<_>>();
+                            if matching_ordinal.is_empty() {
+                                return true;
+                            }
+                            let encoded = part.encode();
+                            let kind = field(&encoded, "type");
+                            let digest = hash(&encoded);
+                            !matching_ordinal.iter().any(|row| {
+                                field(row.target_selector.value(), "partKind") == kind
+                                    && field(row.target_selector.value(), "digest") == Some(&digest)
+                            })
                         })
-                    })
-                    .map(|(_, part)| part.clone())
-                    .collect();
+                        .map(|(_, part)| part.clone())
+                        .collect();
+                }
             }
             filtered.push(entry);
         }

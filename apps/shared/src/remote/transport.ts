@@ -40,7 +40,7 @@ import {
   type Scope,
   type Presentation,
 } from "./index"
-import { decodeCompatible, IndexNoticeSchema } from "../protocol/v5/index"
+import { CONTRACT_DIGEST, decodeCompatible, IndexNoticeSchema } from "../protocol/v5/index"
 import {
   MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
   MOQ_REQUEST_ERROR_UNAUTHORIZED,
@@ -87,7 +87,38 @@ export type RemoteRequestTiming = {
   readonly queueMs: number
   readonly settlementMs?: number
   readonly totalMs: number
+  /** The relay-assigned v5 connection epoch the request used; the relay logs the same epoch for this leg. */
+  readonly connection?: string
+  /** The v5 request ID on that connection, which the relay logs beside its upstream request ID. */
+  readonly requestID?: string
 }
+/**
+ * Connection lifecycle observed by this browser. `connection` is the relay-assigned v5 connection epoch from
+ * Ready; `reason` is a fixed label, never free text from the peer.
+ */
+export type RemoteConnectionDiagnostic =
+  | { readonly phase: "connecting"; readonly attempt: number }
+  | {
+      readonly phase: "established"
+      readonly connection: string
+      readonly mapping: MoqActiveMode | "pending"
+      readonly revision: 5
+      readonly contract: string
+      readonly reconnect: boolean
+      readonly elapsedMs: number
+    }
+  | {
+      readonly phase: "closed"
+      readonly connection?: string
+      readonly initiator: "relay" | "client" | "transport"
+      readonly code: number
+      readonly reason: string
+      readonly established: boolean
+      readonly uptimeMs?: number
+    }
+  | { readonly phase: "reconnecting"; readonly attempt: number; readonly delayMs: number }
+type CloseCause = { readonly initiator: "relay" | "client" | "transport"; readonly reason: string }
+const closeLabel = (reason: string) => (/^[A-Z][A-Z_]{0,31}$/.test(reason) ? reason : "other")
 export type RemoteSubscriptionLostDetail = { readonly code?: number; readonly reason?: string }
 export type RemoteTransportHandlers = {
   readonly onSubscriptionLost?: (
@@ -109,6 +140,7 @@ export type RemoteTransportHandlers = {
   readonly onIndexNotices?: (notices: readonly unknown[]) => void
   readonly onNotices?: (frame: NoticeFrame) => void
   readonly onRequestTiming?: (timing: RemoteRequestTiming) => void
+  readonly onConnection?: (diagnostic: RemoteConnectionDiagnostic) => void
   readonly onReconnect?: () => void
 }
 type BulkFetch = (input: string, init?: RequestInit) => Promise<Response>
@@ -230,6 +262,7 @@ type Owner = {
   writing: boolean
   active: boolean
   sourceEpoch?: string
+  startedAt: number
   establishedAt?: number
   cancelTick?: () => void
   cancelProbe?: () => void
@@ -277,6 +310,14 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       timingWarningReported = true
     }
   }
+  const reportConnection = (diagnostic: RemoteConnectionDiagnostic) => {
+    try {
+      handlers.onConnection?.(diagnostic)
+    } catch {
+      if (!timingWarningReported) console.warn("Web latency diagnostics observer failed.")
+      timingWarningReported = true
+    }
+  }
   const openWaiters = new Set<(open: boolean) => void>()
   const publish = (status: RemoteTransportStatus) => {
     current = status
@@ -319,9 +360,19 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     visibility?.removeEventListener("visibilitychange", followVisibility)
     network?.removeEventListener("online", resume)
   }
-  const end = (value: Owner, code: number, reason: string) => {
+  const end = (value: Owner, code: number, reason: string, cause: CloseCause) => {
     if (!value.active) return
     value.active = false
+    if (owner === value)
+      reportConnection({
+        phase: "closed",
+        ...(value.connection.connectionEpoch ? { connection: value.connection.connectionEpoch } : {}),
+        initiator: cause.initiator,
+        code,
+        reason: cause.reason,
+        established: value.establishedAt !== undefined,
+        ...(value.establishedAt === undefined ? {} : { uptimeMs: Math.max(0, Math.round(now() - value.establishedAt)) }),
+      })
     value.cancelTick?.()
     value.cancelProbe?.()
     value.remove?.()
@@ -368,6 +419,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       Math.min(options.maxDelayMs ?? 15_000, (options.resetDelayMs ?? 500) * 2 ** attempt) * (0.5 + random() / 2),
     )
     attempt += 1
+    reportConnection({ phase: "reconnecting", attempt, delayMs })
     publish({ kind: "reconnecting", attempt, delayMs })
     cancelReconnect = schedule(connect, delayMs)
   }
@@ -381,7 +433,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (!currentOwner(value)) break
       if (decision.type === "closed") {
         const reason = decision.reason ?? FailureCategory[decision.category]
-        end(value, decision.code, reason)
+        end(value, decision.code, reason, { initiator: "client", reason: closeLabel(reason) })
         hangUp(value, decision.code, reason)
         continue
       }
@@ -390,6 +442,15 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         const reconnected = connectedOnce
         connectedOnce = true
         value.establishedAt = now()
+        reportConnection({
+          phase: "established",
+          connection: decision.epoch,
+          mapping: value.moqMode ?? "pending",
+          revision: 5,
+          contract: CONTRACT_DIGEST.slice(0, 12),
+          reconnect: reconnected,
+          elapsedMs: Math.max(0, Math.round(value.establishedAt - value.startedAt)),
+        })
         publish({ kind: "open" })
         enqueuePriority(value)
         if (reconnected) handlers.onReconnect?.()
@@ -807,7 +868,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (!value.ping || visibility?.hidden) return
     value.cancelProbe = schedule(() => {
       if (!currentOwner(value) || visibility?.hidden) return
-      end(value, 4000, "Relay heartbeat timed out")
+      end(value, 4000, "Relay heartbeat timed out", { initiator: "client", reason: "HEARTBEAT" })
       hangUp(value, 4000, "Relay heartbeat timed out")
     }, options.pongTimeoutMs ?? 10_000)
   }
@@ -837,6 +898,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     cancelReconnect?.()
     visibility?.addEventListener("visibilitychange", followVisibility)
     network?.addEventListener("online", resume)
+    reportConnection({ phase: "connecting", attempt })
     publish({ kind: "connecting", attempt })
     const socket = (options.createSocket ?? ((url, protocol) => new WebSocket(url, protocol)))(
       options.url,
@@ -868,12 +930,13 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       outbox: [],
       writing: false,
       active: true,
+      startedAt: now(),
     }
     owner = value
     const opened = () => {
       if (!currentOwner(value) || value.carrier) return
       if (socket.protocol !== MOQ_SUBPROTOCOL) {
-        end(value, 1002, "The relay did not select the MoQ subprotocol")
+        end(value, 1002, "The relay did not select the MoQ subprotocol", { initiator: "client", reason: "SUBPROTOCOL" })
         socket.close()
         return
       }
@@ -1103,19 +1166,22 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             value.connection.close(incoming.failure === "limit" ? FailureCategory.LIMIT : FailureCategory.MALFORMED),
           )
         if (incoming.close && currentOwner(value)) {
-          end(value, incoming.close.code ?? noCloseCode, incoming.close.reason || "The relay connection dropped.")
+          end(value, incoming.close.code ?? noCloseCode, incoming.close.reason || "The relay connection dropped.", {
+            initiator: "relay",
+            reason: incoming.close.reason ? closeLabel(incoming.close.reason) : "NONE",
+          })
           socket.close()
         }
         pump(value)
       } catch {
         const code = value.connection.state === "established" ? 1002 : 1008
-        end(value, code, "MALFORMED")
+        end(value, code, "MALFORMED", { initiator: "client", reason: "DECODE" })
         hangUp(value, code, "MALFORMED")
       }
     }
-    const closed = () => end(value, noCloseCode, "The relay connection dropped.")
+    const closed = () => end(value, noCloseCode, "The relay connection dropped.", { initiator: "transport", reason: "DROPPED" })
     const errored = () => {
-      end(value, 1006, "The relay connection failed")
+      end(value, 1006, "The relay connection failed", { initiator: "transport", reason: "SOCKET_ERROR" })
       socket.close()
     }
     socket.addEventListener("open", opened)
@@ -1369,6 +1435,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             queueMs,
             ...(transmitted === undefined ? {} : { settlementMs: totalMs - queueMs }),
             totalMs,
+            connection: value.connection.connectionEpoch,
+            requestID: id,
           })
         },
         transmit: () => {
@@ -1436,7 +1504,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       stopListening()
       if (owner) {
         const value = owner
-        end(value, code, reason)
+        end(value, code, reason, { initiator: "client", reason: "USER" })
         hangUp(value, code, reason)
       } else publish({ kind: "closed", code, reason, retryable: false })
     },

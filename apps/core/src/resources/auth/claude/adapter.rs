@@ -95,6 +95,10 @@ impl Adapter {
         })
     }
 
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
     pub async fn bind(
         &self,
         source: &Source,
@@ -433,10 +437,6 @@ impl Session {
         self.authorized_tools = authorized_tools;
     }
 
-    async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
-        send_request(&self.connection, method, params).await
-    }
-
     pub fn prompt(
         &self,
         prompt: String,
@@ -493,19 +493,53 @@ impl Session {
     }
 
     pub async fn close(self, interrupt: bool) -> Result<(), Error> {
+        let Self {
+            mut connection, id, ..
+        } = self;
         if interrupt {
-            let _ = self
-                .connection
+            let _ = connection
                 .client
                 .connection
-                .send_notification(schema::CancelNotification::new(self.id.clone()));
+                .send_notification(schema::CancelNotification::new(id.clone()));
+            while let Ok(incoming) = connection.client.incoming.try_recv() {
+                cancel_incoming_request(incoming);
+            }
         }
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.request("session/close", json!({"sessionId":self.id})),
-        )
-        .await;
-        self.connection.shutdown().await.map_err(|_| FAILED)
+        if let Ok(message) = UntypedMessage::new("session/close", json!({"sessionId": &id})) {
+            let close_request = connection
+                .client
+                .connection
+                .send_request(message)
+                .block_task();
+            tokio::pin!(close_request);
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut close_request => break,
+                        event = connection.client.incoming.recv(), if interrupt => match event {
+                            Some(incoming) => cancel_incoming_request(incoming),
+                            None => {
+                                let _ = close_request.await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+        connection.shutdown().await.map_err(|_| FAILED)
+    }
+}
+
+fn cancel_incoming_request(incoming: Incoming) {
+    if let Incoming::Request(message, reply) = incoming {
+        if message.method == "session/request_permission" {
+            let _ = (*reply).respond(json!({"outcome":{"outcome":"cancelled"}}));
+        } else {
+            let _ = (*reply).respond_with_error(agent_client_protocol::Error::request_cancelled());
+        }
     }
 }
 
@@ -548,11 +582,6 @@ fn permission_outcome(
             options
                 .iter()
                 .find(|option| option["kind"] == "allow_once")
-                .or_else(|| {
-                    options
-                        .iter()
-                        .find(|option| option["kind"] == "allow_always")
-                })
                 .and_then(|option| option["optionId"].as_str())
         } else {
             options
@@ -871,6 +900,67 @@ mod tests {
             "options": options
         });
         assert!(permission_outcome(&session, &wrong_session, Some(&authorized)).is_err());
+
+        let allow_always_only = json!({
+            "sessionId": "ses_claude",
+            "toolCall": {
+                "toolCallId": "toolu_always_only",
+                "_meta": {"claudeCode": {"toolName": "mcp__ycoding__read", "mcpServer": {"name": "ycoding"}}}
+            },
+            "options": [
+                {"optionId": "always", "kind": "allow_always"},
+                {"optionId": "reject", "kind": "reject_once"}
+            ]
+        });
+        assert_eq!(
+            permission_outcome(&session, &allow_always_only, Some(&authorized)).unwrap(),
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_incoming_request_answers_pending_permission_with_cancelled() {
+        use crate::resources::acp::client::Client;
+        use agent_client_protocol::ByteStreams;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+        let (client_io, peer_io) = tokio::io::duplex(16 * 1024);
+        let (c_in, c_out) = tokio::io::split(client_io);
+        let mut client = Client::open(ByteStreams::new(c_out.compat_write(), c_in.compat()))
+            .await
+            .unwrap();
+        let (p_in, mut p_out) = tokio::io::split(peer_io);
+        let mut p_in = BufReader::new(p_in);
+        p_out
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 77,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "ses_cancel",
+                            "toolCall": {"toolCallId": "toolu_pending"},
+                            "options": [{"optionId": "allow", "kind": "allow_once"}]
+                        }
+                    })
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let incoming = client.incoming.recv().await.unwrap();
+        super::cancel_incoming_request(incoming);
+        let mut line = String::new();
+        assert_ne!(p_in.read_line(&mut line).await.unwrap(), 0);
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            reply,
+            json!({"jsonrpc": "2.0", "id": 77, "result": {"outcome": {"outcome": "cancelled"}}})
+        );
+        client.close().await.unwrap();
     }
 
     #[test]

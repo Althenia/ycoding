@@ -41,8 +41,12 @@ legacy_app_backed_up=false
 legacy_helper_backed_up=false
 extension_backed_up=false
 extension_installed=false
+chrome_host_candidate=
+chrome_host_backup=
 binary_installed=false
 runtime_installed=false
+chrome_host_backed_up=false
+chrome_host_installed=false
 receipt_installed=false
 helper_installed=false
 app_installed=false
@@ -59,6 +63,9 @@ cleanup() {
     if [ "$runtime_installed" = true ]; then
       rm -f "$install_dir/ycoding-runtime" || restore_status=1
     fi
+    if [ "$chrome_host_installed" = true ]; then
+      rm -f "$install_dir/ycoding-chrome-host" || restore_status=1
+    fi
     if [ "$receipt_installed" = true ]; then
       rm -f "$receipt" || restore_status=1
     fi
@@ -67,6 +74,16 @@ cleanup() {
     fi
     if [ "$app_installed" = true ] || [ "$app_backed_up" = true ]; then
       rm -rf "$install_dir/$app_name" || restore_status=1
+    fi
+    if [ "$chrome_host_backed_up" = true ]; then
+      if mv -f "$chrome_host_backup" "$install_dir/ycoding-chrome-host"; then
+        chrome_host_backed_up=false
+        chrome_host_backup=
+      else
+        printf 'ycoding installer: Chrome host backup retained at %s\n' "$chrome_host_backup" >&2
+        printf 'ycoding installer: Move that backup to %s before retrying\n' "$install_dir/ycoding-chrome-host" >&2
+        restore_status=1
+      fi
     fi
     if [ "$runtime_backed_up" = true ]; then
       if mv -f "$runtime_backup" "$install_dir/ycoding-runtime"; then
@@ -219,6 +236,38 @@ uses_split_layout() {
   printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . '$1 > 0 || $2 >= 14 { split_layout = 1 } END { exit !split_layout }'
 }
 
+uses_chrome_host_layout() {
+  printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . '$1 > 0 || $2 >= 15 { chrome_host = 1 } END { exit !chrome_host }'
+}
+
+# Chrome reads a native messaging host only from a manifest it already knows about.
+# Register the host for every browser profile directory that already exists, and
+# never create one for a browser that is not installed.
+register_chrome_host() {
+  if [ "$operating_system" = darwin ]; then
+    register_chrome_host_profile "$HOME/Library/Application Support/Google Chrome" "$1"
+    register_chrome_host_profile "$HOME/Library/Application Support/Chromium" "$1"
+  else
+    register_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome" "$1"
+    register_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/chromium" "$1"
+  fi
+}
+
+register_chrome_host_profile() {
+  [ -d "$1" ] || return 0
+  directory="$1/NativeMessagingHosts"
+  mkdir -p "$directory" || fail "Failed to create $directory"
+  manifest=$(mktemp "$directory/.com.ycoding.extension.XXXXXX") || fail "Failed to prepare the Chrome host manifest"
+  printf '%s\n' "{
+  \"name\": \"com.ycoding.extension\",
+  \"description\": \"Reports the local YCoding service address to the YCoding Interaction extension\",
+  \"path\": \"$2\",
+  \"type\": \"stdio\",
+  \"allowed_origins\": [\"chrome-extension://gdhiogddidamidlaagllklagfnghpjmn/\"]
+}" >"$manifest" || fail "Failed to write the Chrome host manifest"
+  mv -f "$manifest" "$directory/com.ycoding.extension.json" || fail "Failed to register the Chrome host"
+}
+
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
     digest=$(sha256sum < "$1") || return 1
@@ -353,7 +402,9 @@ printf '%s\n' "$version" | valid_version ||
 
 binary=ycoding
 runtime_required=false
+chrome_host_required=false
 if uses_split_layout "$version"; then runtime_required=true; fi
+if uses_chrome_host_layout "$version"; then chrome_host_required=true; fi
 recognized_native=false
 managed_runtime=false
 if installed_native; then
@@ -488,6 +539,7 @@ LC_ALL=C awk '
 ' "$temporary/entries" || fail "Release archive has unsafe or duplicate entry names, or too many entries"
 required_files=$binary
 if [ "$runtime_required" = true ]; then required_files=$(printf '%s\n' "$required_files" ycoding-runtime); fi
+if [ "$chrome_host_required" = true ]; then required_files=$(printf '%s\n' "$required_files" ycoding-chrome-host); fi
 if [ "$operating_system" = "darwin" ]; then
   if [ "$helper_required" = true ]; then required_files=$(printf '%s\n' "$required_files" "$legacy_helper"); fi
   if [ "$app_required" = true ]; then
@@ -537,6 +589,12 @@ if [ "$runtime_required" = true ]; then
     END { exit !valid }
   ' || fail "Release archive has an invalid ycoding-runtime executable mode"
 fi
+if [ "$chrome_host_required" = true ]; then
+  paste "$temporary/entries" "$temporary/modes" | LC_ALL=C awk -F '\t' '
+    $1 == "ycoding-chrome-host" { valid = $2 ~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$/ }
+    END { exit !valid }
+  ' || fail "Release archive has an invalid ycoding-chrome-host executable mode"
+fi
 mkdir "$temporary/extract"
 tar -xzf "$temporary/$asset" -C "$temporary/extract" -T "$temporary/required" || fail "Failed to extract $asset"
 binary_file="$temporary/extract/$binary"
@@ -546,6 +604,11 @@ if [ "$runtime_required" = true ]; then
   runtime_file="$temporary/extract/ycoding-runtime"
   [ -f "$runtime_file" ] && [ ! -L "$runtime_file" ] && [ -s "$runtime_file" ] && [ -x "$runtime_file" ] ||
     fail "Release archive did not contain a regular ycoding-runtime executable"
+fi
+if [ "$chrome_host_required" = true ]; then
+  chrome_host_file="$temporary/extract/ycoding-chrome-host"
+  [ -f "$chrome_host_file" ] && [ ! -L "$chrome_host_file" ] && [ -s "$chrome_host_file" ] && [ -x "$chrome_host_file" ] ||
+    fail "Release archive did not contain a regular ycoding-chrome-host executable"
 fi
 if [ "$operating_system" = "darwin" ] && [ "$helper_required" = true ]; then
   [ -f "$temporary/extract/$legacy_helper" ] && [ ! -L "$temporary/extract/$legacy_helper" ] && [ -s "$temporary/extract/$legacy_helper" ] ||
@@ -574,6 +637,10 @@ if [ "$app_required" = true ]; then
         fail "ycoding-runtime signature verification failed"
       runtime_version=$(unset YCODING_VERSION; "$runtime_file" --version) || fail "Could not read the ycoding-runtime version"
       [ "$runtime_version" = "ycoding-runtime $version" ] || fail "The ycoding-runtime version does not match $version"
+    fi
+    if [ "$chrome_host_required" = true ]; then
+      /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$signer\"" "$chrome_host_file" ||
+        fail "ycoding-chrome-host signature verification failed"
     fi
     /usr/bin/codesign --verify --deep --strict -R "=identifier \"$bundle_id\" and certificate leaf = H\"$signer\"" "$app" ||
       fail "Interaction app signature verification failed"
@@ -606,6 +673,11 @@ if [ "$runtime_required" = true ]; then
   runtime_candidate=$(mktemp "$install_dir/.ycoding-runtime.XXXXXX") || fail "Failed to create a runtime install candidate"
   cp "$runtime_file" "$runtime_candidate" || fail "Failed to prepare ycoding-runtime"
   chmod 755 "$runtime_candidate" || fail "Failed to make ycoding-runtime runnable"
+fi
+if [ "$chrome_host_required" = true ]; then
+  chrome_host_candidate=$(mktemp "$install_dir/.ycoding-chrome-host.XXXXXX") || fail "Failed to create a Chrome host install candidate"
+  cp "$chrome_host_file" "$chrome_host_candidate" || fail "Failed to prepare ycoding-chrome-host"
+  chmod 755 "$chrome_host_candidate" || fail "Failed to make ycoding-chrome-host runnable"
 fi
 if [ "$binary" = ycoding-native ]; then
   binary_digest=$(sha256 "$candidate") || fail "Failed to compute the native executable digest"
@@ -715,10 +787,20 @@ if [ "$managed_runtime" = true ]; then
   mv -f "$install_dir/ycoding-runtime" "$runtime_backup" || fail "Failed to preserve the installed runtime"
   runtime_backed_up=true
 fi
+if [ -f "$install_dir/ycoding-chrome-host" ]; then
+  chrome_host_backup=$(mktemp "$install_dir/.ycoding-chrome-host-backup.XXXXXX") || fail "Failed to reserve the Chrome host rollback path"
+  mv -f "$install_dir/ycoding-chrome-host" "$chrome_host_backup" || fail "Failed to preserve the installed Chrome host"
+  chrome_host_backed_up=true
+fi
 if [ -n "$runtime_candidate" ]; then
   mv -f "$runtime_candidate" "$install_dir/ycoding-runtime" || fail "Failed to install ycoding-runtime"
   runtime_installed=true
   runtime_candidate=
+fi
+if [ -n "$chrome_host_candidate" ]; then
+  mv -f "$chrome_host_candidate" "$install_dir/ycoding-chrome-host" || fail "Failed to install ycoding-chrome-host"
+  chrome_host_installed=true
+  chrome_host_candidate=
 fi
 mv -f "$candidate" "$install_dir/ycoding" || fail "Failed to install ycoding"
 binary_installed=true
@@ -729,6 +811,7 @@ if [ -n "$receipt_candidate" ]; then
   receipt_candidate=
 fi
 install_transaction=false
+if [ -n "$chrome_host_backup" ]; then rm -f "$chrome_host_backup"; fi
 if [ -n "$binary_backup" ]; then rm -f "$binary_backup"; fi
 if [ -n "$runtime_backup" ]; then rm -f "$runtime_backup"; fi
 if [ -n "$receipt_backup" ]; then rm -f "$receipt_backup"; fi
@@ -738,6 +821,7 @@ if [ -n "$legacy_app_backup" ]; then rm -rf "$legacy_app_backup"; fi
 if [ -n "$computer_use_backup" ]; then rm -rf "$computer_use_backup"; fi
 if [ -n "$legacy_helper_backup" ]; then rm -f "$legacy_helper_backup"; fi
 if [ -n "$extension_backup" ]; then rm -rf "$extension_backup"; fi
+chrome_host_backup=
 binary_backup=
 runtime_backup=
 receipt_backup=
@@ -747,6 +831,10 @@ legacy_app_backup=
 computer_use_backup=
 legacy_helper_backup=
 extension_backup=
+
+if [ "$chrome_host_required" = true ]; then
+  register_chrome_host "$install_dir/ycoding-chrome-host"
+fi
 
 printf 'Installed ycoding %s to %s/ycoding\n' "$version" "$install_dir"
 

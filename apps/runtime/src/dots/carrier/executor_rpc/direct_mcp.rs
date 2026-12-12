@@ -94,8 +94,12 @@ impl Runtime {
     ) -> Arc<dyn DirectMcpEndpoint> {
         let dot_events = self.dot_events.clone().or_else(|| {
             self.environment.services.core.as_ref().map(|core| {
-                DotEventRouter::local(core.events.clone(), self.sessions.clone())
-                    .with_locations(core.locations.clone(), core.orchestration.clone())
+                let router = DotEventRouter::local(core.events.clone(), self.sessions.clone())
+                    .with_locations(core.locations.clone(), core.orchestration.clone());
+                match core.coordination_runtime.clone() {
+                    Some(runtime) => router.with_board_reader(dot_events::board_reader(runtime)),
+                    None => router,
+                }
             })
         });
         Arc::new(Endpoint {
@@ -768,8 +772,12 @@ impl LocalDirectTools {
         let controls = mcp::DirectControls::new(dispatcher.clone(), environment.clone());
         let dot_events = dot_events.or_else(|| {
             environment.services.core.as_ref().map(|core| {
-                DotEventRouter::local(core.events.clone(), core.sessions.clone())
-                    .with_locations(core.locations.clone(), core.orchestration.clone())
+                let router = DotEventRouter::local(core.events.clone(), core.sessions.clone())
+                    .with_locations(core.locations.clone(), core.orchestration.clone());
+                match core.coordination_runtime.clone() {
+                    Some(runtime) => router.with_board_reader(dot_events::board_reader(runtime)),
+                    None => router,
+                }
             })
         });
         Self {
@@ -3510,7 +3518,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let (_, pushed) = read_line(&mut after_seq).await;
+            let (next_seq, pushed) = read_line(&mut after_seq).await;
+            after_seq = next_seq;
             assert_eq!(
                 field(&pushed, "method").and_then(text),
                 Some("notifications/message")
@@ -3522,6 +3531,75 @@ mod tests {
             assert_eq!(
                 at(&pushed, &["params", "data", "event", "name"]).and_then(text),
                 Some("session.completed")
+            );
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &3.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "events_subscriptions")
+                            .field("arguments", &ObjectEncoder::new().finish())
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, listed) = read_line(&mut after_seq).await;
+            after_seq = next_seq;
+            let entry = at(&listed, &["result", "structuredContent", "subscriptions"])
+                .and_then(|value| match value {
+                    JsonValue::Array(items) => items.first(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing subscription: {listed:?}"));
+            let count = |key: &str| field(entry, key).cloned();
+            assert_eq!(count("transportSentCount"), Some(JsonValue::Number(1.0)));
+            assert_eq!(count("hostReceivedCount"), Some(JsonValue::Number(0.0)));
+            assert_eq!(count("recipientWakeCount"), Some(JsonValue::Number(0.0)));
+            assert_eq!(
+                at(entry, &["wake", "support"]).and_then(text),
+                Some("unsupported")
+            );
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &4.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "events_subscribe")
+                            .field(
+                                "arguments",
+                                &ObjectEncoder::new()
+                                    .field("requestID", "req-mcp-push-require-wake")
+                                    .field("sessionID", &harness.host.root)
+                                    .field("requireWake", &true)
+                                    .field(
+                                        "delivery",
+                                        &ObjectEncoder::new().field("mode", "mcp").finish(),
+                                    )
+                                    .finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (_, refused) = read_line(&mut after_seq).await;
+            assert_eq!(
+                at(&refused, &["result", "isError"]),
+                Some(&JsonValue::Bool(true)),
+                "requireWake must refuse an MCP-only receiver: {refused:?}"
+            );
+            assert!(
+                stringify_json(&refused).contains("wake.unsupported"),
+                "refusal must name wake.unsupported: {refused:?}"
             );
 
             let _ = harness

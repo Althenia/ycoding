@@ -747,8 +747,8 @@ fn keeps_native_anthropic_system_updates_only_where_the_model_allows_them() {
         ),
         json!([
             {"role": "user", "content": [{"type": "text", "text": "hi"}]},
-            native,
-            {"role": "user", "content": [{"type": "text", "text": "next"}]}
+            {"role": "user", "content": [{"type": "text", "text": "next"}]},
+            native
         ])
     );
     assert_eq!(

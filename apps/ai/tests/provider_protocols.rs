@@ -344,3 +344,66 @@ fn tool_partial_json_preserves_literal_lone_surrogates() {
     ]).unwrap();
     assert!(response.events.iter().any(|event|matches!(event,Event::ToolCall(call) if call.input==parse_json(r#"{"value":"\ud800"}"#).unwrap())));
 }
+
+#[test]
+fn anthropic_thinking_tokens_and_sse_error_request_id() {
+    let request = Request::new(Route::anthropic().model("claude-opus-5"));
+    let response = parse_response(
+        &request,
+        &[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50,"output_tokens_details":{"thinking_tokens":30}}}"#,
+            r#"{"type":"message_stop"}"#,
+        ],
+    )
+    .unwrap();
+    let usage = response.usage.unwrap();
+    assert_eq!(usage.output_tokens, Some(50.0));
+    assert_eq!(usage.reasoning_tokens, Some(30.0));
+    assert_eq!(usage.visible_output_tokens(), 20.0);
+    assert_eq!(usage.output_may_include_unreported_reasoning, None);
+
+    let invalid_thinking = parse_response(
+        &request,
+        &[
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10,"output_tokens_details":{"thinking_tokens":20}}}"#,
+            r#"{"type":"message_stop"}"#,
+        ],
+    )
+    .unwrap();
+    let usage = invalid_thinking.usage.unwrap();
+    assert_eq!(usage.output_tokens, Some(10.0));
+    assert_eq!(usage.reasoning_tokens, None);
+    assert_eq!(usage.output_may_include_unreported_reasoning, Some(true));
+
+    let negative_output = parse_response(
+        &request,
+        &[
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":-5}}"#,
+            r#"{"type":"message_stop"}"#,
+        ],
+    )
+    .unwrap();
+    assert_eq!(negative_output.usage.unwrap().output_tokens, None);
+
+    assert_eq!(
+        AnthropicMessages::parser(&request)
+            .push(r#"{"type":"message_delta","usage":{"output_tokens_details":"bad"}}"#)
+            .unwrap_err()
+            .reason,
+        Reason::InvalidProviderOutput
+    );
+
+    let err = AnthropicMessages::parser(&request)
+        .push(
+            r#"{"type":"error","error":{"type":"invalid_request_error","details":{"error_code":"enforced_spend_limit_reached"},"message":"Spend limit reached"},"request_id":"req_sse_123"}"#,
+        )
+        .unwrap_err();
+    assert_eq!(err.reason, Reason::QuotaExceeded);
+    assert_eq!(err.code.as_deref(), Some("enforced_spend_limit_reached"));
+    assert_eq!(
+        err.provider_metadata.as_deref(),
+        Some(&parse_json(r#"{"anthropic":{"requestId":"req_sse_123"}}"#).unwrap())
+    );
+}

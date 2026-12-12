@@ -1,3 +1,4 @@
+mod connector_status_support;
 mod support;
 
 use prost::Message;
@@ -467,13 +468,16 @@ async fn policy_producers_deliver_ordered_session_events_and_location_owned_glob
     let _serial = SERIAL.lock().await;
     use ycoding_core::ycoding_schema::{form, guardrail, permission, question, session};
     tokio::time::timeout(Duration::from_secs(30), async {
-        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let core = connector_status_support::with_guardrail(&world().core, &world().store);
+        let mut server_services = services(LocalAuth::disabled(), true);
+        server_services.core = Some(core.clone());
+        let server = start(server_services, standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let global = subscribe(&mut client, global()).await;
         let own = subscribe(&mut client, session_scope("ses_prompt")).await;
         let other = subscribe(&mut client, session_scope("ses_other")).await;
         let session = session::Id::new("ses_prompt").unwrap();
-        let (_, services) = world().core.locations.session(&session).unwrap();
+        let (_, services) = core.locations.session(&session).unwrap();
         let request = permission::Request::decode(&parse_json(r#"{"id":"per_ephemeral_producer","sessionID":"ses_prompt","action":"fixture","resources":["resource"]}"#).unwrap()).unwrap();
         let admission = services.permissions.ask(request.clone(), None).unwrap();
         services.permissions.reply(&request.id, permission::Reply("once".into()), None).unwrap();
@@ -519,7 +523,7 @@ async fn policy_producers_deliver_ordered_session_events_and_location_owned_glob
         assert!(matches!(&events[10], Kind::FormCreated(event) if support::units(&event.data.form.session_id) == "global" && event.location.as_ref().is_some_and(|location| support::units(&location.directory) == "/project")));
         assert!(matches!(&events[11], Kind::FormReplied(event) if support::units(&event.data.session_id) == "global"));
         assert!(matches!(&events[12], Kind::GuardrailDecided(event) if event.data.decision == 1));
-        assert!(matches!(&events[13], Kind::GuardrailAsked(event) if event.data.hard_review == Some(true)));
+        assert!(matches!(&events[13], Kind::GuardrailAsked(event) if event.data.rule_i_ds.items.iter().map(support::units).collect::<Vec<_>>() == ["test.review"] && support::units(&event.data.session_id) == "ses_prompt"));
         assert!(matches!(&events[14], Kind::GuardrailReplied(event) if event.data.reply == 3));
         assert!(matches!(&events[15], Kind::PermissionAsked(event) if event.data.id == support::text("per_ephemeral_cancel")));
         assert!(matches!(&events[16], Kind::PermissionCancelled(event) if event.data.request_id == support::text("per_ephemeral_cancel")));

@@ -151,7 +151,7 @@ struct Active {
 
 enum Prepared {
     Control,
-    Tool(Scope),
+    Tool(Box<Scope>),
 }
 
 impl Service {
@@ -404,7 +404,7 @@ impl Service {
             if count > 1 {
                 return self.settle(principal, conflict()).await;
             }
-            Prepared::Tool(scope)
+            Prepared::Tool(Box::new(scope))
         };
         if current().await.is_err() || cancellation.is_cancelled() {
             return self.settle(principal, Outcome::Cancelled).await;

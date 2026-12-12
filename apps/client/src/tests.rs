@@ -1563,3 +1563,439 @@ async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_trans
         Error::ResyncRequired("track fell behind")
     ));
 }
+
+#[tokio::test]
+async fn queued_backlog_requests_settle_unsent_on_shutdown() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let pending_budget = limits::PENDING_REQUESTS as usize;
+    let total = pending_budget + 6;
+    let mut handles = Vec::with_capacity(total);
+    for _ in 0..total {
+        let client = client.clone();
+        handles.push(tokio::spawn(async move {
+            client
+                .call("health.get", Scope::Machine, wire::object([]))
+                .await
+        }));
+    }
+    let mut received = Vec::new();
+    while received.len() < pending_budget {
+        for decision in peer.receive().await {
+            if let Decision::Request(request) = decision {
+                received.push(request);
+            }
+        }
+    }
+    assert_eq!(received.len(), pending_budget);
+    tokio::task::yield_now().await;
+    client.shutdown().await.unwrap();
+    let mut unsent = 0usize;
+    for handle in handles {
+        match timeout(GUARD, handle).await.unwrap().unwrap() {
+            Err(Error::Unsent) => unsent += 1,
+            Err(Error::Unknown) => {}
+            other => panic!("unexpected backlog shutdown outcome: {other:?}"),
+        }
+    }
+    assert!(
+        unsent >= 6,
+        "all queued backlog requests must settle as Error::Unsent on shutdown, got {unsent}"
+    );
+}
+
+#[tokio::test]
+async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_rejection() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let total = limits::PENDING_REQUESTS as usize + 10;
+    let stop = || value(r#"{"payload":{"instanceID":"source-current"}}"#);
+    let reply_body = value(r#"{"data":{"accepted":true}}"#);
+
+    let client_task = async {
+        let mut futures = Vec::with_capacity(total);
+        for _ in 0..total {
+            futures.push(client.call("health.stop", Scope::Machine, stop()));
+        }
+        futures_util::future::join_all(futures).await
+    };
+    let peer_task = async {
+        let mut inflight = Vec::new();
+        let mut answered = 0usize;
+        let mut max_inflight = 0usize;
+        while answered < total {
+            while inflight.len() < limits::PENDING_REQUESTS as usize
+                && answered + inflight.len() < total
+            {
+                let req = peer.request("health.stop").await;
+                inflight.push(req);
+                max_inflight = max_inflight.max(inflight.len());
+            }
+            assert!(max_inflight <= limits::PENDING_REQUESTS as usize);
+            let req = inflight.remove(0);
+            peer.reply(
+                req,
+                "health.stop",
+                v5::result::Outcome::Success(payload(
+                    &operation("health.stop").result_type,
+                    &reply_body,
+                )),
+            )
+            .await;
+            answered += 1;
+        }
+        assert_eq!(max_inflight, limits::PENDING_REQUESTS as usize);
+    };
+    let (results, ()) = timeout(GUARD, async { tokio::join!(client_task, peer_task) })
+        .await
+        .unwrap();
+    assert_eq!(results.len(), total);
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(
+            result.unwrap_or_else(|err| panic!("call {index} failed: {err}")),
+            reply_body
+        );
+    }
+
+    // A single request exceeding the peer's negotiated normal receive window is permanently
+    // oversized and must be rejected immediately rather than queued.
+    let (tight_client, tight_peer) = {
+        let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
+        let url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())
+            .parse()
+            .unwrap();
+        let digest = listener.certificate_sha256()[0].clone();
+        let pin = std::array::from_fn(|index| {
+            u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap()
+        });
+        let (local, socket) = tokio::join!(
+            dial_webtransport(url, vec![pin], None, limits::SERVER_FRAME_BYTES),
+            async {
+                let request = listener.accept().await.unwrap();
+                request
+                    .accept_with_options(Options::new(limits::CLIENT_FRAME_BYTES))
+                    .await
+                    .unwrap()
+            }
+        );
+        let connection = Connection::new(
+            Config {
+                local_role: v5::PeerRole::Server,
+                peer_role: v5::PeerRole::LocalClient,
+                source_epoch: SOURCE.into(),
+                connection_epoch: EPOCH.into(),
+                budgets: Budgets {
+                    normal_window_bytes: 512,
+                    ..Budgets::default()
+                },
+                authorized_sessions: BTreeSet::new(),
+                authorized_workspaces: BTreeSet::new(),
+                reservation: None,
+                event_types: BTreeSet::new(),
+                tracks: socket.mapping() == Mapping::Tracks,
+            },
+            OPERATIONS.clone(),
+            0,
+        )
+        .unwrap();
+        let mut peer = Peer {
+            socket,
+            connection,
+            now: 0,
+            last_tiny: 0,
+            normal_sent: 0,
+            normal_credit: 0,
+            mismatch_digest: true,
+        };
+        let (client, ()) = tokio::join!(
+            timeout(
+                GUARD,
+                Client::from_carrier(
+                    local.unwrap(),
+                    url::Url::parse("http://127.0.0.1/").unwrap(),
+                    SOURCE.into(),
+                    "test-v5".into(),
+                    PID,
+                )
+            ),
+            async {
+                assert!(peer.receive().await.is_empty());
+                peer.flush().await;
+            }
+        );
+        (client.unwrap().unwrap(), peer)
+    };
+    let oversized = wire::object([
+        ("params", wire::object([("sessionID", wire::text(SESSION))])),
+        (
+            "payload",
+            wire::object([("text", wire::text(&"a".repeat(1024)))]),
+        ),
+    ]);
+    assert!(matches!(
+        timeout(
+            GUARD,
+            tight_client.call("session.prompt", Scope::Session(SESSION.into()), oversized)
+        )
+        .await
+        .unwrap(),
+        Err(Error::RequestRejected(
+            ycoding_protocol::connection::ProtocolError::Limit
+        ))
+    ));
+    drop(tight_peer);
+}
+
+#[tokio::test]
+async fn abandoned_waiting_request_is_dropped_and_shutdown_rejects_waiting_as_unsent() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let cap = limits::PENDING_REQUESTS as usize;
+    let stop =
+        |id: &str| wire::object([("payload", wire::object([("instanceID", wire::text(id))]))]);
+
+    let mut active = Vec::with_capacity(cap);
+    for index in 0..cap {
+        let mut fut = Box::pin(client.call(
+            "health.stop",
+            Scope::Machine,
+            stop(&format!("in-flight-{index}")),
+        ));
+        let _ = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        active.push(fut);
+    }
+    let mut received = Vec::with_capacity(cap);
+    for _ in 0..cap {
+        received.push(peer.request("health.stop").await);
+    }
+
+    let mut abandoned = Box::pin(client.call("health.stop", Scope::Machine, stop("abandoned")));
+    let _ = abandoned
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    let mut kept = Box::pin(client.call("health.stop", Scope::Machine, stop("kept")));
+    let _ = kept.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    let mut unsent_on_shutdown =
+        Box::pin(client.call("health.stop", Scope::Machine, stop("unsent-on-shutdown")));
+    let _ = unsent_on_shutdown
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+
+    // Let the driver admit all 3 into its waiting queue, then drop `abandoned`.
+    tokio::task::yield_now().await;
+    drop(abandoned);
+
+    // Complete 1 in-flight request: `kept` must be sent next (never `abandoned`).
+    let first = received.remove(0);
+    let ok = value(r#"{"data":{"accepted":true}}"#);
+    peer.reply(
+        first,
+        "health.stop",
+        v5::result::Outcome::Success(payload(&operation("health.stop").result_type, &ok)),
+    )
+    .await;
+    assert_eq!(timeout(GUARD, active.remove(0)).await.unwrap().unwrap(), ok);
+
+    let next_req = peer.request("health.stop").await;
+    let decoded =
+        domain_json::decode(&operation("health.stop").request_type, &next_req.payload).unwrap();
+    assert_eq!(decoded, stop("kept"));
+    peer.reply(
+        next_req,
+        "health.stop",
+        v5::result::Outcome::Success(payload(&operation("health.stop").result_type, &ok)),
+    )
+    .await;
+    assert_eq!(timeout(GUARD, kept).await.unwrap().unwrap(), ok);
+
+    // Fill that single freed slot again with a new in-flight request so `unsent_on_shutdown`
+    // stays queued? Actually `unsent_on_shutdown` was promoted when `kept` finished! Let's
+    // verify shutdown rejects any queued request as `Error::Unsent` while sent ones are `Unknown`.
+    let promoted = peer.request("health.stop").await;
+    let decoded_promoted =
+        domain_json::decode(&operation("health.stop").request_type, &promoted.payload).unwrap();
+    assert_eq!(decoded_promoted, stop("unsent-on-shutdown"));
+
+    // All `cap` slots are full again (`active.len() == cap - 1` + `unsent_on_shutdown`).
+    let mut queued_for_shutdown =
+        Box::pin(client.call("health.stop", Scope::Machine, stop("queued-at-shutdown")));
+    let _ = queued_for_shutdown
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    tokio::task::yield_now().await;
+
+    let (shutdown, ()) = tokio::join!(client.shutdown(), async {
+        loop {
+            match timeout(GUARD, peer.socket.recv()).await.unwrap() {
+                Incoming::Closed { .. } => break,
+                Incoming::Frame(_) => {}
+                other => panic!("unexpected shutdown incoming: {other:?}"),
+            }
+        }
+    });
+    shutdown.unwrap();
+    assert!(matches!(
+        timeout(GUARD, queued_for_shutdown).await.unwrap(),
+        Err(Error::Unsent)
+    ));
+    assert!(matches!(
+        timeout(GUARD, unsent_on_shutdown).await.unwrap(),
+        Err(Error::Unknown)
+    ));
+    for pending in active {
+        assert!(matches!(
+            timeout(GUARD, pending).await.unwrap(),
+            Err(Error::Unknown)
+        ));
+    }
+}
+
+fn log_track_record(seq: u64, synced: bool) -> v5::EventRecord {
+    let event_id = format!("evt-{seq}");
+    let value = if synced {
+        wire::object([
+            ("type", wire::text("log.synced")),
+            ("aggregateID", wire::text(SESSION)),
+            ("seq", Domain::Number(seq as f64)),
+            ("sourceEpoch", wire::text(SOURCE)),
+        ])
+    } else {
+        wire::object([
+            ("id", wire::text(&event_id)),
+            ("type", wire::text("session.agent.selected")),
+            ("created", Domain::Number(0.0)),
+            ("sourceEpoch", wire::text(SOURCE)),
+            (
+                "durable",
+                wire::object([
+                    ("aggregateID", wire::text(SESSION)),
+                    ("seq", Domain::Number(seq as f64)),
+                    ("version", Domain::Number(1.0)),
+                ]),
+            ),
+            (
+                "data",
+                wire::object([
+                    ("sessionID", wire::text(SESSION)),
+                    ("agent", wire::text("fixture-agent")),
+                ]),
+            ),
+        ])
+    };
+    v5::EventRecord {
+        event_id,
+        created_ms: 0,
+        durable: Some(v5::DurablePosition {
+            aggregate_id: SESSION.into(),
+            sequence: seq,
+            version: 1,
+        }),
+        event: payload("ycoding.v5.SessionLogItem", &value),
+    }
+}
+
+#[tokio::test]
+async fn subscribe_session_log_uses_dedicated_track_and_falls_back_on_legacy_peer() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    assert!(client.supports_tracks());
+    let mut requests = peer.socket.take_track_requests().unwrap();
+
+    let mut log = client.subscribe_session_log(SESSION).await.unwrap();
+    let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+    assert!(
+        req.track().starts_with(&format!("session/{SESSION}/log/")),
+        "unexpected track: {}",
+        req.track()
+    );
+    let sub_id = req
+        .track()
+        .strip_prefix(&format!("session/{SESSION}/log/"))
+        .unwrap()
+        .to_owned();
+    let publisher = req.accept(1);
+
+    assert!(publisher.send(track_event_frame(
+        &sub_id,
+        session_scope(),
+        Some(1),
+        vec![log_track_record(5, false)],
+    )));
+    assert!(publisher.send(track_event_frame(
+        &sub_id,
+        session_scope(),
+        Some(2),
+        vec![log_track_record(7, true)],
+    )));
+    publisher.end(PublishDoneCode::TrackEnded, "log complete");
+
+    let first = timeout(GUARD, log.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(wire::field(&first, "id"), Some(&wire::text("evt-5")));
+    assert_eq!(log.cursor(), Some(5));
+    let synced = timeout(GUARD, log.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        wire::field(&synced, "type"),
+        Some(&wire::text("log.synced"))
+    );
+    assert_eq!(log.cursor(), Some(7));
+    assert!(timeout(GUARD, log.next()).await.unwrap().unwrap().is_none());
+
+    // Ending a finite log track before log.synced must surface ResyncRequired.
+    let mut incomplete = client.subscribe_session_log(SESSION).await.unwrap();
+    let inc_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+    let inc_pub = inc_req.accept(1);
+    inc_pub.end(PublishDoneCode::TrackEnded, "session disappeared");
+    assert!(matches!(
+        timeout(GUARD, incomplete.next()).await.unwrap(),
+        Err(Error::ResyncRequired(
+            "stream ended without a complete replay"
+        ))
+    ));
+
+    // Legacy peer falls back to the session.log RPC stream.
+    let (legacy_client, mut legacy_peer) = boot_with_options(
+        SOURCE,
+        SOURCE,
+        true,
+        Options::legacy(limits::CLIENT_FRAME_BYTES),
+    )
+    .await;
+    let legacy_client = legacy_client.unwrap();
+    assert!(!legacy_client.supports_tracks());
+    let (legacy_log, ()) = tokio::join!(legacy_client.subscribe_session_log(SESSION), async {
+        let call = legacy_peer.request("session.log").await;
+        let parsed = decode_strict::<v5::SessionLogRequest>(&call.payload).unwrap();
+        assert_eq!(parsed.query.after, None);
+        assert_eq!(parsed.query.follow, Some(false));
+        legacy_peer
+            .accept(call, "session.log", session_scope(), "sub-legacy-log")
+            .await;
+        legacy_peer.log_item("sub-legacy-log", SOURCE, 3, false);
+        legacy_peer.log_item("sub-legacy-log", SOURCE, 3, true);
+        legacy_peer.end("sub-legacy-log").await;
+    });
+    let mut legacy_log = legacy_log.unwrap();
+    let item = timeout(GUARD, legacy_log.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(wire::field(&item, "id"), Some(&wire::text("evt-3")));
+    assert_eq!(legacy_log.cursor(), Some(3));
+    let synced = timeout(GUARD, legacy_log.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wire::field(&synced, "type"),
+        Some(&wire::text("log.synced"))
+    );
+    assert!(
+        timeout(GUARD, legacy_log.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+}

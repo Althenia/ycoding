@@ -491,10 +491,14 @@ fn stream_validation_missing_terminal_and_extra_fields() {
         );
     }
     let mut parser = Gemini::parser(&request());
-    parser
-        .push(&value(r#"{"error":{"message":"not protocol data"}}"#))
-        .unwrap();
+    parser.push(&value(r#"{"extra":true}"#)).unwrap();
     assert!(parser.finish().is_err());
+    let mut parser = Gemini::parser(&request());
+    let error = parser
+        .push(&value(r#"{"error":{"message":"not protocol data"}}"#))
+        .unwrap_err();
+    assert_eq!(error.reason, Reason::UnknownProvider);
+    assert_eq!(error.message, "not protocol data");
     let mut parser = Gemini::parser(&request());
     parser
         .push(&value(
@@ -760,4 +764,78 @@ fn gemini_durable_message_does_not_merge_into_preceding_volatile_user() {
     assert_eq!(contents.len(), 3, "{body}");
     assert_eq!(contents[1]["parts"].as_array().unwrap().len(), 1, "{body}");
     assert!(!contents[1].to_string().contains("durable steer"));
+}
+
+#[test]
+fn thinking_level_google_fallback_non_thought_signature_inline_error_and_reported_usage() {
+    for level in ["minimal", "low", "medium", "high", "xhigh"] {
+        let mut req = request();
+        req.provider_options = Some(value(&format!(
+            r#"{{"gemini":{{"thinkingConfig":{{"thinkingLevel":"{level}","includeThoughts":true}}}}}}"#
+        )));
+        let body = stringify_json(&Gemini.lower(&req).unwrap());
+        assert!(
+            body.contains(&format!(
+                r#""thinkingConfig":{{"thinkingLevel":"{level}","includeThoughts":true}}"#
+            )),
+            "{body}"
+        );
+    }
+
+    let mut google_fallback = request();
+    google_fallback.provider_options = Some(value(
+        r#"{"google":{"thinkingConfig":{"thinkingLevel":"high","thinkingBudget":2048}}}"#,
+    ));
+    let body = stringify_json(&Gemini.lower(&google_fallback).unwrap());
+    assert!(
+        body.contains(r#""thinkingConfig":{"thinkingBudget":2048,"thinkingLevel":"high"}"#),
+        "{body}"
+    );
+
+    let mut invalid_level = request();
+    invalid_level.provider_options = Some(value(
+        r#"{"google":{"thinkingConfig":{"thinkingLevel":"turbo"}}}"#,
+    ));
+    assert_eq!(
+        Gemini.lower(&invalid_level).unwrap(),
+        value(r#"{"contents":[]}"#)
+    );
+
+    let resp = response(&[
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Final answer"}]}}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"text_sig_1"}]},"finishReason":"STOP"}]}"#,
+    ]);
+    assert!(resp.events.iter().any(|event| matches!(
+        event,
+        Event::TextEnd(block)
+            if block.provider_metadata == Some(value(r#"{"google":{"thoughtSignature":"text_sig_1"}}"#))
+    )));
+    let mut replay = request();
+    replay.messages.push(resp.message);
+    let encoded = stringify_json(&Gemini.lower(&replay).unwrap());
+    assert!(
+        encoded.contains(r#"{"text":"Final answer","thoughtSignature":"text_sig_1"}"#),
+        "{encoded}"
+    );
+
+    let mut parser = Gemini::parser(&request());
+    parser
+        .push(&value(
+            r#"{"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4,"thoughtsTokenCount":2,"totalTokenCount":18}}"#,
+        ))
+        .unwrap();
+    let reported = parser.reported_usage().expect("reported usage");
+    assert_eq!(reported.input_tokens, Some(12.0));
+    assert_eq!(reported.output_tokens, Some(6.0));
+    assert_eq!(reported.reasoning_tokens, Some(2.0));
+
+    let err = parser
+        .push(&value(
+            r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for requests per minute","details":[{"retryDelay":"12s"}]}}"#,
+        ))
+        .unwrap_err();
+    assert_eq!(err.reason, Reason::RateLimit);
+    assert_eq!(err.status, Some(429));
+    assert_eq!(err.code.as_deref(), Some("RESOURCE_EXHAUSTED"));
+    assert_eq!(err.retry_after_ms, Some(12_000.0));
 }

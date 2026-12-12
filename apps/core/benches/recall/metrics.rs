@@ -183,10 +183,9 @@ pub fn directory_bytes(path: &std::path::Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn audit_metrics_precision_uses_five_slots() {
+        use super::*;
         let query = Query {
             id: "query".into(),
             skill: false,
@@ -203,6 +202,7 @@ mod tests {
 
     #[test]
     fn audit_metrics_mrr_includes_the_complete_returned_list() {
+        use super::*;
         let query = Query {
             id: "query".into(),
             skill: false,

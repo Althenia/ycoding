@@ -326,21 +326,54 @@ impl ShellTool {
             None | Some(0) => DEFAULT_TIMEOUT_MS,
             Some(timeout) => timeout,
         };
-        let escalate = input.escalate
-            && self.shell.execution_mode(&context.session_id) == ExecutionMode::Sandboxed;
+        let mode = self.shell.execution_mode(&context.session_id);
+        let mut escalate = input.escalate && mode == ExecutionMode::Sandboxed;
+        let restrictions = || {
+            self.policy
+                .permissions
+                .sandbox_restrictions(&context.session_id, Some(&context.agent))
+                .map_err(|error| {
+                    Failure::message(format!("Unable to resolve sandbox authority: {error:?}"))
+                })
+        };
+        let prepare = |execution, restrictions: &[ycoding_schema::permission::Rule]| {
+            create_input(&input, &cwd, timeout, &context)
+                .map_err(|_| generic())
+                .map(|created| {
+                    self.shell.prepare_with_restrictions(
+                        created,
+                        &self.configuration,
+                        execution,
+                        restrictions,
+                    )
+                })
+        };
+        let mut escalation = None;
+        let rules = restrictions()?;
+        let mut prepared = match prepare(
+            if escalate {
+                ExecutionMode::FullAccess
+            } else {
+                mode
+            },
+            &rules,
+        )? {
+            Ok(prepared) => prepared,
+            Err(error) => match unconfinable(&error) {
+                Some(reason) => {
+                    escalate = true;
+                    escalation = Some(reason);
+                    prepare(ExecutionMode::FullAccess, &rules)?
+                        .map_err(|error| prepare_failure(error, &command))?
+                }
+                None => return Err(prepare_failure(error, &command)),
+            },
+        };
         let execution = if escalate {
             ExecutionMode::FullAccess
         } else {
-            self.shell.execution_mode(&context.session_id)
+            mode
         };
-        let mut prepared = self
-            .shell
-            .prepare_with_execution(
-                create_input(&input, &cwd, timeout, &context).map_err(|_| generic())?,
-                &self.configuration,
-                execution,
-            )
-            .map_err(|error| prepare_failure(error, &command))?;
         target
             .authorize_external(&self.policy, &context)
             .await
@@ -358,8 +391,17 @@ impl ShellTool {
             .await
             .map_err(&unable)?;
         if escalate {
+            let metadata = escalation.map(|reason| {
+                match ObjectEncoder::new()
+                    .field("reason", reason.as_str())
+                    .finish()
+                {
+                    JsonValue::Object(metadata) => metadata,
+                    _ => unreachable!(),
+                }
+            });
             self.policy
-                .assert(&context, "sandbox_escalation", resources, save, None)
+                .assert(&context, "sandbox_escalation", resources, save, metadata)
                 .await
                 .map_err(&unable)?;
         }
@@ -393,6 +435,10 @@ impl ShellTool {
                     }),
             )
         })?;
+        if execution == ExecutionMode::Sandboxed {
+            prepared = prepare(execution, &restrictions()?)?
+                .map_err(|error| prepare_failure(error, &command))?;
+        }
         let info = self
             .shell
             .create(&mut prepared)
@@ -716,6 +762,13 @@ fn create_input(
     )
 }
 
+fn unconfinable(error: &io::Error) -> Option<String> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::platform::sandbox::Unavailable>())
+        .map(|unavailable| unavailable.message.clone())
+}
+
 fn prepare_failure(error: io::Error, command: &str) -> Failure {
     if error.kind() != io::ErrorKind::Unsupported {
         return Failure::message(format!("Unable to execute command: {command}"));
@@ -805,5 +858,34 @@ async fn settle_shell(shell: &platform::shell::Shell, watch: &Watch) -> io::Resu
             }
             Ok(outcome(output, truncated))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unconfinable;
+    use crate::platform::sandbox::Unavailable;
+    use std::io;
+
+    #[test]
+    fn only_sandbox_unavailability_escalates() {
+        let sandbox: io::Error = Unavailable {
+            message: "Sandboxed execution requires bubblewrap.".into(),
+        }
+        .into();
+        assert_eq!(sandbox.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            sandbox.to_string(),
+            "Sandboxed execution requires bubblewrap."
+        );
+        assert_eq!(
+            unconfinable(&sandbox).as_deref(),
+            Some("Sandboxed execution requires bubblewrap.")
+        );
+        let memory = io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Shell process-tree memory limits are unavailable on Windows",
+        );
+        assert_eq!(unconfinable(&memory), None);
     }
 }

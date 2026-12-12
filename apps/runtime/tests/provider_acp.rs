@@ -695,6 +695,7 @@ acp)
   [ "$4" = --disable-telemetry ] && [ "$#" -eq 4 ] || exit 2
   case "$2" in
   *'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
+  '{{"modelProvider":"","useG1Credits":false}}') ;;
   *) exit 2 ;;
   esac
   exec '{exe}' --ignored --exact fixture::provider_acp_fixture --nocapture 3>&1 >/dev/null ;;
@@ -744,6 +745,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
       "model_fallbacks":{"anthropic/claude-haiku-5-5":["antigravity/gemini-4-neon#low"]},
       "permissions":[
         {"action":"shell","resource":"*","effect":"allow"},
+        {"action":"sandbox_escalation","resource":"*","effect":"allow"},
         {"action":"subagent","resource":"worker","effect":"allow"},
         {"action":"skill","resource":"acp-sample","effect":"allow"},
         {"action":"skill","resource":"acp-second","effect":"allow"},

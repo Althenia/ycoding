@@ -36,6 +36,7 @@ impl DotProjects {
         Self::default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn call(
         &self,
         name: &str,
@@ -173,6 +174,7 @@ impl DotProjects {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn ensure_session_inner(
         &self,
         request_id: &str,
@@ -332,6 +334,7 @@ impl DotProjects {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn promote_master_inner(
         &self,
         request_id: &str,
@@ -962,6 +965,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_root_session(
     environment: &Arc<Environment>,
     request_id: &str,

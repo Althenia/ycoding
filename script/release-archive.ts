@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { interactionApplication, interactionExtensionDirectory, interactionExtensionFiles, legacyExtensionFiles, usesInteractionLayout, usesNativeReleaseLayout } from "./release-layout"
+import { interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout } from "./release-layout"
 
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
 type Target = typeof targets[number]
@@ -30,6 +30,7 @@ function payload(binary: string, withApplication: boolean, version: string) {
   return [
     binary,
     ...(usesSplitLayout(version) ? [runtimeExecutable] : []),
+    ...(usesChromeHostLayout(version) ? [interactionChromeHostExecutable] : []),
     `${interactionExtensionDirectory}/`,
     ...extension.map((file) => `${interactionExtensionDirectory}/${file}`),
     ...new Set(extension.filter((file) => file.includes("/")).map((file) => `${interactionExtensionDirectory}/${file.slice(0, file.lastIndexOf("/"))}/`)),
@@ -154,6 +155,8 @@ async function validatePayload(directory: string, target: Target, version: strin
     if (((await fs.stat(path.join(directory, file))).mode & 0o111) === 0) throw new Error(`Invalid release payload: ${file} is not executable`)
   if (usesSplitLayout(version) && ((await fs.stat(path.join(directory, runtimeExecutable))).mode & 0o7122) !== 0o100)
     throw new Error(`Invalid release payload: ${runtimeExecutable} has an invalid executable mode`)
+  if (usesChromeHostLayout(version) && ((await fs.stat(path.join(directory, interactionChromeHostExecutable))).mode & 0o7122) !== 0o100)
+    throw new Error(`Invalid release payload: ${interactionChromeHostExecutable} has an invalid executable mode`)
   if (!withApplication) return
   const plist = await Bun.file(path.join(directory, app.name, "Contents/Info.plist")).text()
   for (const [key, value] of [["CFBundleIdentifier", app.identifier], ["CFBundleDisplayName", app.displayName], ["CFBundleIconFile", "YCoding.icns"]])
@@ -264,7 +267,9 @@ async function create(target: Target, version: string, directory: string, output
   if (await Bun.file(file).exists()) throw new Error("Release archive already exists")
   const app = usesInteractionLayout(version) ? interactionApplication : computerUseApplication
   const binary = archiveExecutable(target, version)
-  const entries = [...(usesSplitLayout(version) ? [runtimeExecutable] : []), interactionExtensionDirectory, ...(includesApplication(target, version) ? [app.name] : [])]
+  const entries = [...(usesSplitLayout(version) ? [runtimeExecutable] : []),
+    ...(usesChromeHostLayout(version) ? [interactionChromeHostExecutable] : []),
+    interactionExtensionDirectory, ...(includesApplication(target, version) ? [app.name] : [])]
   if (binary !== executable(target)) {
     const staging = await fs.mkdtemp(path.join(output, ".native-release-"))
     try {

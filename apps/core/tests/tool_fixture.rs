@@ -10,6 +10,7 @@ impl Default for ToolFixture {
         Self::new()
     }
 }
+#[allow(dead_code)]
 impl ToolFixture {
     pub fn new() -> Self {
         let authority = Fixture::default();

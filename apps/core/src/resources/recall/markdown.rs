@@ -243,7 +243,7 @@ fn chunk_prefix(
     }
     if !lead_meta.is_empty() {
         if !header.is_empty() {
-            header.push_str("\n");
+            header.push('\n');
         }
         header.push_str(lead_meta);
     }

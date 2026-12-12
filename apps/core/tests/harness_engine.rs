@@ -1124,7 +1124,7 @@ async fn adoption_requires_a_matched_probe_of_the_composed_revision() {
         let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
         assert_eq!(prepared.probes.last().unwrap().candidate, identity);
         if verified {
-            assert_eq!(prepared.adopted, [edit.clone()]);
+            assert_eq!(prepared.adopted, std::slice::from_ref(&edit));
         } else {
             assert!(prepared.adopted.is_empty());
             assert_eq!(prepared.version, genesis);
@@ -1288,7 +1288,10 @@ async fn experiences_write_to_the_current_store_and_recall_previous_evidence() {
         text: "linker fails with undefined symbols".into(),
         ..task()
     };
-    assert_eq!(notes.recall(&asking, 5).await.unwrap(), [entry.clone()]);
+    assert_eq!(
+        notes.recall(&asking, 5).await.unwrap(),
+        std::slice::from_ref(&entry)
+    );
 
     let updated = Experience {
         lesson: "Check the linker order before retrying.".into(),

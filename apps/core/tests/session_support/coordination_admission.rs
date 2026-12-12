@@ -27,7 +27,7 @@ use ycoding_schema::{
 use ycoding_store::{Metadata, Options as StoreOptions, Store, native, session::SessionTable};
 
 #[path = "record.rs"]
-mod record;
+pub mod record;
 
 const BOUND: Duration = Duration::from_secs(10);
 

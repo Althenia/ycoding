@@ -470,7 +470,7 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(code.match(/url\(([^)]+)\)/g).every((ref) => ref.startsWith('url("data:font/woff2;base64,'))).toBe(true)
     expect(code).not.toMatch(/https?:\/\//)
 
-    expect(manifest.permissions).toEqual(["alarms", "debugger", "storage", "tabs", "tabGroups"])
+    expect(manifest.permissions).toEqual(["alarms", "debugger", "nativeMessaging", "storage", "tabs", "tabGroups"])
     expect(manifest.host_permissions).toEqual(["http://127.0.0.1/*"])
     expect(manifest.content_security_policy.extension_pages).toBe(
       "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src data:; connect-src ws://127.0.0.1:*; object-src 'none'",

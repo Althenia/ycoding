@@ -36,6 +36,7 @@ The protocol behavior, including what is rejected, is specified in [Local app-se
 - Settle only the still-current decision on the live turn. Closing a card is not an answer; a decision whose outcome is unknown is not offered again.
 - Unix sockets must live in a private directory owned by the caller, and only same-UID peers are served. Never add a network listener.
 - Direct MCP calls run only against a bound Session, take the Location from stored placement, and are never retried after an uncertain start ([MCP section](../../docs/executor-bridge.md#local-app-server)).
+- `main` installs the `ycoding-crash` panic hook first (component `native-executor`). It records only a fatal main-thread panic, once, and keeps the original panic report and exit behavior; never add panic text, paths or payloads to it ([crash records](../../docs/runtime.md#crash-records)).
 
 ## Changing it
 

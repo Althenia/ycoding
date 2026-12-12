@@ -5,8 +5,15 @@
 Use the signed macOS package with Chrome and the YCoding service on the same Mac. The service must listen on `127.0.0.1`. The **Connect Chrome** command in the terminal shows these steps:
 
 1. In `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select `ycoding-chrome-extension` beside the `ycoding` executable. After an update, select **Reload** if the popup still shows the old extension.
-2. Open the **YCoding Interaction** popup and choose **Connect**. The popup shows a short match code, and the Mac shows a native panel with the Chrome profile label and the same code. Choose **Allow** only when the codes match. Deny, closing the panel, or waiting 60 seconds refuses the profile. If YCoding listens on another loopback port, set **Local service address** under **Advanced** before connecting; the default is `http://127.0.0.1:42188`.
+2. Open the **YCoding Interaction** popup and choose **Connect**. The popup shows a short match code, and the Mac shows a native panel with the Chrome profile label and the same code. Choose **Allow** only when the codes match. Deny, closing the panel, or waiting 60 seconds refuses the profile. **Local service address** under **Advanced** carries the address the running service published. When no service has published one, it shows `http://127.0.0.1:42188`; set the address YCoding listens on before connecting.
 3. Chrome reconnects on its own after that. Each Session still asks separately for tab control, and you approve it in the popup.
+
+### Service address discovery
+
+- The service writes `chrome-service.json` into its global state directory when it listens on `127.0.0.1`, and removes it together with its service registration. The record holds the loopback address, the channel and the process ID, and never a credential.
+- The installer registers `ycoding-chrome-host` as the native messaging host `com.ycoding.extension` for every Chrome and Chromium profile directory that already exists, and creates none for a browser that is not installed.
+- The host answers `service.address` with the published address and its channel. It answers `{"error":"unavailable"}` to any other request, a missing or malformed record, and an address that is not plain `http://127.0.0.1`. It reads that one file, opens no socket, and never reads the service registration.
+- A stored address always wins: discovery fills the field only while the extension holds no credential, and never replaces an address you set.
 
 ### Profile authorization
 

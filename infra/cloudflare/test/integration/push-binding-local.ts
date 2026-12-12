@@ -1,29 +1,25 @@
-import { spawn } from "bun"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import type { Subprocess } from "bun"
+import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import { RemoteWebSocketPath, parseRelayToClientMessage, type RemoteRelayToClient } from "../../../../apps/shared/src/remote/index"
 import { generateVapidKeys } from "../../script/vapid-keys"
 import { base64UrlEncode, sha256Hex } from "../../src/auth/crypto"
+import { createLocalWorker, migrateLocal, queryLocal, reservePort, startLocalWorker, type LocalWorker } from "../support/local-worker"
 
 const root = new URL("../../../../", import.meta.url).pathname
-const wrangler = `${root}node_modules/.bin/wrangler`
-const config = "infra/cloudflare/wrangler.jsonc"
-const port = 47000 + Math.floor(Math.random() * 1000)
+const port = await reservePort()
 const origin = `http://127.0.0.1:${port}`
 const accountID = "usr_binding_local"
 const deviceID = "dev_binding_local"
 const accessToken = "push-binding-local-access-token"
 const browsers = { laptop: "push-binding-laptop-cookie", phone: "push-binding-phone-cookie" } as const
 const endpoint = (name: string) => `https://fcm.googleapis.com/fcm/send/admin-local-${name}`
-let worker: { kill: () => unknown; exited: Promise<number> } | undefined
-let home: string | undefined
+let worker: Subprocess | undefined
+let local: LocalWorker | undefined
 let pushStub: { port: number | undefined; stop: (closeActive?: boolean) => unknown } | undefined
 const sockets: WebSocket[] = []
 
 try {
-  await mkdir(join(root, ".cache/tmp"), { recursive: true })
-  home = await mkdtemp(join(root, ".cache/tmp/push-binding-"))
-  const persist = join(home, "wrangler")
   const vapid = await generateVapidKeys()
   const receiver = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])
   const keys = { p256dh: base64UrlEncode(new Uint8Array(await crypto.subtle.exportKey("raw", receiver.publicKey))), auth: base64UrlEncode(crypto.getRandomValues(new Uint8Array(16))) }
@@ -37,30 +33,27 @@ try {
     if (status === 0) return new Promise<Response>(() => {})
     return new Response(null, { status })
   } })
-  await run(["d1", "migrations", "apply", "ycoding-prod-db", "--local", "--config", config, "--persist-to", persist])
+  local = await createLocalWorker({
+    name: "ycoding-push-binding-local",
+    entrypoint: join(root, "infra/cloudflare/test/integration/push-stub-worker.ts"),
+    define: { PUSH_STUB_PORT: pushStub.port ?? 0 },
+    vars: { VAPID_PUBLIC_KEY: vapid.VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY: vapid.VAPID_PRIVATE_KEY, VAPID_SUBJECT: "mailto:local-test@example.invalid" },
+  })
+  await migrateLocal(local, join(root, "infra/cloudflare/migrations"))
   const now = Date.now()
   const deviceKey = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])
   const jwk = await crypto.subtle.exportKey("jwk", deviceKey.publicKey)
   const publicKey = JSON.stringify({ kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y })
-  await run(["d1", "execute", "ycoding-prod-db", "--local", "--config", config, "--persist-to", persist, "--command", [
+  await queryLocal(local, [
     `INSERT INTO "user" (id, created_at) VALUES ('${accountID}', ${now});`,
     ...await Promise.all(Object.values(browsers).map(async (cookie) =>
       `INSERT INTO browser_session (id, user_id, created_at, expires_at) VALUES ('${await sha256Hex(cookie)}', '${accountID}', ${now}, ${now + 600_000});`)),
     `INSERT INTO device (id, user_id, name, public_key_jwk, key_algorithm, created_at) VALUES ('${deviceID}', '${accountID}', 'Binding machine', '${publicKey}', 'ES256', ${now});`,
     `INSERT INTO device_credential (id, device_id, kind, created_at, expires_at) VALUES ('${await sha256Hex(accessToken)}', '${deviceID}', 'access', ${now}, ${now + 600_000});`,
-  ].join("\n")])
+  ].join("\n"))
   expect(!await fetch(`${origin}/health`).then(() => true, () => false), "Chosen port already serves another process")
   const start = async () => {
-    worker = spawn([wrangler, "dev", "infra/cloudflare/test/integration/push-stub-worker.ts", "--local", "--config", config,
-      "--persist-to", persist, "--port", String(port), "--define", `PUSH_STUB_PORT:${pushStub?.port}`,
-      "--var", `VAPID_PUBLIC_KEY:${vapid.VAPID_PUBLIC_KEY}`, "--var", `VAPID_PRIVATE_KEY:${vapid.VAPID_PRIVATE_KEY}`,
-      "--var", "VAPID_SUBJECT:mailto:local-test@example.invalid"], { cwd: root, stdout: "ignore", stderr: "ignore" })
-    let ready = false
-    for (let attempt = 0; attempt < 150 && !ready; attempt += 1) {
-      ready = await fetch(`${origin}/health`).then((response) => response.status === 200, () => false)
-      if (!ready) await Bun.sleep(100)
-    }
-    expect(ready, "Local workerd did not start")
+    if (local) worker = await startLocalWorker(local, port)
   }
   await start()
 
@@ -142,7 +135,7 @@ try {
   worker?.kill()
   if (worker) await worker.exited
   pushStub?.stop(true)
-  if (home) await rm(home, { recursive: true, force: true })
+  if (local) await rm(local.root, { recursive: true, force: true })
 }
 
 async function connect(url: string, headers: Record<string, string>) {
@@ -172,10 +165,4 @@ async function until(predicate: () => boolean, message: string) {
 
 function expect(condition: boolean, message: string) {
   if (!condition) throw new Error(message)
-}
-
-async function run(args: string[]) {
-  const process = spawn([wrangler, ...args], { cwd: root, stdout: "pipe", stderr: "pipe" })
-  const [stdout, stderr, exit] = await Promise.all([new Response(process.stdout).text(), new Response(process.stderr).text(), process.exited])
-  if (exit !== 0) throw new Error(`Local D1 fixture command failed (${exit}): ${stdout.slice(-500)} ${stderr.slice(-500)}`)
 }

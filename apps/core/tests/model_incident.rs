@@ -179,18 +179,12 @@ fn request_id(value: &str) -> guardrail::RequestId {
     guardrail::RequestId::decode(&JsonValue::String(s(value))).unwrap()
 }
 
-fn guardrail_input(
-    session_id: &str,
-    message: Option<&str>,
-    rules: &[&str],
-    hard: bool,
-) -> GuardrailInput {
+fn guardrail_input(session_id: &str, message: Option<&str>, rules: &[&str]) -> GuardrailInput {
     GuardrailInput {
         session_id: session::Id::new(session_id).unwrap(),
         request_id: request_id("grq_one"),
         message_id: message.map(|value| session_message_id::Id::new(value).unwrap()),
         rule_ids: rules.iter().copied().map(s).collect(),
-        hard_review: hard,
         time: 50,
     }
 }
@@ -364,7 +358,6 @@ fn an_escalation_is_attributed_to_its_assistant_message_once_with_sanitized_rule
             "standard.review.force-push",
             "team.rule-a",
         ],
-        true,
     );
     let repeated = input.clone();
     assert!(submit(&store, move |tx| record::escalation(
@@ -378,25 +371,22 @@ fn an_escalation_is_attributed_to_its_assistant_message_once_with_sanitized_rule
         &repeated
     )));
     for (name, input) in [
-        (
-            "no message",
-            guardrail_input("ses_one", None, &["custom"], false),
-        ),
+        ("no message", guardrail_input("ses_one", None, &["custom"])),
         (
             "user message",
-            guardrail_input("ses_one", Some("msg_user"), &[], false),
+            guardrail_input("ses_one", Some("msg_user"), &[]),
         ),
         (
             "message without model",
-            guardrail_input("ses_one", Some("msg_bare"), &[], false),
+            guardrail_input("ses_one", Some("msg_bare"), &[]),
         ),
         (
             "other session message",
-            guardrail_input("ses_one", Some("msg_other"), &[], false),
+            guardrail_input("ses_one", Some("msg_other"), &[]),
         ),
         (
             "unknown message",
-            guardrail_input("ses_one", Some("msg_missing"), &[], false),
+            guardrail_input("ses_one", Some("msg_missing"), &[]),
         ),
     ] {
         let input = GuardrailInput {
@@ -426,7 +416,7 @@ fn an_escalation_is_attributed_to_its_assistant_message_once_with_sanitized_rule
             project_id: s("prj_one"),
             session_id: s("ses_one"),
             request_id: Some(s("grq_one")),
-            category: s("hard"),
+            category: s("ordinary"),
             rule_ids: Document::new(json(
                 r#"["standard.review.force-push","custom","team.rule-a"]"#
             ))
@@ -441,13 +431,13 @@ fn an_escalation_is_attributed_to_its_assistant_message_once_with_sanitized_rule
 fn a_rejection_uses_its_message_or_the_earlier_escalation_and_otherwise_records_nothing() {
     let store = store();
     let decided = |value: &str| model_incident::DecidedBy(s(value));
-    let escalation = guardrail_input("ses_one", Some("msg_assistant"), &["custom"], false);
+    let escalation = guardrail_input("ses_one", Some("msg_assistant"), &["custom"]);
     assert!(submit(&store, move |tx| record::escalation(
         tx,
         &id("inc_a"),
         &escalation
     )));
-    let fallback_attribution = guardrail_input("ses_one", None, &["custom"], false);
+    let fallback_attribution = guardrail_input("ses_one", None, &["custom"]);
     let repeated = fallback_attribution.clone();
     assert!(submit(&store, move |tx| record::rejection(
         tx,
@@ -465,7 +455,7 @@ fn a_rejection_uses_its_message_or_the_earlier_escalation_and_otherwise_records_
         session_id: session::Id::new("ses_two").unwrap(),
         message_id: Some(session_message_id::Id::new("msg_other").unwrap()),
         request_id: request_id("grq_two"),
-        ..guardrail_input("ses_one", None, &["standard.review.outside-repo"], false)
+        ..guardrail_input("ses_one", None, &["standard.review.outside-repo"])
     };
     assert!(submit(&store, move |tx| record::rejection(
         tx,
@@ -475,7 +465,7 @@ fn a_rejection_uses_its_message_or_the_earlier_escalation_and_otherwise_records_
     )));
     let orphan = GuardrailInput {
         request_id: request_id("grq_orphan"),
-        ..guardrail_input("ses_one", None, &["custom"], false)
+        ..guardrail_input("ses_one", None, &["custom"])
     };
     assert!(!submit(&store, move |tx| record::rejection(
         tx,

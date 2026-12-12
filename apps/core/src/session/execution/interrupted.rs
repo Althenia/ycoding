@@ -5,24 +5,31 @@ use ycoding_schema::{
     session_message::{AssistantContent, Info, ToolState},
 };
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, Write,
+    Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
     session::{Event, EventTable, MessageTable, NewEvent, SequenceTable},
     tuple_key,
 };
 
 pub(crate) const INVALID_STEP: &str =
     "The interrupted step is invalid. No provider or tool action was retried.";
+const LIFECYCLE_TYPES: &[&str] = &[
+    "session.execution.started.1",
+    "session.execution.succeeded.1",
+    "session.execution.failed.1",
+    "session.execution.interrupted.1",
+];
 
 impl Service {
     pub async fn reconcile_interrupted(&self, now: i64) -> Result<usize, Error> {
-        let mut cursor: Option<Vec<u8>> = None;
-        let mut reconciled = 0;
-        loop {
-            let (settled, next) = self
-                .client
-                .submit(move |tx| {
-                    const PAGE: usize = 128;
-                    let sequences = tx.scan::<SequenceTable>(
+        let client = self.client.clone();
+        let candidates =
+            tokio::task::spawn_blocking(move || -> Result<Vec<LosslessString>, Error> {
+                const PAGE: usize = 128;
+                let snapshot = client.snapshot()?;
+                let mut cursor: Option<Vec<u8>> = None;
+                let mut candidates = Vec::new();
+                loop {
+                    let sequences = snapshot.scan::<SequenceTable>(
                         cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                         Bound::Unbounded,
                         PAGE,
@@ -30,65 +37,77 @@ impl Service {
                     let next = (sequences.len() == PAGE)
                         .then(|| key(&sequences.last().unwrap().aggregate_id));
                     for sequence in sequences {
-                        let lifecycle = latest(
-                            tx,
-                            &sequence.aggregate_id,
-                            &[
-                                "session.execution.started.1",
-                                "session.execution.succeeded.1",
-                                "session.execution.failed.1",
-                                "session.execution.interrupted.1",
-                            ],
-                        )?;
-                        let Some(lifecycle) = lifecycle.filter(|event| {
-                            event.type_.as_str() == Some("session.execution.started.1")
-                        }) else {
-                            continue;
-                        };
-                        let step = latest(tx, &sequence.aggregate_id, &["session.step.started.1"])?;
-                        let closed = latest(
-                            tx,
-                            &sequence.aggregate_id,
-                            &["session.step.ended.1", "session.step.failed.1"],
-                        )?;
-                        let mut error = ObjectEncoder::new()
-                            .field("type", "interrupted")
-                            .field("message", "The server stopped before this run finished")
-                            .finish();
-                        if let Some(step) = step
-                            && step.seq > lifecycle.seq
-                            && closed.is_none_or(|closed| closed.seq <= step.seq)
-                            && !settle_open_step(tx, &sequence.aggregate_id, &step, now, &error)?
+                        if latest_in_snapshot(&snapshot, &sequence.aggregate_id, LIFECYCLE_TYPES)?
+                            .is_some_and(|event| {
+                                event.type_.as_str() == Some("session.execution.started.1")
+                            })
                         {
-                            error = ObjectEncoder::new()
-                                .field("type", "recovery_invalid")
-                                .field("message", INVALID_STEP)
-                                .finish();
+                            candidates.push(sequence.aggregate_id);
                         }
-                        projector::append(
-                            tx,
-                            &NewEvent {
-                                id: projector::random_event_id()?.as_lossless().clone(),
-                                aggregate_id: sequence.aggregate_id.clone(),
-                                created: now,
-                                type_: "session.execution.failed.1".into(),
-                                data: ObjectEncoder::new()
-                                    .field("sessionID", &sequence.aggregate_id)
-                                    .field("error", &error)
-                                    .finish(),
-                            },
-                        )?;
-                        return Ok((1, Some(key(&sequence.aggregate_id))));
                     }
-                    Ok((0, next))
+                    if next.is_none() {
+                        return Ok(candidates);
+                    }
+                    cursor = next;
+                }
+            })
+            .await
+            .map_err(|_| Error::Rejected("interrupted reconciliation scan failed"))??;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let mut reconciled = 0;
+        for aggregate_id in candidates {
+            let settled = self
+                .client
+                .submit(move |tx| {
+                    let lifecycle = latest(tx, &aggregate_id, LIFECYCLE_TYPES)?;
+                    let Some(lifecycle) = lifecycle.filter(|event| {
+                        event.type_.as_str() == Some("session.execution.started.1")
+                    }) else {
+                        return Ok(false);
+                    };
+                    let step = latest(tx, &aggregate_id, &["session.step.started.1"])?;
+                    let closed = latest(
+                        tx,
+                        &aggregate_id,
+                        &["session.step.ended.1", "session.step.failed.1"],
+                    )?;
+                    let mut error = ObjectEncoder::new()
+                        .field("type", "interrupted")
+                        .field("message", "The server stopped before this run finished")
+                        .finish();
+                    if let Some(step) = step
+                        && step.seq > lifecycle.seq
+                        && closed.is_none_or(|closed| closed.seq <= step.seq)
+                        && !settle_open_step(tx, &aggregate_id, &step, now, &error)?
+                    {
+                        error = ObjectEncoder::new()
+                            .field("type", "recovery_invalid")
+                            .field("message", INVALID_STEP)
+                            .finish();
+                    }
+                    projector::append(
+                        tx,
+                        &NewEvent {
+                            id: projector::random_event_id()?.as_lossless().clone(),
+                            aggregate_id: aggregate_id.clone(),
+                            created: now,
+                            type_: "session.execution.failed.1".into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &aggregate_id)
+                                .field("error", &error)
+                                .finish(),
+                        },
+                    )?;
+                    Ok(true)
                 })?
                 .await?;
-            reconciled += settled;
-            if next.is_none() {
-                return Ok(reconciled);
+            if settled {
+                reconciled += 1;
             }
-            cursor = next;
         }
+        Ok(reconciled)
     }
 }
 
@@ -193,7 +212,7 @@ fn settle_unfinished_tools(
 
 fn latest(
     tx: &mut Write<'_>,
-    aggregate: &ycoding_schema::LosslessString,
+    aggregate: &LosslessString,
     types: &[&str],
 ) -> Result<Option<Event>, Error> {
     types
@@ -223,10 +242,39 @@ fn latest(
         .map(|events| events.into_iter().flatten().max_by_key(|event| event.seq))
 }
 
-pub(crate) fn requires_repair(
-    snapshot: &ycoding_store::Snapshot,
-    id: &LosslessString,
-) -> Result<bool, Error> {
+fn latest_in_snapshot(
+    snapshot: &Snapshot,
+    aggregate: &LosslessString,
+    types: &[&str],
+) -> Result<Option<Event>, Error> {
+    types
+        .iter()
+        .map(|type_| {
+            let prefix = tuple_key(&[
+                KeyPart::String(aggregate),
+                KeyPart::String(&(*type_).into()),
+            ]);
+            Ok(snapshot
+                .index_range::<EventTable>(
+                    "event_aggregate_type_seq_idx",
+                    IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        prefix: Some(&prefix),
+                        order: IndexOrder::Descending,
+                        after: None,
+                        limit: 1,
+                    },
+                )?
+                .into_iter()
+                .next()
+                .map(|row| row.record))
+        })
+        .collect::<Result<Vec<_>, Error>>()
+        .map(|events| events.into_iter().flatten().max_by_key(|event| event.seq))
+}
+
+pub(crate) fn requires_repair(snapshot: &Snapshot, id: &LosslessString) -> Result<bool, Error> {
     let prefix = tuple_key(&[
         KeyPart::String(id),
         KeyPart::String(&"session.execution.failed.1".into()),
@@ -246,4 +294,153 @@ pub(crate) fn requires_repair(
         let JsonValue::Object(data) = &row.record.data else { return false; };
         matches!(data.get(&"error".into()), Some(JsonValue::Object(error)) if matches!(error.get(&"type".into()), Some(JsonValue::String(kind)) if kind.as_str() == Some("recovery_invalid")))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+    use ycoding_schema::{parse_json, session_message};
+
+    #[tokio::test]
+    async fn clean_store_submits_zero_write_transactions() {
+        let store = crate::test_support::store();
+        let service = Service::new(store.client());
+        for (session, end_type, end_data) in [
+            (
+                "ses_one",
+                "session.execution.succeeded.1",
+                r#"{"sessionID":"ses_one"}"#,
+            ),
+            (
+                "ses_two",
+                "session.execution.failed.1",
+                r#"{"sessionID":"ses_two","error":{"type":"interrupted","message":"stopped"}}"#,
+            ),
+        ] {
+            service
+                .publish(NewEvent {
+                    id: format!("evt_start_{session}").into(),
+                    aggregate_id: session.into(),
+                    created: 1,
+                    type_: "session.execution.started.1".into(),
+                    data: parse_json(&format!(r#"{{"sessionID":"{session}"}}"#)).unwrap(),
+                })
+                .await
+                .unwrap();
+            service
+                .publish(NewEvent {
+                    id: format!("evt_end_{session}").into(),
+                    aggregate_id: session.into(),
+                    created: 2,
+                    type_: end_type.into(),
+                    data: parse_json(end_data).unwrap(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let hold = store
+            .client()
+            .submit(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let reconciled =
+            tokio::time::timeout(Duration::from_secs(2), service.reconcile_interrupted(10))
+                .await
+                .expect("clean reconcile_interrupted must not submit write transactions")
+                .unwrap();
+        assert_eq!(reconciled, 0);
+
+        release_tx.send(()).unwrap();
+        hold.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_sessions_are_settled_and_recheck_submits_zero_writes() {
+        let store = crate::test_support::store();
+        let service = Service::new(store.client());
+        service
+            .publish(NewEvent {
+                id: "evt_clean_start".into(),
+                aggregate_id: "ses_one".into(),
+                created: 1,
+                type_: "session.execution.started.1".into(),
+                data: parse_json(r#"{"sessionID":"ses_one"}"#).unwrap(),
+            })
+            .await
+            .unwrap();
+        service
+            .publish(NewEvent {
+                id: "evt_clean_end".into(),
+                aggregate_id: "ses_one".into(),
+                created: 2,
+                type_: "session.execution.succeeded.1".into(),
+                data: parse_json(r#"{"sessionID":"ses_one"}"#).unwrap(),
+            })
+            .await
+            .unwrap();
+        service
+            .publish(NewEvent {
+                id: "evt_open_start".into(),
+                aggregate_id: "ses_two".into(),
+                created: 3,
+                type_: "session.execution.started.1".into(),
+                data: parse_json(r#"{"sessionID":"ses_two"}"#).unwrap(),
+            })
+            .await
+            .unwrap();
+        service
+            .publish(NewEvent {
+                id: "evt_open_step".into(),
+                aggregate_id: "ses_two".into(),
+                created: 4,
+                type_: "session.step.started.1".into(),
+                data: parse_json(r#"{"sessionID":"ses_two","assistantMessageID":"msg_open","agent":"build","model":{"providerID":"local","id":"test"}}"#).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(service.reconcile_interrupted(20).await.unwrap(), 1);
+        let (_, message) = service
+            .message(&session_message::Id::new("msg_open").unwrap())
+            .unwrap()
+            .unwrap();
+        let Info::Assistant(assistant) = message else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(
+            assistant.error.unwrap().r#type.as_str(),
+            Some("interrupted")
+        );
+        assert_eq!(assistant.time.completed.unwrap().epoch_millis(), 20);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let hold = store
+            .client()
+            .submit(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let rerun = tokio::time::timeout(Duration::from_secs(2), service.reconcile_interrupted(21))
+            .await
+            .expect("second reconcile_interrupted must not submit write transactions")
+            .unwrap();
+        assert_eq!(rerun, 0);
+
+        release_tx.send(()).unwrap();
+        hold.await.unwrap();
+    }
 }

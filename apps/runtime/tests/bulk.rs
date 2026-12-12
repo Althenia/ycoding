@@ -88,42 +88,48 @@ async fn results_over_the_inline_bound_stream_as_typed_bulk_under_bulk_credit() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn results_over_the_typed_message_bound_are_refused_with_a_typed_error() {
     bounded(async {
-        let mut dispatcher = bare_dispatcher();
-        dispatcher
-            .handle("server.get", |_, _: v5::ServerGetRequest| async {
-                Ok(urls(70_000, 1_000))
-            })
-            .unwrap();
-        let environment = Arc::new(Environment {
-            services: services(LocalAuth::disabled(), false),
-            urls: Vec::new(),
-            subscriptions: ycoding_runtime::Subscriptions::default(),
-            uploads: Default::default(),
-        });
-        let descriptor = operation("server.get");
-        let settled = dispatcher
-            .invoke(
-                environment,
-                "test-connection".into(),
-                v5::Request {
-                    request_id: "1".into(),
-                    operation_id: descriptor.operation_id,
-                    scope: machine(),
-                    payload: Vec::new(),
-                },
-            )
-            .await
-            .unwrap();
-        let Settled::Result(result) = settled else {
-            panic!("an oversized message must not stream");
-        };
-        let Some(v5::result::Outcome::Error(payload)) = result.outcome else {
-            panic!("expected a typed error");
-        };
-        assert!(descriptor.error_types.contains(&payload.type_name));
-        let error = v5::InvalidRequestError::decode(payload.payload.as_slice()).unwrap();
-        assert_eq!(units(error.kind.as_ref().unwrap()), "unavailable");
-        assert!(units(&error.message).contains("typed message bound"));
+        for (count, width) in [(70_000, 1_000), (40_000, 1)] {
+            refused_over_the_typed_message_bound(count, width).await;
+        }
     })
     .await;
+}
+
+async fn refused_over_the_typed_message_bound(count: usize, width: usize) {
+    let mut dispatcher = bare_dispatcher();
+    dispatcher
+        .handle("server.get", move |_, _: v5::ServerGetRequest| async move {
+            Ok(urls(count, width))
+        })
+        .unwrap();
+    let environment = Arc::new(Environment {
+        services: services(LocalAuth::disabled(), false),
+        urls: Vec::new(),
+        subscriptions: ycoding_runtime::Subscriptions::default(),
+        uploads: Default::default(),
+    });
+    let descriptor = operation("server.get");
+    let settled = dispatcher
+        .invoke(
+            environment,
+            "test-connection".into(),
+            v5::Request {
+                request_id: "1".into(),
+                operation_id: descriptor.operation_id,
+                scope: machine(),
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let Settled::Result(result) = settled else {
+        panic!("an oversized message must not stream");
+    };
+    let Some(v5::result::Outcome::Error(payload)) = result.outcome else {
+        panic!("expected a typed error");
+    };
+    assert!(descriptor.error_types.contains(&payload.type_name));
+    let error = v5::InvalidRequestError::decode(payload.payload.as_slice()).unwrap();
+    assert_eq!(units(error.kind.as_ref().unwrap()), "unavailable");
+    assert!(units(&error.message).contains("typed message bound"));
 }

@@ -611,46 +611,18 @@ impl Executor {
             return Ok(response);
         }
         let status = response.status().as_u16();
-        let mut http = http_context(&method, url, request_headers, Some(&response));
-        let secrets = response_secrets(response.headers());
+        let response_headers = response.headers().clone();
         let raw = response.text().await;
         let read_failure = raw.as_ref().err().map(|error| reqwest_error(error, true));
-        let raw = raw
-            .ok()
-            .map(|body| redact_with(&redact_http(&body, url, request_headers), &secrets));
-        http.body_truncated = raw
-            .as_ref()
-            .is_some_and(|body| body.encode_utf16().count() > 16384);
-        http.body = raw.map(|body| {
-            body.chars()
-                .scan(0, |count, ch| {
-                    *count += ch.len_utf16();
-                    (*count <= 16384).then_some(ch)
-                })
-                .collect::<String>()
-        });
-        let prefix = format!("Provider request failed with HTTP {status}");
-        let message = if let Some(error) = &read_failure {
-            format!("{prefix}: {error}")
-        } else if let Some(body) = http.body.as_deref().filter(|body| !body.is_empty()) {
-            if body.encode_utf16().count() <= 500 {
-                format!("{prefix}: {body}")
-            } else if let Some(detail) = failure_detail(body) {
-                format!("{prefix}: {detail}")
-            } else {
-                prefix
-            }
-        } else {
-            prefix
-        };
-        let mut error = classify(Failure {
-            message,
-            status: Some(status),
-            http: Some(http),
-            ..Failure::default()
-        });
-        error.transport_kind = read_failure.and_then(|error| error.transport_kind);
-        Err(error)
+        Err(classify_http_error(
+            &method,
+            url,
+            request_headers,
+            status,
+            &response_headers,
+            raw.ok(),
+            read_failure,
+        ))
     }
     pub async fn stream(&self, request: &Request) -> Result<EventStream, Error> {
         let mut prepared = request.model.route.prepare(request)?;
@@ -852,13 +824,24 @@ impl EventStream {
                 secrets.extend(response_secrets(response.headers()));
                 error.message = redact_with(&error.message, &secrets);
                 error.code = error.code.take().map(|code| redact_with(&code, &secrets));
+                let fallback_request_id = error
+                    .provider_metadata
+                    .as_deref()
+                    .and_then(|value| json::get(value, "anthropic"))
+                    .and_then(|value| json::get(value, "requestId"))
+                    .and_then(json::text)
+                    .map(|id| redact_with(id, &secrets));
                 error.http.get_or_insert_with(|| {
-                    Box::new(http_context(
+                    let mut context = http_context(
                         &reqwest::Method::POST,
                         &self.redaction.url,
                         &self.redaction.headers,
                         Some(response),
-                    ))
+                    );
+                    if context.request_id.is_none() {
+                        context.request_id = fallback_request_id;
+                    }
+                    Box::new(context)
                 });
                 tracing::debug!(
                     protocol = self.redaction.protocol,
@@ -1274,19 +1257,84 @@ fn rate_limit_header(name: &str) -> bool {
         || name.starts_with("anthropic-ratelimit-")
 }
 
+pub(crate) fn classify_http_error(
+    method: &reqwest::Method,
+    url: &Url,
+    request_headers: &HeaderMap,
+    status: u16,
+    response_headers: &HeaderMap,
+    raw_body: Option<String>,
+    read_failure: Option<Error>,
+) -> Error {
+    let mut http = http_context_parts(
+        method,
+        url,
+        request_headers,
+        Some((status, response_headers)),
+    );
+    let secrets = response_secrets(response_headers);
+    let raw = raw_body.map(|body| redact_with(&redact_http(&body, url, request_headers), &secrets));
+    http.body_truncated = raw
+        .as_ref()
+        .is_some_and(|body| body.encode_utf16().count() > 16384);
+    http.body = raw.map(|body| {
+        body.chars()
+            .scan(0, |count, ch| {
+                *count += ch.len_utf16();
+                (*count <= 16384).then_some(ch)
+            })
+            .collect::<String>()
+    });
+    let prefix = format!("Provider request failed with HTTP {status}");
+    let message = if let Some(error) = &read_failure {
+        format!("{prefix}: {error}")
+    } else if let Some(body) = http.body.as_deref().filter(|body| !body.is_empty()) {
+        if body.encode_utf16().count() <= 500 {
+            format!("{prefix}: {body}")
+        } else if let Some(detail) = failure_detail(body) {
+            format!("{prefix}: {detail}")
+        } else {
+            prefix
+        }
+    } else {
+        prefix
+    };
+    let mut error = classify(Failure {
+        message,
+        status: Some(status),
+        http: Some(http),
+        ..Failure::default()
+    });
+    error.transport_kind = read_failure.and_then(|error| error.transport_kind);
+    error
+}
+
 fn http_context(
     method: &reqwest::Method,
     url: &Url,
     request_headers: &HeaderMap,
     response: Option<&reqwest::Response>,
 ) -> HttpContext {
+    http_context_parts(
+        method,
+        url,
+        request_headers,
+        response.map(|response| (response.status().as_u16(), response.headers())),
+    )
+}
+
+fn http_context_parts(
+    method: &reqwest::Method,
+    url: &Url,
+    request_headers: &HeaderMap,
+    response: Option<(u16, &HeaderMap)>,
+) -> HttpContext {
     let (response_headers, rate_limit) = response.map_or_else(
         || (BTreeMap::new(), None),
-        |response| {
+        |(_, headers)| {
             let mut secrets = http_secrets(url, request_headers);
-            secrets.extend(response_secrets(response.headers()));
-            let limits = response
-                .headers()
+            secrets.extend(response_secrets(headers));
+            let limits = headers
                 .iter()
                 .filter_map(|(name, value)| {
                     if !rate_limit_header(name.as_str()) || value.is_sensitive() {
@@ -1299,7 +1347,7 @@ fn http_context(
                 })
                 .collect();
             (
-                redact_headers(response.headers())
+                redact_headers(headers)
                     .into_iter()
                     .map(|(key, value)| (key, redact_with(&value, &secrets)))
                     .collect::<BTreeMap<_, _>>(),
@@ -1321,7 +1369,7 @@ fn http_context(
         method: method.to_string(),
         url: redact_url(url.as_str()),
         request_headers: redact_headers(request_headers),
-        status: response.map(|response| response.status().as_u16()),
+        status: response.map(|(status, _)| status),
         response_headers,
         body: None,
         body_truncated: false,

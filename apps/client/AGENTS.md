@@ -5,7 +5,7 @@
 ## Owns
 
 - `Endpoint` resolution (`explicit`, `managed`, `registered`, `private`), the authenticated health check and certificate pinning.
-- `Client::connect`, `call`, `subscribe`, `supports_tracks`, `subscribe_index`, `subscribe_session` and `shutdown`, the `Scope` and `Domain` types, `Error`, and cursor and resynchronization signals.
+- `Client::connect`, `call`, `subscribe`, `supports_tracks`, `subscribe_index`, `subscribe_session`, `subscribe_session_log` and `shutdown`, the `Scope` and `Domain` types, `Error`, and cursor and resynchronization signals.
 - Client-side read helpers: the lifecycle and recall folds, the subgroup-independent `live_deltas::LiveOverlay` delta overlay, the terminal (PTY) request helpers, editor drafts and editor selection, and the executor `Backend` with its native and Codex mappings.
 
 It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`), screens or key handling (`apps/tui`, `apps/desktop`), or anything a runtime decides.
@@ -14,7 +14,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 
 | Path | Responsibility |
 | --- | --- |
-| `src/lib.rs` | `Client`, `Error`, `Scope`, `Location`, `Subscription`, `subscribe_index`, `subscribe_session` |
+| `src/lib.rs` | `Client`, `Error`, `Scope`, `Location`, `Subscription`, `subscribe_index`, `subscribe_session`, `subscribe_session_log` |
 | `src/endpoint.rs` | Endpoint kinds, registration identity checks, health parsing, digest pinning, MoQ dial |
 | `src/driver.rs` | The connection task: sends, settles, per-subscription/per-track event budgets, dynamic MoQ tracks, and resynchronization |
 | `src/wire.rs` | Operation lookup by descriptor name, request encoding, log, index and event stream plans |

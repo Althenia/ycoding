@@ -21,6 +21,7 @@ export type ModelOption = {
   readonly variants: readonly string[]
   readonly enabled?: boolean
   readonly profiles?: readonly { readonly name: string; readonly active: boolean; readonly variants?: readonly string[] }[]
+  readonly speed?: { readonly base: string; readonly tier: "fast" | "ultrafast" }
 }
 
 type CommandOption = { readonly name: string; readonly description?: string }
@@ -110,7 +111,11 @@ export function readCatalog(value: unknown): CatalogView | undefined {
         const variants = Array.isArray(item.variants) ? item.variants.filter((variant): variant is string => typeof variant === "string" && variant.length > 0) : undefined
         return [{ name: text(item.name)!, active: item.active, ...(variants === undefined ? {} : { variants }) }]
       }) : undefined
+      const speed = record(entry.speed)
+      const tier = speed?.tier
+      const speedView = speed && text(speed.base) && (tier === "fast" || tier === "ultrafast") ? { base: text(speed.base)!, tier: tier === "fast" ? "fast" as const : "ultrafast" as const } : undefined
       return [{ providerID: text(entry.providerID)!, id: text(entry.id)!, name: text(entry.name)!, variants: entry.variants,
+        ...(speedView === undefined ? {} : { speed: speedView }),
         ...(typeof entry.enabled === "boolean" ? { enabled: entry.enabled } : {}),
         ...(profiles === undefined ? {} : { profiles }),
         ...(text(entry.providerName) === undefined ? {} : { providerName: text(entry.providerName) }) }]

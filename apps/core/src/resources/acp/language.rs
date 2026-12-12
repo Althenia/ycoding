@@ -106,6 +106,10 @@ impl Protocol for AcpProtocol {
 
     fn lower(&self, request: &llm::Request) -> Result<JsonValue, ycoding_ai::Error> {
         let mut request = request.clone();
+        let tool_choice_none = request.tool_choice == Some(llm::ToolChoice::None);
+        if tool_choice_none {
+            request.tools.clear();
+        }
         let base_sections: Vec<String> = request
             .system
             .iter()
@@ -120,7 +124,7 @@ impl Protocol for AcpProtocol {
             downstream::ProviderKind::Antigravity,
             &base_sections,
             &tool_names,
-            request.tool_choice == Some(llm::ToolChoice::None),
+            tool_choice_none,
         );
         request.system = vec![llm::TextPart::from(LosslessString::from(composed))];
         let mut system_updates = Vec::new();
@@ -184,8 +188,8 @@ impl Protocol for AcpProtocol {
         Ok(body)
     }
 
-    fn parser(&self, request: &llm::Request) -> Box<dyn StreamParser> {
-        ycoding_ai::ai_sdk::Protocol.parser(request)
+    fn parser(&self, _: &llm::Request) -> Box<dyn StreamParser> {
+        ycoding_ai::ai_sdk::downstream_parser()
     }
 
     fn terminal(&self, event: &JsonValue) -> bool {
@@ -474,11 +478,20 @@ async fn run(
         _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
         slot = conversation.live.lock() => slot,
     };
+    let text_only = tools.is_empty();
+    let effective_host = if text_only {
+        host.for_text_only()
+    } else {
+        host.clone()
+    };
     let mut recycled = None;
     let reused = match slot.take() {
         Some(SessionSlot::Idle(provider)) => {
             if provider.connection.client.is_closed() {
                 let _ = provider.connection.shutdown().await;
+            } else if host.ensure_not_denied(&context).is_err() {
+                let _ = provider.connection.shutdown().await;
+                return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
             } else {
                 recycled = Some(provider);
             }
@@ -502,6 +515,10 @@ async fn run(
                 results,
                 deferred_context,
             }) => {
+                if host.ensure_not_denied(&context).is_err() {
+                    previous.cancel().await;
+                    return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                }
                 if let Err(reason) = previous
                     .pending
                     .deliver_matched(results, |mcp| previous.name_map.logical_from_mcp(mcp))
@@ -512,22 +529,59 @@ async fn run(
                 previous.deferred_context |= deferred_context;
                 Some(previous)
             }
-            Ok(Resume::Turn(text)) => {
-                previous.prompt = Some(prompt_text(
+            Ok(Resume::Turn { text, images }) => {
+                if host.ensure_not_denied(&context).is_err() {
+                    previous.cancel().await;
+                    return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                }
+                if !images.is_empty() && !previous.provider.connection.client.accepts_images() {
+                    if let Some(rejection) =
+                        prompt_rejection(&history, &input.current_user_inputs, false)
+                    {
+                        tracing::warn!(%rejection, "ACP prompt rejected locally");
+                    } else {
+                        tracing::warn!(
+                            method = "session/prompt",
+                            protocol = "v1",
+                            branch = PromptRejectionBranch::ImagesNotNegotiated.as_str(),
+                            images_negotiated = false,
+                            "ACP prompt rejected locally"
+                        );
+                    }
+                    *slot = Some(SessionSlot::Live(previous));
+                    return Err(PromptRejectionBranch::ImagesNotNegotiated.error());
+                }
+                previous.context = None;
+                previous.prompt = Some(prompt_blocks(
                     &previous.provider.connection.client,
                     &previous.session,
-                    text,
+                    prompt_content_blocks(text, images),
                 ));
                 Some(previous)
             }
             Ok(Resume::Fresh(reason)) => {
-                tracing::info!(reason, "ACP conversation opens a new provider session");
                 let had_pending = !previous.pending.is_empty();
+                if !had_pending
+                    && let Some(rejection) =
+                        prompt_rejection(&history, &input.current_user_inputs, true)
+                {
+                    if host.ensure_not_denied(&context).is_err() {
+                        previous.cancel().await;
+                        return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                    }
+                    tracing::warn!(%rejection, "ACP prompt rejected locally");
+                    *slot = Some(SessionSlot::Live(previous));
+                    return Err(rejection.branch.error());
+                }
+                tracing::info!(reason, "ACP conversation opens a new provider session");
                 if had_pending {
                     previous.pending.cancel_all(reason);
                 }
                 if previous.provider.connection.client.is_closed() {
                     previous.cancel().await;
+                } else if host.ensure_not_denied(&context).is_err() {
+                    previous.cancel().await;
+                    return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
                 } else {
                     match previous.close().await {
                         Ok(provider) => recycled = Some(provider),
@@ -548,6 +602,13 @@ async fn run(
     let mut live = if let Some(live) = reused {
         live
     } else {
+        if let Some(rejection) = prompt_rejection(&history, &input.current_user_inputs, true) {
+            if let Some(provider) = recycled {
+                *slot = Some(SessionSlot::Idle(provider));
+            }
+            tracing::warn!(%rejection, "ACP prompt rejected locally");
+            return Err(rejection.branch.error());
+        }
         let logical_names = tools
             .iter()
             .map(|tool| {
@@ -609,7 +670,20 @@ async fn run(
         let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
         let prepared_connection = match recycled {
             Some(connection) => Some(connection),
-            None => prepared.lock().await.take(),
+            None => match prepared.lock().await.take() {
+                Some(provider) if !provider.connection.client.is_closed() => {
+                    if host.ensure_not_denied(&context).is_err() {
+                        let _ = provider.connection.shutdown().await;
+                        return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                    }
+                    Some(provider)
+                }
+                Some(provider) => {
+                    let _ = provider.connection.shutdown().await;
+                    None
+                }
+                None => None,
+            },
         };
         let mut provider = match prepared_connection {
             Some(prepared) => prepared,
@@ -617,12 +691,15 @@ async fn run(
                 let (connection, capacity, initialized) = tokio::select! {
                     biased;
                     _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
-                    result = host.prepare(selection.clone(), &context) => {
+                    result = effective_host.prepare(selection.clone(), &context) => {
                         result.map_err(|cause| match cause {
                             Error::AuthenticationRequired => ycoding_ai::Error::new(
                                 ycoding_ai::provider_error::Reason::Authentication,
                                 "ACP provider authentication is required",
                             ),
+                            Error::Permission => {
+                                ycoding_ai::Error::output(Error::Permission.to_string())
+                            }
                             _ => failed("provider could not prepare a new connection"),
                         })?
                     }
@@ -644,6 +721,15 @@ async fn run(
             return Err(failed(
                 "provider does not support appending system instructions",
             ));
+        }
+        if let Some(rejection) = prompt_rejection(
+            &history,
+            &input.current_user_inputs,
+            provider.connection.client.accepts_images(),
+        ) {
+            *slot = Some(SessionSlot::Idle(provider));
+            tracing::warn!(%rejection, "ACP prompt rejected locally");
+            return Err(rejection.branch.error());
         }
         let request = build_session_request(&host.spawn.cwd, mcp, &system, &system_updates)?;
         let session = async {
@@ -693,12 +779,19 @@ async fn run(
                     .map_err(|_| failed("could not finish provider session setup"))?;
             }
         }
-        let pending = send_prompt(
+        let pending = match send_prompt(
             &provider.connection.client,
             &session,
             &history,
             &input.current_user_inputs,
-        )?;
+        ) {
+            Ok(pending) => pending,
+            Err(error) => {
+                let _ = provider.connection.close_session(&session).await;
+                let _ = provider.connection.shutdown().await;
+                return Err(error);
+            }
+        };
         Live {
             provider,
             bridge,
@@ -855,16 +948,190 @@ fn send_prompt(
     history: &[Value],
     current_user_inputs: &[usize],
 ) -> Result<Prompt, ycoding_ai::Error> {
-    let invalid =
-        || ycoding_ai::Error::output("ACP provider session failed: invalid user message format");
-    let text = current_user_prompt(history, current_user_inputs, user_text).ok_or_else(invalid)?;
-    Ok(prompt_text(client, session, text))
+    if let Some(rejection) = prompt_rejection(history, current_user_inputs, client.accepts_images())
+    {
+        tracing::warn!(%rejection, "ACP prompt rejected locally");
+        return Err(rejection.branch.error());
+    }
+    let text =
+        current_user_prompt(history, current_user_inputs, user_prompt_text).ok_or_else(|| {
+            ycoding_ai::Error::output("ACP provider session failed: invalid user message format")
+        })?;
+    let images = current_user_images(history, current_user_inputs);
+    Ok(prompt_blocks(
+        client,
+        session,
+        prompt_content_blocks(text, images),
+    ))
 }
 
 #[cfg(unix)]
-fn prompt_text(client: &Client, session: &schema::SessionId, text: String) -> Prompt {
-    let request =
-        schema::PromptRequest::new(session.clone(), vec![schema::ContentBlock::from(text)]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptRejectionBranch {
+    NoHistory,
+    NoCurrentInput,
+    LastRole,
+    UnreadablePart,
+    SelectionUnmatched,
+    EmptyText,
+    ImagesNotNegotiated,
+}
+
+#[cfg(unix)]
+impl PromptRejectionBranch {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoHistory => "no_history",
+            Self::NoCurrentInput => "no_current_input",
+            Self::LastRole => "last_role",
+            Self::UnreadablePart => "unreadable_part",
+            Self::SelectionUnmatched => "selection_unmatched",
+            Self::EmptyText => "empty_text",
+            Self::ImagesNotNegotiated => "images_not_negotiated",
+        }
+    }
+
+    fn error(self) -> ycoding_ai::Error {
+        let detail = match self {
+            Self::NoHistory => "conversation history is empty",
+            Self::NoCurrentInput => "missing current user input",
+            Self::LastRole => "conversation does not end with user input or tool results",
+            Self::UnreadablePart => "user message contains unsupported content",
+            Self::SelectionUnmatched => "current user input selection is invalid",
+            Self::EmptyText => "user message is empty",
+            Self::ImagesNotNegotiated => "the provider did not negotiate image prompts",
+        };
+        ycoding_ai::Error::output(format!("ACP provider session failed: {detail}"))
+    }
+}
+
+#[cfg(unix)]
+fn part_order_code(part: &Value) -> char {
+    if part["type"] == "text" && part["text"].is_string() {
+        't'
+    } else if image_part(part).is_some() {
+        'i'
+    } else {
+        'o'
+    }
+}
+
+#[cfg(unix)]
+fn prompt_rejection(
+    history: &[Value],
+    current_user_inputs: &[usize],
+    images_negotiated: bool,
+) -> Option<PromptRejection> {
+    let last_role = history.last().map(|entry| entry["role"].as_str());
+    let last = match last_role {
+        None => "none",
+        Some(Some("user")) => "user",
+        Some(Some("assistant")) => "assistant",
+        Some(Some("tool")) => "tool",
+        Some(_) => "other",
+    };
+    let mut users = 0usize;
+    let mut order = String::new();
+    let mut selected = current_user_inputs.iter().copied().peekable();
+    let mut unreadable = false;
+    let mut has_images = false;
+    let mut current = Vec::new();
+    for message in history {
+        if message["role"] == "user" {
+            let index = users;
+            users += 1;
+            if selected.next_if_eq(&index).is_some() {
+                match message["content"].as_array() {
+                    Some(parts) => {
+                        for part in parts {
+                            let code = part_order_code(part);
+                            order.push(code);
+                            if code == 'i' {
+                                has_images = true;
+                            }
+                        }
+                    }
+                    None => order.push('o'),
+                }
+                match user_prompt_text(message) {
+                    Some(text) => current.push(text),
+                    None => unreadable = true,
+                }
+            }
+        }
+    }
+    let unmatched = selected.peek().is_some();
+    let branch = if history.is_empty() {
+        PromptRejectionBranch::NoHistory
+    } else if current_user_inputs.is_empty() {
+        PromptRejectionBranch::NoCurrentInput
+    } else if !matches!(last_role, Some(Some("user" | "tool"))) {
+        PromptRejectionBranch::LastRole
+    } else if unreadable {
+        PromptRejectionBranch::UnreadablePart
+    } else if unmatched {
+        PromptRejectionBranch::SelectionUnmatched
+    } else if current.join("\n\n").trim().is_empty() {
+        PromptRejectionBranch::EmptyText
+    } else if has_images && !images_negotiated {
+        PromptRejectionBranch::ImagesNotNegotiated
+    } else {
+        return None;
+    };
+    Some(PromptRejection {
+        branch,
+        last,
+        selected: current_user_inputs.len(),
+        users,
+        order,
+        images_negotiated,
+    })
+}
+
+#[cfg(unix)]
+struct PromptRejection {
+    branch: PromptRejectionBranch,
+    last: &'static str,
+    selected: usize,
+    users: usize,
+    order: String,
+    images_negotiated: bool,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for PromptRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "method=session/prompt protocol=v1 branch={} last={} selected={} users={} order={} images_negotiated={}",
+            self.branch.as_str(),
+            self.last,
+            self.selected,
+            self.users,
+            self.order,
+            self.images_negotiated,
+        )
+    }
+}
+
+#[cfg(unix)]
+fn prompt_content_blocks(text: String, images: Vec<(String, String)>) -> Vec<schema::ContentBlock> {
+    let mut blocks = vec![schema::ContentBlock::from(text)];
+    blocks.extend(
+        images
+            .into_iter()
+            .map(|(mime, data)| schema::ContentBlock::Image(schema::ImageContent::new(data, mime))),
+    );
+    blocks
+}
+
+#[cfg(unix)]
+fn prompt_blocks(
+    client: &Client,
+    session: &schema::SessionId,
+    blocks: Vec<schema::ContentBlock>,
+) -> Prompt {
+    let request = schema::PromptRequest::new(session.clone(), blocks);
     let request = match request.to_untyped_message() {
         Ok(request) => request,
         Err(error) => return Box::pin(std::future::ready(Err(error))),
@@ -905,8 +1172,11 @@ enum Resume {
         results: Vec<(String, String, downstream::ToolResultPayload)>,
         deferred_context: bool,
     },
-    /// Start the next prompt on the same session with only the new user text.
-    Turn(String),
+    /// Start the next prompt on the same session with only the new user prompt content.
+    Turn {
+        text: String,
+        images: Vec<(String, String)>,
+    },
     /// The conversation diverged from the session (edit, revert, compaction, changed
     /// instructions or tools) or the agent exited: open a new session with history.
     Fresh(&'static str),
@@ -1021,14 +1291,23 @@ fn resume_state(
     }
     let mut index = before;
     let mut current = Vec::new();
+    let mut images = Vec::new();
     let mut matched_inputs = 0;
     for message in tail {
         match message["role"].as_str() {
             Some("assistant") if current.is_empty() => {}
             Some("user") => {
-                let Some(text) = user_text(message) else {
+                let Some(text) = user_prompt_text(message) else {
                     return Ok(Resume::Fresh("the conversation changed"));
                 };
+                if let Some(parts) = message["content"].as_array() {
+                    images.extend(
+                        parts
+                            .iter()
+                            .filter_map(image_part)
+                            .map(|(mime, data)| (mime.to_owned(), data.to_owned())),
+                    );
+                }
                 if current_user_inputs.contains(&index) {
                     matched_inputs += 1;
                 }
@@ -1045,21 +1324,45 @@ fn resume_state(
     {
         return Ok(Resume::Fresh("the conversation changed"));
     }
-    Ok(Resume::Turn(text))
+    Ok(Resume::Turn { text, images })
 }
 
 #[cfg(unix)]
-fn user_text(message: &Value) -> Option<String> {
+fn image_part(part: &Value) -> Option<(&str, &str)> {
+    let mime = part["mediaType"]
+        .as_str()
+        .filter(|mime| mime.starts_with("image/"))?;
+    (part["type"] == "file").then_some(())?;
+    let data = part["data"].as_str().filter(|data| !data.is_empty())?;
+    Some((mime, data))
+}
+
+#[cfg(unix)]
+fn user_prompt_text(message: &Value) -> Option<String> {
     let parts = message["content"]
         .as_array()?
         .iter()
-        .map(|part| {
-            (part["type"] == "text")
-                .then(|| part["text"].as_str())
-                .flatten()
+        .map(|part| match image_part(part) {
+            Some((mime, _)) => Some(format!("[image: {mime}]")),
+            None => (part["type"] == "text")
+                .then(|| part["text"].as_str().map(str::to_owned))
+                .flatten(),
         })
         .collect::<Option<Vec<_>>>()?;
     Some(parts.join("\n"))
+}
+
+#[cfg(unix)]
+fn current_user_images(history: &[Value], current_user_inputs: &[usize]) -> Vec<(String, String)> {
+    history
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .enumerate()
+        .filter(|(index, _)| current_user_inputs.contains(index))
+        .flat_map(|(_, message)| message["content"].as_array().into_iter().flatten())
+        .filter_map(image_part)
+        .map(|(mime, data)| (mime.to_owned(), data.to_owned()))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -1257,20 +1560,27 @@ fn token_count(value: &Value) -> Option<u64> {
 
 #[cfg(unix)]
 fn prompt_usage(usage: &Value) -> Option<Value> {
-    let optional = |key| match usage.get(key) {
-        None | Some(Value::Null) => Some(None),
-        Some(value) => token_count(value).map(Some),
-    };
-    let uncached = token_count(&usage["inputTokens"])?;
-    let output = token_count(&usage["outputTokens"])?;
-    let read = optional("cachedReadTokens")?;
-    let write = optional("cachedWriteTokens")?;
-    let reasoning = optional("thoughtTokens")?;
-    let _ = optional("totalTokens")?;
-    let input = uncached + read.unwrap_or(0) + write.unwrap_or(0);
-    if input + output > MAX_TOKEN_COUNT || reasoning.is_some_and(|count| count > output) {
+    let count = |key| usage.get(key).and_then(token_count);
+    let uncached = count("inputTokens");
+    let output = count("outputTokens");
+    let read = count("cachedReadTokens");
+    let write = count("cachedWriteTokens");
+    let reasoning = count("thoughtTokens");
+    if [uncached, output, read, write, reasoning]
+        .iter()
+        .all(Option::is_none)
+    {
         return None;
     }
+    let sum = |values: [Option<u64>; 3]| {
+        values
+            .into_iter()
+            .flatten()
+            .try_fold(0u64, |total, value| total.checked_add(value))
+            .filter(|&total| total <= MAX_TOKEN_COUNT)
+    };
+    let input = uncached.and_then(|uncached| sum([Some(uncached), read, write]));
+    let output = output.and_then(|output| sum([Some(output), reasoning, None]));
     Some(json!({
         "inputTokens":{"total":input,"noCache":uncached,"cacheRead":read,"cacheWrite":write},
         "outputTokens":{"total":output,"reasoning":reasoning}
@@ -1346,10 +1656,12 @@ fn permission_call(
             && name_map.logical_from_mcp(suffix).is_some()
         {
             suffix
-        } else if rest
-            .strip_prefix("app_")
-            .is_some_and(|tool| !tool.is_empty())
-        {
+        } else if rest.strip_prefix("app_").is_some_and(|tool| {
+            !tool.is_empty()
+                && tool
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }) {
             return Some(PermissionAction::Passthrough);
         } else {
             return None;
@@ -1636,7 +1948,7 @@ async fn finish_pump_response(
         }
     }
     let response = response
-        .map_err(|_| failed("prompt was rejected"))
+        .map_err(classify_prompt_error)
         .and_then(|response| {
             if response.stop_reason != schema::StopReason::Cancelled && permissions.has_pending() {
                 return Err(failed("prompt ended before permitted tools ran"));
@@ -1650,6 +1962,93 @@ async fn finish_pump_response(
         response,
         context: state.context,
     })
+}
+
+#[cfg(unix)]
+fn classify_prompt_error(error: agent_client_protocol::Error) -> ycoding_ai::Error {
+    use ycoding_ai::provider_error::{Failure, Reason, classify};
+
+    if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+        return ycoding_ai::Error::new(
+            Reason::Authentication,
+            "ACP provider authentication is required",
+        );
+    }
+    if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED {
+        return ycoding_ai::Error::interrupted();
+    }
+    let data_message = error.data.as_ref().and_then(|data| {
+        data.as_str()
+            .or_else(|| data.get("message").and_then(Value::as_str))
+            .or_else(|| data.get("error").and_then(Value::as_str))
+            .or_else(|| data.pointer("/error/message").and_then(Value::as_str))
+    });
+    let combined = match data_message {
+        Some(detail) if !detail.is_empty() && !error.message.contains(detail) => {
+            format!("{}: {detail}", error.message)
+        }
+        _ => error.message.clone(),
+    };
+    let lower = combined.to_ascii_lowercase();
+    let status = error
+        .data
+        .as_ref()
+        .and_then(|data| {
+            data.get("status")
+                .or_else(|| data.get("httpStatus"))
+                .or_else(|| data.get("http_status"))
+                .or_else(|| data.pointer("/error/status"))
+        })
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (100..=599).contains(code));
+    let mut code = error
+        .data
+        .as_ref()
+        .and_then(|data| {
+            data.get("code")
+                .or_else(|| data.get("type"))
+                .or_else(|| data.pointer("/error/code"))
+                .or_else(|| data.pointer("/error/type"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if code.is_none() {
+        if lower.contains("insufficient quota")
+            || lower.contains("quota exceeded")
+            || lower.contains("credits exhausted")
+            || lower.contains("billing")
+        {
+            code = Some("insufficient_quota".into());
+        } else if lower.contains("not logged in")
+            || lower.contains("authentication required")
+            || lower.contains("please sign in")
+            || lower.contains("unauthenticated")
+        {
+            code = Some("authentication_error".into());
+        }
+    }
+    let mut classified = classify(Failure {
+        message: combined,
+        status,
+        code,
+        ..Failure::default()
+    });
+    if classified.reason == Reason::UnknownProvider {
+        return ycoding_ai::Error::output("ACP provider protocol failed: prompt was rejected");
+    }
+    classified.message = match classified.reason {
+        Reason::Authentication => "ACP provider authentication is required".into(),
+        Reason::QuotaExceeded => "ACP provider quota exceeded".into(),
+        Reason::RateLimit => "ACP provider rate limit exceeded".into(),
+        Reason::ProviderInternal => {
+            "ACP provider encountered an internal or overloaded error".into()
+        }
+        Reason::ContentPolicy => "ACP provider blocked the request by content policy".into(),
+        Reason::InvalidRequest => "ACP provider rejected the request as invalid".into(),
+        _ => "ACP provider protocol failed: prompt was rejected".into(),
+    };
+    classified
 }
 
 #[cfg(unix)]

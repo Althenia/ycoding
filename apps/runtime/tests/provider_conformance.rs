@@ -1068,6 +1068,7 @@ acp)
   [ "$4" = --disable-telemetry ] && [ "$#" -eq 4 ] || exit 1
   case "$2" in
   *'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
+  '{{"modelProvider":"","useG1Credits":false}}') ;;
   *) exit 1 ;;
   esac
   case "$PWD" in */ycoding-antigravity-*|{}|{}) ;; *) exit 1 ;; esac
@@ -2013,10 +2014,9 @@ fn synthesize_node(schema: &Value, root_defs: &Value, depth: usize) -> Value {
         let mut merged = merge_objects(chosen, &constraints);
         if merged.get("type").is_none()
             && let Some(parent_type) = map.get("type")
+            && let Some(obj) = merged.as_object_mut()
         {
-            if let Some(obj) = merged.as_object_mut() {
-                obj.insert("type".to_owned(), parent_type.clone());
-            }
+            obj.insert("type".to_owned(), parent_type.clone());
         }
         return synthesize_node(&merged, root_defs, depth + 1);
     }
@@ -2613,10 +2613,10 @@ async fn wait_for_event(
                 panic!("execution failed unexpectedly: {}", stringify_json(&event));
             }
             if kind == Some(expected_kind) {
-                if let Some(needle) = needle {
-                    if !stringify_json(&event).contains(needle) {
-                        continue;
-                    }
+                if let Some(needle) = needle
+                    && !stringify_json(&event).contains(needle)
+                {
+                    continue;
                 }
                 return event;
             }
@@ -2802,12 +2802,11 @@ fn max_tool_calls_in_any_step(events: &[JsonValue], tool_name: &str) -> usize {
                 best = best.max(current);
                 current = 0;
             }
-            Some("session.tool.input.started") => {
+            Some("session.tool.input.started")
                 if json_optional(json_field(event, "data"), "name").and_then(json_str)
-                    == Some(tool_name)
-                {
-                    current += 1;
-                }
+                    == Some(tool_name) =>
+            {
+                current += 1;
             }
             _ => {}
         }
@@ -2887,7 +2886,7 @@ fn resolve_claude_profile_dir(home: &Path) -> Option<PathBuf> {
             None
         })
         .collect();
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     candidates.into_iter().next().map(|(_, path)| path)
 }
 

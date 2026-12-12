@@ -1238,32 +1238,36 @@ impl Service {
     }
 
     pub async fn reconcile(&self, now: i64) -> Result<usize, Error> {
-        let mut delivered = 0;
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let sessions = {
-                let snapshot = self.sessions.client.snapshot()?;
-                let rows = snapshot.scan::<SessionTable>(
-                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
-                    128,
-                )?;
-                let Some(last) = rows.last() else {
-                    return Ok(delivered);
-                };
-                after = Some(key(&last.id));
+        let client = self.sessions.client.clone();
+        let sessions =
+            tokio::task::spawn_blocking(move || -> Result<Vec<LosslessString>, StoreError> {
+                let snapshot = client.snapshot()?;
+                let mut after: Option<Vec<u8>> = None;
                 let mut decided = Vec::new();
-                for row in rows {
-                    if review_fold::has_decided(&snapshot, &row.id)? {
-                        decided.push(row.id);
+                loop {
+                    let rows = snapshot.scan::<SessionTable>(
+                        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                        Bound::Unbounded,
+                        128,
+                    )?;
+                    let Some(last) = rows.last() else {
+                        return Ok(decided);
+                    };
+                    after = Some(key(&last.id));
+                    for row in rows {
+                        if review_fold::has_decided(&snapshot, &row.id)? {
+                            decided.push(row.id);
+                        }
                     }
                 }
-                decided
-            };
-            for session in sessions {
-                delivered += self.reconcile_session(session, now).await?;
-            }
+            })
+            .await
+            .map_err(|_| StoreError::Rejected("review reconciliation scan failed"))??;
+        let mut delivered = 0;
+        for session in sessions {
+            delivered += self.reconcile_session(session, now).await?;
         }
+        Ok(delivered)
     }
 
     async fn reconcile_session(&self, session: LosslessString, now: i64) -> Result<usize, Error> {

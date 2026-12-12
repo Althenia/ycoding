@@ -180,21 +180,22 @@ impl Notifications {
         }
         let mut needs = BTreeMap::new();
         let mut requests = BTreeSet::new();
-        let mut need = |id: &LosslessString, kind: v5::AttentionNeed| {
-            if let Some(root) = root(id, &sessions) {
-                if let Ok(id) = session::Id::new(id.clone()) {
-                    requests.insert(id);
+        let mut record_need =
+            |id: &LosslessString, kind: v5::AttentionNeed, track_location: bool| {
+                if let Some(root) = root(id, &sessions) {
+                    if track_location && let Ok(id) = session::Id::new(id.clone()) {
+                        requests.insert(id);
+                    }
+                    needs
+                        .entry(root)
+                        .and_modify(|current: &mut v5::AttentionNeed| {
+                            if (kind as i32) < (*current as i32) {
+                                *current = kind;
+                            }
+                        })
+                        .or_insert(kind);
                 }
-                needs
-                    .entry(root)
-                    .and_modify(|current: &mut v5::AttentionNeed| {
-                        if (kind as i32) < (*current as i32) {
-                            *current = kind;
-                        }
-                    })
-                    .or_insert(kind);
-            }
-        };
+            };
         for members in locations.values() {
             if members.is_empty() {
                 continue;
@@ -205,19 +206,18 @@ impl Notifications {
                 .map_err(|_| Error::Transport)?;
             for services in core.locations.policy_sets(&services.info) {
                 for request in services.permissions.list() {
-                    need(
+                    record_need(
                         request.session_id.as_lossless(),
                         v5::AttentionNeed::Permission,
+                        true,
                     );
                 }
                 for request in services.questions.list() {
-                    need(
+                    record_need(
                         request.session_id.as_lossless(),
                         v5::AttentionNeed::Question,
+                        true,
                     );
-                }
-                for form in services.forms.list(None) {
-                    need(&form.session_id, v5::AttentionNeed::Question);
                 }
                 let mut reviewed = BTreeSet::new();
                 for member in members {
@@ -231,14 +231,27 @@ impl Notifications {
                         .for_session(member)
                         .map_err(|_| Error::Transport)?
                     {
-                        need(request.session_id.as_lossless(), v5::AttentionNeed::Review);
+                        record_need(
+                            request.session_id.as_lossless(),
+                            v5::AttentionNeed::Review,
+                            true,
+                        );
                     }
                 }
             }
         }
+        for forms in core.locations.all_form_sets() {
+            for form in forms.list(None) {
+                record_need(&form.session_id, v5::AttentionNeed::Question, false);
+            }
+        }
         for info in sessions.values().filter(|info| info.parent_id.is_none()) {
             for item in core.reviews.list(&info.id).map_err(|_| Error::Transport)? {
-                need(item.session_id.as_lossless(), v5::AttentionNeed::Review);
+                record_need(
+                    item.session_id.as_lossless(),
+                    v5::AttentionNeed::Review,
+                    true,
+                );
             }
         }
         let attention = needs

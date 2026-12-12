@@ -23,7 +23,7 @@ use rmcp::{
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     future::Future,
     path::Path,
@@ -55,7 +55,49 @@ pub const MODERN_VERSION: &str = "2026-07-28";
 const PROBE_ID: &str = "ycoding-server-discover";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_ROUNDS: usize = 10;
-static LEGACY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+const MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
+const MAX_LEGACY_ENTRIES: usize = 1024;
+
+struct LegacyCache {
+    entries: BTreeSet<String>,
+    order: VecDeque<String>,
+}
+
+impl LegacyCache {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.entries.contains(key)
+    }
+
+    fn insert(&mut self, key: String) {
+        if self.entries.contains(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_LEGACY_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.entries.remove(key) {
+            self.order.retain(|existing| existing != key);
+        }
+    }
+}
+
+static LEGACY: Mutex<LegacyCache> = Mutex::new(LegacyCache::new());
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -449,7 +491,7 @@ impl Connection {
                 }
                 let mut transport_config = StreamableHttpClientTransportConfig::with_uri(uri);
                 transport_config.retry_config = Arc::new(super::transport::SdkRetry);
-                transport_config.max_sse_event_size = usize::MAX;
+                transport_config.max_sse_event_size = MAX_SSE_EVENT_SIZE;
                 if let Some(headers) = &config.headers {
                     for (name, value) in headers.iter() {
                         transport_config.custom_headers.insert(
@@ -1436,4 +1478,23 @@ pub fn native_arguments(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(raw)
         .ok()
         .filter(Value::is_object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_cache_caps_entries_and_evicts_oldest() {
+        let mut cache = LegacyCache::new();
+        for i in 0..(MAX_LEGACY_ENTRIES + 50) {
+            cache.insert(format!("server-{i}"));
+        }
+        assert_eq!(cache.entries.len(), MAX_LEGACY_ENTRIES);
+        assert_eq!(cache.order.len(), MAX_LEGACY_ENTRIES);
+        assert!(!cache.contains("server-0"));
+        assert!(!cache.contains("server-49"));
+        assert!(cache.contains("server-50"));
+        assert!(cache.contains(&format!("server-{}", MAX_LEGACY_ENTRIES + 49)));
+    }
 }

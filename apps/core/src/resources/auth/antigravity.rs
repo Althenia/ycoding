@@ -108,6 +108,7 @@ impl Client {
             http: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
                 .timeout(TIMEOUT)
                 .build()
                 .map_err(|_| Error::InvalidCredential)?,
@@ -148,7 +149,14 @@ impl Client {
             .get("date")
             .and_then(|value| value.to_str().ok())
             .and_then(parse_http_date);
-        let body: Value = response.json().await.map_err(|_| Error::UnknownOutcome)?;
+        let bytes = response.bytes().await.map_err(|_| Error::UnknownOutcome)?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            if status.is_success() {
+                Error::UnknownOutcome
+            } else {
+                super::classify_token_error(status, None)
+            }
+        })?;
         Ok(Token {
             status,
             body,
@@ -228,7 +236,10 @@ impl Client {
                 .await?;
         }
         if !result.status.is_success() {
-            return Err(Error::Rejected);
+            return Err(super::classify_token_error(
+                result.status,
+                Some(&result.body),
+            ));
         }
         let access = result
             .body
@@ -422,7 +433,10 @@ impl Attempt {
             )
             .await?;
         if !result.status.is_success() {
-            return Err(Error::Rejected);
+            return Err(super::classify_token_error(
+                result.status,
+                Some(&result.body),
+            ));
         }
         let access = result
             .body

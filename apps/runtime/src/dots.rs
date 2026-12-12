@@ -93,6 +93,7 @@ pub(crate) struct Settings {
     pub locations: crate::Locations,
     pub git: Arc<ycoding_core::platform::git::Service>,
     pub orchestration: orchestration::Service,
+    pub coordination_runtime: Option<ycoding_core::coordination::runtime::Runtime>,
     pub reviews: review::Service,
     pub events: Feed,
     pub mcp_events: Arc<ycoding_core::mcp_events::Service>,
@@ -692,6 +693,12 @@ impl Services {
                             host.clone(),
                         )
                         .with_locations(settings.locations.clone(), settings.orchestration.clone());
+                        let dot_events = match settings.coordination_runtime.clone() {
+                            Some(runtime) => dot_events.with_board_reader(
+                                carrier::executor_rpc::dot_events::board_reader(runtime),
+                            ),
+                            None => dot_events,
+                        };
                         Ok(Self {
                             access,
                             host,

@@ -491,37 +491,7 @@ impl Client {
             false,
             move |database, fenced, _| {
                 let shared = shared.upgrade().ok_or(Error::Closed)?;
-                let mut slot = shared
-                    .database
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                slot.take();
-                let compacted = match Arc::get_mut(database) {
-                    Some(exclusive) => exclusive.compact().map(drop),
-                    None => Ok(()),
-                };
-                *slot = Some(Arc::clone(database));
-                match compacted {
-                    Ok(())
-                    | Err(
-                        CompactionError::TransactionInProgress
-                        | CompactionError::EphemeralSavepointExists
-                        | CompactionError::PersistentSavepointExists,
-                    ) => Ok(()),
-                    Err(CompactionError::Storage(error)) => {
-                        fenced.store(true, Ordering::Release);
-                        Err(
-                            if matches!(&error, redb::StorageError::Io(source)
-                                if source.get_ref().is_some_and(|inner| inner.is::<crate::budget::Exhausted>()))
-                            {
-                                Error::StorageBudgetExceeded
-                            } else {
-                                Error::CommitUncertain(redb::CommitError::Storage(error))
-                            },
-                        )
-                    }
-                    Err(_) => Err(Error::Rejected("compaction refused")),
-                }
+                try_compact(&shared, database, fenced).map(drop)
             },
             true,
             |_| {},
@@ -882,6 +852,43 @@ impl<R> Drop for Receipt<R> {
             state.cancelled = true;
         }
         state.waker = None;
+    }
+}
+
+fn try_compact(
+    shared: &Shared,
+    database: &mut Arc<Database>,
+    fenced: &AtomicBool,
+) -> Result<bool, Error> {
+    let mut slot = shared
+        .database
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    slot.take();
+    let compacted = Arc::get_mut(database).map(|exclusive| exclusive.compact().map(drop));
+    *slot = Some(Arc::clone(database));
+    drop(slot);
+    match compacted {
+        None
+        | Some(Ok(()))
+        | Some(Err(
+            CompactionError::TransactionInProgress
+            | CompactionError::EphemeralSavepointExists
+            | CompactionError::PersistentSavepointExists,
+        )) => Ok(matches!(compacted, Some(Ok(())))),
+        Some(Err(CompactionError::Storage(error))) => {
+            fenced.store(true, Ordering::Release);
+            Err(
+                if matches!(&error, redb::StorageError::Io(source)
+                    if source.get_ref().is_some_and(|inner| inner.is::<crate::budget::Exhausted>()))
+                {
+                    Error::StorageBudgetExceeded
+                } else {
+                    Error::CommitUncertain(redb::CommitError::Storage(error))
+                },
+            )
+        }
+        Some(Err(_)) => Err(Error::Rejected("compaction refused")),
     }
 }
 
@@ -3090,5 +3097,108 @@ mod tests {
         assert!(!before.same(&after));
         store.shutdown().unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn skipped_reclaim_does_not_compact_on_ordinary_writes_until_explicit_reclaim() {
+        struct Blob;
+        impl TableSpec for Blob {
+            type Record = (u64, Vec<u8>);
+            const NAME: &'static str = "test_reclaim_blob";
+            const INDEXES: &'static [IndexDefinition] = &[];
+            fn primary_key(row: &(u64, Vec<u8>)) -> Vec<u8> {
+                row.0.to_be_bytes().to_vec()
+            }
+            fn encode(row: &(u64, Vec<u8>)) -> Result<Vec<u8>, Error> {
+                let mut out = row.0.to_be_bytes().to_vec();
+                out.extend_from_slice(&row.1);
+                Ok(out)
+            }
+            fn decode(bytes: &[u8]) -> Result<(u64, Vec<u8>), Error> {
+                if bytes.len() < 8 {
+                    return Err(Error::Rejected("blob codec"));
+                }
+                let id = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                Ok((id, bytes[8..].to_vec()))
+            }
+            fn index_key(
+                _: &IndexDefinition,
+                _: &(u64, Vec<u8>),
+            ) -> Result<Option<Vec<u8>>, Error> {
+                Err(Error::UnregisteredIndex)
+            }
+        }
+        const BLOB_CATALOG: Catalog = Catalog::new(1, &[crate::TableDeclaration::of::<Blob>()]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-store-reclaim-explicit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let store = Store::initialize(
+            &path,
+            Options::core(),
+            BLOB_CATALOG,
+            Metadata::new([5; 16], 1),
+        )
+        .unwrap();
+
+        let payload = vec![9_u8; 256 * 1024];
+        store
+            .submit(move |tx| {
+                for id in 1..=32_u64 {
+                    tx.put::<Blob>(&(id, payload.clone()))?;
+                }
+                tx.put::<Blob>(&(33, b"retained".to_vec()))
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let high_water = std::fs::metadata(&path).unwrap().len();
+
+        store
+            .submit(|tx| {
+                for id in 1..=32_u64 {
+                    tx.delete::<Blob>(&id.to_be_bytes())?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let held = store.snapshot().unwrap();
+        store.reclaim().unwrap().wait().unwrap();
+        let after_skipped_reclaim = std::fs::metadata(&path).unwrap().len();
+        assert!(after_skipped_reclaim >= high_water);
+
+        drop(held);
+
+        store
+            .submit(|tx| tx.put::<Blob>(&(34, b"after-snapshot".to_vec())))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let after_ordinary_write = std::fs::metadata(&path).unwrap().len();
+        assert!(after_ordinary_write > high_water / 2);
+
+        store.reclaim().unwrap().wait().unwrap();
+        let after_explicit_reclaim = std::fs::metadata(&path).unwrap().len();
+        assert!(after_explicit_reclaim < after_ordinary_write / 2);
+        assert_eq!(
+            store
+                .snapshot()
+                .unwrap()
+                .get::<Blob>(&33_u64.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .1,
+            b"retained"
+        );
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

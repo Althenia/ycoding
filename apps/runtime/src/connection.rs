@@ -5,6 +5,7 @@ use crate::{
     dispatch::{Boxed, Bulk, Settled},
     log,
     server::Shared,
+    wire_trace::Trace,
 };
 use prost::{Message, Name};
 use std::{
@@ -36,6 +37,7 @@ const LOG_PAGE: usize = 64;
 struct Inflight {
     cancelled: Arc<AtomicBool>,
     abort: Option<AbortHandle>,
+    trace: Option<Trace>,
 }
 
 struct Transfer {
@@ -65,6 +67,7 @@ struct LiveSub {
     sub_id: String,
     session: session::Id,
     scope: v5::Scope,
+    initial_after: Option<i64>,
     next: Option<i64>,
     follow: bool,
     accepted: bool,
@@ -106,6 +109,8 @@ struct Driver {
     connection: Connection,
     shared: Arc<Shared>,
     epoch: String,
+    tracks: bool,
+    peer_contract: Option<String>,
     closed: Arc<AtomicBool>,
     started: Instant,
     inflight: HashMap<String, Inflight>,
@@ -169,6 +174,8 @@ pub(crate) async fn run(
         connection,
         shared,
         epoch,
+        tracks,
+        peer_contract: None,
         closed: Arc::new(AtomicBool::new(false)),
         started: Instant::now(),
         inflight: HashMap::new(),
@@ -244,7 +251,7 @@ pub(crate) async fn run(
                         connection = %driver.epoch,
                         initiator = "peer",
                         ?code,
-                        ?reason,
+                        reason = crate::wire_trace::close_label(&reason),
                         uptime_ms = driver.started.elapsed().as_millis() as u64,
                         streams = driver.subs.len() + driver.streams.len(),
                         "v5 peer closed the connection"
@@ -351,6 +358,9 @@ impl Driver {
                 Err(error) => self.fail(error),
             };
         };
+        if let Some(v5::frame::Body::Hello(hello)) = &frame.body {
+            self.peer_contract = Some(crate::wire_trace::contract(&hello.contract_digest));
+        }
         let ordinal = frame.delivery_ordinal;
         match self.connection.accept_incoming(&token, frame, now) {
             Ok(decisions) => self.apply(decisions, ordinal),
@@ -379,8 +389,17 @@ impl Driver {
     fn apply(&mut self, decisions: Vec<Decision>, ordinal: Option<u64>) {
         for decision in decisions {
             match decision {
-                Decision::Send(_) | Decision::Established | Decision::EventBatchReleased { .. } => {
-                }
+                Decision::Established => tracing::info!(
+                    connection = %self.epoch,
+                    mapping = if self.tracks { "tracks" } else { "legacy" },
+                    revision = limits::REVISION,
+                    version = %self.shared.environment.services.identity.version,
+                    local_contract = crate::wire_trace::local_contract(),
+                    peer_contract = self.peer_contract.as_deref(),
+                    elapsed_ms = self.now(),
+                    "v5 connection established"
+                ),
+                Decision::Send(_) | Decision::EventBatchReleased { .. } => {}
                 Decision::TrackStalled { track_id } => self.stall_track(&track_id),
                 Decision::Request(request) => {
                     self.consume(ordinal);
@@ -502,7 +521,13 @@ impl Driver {
                             .environment
                             .subscriptions
                             .remove(&self.epoch, &sub.sub_id);
-                        (sub.next, sub.follow)
+                        if sub.accepted {
+                            let _ = self.connection.release_subscription(
+                                &sub.sub_id,
+                                ycoding_protocol::connection::Direction::Send,
+                            );
+                        }
+                        (sub.initial_after, sub.follow)
                     });
                 let (after, follow) = match bound {
                     Some(cursor) => cursor,
@@ -570,6 +595,7 @@ impl Driver {
         };
         let serialized = descriptor.mutation == v5::MutationClass::Mutation as i32
             && descriptor.diagnostic_name != "native.mcp.call";
+        let trace = Trace::start(descriptor);
         let lane = match &request.scope.target {
             Some(v5::scope::Target::Session(id)) => Some(id.clone()),
             _ => None,
@@ -611,8 +637,14 @@ impl Driver {
         if let Some(stashed) = stashed {
             self.pending_logs.insert(request_id.clone(), stashed);
         }
-        self.inflight
-            .insert(request_id, Inflight { cancelled, abort });
+        self.inflight.insert(
+            request_id,
+            Inflight {
+                cancelled,
+                abort,
+                trace,
+            },
+        );
     }
 
     fn cancel(&mut self, target: &v5::cancel::Target, _mutation: bool) {
@@ -645,6 +677,9 @@ impl Driver {
         let Some(inflight) = self.inflight.remove(request_id) else {
             return;
         };
+        if let Some(trace) = inflight.trace {
+            trace.abandoned("local", &self.epoch, request_id, "cancelled");
+        }
         inflight.cancelled.store(true, Ordering::Release);
         if let Some(abort) = inflight.abort {
             abort.abort();
@@ -652,8 +687,11 @@ impl Driver {
     }
 
     fn complete(&mut self, request_id: String, settled: Option<Settled>) {
-        if self.inflight.remove(&request_id).is_none() {
+        let Some(inflight) = self.inflight.remove(&request_id) else {
             return;
+        };
+        if let Some(trace) = inflight.trace {
+            trace.settled("local", &self.epoch, &request_id, settled.as_ref());
         }
         let Some(settled) = settled else {
             return self.fail(ProtocolError::Direction);
@@ -841,6 +879,7 @@ impl Driver {
             sub_id: sub,
             session: params.session,
             scope: params.scope,
+            initial_after: params.after,
             next: params.after,
             follow: params.follow,
             accepted: false,
@@ -1136,7 +1175,10 @@ impl Driver {
             publisher.end(PublishDoneCode::GoingAway, "connection closing");
         }
         self.active_transfers.clear();
-        for (_, inflight) in self.inflight.drain() {
+        for (request_id, inflight) in self.inflight.drain() {
+            if let Some(trace) = inflight.trace {
+                trace.abandoned("local", &self.epoch, &request_id, "connection_closed");
+            }
             inflight.cancelled.store(true, Ordering::Release);
             if let Some(abort) = inflight.abort {
                 abort.abort();
@@ -1379,6 +1421,8 @@ mod tests {
                 connection: server_conn,
                 shared,
                 epoch,
+                tracks: false,
+                peer_contract: None,
                 closed: Arc::new(AtomicBool::new(false)),
                 started: Instant::now(),
                 inflight: HashMap::new(),
@@ -1602,6 +1646,77 @@ mod tests {
                 payload: result.encode_to_vec(),
             })),
         })
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn availability_requests_log_settlement_and_connection_loss_without_identifiers() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        let epoch = harness.driver.epoch.clone();
+        let session_get = v5::SessionGetRequest {
+            params: v5::SessionGetRequestParams {
+                session_id: crate::convert::text("ses_hidden"),
+            },
+        }
+        .encode_to_vec();
+        let settled = harness.send_request(
+            "session.get",
+            session_scope("ses_hidden"),
+            session_get.clone(),
+        );
+        let (done, result) = harness.results.recv().await.unwrap();
+        assert_eq!(done, settled);
+        harness.driver.complete(done, result);
+        let untraced = harness.send_request("server.get", machine_scope(), Vec::new());
+        let (done, result) = harness.results.recv().await.unwrap();
+        assert_eq!(done, untraced);
+        harness.driver.complete(done, result);
+        let abandoned =
+            harness.send_request("session.get", session_scope("ses_hidden"), session_get);
+        let (done, _) = harness.results.recv().await.unwrap();
+        assert_eq!(done, abandoned);
+        drop(harness);
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let records = output
+            .lines()
+            .filter(|line| line.contains("v5 request settled"))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2, "{output}");
+        for (record, request, outcome) in [
+            (records[0], &settled, "outcome=\"error\""),
+            (records[1], &abandoned, "outcome=\"connection_closed\""),
+        ] {
+            assert!(record.contains(&format!("connection={epoch}")), "{record}");
+            assert!(record.contains(&format!("request={request}")), "{record}");
+            assert!(record.contains("operation=\"session.get\""), "{record}");
+            assert!(record.contains("route=\"local\""), "{record}");
+            assert!(record.contains(outcome), "{record}");
+        }
+        assert!(records[0].contains("error_type=\"ycoding.v5.SessionNotFoundError\""));
+        assert!(!output.contains("ses_hidden"));
+        assert!(!output.contains("server.get"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

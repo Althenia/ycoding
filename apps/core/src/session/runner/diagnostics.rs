@@ -35,11 +35,6 @@ impl Local {
             let _ = work.context_breakdown.set(context_breakdown(request)?);
         }
         let (context_used, context_limit) = context(request, settlement);
-        if cache_diagnostics::subscription_context(&request.model.route.id)
-            && context_used.is_none()
-        {
-            return Ok(());
-        }
         let tokens = usage::tokens(settlement.usage.as_ref());
         let timing = self
             .timing(work, settlement.usage.as_ref())?
@@ -53,16 +48,19 @@ impl Local {
                 .usage
                 .as_ref()
                 .and_then(|report| {
-                    usage::estimated_cost(
+                    usage::estimated_cost_from_llm(
                         &recording.costs,
+                        report,
                         &tokens,
-                        usage::one_hour_cache_writes(Some(report)),
+                        &request.model.route.id,
+                        context_used.map(|value| value.get() as f64),
                     )
                 })
                 .map(Usd::new)
                 .transpose()
                 .map_err(projector::record_error)?,
             context_used,
+            estimate_occupancy: !cache_diagnostics::subscription_context(&request.model.route.id),
             context_limit,
             context_breakdown: work.context_breakdown.get().cloned(),
             provider_cache: Some(

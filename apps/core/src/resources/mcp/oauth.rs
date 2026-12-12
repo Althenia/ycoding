@@ -6,8 +6,8 @@ use std::{
     collections::BTreeMap,
     fmt,
     future::Future,
-    sync::{Arc, Mutex, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::TcpListener, sync::OnceCell};
 use url::Url;
@@ -197,10 +197,17 @@ impl Discovery {
     }
 }
 
-fn http() -> Result<reqwest::Client, Error> {
+static HTTP: LazyLock<Result<reqwest::Client, ()>> = LazyLock::new(|| {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|_| Error::Discovery)
+        .map_err(|_| ())
+});
+
+fn http() -> Result<&'static reqwest::Client, Error> {
+    HTTP.as_ref().map_err(|_| Error::Discovery)
 }
 
 fn options(config: &RemoteConfig) -> Result<Option<&OAuthConfig>, Error> {
@@ -230,7 +237,7 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
     if !["http", "https"].contains(&server_url.scheme()) {
         return Err(Error::InvalidConfiguration);
     }
-    let protected = protected_metadata(&client, &server_url, challenge)
+    let protected = protected_metadata(client, &server_url, challenge)
         .await
         .ok();
     let server = if let Some(issuer) = protected
@@ -496,11 +503,11 @@ fn auth_method<'a>(client: &'a Value, discovery: &Discovery) -> &'a str {
     }
 }
 
-async fn token(
+fn prepare_token_request(
     discovery: &Discovery,
     client: &Value,
     mut fields: Vec<(String, String)>,
-) -> Result<Value, Error> {
+) -> Result<(Url, Option<String>, String), Error> {
     let id = client["client_id"]
         .as_str()
         .ok_or(Error::InvalidConfiguration)?;
@@ -531,89 +538,215 @@ async fn token(
     if let Some(resource) = &discovery.resource {
         fields.push(("resource".into(), resource.to_string()));
     }
-    let refresh = fields
-        .iter()
-        .find(|(name, value)| name == "grant_type" && value == "refresh_token")
-        .and_then(|_| fields.iter().find(|(name, _)| name == "refresh_token"))
-        .map(|(_, value)| value.clone());
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(fields)
         .finish();
-    let key = format!(
-        "{endpoint}\0{}\0{body}",
-        authorization.as_deref().unwrap_or("")
-    );
+    Ok((endpoint, authorization, body))
+}
 
-    let send = async {
-        let mut request = http()?
-            .post(endpoint.clone())
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("Accept", "application/json");
-        if let Some(authorization) = authorization {
-            request = request.header("Authorization", authorization);
+async fn send_token_request(
+    endpoint: Url,
+    authorization: Option<String>,
+    body: String,
+    issuer: &str,
+) -> Result<Value, Error> {
+    let mut request = http()?
+        .post(endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json");
+    if let Some(authorization) = authorization {
+        request = request.header("Authorization", authorization);
+    }
+    let response = request
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| Error::Rejected)?;
+    let status = response.status();
+    let mut value = response
+        .json::<Value>()
+        .await
+        .map_err(|_| Error::InvalidTokens)?;
+    if !status.is_success() {
+        return Err(
+            if ["invalid_grant", "invalid_client", "unauthorized_client"]
+                .contains(&value["error"].as_str().unwrap_or(""))
+            {
+                Error::NeedsAuth
+            } else {
+                Error::Rejected
+            },
+        );
+    }
+    validate_tokens(&value)?;
+    value["issuer"] = json!(issuer);
+    Ok(value)
+}
+
+async fn token(
+    discovery: &Discovery,
+    client: &Value,
+    fields: Vec<(String, String)>,
+) -> Result<Value, Error> {
+    let (endpoint, authorization, body) = prepare_token_request(discovery, client, fields)?;
+    send_token_request(endpoint, authorization, body, discovery.issuer()).await
+}
+
+const ROTATION_TTL: Duration = Duration::from_secs(60);
+const MAX_ROTATIONS: usize = 128;
+
+type ExchangeKey = [u8; 32];
+type Exchange = Arc<OnceCell<Result<Value, Error>>>;
+
+struct PendingExchange {
+    cell: Exchange,
+    waiters: usize,
+    rotated_key: Option<ExchangeKey>,
+}
+
+struct Exchanges {
+    pending: BTreeMap<ExchangeKey, PendingExchange>,
+    rotations: BTreeMap<ExchangeKey, (ExchangeKey, Instant)>,
+}
+
+impl Exchanges {
+    fn prune(&mut self, now: Instant) {
+        let expired: Vec<(ExchangeKey, ExchangeKey)> = self
+            .rotations
+            .iter()
+            .filter_map(|(rotated_key, (exchange_key, inserted_at))| {
+                (now.saturating_duration_since(*inserted_at) >= ROTATION_TTL)
+                    .then_some((*rotated_key, *exchange_key))
+            })
+            .collect();
+        for (rotated_key, exchange_key) in expired {
+            if self
+                .pending
+                .get(&exchange_key)
+                .is_some_and(|entry| entry.waiters > 0)
+            {
+                continue;
+            }
+            self.rotations.remove(&rotated_key);
+            if self
+                .pending
+                .get(&exchange_key)
+                .is_some_and(|entry| entry.rotated_key == Some(rotated_key))
+            {
+                self.pending.remove(&exchange_key);
+            }
         }
-        let response = request
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| Error::Rejected)?;
-        let status = response.status();
-        let mut value = response
-            .json::<Value>()
-            .await
-            .map_err(|_| Error::InvalidTokens)?;
-        if !status.is_success() {
-            return Err(
-                if ["invalid_grant", "invalid_client", "unauthorized_client"]
-                    .contains(&value["error"].as_str().unwrap_or(""))
+        if self.rotations.len() > MAX_ROTATIONS {
+            let mut evictable: Vec<(Instant, ExchangeKey, ExchangeKey)> = self
+                .rotations
+                .iter()
+                .filter_map(|(rotated_key, (exchange_key, inserted_at))| {
+                    self.pending
+                        .get(exchange_key)
+                        .is_none_or(|entry| entry.waiters == 0)
+                        .then_some((*inserted_at, *rotated_key, *exchange_key))
+                })
+                .collect();
+            evictable.sort_by_key(|(inserted_at, _, _)| *inserted_at);
+            let excess = self.rotations.len().saturating_sub(MAX_ROTATIONS);
+            for (_, rotated_key, exchange_key) in evictable.into_iter().take(excess) {
+                self.rotations.remove(&rotated_key);
+                if self
+                    .pending
+                    .get(&exchange_key)
+                    .is_some_and(|entry| entry.rotated_key == Some(rotated_key))
                 {
-                    Error::NeedsAuth
-                } else {
-                    Error::Rejected
-                },
-            );
+                    self.pending.remove(&exchange_key);
+                }
+            }
         }
-        validate_tokens(&value)?;
-        value["issuer"] = json!(discovery.issuer());
-        Ok(value)
-    };
-    match refresh {
-        Some(refresh) => shared_exchange(endpoint.as_str(), key, &refresh, send).await,
-        None => send.await,
     }
 }
 
-type Exchange = Arc<OnceCell<Result<Value, Error>>>;
-struct Exchanges {
-    pending: BTreeMap<String, Exchange>,
-    rotations: BTreeMap<String, String>,
-}
 static EXCHANGES: Mutex<Exchanges> = Mutex::new(Exchanges {
     pending: BTreeMap::new(),
     rotations: BTreeMap::new(),
 });
 
+fn exchange_hash(parts: &[&str]) -> ExchangeKey {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        context.update(&(part.len() as u64).to_be_bytes());
+        context.update(part.as_bytes());
+    }
+    context
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest length")
+}
+
+struct ExchangeGuard {
+    key: ExchangeKey,
+    cell: Exchange,
+}
+
+impl Drop for ExchangeGuard {
+    fn drop(&mut self) {
+        let mut exchanges = EXCHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let remove = if let Some(entry) = exchanges.pending.get_mut(&self.key)
+            && Arc::ptr_eq(&entry.cell, &self.cell)
+        {
+            entry.waiters = entry.waiters.saturating_sub(1);
+            entry.waiters == 0 && entry.rotated_key.is_none()
+        } else {
+            false
+        };
+        if remove {
+            exchanges.pending.remove(&self.key);
+        }
+        exchanges.prune(Instant::now());
+    }
+}
+
 /// Exchanges a refresh token once per process. Identical in-flight requests share one exchange, and
-/// a response that rotated the token stays reusable until a request presents the rotated token,
-/// because a single-use token a sibling connection already spent would otherwise be rejected.
+/// a response that rotated the token stays reusable until a request presents the rotated token or
+/// the bounded retention window expires.
 async fn shared_exchange(
     endpoint: &str,
-    key: String,
+    key: ExchangeKey,
     refresh: &str,
     send: impl Future<Output = Result<Value, Error>>,
-) -> Result<Value, Error> {
-    let exchange = {
+) -> Result<(Value, bool), Error> {
+    let cell = {
         let mut exchanges = EXCHANGES.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(superseded) = exchanges
-            .rotations
-            .remove(&format!("{endpoint}\0{refresh}"))
-        {
-            exchanges.pending.remove(&superseded);
+        exchanges.prune(Instant::now());
+        let presented = exchange_hash(&[endpoint, refresh]);
+        if let Some((superseded, _)) = exchanges.rotations.remove(&presented) {
+            let remove = if let Some(entry) = exchanges.pending.get_mut(&superseded) {
+                entry.rotated_key = None;
+                entry.waiters == 0
+            } else {
+                false
+            };
+            if remove {
+                exchanges.pending.remove(&superseded);
+            }
         }
-        exchanges.pending.entry(key.clone()).or_default().clone()
+        let entry = exchanges
+            .pending
+            .entry(key)
+            .or_insert_with(|| PendingExchange {
+                cell: Arc::new(OnceCell::new()),
+                waiters: 0,
+                rotated_key: None,
+            });
+        entry.waiters += 1;
+        Arc::clone(&entry.cell)
     };
-    exchange
+    let guard = ExchangeGuard {
+        key,
+        cell: Arc::clone(&cell),
+    };
+    let mut is_leader = false;
+    let result = cell
         .get_or_init(|| async {
+            is_leader = true;
             let result = send.await;
             let rotated = result
                 .as_ref()
@@ -621,17 +754,23 @@ async fn shared_exchange(
                 .and_then(|tokens| tokens["refresh_token"].as_str())
                 .filter(|rotated| *rotated != refresh);
             let mut exchanges = EXCHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
             match rotated {
                 Some(rotated) => {
-                    exchanges
-                        .rotations
-                        .insert(format!("{endpoint}\0{rotated}"), key);
+                    let rotated_key = exchange_hash(&[endpoint, rotated]);
+                    if let Some(entry) = exchanges.pending.get_mut(&key)
+                        && Arc::ptr_eq(&entry.cell, &cell)
+                    {
+                        entry.rotated_key = Some(rotated_key);
+                    }
+                    exchanges.rotations.insert(rotated_key, (key, now));
+                    exchanges.prune(now);
                 }
                 None => {
                     if exchanges
                         .pending
                         .get(&key)
-                        .is_some_and(|pending| Arc::ptr_eq(pending, &exchange))
+                        .is_some_and(|pending| Arc::ptr_eq(&pending.cell, &cell))
                     {
                         exchanges.pending.remove(&key);
                     }
@@ -640,7 +779,9 @@ async fn shared_exchange(
             result
         })
         .await
-        .clone()
+        .clone();
+    drop(guard);
+    result.map(|tokens| (tokens, is_leader))
 }
 
 pub struct Attempt {
@@ -822,14 +963,33 @@ pub(crate) async fn renew(
                 let Some(latest) = service.get(current.id()).map_err(|_| Error::Storage)? else {
                     return Err(Error::NeedsAuth);
                 };
-                if refresh_token(&latest)? == refresh_token(&current)? {
-                    service
-                        .remove(current.id().clone(), now())
+                if latest.generation() == current.generation()
+                    && latest.account_generation() == current.account_generation()
+                {
+                    if service
+                        .remove_if_matching(
+                            current.id().clone(),
+                            current.generation(),
+                            current.account_generation(),
+                            now(),
+                        )
                         .await
-                        .map_err(|_| Error::Storage)?;
-                    return Err(Error::NeedsAuth);
+                        .map_err(|_| Error::Storage)?
+                    {
+                        return Err(Error::NeedsAuth);
+                    }
+                    let Some(latest) = service.get(current.id()).map_err(|_| Error::Storage)?
+                    else {
+                        return Err(Error::NeedsAuth);
+                    };
+                    if replaced || refresh_token(&latest)? == refresh_token(&current)? {
+                        return Err(Error::NeedsAuth);
+                    }
+                    replaced = true;
+                    current = latest;
+                    continue;
                 }
-                if replaced {
+                if replaced || refresh_token(&latest)? == refresh_token(&current)? {
                     return Err(Error::NeedsAuth);
                 }
                 replaced = true;
@@ -902,28 +1062,75 @@ async fn exchange_refresh(
         }
     };
     client["issuer"] = json!(discovery.issuer());
-    let mut tokens = token(
+    let current_refresh = current
+        .refresh
+        .to_utf8()
+        .map_err(|_| Error::InvalidTokens)?;
+    let (endpoint, authorization, body) = prepare_token_request(
         &discovery,
         &client,
         vec![
             ("grant_type".into(), "refresh_token".into()),
-            (
-                "refresh_token".into(),
-                current
-                    .refresh
-                    .to_utf8()
-                    .map_err(|_| Error::InvalidTokens)?,
-            ),
+            ("refresh_token".into(), current_refresh.clone()),
         ],
-    )
+    )?;
+    let key = exchange_hash(&[
+        endpoint.as_str(),
+        authorization.as_deref().unwrap_or(""),
+        &body,
+    ]);
+    let mut leader_info = None;
+    let (tokens, is_leader) = shared_exchange(endpoint.as_str(), key, &current_refresh, async {
+        let mut tokens =
+            send_token_request(endpoint.clone(), authorization, body, discovery.issuer()).await?;
+        if tokens.get("refresh_token").is_none() {
+            tokens["refresh_token"] = json!(current_refresh.as_str());
+        }
+        let value = to_credential(
+            current.method_id.as_lossless(),
+            &config.url,
+            &tokens,
+            registered.then_some(&client),
+            now(),
+        )?;
+        leader_info = service
+            .update_if_matching(
+                info.id().clone(),
+                info.generation(),
+                info.account_generation(),
+                value,
+                now(),
+            )
+            .await
+            .map_err(|_| Error::Storage)?;
+        Ok(tokens)
+    })
     .await?;
-    if tokens.get("refresh_token").is_none() {
-        tokens["refresh_token"] = json!(
-            current
-                .refresh
-                .to_utf8()
-                .map_err(|_| Error::InvalidTokens)?
-        );
+    if is_leader {
+        return match leader_info {
+            Some(updated) => Ok(updated),
+            None => service
+                .get(info.id())
+                .map_err(|_| Error::Storage)?
+                .ok_or(Error::NeedsAuth),
+        };
+    }
+    let latest = service
+        .get(info.id())
+        .map_err(|_| Error::Storage)?
+        .ok_or(Error::NeedsAuth)?;
+    if latest.generation() != info.generation()
+        || latest.account_generation() != info.account_generation()
+    {
+        return Ok(latest);
+    }
+    if matches!(
+        latest.secret().domain(),
+        Ok(credential::Value::OAuth(stored))
+            if stored.access.as_str() == tokens["access_token"].as_str()
+                && stored.refresh.as_str() == tokens["refresh_token"].as_str()
+    ) {
+        return Ok(latest);
     }
     let value = to_credential(
         current.method_id.as_lossless(),
@@ -932,18 +1139,426 @@ async fn exchange_refresh(
         registered.then_some(&client),
         now(),
     )?;
-    service
-        .update(info.id().clone(), None, Some(value), now())
+    match service
+        .update_if_matching(
+            info.id().clone(),
+            info.generation(),
+            info.account_generation(),
+            value,
+            now(),
+        )
         .await
-        .map_err(|_| Error::Storage)?;
-    service
-        .get(info.id())
         .map_err(|_| Error::Storage)?
-        .ok_or(Error::Storage)
+    {
+        Some(updated) => Ok(updated),
+        None => service
+            .get(info.id())
+            .map_err(|_| Error::Storage)?
+            .ok_or(Error::NeedsAuth),
+    }
 }
 
 fn issuer_matches(recorded: &str, current: &str) -> bool {
     recorded == current
         || recorded.strip_suffix('/') == Some(current)
         || current.strip_suffix('/') == Some(recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Barrier,
+    };
+    use ycoding_schema::DomainDecode;
+    use ycoding_store::{Catalog, Metadata, Options, Store, resources};
+
+    #[derive(Clone)]
+    struct TokenGate {
+        trigger: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        release: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    }
+
+    impl TokenGate {
+        fn pair() -> (
+            Self,
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    trigger: Arc::new(Mutex::new(Some(trigger_tx))),
+                    release: Arc::new(Mutex::new(Some(done_rx))),
+                },
+                trigger_rx,
+                done_tx,
+            )
+        }
+    }
+
+    struct MockOAuthServer {
+        url: String,
+        token_hits: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockOAuthServer {
+        async fn spawn(
+            rotate: bool,
+            reject_refresh: bool,
+            token_gate: Option<TokenGate>,
+            discovery_barrier: Option<Arc<Barrier>>,
+        ) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let token_hits = Arc::new(AtomicUsize::new(0));
+            let hits = Arc::clone(&token_hits);
+            let issuer = base.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hits = Arc::clone(&hits);
+                    let issuer = issuer.clone();
+                    let token_gate = token_gate.clone();
+                    let discovery_barrier = discovery_barrier.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0_u8; 16 * 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, body) = if path
+                            .starts_with("/.well-known/oauth-protected-resource")
+                        {
+                            (404, json!({}))
+                        } else if path.starts_with("/.well-known/oauth-authorization-server") {
+                            if let Some(barrier) = discovery_barrier {
+                                barrier.wait().await;
+                            }
+                            (
+                                200,
+                                json!({
+                                    "issuer": issuer,
+                                    "authorization_endpoint": format!("{issuer}/authorize"),
+                                    "token_endpoint": format!("{issuer}/token"),
+                                    "response_types_supported": ["code"],
+                                    "code_challenge_methods_supported": ["S256"],
+                                    "token_endpoint_auth_methods_supported": ["client_secret_post"]
+                                }),
+                            )
+                        } else if path == "/token" {
+                            let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                            if let Some(gate) = token_gate {
+                                if let Some(tx) = gate.trigger.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                let rx = gate.release.lock().unwrap().take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                            }
+                            if reject_refresh {
+                                (400, json!({"error": "invalid_grant"}))
+                            } else if rotate {
+                                (
+                                    200,
+                                    json!({
+                                        "access_token": format!("access-{count}"),
+                                        "refresh_token": format!("refresh-{count}"),
+                                        "token_type": "Bearer",
+                                        "expires_in": 3600
+                                    }),
+                                )
+                            } else {
+                                (
+                                    200,
+                                    json!({
+                                        "access_token": format!("access-{count}"),
+                                        "token_type": "Bearer",
+                                        "expires_in": 3600
+                                    }),
+                                )
+                            }
+                        } else {
+                            (404, json!({}))
+                        };
+                        let payload = body.to_string();
+                        let response = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                url: format!("{base}/mcp"),
+                token_hits,
+                task,
+            }
+        }
+
+        fn config(&self) -> RemoteConfig {
+            RemoteConfig::decode(
+                &parse_json(&json!({"type": "remote", "url": self.url}).to_string()).unwrap(),
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for MockOAuthServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn test_store() -> Store {
+        Store::disposable(
+            Options::core(),
+            Catalog::new(1, resources::TABLES),
+            Metadata::new([9; 16], 1),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_renew_bumps_account_generation_once_and_clears_exchanges() {
+        let (gate, trigger_rx, done_tx) = TokenGate::pair();
+        let server =
+            MockOAuthServer::spawn(false, false, Some(gate), Some(Arc::new(Barrier::new(2)))).await;
+        let config = server.config();
+        let store = test_store();
+        let credentials = Service::new(store.client());
+        let method = integration_id("concurrent-oauth", &config.url).unwrap();
+        let secret = to_credential(
+            &method,
+            &config.url,
+            &json!({"access_token": "old", "refresh_token": "r-nonrot", "token_type": "Bearer", "expires_in": 1}),
+            Some(&json!({"client_id": "cid", "client_secret": "csec", "token_endpoint_auth_method": "client_secret_post"})),
+            1,
+        )
+        .unwrap();
+        let info = credentials
+            .create("cred-concurrent".into(), method, None, secret, 1)
+            .await
+            .unwrap();
+        assert_eq!(info.account_generation(), 0);
+
+        let token_endpoint = server.url.replace("/mcp", "/token");
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", "refresh_token"),
+                ("refresh_token", "r-nonrot"),
+                ("client_id", "cid"),
+                ("client_secret", "csec"),
+            ])
+            .finish();
+        let key = exchange_hash(&[&token_endpoint, "", &body]);
+
+        let release_task = tokio::spawn(async move {
+            trigger_rx.await.unwrap();
+            loop {
+                let waiters = EXCHANGES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pending
+                    .get(&key)
+                    .map_or(0, |entry| entry.waiters);
+                if waiters >= 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let _ = done_tx.send(());
+        });
+
+        let (first, second) = tokio::join!(
+            renew(&credentials, &info, &config, None),
+            renew(&credentials, &info, &config, None),
+        );
+        release_task.await.unwrap();
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(server.token_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(first.account_generation(), 1);
+        assert_eq!(second.account_generation(), 1);
+        assert_eq!(
+            credentials
+                .get(info.id())
+                .unwrap()
+                .unwrap()
+                .account_generation(),
+            1
+        );
+
+        assert!(
+            !EXCHANGES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .contains_key(&key)
+        );
+
+        credentials.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_does_not_delete_concurrent_reauth() {
+        let store = test_store();
+        let credentials = Service::new(store.client());
+        let (gate, trigger_rx, done_tx) = TokenGate::pair();
+        let server = MockOAuthServer::spawn(false, true, Some(gate), None).await;
+        let config = server.config();
+        let method = integration_id("reauth-guard", &config.url).unwrap();
+        let initial = to_credential(
+            &method,
+            &config.url,
+            &json!({"access_token": "stale", "refresh_token": "r-stale", "token_type": "Bearer"}),
+            Some(&json!({"client_id": "cid", "client_secret": "csec", "token_endpoint_auth_method": "client_secret_post"})),
+            1,
+        )
+        .unwrap();
+        let info = credentials
+            .create("cred-reauth".into(), method.clone(), None, initial, 1)
+            .await
+            .unwrap();
+
+        let reauth_secret = to_credential(
+            &method,
+            &config.url,
+            &json!({"access_token": "interactive-fresh", "refresh_token": "r-stale", "token_type": "Bearer"}),
+            Some(&json!({"client_id": "cid", "client_secret": "csec", "token_endpoint_auth_method": "client_secret_post"})),
+            2,
+        )
+        .unwrap();
+        let reauth_creds = credentials.clone();
+        let reauth_id = info.id().clone();
+        let reauth_task = tokio::spawn(async move {
+            trigger_rx.await.unwrap();
+            reauth_creds
+                .create(reauth_id, method, None, reauth_secret, 2)
+                .await
+                .unwrap();
+            let _ = done_tx.send(());
+        });
+        let outcome = renew(&credentials, &info, &config, None).await;
+        assert_eq!(outcome, Err(Error::NeedsAuth));
+        reauth_task.await.unwrap();
+
+        let stored = credentials.get(info.id()).unwrap().unwrap();
+        let credential::Value::OAuth(oauth) = stored.secret().domain().unwrap() else {
+            panic!("expected oauth credential");
+        };
+        assert_eq!(oauth.access.as_str(), Some("interactive-fresh"));
+        credentials.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cas_persistence_does_not_clobber_concurrent_reauth() {
+        let store = test_store();
+        let credentials = Service::new(store.client());
+        let (gate, trigger_rx, done_tx) = TokenGate::pair();
+        let server = MockOAuthServer::spawn(false, false, Some(gate), None).await;
+        let config = server.config();
+        let method = integration_id("cas-reauth", &config.url).unwrap();
+        let initial = to_credential(
+            &method,
+            &config.url,
+            &json!({"access_token": "stale", "refresh_token": "r-cas", "token_type": "Bearer"}),
+            Some(&json!({"client_id": "cid", "client_secret": "csec", "token_endpoint_auth_method": "client_secret_post"})),
+            1,
+        )
+        .unwrap();
+        let info = credentials
+            .create("cred-cas".into(), method.clone(), None, initial, 1)
+            .await
+            .unwrap();
+
+        let reauth_secret = to_credential(
+            &method,
+            &config.url,
+            &json!({"access_token": "interactive-winner", "refresh_token": "r-new", "token_type": "Bearer"}),
+            Some(&json!({"client_id": "cid", "client_secret": "csec", "token_endpoint_auth_method": "client_secret_post"})),
+            2,
+        )
+        .unwrap();
+        let reauth_creds = credentials.clone();
+        let reauth_id = info.id().clone();
+        let reauth_task = tokio::spawn(async move {
+            trigger_rx.await.unwrap();
+            reauth_creds
+                .create(reauth_id, method, None, reauth_secret, 2)
+                .await
+                .unwrap();
+            let _ = done_tx.send(());
+        });
+        let returned = renew(&credentials, &info, &config, None).await.unwrap();
+        reauth_task.await.unwrap();
+
+        let credential::Value::OAuth(oauth) = returned.secret().domain().unwrap() else {
+            panic!("expected oauth credential");
+        };
+        assert_eq!(oauth.access.as_str(), Some("interactive-winner"));
+        let stored = credentials.get(info.id()).unwrap().unwrap();
+        let credential::Value::OAuth(stored_oauth) = stored.secret().domain().unwrap() else {
+            panic!("expected oauth credential");
+        };
+        assert_eq!(stored_oauth.access.as_str(), Some("interactive-winner"));
+        credentials.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn exchanges_prune_evicts_expired_and_excess_rotations() {
+        let mut exchanges = Exchanges {
+            pending: BTreeMap::new(),
+            rotations: BTreeMap::new(),
+        };
+        let base = Instant::now();
+        let expired_key = exchange_hash(&["expired"]);
+        let expired_rot = exchange_hash(&["expired-rot"]);
+        exchanges.pending.insert(
+            expired_key,
+            PendingExchange {
+                cell: Arc::new(OnceCell::new()),
+                waiters: 0,
+                rotated_key: Some(expired_rot),
+            },
+        );
+        exchanges.rotations.insert(expired_rot, (expired_key, base));
+        exchanges.prune(base + ROTATION_TTL + Duration::from_secs(1));
+        assert!(exchanges.pending.is_empty());
+        assert!(exchanges.rotations.is_empty());
+
+        for i in 0..(MAX_ROTATIONS + 10) {
+            let key = exchange_hash(&[&format!("k-{i}")]);
+            let rot = exchange_hash(&[&format!("r-{i}")]);
+            exchanges.pending.insert(
+                key,
+                PendingExchange {
+                    cell: Arc::new(OnceCell::new()),
+                    waiters: 0,
+                    rotated_key: Some(rot),
+                },
+            );
+            exchanges
+                .rotations
+                .insert(rot, (key, base + Duration::from_millis(i as u64)));
+        }
+        exchanges.prune(base + Duration::from_secs(1));
+        assert_eq!(exchanges.rotations.len(), MAX_ROTATIONS);
+        assert_eq!(exchanges.pending.len(), MAX_ROTATIONS);
+    }
 }

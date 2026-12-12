@@ -566,6 +566,91 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
 }
 
 #[tokio::test]
+async fn responses_shell_escalation_result_preserves_prefix() {
+    use ycoding_core::{
+        platform::shell::Shell,
+        resources::config::{Configuration, LoadOptions, Roots},
+        tools::builtin::shell::{
+            AUTO_BACKGROUND, Job, Jobs, Lease, Notice, NoticeFuture, ShellTool,
+        },
+    };
+    struct NoJobs;
+    impl Jobs for NoJobs {
+        fn foreground(&self, _: &Job, _: Arc<tokio::sync::Notify>) -> Lease {
+            Box::new(())
+        }
+        fn background(&self, _: &Job) -> Lease {
+            Box::new(())
+        }
+        fn deliver(&self, _: Notice) -> NoticeFuture {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    const SHELL: &str = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_shell\",\"call_id\":\"call_shell\",\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_shell\",\"call_id\":\"call_shell\",\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"printf prefix-shell\\\",\\\"escalate\\\":true,\\\"background\\\":false}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_shell\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let fixture = tool_fixture::ToolFixture::new();
+    fixture.authority.session("ses_one", None, 2, false, None);
+    let store = support::store();
+    initial_context(&store);
+    admit(&Service::new(store.client())).await;
+    let roots = Roots::development(&fixture.root).unwrap();
+    let configuration = Arc::new(
+        Configuration::load(LoadOptions {
+            directory: fixture.root.clone(),
+            roots: roots.clone(),
+            project: false,
+            file: None,
+            content: Some("{}".into()),
+            env: Default::default(),
+        })
+        .unwrap(),
+    );
+    let shell = Arc::new(
+        Shell::new(&roots, fixture.root.clone(), "project", store.client())
+            .await
+            .unwrap()
+            .with_autonomy(ycoding_core::session::autonomy::Service::new(
+                fixture.authority.store.client(),
+            )),
+    );
+    let tools = registry();
+    let registration = tools
+        .register(
+            vec![(
+                "shell".into(),
+                Arc::new(ShellTool {
+                    shell: shell.clone(),
+                    configuration,
+                    paths: fixture.paths(),
+                    policy: fixture.policy.clone(),
+                    jobs: Arc::new(NoJobs),
+                    auto_background: AUTO_BACKGROUND,
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, mut requests, server) = server(vec![SHELL, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "shell escalation result");
+    assert!(ycoding_schema::stringify_json(&second).contains("prefix-shell"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    drop(registration);
+    shell.shutdown().await.unwrap();
+    drop(shell);
+    fixture.cleanup();
+}
+
+#[tokio::test]
 async fn responses_queued_input_and_session_state_extend_prefix() {
     let store = support::store();
     initial_context(&store);

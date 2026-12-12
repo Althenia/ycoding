@@ -95,7 +95,6 @@ fn permission_item(session: &str) -> OpenInput {
         resources: vec!["outside.txt".into()],
         workdir: "/project".into(),
         rule_ids: vec![],
-        hard_review: false,
         metadata: None,
     });
     input(
@@ -110,14 +109,14 @@ fn permission_item(session: &str) -> OpenInput {
     )
 }
 
-fn hard_guardrail_item(session: &str) -> OpenInput {
+fn guardrail_item(session: &str) -> OpenInput {
     input(
         session,
         "guardrail",
         "disabled",
         r#"{"requestID":"grq_wire"}"#,
         &format!(
-            r#"{{"type":"guardrail","action":"shell","resources":["git reset --hard"],"ruleIDs":["standard.review.git-destructive"],"reason":"Review","hardReview":true,"directories":[],"fingerprint":"{}","requestID":"grq_wire"}}"#,
+            r#"{{"type":"guardrail","action":"shell","resources":["git reset --hard"],"ruleIDs":["standard.review.git-destructive"],"reason":"Review","hardReview":false,"directories":[],"fingerprint":"{}","requestID":"grq_wire"}}"#,
             "c".repeat(64)
         ),
     )
@@ -203,13 +202,6 @@ fn permission_once() -> v5::session_review_decision::Kind {
     v5::session_review_decision::Kind::Value4(v5::SessionReviewDecisionValue4 {
         kind: v5::SessionReviewDecisionValue4Kind::SessionreviewDecisionvalue4KindPermission as i32,
         reply: v5::PermissionReply::Once as i32,
-    })
-}
-
-fn guardrail_always() -> v5::session_review_decision::Kind {
-    v5::session_review_decision::Kind::Value3(v5::SessionReviewDecisionValue3 {
-        kind: v5::SessionReviewDecisionValue3Kind::SessionreviewDecisionvalue3KindGuardrail as i32,
-        reply: v5::GuardrailReply::Always as i32,
     })
 }
 
@@ -317,12 +309,12 @@ async fn review_list_and_decide_cover_the_family_and_map_outcomes_to_typed_failu
             .await
             .unwrap();
         let permission = open(permission_item("ses_rw_kid")).await;
-        let hard = open(hard_guardrail_item("ses_rw_root")).await;
+        let guardrail = open(guardrail_item("ses_rw_root")).await;
         let form = open(form_item("ses_rw_kid")).await;
         let listed = list(&mut client, "ses_rw_kid").await;
         assert_eq!(
             listed.iter().map(item_id).collect::<Vec<_>>(),
-            [&permission, &hard, &form].map(|item| item
+            [&permission, &guardrail, &form].map(|item| item
                 .deferral
                 .item_id
                 .as_lossless()
@@ -366,7 +358,7 @@ async fn review_list_and_decide_cover_the_family_and_map_outcomes_to_typed_failu
             &mut client,
             "session.review.decide",
             session_scope("ses_rw_root"),
-            decide_request("ses_rw_root", &item_id(&listed[1]), guardrail_always()),
+            decide_request("ses_rw_root", &item_id(&listed[1]), permission_once()),
         )
         .await;
         let missing: v5::ReviewItemNotFoundError = refuse(

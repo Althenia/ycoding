@@ -161,13 +161,29 @@ pub struct Authority {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     capture: Mutex<Option<CaptureAdmission>>,
 }
+struct MacosProbe {
+    ready: watch::Receiver<Option<bool>>,
+    cancel: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
 struct Platforms {
     macos: Option<Arc<macos::Adapter>>,
+    macos_probe: Option<MacosProbe>,
     #[cfg(unix)]
     isolated: Arc<isolated::Isolated>,
     profiles: std::path::PathBuf,
     confirm_chrome: Option<chrome::Confirm>,
     chrome: Option<Arc<chrome::Transport>>,
+}
+impl Platforms {
+    fn sync_probe_result(&mut self) {
+        if self.confirm_chrome.is_none()
+            && let Some(probe) = &self.macos_probe
+            && *probe.ready.borrow() == Some(true)
+        {
+            self.confirm_chrome = self.macos.as_ref().map(|m| m.profile_confirmation());
+        }
+    }
 }
 struct Cleanup {
     session: String,
@@ -203,23 +219,9 @@ impl Authority {
         {
             return Err(Error("busy"));
         }
-        let confirm_chrome = if let Some(macos) = &macos {
-            let (cancel, cancelled) = watch::channel(false);
-            let ready = macos.available(cancelled);
-            tokio::pin!(ready);
-            let ready = tokio::select! {
-                ready = &mut ready => ready,
-                _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                    cancel.send_replace(true);
-                    ready.await;
-                    false
-                }
-            };
+        if let Some(macos) = &macos {
             macos.mount(self)?;
-            ready.then(|| macos.profile_confirmation())
-        } else {
-            None
-        };
+        }
         #[cfg(unix)]
         let isolated = {
             let isolated = isolated::Isolated::installed(macos.clone());
@@ -231,12 +233,37 @@ impl Authority {
             }
             isolated
         };
+        let macos_probe = macos.as_ref().map(|macos| {
+            let (ready_tx, ready) = watch::channel(None);
+            let (cancel, cancelled) = watch::channel(false);
+            let adapter = macos.clone();
+            let timeout_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                let probe = adapter.available(cancelled);
+                tokio::pin!(probe);
+                let available = tokio::select! {
+                    available = &mut probe => available,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                        timeout_cancel.send_replace(true);
+                        probe.await;
+                        false
+                    }
+                };
+                ready_tx.send_replace(Some(available));
+            });
+            MacosProbe {
+                ready,
+                cancel,
+                task: Some(task),
+            }
+        });
         *self.platforms.lock().unwrap_or_else(|e| e.into_inner()) = Some(Platforms {
             macos,
+            macos_probe,
             #[cfg(unix)]
             isolated,
             profiles,
-            confirm_chrome,
+            confirm_chrome: None,
             chrome: None,
         });
         Ok(())
@@ -256,12 +283,48 @@ impl Authority {
                 Err(Error("origin_changed"))
             };
         }
+        platforms.sync_probe_result();
         let Some(confirm) = platforms.confirm_chrome.clone() else {
             return Ok(None);
         };
         let chrome = chrome::Transport::new(self, origin, platforms.profiles.clone(), confirm)?;
         platforms.chrome = Some(chrome.clone());
         Ok(Some(chrome))
+    }
+    pub async fn bind_chrome_async(
+        self: &Arc<Self>,
+        origin: &str,
+    ) -> Result<Option<Arc<chrome::Transport>>, Error> {
+        let wait = {
+            let mut platforms = self.platforms.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(platforms) = platforms.as_mut() else {
+                return Ok(None);
+            };
+            if let Some(chrome) = &platforms.chrome {
+                return if chrome.origin() == origin {
+                    Ok(Some(chrome.clone()))
+                } else {
+                    Err(Error("origin_changed"))
+                };
+            }
+            platforms.sync_probe_result();
+            if let Some(confirm) = platforms.confirm_chrome.clone() {
+                let chrome =
+                    chrome::Transport::new(self, origin, platforms.profiles.clone(), confirm)?;
+                platforms.chrome = Some(chrome.clone());
+                return Ok(Some(chrome));
+            }
+            platforms
+                .macos_probe
+                .as_ref()
+                .filter(|probe| probe.ready.borrow().is_none())
+                .map(|probe| probe.ready.clone())
+        };
+        let Some(mut ready) = wait else {
+            return Ok(None);
+        };
+        let _ = ready.wait_for(Option::is_some).await;
+        self.bind_chrome(origin)
     }
     pub fn register(self: &Arc<Self>, key: &str, driver: Arc<dyn Driver>) -> Result<Native, Error> {
         if key != driver.platform() && !(key == "chrome-isolated" && driver.platform() == "chrome")
@@ -501,11 +564,18 @@ impl Authority {
         }
     }
     pub async fn shutdown(self: &Arc<Self>) -> Result<(), Error> {
-        let platforms = self
+        let mut platforms = self
             .platforms
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        let probe_task = platforms
+            .as_mut()
+            .and_then(|p| p.macos_probe.take())
+            .and_then(|mut probe| {
+                probe.cancel.send_replace(true);
+                probe.task.take()
+            });
         if let Some(chrome) = platforms.as_ref().and_then(|p| p.chrome.as_ref()) {
             chrome.close();
         }
@@ -518,6 +588,9 @@ impl Authority {
             self.retire(&session, None, "shutdown");
         }
         let drained = self.drain().await;
+        if let Some(task) = probe_task {
+            let _ = task.await;
+        }
         #[cfg(unix)]
         let drained = drained.and(match &platforms {
             Some(platforms) => platforms.isolated.shutdown().await,
@@ -1548,4 +1621,137 @@ fn valid_action(target: &Value, action: &Value) -> bool {
                 .and_then(|u| Url::parse(u).ok())
                 .as_ref()
                 == Some(&url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use tokio::sync::Notify;
+
+    #[cfg(unix)]
+    fn synthetic_helper(directory: &std::path::Path, verify: macos::Verify) -> Arc<macos::Adapter> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(directory).unwrap();
+        let executable = directory.join("helper");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in *'"operation":"hello"'*) ;; *) exit 1;; esac
+    id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    generation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
+    printf '{"id":%s,"generation":"%s","state":"ok"}\n' "$id" "$generation"
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        macos::Adapter::new(macos::Options {
+            application: directory.join(macos::APPLICATION),
+            executable,
+            verify,
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mount_platforms_is_nonblocking_and_bind_chrome_async_awaits_probe() {
+        let directory =
+            std::env::temp_dir().join(format!("ycoding-interaction-probe-{}", uuid().unwrap()));
+        let gate = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let release = gate.clone();
+        let signal_entered = entered.clone();
+        let adapter = synthetic_helper(
+            &directory,
+            Arc::new(move |subject, mut cancel| {
+                let release = release.clone();
+                let signal_entered = signal_entered.clone();
+                Box::pin(async move {
+                    if subject.ends_with(macos::APPLICATION) {
+                        signal_entered.notify_one();
+                        tokio::select! {
+                            _ = release.notified() => true,
+                            _ = cancel.wait_for(|v| *v) => false,
+                        }
+                    } else {
+                        true
+                    }
+                })
+            }),
+        );
+        let authority = Authority::new(Options::default());
+        let started = Instant::now();
+        authority
+            .mount_platforms(Some(adapter), directory.join("profiles.json"))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        entered.notified().await;
+        assert!(
+            authority
+                .bind_chrome("http://127.0.0.1:4096")
+                .unwrap()
+                .is_none()
+        );
+
+        let binder = authority.clone();
+        let bind_task =
+            tokio::spawn(async move { binder.bind_chrome_async("http://127.0.0.1:4096").await });
+        tokio::task::yield_now().await;
+        assert!(!bind_task.is_finished());
+
+        gate.notify_waiters();
+        let transport = bind_task.await.unwrap().unwrap().unwrap();
+        assert_eq!(transport.origin(), "http://127.0.0.1:4096");
+        assert!(
+            authority
+                .bind_chrome("http://127.0.0.1:4096")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            authority
+                .bind_chrome_async("http://127.0.0.1:1")
+                .await
+                .err(),
+            Some(Error("origin_changed"))
+        );
+
+        authority.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_cancels_in_flight_macos_probe_promptly() {
+        let directory =
+            std::env::temp_dir().join(format!("ycoding-interaction-cancel-{}", uuid().unwrap()));
+        let entered = Arc::new(Notify::new());
+        let signal_entered = entered.clone();
+        let adapter = synthetic_helper(
+            &directory,
+            Arc::new(move |_, mut cancel| {
+                let signal_entered = signal_entered.clone();
+                Box::pin(async move {
+                    signal_entered.notify_one();
+                    let _ = cancel.wait_for(|v| *v).await;
+                    false
+                })
+            }),
+        );
+        let authority = Authority::new(Options::default());
+        authority
+            .mount_platforms(Some(adapter), directory.join("profiles.json"))
+            .await
+            .unwrap();
+        entered.notified().await;
+
+        let started = Instant::now();
+        authority.shutdown().await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

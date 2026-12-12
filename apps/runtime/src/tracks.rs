@@ -1258,22 +1258,29 @@ async fn run_session_log_track_with_subscribe<S>(
                     publisher.end(PublishDoneCode::Unauthorized, "unauthorized");
                     return;
                 }
-                let page = match core.sessions.log(&session_id, next, LOG_PAGE) {
-                    Ok(page) => page,
-                    Err(ycoding_core::ycoding_store::Error::Domain {
-                        kind: "not_found", ..
-                    }) => {
-                        publisher.end(PublishDoneCode::TrackEnded, "session not found");
-                        return;
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            connection = %connection_epoch,
-                            track = %track_name,
-                            "event stream ended because its Session log could not be read"
-                        );
-                        publisher.end(PublishDoneCode::InternalError, "session log unreadable");
-                        return;
+                let page = {
+                    let sessions = core.sessions.clone();
+                    let id = session_id.clone();
+                    match tokio::task::spawn_blocking(move || sessions.log(&id, next, LOG_PAGE))
+                        .await
+                    {
+                        Ok(Ok(page)) => page,
+                        Ok(Err(ycoding_core::ycoding_store::Error::Domain {
+                            kind: "not_found",
+                            ..
+                        })) => {
+                            publisher.end(PublishDoneCode::TrackEnded, "session not found");
+                            return;
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            tracing::warn!(
+                                connection = %connection_epoch,
+                                track = %track_name,
+                                "event stream ended because its Session log could not be read"
+                            );
+                            publisher.end(PublishDoneCode::InternalError, "session log unreadable");
+                            return;
+                        }
                     }
                 };
                 for entry in &page.events {

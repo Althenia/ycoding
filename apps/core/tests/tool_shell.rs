@@ -1553,3 +1553,140 @@ async fn coordinator_denials_reach_the_shell_caller_as_feedback_without_running_
     assert!(!marker.exists() && harness.shell.list().is_empty());
     harness.finish().await;
 }
+
+#[test]
+fn sandbox_permission_roots_respect_agent_and_child_ceiling_denies() {
+    let fixture = ToolFixture::new();
+    let home = fixture.root.join("permission-homes");
+    for name in ["agent", "child", "allowed"] {
+        std::fs::create_dir_all(home.join(name).join("secret")).unwrap();
+    }
+    fixture.deny(
+        "external_directory",
+        &format!("{}/agent/secret/**", home.display()),
+    );
+    let child = fixture.authority.session(
+        "ses_child",
+        Some("ses_tool"),
+        0,
+        false,
+        Some(vec![permission::Rule {
+            action: "external_directory".into(),
+            resource: format!("{}/child/secret/**", home.display()).into(),
+            effect: permission::Effect("deny".into()),
+        }]),
+    );
+    let mut roots = Roots::development(&fixture.root).unwrap();
+    roots.home = home.clone();
+    let content = format!(
+        r#"{{"permissions":[{{"action":"external_directory","effect":"allow","resource":"{}/agent/**"}},{{"action":"external_directory","effect":"allow","resource":"{}/child/**"}},{{"action":"external_directory","effect":"allow","resource":"{}/allowed/**"}}]}}"#,
+        home.display(),
+        home.display(),
+        home.display()
+    );
+    let config = Configuration::load(LoadOptions {
+        directory: fixture.root.clone(),
+        roots,
+        project: false,
+        content: Some(content),
+        file: None,
+        env: Default::default(),
+    })
+    .unwrap();
+    let rules = fixture
+        .policy
+        .permissions
+        .sandbox_restrictions(&child, Some(&"test".into()))
+        .unwrap();
+    let writable =
+        ycoding_core::platform::sandbox::policy_with_restrictions(&fixture.root, &config, &rules)
+            .writable;
+    assert!(!writable.contains(&home.join("agent")), "{writable:?}");
+    assert!(!writable.contains(&home.join("child")), "{writable:?}");
+    assert!(writable.contains(&home.join("allowed")), "{writable:?}");
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_child_cannot_write_permission_roots_overlapping_denies() {
+    let fixture = ToolFixture::new();
+    let external = std::fs::canonicalize(std::env::var_os("HOME").unwrap())
+        .unwrap()
+        .join(format!(
+            ".ycoding-sandbox-authority-{}",
+            fixture.root.file_name().unwrap().to_string_lossy()
+        ));
+    std::fs::create_dir(&external).unwrap();
+    for name in ["agent", "child", "allowed"] {
+        std::fs::create_dir_all(external.join(name).join("secret")).unwrap();
+    }
+    fixture.deny(
+        "external_directory",
+        &format!("{}/agent/secret/**", external.display()),
+    );
+    let child = fixture.authority.session(
+        "ses_child",
+        Some("ses_tool"),
+        2,
+        false,
+        Some(vec![permission::Rule {
+            action: "external_directory".into(),
+            resource: format!("{}/child/secret/**", external.display()).into(),
+            effect: permission::Effect("deny".into()),
+        }]),
+    );
+    let config = format!(
+        r#"{{"shell":"/bin/sh","permissions":[{{"action":"external_directory","effect":"allow","resource":"{}/agent/**"}},{{"action":"external_directory","effect":"allow","resource":"{}/child/**"}},{{"action":"external_directory","effect":"allow","resource":"{}/allowed/**"}}]}}"#,
+        external.display(),
+        external.display(),
+        external.display()
+    );
+    let harness = Harness::with(fixture, &config, AUTO_BACKGROUND).await;
+    let policy = ycoding_core::platform::sandbox::policy_with_restrictions(
+        &harness.fixture.root,
+        &harness.tool.configuration,
+        &harness
+            .fixture
+            .policy
+            .permissions
+            .sandbox_restrictions(&child, Some(&"test".into()))
+            .unwrap(),
+    );
+    assert!(
+        !policy
+            .writable
+            .iter()
+            .any(|root| external.starts_with(root)),
+        "external directory is within baseline root: {:?}",
+        policy.writable
+    );
+    for (name, success) in [("agent", false), ("child", false), ("allowed", true)] {
+        let target = external.join(name).join("secret/output");
+        let command = format!("printf test > '{}'", target.display());
+        let input =
+            parse_json(&serde_json::json!({"command":command,"background":false}).to_string())
+                .unwrap();
+        let context = ycoding_core::tools::context::Context::new(
+            "ses_child",
+            "test",
+            "msg_child",
+            "call_child",
+        )
+        .unwrap();
+        let output =
+            tokio::time::timeout(Duration::from_secs(30), harness.tool.settle(input, context))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            structured(&output)["exit"] == 0,
+            success,
+            "{name}: {:?}",
+            texts(&output)
+        );
+        assert_eq!(target.exists(), success, "{name}");
+    }
+    harness.finish().await;
+    std::fs::remove_dir_all(external).unwrap();
+}

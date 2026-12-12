@@ -1058,9 +1058,7 @@ fn deferred_refusal_diagnostics_retain_original_authorization_resources() {
             item_id: Some("review".into()),
             action: "read".into(),
             resources: vec![lone("process")],
-            hard_review: false,
             state: PendingState::Open,
-            directories: vec![],
         }],
     };
     let refusal = denied.refusal_text().unwrap();

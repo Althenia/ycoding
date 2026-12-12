@@ -15,6 +15,7 @@ use ycoding_store::{
     session::Document,
     tuple_key,
     upgrade::{self, Outcome, Predecessor},
+    usage_cells,
 };
 
 const BOUND: &[u8] = &[
@@ -247,8 +248,18 @@ fn task() -> session::Task {
     session::Task {
         session_id: s("ses_child"),
         parent_id: s("ses_root"),
-        parent_assistant_message_id: s("msg_assistant"),
-        tool_call_id: s("call_one"),
+        parent_assistant_message_id: Some(s("msg_assistant")),
+        tool_call_id: Some(s("call_one")),
+        source: Some(
+            Document::from_domain(&ycoding_schema::tool_invocation::Source::Assistant(
+                ycoding_schema::tool_invocation::AssistantSource {
+                    message_id: ycoding_schema::session_message::Id::new("msg_assistant").unwrap(),
+                    call_id: s("call_one"),
+                },
+            ))
+            .unwrap(),
+        ),
+        invocation_id: Some(s("call_one")),
         input_id: s("msg_input"),
         description: s("child"),
         agent: s("build"),
@@ -1335,6 +1346,205 @@ fn seed_unclean_store() {
     let database = redb::Database::open(&path).unwrap();
     database.begin_write().unwrap().commit().unwrap();
     std::process::exit(17);
+}
+
+#[test]
+#[ignore = "subprocess-only abrupt-exit fixture"]
+fn leave_unclean_store() {
+    let path = PathBuf::from(std::env::var_os("YCODING_UNCLEAN_STORE").unwrap());
+    let database = redb::Database::open(&path).unwrap();
+    database.begin_write().unwrap().commit().unwrap();
+    std::process::exit(17);
+}
+
+fn make_unclean(path: &Path) {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "leave_unclean_store", "--ignored"])
+        .env("YCODING_UNCLEAN_STORE", path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+    assert!(matches!(
+        redb::ReadOnlyDatabase::open(path),
+        Err(redb::DatabaseError::RepairAborted)
+    ));
+}
+
+fn damage_last_usage_sample(path: &Path) {
+    let database = redb::Database::open(path).unwrap();
+    let write = database.begin_write().unwrap();
+    {
+        let mut table = write
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                usage_cells::SampleTable::NAME,
+            ))
+            .unwrap();
+        let (key, mut value) = table
+            .last()
+            .unwrap()
+            .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
+            .unwrap();
+        let n = value.len();
+        value[n - 8..].fill(0);
+        assert!(usage_cells::SampleTable::decode(&value).is_err());
+        table.insert(key.as_slice(), value.as_slice()).unwrap();
+    }
+    write.commit().unwrap();
+}
+
+#[test]
+fn an_unclean_usage_facts_store_recovers_via_the_current_layout_fast_path() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = Store::initialize(&path, Options::core(), target(), identity()).unwrap();
+    seed(&store);
+    let mut usage_request = fact(request(), "[]", "key");
+    usage_request.timing = Some(
+        Document::new(json(
+            r#"{"generatedTokens":77,"generationDurationNs":1000000000,"firstOutputMs":12,"totalMs":1012}"#,
+        ))
+        .unwrap(),
+    );
+    store
+        .submit(move |tx| resources::UsageAnalyticsRequestTable::insert(tx, &usage_request))
+        .unwrap()
+        .wait()
+        .unwrap();
+    while usage_cells::consume(&store.client())
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    let expected_cells = store
+        .snapshot()
+        .unwrap()
+        .scan::<usage_cells::CellTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+        .unwrap();
+    let expected_leaves = store
+        .snapshot()
+        .unwrap()
+        .scan::<usage_cells::LeafTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+        .unwrap();
+    let expected_samples = store
+        .snapshot()
+        .unwrap()
+        .scan::<usage_cells::SampleTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+        .unwrap();
+    assert!(!expected_cells.is_empty());
+    assert!(!expected_leaves.is_empty());
+    assert!(!expected_samples.is_empty());
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+
+    make_unclean(&path);
+    assert_eq!(
+        upgrade::core(&path, Options::core(), |_| panic!(
+            "current recovery needs no backup"
+        ))
+        .unwrap(),
+        Outcome::Current
+    );
+    drop(redb::ReadOnlyDatabase::open(&path).unwrap());
+    let store = open(&path);
+    let snapshot = store.snapshot().unwrap();
+    assert!(!usage_cells::ready(&snapshot).unwrap());
+    assert_eq!(
+        snapshot
+            .scan::<usage_cells::CellTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+            .unwrap(),
+        expected_cells
+    );
+    assert_eq!(
+        snapshot
+            .scan::<usage_cells::LeafTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+            .unwrap(),
+        expected_leaves
+    );
+    assert_eq!(
+        snapshot
+            .scan::<usage_cells::SampleTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+            .unwrap(),
+        expected_samples
+    );
+    assert!(
+        snapshot
+            .get::<session::SessionTable>(&tuple_key(&[KeyPart::String(&s("ses_root"))]))
+            .unwrap()
+            .is_some()
+    );
+    drop(snapshot);
+    while !usage_cells::maintain(&store.client()).unwrap() {}
+    assert!(usage_cells::ready(&store.snapshot().unwrap()).unwrap());
+    store.shutdown().unwrap();
+
+    let backup_file = backup::path(&path);
+    let backup_len = std::fs::metadata(&backup_file).unwrap().len();
+    damage_last_usage_sample(&backup_file);
+    assert_eq!(std::fs::metadata(&backup_file).unwrap().len(), backup_len);
+    damage_last_usage_sample(&path);
+    make_unclean(&path);
+
+    assert_eq!(
+        upgrade::core(&path, Options::core(), |_| panic!(
+            "current recovery must use the layout fast path"
+        ))
+        .unwrap(),
+        Outcome::Current
+    );
+    let store = open(&path);
+    let client = store.client();
+    assert!(!usage_cells::ready(&client.snapshot().unwrap()).unwrap());
+    for _ in 0..1000 {
+        usage_cells::consume(&client).unwrap();
+        if usage_cells::maintain(&client).unwrap()
+            && usage_cells::position(&client.snapshot().unwrap())
+                .unwrap()
+                .behind()
+                == 0
+        {
+            break;
+        }
+    }
+    let snapshot = client.snapshot().unwrap();
+    assert!(usage_cells::ready(&snapshot).unwrap());
+    assert_eq!(
+        snapshot
+            .scan::<usage_cells::CellTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+            .unwrap(),
+        expected_cells
+    );
+    assert_eq!(
+        snapshot
+            .scan::<usage_cells::SampleTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+            .unwrap(),
+        expected_samples
+    );
+    drop(snapshot);
+    assert!(matches!(
+        store
+            .prepare_pruning(NOW + 1, |_| panic!("must not replace sealed backup"))
+            .unwrap(),
+        backup::Status::Blocked {
+            notice: Some(message)
+        } if message.contains("invalid prepared Usage histogram")
+    ));
+    store.shutdown().unwrap();
+
+    make_unclean(&path);
+    let corrupt = vec![0; std::fs::metadata(&backup_file).unwrap().len() as usize];
+    std::fs::remove_file(&backup_file).unwrap();
+    std::fs::write(&backup_file, corrupt).unwrap();
+    let main_before = std::fs::read(&path).unwrap();
+    assert!(run(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), main_before);
+    assert!(matches!(
+        redb::ReadOnlyDatabase::open(&path),
+        Err(redb::DatabaseError::RepairAborted)
+    ));
 }
 
 #[test]

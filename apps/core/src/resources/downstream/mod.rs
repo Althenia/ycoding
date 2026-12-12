@@ -14,7 +14,9 @@ use ycoding_schema::{DomainEncode, JsonValue, llm::ToolContent};
 /// subscription-backed downstream inference provider.
 pub const DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Discover and use its available MCP tools for all external actions. Do not substitute provider-native execution, skills or subagents for YCoding capabilities. Delegate execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration.";
 
-pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the active session harness. Both YCoding's `ycoding` MCP tools (`mcp_ycoding_<name>`, `mcp_ycoding_<hash>_<name>`, or `call_mcp_tool`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers) and Antigravity CLI's own built-in tools and configured MCP servers (such as `ycoding_app`) are available and permitted. Consume tool results and continue reasoning toward the assigned objective while respecting YCoding's session scope, permissions, and model-routing configuration.";
+pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the active session harness. YCoding mediates only bridged `ycoding` MCP tools (`mcp_ycoding_<name>`, `mcp_ycoding_<hash>_<name>`, or `call_mcp_tool`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers), applying YCoding permissions, guardrails, and transcript recording to those bridged calls. Antigravity CLI's own built-in tools and non-bridged MCP servers (such as `ycoding_app`) run inside Antigravity outside YCoding's per-call permission and guardrail enforcement. Consume tool results and continue reasoning toward the assigned objective while respecting YCoding's session scope and model-routing configuration.";
+
+pub const ANTIGRAVITY_HEADLESS_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. All available tools are exposed on the `ycoding` MCP server as `mcp_ycoding_<name>` (or via `call_mcp_tool` with `ServerName: \"ycoding\"`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers). Antigravity CLI's own built-in tools (such as `read_file`, `view_file`, `edit_file`, `replace_file_content`, `write_to_file`, `run_command`, `grep_search`, `find_by_name`, `list_dir`, `read_url_content`, and `invoke_subagent`) and non-bridged MCP servers are disabled. Never call Antigravity native tools; always use the `ycoding` MCP tools instead so every action runs under YCoding's Session working directory, permissions, guardrails, and transcript.";
 
 pub const CLAUDE_MCP_PREFIX: &str = "mcp__ycoding__";
 pub const ANTIGRAVITY_MCP_PREFIX: &str = "mcp_ycoding_";
@@ -93,13 +95,32 @@ impl ProviderKind {
                 parallel_tool_calls: true,
                 structured_output_schema: true,
                 multimodal_tool_results: true,
-                dynamic_tool_list_changed: true,
-                inner_loop_owner: "provider-suspended-on-mcp-call (YCoding owns tool execution, permissions, guardrails, skills, subagents, and session continuation)",
+                dynamic_tool_list_changed: false,
+                inner_loop_owner: "split-ownership (YCoding mediates only bridged `ycoding` MCP calls with permissions, guardrails, skills, subagents, and transcript recording; `agy` owns its native tools and non-bridged MCP calls outside YCoding permissions, guardrails, and transcript)",
                 context_compaction_boundary: "YCoding owns selective compaction and reopens a fresh ACP session when compacted history diverges; provider retains live ACP session state between compatible turns",
                 prompt_cache_boundary: "Provider-controlled; YCoding preserves live ACP session affinity and reports only provider-reported cachedReadTokens and cachedWriteTokens",
                 usage_reporting_boundary: "Provider-reported PromptResponse.usage and session/update usage_update; missing fields stay unreported",
             },
         }
+    }
+}
+
+pub fn antigravity_headless_capability_boundary() -> CapabilityBoundary {
+    CapabilityBoundary {
+        provider: "antigravity-headless",
+        transport: "ndjson-stdio (agy --input-format stream-json --output-format stream-json) + private MCP 2026-07-28 stdio relay",
+        mcp_protocol_version: "2026-07-28",
+        system_prompt_mode: "inline-prefix (prepended to initial user prompt)",
+        native_tools_disabled: true,
+        isolated_workspace: true,
+        parallel_tool_calls: true,
+        structured_output_schema: true,
+        multimodal_tool_results: true,
+        dynamic_tool_list_changed: false,
+        inner_loop_owner: "provider-suspended-on-mcp-call (YCoding mediates all bridged `ycoding` MCP calls with YCoding permissions, guardrails, skills, subagents, project tools, and transcript recording; native `agy` actions are denied in session settings and user global MCP servers are isolated)",
+        context_compaction_boundary: "YCoding owns selective compaction and starts a fresh headless process when history diverges; provider retains live or persisted --conversation state between compatible turns",
+        prompt_cache_boundary: "Provider-controlled; YCoding preserves warm process and --conversation affinity and reports usage deltas from cumulative provider counters",
+        usage_reporting_boundary: "Provider-reported cumulative NDJSON result usage converted to per-turn deltas and step_update context usage; missing fields stay unreported",
     }
 }
 
@@ -706,6 +727,54 @@ pub(crate) fn compose_system_prompt(
     sections.join("\n\n")
 }
 
+pub(crate) fn compose_antigravity_headless_system_prompt(
+    base_sections: &[String],
+    tool_names: &[&str],
+    tool_choice_none: bool,
+) -> String {
+    let contract = ANTIGRAVITY_HEADLESS_DOWNSTREAM_CONTRACT;
+    let mut sections = Vec::new();
+    let already_has_contract = base_sections
+        .iter()
+        .any(|section| section.contains(contract));
+    if !already_has_contract {
+        sections.push(contract.to_owned());
+    }
+    for section in base_sections {
+        if !section.trim().is_empty() {
+            sections.push(section.clone());
+        }
+    }
+    if tool_choice_none {
+        sections.push(
+            "Tools are disabled for this response. Do not call any tools; answer the user directly in plain text."
+                .to_owned(),
+        );
+    } else if !tool_names.is_empty() {
+        sections.push(
+            "All YCoding tools are exposed on the `ycoding` MCP server as `mcp_ycoding_<name>` (or via `call_mcp_tool` with `ServerName: \"ycoding\"`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers). Never attempt to invoke Antigravity native tools, native skills, or native subagents."
+                .to_owned(),
+        );
+        let has = |target: &str| tool_names.contains(&target);
+        if has("subagent") {
+            sections.push("To create a YCoding child Session, call `mcp_ycoding_subagent` on the ycoding MCP server with an exact, case-sensitive agent ID from its tool description. Never call Antigravity's `invoke_subagent`.".to_owned());
+        }
+        if has("subagent_control") {
+            sections.push("Use `mcp_ycoding_subagent_control` on the ycoding MCP server to list or control your YCoding children.".to_owned());
+        }
+        if has("subagent_report") {
+            sections.push("Use `mcp_ycoding_subagent_report` on the ycoding MCP server to report to your YCoding parent.".to_owned());
+        }
+        if has("project") {
+            sections.push("Use `mcp_ycoding_project` on the ycoding MCP server to coordinate YCoding Project members, tasks, and boards.".to_owned());
+        }
+        if has("skill") {
+            sections.push("Use `mcp_ycoding_skill` on the ycoding MCP server to load and execute YCoding skills.".to_owned());
+        }
+    }
+    sections.join("\n\n")
+}
+
 /// Derive accurate MCP `ToolAnnotations` from YCoding's tool semantics instead
 /// of hardcoding a uniform read-only/destructive hint.
 pub(crate) fn annotate_tool(
@@ -1304,10 +1373,38 @@ mod tests {
         let claude = ProviderKind::ClaudeCode.capability_boundary();
         assert!(claude.native_tools_disabled);
         assert!(claude.isolated_workspace);
+        assert!(claude.dynamic_tool_list_changed);
 
         let antigravity = ProviderKind::Antigravity.capability_boundary();
         assert!(!antigravity.native_tools_disabled);
         assert!(!antigravity.isolated_workspace);
+        assert!(!antigravity.dynamic_tool_list_changed);
+        assert!(antigravity.inner_loop_owner.contains("split-ownership"));
+        assert!(
+            antigravity
+                .inner_loop_owner
+                .contains("outside YCoding permissions, guardrails, and transcript")
+        );
+
+        let headless = antigravity_headless_capability_boundary();
+        assert_eq!(headless.provider, "antigravity-headless");
+        assert_eq!(headless.mcp_protocol_version, "2026-07-28");
+        assert!(headless.native_tools_disabled);
+        assert!(headless.isolated_workspace);
+        assert!(headless.parallel_tool_calls);
+        assert!(headless.structured_output_schema);
+        assert!(headless.multimodal_tool_results);
+        assert!(!headless.dynamic_tool_list_changed);
+        assert!(
+            headless
+                .inner_loop_owner
+                .contains("provider-suspended-on-mcp-call")
+        );
+        assert!(
+            headless
+                .inner_loop_owner
+                .contains("denied in session settings")
+        );
     }
 
     #[test]
@@ -1324,7 +1421,7 @@ mod tests {
 
         let twice = compose_system_prompt(
             ProviderKind::ClaudeCode,
-            &[prompt.clone()],
+            std::slice::from_ref(&prompt),
             &["read"],
             false,
         );
@@ -1363,7 +1460,7 @@ mod tests {
 
         let antigravity_twice = compose_system_prompt(
             ProviderKind::Antigravity,
-            &[antigravity.clone()],
+            std::slice::from_ref(&antigravity),
             &["read"],
             false,
         );
@@ -1382,6 +1479,44 @@ mod tests {
         );
         assert!(disabled.contains("Tools are disabled for this response"));
         assert!(!disabled.contains("mcp_ycoding_subagent"));
+
+        let headless = compose_antigravity_headless_system_prompt(
+            &["Workspace instructions".into()],
+            &[
+                "read",
+                "subagent",
+                "subagent_control",
+                "subagent_report",
+                "project",
+                "skill",
+            ],
+            false,
+        );
+        assert!(headless.contains(ANTIGRAVITY_HEADLESS_DOWNSTREAM_CONTRACT));
+        assert!(headless.contains("Never attempt to invoke Antigravity native tools"));
+        assert!(headless.contains("mcp_ycoding_subagent"));
+        assert!(headless.contains("mcp_ycoding_subagent_control"));
+        assert!(headless.contains("mcp_ycoding_subagent_report"));
+        assert!(headless.contains("mcp_ycoding_project"));
+        assert!(headless.contains("mcp_ycoding_skill"));
+        let headless_twice = compose_antigravity_headless_system_prompt(
+            std::slice::from_ref(&headless),
+            &["read"],
+            false,
+        );
+        assert_eq!(
+            headless_twice
+                .matches(ANTIGRAVITY_HEADLESS_DOWNSTREAM_CONTRACT)
+                .count(),
+            1
+        );
+        let headless_disabled = compose_antigravity_headless_system_prompt(
+            &["Workspace instructions".into()],
+            &["read", "subagent"],
+            true,
+        );
+        assert!(headless_disabled.contains("Tools are disabled for this response"));
+        assert!(!headless_disabled.contains("mcp_ycoding_subagent"));
     }
 
     #[test]

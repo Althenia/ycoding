@@ -117,6 +117,8 @@ pub(crate) struct State {
     pub page: Option<Page>,
     pub dirty: bool,
     loading: bool,
+    cache_dirty: bool,
+    cache_loading: bool,
     error: Option<(String, String)>,
     generation: u64,
     cache: BTreeMap<String, f64>,
@@ -126,6 +128,7 @@ pub(crate) struct State {
     side: Side,
 }
 
+#[derive(Clone)]
 pub(crate) struct Page {
     pub parent: String,
     pub tasks: Vec<Value>,
@@ -162,6 +165,11 @@ pub(crate) enum Op {
         top: bool,
         generation: u64,
     },
+    TaskCache {
+        parent: String,
+        ids: Vec<String>,
+        generation: u64,
+    },
     SideChats {
         parent: String,
         cursor: Option<String>,
@@ -190,6 +198,7 @@ pub(crate) enum Outcome {
         u64,
         Result<(Value, BTreeMap<String, f64>), String>,
     ),
+    TaskCache(String, u64, BTreeMap<String, f64>),
     SideChats(u64, bool, Result<(Vec<Value>, Option<String>), String>),
     Mutated(Op, Result<(), String>),
 }
@@ -325,17 +334,17 @@ fn review_key(app: &mut App, key: &Key) -> Option<Next> {
 }
 
 fn parent(app: &App) -> Option<String> {
-    field(&app.transcript.info, "parentID")
+    field(app.session_info(), "parentID")
         .map(str::to_owned)
         .or_else(|| app.id.clone())
 }
 
 fn side_chat(app: &App) -> bool {
-    field(&app.transcript.info, "agent") == Some("btw")
+    field(app.session_info(), "agent") == Some("btw")
 }
 
 pub(crate) fn worker(app: &App) -> bool {
-    field(&app.transcript.info, "parentID").is_some() && !side_chat(app)
+    field(app.session_info(), "parentID").is_some() && !side_chat(app)
 }
 
 pub(crate) fn worker_question(app: &App) -> Option<ChildQuestion> {
@@ -344,7 +353,7 @@ pub(crate) fn worker_question(app: &App) -> Option<ChildQuestion> {
     }
     child_question(
         app,
-        field(&app.transcript.info, "parentID")?,
+        field(app.session_info(), "parentID")?,
         app.id.as_deref()?,
     )
 }
@@ -401,7 +410,7 @@ pub(crate) fn siblings(app: &App, width: usize) -> Option<String> {
         return None;
     }
     let page = app.composer.page.as_ref()?;
-    if page.parent != field(&app.transcript.info, "parentID")? || page.tasks.is_empty() {
+    if page.parent != field(app.session_info(), "parentID")? || page.tasks.is_empty() {
         return None;
     }
     let current = app.id.as_deref()?;
@@ -914,11 +923,29 @@ pub(crate) fn output(app: &App, id: &str) -> Option<Shell> {
     app.shells.iter().find(|shell| shell.id == id).cloned()
 }
 
+pub(crate) fn warm_family(state: &State, target: &str) -> Option<(Page, BTreeMap<String, f64>)> {
+    let page = state.page.as_ref()?;
+    let same_family = page.parent == target
+        || page
+            .tasks
+            .iter()
+            .any(|task| field(task, "sessionID") == Some(target));
+    same_family.then(|| (page.clone(), state.cache.clone()))
+}
+
+pub(crate) fn seed_warm(state: &mut State, page: Page, cache: BTreeMap<String, f64>) {
+    state.page = Some(page);
+    state.cache.extend(cache);
+    state.cache_dirty = true;
+}
+
 pub(crate) fn invalidate(app: &mut App) {
     let state = &mut app.composer;
     state.generation += 1;
     state.loading = false;
     state.dirty = true;
+    state.cache_loading = false;
+    state.cache_dirty = true;
     state.error = None;
     state.locating = None;
     if state.side.loading {
@@ -926,6 +953,37 @@ pub(crate) fn invalidate(app: &mut App) {
         state.side.loading = false;
         state.side.generation += 1;
     }
+}
+
+pub(crate) fn cache_due(app: &mut App) -> Option<Op> {
+    if !app.fresh {
+        return None;
+    }
+    let parent = parent(app)?;
+    let state = &mut app.composer;
+    if state.tab != Some(Tab::Subagents)
+        || state.loading
+        || state.cache_loading
+        || !state.cache_dirty
+    {
+        return None;
+    }
+    let page = state.page.as_ref().filter(|page| page.parent == parent)?;
+    let ids = page
+        .tasks
+        .iter()
+        .filter_map(|task| field(task, "sessionID").map(str::to_owned))
+        .collect::<Vec<_>>();
+    state.cache_dirty = false;
+    if ids.is_empty() {
+        return None;
+    }
+    state.cache_loading = true;
+    Some(Op::TaskCache {
+        parent,
+        ids,
+        generation: state.generation,
+    })
 }
 
 pub(crate) fn due(app: &mut App) -> Option<Op> {
@@ -991,6 +1049,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 .unwrap_or_default();
             let newer = field(&page["cursor"], "previous").map(str::to_owned);
             app.composer.cache.extend(cache);
+            app.composer.cache_dirty = true;
             let previous = app.composer.page.as_ref();
             let offset = if top {
                 0
@@ -1032,6 +1091,13 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                     .as_ref()
                     .and_then(|page| page.summary["active"].as_u64())
                     .unwrap_or(0) as usize;
+            }
+        }
+        Outcome::TaskCache(_, generation, _) if generation != app.composer.generation => {}
+        Outcome::TaskCache(parent, _, cache) => {
+            app.composer.cache_loading = false;
+            if Some(&parent) == self::parent(app).as_ref() {
+                app.composer.cache.extend(cache);
             }
         }
         Outcome::SideChats(generation, reset, result) => {
@@ -1110,15 +1176,16 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
             .await
             .map_err(|error| error.to_string());
             let result = match result {
-                Ok(mut value) => {
-                    let page = value["data"].take();
-                    let cache = cache(client, &page).await;
-                    Ok((page, cache))
-                }
+                Ok(mut value) => Ok((value["data"].take(), BTreeMap::new())),
                 Err(error) => Err(error),
             };
             Outcome::Tasks(parent.clone(), top, generation, result)
         }
+        Op::TaskCache {
+            ref parent,
+            ref ids,
+            generation,
+        } => Outcome::TaskCache(parent.clone(), generation, cache_ids(client, ids).await),
         Op::SideChats {
             ref parent,
             ref cursor,
@@ -1195,14 +1262,7 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
     }
 }
 
-async fn cache(client: &Client, page: &Value) -> BTreeMap<String, f64> {
-    let ids = page["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|task| field(task, "sessionID"))
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+async fn cache_ids(client: &Client, ids: &[String]) -> BTreeMap<String, f64> {
     let reads = ids.iter().map(|id| {
         wire::read(
             client,
@@ -3699,5 +3759,263 @@ mod tests {
         assert_eq!(duration(61_000), "1m01s");
         assert_eq!(duration(3_660_000), "1h 1m");
         assert_eq!(duration(90_000_000), "1d 1h");
+    }
+
+    #[test]
+    fn tasks_outcome_and_cache_due_decouple_diagnostics_from_subagent_list() {
+        let mut app = app();
+        invalidate(&mut app);
+        let Some(Op::Tasks {
+            parent,
+            top,
+            generation,
+            ..
+        }) = due(&mut app)
+        else {
+            panic!("expected background task list read");
+        };
+        assert_eq!(cache_due(&mut app), None);
+        apply(
+            &mut app,
+            Outcome::Tasks(
+                parent.clone(),
+                top,
+                generation,
+                Ok((
+                    json!({
+                        "data": [task("ses_child_1", "running", 1)],
+                        "summary": {"total": 1, "active": 1},
+                        "cursor": {},
+                    }),
+                    BTreeMap::new(),
+                )),
+            ),
+        );
+        assert_eq!(cache_due(&mut app), None);
+
+        app.composer.tab = Some(Tab::Subagents);
+        assert_eq!(due(&mut app), None);
+        let Some(Op::TaskCache {
+            parent: cache_parent,
+            ids,
+            generation: cache_gen,
+        }) = cache_due(&mut app)
+        else {
+            panic!("expected task cache read once subagents tab is open");
+        };
+        assert_eq!(cache_parent, parent);
+        assert_eq!(ids, vec!["ses_child_1".to_owned()]);
+        assert_eq!(cache_gen, generation);
+        assert_eq!(cache_due(&mut app), None);
+
+        apply(
+            &mut app,
+            Outcome::TaskCache(
+                cache_parent,
+                cache_gen,
+                BTreeMap::from([("ses_child_1".into(), 0.75)]),
+            ),
+        );
+        let rendered = text(&app, WIDE).join("\n");
+        assert!(rendered.contains("75% hit"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn perform_tasks_returns_without_calling_session_diagnostics() {
+        use prost::Message as _;
+        use std::collections::BTreeSet;
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+        use ycoding_client::{Client, Endpoint};
+        use ycoding_moq::{Incoming, Listener, Mapping, Options};
+        use ycoding_protocol::{
+            OPERATIONS,
+            connection::{Budgets, Config, Connection, Decision},
+            decode_strict, domain_json, limits, v5,
+        };
+
+        let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
+        let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}/", health.local_addr().unwrap().port());
+        let document = json!({
+            "healthy": true,
+            "version": "fixture",
+            "pid": 4242,
+            "sourceEpoch": "epoch_composer",
+            "moq": {"port": listener.port(), "certificateSha256": listener.certificate_sha256()},
+        })
+        .to_string();
+        let health_task = tokio::spawn(async move {
+            let (mut socket, _) = health.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
+                document.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let flush = |socket: &mut ycoding_moq::Carrier, connection: &mut Connection| {
+            while let Some(prepared) = connection.prepare_handoff(0) {
+                let bytes = prepared.frame().encode_to_vec();
+                assert!(matches!(
+                    connection
+                        .handoff(prepared, bytes.len() as u64, 0)
+                        .unwrap()
+                        .as_slice(),
+                    [Decision::Send(_)]
+                ));
+                assert!(socket.send(bytes));
+            }
+        };
+
+        let options = Options::new(limits::CLIENT_FRAME_BYTES);
+        let (client, server) = tokio::join!(
+            Client::connect(Endpoint::explicit(&origin, None).unwrap()),
+            async {
+                let request = listener.accept().await.unwrap();
+                let mut socket = request.accept_with_options(options).await.unwrap();
+                let tracks = socket.mapping() == Mapping::Tracks;
+                let mut connection = Connection::new(
+                    Config {
+                        local_role: v5::PeerRole::Server,
+                        peer_role: v5::PeerRole::LocalClient,
+                        source_epoch: "epoch_composer".into(),
+                        connection_epoch: "conn_composer".into(),
+                        budgets: Budgets::default(),
+                        authorized_sessions: BTreeSet::new(),
+                        authorized_workspaces: BTreeSet::new(),
+                        reservation: None,
+                        event_types: BTreeSet::new(),
+                        tracks,
+                    },
+                    OPERATIONS.clone(),
+                    0,
+                )
+                .unwrap();
+                let Incoming::Frame(bytes) = socket.recv().await else {
+                    panic!("expected open frame");
+                };
+                let token = connection.admit_incoming(bytes.len() as u64).unwrap();
+                let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+                assert!(
+                    connection
+                        .accept_incoming(&token, frame, 0)
+                        .unwrap()
+                        .is_empty()
+                );
+                flush(&mut socket, &mut connection);
+                (socket, connection)
+            }
+        );
+        health_task.await.unwrap();
+        let client = client.unwrap();
+        let (mut socket, mut connection) = server;
+
+        let (outcome, seen) = tokio::join!(
+            perform(
+                &client,
+                Op::Tasks {
+                    parent: "ses_parent".into(),
+                    cursor: None,
+                    top: true,
+                    generation: 3,
+                },
+            ),
+            async {
+                let subagent_list = OPERATIONS
+                    .iter()
+                    .find(|op| op.diagnostic_name == "session.subagent.list")
+                    .unwrap();
+                let mut seen_operations = Vec::new();
+                loop {
+                    let Incoming::Frame(bytes) = socket.recv().await else {
+                        panic!("unexpected close before subagent list reply");
+                    };
+                    let token = connection.admit_incoming(bytes.len() as u64).unwrap();
+                    let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+                    let is_request = matches!(frame.body, Some(v5::frame::Body::Request(_)));
+                    let ordinal = frame.delivery_ordinal;
+                    let decisions = connection.accept_incoming(&token, frame, 0).unwrap();
+                    if is_request {
+                        connection
+                            .consume(v5::LedgerClass::Normal, ordinal.unwrap(), 0)
+                            .unwrap();
+                    }
+                    for decision in decisions {
+                        if let Decision::Request(request) = decision {
+                            let op = OPERATIONS
+                                .iter()
+                                .find(|op| op.operation_id == request.operation_id)
+                                .unwrap();
+                            seen_operations.push(op.diagnostic_name.clone());
+                            assert_eq!(request.operation_id, subagent_list.operation_id);
+                            let body = v5::frame::Body::Result(v5::Result {
+                                request_id: request.request_id,
+                                operation_id: request.operation_id,
+                                settlement: subagent_list.settlement,
+                                outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                                    type_name: subagent_list.result_type.clone(),
+                                    payload: domain_json::encode(
+                                        &subagent_list.result_type,
+                                        &wire::encode(json!({
+                                            "data": {
+                                                "data": [{
+                                                    "sessionID": "ses_child_1",
+                                                    "parentID": "ses_parent",
+                                                    "description": "Inspect code",
+                                                    "agent": "explore",
+                                                    "model": {"providerID": "test", "id": "m1"},
+                                                    "background": true,
+                                                    "state": "running",
+                                                    "revision": 1,
+                                                    "time": {"created": 1, "updated": 1}
+                                                }],
+                                                "summary": {"total": 1, "active": 1, "running": 1, "waiting": 0},
+                                                "cursor": {},
+                                            }
+                                        })),
+                                        limits::INLINE_BODY_BYTES as usize,
+                                    )
+                                    .unwrap(),
+                                })),
+                            });
+                            let reserved = v5::Frame {
+                                revision: limits::REVISION as u32,
+                                connection_epoch: Some("conn_composer".into()),
+                                ledger: Some(v5::LedgerClass::Normal as i32),
+                                delivery_ordinal: Some(u64::MAX),
+                                tiny_consumed_through: Some(u64::MAX),
+                                body: Some(body.clone()),
+                            }
+                            .encoded_len() as u64;
+                            connection.enqueue(body, reserved, 0).unwrap();
+                            flush(&mut socket, &mut connection);
+                            return seen_operations;
+                        }
+                    }
+                    flush(&mut socket, &mut connection);
+                }
+            }
+        );
+        assert_eq!(seen, vec!["session.subagent.list".to_owned()]);
+        match outcome {
+            Outcome::Tasks(parent, top, generation, Ok((page, cache))) => {
+                assert_eq!(parent, "ses_parent");
+                assert!(top);
+                assert_eq!(generation, 3);
+                assert_eq!(page["data"].as_array().map(Vec::len), Some(1));
+                assert!(cache.is_empty());
+            }
+            _ => panic!("expected successful Tasks outcome"),
+        }
+        let _ = client.shutdown().await;
     }
 }

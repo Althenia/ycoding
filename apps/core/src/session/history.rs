@@ -5,9 +5,7 @@ use super::{
     store::Service,
 };
 use std::ops::Bound;
-use ycoding_schema::{
-    DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, session, session_message,
-};
+use ycoding_schema::{JsonValue, LosslessString, session, session_message};
 use ycoding_store::{
     Error, IndexCursor, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot,
     session::{self as tables, EventTable, Message, MessageTable, SessionTable},
@@ -266,23 +264,15 @@ fn merge(
 ) -> Result<Vec<session_message::Info>, Error> {
     let ids = entries
         .iter()
-        .map(|entry| message_id(&entry.message))
-        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        .map(|entry| entry.message.id().clone())
+        .collect::<std::collections::BTreeSet<_>>();
     for notice in notices {
-        if !ids.contains(&message_id(&notice.message)?) {
+        if !ids.contains(notice.message.id()) {
             entries.push(notice);
         }
     }
     entries.sort_by_key(|entry| entry.seq);
     Ok(entries.into_iter().map(|entry| entry.message).collect())
-}
-
-pub(super) fn message_id(message: &session_message::Info) -> Result<session_message::Id, Error> {
-    let value = message.encode();
-    ObjectDecoder::new(&value, &JsonPath::default())
-        .map_err(super::projector::record_error)?
-        .field("id")
-        .map_err(super::projector::record_error)
 }
 
 pub fn window(

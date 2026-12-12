@@ -12,13 +12,10 @@ pub async fn list(
     request: v5::SessionQuestionListRequest,
 ) -> Result<v5::SessionQuestionListResult, Failure> {
     let session = invocation.session(&request.params.session_id)?;
-    let (_, services) = invocation.core()?.locations.session_async(&session).await?;
+    let sets = invocation.core()?.locations.session_policy_sets(&session)?;
     Ok(v5::SessionQuestionListResult {
         data: v5::SessionQuestionListResultData {
-            items: invocation
-                .core()?
-                .locations
-                .policy_sets(&services.info)
+            items: sets
                 .iter()
                 .flat_map(|services| services.questions.list())
                 .filter(|pending| pending.session_id == session)

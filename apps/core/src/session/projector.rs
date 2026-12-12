@@ -235,7 +235,7 @@ fn fold_decoded(
                     ))?;
             let revision: ycoding_schema::schema::NonNegativeInt =
                 object.field("revision").map_err(record_error)?;
-            let revision = revision.get() as i64;
+            let revision = revision.get();
             if revision > row.autonomy_revision {
                 let state: JsonValue = object.field("state").map_err(record_error)?;
                 if super::autonomy::State::read(Some(&state)).encode() != state {
@@ -559,6 +559,9 @@ fn fold_decoded(
                 .map_err(record_error)?;
             tx.delete::<ycoding_store::resources::KvTable>(&key(
                 &super::question_settlement::pending_key(&id),
+            ))?;
+            tx.delete::<ycoding_store::resources::KvTable>(&key(
+                &super::runner::antigravity_headless_kv_key(&id),
             ))?;
             super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
             super::skill::remove_automatic(tx, &id)?;

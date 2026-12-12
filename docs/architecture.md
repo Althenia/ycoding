@@ -78,6 +78,7 @@ Each row has one source anchor. Open it first when you change that component.
 | Component | Owns | Source anchor |
 | --- | --- | --- |
 | Schema | Branded IDs, durable event payloads, Session and coordination shapes | `apps/schema/src/session_event.rs` |
+| Crash | Bounded fatal-panic records for native processes and private log-directory checks | `apps/crash/src/lib.rs` |
 | Protocol | v5 messages, the operation catalog with per-operation roles and scope, framing limits, the connection state machine | `protocol/ycoding/v5/foundation.proto` |
 | Store | The redb engine, tables, key encoding, upgrades | `apps/store/src/engine.rs` |
 | AI | Provider request lowering, response normalization, cache controls, usage | `apps/ai/src/route.rs` |
@@ -120,6 +121,7 @@ Each row has one source anchor. Open it first when you change that component.
 
 ```text
 schema ← jsonc, store, ai ← core ← runtime
+crash ← core, tui, desktop, native-executor
 protocol ← runtime
 moq ← runtime
 schema, protocol, moq ← client ← tui, desktop, native-executor
@@ -127,10 +129,11 @@ jsonc, protocol, schema ← tui, desktop
 ```
 
 - `ycoding-schema`, `ycoding-protocol` and `ycoding-moq` depend on no other workspace crate in a normal build; `ycoding-moq` uses `ycoding-protocol` in tests.
-- `ycoding-core` depends on `ycoding-ai`, `ycoding-jsonc`, `ycoding-schema` and `ycoding-store`.
+- `ycoding-crash` depends on no other workspace crate. It writes the bounded panic records described in [crash records](./runtime.md#crash-records).
+- `ycoding-core` depends on `ycoding-ai`, `ycoding-crash`, `ycoding-jsonc`, `ycoding-schema` and `ycoding-store`.
 - `ycoding-runtime` depends on `ycoding-core`, `ycoding-moq` and `ycoding-protocol`. It uses `ycoding-client` only in tests.
-- `ycoding-client` depends on `ycoding-moq`, `ycoding-protocol` and `ycoding-schema`. `ycoding-tui` and `ycoding-desktop` depend on `ycoding-client`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`. `native-executor` depends on `ycoding-client` and `ycoding-schema`. None of them depends on Core or Runtime in a normal build; `native-executor` uses `ycoding-core` and `ycoding-runtime` only in tests. They meet the runtime only through the v5 protocol.
-- `script/rust-workspace-check.py` fails when `ycoding-schema`, `ycoding-protocol`, `ycoding-store`, `ycoding-ai`, `ycoding-core` or `ycoding-runtime` gains or loses a workspace dependency.
+- `ycoding-client` depends on `ycoding-moq`, `ycoding-protocol` and `ycoding-schema`. `ycoding-tui` and `ycoding-desktop` depend on `ycoding-client`, `ycoding-crash`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`. `native-executor` depends on `ycoding-client`, `ycoding-crash` and `ycoding-schema`. None of them depends on Core or Runtime in a normal build; `native-executor` uses `ycoding-core` and `ycoding-runtime` only in tests. They meet the runtime only through the v5 protocol.
+- `script/rust-workspace-check.py` fails when `ycoding-schema`, `ycoding-protocol`, `ycoding-crash`, `ycoding-store`, `ycoding-ai`, `ycoding-core` or `ycoding-runtime` gains or loses a workspace dependency.
 - Browser code under `apps/web` and `apps/shared` imports no Rust crate. It uses bindings generated from the same `protocol/ycoding/v5` files.
 
 ## Executables
@@ -305,7 +308,7 @@ The core store is one redb file in the YCoding data directory (`apps/runtime/src
 | Embedding model | `models/bge-small-en-v1.5/<revision>/` | The verified ONNX model files | Installed on request |
 | Harness² | `repositories/<repo_id>/harness/` | Guidance versions, the `current` pointer, experiences, comparison reports | Authoritative files |
 | Attachments | `attachments/sha256/<prefix>/<digest>` under the attachment root | Managed attachment bytes | Authoritative files |
-| Logs | `log/` | Runtime logs | Diagnostic |
+| Logs | `log/` | Runtime logs (`ycoding.log`) and the bounded native crash records (`crash.log`) | Diagnostic |
 | Locks | `runtime.lock` (named per the channel table), `remote-connector.lock` | Keep a second runtime off the same store, and a second local server off the same Remote connection | Process coordination |
 | Remote connection | `remote.json`, `remote-device.json` under the state directory | The remote on/off preference, and the enrolled relay device with its key and credentials | Authoritative files |
 
@@ -437,10 +440,10 @@ Every model call leaves the runner through one `services.executor.stream(request
 | Anthropic, managed Claude Code account, `providers.anthropic.route: "oauth"` (default; native Anthropic model package, Messages over HTTP) | Anthropic | YCoding | YCoding |
 | Anthropic, managed Claude Code account, `providers.anthropic.route: "acp"` (model package `@ycoding-ai/ai/providers/claude-agent`, `claude-agent-acp`) | Claude Code runs its inner loop in an isolated workspace with native tools disabled | YCoding, through the private `ycoding` MCP bridge; the provider is suspended on each call | YCoding |
 | Antigravity over ACP (`agy acp`, the default Antigravity route) | `agy` runs its inner loop in the Session's working directory | Split. Calls through the `ycoding` MCP bridge run in YCoding. `agy`'s own file, command, URL, subagent and other-MCP tools run in the `agy` process. | YCoding approves and records only the bridged calls. Its ACP client answers a permission request with `allow_once` when the call is a bridged `ycoding` call that matches the step's advertised tools or any call that is not to the bridged `ycoding` MCP server, and with `reject_once` when no YCoding tools are advertised or a bridged call does not match. `agy`'s native tools are allowed in `agy`'s own settings, so YCoding records no tool event for them. |
-| Antigravity headless (`providers.antigravity.route: "headless"`, package `antigravity-headless`, route ID `antigravity-headless`) | `agy` runs its inner loop in the Session's working directory in streaming-JSON print mode | `agy` runs its own tools; YCoding does not bridge YCoding MCP tools | `LeafPolicy` gates process launch under `shell` permissions and guardrails. `agy`'s tool steps are recorded as provider-executed parts without per-call YCoding tool approvals. |
+| Antigravity headless (`providers.antigravity.route: "headless"`, package `antigravity-headless`, route ID `antigravity-headless`) | `agy` runs its inner loop in an isolated workspace in streaming-JSON print mode with native tools denied and user global MCP servers isolated | YCoding, through the private `ycoding` MCP bridge (`mcp_config.json` in the isolated `HOME` with `allow: ["mcp(ycoding/*)"]` and native actions denied); the provider is suspended on each call | YCoding (`LeafPolicy` gates process launch under `shell` permissions and guardrails, and every bridged tool call runs through YCoding's tool registry, permissions, guardrails, and durable transcript). Native `agy` tool step updates are ignored. |
 | Antigravity OAuth (`providers.antigravity.route: "oauth"`) | Google | YCoding | YCoding |
 
-On every route except the ACP and Antigravity headless routes, the provider performs inference and runs only the provider-executed tool parts named in the table. YCoding assembles the request, dispatches every other tool, mediates permissions and guardrails, and writes the record. On the ACP and Antigravity headless routes the downstream agent owns its inner loop. The two Claude Code rows are selected by `providers.anthropic.route` (`"oauth"` default, `"acp"` opt-in), which determines whether the catalog projects native Anthropic packages or `@ycoding-ai/ai/providers/claude-agent` account models for managed Claude Code profiles while leaving Anthropic API keys on direct Messages (`apps/core/src/resources/model/route.rs`, `apps/core/src/resources/catalog/accounts.rs`). Antigravity ACP and headless are refused for a standalone Session and while the Session family's execution mode is `sandboxed`, because Antigravity executes its native tools outside YCoding's OS sandbox confinement. The runner never applies model fallback to an Antigravity CLI (`acp` or `headless`) or Claude Code ACP selection. In every row YCoding owns the harness: request assembly, Session history, the tool registry, permissions, guardrails and the durable record. The provider supplies inference, and on the ACP and Antigravity headless routes also runs its own inner loop. [The execution contract for subscription providers](./acp-agent-backends-plan.md) states the boundary.
+On every route except the ACP and Antigravity headless routes, the provider performs inference and runs only the provider-executed tool parts named in the table. YCoding assembles the request, dispatches every other tool, mediates permissions and guardrails, and writes the record. On the ACP and Antigravity headless routes the downstream agent owns its inner loop. The two Claude Code rows are selected by `providers.anthropic.route` (`"oauth"` default, `"acp"` opt-in), which determines whether the catalog projects native Anthropic packages or `@ycoding-ai/ai/providers/claude-agent` account models for managed Claude Code profiles while leaving Anthropic API keys on direct Messages (`apps/core/src/resources/model/route.rs`, `apps/core/src/resources/catalog/accounts.rs`). Antigravity ACP and headless are refused for a standalone Session. While the Session family's execution mode is `sandboxed`, they first ask the `sandbox_escalation` permission for the `agy` executable, because `agy` runs unconfined as the host user outside YCoding's OS sandbox confinement; the permission mode settles that request and a rejection fails the Step before any input is promoted. The runner never applies model fallback to an Antigravity CLI (`acp` or `headless`) or Claude Code ACP selection. In every row YCoding owns the harness: request assembly, Session history, the tool registry, permissions, guardrails and the durable record. The provider supplies inference, and on the ACP and Antigravity headless routes also runs its own inner loop. [The execution contract for subscription providers](./acp-agent-backends-plan.md) states the boundary.
 
 ### Permissions, guardrails and autonomy
 

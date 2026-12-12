@@ -15,7 +15,7 @@ import {
 import type { Frame } from "../../../../apps/shared/src/protocol/v5"
 import { receiveBinary, handoffBinary, remoteEventTypes } from "../../../../apps/shared/src/remote/index"
 import { createRelay } from "../../src/relay/binary-core"
-import type { RelayConnection, RelayAuthority, RelayDeps } from "../../src/relay/binary-core"
+import type { RelayConnection, RelayAuthority, RelayDeps, RelayDiagnostic } from "../../src/relay/binary-core"
 import { createNoticeStore } from "../../src/relay/notice-store"
 import type { NoticeStorage } from "../../src/relay/notice-store"
 import { createNoticeStorage } from "../notice-storage"
@@ -40,6 +40,7 @@ export async function harness(
   const deviceID = options.deviceID ?? "device"
   const output = new Map<string, Uint8Array[]>()
   const close: { id: string; code: number; reason: string }[] = []
+  const diagnostics: RelayDiagnostic[] = []
   const notices = createNoticeStore(options.noticeStorage ?? createNoticeStorage(new Database(":memory:")))
   const relay = createRelay({
     now: () => now,
@@ -60,6 +61,7 @@ export async function harness(
     saveOfflineCheck: async () => undefined,
     notifyPush: options.notifyPush,
     quota: options.quota,
+    diagnostic: (record) => diagnostics.push(record),
   })
   const connections = new Map<string, Connection>()
   const collected = new Map<string, { frame?: Frame; decisions: Decision[] }[]>()
@@ -156,6 +158,7 @@ export async function harness(
     relay,
     notices,
     close,
+    diagnostics,
     attach,
     receive,
     send,

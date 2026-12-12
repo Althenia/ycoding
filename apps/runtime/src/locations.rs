@@ -73,6 +73,7 @@ struct Inner {
     autonomy: autonomy::Service,
     review: ycoding_core::session::review::Service,
     services: Mutex<BTreeMap<Key, Cached>>,
+    restored_forms: Mutex<BTreeMap<Key, Forms>>,
     standalone: Mutex<BTreeMap<session::Id, Weak<LocationServices>>>,
     initializers: Mutex<BTreeMap<Key, Weak<Mutex<()>>>>,
     async_initializers: Mutex<BTreeMap<Key, Weak<tokio::sync::Mutex<()>>>>,
@@ -242,7 +243,7 @@ struct BuildOptions<'a> {
 }
 
 impl Locations {
-    pub(crate) fn memory_counts(&self) -> (usize, usize, usize) {
+    pub fn memory_counts(&self) -> (usize, usize, usize) {
         let services = self
             .0
             .services
@@ -416,6 +417,7 @@ impl Locations {
             autonomy,
             review,
             services: Mutex::new(BTreeMap::new()),
+            restored_forms: Mutex::new(BTreeMap::new()),
             standalone: Mutex::new(BTreeMap::new()),
             initializers: Mutex::new(BTreeMap::new()),
             async_initializers: Mutex::new(BTreeMap::new()),
@@ -661,17 +663,19 @@ impl Locations {
 
     pub(crate) async fn checkpoint_forms(&self) -> Result<(), Failure> {
         let mut pending = self
-            .sets()
+            .all_form_sets()
             .iter()
-            .flat_map(|services| services.forms.list_ordered(None))
+            .flat_map(|forms| forms.list_ordered(None))
             .filter(|(_, form)| session::Id::new(form.session_id.clone()).is_ok())
             .collect::<Vec<_>>();
         if pending.is_empty() {
             return Ok(());
         }
         pending.sort_by_key(|(order, _)| *order);
+        let mut seen = BTreeSet::new();
         let mut rows = pending
             .into_iter()
+            .filter(|(_, form)| seen.insert((form.session_id.clone(), form.id.clone())))
             .map(|(_, form)| form.encode())
             .collect::<Vec<_>>();
         if !self
@@ -762,18 +766,14 @@ impl Locations {
                 retained.push(row.clone());
                 continue;
             }
-            let (session, services) = match self.session_async(&id).await {
-                Ok(owner) => owner,
-                Err(Failure::SessionNotFound(_)) => continue,
-                Err(error) => return Err(error),
+            let Some(session) = self.0.sessions.get(&id).map_err(unavailable)? else {
+                continue;
             };
             if session.time.archived.is_none()
                 && session.scope == ycoding_core::ycoding_schema::session_scope::Scope::Bound
             {
-                services
-                    .forms
-                    .restore(form.ok_or_else(invalid_owner)?)
-                    .map_err(|_| Failure::Unavailable("Pending Form restoration failed".into()))?;
+                let form = form.ok_or_else(invalid_owner)?;
+                self.restore_form_for_session(&session, form)?;
             }
         }
         let now = crate::ids::now_millis();
@@ -803,6 +803,94 @@ impl Locations {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = invalid;
         Ok(())
+    }
+
+    fn restore_form_for_session(
+        &self,
+        session: &session::Info,
+        form: form::Info,
+    ) -> Result<(), Failure> {
+        let _lifecycle = self
+            .0
+            .lifecycle
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable("Location map is closed".into()));
+        }
+        let directory = canonical(session.location.directory.as_lossless())?;
+        let workspace = session
+            .location
+            .workspace_id
+            .as_ref()
+            .map(|id| id.as_lossless().clone());
+        let key = (directory, workspace);
+        let services = self
+            .0
+            .services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = services.get(&key) {
+            return cached
+                .services
+                .forms
+                .restore(form)
+                .map_err(|_| Failure::Unavailable("Pending Form restoration failed".into()));
+        }
+        let mut restored = self
+            .0
+            .restored_forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(forms) = restored.get(&key) {
+            return forms
+                .restore(form)
+                .map_err(|_| Failure::Unavailable("Pending Form restoration failed".into()));
+        }
+        let forms = self.new_restored_forms(&key)?;
+        forms
+            .restore(form)
+            .map_err(|_| Failure::Unavailable("Pending Form restoration failed".into()))?;
+        restored.insert(key, forms);
+        Ok(())
+    }
+
+    fn new_restored_forms(&self, key: &Key) -> Result<Forms, Failure> {
+        let agents = ycoding_core::resources::domain_state::DomainState::new(
+            (*self.0.configuration.agents).clone(),
+        );
+        let authority = Authority {
+            store: self.0.client.clone(),
+            agents: Arc::new(move |id| {
+                agents
+                    .snapshot()
+                    .resolve(id)
+                    .map(|agent| (agent.id.clone(), agent.permissions.clone()))
+            }),
+        };
+        let feed = self.0.feed.clone();
+        let sink = self.0.configuration.publisher.clone();
+        let event_location = location::Ref {
+            directory: AbsolutePath::new(key.0.clone()).map_err(|_| unrepresentable())?,
+            workspace_id: key
+                .1
+                .as_ref()
+                .map(|id| WorkspaceId::new(id.clone()))
+                .transpose()
+                .map_err(|_| unrepresentable())?,
+        };
+        let publisher: Publisher = Arc::new(move |event| {
+            let mut publication = crate::services::ephemeral(&event)?;
+            publication.location = Some(event_location.clone());
+            sink(event)?;
+            feed.publish(publication);
+            Ok(())
+        });
+        let review = ycoding_core::tools::policy::Reviews {
+            service: self.0.review.clone(),
+            limit: self.0.configuration.guardrails.limits.reviews as usize,
+        };
+        Ok(Forms::new(authority, publisher).with_reviews(review))
     }
 
     pub(crate) fn close(&self) -> Result<(), Failure> {
@@ -837,6 +925,11 @@ impl Locations {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         ));
+        self.0
+            .restored_forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let standalone = std::mem::take(
             &mut *self
                 .0
@@ -1312,19 +1405,44 @@ impl Locations {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let built = Arc::new(set);
         let released = Arc::new(Mutex::new(Instant::now()));
-        self.0
-            .services
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
+        {
+            let mut services = self
+                .0
+                .services
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut restored = self
+                .0
+                .restored_forms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pending) = restored.get(&key) {
+                for (_, form) in pending.list_ordered(None) {
+                    if built.forms.restore(form).is_err() {
+                        drop(restored);
+                        drop(services);
+                        let _ = self.close_sets(vec![built]);
+                        return Err(Failure::Unavailable(
+                            "Pending Form restoration failed".into(),
+                        ));
+                    }
+                }
+                restored.remove(&key);
+            }
+            services.insert(
                 key,
                 Cached {
                     services: built.clone(),
                     released: released.clone(),
                 },
             );
-        if let Some(composed) = &built.production {
-            composed.catalog_start.notify_one();
+        }
+        if let Some(catalog_start) = built
+            .production
+            .as_ref()
+            .and_then(|composed| composed.catalog_start.as_ref())
+        {
+            catalog_start.notify_one();
         }
         if let Some(factory) = &self.0.factory {
             factory.usage_changed(Some(&location::Ref {
@@ -1650,6 +1768,48 @@ impl Locations {
     }
 
     pub(crate) fn policy_sets(&self, info: &location::Info) -> Vec<Arc<ServiceSet>> {
+        self.policy_sets_for_key(
+            info.directory.as_lossless(),
+            info.workspace_id.as_ref().map(WorkspaceId::as_lossless),
+        )
+    }
+
+    pub(crate) fn session_policy_sets(
+        &self,
+        id: &session::Id,
+    ) -> Result<Vec<Arc<ServiceSet>>, Failure> {
+        if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable("Location map is closed".into()));
+        }
+        let info = self
+            .0
+            .sessions
+            .get(id)
+            .map_err(unavailable)?
+            .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
+        let directory = canonical(info.location.directory.as_lossless())?;
+        let workspace = info
+            .location
+            .workspace_id
+            .as_ref()
+            .map(WorkspaceId::as_lossless);
+        let mut sets = self.policy_sets_for_key(&directory, workspace);
+        if info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+            && let Some(services) = self.cached_standalone(&info.id)?
+            && !sets
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &services.inner))
+        {
+            sets.push(services.inner.clone());
+        }
+        Ok(sets)
+    }
+
+    fn policy_sets_for_key(
+        &self,
+        directory: &LosslessString,
+        workspace: Option<&LosslessString>,
+    ) -> Vec<Arc<ServiceSet>> {
         let mut sets = self
             .0
             .services
@@ -1657,8 +1817,14 @@ impl Locations {
             .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter(|cached| {
-                cached.services.info.directory == info.directory
-                    && cached.services.info.workspace_id == info.workspace_id
+                cached.services.info.directory.as_lossless() == directory
+                    && cached
+                        .services
+                        .info
+                        .workspace_id
+                        .as_ref()
+                        .map(WorkspaceId::as_lossless)
+                        == workspace
             })
             .map(|cached| cached.services.clone())
             .collect::<Vec<_>>();
@@ -1669,12 +1835,148 @@ impl Locations {
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .filter(|services| {
-                    services.info.directory == info.directory
-                        && services.info.workspace_id == info.workspace_id
+                    services.info.directory.as_lossless() == directory
+                        && services
+                            .info
+                            .workspace_id
+                            .as_ref()
+                            .map(WorkspaceId::as_lossless)
+                            == workspace
                 })
                 .cloned(),
         );
         sets
+    }
+
+    pub(crate) fn form_sets(&self, info: &location::Info) -> Vec<Forms> {
+        self.form_sets_for_key(
+            info.directory.as_lossless(),
+            info.workspace_id.as_ref().map(WorkspaceId::as_lossless),
+        )
+    }
+
+    pub(crate) fn form_sets_for_location(
+        &self,
+        directory: &LosslessString,
+        workspace: Option<&LosslessString>,
+    ) -> Result<Vec<Forms>, Failure> {
+        if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable("Location map is closed".into()));
+        }
+        let directory = canonical(directory)?;
+        Ok(self.form_sets_for_key(&directory, workspace))
+    }
+
+    pub(crate) fn session_form_sets(&self, id: &session::Id) -> Result<Vec<Forms>, Failure> {
+        if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable("Location map is closed".into()));
+        }
+        let info = self
+            .0
+            .sessions
+            .get(id)
+            .map_err(unavailable)?
+            .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
+        let directory = canonical(info.location.directory.as_lossless())?;
+        let workspace = info
+            .location
+            .workspace_id
+            .as_ref()
+            .map(WorkspaceId::as_lossless);
+        let mut forms = self.form_sets_for_key(&directory, workspace);
+        if info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+            && let Some(services) = self.cached_standalone(&info.id)?
+            && !self
+                .policy_sets_for_key(&directory, workspace)
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &services.inner))
+        {
+            forms.push(services.inner.forms.clone());
+        }
+        Ok(forms)
+    }
+
+    fn form_sets_for_key(
+        &self,
+        directory: &LosslessString,
+        workspace: Option<&LosslessString>,
+    ) -> Vec<Forms> {
+        let key = (
+            canonical(directory).unwrap_or_else(|_| directory.clone()),
+            workspace.cloned(),
+        );
+        let services = self
+            .0
+            .services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let retired = self
+            .0
+            .retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let restored = self
+            .0
+            .restored_forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut forms = services
+            .values()
+            .filter(|cached| {
+                cached.services.info.directory.as_lossless() == directory
+                    && cached
+                        .services
+                        .info
+                        .workspace_id
+                        .as_ref()
+                        .map(WorkspaceId::as_lossless)
+                        == workspace
+            })
+            .map(|cached| cached.services.forms.clone())
+            .collect::<Vec<_>>();
+        forms.extend(
+            retired
+                .iter()
+                .filter(|services| {
+                    services.info.directory.as_lossless() == directory
+                        && services
+                            .info
+                            .workspace_id
+                            .as_ref()
+                            .map(WorkspaceId::as_lossless)
+                            == workspace
+                })
+                .map(|services| services.forms.clone()),
+        );
+        if let Some(pending) = restored.get(&key) {
+            forms.push(pending.clone());
+        }
+        forms
+    }
+
+    pub(crate) fn all_form_sets(&self) -> Vec<Forms> {
+        let services = self
+            .0
+            .services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let retired = self
+            .0
+            .retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let restored = self
+            .0
+            .restored_forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut forms = services
+            .values()
+            .map(|cached| cached.services.forms.clone())
+            .collect::<Vec<_>>();
+        forms.extend(retired.iter().map(|services| services.forms.clone()));
+        forms.extend(restored.values().cloned());
+        forms
     }
 
     pub(crate) fn client(&self) -> &Client {
@@ -1747,12 +2049,67 @@ impl Locations {
         }
     }
 
+    pub(crate) async fn prune_idle_acp(&self) {
+        let runners = self
+            .sets()
+            .into_iter()
+            .filter_map(|services| {
+                services
+                    .production
+                    .as_ref()
+                    .map(|composed| composed.runner.clone())
+            })
+            .collect::<Vec<_>>();
+        for runner in runners {
+            runner.prune_idle_acp().await;
+        }
+    }
+
+    pub(crate) async fn retire_session(&self, session: &session::Id) {
+        let runners = self
+            .sets()
+            .into_iter()
+            .filter_map(|services| {
+                services
+                    .production
+                    .as_ref()
+                    .map(|composed| composed.runner.clone())
+            })
+            .collect::<Vec<_>>();
+        for runner in runners {
+            runner.retire_session(session).await;
+        }
+    }
+
     pub(crate) async fn release_controls(&self, session: &session::Id) -> Result<(), Failure> {
         let locations = self.clone();
         let cancelling = session.clone();
         let isolated = tokio::task::spawn_blocking(move || {
+            let (sets, restored) = {
+                let services = locations
+                    .0
+                    .services
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let retired = locations
+                    .0
+                    .retired
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let restored = locations
+                    .0
+                    .restored_forms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let mut sets = services
+                    .values()
+                    .map(|cached| cached.services.clone())
+                    .collect::<Vec<_>>();
+                sets.extend(retired.iter().cloned());
+                (sets, restored.values().cloned().collect::<Vec<_>>())
+            };
             let mut isolated = Vec::new();
-            for services in locations.sets() {
+            for services in sets {
                 services.pending().cancel(&cancelling);
                 if let Some(composed) = &services.production
                     && !isolated
@@ -1760,6 +2117,11 @@ impl Locations {
                         .any(|current| Arc::ptr_eq(current, &composed.isolated))
                 {
                     isolated.push(composed.isolated.clone());
+                }
+            }
+            for forms in restored {
+                if !forms.cancel_session(&cancelling).is_empty() {
+                    tracing::error!("pending Form cancellation failed");
                 }
             }
             isolated
@@ -1848,12 +2210,26 @@ impl Locations {
             .unwrap_or_else(PoisonError::into_inner);
         let initializer = self.initializer(&key);
         let initializing = initializer.lock().unwrap_or_else(PoisonError::into_inner);
-        let removed = self
-            .0
-            .services
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
+        let (removed, restored) = {
+            let mut services = self
+                .0
+                .services
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let removed = services.remove(&key);
+            let restored = self
+                .0
+                .restored_forms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+            (removed, restored)
+        };
+        if let Some(restored) = restored
+            && !restored.shutdown().is_empty()
+        {
+            tracing::error!("pending Forms shutdown failed");
+        }
         if let Some(removed) = removed {
             let mut sets = self.policy_sets(&removed.services.info);
             sets.push(removed.services.clone());

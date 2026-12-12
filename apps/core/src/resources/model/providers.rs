@@ -118,6 +118,12 @@ impl ProviderContext {
                     .cloned()
                     .ok_or(Error::InvalidSettings)
             };
+            let settings = info
+                .settings
+                .as_ref()
+                .map(DomainEncode::encode)
+                .unwrap_or_else(|| JsonValue::Object(Default::default()));
+            let model_defaults = defaults(info, &settings, "antigravity")?;
             let mut model =
                 ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
                     access_token: Credential::value(access),
@@ -125,13 +131,10 @@ impl ProviderContext {
                         user_agent: identity("YCODING_ANTIGRAVITY_USER_AGENT")?,
                         google_api_client: identity("YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT")?,
                     },
-                    defaults: defaults(
-                        info,
-                        &JsonValue::Object(Default::default()),
-                        "antigravity",
-                    )?,
+                    defaults: model_defaults.clone(),
                 })
                 .model(info.model_id.clone());
+            model.defaults = model_defaults;
             model.provider = info.provider_id.clone();
             return Ok(self.model_endpoint(model));
         }
@@ -278,5 +281,53 @@ mod tests {
             .unwrap()
             .at(Path::new("project-a"));
         assert!(!Arc::ptr_eq(&first.plugins, &restarted.plugins));
+    }
+
+    #[tokio::test]
+    async fn antigravity_google_interactions_forwards_variant_thinking_level() {
+        use ycoding_ai::llm;
+        use ycoding_schema::{
+            DomainDecode, JsonObject, JsonValue, credential, integration_id::IntegrationMethodId,
+            provider, schema::NonNegativeInt,
+        };
+
+        let context = ProviderContext::new(
+            BTreeMap::from([
+                (
+                    "YCODING_ANTIGRAVITY_USER_AGENT".into(),
+                    "ycoding-test/1.0".into(),
+                ),
+                (
+                    "YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT".into(),
+                    "ycoding-test-client/1.0".into(),
+                ),
+            ]),
+            "fixture",
+        )
+        .unwrap();
+        let mut info = crate::resources::catalog::empty_model(
+            provider::Id("antigravity".into()),
+            "gemini-4-neon".into(),
+        )
+        .unwrap();
+        info.package = Some(ycoding_ai::google_interactions::PACKAGE.into());
+        let mut settings = JsonObject::new();
+        settings.insert("thinkingLevel".into(), JsonValue::String("high".into()));
+        info.settings = Some(provider::Settings::decode(&JsonValue::Object(settings)).unwrap());
+        let oauth = credential::Value::OAuth(credential::OAuth {
+            method_id: IntegrationMethodId::new("google").unwrap(),
+            access: "fixture-access".into(),
+            refresh: "fixture-refresh".into(),
+            expires: NonNegativeInt::new(9_000_000).unwrap(),
+            metadata: None,
+        });
+        let model = context.model(&info, Some(&oauth)).await.unwrap();
+        let mut request = llm::Request::new(model.clone());
+        request.messages.push(llm::Message::user("hello"));
+        let lowered = model.route.protocol.lower(&request).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&ycoding_schema::stringify_json(&lowered)).unwrap();
+        assert_eq!(raw["generation_config"]["thinking_level"], "high");
+        assert_eq!(raw["generation_config"]["thinking_summaries"], "auto");
     }
 }

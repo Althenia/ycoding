@@ -1435,8 +1435,10 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
     );
     services.guardrails = guardrails.clone();
     let autonomy = ycoding_core::session::autonomy::Service::new(store.client());
+    let catalog_source = CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone()));
+    catalog_source.connect().await.unwrap();
     let host = AntigravityHost::new(
-        CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+        catalog_source,
         Some(executable),
         LeafPolicy {
             permissions: permissions.clone(),
@@ -2662,16 +2664,6 @@ impl Resolver for PathSkills {
     }
 }
 
-struct PathLocations(Arc<Local>);
-impl ycoding_core::session::execution::Locations for PathLocations {
-    fn get(
-        &self,
-        _: &session::Info,
-    ) -> Result<Arc<dyn Runner>, ycoding_core::session::run_coordinator::Error> {
-        Ok(self.0.clone())
-    }
-}
-
 #[tokio::test]
 async fn materialized_workspace_path_activates_only_matching_skill() {
     let root = std::env::temp_dir().join(format!(
@@ -2723,13 +2715,6 @@ async fn materialized_workspace_path_activates_only_matching_skill() {
     .unwrap();
     services.skill_resolver = Some(Arc::new(PathSkills(info)));
     let local = Arc::new(Local::new(services));
-    let execution = ycoding_core::session::execution::Execution::install(
-        service.clone(),
-        Arc::new(PathLocations(local.clone())),
-        ycoding_core::job::Jobs::new(),
-        None,
-    )
-    .unwrap();
     let coordinator = Coordinator::new(local);
     let attachments = attachment_store::Store::new(root.join("attachments")).unwrap();
     for (id, name, expected) in [
@@ -2750,7 +2735,25 @@ async fn materialized_workspace_path_activates_only_matching_skill() {
                 &root,
             )
             .unwrap();
-        execution.prompt_with_paths(ycoding_core::session::pending::Request { id: session_message::Id::new(format!("msg_{id}")).unwrap(), session_id: session::Id::new(id).unwrap(), input: session_pending::Message::decode(&parse_json(r#"{"type":"user","data":{"text":"ordinary input"},"delivery":"steer"}"#).unwrap()).unwrap(), event_id: ycoding_schema::event::Id::new(format!("evt_{id}")).unwrap(), created: 10 }, Some(false), path.into_iter().collect()).await.unwrap();
+        service
+            .admit_with_paths(
+                ycoding_core::session::pending::Request {
+                    id: session_message::Id::new(format!("msg_{id}")).unwrap(),
+                    session_id: session::Id::new(id).unwrap(),
+                    input: session_pending::Message::decode(
+                        &parse_json(
+                            r#"{"type":"user","data":{"text":"ordinary input"},"delivery":"steer"}"#,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                    event_id: ycoding_schema::event::Id::new(format!("evt_{id}")).unwrap(),
+                    created: 10,
+                },
+                path.into_iter().collect(),
+            )
+            .await
+            .unwrap();
         coordinator
             .run(&session::Id::new(id).unwrap())
             .await
@@ -2760,7 +2763,6 @@ async fn materialized_workspace_path_activates_only_matching_skill() {
     }
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
-    execution.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 impl Resolver for AutomaticSkills {
@@ -2836,11 +2838,11 @@ async fn promoted_input_activates_matching_skill_in_first_request() {
     )
     .unwrap();
     let mut info = info;
-    info.content = format!("AUTO-SKILL-INSTRUCTIONS{}", "x".repeat(1300)).into();
+    info.content = format!("AUTO-SKILL-INSTRUCTIONS{}", "x".repeat(5000)).into();
     let mut second = info.clone();
     second.id = "auto-two".into();
     second.name = "Auto Two".into();
-    second.content = format!("SECOND-AUTO-INSTRUCTIONS{}", "y".repeat(1300)).into();
+    second.content = format!("SECOND-AUTO-INSTRUCTIONS{}", "y".repeat(5000)).into();
     services.skill_resolver = Some(Arc::new(AutomaticSkills(vec![info, second])));
     service
         .admit(ycoding_core::session::pending::Request {
@@ -5283,7 +5285,11 @@ async fn dropped_messages_stream_after_tool_execution_continues_without_reexecut
         !continuation.contains("previous_response_id"),
         "{continuation}"
     );
-    assert!(!continuation.contains("\"tools\""), "{continuation}");
+    assert!(continuation.contains("\"tools\""), "{continuation}");
+    assert!(
+        continuation.contains("\"tool_choice\":{\"type\":\"none\"}"),
+        "{continuation}"
+    );
     let types = event_types(&store);
     assert_eq!(count(&types, "session.retry.scheduled"), 1);
     assert_eq!(count(&types, "session.step.ended"), 2);
@@ -5587,7 +5593,24 @@ async fn a_failed_step_after_a_settled_answer_keeps_usage_cost_and_cache_diagnos
             .into_boxed_str(),
     );
     let (endpoint, _requests, server) = server(vec![unanswered, unanswered]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "fixtures/model-catalog/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}},"models":{{"gpt-reasoning":{{"cost":{{"input":2,"output":6,"cache":{{"read":0.5,"write":0}}}}}}}}}}}}}}"#)).unwrap()]).unwrap();
+    let coordinator = Coordinator::new(Arc::new(local_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        Vec::new(),
+    )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
@@ -6218,13 +6241,8 @@ async fn responses_continuation_reuses_the_stored_response_only_for_the_same_acc
 }
 
 fn stateless_local(store: &ycoding_store::Store, endpoint: &str, api_key: &str) -> Local {
-    let mut catalog = Catalog::new(
-        models_dev::normalize(
-            &parse_json(r#"{"llama":{"id":"llama","name":"Llama","env":["LLAMA_API_KEY"],"npm":"@ai-sdk/openai-compatible","api":"https://api.llama.com/v1","models":{"gpt-5.5":{"id":"gpt-5.5","name":"Responses Model","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#).unwrap(),
-        )
-        .unwrap(),
-    );
-    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"llama","model":"gpt-5.5"}},"providers":{{"llama":{{"package":"@ycoding-ai/ai/providers/openai-compatible/responses","settings":{{"apiKey":"{api_key}","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let mut catalog = Catalog::new(Vec::new());
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"llama","model":"gpt-5.5"}},"providers":{{"llama":{{"name":"Llama","package":"@ycoding-ai/ai/providers/openai-compatible/responses","settings":{{"apiKey":"{api_key}","baseURL":"{endpoint}"}},"models":{{"gpt-5.5":{{"name":"Responses Model","limit":{{"context":128000,"output":8192}},"capabilities":{{"tools":true}}}}}}}}}}}}"#)).unwrap()]).unwrap();
     local_services(
         store,
         catalog,
@@ -6279,7 +6297,7 @@ async fn an_opaque_compaction_item_is_captured_redacted_and_replayed_only_for_th
     assert!(!first.contains("OPAQUE-ENCRYPTED"));
 
     let ended = reasoning_ended(&store);
-    assert_eq!(ended.len(), 2);
+    assert_eq!(ended.len(), 3);
     assert!(
         ended
             .iter()
@@ -7404,8 +7422,8 @@ const BASE_PROMPT: &str = include_str!("../src/session/system_prompt/base.md");
 const GEMINI_PROMPT: &str = include_str!("../src/session/system_prompt/gemini.md");
 
 fn prompt_catalog(endpoint: &str, id: &str, model_id: &str) -> Catalog {
-    let mut catalog = Catalog::new(models_dev::normalize(&parse_json(&format!(r#"{{"openai":{{"id":"openai","name":"Fixture","env":[],"npm":"@ycoding-ai/ai/providers/openai-compatible","api":"https://example.test/v1","models":{{"{id}":{{"id":"{model_id}","name":"Fixture","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"modalities":{{"input":["text"],"output":["text"]}},"limit":{{"context":128000,"output":8192}}}}}}}}}}"#)).unwrap()).unwrap());
-    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"{id}"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let mut catalog = Catalog::new(models_dev::normalize(&parse_json(&format!(r#"{{"openai":{{"id":"openai","name":"Fixture","env":[],"npm":"@ycoding-ai/ai/providers/openai-compatible","api":"https://example.test/v1","models":{{"{id}":{{"id":"{id}","name":"Fixture","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"modalities":{{"input":["text"],"output":["text"]}},"limit":{{"context":128000,"output":8192}}}}}}}}}}"#)).unwrap()).unwrap());
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"{id}"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}},"models":{{"{id}":{{"modelID":"{model_id}"}}}}}}}}}}"#)).unwrap()]).unwrap();
     catalog
 }
 

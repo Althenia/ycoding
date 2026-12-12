@@ -158,7 +158,7 @@ async fn chrome_socket_uses_the_bound_origin_and_exact_extension_admission() {
     non_loopback.shutdown().await.unwrap();
     let server = support::start(services, standard().unwrap()).await;
     let origin = format!("http://{}", server.address());
-    let transport = authority.bind_chrome(&origin).unwrap().unwrap();
+    let transport = authority.bind_chrome_async(&origin).await.unwrap().unwrap();
     assert!(transport.admit(
         &format!("{origin}{}", chrome::CONNECT_PATH),
         &format!("chrome-extension://{}", chrome::EXTENSION_ID),

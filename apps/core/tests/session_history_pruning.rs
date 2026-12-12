@@ -524,13 +524,12 @@ async fn committed_checkpoint_is_prepared_and_survives_removal_of_covered_messag
             .message
             .encode()
     );
-    assert_eq!(
-        service
+    assert!(
+        !service
             .ensure_compaction_revision(&scenario.session, 1_001)
             .await
             .unwrap()
-            .1,
-        false
+            .1
     );
     assert_eq!(
         service.transcript(&scenario.session).unwrap()[0].encode(),

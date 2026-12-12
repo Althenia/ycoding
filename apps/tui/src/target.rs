@@ -127,7 +127,14 @@ fn unavailable(app: &App) -> Option<String> {
         return Some(fallback.into());
     };
     let Some(info) = info(app, &selected) else {
-        return Some(fallback.into());
+        let label = match (field(&selected, "providerID"), field(&selected, "id")) {
+            (Some(provider), Some(id)) => format!(" ({provider}/{id})"),
+            (None, Some(id)) => format!(" ({id})"),
+            _ => String::new(),
+        };
+        return Some(format!(
+            "The selected model or effort is unavailable in the current catalog{label}. Refresh the catalog or choose an available model and effort; draft retained."
+        ));
     };
     if selected["providerID"] == "antigravity"
         && selected["variant"].is_null()
@@ -185,4 +192,98 @@ fn info<'a>(app: &'a App, model: &Value) -> Option<&'a Value> {
         field(item, "providerID") == field(model, "providerID")
             && field(item, "id") == field(model, "id")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{launch::Selection, view};
+    use serde_json::json;
+    use ycoding_client::Location;
+
+    fn specialty_app() -> App {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.agents = vec![json!({"id":"build","name":"Build","mode":"primary","hidden":false})];
+        app.providers = vec![json!({"id":"openai","name":"OpenAI"})];
+        app.models = vec![
+            json!({"providerID":"openai","id":"gpt-6.2-sol","name":"GPT-6.2 Sol","enabled":true,"variants":[{"id":"high"}]}),
+        ];
+        app.catalog.settle(
+            true,
+            Some(json!({"providerID":"openai","id":"gpt-6.2-sol"})),
+        );
+        app
+    }
+
+    #[test]
+    fn saved_specialty_session_model_renders_exact_pin_and_blocks_without_rerouting() {
+        let mut app = specialty_app();
+        let saved = json!({
+            "providerID": "openai",
+            "id": "gpt-6.2-sol-healthcare",
+            "profile": "work",
+            "variant": "high",
+        });
+        app.transcript.info = json!({
+            "id": "ses_test",
+            "agent": "build",
+            "model": saved.clone(),
+        });
+        assert_eq!(model(&app), Some(saved.clone()));
+        let message = unavailable(&app).unwrap();
+        assert!(
+            message
+                .starts_with("The selected model or effort is unavailable in the current catalog")
+        );
+        assert!(message.contains("openai/gpt-6.2-sol-healthcare"));
+        assert!(!is_ready(&app));
+        assert!(!ready(&mut app));
+        assert_eq!(app.transcript.info["model"], saved);
+        assert!(app.preferred_models.is_empty());
+        assert!(
+            app.actions
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("openai/gpt-6.2-sol-healthcare")
+        );
+
+        let frame = view::frame(&app, (110, 50));
+        let rendered = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("OpenAI/Gpt 6.2 Sol Healthcare"),
+            "header must display the saved specialty pin:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("openai/gpt-6.2-sol-healthcare"),
+            "warning toast must name the unavailable model:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn pending_specialty_pin_missing_from_the_picker_blocks_without_rerouting() {
+        let mut app = specialty_app();
+        let pin = json!({"providerID":"openai","id":"gpt-6.2-sol-pro","profile":"team"});
+        app.preferred_models.insert(app.id.clone(), pin.clone());
+        assert_eq!(model(&app), Some(pin.clone()));
+        let message = unavailable(&app).unwrap();
+        assert!(message.contains("openai/gpt-6.2-sol-pro"));
+        assert!(!is_ready(&app));
+        assert!(!ready(&mut app));
+        assert_eq!(app.preferred_models.get(&app.id), Some(&pin));
+    }
 }

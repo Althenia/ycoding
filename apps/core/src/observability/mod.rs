@@ -100,38 +100,14 @@ fn install_inner(options: Options, allow_nonpersistent: bool) -> Result<Guard, E
     result
 }
 
-#[cfg(unix)]
 pub(crate) fn ensure_log_directory(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = fs::symlink_metadata(path)?;
-    // SAFETY: geteuid has no arguments and queries the effective process identity.
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            Error::UnsafeDirectory,
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn ensure_log_directory(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)
+    ycoding_crash::ensure_private_directory(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            io::Error::new(io::ErrorKind::InvalidData, Error::UnsafeDirectory)
+        } else {
+            error
+        }
+    })
 }
 
 fn open_log(options: &Options) -> Result<File, Error> {
@@ -183,6 +159,7 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
                 .map(String::as_str),
         ),
         redactor,
+        run: run.clone(),
     });
     let subscriber = options
         .events
@@ -268,6 +245,10 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
 }
 
 impl Guard {
+    pub fn run(&self) -> &str {
+        &self.shared.run
+    }
+
     pub fn debug_enabled(&self) -> bool {
         self.shared.minimum == Level::DEBUG
     }
@@ -311,6 +292,7 @@ struct Shared {
     sender: Mutex<Option<SyncSender<Command>>>,
     minimum: Level,
     redactor: format::Redactor,
+    run: String,
 }
 impl Shared {
     fn send(&self, command: Command) {
@@ -439,6 +421,7 @@ mod tests {
             sender: Mutex::new(Some(sender)),
             minimum: Level::INFO,
             redactor: format::Redactor::new(&BTreeMap::new()),
+            run: "fixture".into(),
         });
         (shared, receiver)
     }

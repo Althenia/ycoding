@@ -178,19 +178,16 @@ impl Configuration {
         self.entries
             .iter()
             .filter_map(|entry| match entry {
-                Entry::Document { path, info }
-                    if path.as_ref().is_none_or(|path| {
-                        self.options.file.as_ref() == Some(path)
-                            || path.starts_with(&self.options.roots.config)
-                    }) =>
+                Entry::Document {
+                    path,
+                    info: JsonValue::Object(info),
+                } if path.as_ref().is_none_or(|path| {
+                    self.options.file.as_ref() == Some(path)
+                        || path.starts_with(&self.options.roots.config)
+                }) =>
                 {
-                    match info {
-                        JsonValue::Object(info) => {
-                            match info.get(&"model_context_window_tokens".into()) {
-                                Some(JsonValue::Number(value)) => Some(*value as i64),
-                                _ => None,
-                            }
-                        }
+                    match info.get(&"model_context_window_tokens".into()) {
+                        Some(JsonValue::Number(value)) => Some(*value as i64),
                         _ => None,
                     }
                 }

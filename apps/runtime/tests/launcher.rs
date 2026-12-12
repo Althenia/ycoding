@@ -453,6 +453,36 @@ fn registration_is_private_atomic_and_password_is_persisted() {
 }
 
 #[test]
+fn the_service_publishes_a_loopback_discovery_record_and_removes_it_on_shutdown() {
+    let directory = Directory::new();
+    let (mut runtime, url, password, _) = service(&directory, "local");
+    assert_eq!(request(&url, "/health", Some(&password), None).0, 200);
+    let discovery = directory
+        .registration("local")
+        .with_file_name(ycoding_runtime::launch::CHROME_DISCOVERY_FILENAME);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&discovery).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let record = read(&discovery);
+    assert_eq!(string(&record, "address"), url);
+    assert_eq!(string(&record, "channel"), "local");
+    assert!(
+        !std::fs::read_to_string(&discovery)
+            .unwrap()
+            .contains("password"),
+        "the discovery record carries no credential"
+    );
+    runtime.signal("-TERM");
+    assert!(runtime.wait().success());
+    assert!(!discovery.exists());
+}
+
+#[test]
 fn simultaneous_contenders_elect_one_owner_even_on_ephemeral_ports() {
     let directory = Directory::new();
     let mut contenders = (0..6)

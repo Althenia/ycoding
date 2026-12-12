@@ -135,6 +135,10 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "1": "asc",
     "2": "desc",
   },
+  "ycoding.v5.Model_Speed_tier": {
+    "1": "fast",
+    "2": "ultrafast",
+  },
   "ycoding.v5.SessionNotFoundError__tag": {
     "1": "SessionNotFoundError",
   },

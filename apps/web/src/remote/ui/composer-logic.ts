@@ -81,8 +81,6 @@ export function modelSelection(models: readonly ModelOption[], selected: ModelRe
 }
 
 const modelKey = (providerID: string, id: string) => JSON.stringify([providerID, id])
-const baseModelID = (id: string) => id.replace(/-(?:ultrafast|fast)$/, "")
-
 function indexModels(models: readonly ModelOption[]) {
   const byKey = new Map<string, ModelOption>()
   for (const option of models) {
@@ -94,9 +92,10 @@ function indexModels(models: readonly ModelOption[]) {
 
 export function visibleModels(models: readonly ModelOption[]): ModelOption[] {
   const byKey = indexModels(models)
-  return models.filter(({ providerID, id }) => {
-    const base = baseModelID(id)
-    return base === id || !byKey.has(modelKey(providerID, base)) && (!id.endsWith("-ultrafast") || !byKey.has(modelKey(providerID, `${base}-fast`)))
+  return models.filter(({ providerID, speed }) => {
+    if (speed === undefined) return true
+    if (byKey.has(modelKey(providerID, speed.base))) return false
+    return speed.tier === "fast" || !models.some((item) => item.providerID === providerID && item.speed?.base === speed.base && item.speed.tier === "fast")
   })
 }
 
@@ -132,9 +131,10 @@ export type ModelSpeed = "standard" | "fast" | "ultrafast"
 export function modelSpeeds(models: readonly ModelOption[], selected: ModelRefView | undefined) {
   const current = models.find((item) => item.providerID === selected?.providerID && item.id === selected.id)
   if (!current) return undefined
-  const id = baseModelID(current.id)
+  const baseID = current.speed?.base ?? current.id
   const options = (["standard", "fast", "ultrafast"] as const).flatMap((speed) => {
-    const model = models.find((item) => item.providerID === current.providerID && item.id === `${id}${speed === "standard" ? "" : `-${speed}`}`)
+    const model = models.find((item) => item.providerID === current.providerID
+      && (speed === "standard" ? item.id === baseID && item.speed === undefined : item.speed?.base === baseID && item.speed.tier === speed))
     return model ? [{ speed, label: speed === "standard" ? "Standard" : speed === "fast" ? "Fast" : "Ultrafast", model,
       available: !modelSelection([model], { providerID: model.providerID, id: model.id, ...(selected?.profile === undefined ? {} : { profile: selected.profile }) }).blocked }] : []
   })

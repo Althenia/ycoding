@@ -534,6 +534,21 @@ async fn local_economics_reads_selected_core_totals_and_preserves_unreported_dia
     )
     .await;
     assert_eq!(root_only.data.items, vec![root.clone()]);
+    message(&fixture.child, "usage_only", "assistant", 1, r#"{"agent":"build","model":{"providerID":"antigravity","id":"gemini-4-neon"},"content":[],"time":{"created":1,"completed":2},"tokens":{"input":10,"output":2,"reasoning":1,"cache":{"read":3,"write":4}},"diagnostics":{"contextLimit":100,"providerCache":{"mechanism":"provider-reported","readReported":true,"writeReported":true}}}"#).await;
+    let usage_only: v5::SessionTeamEconomicsResult = ask(
+        &mut client,
+        "session.team.economics",
+        session_scope(&fixture.root),
+        economics(&[&fixture.child]),
+    )
+    .await;
+    let child = &usage_only.data.items[0];
+    assert!(child.context_total.is_none() && child.context_limit.is_none());
+    assert_eq!(child.cache_hit_ratio, Some(3.0 / 17.0));
+    assert_eq!(
+        (child.cache_read, child.cache_write),
+        (Some(3.0), Some(4.0))
+    );
     server.shutdown().await.unwrap();
     fixture.close().await;
 }

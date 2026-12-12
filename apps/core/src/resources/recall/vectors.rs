@@ -5,7 +5,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        Arc, RwLock,
+        Arc, Once, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -32,6 +32,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 pub struct VectorCache {
     path: Option<PathBuf>,
     revision: String,
+    loaded: Once,
     entries: RwLock<Entries>,
 }
 
@@ -42,21 +43,40 @@ struct Entries {
 
 impl VectorCache {
     pub fn open(path: Option<PathBuf>, revision: &str) -> Self {
-        let entries = path
-            .as_deref()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|bytes| decode(&bytes, revision))
-            .unwrap_or_default();
-        let mut order: Vec<_> = entries.keys().cloned().collect();
-        order.sort();
+        let cache = Self::open_lazy(path, revision);
+        cache.load();
+        cache
+    }
+
+    pub fn open_lazy(path: Option<PathBuf>, revision: &str) -> Self {
         Self {
             path,
             revision: revision.to_owned(),
+            loaded: Once::new(),
             entries: RwLock::new(Entries {
-                vectors: entries,
-                order: order.into(),
+                vectors: HashMap::new(),
+                order: VecDeque::new(),
             }),
         }
+    }
+
+    pub fn load(&self) {
+        self.loaded.call_once(|| {
+            let Some(entries) = self
+                .path
+                .as_deref()
+                .and_then(|p| fs::read(p).ok())
+                .and_then(|bytes| decode(&bytes, &self.revision))
+            else {
+                return;
+            };
+            let mut order: Vec<_> = entries.keys().cloned().collect();
+            order.sort();
+            if let Ok(mut slot) = self.entries.write() {
+                slot.vectors = entries;
+                slot.order = order.into();
+            }
+        });
     }
 
     fn key(&self, hash: &str) -> String {
@@ -64,6 +84,7 @@ impl VectorCache {
     }
 
     pub fn get(&self, hash: &str) -> Option<Arc<Vec<f32>>> {
+        self.load();
         self.entries
             .read()
             .ok()?
@@ -73,12 +94,14 @@ impl VectorCache {
     }
 
     pub fn contains(&self, hash: &str) -> bool {
+        self.load();
         self.entries
             .read()
             .is_ok_and(|e| e.vectors.contains_key(&self.key(hash)))
     }
 
     pub fn insert(&self, hash: &str, vector: Vec<f32>) {
+        self.load();
         if let (Some(vector), Ok(mut entries)) = (normalized(vector), self.entries.write()) {
             let key = self.key(hash);
             if !entries.vectors.contains_key(&key) {
@@ -94,6 +117,7 @@ impl VectorCache {
     }
 
     pub fn retain(&self, live: &HashSet<String>) {
+        self.load();
         if let Ok(mut entries) = self.entries.write() {
             let keep: HashSet<String> = live.iter().map(|h| self.key(h)).collect();
             entries.vectors.retain(|k, _| keep.contains(k));
@@ -105,6 +129,7 @@ impl VectorCache {
         if stale.is_empty() {
             return false;
         }
+        self.load();
         let Ok(mut entries) = self.entries.write() else {
             return false;
         };
@@ -116,6 +141,7 @@ impl VectorCache {
     }
 
     pub fn len(&self) -> usize {
+        self.load();
         self.entries.read().map_or(0, |e| e.vectors.len())
     }
 
@@ -127,6 +153,7 @@ impl VectorCache {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        self.load();
         let entries = self
             .entries
             .read()
@@ -233,6 +260,29 @@ mod tests {
         }
         let reopened = VectorCache::open(Some(path), "fixture");
         assert_eq!(reopened.len(), 200);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn open_lazy_defers_disk_load_until_first_access() {
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-vectors-lazy-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let path = directory.join("vectors.bin");
+        let lazy = VectorCache::open_lazy(Some(path.clone()), "fixture");
+        let writer = VectorCache::open(Some(path.clone()), "fixture");
+        writer.insert("doc-1", vec![1.0; DIMENSIONS]);
+        writer.persist().unwrap();
+
+        assert!(lazy.contains("doc-1"));
+        assert_eq!(lazy.len(), 1);
+        assert!(lazy.get("doc-1").is_some());
+
+        writer.insert("doc-2", vec![1.0; DIMENSIONS]);
+        writer.persist().unwrap();
+        assert!(!lazy.contains("doc-2"));
         fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -43,11 +43,11 @@ const web = [
 const rust = ["Cargo.toml", "Cargo.lock", "vendor/", "protocol/", ".cargo/", ".github/actions/setup-rust/"]
 const crates = (names: string[]) => names.map((name) => `apps/${name}/`)
 const native = [
-  ...rust, ...crates(["ai", "core", "runtime", "store", "schema", "jsonc", "protocol", "moq", "client", "tui"]),
+  ...rust, ...crates(["ai", "core", "crash", "runtime", "store", "schema", "jsonc", "protocol", "moq", "client", "tui"]),
   "extensions/", "assets/", "script/release-version.sh", "script/runtime-receipt.sh", "script/test-harness-plugin-linux.sh",
 ]
-const tui = [...rust, ...crates(["schema", "jsonc", "protocol", "moq", "client", "tui"]), "assets/"]
-const appkit = [...rust, ...crates(["schema", "jsonc", "protocol", "moq", "client", "desktop"]), "assets/"]
+const tui = [...rust, ...crates(["crash", "schema", "jsonc", "protocol", "moq", "client", "tui"]), "assets/"]
+const appkit = [...rust, ...crates(["crash", "schema", "jsonc", "protocol", "moq", "client", "desktop"]), "assets/"]
 const clients = [...appkit, "apps/tui/"]
 const rustAudit = [
   ...rust, ...native.filter((input) => input.startsWith("apps/")), "apps/desktop/", "NOTICE", "script/rust-notices.ts",

@@ -69,10 +69,12 @@ fn every_native_family_identity_is_accepted_at_provider_and_model_level_with_bot
                             ycoding_core::ycoding_schema::integration::Method::Key(_)
                         )
                     ));
-                    let effective = catalog::project(
-                        &catalog.providers[0].models[0],
-                        &catalog.providers[0].provider,
-                    );
+                    let fixture = catalog
+                        .providers
+                        .iter()
+                        .find(|record| record.provider.id.0.as_str() == Some("fixture"))
+                        .unwrap();
+                    let effective = catalog::project(&fixture.models[0], &fixture.provider);
                     assert_eq!(
                         effective.package.as_ref().unwrap().as_str(),
                         Some(package.as_str())

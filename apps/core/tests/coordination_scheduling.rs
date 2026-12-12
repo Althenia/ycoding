@@ -1,5 +1,3 @@
-#[path = "session_support/record.rs"]
-mod record;
 #[allow(dead_code)]
 #[path = "session_support/coordination_admission.rs"]
 mod support;
@@ -27,7 +25,7 @@ async fn concurrent_project_sends() {
         .store
         .submit(|tx| {
             for i in 0..2048 {
-                SessionTable::insert(tx, &record::record(&format!("ses_unrelated_{i}")))?;
+                SessionTable::insert(tx, &support::record::record(&format!("ses_unrelated_{i}")))?;
             }
             Ok(())
         })

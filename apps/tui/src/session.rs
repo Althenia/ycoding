@@ -76,6 +76,7 @@ pub(crate) struct App {
     pub location: Location,
     pub id: Option<String>,
     pub transcript: Transcript,
+    pub(crate) session_preview: Option<Value>,
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
     presentation_time: Option<u64>,
     quit_confirmation: Option<(Instant, bool)>,
@@ -197,6 +198,7 @@ pub(crate) struct App {
     uncertain: BTreeSet<Identity>,
     saved: BTreeMap<String, Editor>,
     saved_composers: BTreeMap<String, crate::composer::State>,
+    saved_previews: BTreeMap<String, Value>,
     selection: Selection,
     pub actions: crate::actions::State,
     pub composer: crate::composer::State,
@@ -962,9 +964,24 @@ struct SessionControls {
     running: bool,
 }
 
+fn is_ephemeral_delta(event: &Value) -> bool {
+    event.get("durable").is_none()
+        && matches!(
+            wire::field(event, "type"),
+            Some(
+                "session.text.delta"
+                    | "session.reasoning.delta"
+                    | "session.tool.input.delta"
+                    | "session.tool.progress"
+            )
+        )
+}
+
 #[derive(Default)]
 struct Backlog {
     events: Vec<Value>,
+    durable: usize,
+    deltas: usize,
     gap: bool,
 }
 
@@ -973,32 +990,49 @@ impl Backlog {
         if self.gap {
             return;
         }
-        if self.events.len() >= EVENT_LIMIT {
+        if is_ephemeral_delta(&event) {
+            if self.deltas < EVENT_LIMIT {
+                self.deltas += 1;
+                self.events.push(event);
+            }
+            return;
+        }
+        if self.durable >= EVENT_LIMIT {
             self.gap();
             return;
         }
+        self.durable += 1;
         self.events.push(event);
     }
 
     fn gap(&mut self) {
         self.events.clear();
+        self.durable = 0;
+        self.deltas = 0;
         self.gap = true;
     }
 
     fn release(&mut self) -> Option<Vec<Value>> {
         let events = std::mem::take(&mut self.events);
+        self.durable = 0;
+        self.deltas = 0;
         (!std::mem::take(&mut self.gap)).then_some(events)
     }
 }
 
 #[derive(Default)]
 struct SessionSync {
+    snapshot: bool,
+    pending_autonomy: Option<Value>,
     autonomy: Option<io::Result<()>>,
     controls: Option<io::Result<SessionControls>>,
 }
 
 impl SessionSync {
     fn settlement(&mut self) -> Option<io::Result<SessionControls>> {
+        if !self.snapshot {
+            return None;
+        }
         self.controls.as_ref()?;
         Some(self.autonomy.take()?.and(self.controls.take()?))
     }
@@ -2075,6 +2109,7 @@ impl App {
             location,
             id,
             transcript: Transcript::default(),
+            session_preview: None,
             transcript_layout: std::cell::RefCell::default(),
             presentation_time: None,
             quit_confirmation: None,
@@ -2196,6 +2231,7 @@ impl App {
             uncertain: BTreeSet::new(),
             saved: BTreeMap::new(),
             saved_composers: BTreeMap::new(),
+            saved_previews: BTreeMap::new(),
             selection,
             actions: crate::actions::State::default(),
             composer: crate::composer::State::default(),
@@ -2394,11 +2430,19 @@ impl App {
             .collect()
     }
 
+    pub(crate) fn session_info(&self) -> &Value {
+        if self.transcript.info.is_object() {
+            &self.transcript.info
+        } else {
+            self.session_preview.as_ref().unwrap_or(&Value::Null)
+        }
+    }
+
     pub(crate) fn current_agent(&self) -> Option<String> {
         self.preferred_agents
             .get(&self.id)
             .cloned()
-            .or_else(|| wire::field(&self.transcript.info, "agent").map(str::to_owned))
+            .or_else(|| view::resolved_session_agent(self).map(str::to_owned))
             .or_else(|| {
                 self.selectable_agents()
                     .first()
@@ -2579,9 +2623,16 @@ impl App {
             None
         };
         self.draft.reset_edit_history();
+        let warm_composer = crate::composer::warm_family(&self.composer, &id);
         if let Some(previous) = self.id.replace(id.clone()) {
             if self.composer.tab == Some(crate::composer::Tab::Subagents) {
                 self.composer.tab = None;
+            }
+            if self.transcript.info.is_object() {
+                self.saved_previews
+                    .insert(previous.clone(), self.transcript.info.clone());
+            } else if let Some(preview) = self.session_preview.take() {
+                self.saved_previews.insert(previous.clone(), preview);
             }
             self.saved.insert(
                 previous.clone(),
@@ -2591,11 +2642,23 @@ impl App {
                 .insert(previous, std::mem::take(&mut self.composer));
         }
         self.composer = self.saved_composers.remove(&id).unwrap_or_default();
+        if let Some((page, cache)) = warm_composer {
+            crate::composer::seed_warm(&mut self.composer, page, cache);
+        }
         crate::composer::invalidate(self);
         if let Some(draft) = self.saved.remove(&id) {
             self.draft = draft;
         }
         self.reset();
+        if let Some(active) = self
+            .composer
+            .page
+            .as_ref()
+            .filter(|page| page.parent == id)
+            .and_then(|page| page.summary["active"].as_u64())
+        {
+            self.subagents = active as usize;
+        }
         if let Some((receipt, outbox, sent_receipts)) = carried {
             self.receipt = receipt;
             self.outbox = outbox;
@@ -2636,6 +2699,12 @@ impl App {
         self.park_outbox();
         self.draft.reset_edit_history();
         if let Some(previous) = self.id.take() {
+            if self.transcript.info.is_object() {
+                self.saved_previews
+                    .insert(previous.clone(), self.transcript.info.clone());
+            } else if let Some(preview) = self.session_preview.take() {
+                self.saved_previews.insert(previous.clone(), preview);
+            }
             self.saved.insert(
                 previous.clone(),
                 std::mem::replace(&mut self.draft, Editor::tracked()),
@@ -2849,6 +2918,7 @@ impl App {
         self.child_answer_completed = None;
         self.changes_status.clear();
         self.transcript = Transcript::default();
+        self.session_preview = None;
         self.diagnostics = None;
         self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
         self.antigravity_context_live = false;
@@ -2950,6 +3020,7 @@ impl App {
         self.services.clear_browser_start_cancel();
         crate::services::dots_disconnected(self);
         crate::dot_thread::disconnected(self);
+        crate::switcher::disconnected(self);
         self.drafting.creating = false;
         self.frontend_manifests.clear();
         self.frontend_route = None;
@@ -4018,13 +4089,15 @@ impl App {
             {
                 return self.compose(next);
             }
+            if matches!(&self.modal, Modal::ShellOutput { shell, .. } if shell.status() == "running")
+                && key == Key::Char('k')
+            {
+                return Action::VerifyKill;
+            }
             if let Some(action) = self.bound(&commands, true, dimensions) {
                 return action;
             }
             return match key {
-                Key::Char('k') if matches!(&self.modal, Modal::ShellOutput {shell,..} if shell.status()=="running") => {
-                    Action::VerifyKill
-                }
                 Key::Char('U') => {
                     let (usage, requests) = crate::usage::Usage::open();
                     self.modal = Modal::Usage(Box::new(usage));
@@ -4110,7 +4183,7 @@ impl App {
             && !crate::find::engaged(self)
             && crate::composer::worker(self)
             && commands.contains(&"session_parent")
-            && let Some(parent) = wire::field(&self.transcript.info, "parentID")
+            && let Some(parent) = wire::field(self.session_info(), "parentID")
         {
             return Action::Switch(parent.to_owned());
         }
@@ -4455,6 +4528,12 @@ impl App {
                                                 |id| json!({"providerID":"antigravity", "id":id}),
                                             )
                                         }
+                                    } else if !matches!(stage, Stage::Speed(_))
+                                        && let Some(next) =
+                                            crate::model::speed_stage(&self.models, &model)
+                                    {
+                                        *stage = next;
+                                        None
                                     } else {
                                         let current = self
                                             .preferred_models
@@ -6357,6 +6436,7 @@ impl App {
             ));
         }
         self.transcript.latest(id, epoch, snapshot)?;
+        self.session_preview = None;
         if self.receipt.is_none()
             && self
                 .parked_uploads
@@ -6869,7 +6949,7 @@ pub(crate) async fn run(
             open(&client, requested, exact, latest),
         )
         .await;
-        let (location, id, feed) = match opened {
+        let (location, id, preview, feed) = match opened {
             Ok(Some(Ok(result))) => result,
             Ok(Some(Err(error))) => {
                 if !connected_once && !retry_initial_open(&error) {
@@ -6902,6 +6982,9 @@ pub(crate) async fn run(
             } else {
                 app.selection = Selection::Home;
             }
+        }
+        if app.id.is_some() && !app.transcript.info.is_object() {
+            app.session_preview = preview;
         }
         crate::skills::reset(&mut app);
         if crate::model::pending_provider(&app.modal).is_some()
@@ -7001,6 +7084,43 @@ fn copy_selection(terminal: &mut Terminal, app: &mut App, text: &str) {
     app.actions.toast = Some(crate::actions::clipboard_feedback(result, None, None));
 }
 
+fn refresh_switcher(
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    app: &mut App,
+    reload: bool,
+) {
+    if reload && !state.listing {
+        state.listing = true;
+        let location_gen = state.location_gen;
+        let client = client.clone();
+        let location = app.location.clone();
+        jobs.spawn(
+            async move { Reply::List(location_gen, sessions(&client, &location, None).await) },
+        );
+    }
+    for op in crate::switcher::follow(app) {
+        if op == crate::switcher::Op::Activity {
+            if state.activity_reading {
+                state.activity_dirty = true;
+                continue;
+            }
+            state.activity_reading = true;
+        }
+        let location_gen = state.location_gen;
+        let client = client.clone();
+        let location = app.location.clone();
+        let known = crate::switcher::known_roots(app);
+        jobs.spawn(async move {
+            Reply::Switcher(
+                location_gen,
+                crate::switcher::perform(&client, &location, op, known).await,
+            )
+        });
+    }
+}
+
 fn present(terminal: &mut Terminal, app: &mut App, size: (usize, usize)) -> io::Result<()> {
     terminal.mouse(app.settings.mouse())?;
     terminal.title(crate::system::terminal_title(app).as_deref())?;
@@ -7047,25 +7167,26 @@ async fn read_classified(
     wire::decode(result)
 }
 
-async fn resolve_session_location(client: &Client, id: &str) -> io::Result<Location> {
-    let result = read_classified(
+async fn resolve_session_location(client: &Client, id: &str) -> io::Result<(Location, Value)> {
+    let mut result = read_classified(
         client,
         "session.get",
         Scope::Session(id.into()),
         json!({"params":{"sessionID":id}}),
     )
     .await?;
-    let session = &result["data"];
-    if wire::field(session, "id") != Some(id) {
+    let session = result["data"].take();
+    if wire::field(&session, "id") != Some(id) {
         return Err(io::Error::other("the backend returned a different Session"));
     }
     let saved = &session["location"];
-    Ok(Location {
+    let location = Location {
         directory: wire::field(saved, "directory")
             .ok_or_else(|| io::Error::other("Session Location did not resolve"))?
             .to_owned(),
         workspace_id: wire::field(saved, "workspaceID").map(str::to_owned),
-    })
+    };
+    Ok((location, session))
 }
 
 async fn resolve_location(client: &Client, location: &Location) -> io::Result<Location> {
@@ -7096,12 +7217,17 @@ async fn resolve_location(client: &Client, location: &Location) -> io::Result<Lo
     Ok(backend)
 }
 
-async fn resolve_switch(client: &Client, id: &str, current: &Location) -> io::Result<Location> {
-    let target = resolve_session_location(client, id).await?;
+async fn resolve_switch(
+    client: &Client,
+    id: &str,
+    current: &Location,
+) -> io::Result<(Location, Value)> {
+    let (target, session) = resolve_session_location(client, id).await?;
     if target == *current {
-        return Ok(target);
+        return Ok((target, session));
     }
-    resolve_location(client, &target).await
+    let resolved = resolve_location(client, &target).await?;
+    Ok((resolved, session))
 }
 
 async fn open(
@@ -7109,26 +7235,30 @@ async fn open(
     location: Location,
     mut id: Option<String>,
     latest: bool,
-) -> io::Result<(Location, Option<String>, EventFeed)> {
-    let location = if let Some(id) = id.as_deref() {
-        resolve_session_location(client, id).await?
+) -> io::Result<(Location, Option<String>, Option<Value>, EventFeed)> {
+    let (location, mut preview) = if let Some(id) = id.as_deref() {
+        let (location, session) = resolve_session_location(client, id).await?;
+        (location, Some(session))
     } else {
-        location
+        (location, None)
     };
     let backend = resolve_location(client, &location).await?;
     if latest {
-        id = sessions(client, &backend, None)
+        let selected = sessions(client, &backend, None)
             .await?
-            .iter()
-            .find(|item| item["time"]["archived"].is_null())
+            .into_iter()
+            .find(|item| item["time"]["archived"].is_null());
+        id = selected
+            .as_ref()
             .and_then(|item| wire::field(item, "id"))
             .map(str::to_owned);
+        preview = selected;
     }
     let mut feed = EventFeed::open(client).await?;
     if let Some(session_id) = id.as_ref() {
         feed.set_sessions(BTreeSet::from([session_id.clone()]));
     }
-    Ok((backend, id, feed))
+    Ok((backend, id, preview, feed))
 }
 
 pub(crate) async fn sessions(
@@ -7653,6 +7783,8 @@ struct LiveState {
     decision_reads: [(decision::Kind, DecisionRead); decision::Kind::ALL.len()],
     buffered: Backlog,
     listing: bool,
+    activity_reading: bool,
+    activity_dirty: bool,
     loading_shell: Option<u64>,
     next_output: Instant,
     reading_changes: bool,
@@ -7669,6 +7801,150 @@ struct LiveState {
     project_reads: u64,
     project_read_active: bool,
     project_read_due: bool,
+    project_snapshot: Option<crate::projects::Snapshot>,
+}
+
+fn location_value(location: &Location) -> Value {
+    let mut value = json!({"directory": location.directory});
+    if let Some(workspace) = &location.workspace_id {
+        value["workspaceID"] = json!(workspace);
+    }
+    value
+}
+
+fn session_location(session: &Value) -> Option<Location> {
+    let saved = &session["location"];
+    Some(Location {
+        directory: wire::field(saved, "directory")?.to_owned(),
+        workspace_id: wire::field(saved, "workspaceID").map(str::to_owned),
+    })
+}
+
+fn local_switch_target(app: &App, id: &str, bound_location: &Location) -> Option<Option<Value>> {
+    if app.location == *bound_location
+        && let Some(page) = app.composer.page.as_ref()
+        && let Some(task) = page
+            .tasks
+            .iter()
+            .find(|task| wire::field(task, "sessionID") == Some(id))
+    {
+        let mut preview = json!({
+            "id": id,
+            "parentID": wire::field(task, "parentID").unwrap_or(&page.parent),
+            "location": location_value(bound_location),
+        });
+        if let Some(agent) = wire::field(task, "agent") {
+            preview["agent"] = json!(agent);
+        }
+        if task["model"].is_object() {
+            preview["model"] = task["model"].clone();
+        }
+        if let Some(description) = wire::field(task, "description") {
+            preview["title"] = json!(description);
+        }
+        return Some(Some(preview));
+    }
+    if let Some(item) = app
+        .list
+        .iter()
+        .find(|item| wire::field(item, "id") == Some(id) && matches_location(item, bound_location))
+    {
+        return Some(Some(item.clone()));
+    }
+    if let Some(item) = app
+        .saved_previews
+        .get(id)
+        .filter(|item| matches_location(item, bound_location))
+    {
+        return Some(Some(item.clone()));
+    }
+    if wire::field(app.session_info(), "parentID") == Some(id)
+        && matches_location(app.session_info(), bound_location)
+    {
+        return Some(None);
+    }
+    None
+}
+
+fn apply_project_snapshot(app: &mut App, snapshot: &crate::projects::Snapshot) {
+    app.apply_inline_projects(snapshot);
+    let current = app.id.as_deref().and_then(|owner| {
+        snapshot
+            .projects
+            .iter()
+            .find(|project| {
+                project.master.session == owner
+                    || project.members.iter().any(|member| member.session == owner)
+            })
+            .map(|project| (owner, project))
+    });
+    match current {
+        None => app.rail_swarm = None,
+        Some((owner, project)) => {
+            if let Some(swarm) = &mut app.rail_swarm
+                && swarm.group == project.id
+                && swarm.master == project.master.session
+                && swarm.owner == owner
+            {
+                swarm.dirty = true;
+            } else {
+                app.rail_swarm = Some(crate::board::RailSwarm::new(
+                    project.id.clone(),
+                    project.master.session.clone(),
+                    owner.to_owned(),
+                ));
+            }
+        }
+    }
+    app.attention.masters = Some(
+        snapshot
+            .projects
+            .iter()
+            .map(|project| project.master.session.clone())
+            .collect(),
+    );
+    for attention in app.attention.states.values_mut() {
+        attention.masters = app.attention.masters.clone();
+    }
+}
+
+enum SyncSettle {
+    Pending,
+    Settled,
+    Lost(&'static str),
+}
+
+fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
+    let Some(result) = state.sync.as_mut().and_then(SessionSync::settlement) else {
+        return SyncSettle::Pending;
+    };
+    state.sync = None;
+    let error = state
+        .decision_reads
+        .iter()
+        .find_map(|(_, read)| read.result.as_ref()?.as_ref().err());
+    match result.and_then(|controls| {
+        error.map_or(Ok(controls), |error| Err(io::Error::other(error.clone())))
+    }) {
+        Ok(controls) => {
+            app.establish_controls(controls);
+            if app.notice == "Synchronizing Session" || app.notice.starts_with("Connection lost") {
+                app.status("Connected", false);
+            }
+        }
+        Err(error) => app.session_sync_error = Some(error.to_string()),
+    }
+    match state.buffered.release() {
+        Some(events) => {
+            for event in events {
+                if !apply_event(app, &event, &mut state.needs_sync) {
+                    return SyncSettle::Lost("event could not be applied");
+                }
+            }
+        }
+        None => state.needs_sync = true,
+    }
+    SyncSettle::Settled
 }
 
 async fn load_frontend_manifest(
@@ -7762,6 +8038,8 @@ fn on_location_changed(
     state.needs_forms = true;
     state.reading_forms = false;
     state.listing = false;
+    state.activity_reading = false;
+    state.activity_dirty = false;
     state.frontend_specs = VecDeque::from(app.settings.frontend_manifest_specs());
     next_frontend_manifest(
         jobs,
@@ -7799,8 +8077,16 @@ fn on_session_switched(
         },
         false,
     );
-    state.project_reads = state.project_reads.wrapping_add(1);
-    state.project_read_due = true;
+    if let Some(snapshot) = state.project_snapshot.as_ref() {
+        apply_project_snapshot(app, snapshot);
+        if app.inline_projects.is_some() || app.rail_swarm.is_some() {
+            state.project_reads = state.project_reads.wrapping_add(1);
+            state.project_read_due = true;
+        }
+    } else {
+        state.project_reads = state.project_reads.wrapping_add(1);
+        state.project_read_due = true;
+    }
     if let Some(id) = app.id.clone() {
         let client = client.clone();
         let session_gen = state.session_gen;
@@ -7827,30 +8113,37 @@ async fn apply_transition(
                 app.modal = Modal::None;
                 return Ok(None);
             }
-            let Some(resolved) = while_waiting(
-                terminal,
-                ticks,
-                app,
-                resolve_switch(client, &id, &state.bound_location),
-            )
-            .await?
-            else {
-                return Ok(Some(Flow::Quit));
-            };
-            let target_location = match resolved {
-                Ok(location) => location,
-                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
-                    return Ok(Some(Flow::Lost("connection lost while switching Session")));
-                }
-                Err(error) => {
-                    app.status(error.to_string(), true);
-                    return Ok(None);
-                }
-            };
-            if target_location != state.bound_location {
-                on_location_changed(app, state, jobs, client, target_location);
-            }
+            let preview =
+                if let Some(preview) = local_switch_target(app, &id, &state.bound_location) {
+                    preview
+                } else {
+                    let Some(resolved) = while_waiting(
+                        terminal,
+                        ticks,
+                        app,
+                        resolve_switch(client, &id, &state.bound_location),
+                    )
+                    .await?
+                    else {
+                        return Ok(Some(Flow::Quit));
+                    };
+                    let (target_location, preview) = match resolved {
+                        Ok(result) => result,
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+                            return Ok(Some(Flow::Lost("connection lost while switching Session")));
+                        }
+                        Err(error) => {
+                            app.status(error.to_string(), true);
+                            return Ok(None);
+                        }
+                    };
+                    if target_location != state.bound_location {
+                        on_location_changed(app, state, jobs, client, target_location);
+                    }
+                    Some(preview)
+                };
             app.switch(id);
+            app.session_preview = preview;
             crate::actions::arrive(app);
             on_session_switched(app, state, jobs, client);
             Ok(None)
@@ -7925,6 +8218,7 @@ async fn apply_transition(
             state.reading_changes = false;
             state.changes_dirty = app.id.is_some();
             state.reading_accounting = false;
+            state.project_snapshot = None;
             state.project_reads = state.project_reads.wrapping_add(1);
             state.project_read_due = true;
             if let Some(swarm) = &mut app.rail_swarm {
@@ -7964,6 +8258,8 @@ async fn connected(
         decision_reads: decision::Kind::ALL.map(|kind| (kind, DecisionRead::default())),
         buffered: Backlog::default(),
         listing: false,
+        activity_reading: false,
+        activity_dirty: false,
         loading_shell: None,
         next_output: Instant::now(),
         reading_changes: false,
@@ -7980,6 +8276,7 @@ async fn connected(
         project_reads: 0,
         project_read_active: false,
         project_read_due: app.inline_projects.is_some() || app.rail_swarm.is_some(),
+        project_snapshot: None,
     };
     next_frontend_manifest(
         &mut jobs,
@@ -8019,6 +8316,9 @@ async fn connected(
             Reply::Recall(session_gen, id, recall)
         });
     }
+    if matches!(app.modal, Modal::Sessions(_)) {
+        refresh_switcher(&mut state, &mut jobs, client, app, true);
+    }
     for (id, attention) in &mut app.attention.states {
         let key = (id.clone(), attention.initial_generation());
         if app
@@ -8030,37 +8330,15 @@ async fn connected(
         }
     }
     let mut attention_settings = app.settings.attention().clone();
+    let mut paint_pending: Option<(usize, usize)> = None;
     loop {
         feed.set_sessions(desired_sessions(app));
-        if let Some(result) = state.sync.as_mut().and_then(SessionSync::settlement) {
-            state.sync = None;
-            let error = state
-                .decision_reads
-                .iter()
-                .find_map(|(_, read)| read.result.as_ref()?.as_ref().err());
-            match result.and_then(|controls| {
-                error.map_or(Ok(controls), |error| Err(io::Error::other(error.clone())))
-            }) {
-                Ok(controls) => {
-                    app.establish_controls(controls);
-                    if app.notice == "Synchronizing Session"
-                        || app.notice.starts_with("Connection lost")
-                    {
-                        app.status("Connected", false);
-                    }
-                }
-                Err(error) => app.session_sync_error = Some(error.to_string()),
+        match settle_session_sync(app, &mut state) {
+            SyncSettle::Pending => {}
+            SyncSettle::Settled => {
+                paint_pending = Some(terminal.size()?);
             }
-            match state.buffered.release() {
-                Some(events) => {
-                    for event in events {
-                        if !apply_event(app, &event, &mut state.needs_sync) {
-                            return Ok(Flow::Lost("event could not be applied"));
-                        }
-                    }
-                }
-                None => state.needs_sync = true,
-            }
+            SyncSettle::Lost(reason) => return Ok(Flow::Lost(reason)),
         }
         app.dock_live_decision();
         if state.project_read_due && !state.project_read_active {
@@ -8363,6 +8641,13 @@ async fn connected(
                 Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
             });
         }
+        if let Some(op) = crate::composer::cache_due(app) {
+            let client = client.clone();
+            let session_gen = state.session_gen;
+            jobs.spawn(async move {
+                Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
+            });
+        }
         if let Some((id, generation)) = app.due_shells() {
             let client = client.clone();
             jobs.spawn(async move { Reply::Shells(generation, shell::list(&client, &id).await) });
@@ -8400,11 +8685,51 @@ async fn connected(
             && !app.paging
             && let Some(id) = app.id.clone()
         {
-            let client = client.clone();
             let session_gen = state.session_gen;
-            jobs.spawn(async move {
-                Reply::SyncSnapshot(session_gen, snapshot(&client, &id, None).await)
-            });
+            {
+                let client = client.clone();
+                let id = id.clone();
+                jobs.spawn(async move {
+                    Reply::SyncSnapshot(session_gen, snapshot(&client, &id, None).await)
+                });
+            }
+            {
+                let client = client.clone();
+                let id = id.clone();
+                jobs.spawn(async move {
+                    Reply::SyncControls(session_gen, session_controls(&client, &id).await)
+                });
+            }
+            {
+                let client = client.clone();
+                let id = id.clone();
+                jobs.spawn(async move {
+                    Reply::SyncAutonomy(
+                        session_gen,
+                        wire::read(
+                            &client,
+                            "session.autonomy.get",
+                            Scope::Session(id.clone()),
+                            json!({"params":{"sessionID":id}}),
+                        )
+                        .await
+                        .map(|mut result| result["data"].take()),
+                    )
+                });
+            }
+            {
+                let client = client.clone();
+                jobs.spawn(async move {
+                    let result = wire::read(
+                        &client,
+                        "session.todo.list",
+                        Scope::Session(id.clone()),
+                        json!({"params":{"sessionID":id}}),
+                    )
+                    .await;
+                    Reply::Todos(session_gen, id, result)
+                });
+            }
             state.needs_sync = false;
             state.sync = Some(SessionSync::default());
             app.fresh = false;
@@ -8491,10 +8816,14 @@ async fn connected(
                 }
             }
         }
+        if let Some(dimensions) = paint_pending.take()
+            && !matches!(app.busy, Some(Mutation::Woken))
+        {
+            present(terminal, app, dimensions)?;
+        }
         let mut transition: Option<Transition> = None;
         let mut paint_after: Option<(usize, usize)> = None;
         tokio::select! {
-            biased;
             Some(event)=editor_rx.recv()=>{
                 if event["directory"].as_str() != Some(app.location.directory.as_str()) { continue; }
                 if event["method"]=="editor.connected" {app.editor_connected=true;}
@@ -8513,6 +8842,10 @@ async fn connected(
                 match event {
                     Feed::Lost(reason) => return Ok(Flow::Lost(reason)),
                     Feed::IndexResubscribed => {
+                        crate::switcher::disconnected(app);
+                        if matches!(app.modal, Modal::Sessions(_)) {
+                            refresh_switcher(&mut state, &mut jobs, client, app, true);
+                        }
                         app.forms_fresh = false;
                         state.needs_forms = true;
                         state.needs_mcp = true;
@@ -8521,6 +8854,7 @@ async fn connected(
                         if let Some(swarm) = &mut app.rail_swarm {
                             swarm.dirty = true;
                         }
+                        state.project_snapshot = None;
                         if app.inline_projects.is_some() || app.rail_swarm.is_some() {
                             state.project_reads = state.project_reads.wrapping_add(1);
                             state.project_read_due = true;
@@ -8588,6 +8922,9 @@ async fn connected(
                         {
                             app.forms_fresh = false;
                             state.needs_forms = true;
+                        }
+                        if crate::switcher::observe(app, &event) {
+                            refresh_switcher(&mut state, &mut jobs, client, app, true);
                         }
                         let reads = app.project_event(&event);
                         if matches!(
@@ -8873,28 +9210,17 @@ async fn connected(
                     Reply::AttentionProjects(read,result)=>{
                         state.project_read_active=false;
                         if read!=state.project_reads {continue;}
-                        if let Ok(snapshot)=&result {
-                            app.apply_inline_projects(snapshot);
-                            let current=app.id.as_deref().and_then(|owner| {
-                                snapshot.projects.iter().find(|project| {
-                                    project.master.session==owner || project.members.iter().any(|member| member.session==owner)
-                                }).map(|project|(owner,project))
-                            });
-                            match current {
-                                None=>app.rail_swarm=None,
-                                Some((owner,project))=>{
-                                    if let Some(swarm)=&mut app.rail_swarm
-                                        && swarm.group==project.id && swarm.master==project.master.session && swarm.owner==owner
-                                    {
-                                        swarm.dirty=true;
-                                    } else {
-                                        app.rail_swarm=Some(crate::board::RailSwarm::new(project.id.clone(),project.master.session.clone(),owner.to_owned()));
-                                    }
-                                }
+                        match result {
+                            Ok(snapshot)=>{
+                                apply_project_snapshot(app,&snapshot);
+                                state.project_snapshot=Some(snapshot);
+                            }
+                            Err(_)=>{
+                                state.project_snapshot=None;
+                                app.attention.masters=None;
+                                for attention in app.attention.states.values_mut() {attention.masters=None;}
                             }
                         }
-                        app.attention.masters=result.ok().map(|snapshot|snapshot.projects.into_iter().map(|project|project.master.session).collect());
-                        for attention in app.attention.states.values_mut() {attention.masters=app.attention.masters.clone();}
                     },
                     Reply::AttentionFailure(id,epoch,generation,event,result)=>{
                         if app.epoch==epoch && let Ok(session)=result && let Some(attention)=app.attention.states.get_mut(&id) {
@@ -9038,24 +9364,23 @@ async fn connected(
                         if session_gen != state.session_gen { continue; }
                         let Some(id)=app.id.clone() else { continue; };
                         let epoch=app.epoch.clone();
-                        match result.and_then(|value|app.establish_snapshot(value,&epoch,&id)) {
+                        let result = result.and_then(|value| {
+                            if !matches_location(&value["session"], &app.location)
+                                && let Some(actual) = session_location(&value["session"])
+                            {
+                                on_location_changed(app, &mut state, &mut jobs, client, actual);
+                            }
+                            app.establish_snapshot(value, &epoch, &id)
+                        });
+                        match result {
                             Ok(())=>{
                                 state.needs_accounting=true;
-                                {
-                                    let client=client.clone();let id=id.clone();
-                                    jobs.spawn(async move {Reply::SyncControls(session_gen,session_controls(&client,&id).await)});
+                                if let Some(sync)=&mut state.sync {
+                                    sync.snapshot=true;
+                                    if let Some(autonomy)=sync.pending_autonomy.take() {
+                                        app.establish_autonomy(autonomy);
+                                    }
                                 }
-                                {
-                                    let client=client.clone();let id=id.clone();
-                                    jobs.spawn(async move {
-                                        Reply::SyncAutonomy(session_gen,wire::read(&client,"session.autonomy.get",Scope::Session(id.clone()),json!({"params":{"sessionID":id}})).await.map(|mut result|result["data"].take()))
-                                    });
-                                }
-                                let client=client.clone();
-                                jobs.spawn(async move {
-                                    let result=wire::read(&client,"session.todo.list",Scope::Session(id.clone()),json!({"params":{"sessionID":id}})).await;
-                                    Reply::Todos(session_gen,id,result)
-                                });
                             }
                             Err(error)=>{
                                 state.sync=None;
@@ -9067,7 +9392,13 @@ async fn connected(
                     Reply::SyncAutonomy(session_gen,result)=>{
                         if session_gen != state.session_gen { continue; }
                         if let Some(sync)=&mut state.sync {
-                            sync.autonomy=Some(result.map(|autonomy|app.establish_autonomy(autonomy)));
+                            sync.autonomy=Some(result.map(|autonomy| {
+                                if sync.snapshot {
+                                    app.establish_autonomy(autonomy);
+                                } else {
+                                    sync.pending_autonomy=Some(autonomy);
+                                }
+                            }));
                         }
                     }
                     Reply::SyncControls(session_gen,result)=>{
@@ -9144,16 +9475,17 @@ async fn connected(
                     Reply::Skills(location_gen,outcome)=>if location_gen==state.location_gen {crate::skills::apply(app,outcome);},
                     Reply::Switcher(location_gen,outcome)=>{
                         if location_gen != state.location_gen { continue; }
-                        if crate::switcher::apply(app,outcome) {
-                            if !state.listing {
-                                let client=client.clone(); let location=app.location.clone();
-                                state.listing=true;
-                                jobs.spawn(async move {Reply::List(location_gen,sessions(&client,&location,None).await)});
+                        let activity=matches!(outcome,crate::switcher::Outcome::Activity(_));
+                        if activity {state.activity_reading=false;}
+                        if activity && std::mem::take(&mut state.activity_dirty) {
+                            if let crate::switcher::Outcome::Activity(partial) = outcome {
+                                crate::switcher::apply_stale_activity(app, partial);
                             }
-                            for op in crate::switcher::follow(app) {
-                                let client=client.clone(); let location=app.location.clone();
-                                jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
+                            if matches!(app.modal,Modal::Sessions(_)) {
+                                refresh_switcher(&mut state,&mut jobs,client,app,false);
                             }
+                        } else if crate::switcher::apply(app,outcome) {
+                            refresh_switcher(&mut state,&mut jobs,client,app,true);
                         }
                     },
                     Reply::DotThread(outcome)=>{
@@ -9229,6 +9561,8 @@ async fn connected(
                                             app.setup_autonomy.insert(id.into(), changes);
                                         }
                                     }
+                                    app.saved_previews
+                                        .insert(id.to_owned(), result["data"].clone());
                                     crate::actions::created(app,id);
                                     transition=Some(Transition::Switch(id.to_owned()));
                                 } else if app.has_unsent_submissions() {
@@ -9299,6 +9633,7 @@ async fn connected(
                         }
                     }
                 }
+                paint_pending = Some(terminal.size()?);
             }
             event=terminal.event(ticks)=>{
                 let event=event?;
@@ -9322,9 +9657,7 @@ async fn connected(
                         if !app.fresh && app.busy.is_none() {state.needs_sync|=state.sync.is_none();}
                         if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {state.needs_sync|=state.sync.is_none();}
                         if matches!(app.modal,Modal::Sessions(_)) {
-                            let client=client.clone(); let location=app.location.clone();
-                            let location_gen=state.location_gen;
-                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,crate::switcher::Op::Activity).await)});
+                            refresh_switcher(&mut state,&mut jobs,client,app,false);
                         }
                     }
                 }
@@ -9342,20 +9675,14 @@ async fn connected(
                             let client=client.clone(); let location=app.location.clone();
                             jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
                         }
-                        Action::List if !state.listing=>{
-                            state.listing=true;
-                            let location_gen=state.location_gen;
-                            {let client=client.clone(); let location=app.location.clone();
-                            jobs.spawn(async move {Reply::List(location_gen,sessions(&client,&location,None).await)});}
-                            for op in crate::switcher::follow(app) {
-                                let client=client.clone(); let location=app.location.clone();
-                                jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
-                            }
+                        Action::List=>{
+                            refresh_switcher(&mut state,&mut jobs,client,app,true);
                         }
                         Action::Manage(op)=>{
                             let client=client.clone(); let location=app.location.clone();
                             let location_gen=state.location_gen;
-                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
+                            let known=crate::switcher::known_roots(app);
+                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op,known).await)});
                         }
                         Action::Integrations=>{
                             let client=client.clone(); let location=app.location.clone();
@@ -9573,6 +9900,8 @@ async fn connected(
                 return Ok(flow);
             }
             feed.set_sessions(desired_sessions(app));
+            paint_after = None;
+            paint_pending = Some(terminal.size()?);
         }
         if let Some(dimensions) = paint_after {
             present(terminal, app, dimensions)?;
@@ -9782,6 +10111,16 @@ fn normalize_index_notice(notice: &Value, epoch: &str) -> Value {
         }
     }
 
+    if event_type == "session.status" {
+        let status = match wire::field(notice, "state") {
+            Some("INDEX_SESSION_STATE_RUNNING") => Some("busy"),
+            Some("INDEX_SESSION_STATE_IDLE") => Some("idle"),
+            _ => None,
+        };
+        if let Some(status) = status {
+            data.insert("status".into(), json!({"type": status}));
+        }
+    }
     if notice["task_completed"] == true {
         data.insert("taskCompleted".into(), json!(true));
     }
@@ -12158,12 +12497,28 @@ mod tests {
                 "id":"evt_permission_fixture", "type":"permission.asked",
                 "data":{"id":"permission_fixture","sessionID":"ses_notice"}
             });
+            app.online = true;
             app.fresh = true;
             notification_event(&mut app, &permission);
+            assert_eq!(
+                decision::Kind::for_event("permission.asked"),
+                Some(decision::Kind::Permission)
+            );
+            app.apply_decision_event(&permission);
+            assert!(
+                app.decisions
+                    .iter()
+                    .any(|item| item.identity.id() == "permission_fixture")
+            );
+            assert!(matches!(app.modal, Modal::Decision));
+            assert_eq!(
+                app.transcript.event("ses_notice", &app.epoch, &permission),
+                crate::transcript::Event::RecheckDecisions
+            );
             let mut needs_sync = false;
             assert!(apply_event(&mut app, &permission, &mut needs_sync));
-            assert!(needs_sync);
-            assert!(!app.fresh);
+            assert!(!needs_sync);
+            assert!(app.fresh);
         }
     }
 
@@ -16380,6 +16735,7 @@ mod tests {
             app.draft.insert("third message");
             let action = app.edit(Key::Enter, (100, 30));
             assert!(matches!(action, Action::Create(Some(_)) | Action::Send(_)));
+            assert!(app.draft.text().is_empty());
             if app.id.is_some() {
                 app.transcript.info["model"] = selected.clone();
                 app.preferred_models.clear();
@@ -16387,8 +16743,10 @@ mod tests {
             app.models.clear();
             assert_eq!(crate::target::model(&app), Some(selected));
             assert!(!crate::target::ready(&mut app));
+            app.draft.insert("blocked message");
             assert!(matches!(app.edit(Key::Enter, (100, 30)), Action::None));
-            assert_eq!(app.draft.text(), "third message");
+            assert_eq!(app.draft.text(), "blocked message");
+            assert!(app.outbox.is_empty());
         }
     }
 
@@ -17012,7 +17370,7 @@ mod tests {
                 "status_view": "none",
                 "debug_view": "<leader>z",
                 "session_timeline": "<leader>i",
-                "session_export": "<leader>k",
+                "session_export": "<leader>h",
                 "session_copy": "<leader>O"
             }
         })));
@@ -17034,14 +17392,14 @@ mod tests {
         assert!(crate::history::engaged(&app));
         app.edit(Key::Escape, size);
         chord(&mut app, 'i');
-        chord(&mut app, 'k');
+        chord(&mut app, 'h');
         assert!(!crate::history::engaged(&app));
         app.id = Some("ses_fixture".into());
         assert!(matches!(chord(&mut app, 'O'), Action::History(_)));
         chord(&mut app, 'i');
         assert!(crate::history::engaged(&app));
         app.edit(Key::Escape, size);
-        chord(&mut app, 'k');
+        chord(&mut app, 'h');
         assert!(crate::history::engaged(&app));
         assert_eq!(app.draft.text(), "keep this draft");
     }
@@ -17524,13 +17882,28 @@ mod tests {
             .messages
             .push(json!({"id":"msg_1","type":"user","text":"visible"}));
         app.disconnected("Offline");
-        assert!(matches!(app.edit(Key::Enter, (80, 24)), Action::None));
         assert_eq!(app.draft.text(), "unfinished draft");
+        assert!(app.transcript.find("msg_1").is_some());
+        assert!(!app.can_write());
+        assert!(matches!(app.edit(Key::Enter, (80, 24)), Action::Send(_)));
+        assert!(app.draft.text().is_empty());
+        assert_eq!(
+            app.receipt.as_ref().map(|receipt| receipt.state),
+            Some(SendState::Queued)
+        );
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::None
+        ));
         assert!(app.transcript.find("msg_1").is_some());
         assert!(matches!(app.edit(Key::Ctrl('q'), (80, 24)), Action::None));
         app.online = true;
         app.fresh = true;
-        assert!(matches!(app.edit(Key::Enter, (80, 24)), Action::Send(_)));
+        assert!(app.can_write());
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::AdmitHead(ref id) if id == "ses_a"
+        ));
     }
 
     #[test]
@@ -19052,5 +19425,438 @@ mod tests {
             "data": {"sessionID": "ses_active"}
         });
         assert!(!is_index_notice(&legacy_event));
+
+        let status_running = json!({
+            "kind": "INDEX_NOTICE_SESSION_STATE",
+            "session_id": "ses_bg",
+            "root_session_id": "ses_bg",
+            "state": "INDEX_SESSION_STATE_RUNNING",
+            "event_type": "session.status",
+            "updated_ms": 501
+        });
+        let normalized_status = normalize_index_notice(&status_running, "epoch_1");
+        assert_eq!(normalized_status["type"], "session.status");
+        assert_eq!(normalized_status["data"]["status"]["type"], "busy");
+        assert_eq!(normalized_status["data"]["rootSessionID"], "ses_bg");
+    }
+
+    #[test]
+    fn switch_preserves_session_identity_staged_data_and_never_renders_stale_state_as_live() {
+        let mut app = staged_prompt_app();
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch_live".into();
+        app.id = Some("ses_a".into());
+        app.transcript.info = json!({
+            "id": "ses_a",
+            "title": "Alpha session",
+            "location": {"directory": "/synthetic"},
+            "agent": "God",
+            "model": {"providerID": "p", "id": "m"}
+        });
+        app.draft.insert("keep alpha draft");
+        app.list = vec![
+            json!({"id": "ses_a", "title": "Alpha session", "time": {"updated": 10}}),
+            json!({"id": "ses_b", "title": "Beta session", "time": {"updated": 20}}),
+        ];
+        if let Some(upload) = &mut app.upload {
+            upload.session = "ses_a".into();
+        }
+        let staged_id = app.receipt.as_ref().unwrap().id.clone();
+
+        app.switch("ses_b".into());
+        assert_eq!(app.id.as_deref(), Some("ses_b"));
+        assert!(!app.fresh);
+        assert!(!app.can_write());
+        let loading_frame = image_frame(&app);
+        assert!(
+            loading_frame.contains("Loading session…"),
+            "{loading_frame}"
+        );
+        assert!(!loading_frame.contains("ready"), "{loading_frame}");
+        assert!(!loading_frame.contains("Alpha session"), "{loading_frame}");
+
+        let mismatched = json!({
+            "sourceEpoch": "epoch_live",
+            "session": {
+                "id": "ses_a",
+                "title": "Alpha session",
+                "location": {"directory": "/synthetic"}
+            },
+            "watermark": {"aggregateID": "ses_a", "seq": 1},
+            "messages": []
+        });
+        assert!(
+            app.establish_snapshot(mismatched, "epoch_live", "ses_b")
+                .is_err()
+        );
+        assert_eq!(app.id.as_deref(), Some("ses_b"));
+        assert!(!app.fresh);
+
+        let beta_snapshot = json!({
+            "sourceEpoch": "epoch_live",
+            "session": {
+                "id": "ses_b",
+                "title": "Beta session",
+                "location": {"directory": "/synthetic"},
+                "agent": "God",
+                "model": {"providerID": "p", "id": "m"}
+            },
+            "watermark": {"aggregateID": "ses_b", "seq": 3},
+            "messages": [
+                {"id": "msg_b1", "type": "user", "text": "Hello beta", "time": {"created": 1000, "consumed": 1001}}
+            ]
+        });
+        app.establish_snapshot(beta_snapshot, "epoch_live", "ses_b")
+            .unwrap();
+        let syncing_frame = image_frame(&app);
+        assert!(
+            syncing_frame.contains("Synchronizing session…"),
+            "{syncing_frame}"
+        );
+        assert!(!syncing_frame.contains("ready"), "{syncing_frame}");
+
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: false,
+        });
+        assert!(app.fresh);
+        assert!(app.can_write());
+        let beta_frame = image_frame(&app);
+        assert!(beta_frame.contains("ready"), "{beta_frame}");
+        assert!(beta_frame.contains("Hello beta"), "{beta_frame}");
+
+        app.switch("ses_a".into());
+        assert_eq!(app.id.as_deref(), Some("ses_a"));
+        assert!(!app.fresh);
+        assert!(app.draft.text().contains("keep alpha draft"));
+        let alpha_snapshot = json!({
+            "sourceEpoch": "epoch_live",
+            "session": {
+                "id": "ses_a",
+                "title": "Alpha session",
+                "location": {"directory": "/synthetic"},
+                "agent": "God",
+                "model": {"providerID": "p", "id": "m"}
+            },
+            "watermark": {"aggregateID": "ses_a", "seq": 2},
+            "messages": []
+        });
+        app.establish_snapshot(alpha_snapshot, "epoch_live", "ses_a")
+            .unwrap();
+        assert_eq!(
+            app.receipt.as_ref().map(|receipt| receipt.id.as_str()),
+            Some(staged_id.as_str())
+        );
+
+        crate::switcher::observe(
+            &mut app,
+            &normalize_index_notice(
+                &json!({
+                    "kind": "INDEX_NOTICE_SESSION_STATE",
+                    "session_id": "ses_b",
+                    "root_session_id": "ses_b",
+                    "state": "INDEX_SESSION_STATE_RUNNING",
+                    "event_type": "session.status",
+                    "updated_ms": 1000
+                }),
+                "epoch_live",
+            ),
+        );
+        crate::switcher::open(&mut app);
+        let open_running = crate::switcher::options(&app, "", 1000);
+        assert!(
+            open_running
+                .iter()
+                .any(|option| option.title == "Beta session" && option.category == "Running")
+        );
+
+        app.disconnected("Connection lost · retaining this view and draft");
+        assert!(!app.online);
+        assert!(!app.fresh);
+        assert_eq!(app.id.as_deref(), Some("ses_a"));
+        assert!(app.draft.text().contains("keep alpha draft"));
+        assert_eq!(
+            app.receipt.as_ref().map(|receipt| receipt.id.as_str()),
+            Some(staged_id.as_str())
+        );
+        let offline_switcher = crate::switcher::options(&app, "", 1000);
+        assert!(
+            offline_switcher
+                .iter()
+                .all(|option| option.category != "Running"),
+            "disconnected switcher must not show stale Running as live"
+        );
+        app.modal = Modal::None;
+        let offline_frame = image_frame(&app);
+        assert!(offline_frame.contains("Reconnecting…"), "{offline_frame}");
+        assert!(!offline_frame.contains("ready"), "{offline_frame}");
+
+        app.online = true;
+        let resync_frame = image_frame(&app);
+        assert!(
+            resync_frame.contains("Synchronizing session…"),
+            "{resync_frame}"
+        );
+        assert!(!app.can_write());
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: false,
+        });
+        assert!(app.fresh);
+        assert!(app.can_write());
+        let recovered_frame = image_frame(&app);
+        assert!(recovered_frame.contains("ready"), "{recovered_frame}");
+    }
+
+    #[test]
+    fn openai_speed_picker_and_saved_specialty_session_preserve_identity_on_escape_and_send() {
+        let size = (110, 50);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_specialty".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.agents = vec![json!({"id":"build","name":"Build","mode":"primary","hidden":false})];
+        app.providers = vec![json!({"id":"openai","name":"OpenAI"})];
+        app.models = vec![
+            json!({"providerID":"openai","id":"gpt-6.2-sol","name":"GPT-6.2 Sol","enabled":true,"time":{"released":2},"variants":[{"id":"high"}]}),
+            json!({"providerID":"openai","id":"gpt-6.2-sol-fast","name":"GPT-6.2 Sol Fast","enabled":true,"time":{"released":2},"variants":[{"id":"low"}],"speed":{"base":"gpt-6.2-sol","tier":"fast"}}),
+            json!({"providerID":"openai","id":"gpt-6.2-sol-ultrafast","name":"GPT-6.2 Sol Ultrafast","enabled":false,"time":{"released":2},"variants":[],"speed":{"base":"gpt-6.2-sol","tier":"ultrafast"}}),
+        ];
+        app.catalog.settle(
+            true,
+            Some(json!({"providerID":"openai","id":"gpt-6.2-sol"})),
+        );
+        let saved = json!({
+            "providerID": "openai",
+            "id": "gpt-6.2-sol-healthcare",
+            "profile": "work",
+            "variant": "high",
+        });
+        app.transcript.info = json!({
+            "id": "ses_specialty",
+            "agent": "build",
+            "model": saved.clone(),
+        });
+
+        for c in "hello".chars() {
+            app.edit(Key::Char(c), size);
+        }
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert_eq!(app.draft.text(), "hello");
+        assert_eq!(app.transcript.info["model"], saved);
+        assert!(app.preferred_models.is_empty());
+        assert!(
+            app.actions
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("openai/gpt-6.2-sol-healthcare")
+        );
+
+        app.modal = Modal::Models {
+            selected: 0,
+            filter: Default::default(),
+            stage: crate::model::Stage::List,
+        };
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(
+            app.modal,
+            Modal::Models {
+                stage: crate::model::Stage::Speed(_),
+                ..
+            }
+        ));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.transcript.info["model"], saved);
+        assert!(app.preferred_models.is_empty());
+
+        app.modal = Modal::Models {
+            selected: 0,
+            filter: Default::default(),
+            stage: crate::model::Stage::List,
+        };
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.edit(Key::Down, size), Action::None));
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(
+            app.modal,
+            Modal::Models {
+                stage: crate::model::Stage::Profile(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parallel_session_sync_waits_for_snapshot_before_settling_controls() {
+        let mut sync = SessionSync::default();
+        let autonomy = json!({
+            "mode": "normal",
+            "permissions": "auto",
+            "guardrails": "manual",
+            "answers": "manual",
+            "revision": 2,
+            "effective": {
+                "permissions": "auto",
+                "guardrails": "manual",
+                "answers": "manual",
+                "deferred": false,
+                "guardrailsEnabled": true,
+            },
+        });
+        sync.controls = Some(Ok(SessionControls {
+            pending: Vec::new(),
+            running: true,
+        }));
+        sync.pending_autonomy = Some(autonomy.clone());
+        sync.autonomy = Some(Ok(()));
+        assert!(sync.settlement().is_none());
+
+        let mut app = App::new(
+            Location {
+                directory: "/workspace".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_child".into()),
+        );
+        assert!(app.autonomy.is_null());
+
+        sync.snapshot = true;
+        if let Some(pending) = sync.pending_autonomy.take() {
+            app.establish_autonomy(pending);
+        }
+        assert_eq!(app.autonomy["permissions"], "auto");
+
+        let controls = sync
+            .settlement()
+            .expect("sync should settle once snapshot, autonomy, and controls arrive")
+            .unwrap();
+        assert!(controls.running);
+        assert!(sync.settlement().is_none());
+    }
+
+    #[test]
+    fn local_switch_target_and_warm_composer_carry_across_parent_and_child() {
+        let location = Location {
+            directory: "/workspace".into(),
+            workspace_id: None,
+        };
+        let mut app = App::new(location.clone(), Selection::Exact("ses_parent".into()));
+        app.online = true;
+        app.fresh = true;
+        app.agents = vec![
+            json!({"id": "god", "name": "God", "mode": "primary", "hidden": false}),
+            json!({"id": "explore", "name": "Explore", "mode": "subagent", "hidden": false}),
+        ];
+        app.models = vec![json!({"providerID": "test", "id": "m1", "name": "Model 1"})];
+        app.transcript.info = json!({
+            "id": "ses_parent",
+            "title": "Main chat",
+            "agent": "god",
+            "model": {"providerID": "test", "id": "m1"},
+            "location": {"directory": "/workspace"},
+        });
+        crate::composer::apply(
+            &mut app,
+            crate::composer::Outcome::Tasks(
+                "ses_parent".into(),
+                true,
+                0,
+                Ok((
+                    json!({
+                        "data": [
+                            {
+                                "sessionID": "ses_child_1",
+                                "parentID": "ses_parent",
+                                "agent": "explore",
+                                "description": "Inspect code",
+                                "model": {"providerID": "test", "id": "m1"},
+                                "state": "running",
+                            },
+                            {
+                                "sessionID": "ses_child_2",
+                                "parentID": "ses_parent",
+                                "agent": "worker",
+                                "description": "Run checks",
+                                "state": "running",
+                            }
+                        ],
+                        "summary": {"total": 2, "active": 2},
+                        "cursor": {},
+                    }),
+                    BTreeMap::from([("ses_child_1".into(), 0.8)]),
+                )),
+            ),
+        );
+
+        let child_preview = local_switch_target(&app, "ses_child_1", &location)
+            .expect("child task should resolve locally without session.get")
+            .expect("child preview should be seeded from task metadata");
+        assert_eq!(wire::field(&child_preview, "agent"), Some("explore"));
+        assert_eq!(wire::field(&child_preview, "parentID"), Some("ses_parent"));
+
+        app.switch("ses_child_1".into());
+        app.session_preview = Some(child_preview);
+        assert!(app.composer.page.is_some());
+        assert!(crate::composer::siblings(&app, 110).is_some());
+        let child_identity = view::session_identity(&app, "local", None);
+        assert_eq!(
+            child_identity.agent.as_ref().map(|(name, _)| name.as_str()),
+            Some("Explore")
+        );
+        assert_eq!(child_identity.model.as_deref(), Some("test/Model 1"));
+
+        let sibling_preview = local_switch_target(&app, "ses_child_2", &location)
+            .expect("sibling task should resolve locally from warm composer page")
+            .expect("sibling preview should be populated");
+        assert_eq!(wire::field(&sibling_preview, "agent"), Some("worker"));
+
+        let parent_preview = local_switch_target(&app, "ses_parent", &location)
+            .expect("parent should resolve locally without session.get")
+            .expect("parent preview should be restored from saved previews");
+        assert_eq!(wire::field(&parent_preview, "agent"), Some("god"));
+
+        app.switch("ses_parent".into());
+        app.session_preview = Some(parent_preview);
+        assert!(app.composer.page.is_some());
+        assert_eq!(app.subagents, 2);
+        let parent_identity = view::session_identity(&app, "local", None);
+        assert_eq!(
+            parent_identity
+                .agent
+                .as_ref()
+                .map(|(name, _)| name.as_str()),
+            Some("God")
+        );
+    }
+
+    #[test]
+    fn ephemeral_deltas_do_not_overflow_sync_backlog_into_resync_loop() {
+        let mut backlog = Backlog::default();
+        for ordinal in 0..(EVENT_LIMIT * 2) {
+            backlog.hold(json!({
+                "type": "session.text.delta",
+                "data": {"sessionID": "ses_child", "ordinal": ordinal, "delta": "chunk"}
+            }));
+        }
+        let durable = json!({
+            "type": "session.step.ended",
+            "durable": {"aggregateID": "ses_child", "seq": 42},
+            "data": {"sessionID": "ses_child"}
+        });
+        backlog.hold(durable.clone());
+        let released = backlog
+            .release()
+            .expect("ephemeral deltas must not trigger a backlog gap");
+        assert_eq!(released.len(), EVENT_LIMIT + 1);
+        assert_eq!(released.last(), Some(&durable));
     }
 }

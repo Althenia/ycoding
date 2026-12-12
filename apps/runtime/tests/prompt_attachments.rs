@@ -700,7 +700,7 @@ async fn native_client_stages_multiple_files_and_admits_large_text_once() {
         panic!("pending prompt")
     };
     assert_eq!(units(&projected.data.text), long_text);
-    let stored = files(&projected);
+    let stored = files(projected);
     assert_eq!(stored.len(), 2);
     assert_eq!(read(&environment, &fixture.root, &stored[0].0).await, image);
     assert_eq!(read(&environment, &fixture.root, &stored[1].0).await, pdf);
@@ -826,6 +826,7 @@ async fn local_prompts_materialize_files_ranges_directories_data_urls_and_manage
             )
             .await,
     );
+    assert_eq!(units(&reused.data.id), "msg_attachments_reused");
     assert_eq!(
         files(&pending(&environment, &fixture.other, "msg_attachments_reused").await),
         [(materialized[0].0.clone(), "text/plain".into(), None)]
@@ -1043,6 +1044,7 @@ async fn remote_prompts_attach_location_files_catalog_references_and_their_own_u
             )
             .await,
     );
+    assert_eq!(units(&admitted.data.id), "msg_attachments_remote");
     let mut bytes = Vec::new();
     let projected = pending(&environment, &fixture.root, "msg_attachments_remote").await;
     for (digest, _, _) in files(&projected) {

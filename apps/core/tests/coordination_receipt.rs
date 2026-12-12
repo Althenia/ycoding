@@ -1,5 +1,6 @@
 use ycoding_store::{KeyPart, tuple_key};
 
+#[allow(dead_code)]
 #[path = "session_support/coordination_admission.rs"]
 mod support;
 use support::{fixture, id, quiesce, send, send_to, trace};

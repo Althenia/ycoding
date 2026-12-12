@@ -260,6 +260,133 @@ fn configured_policy_includes_workspace_git_common_ycoding_roots_and_sandbox_con
     );
 }
 
+#[test]
+fn configured_policy_honors_external_directory_allows_and_harness_homes() {
+    use std::collections::BTreeMap;
+    use ycoding_core::{
+        platform::sandbox,
+        resources::config::{Configuration, LoadOptions, Roots},
+    };
+
+    let fixture = Fixture::new("permission-policy");
+    let home = std::fs::canonicalize(fixture.dir("home")).unwrap();
+    let documents = home.join("Documents");
+    let carved = home.join("Carved");
+    let later_denied = home.join("LaterDenied");
+    for directory in [
+        &documents,
+        &carved.join("secret"),
+        &later_denied,
+        &home.join("ReadOnly"),
+        &home.join(".claude"),
+        &home.join(".gemini"),
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(home.join(".claude.json"), "{}").unwrap();
+    let absolute = fixture.dir("absolute");
+    let mut roots = Roots::development(&fixture.0).unwrap();
+    roots.home = home.clone();
+    let rule = |action: &str, effect: &str, resource: &str| {
+        format!(r#"{{"action":"{action}","effect":"{effect}","resource":"{resource}"}}"#)
+    };
+    let rules = [
+        rule("external_directory", "allow", "~/Documents/**"),
+        rule(
+            "external_directory",
+            "allow",
+            &format!("{}/**", absolute.display()),
+        ),
+        rule("external_directory", "allow", "~/Carved/**"),
+        rule("external_directory", "deny", "~/Carved/secret/**"),
+        rule("external_directory", "allow", "~/LaterDenied/**"),
+        rule("*", "deny", "~/LaterDenied/**"),
+        rule("external_directory", "allow", "~/Glob*/**"),
+        rule("external_directory", "allow", "relative/**"),
+        rule("read", "allow", "~/ReadOnly/**"),
+    ]
+    .join(",");
+    let config = Configuration::load(LoadOptions {
+        directory: fixture.0.clone(),
+        roots,
+        project: false,
+        file: None,
+        content: Some(format!(r#"{{"permissions":[{rules}]}}"#)),
+        env: BTreeMap::new(),
+    })
+    .unwrap();
+    assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+
+    let writable = sandbox::policy(&fixture.0, &config).writable;
+    for expected in [
+        documents,
+        absolute,
+        home.join(".claude"),
+        home.join(".claude.json"),
+        home.join(".gemini"),
+    ] {
+        assert!(
+            writable.contains(&expected),
+            "missing {} in {writable:?}",
+            expected.display()
+        );
+    }
+    for excluded in [
+        carved,
+        later_denied,
+        home.join("ReadOnly"),
+        home.join("Glob*"),
+    ] {
+        assert!(
+            !writable.iter().any(|path| path.starts_with(&excluded)),
+            "unexpected {} in {writable:?}",
+            excluded.display()
+        );
+    }
+    assert!(!writable.iter().any(|path| path.ends_with("relative")));
+}
+
+#[test]
+fn external_directory_roots_reject_overlapping_patterns_and_unsafe_paths() {
+    use std::collections::BTreeMap;
+    use ycoding_core::{
+        platform::sandbox,
+        resources::config::{Configuration, LoadOptions, Roots},
+    };
+
+    let fixture = Fixture::new("permission-overlap");
+    let home = std::fs::canonicalize(fixture.dir("home")).unwrap();
+    for name in ["Allowed", "Blocked", "Exact", "Escape", "Sibling"] {
+        std::fs::create_dir_all(home.join(name)).unwrap();
+    }
+    let mut roots = Roots::development(&fixture.0).unwrap();
+    roots.home = home.clone();
+    let config = Configuration::load(LoadOptions {
+        directory: fixture.0.clone(),
+        roots,
+        project: false,
+        file: None,
+        content: Some(
+            r#"{"permissions":[
+            {"action":"external_directory","effect":"allow","resource":"~/Allowed/**"},
+            {"action":"external_directory","effect":"allow","resource":"~/Blocked/**"},
+            {"action":"external_directory","effect":"deny","resource":"~/Blo*/secret"},
+            {"action":"external_directory","effect":"allow","resource":"~/Exact"},
+            {"action":"external_directory","effect":"allow","resource":"~/Sibling/../Escape/**"}
+        ]}"#
+            .into(),
+        ),
+        env: BTreeMap::new(),
+    })
+    .unwrap();
+    assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+    let writable = sandbox::policy(&fixture.0, &config).writable;
+    assert!(writable.contains(&home.join("Allowed")), "{writable:?}");
+    for name in ["Blocked", "Exact", "Escape"] {
+        assert!(!writable.contains(&home.join(name)), "{writable:?}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod seatbelt {
     use super::*;

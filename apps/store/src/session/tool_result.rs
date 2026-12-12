@@ -539,13 +539,13 @@ mod tests {
                 snapshot
                     .index::<MessageTable>("session_message_session_seq_idx", &logical, None, 1)
                     .unwrap(),
-                [message.clone()]
+                std::slice::from_ref(&message)
             );
             assert_eq!(
                 snapshot
                     .scan::<EventTable>(Bound::Included(&ek), Bound::Included(&ek), 1)
                     .unwrap(),
-                [event.clone()]
+                std::slice::from_ref(&event)
             );
             let replacement = Event {
                 data: parse_json(r#"{"content":[],"structured":{},"$derivedToolResult":true}"#)

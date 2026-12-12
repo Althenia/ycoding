@@ -19,6 +19,35 @@ pub struct Process {
     pub started: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessSnapshot(Vec<Process>);
+
+impl ProcessSnapshot {
+    pub fn new(processes: Vec<Process>) -> Self {
+        Self(processes)
+    }
+
+    pub fn as_slice(&self) -> &[Process] {
+        &self.0
+    }
+
+    pub fn into_vec(self) -> Vec<Process> {
+        self.0
+    }
+}
+
+impl From<Vec<Process>> for ProcessSnapshot {
+    fn from(processes: Vec<Process>) -> Self {
+        Self(processes)
+    }
+}
+
+impl AsRef<[Process]> for ProcessSnapshot {
+    fn as_ref(&self) -> &[Process] {
+        &self.0
+    }
+}
+
 pub async fn processes() -> io::Result<Vec<Process>> {
     let mut command = Command::new("ps", ["-axo", "pid=,pgid=,lstart="]);
     command.stdin = process::Input::Ignore;
@@ -199,38 +228,39 @@ impl Ledger {
             if let Some(id) = row.session_id
                 && snapshot.get::<SessionTable>(&key(&id))?.is_some()
                 && !terminal(snapshot.get::<TaskTable>(&key(&id))?)
+                && latest_start_in_snapshot(&snapshot, &id)? <= row.start_seq
             {
-                let prefix = started_prefix(&id);
-                let latest = snapshot
-                    .index_range::<EventTable>(
-                        "event_aggregate_type_seq_idx",
-                        started_query(&prefix),
-                    )?
-                    .first()
-                    .map_or(-1, |event| event.record.seq);
-                if latest <= row.start_seq {
-                    sessions.insert(id);
-                }
+                sessions.insert(id);
             }
         }
         Ok(sessions.into_iter().collect())
     }
 
     pub async fn reconcile(&self, grace: Duration) -> io::Result<Reconciliation> {
-        let mut cursor: Option<Vec<u8>> = None;
-        let mut pending = Vec::new();
-        loop {
-            let (page, next) = self
-                .0
-                .submit(move |tx| {
-                    let page = tx.scan::<ShellTable>(
+        self.reconcile_and_snapshot(grace)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    pub async fn reconcile_and_snapshot(
+        &self,
+        grace: Duration,
+    ) -> io::Result<(Reconciliation, Option<ProcessSnapshot>)> {
+        let client = self.0.clone();
+        let (pending, stale_keys) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<Shell>, Vec<Vec<u8>>), Error> {
+                let snapshot = client.snapshot()?;
+                let mut cursor: Option<Vec<u8>> = None;
+                let mut pending = Vec::new();
+                let mut stale_keys = Vec::new();
+                loop {
+                    let page = snapshot.scan::<ShellTable>(
                         cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                         Bound::Unbounded,
                         PAGE_SIZE,
                     )?;
                     let next = (page.len() == PAGE_SIZE)
                         .then(|| ShellTable::primary_key(page.last().unwrap()));
-                    let mut pending = Vec::new();
                     for row in page {
                         if row.time_lost.is_none() {
                             pending.push(row);
@@ -238,36 +268,69 @@ impl Ledger {
                         }
                         let unacknowledged = match &row.session_id {
                             Some(id) => {
-                                tx.get::<SessionTable>(&key(id))?.is_some()
-                                    && !terminal(tx.get::<TaskTable>(&key(id))?)
-                                    && latest_start(tx, id)? <= row.start_seq
+                                snapshot.get::<SessionTable>(&key(id))?.is_some()
+                                    && !terminal(snapshot.get::<TaskTable>(&key(id))?)
+                                    && latest_start_in_snapshot(&snapshot, id)? <= row.start_seq
                             }
                             None => false,
                         };
                         if !unacknowledged {
-                            tx.delete::<ShellTable>(&ShellTable::primary_key(&row))?;
+                            stale_keys.push(ShellTable::primary_key(&row));
                         }
                     }
-                    Ok((pending, next))
-                })
-                .map_err(io::Error::other)?
-                .await
-                .map_err(io::Error::other)?;
-            pending.extend(page);
-            cursor = next;
-            if cursor.is_none() {
-                break;
+                    if next.is_none() {
+                        return Ok((pending, stale_keys));
+                    }
+                    cursor = next;
+                }
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        if !stale_keys.is_empty() {
+            let mut stale = stale_keys.into_iter();
+            loop {
+                let batch: Vec<_> = stale.by_ref().take(PAGE_SIZE).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                self.0
+                    .submit(move |tx| {
+                        for primary_key in batch {
+                            let Some(row) = tx.get::<ShellTable>(&primary_key)? else {
+                                continue;
+                            };
+                            if row.time_lost.is_none() {
+                                continue;
+                            }
+                            let unacknowledged = match &row.session_id {
+                                Some(id) => {
+                                    tx.get::<SessionTable>(&key(id))?.is_some()
+                                        && !terminal(tx.get::<TaskTable>(&key(id))?)
+                                        && latest_start(tx, id)? <= row.start_seq
+                                }
+                                None => false,
+                            };
+                            if !unacknowledged {
+                                tx.delete::<ShellTable>(&primary_key)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(io::Error::other)?
+                    .await
+                    .map_err(io::Error::other)?;
             }
         }
         let mut report = Reconciliation::default();
         if pending.is_empty() {
-            return Ok(report);
+            return Ok((report, None));
         }
         let snapshot = match processes().await {
             Ok(snapshot) => snapshot,
             Err(_) => {
                 report.process_list_unavailable = true;
-                return Ok(report);
+                return Ok((report, None));
             }
         };
         let mut work = tokio::task::JoinSet::new();
@@ -332,7 +395,7 @@ impl Ledger {
                 .await
                 .map_err(io::Error::other)?;
         }
-        Ok(report)
+        Ok((report, Some(ProcessSnapshot::new(snapshot))))
     }
 }
 
@@ -347,6 +410,13 @@ fn terminal(task: Option<Task>) -> bool {
 fn latest_start(tx: &mut Write<'_>, session: &LosslessString) -> Result<i64, Error> {
     let prefix = started_prefix(session);
     Ok(tx
+        .index_range::<EventTable>("event_aggregate_type_seq_idx", started_query(&prefix))?
+        .first()
+        .map_or(-1, |event| event.record.seq))
+}
+fn latest_start_in_snapshot(snapshot: &Snapshot, session: &LosslessString) -> Result<i64, Error> {
+    let prefix = started_prefix(session);
+    Ok(snapshot
         .index_range::<EventTable>("event_aggregate_type_seq_idx", started_query(&prefix))?
         .first()
         .map_or(-1, |event| event.record.seq))
@@ -433,4 +503,83 @@ fn shell_id(id: &Id) -> LosslessString {
 }
 fn key(id: &LosslessString) -> Vec<u8> {
     tuple_key(&[KeyPart::String(id)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn clean_ledger_reconcile_submits_zero_writes_and_returns_no_snapshot() {
+        let store = crate::test_support::store();
+        let ledger = Ledger::new(store.client());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let hold = store
+            .client()
+            .submit(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (report, snapshot) = tokio::time::timeout(
+            Duration::from_secs(2),
+            ledger.reconcile_and_snapshot(Duration::from_millis(10)),
+        )
+        .await
+        .expect("empty ledger reconcile must not submit write transactions")
+        .unwrap();
+        assert!(!report.process_list_unavailable);
+        assert!(report.signal_failures.is_empty());
+        assert!(snapshot.is_none());
+
+        release_tx.send(()).unwrap();
+        hold.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_lost_rows_are_pruned_without_spawning_ps() {
+        let store = crate::test_support::store();
+        let ledger = Ledger::new(store.client());
+        let stale = Shell {
+            id: "shl_stale".into(),
+            session_id: None,
+            pid: 99_999,
+            process_started: None,
+            owner_pid: 2_000_000_000,
+            owner_started: "Thu Jan 1 00:00:00 1970".into(),
+            notice_pending: 0,
+            time_created: 1,
+            time_lost: Some(2),
+            start_seq: -1,
+        };
+        store
+            .client()
+            .submit(move |tx| ShellTable::insert(tx, &stale))
+            .unwrap()
+            .await
+            .unwrap();
+
+        let (report, snapshot) = ledger
+            .reconcile_and_snapshot(Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert!(!report.process_list_unavailable);
+        assert!(report.signal_failures.is_empty());
+        assert!(snapshot.is_none());
+        assert!(
+            store
+                .client()
+                .snapshot()
+                .unwrap()
+                .get::<ShellTable>(&key(&"shl_stale".into()))
+                .unwrap()
+                .is_none()
+        );
+    }
 }

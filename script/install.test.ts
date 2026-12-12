@@ -2,7 +2,10 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { interactionExtensionFiles, legacyExtensionFiles } from "./release-layout"
+import {
+  interactionChromeHostExecutable, interactionChromeHostManifest, interactionChromeHostManifestDescription,
+  interactionChromeHostOrigins, interactionExtensionFiles, legacyExtensionFiles, usesChromeHostLayout,
+} from "./release-layout"
 
 const temporary: string[] = []
 const installer = path.join(import.meta.dir, "install.sh")
@@ -41,6 +44,34 @@ describe("native release installer", () => {
     expect(older.exitCode, older.stderr).toBe(0)
     expect(await Bun.file(path.join(install, "ycoding-runtime")).exists()).toBe(false)
     expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(nativeReceipt)
+  })
+
+  macTest("0.15 installer installs the Chrome native host and registers its manifest for an existing browser", async () => {
+    const f = await splitInstallFixture("valid", "0.15.0")
+    const install = path.join(f.home, ".local/bin")
+    const chrome = path.join(f.home, "Library/Application Support/Google Chrome")
+    await mkdir(path.join(chrome, "Default"), { recursive: true })
+    const result = await f.run()
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await readFile(path.join(install, interactionChromeHostExecutable), "utf8")).toBe(chromeHostExecutable)
+    expect((await Bun.file(path.join(install, interactionChromeHostExecutable)).stat()).mode & 0o777).toBe(0o755)
+    expect(await readFile(path.join(f.fixture, "signatures"), "utf8")).toContain("app.ycoding.chrome-host")
+    expect(JSON.parse(await readFile(path.join(chrome, "NativeMessagingHosts", `${interactionChromeHostManifest}.json`), "utf8"))).toEqual({
+      name: interactionChromeHostManifest,
+      description: interactionChromeHostManifestDescription,
+      path: path.join(install, interactionChromeHostExecutable),
+      type: "stdio",
+      allowed_origins: interactionChromeHostOrigins,
+    })
+    expect(await Bun.file(path.join(f.home, "Library/Application Support/Chromium")).exists()).toBe(false)
+  })
+
+  test("0.15 installer rejects an archive without the Chrome native host", async () => {
+    const f = await splitInstallFixture("missing host", "0.15.0")
+    const result = await f.run()
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("missing required entries")
+    expect(await readdir(f.home)).toEqual([".zshrc"])
   })
 
   test.each([
@@ -936,16 +967,18 @@ async function writeExecutable(file: string, content: string) {
 
 const nativeExecutable = "#!/bin/sh\nexit 13\n"
 const nativeReceipt = `0.13.1 ${new Bun.CryptoHasher("sha256").update(nativeExecutable).digest("hex")}\n`
-const runtimeExecutable = `#!/bin/sh
+const runtimeScript = (version: string) => `#!/bin/sh
 [ "$#" -eq 1 ] && [ "$1" = --version ] || exit 14
-printf 'ycoding-runtime %s\\n' "\${YCODING_VERSION:-0.14.0}"
+printf 'ycoding-runtime %s\\n' "\${YCODING_VERSION:-${version}}"
 # synthetic runtime signature
 `
+const runtimeExecutable = runtimeScript("0.14.0")
 const digest = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex")
 const splitReceipt = `0.14.0 ${digest(nativeExecutable)} ${digest(runtimeExecutable)}\n`
+const chromeHostExecutable = "#!/bin/sh\nexit 17\n"
 
-async function splitInstallFixture(kind = "valid") {
-  const f = await setup({ version: "0.14.0" })
+async function splitInstallFixture(kind = "valid", version = "0.14.0") {
+  const f = await setup({ version })
   const app = "YCoding Interaction.app"
   const contents = path.join(f.fixture, app, "Contents")
   await Bun.write(path.join(contents, "Info.plist"), "<key>CFBundleIdentifier</key><string>app.ycoding.interaction</string><key>CFBundleDisplayName</key><string>YCoding Interaction</string><key>CFBundleIconFile</key><string>YCoding.icns</string>")
@@ -957,10 +990,13 @@ async function splitInstallFixture(kind = "valid") {
   await writeExecutable(path.join(f.fixture, "ycoding-native"), nativeExecutable)
   const runtime = path.join(f.fixture, "ycoding-runtime")
   if (kind === "linked") await symlink("ycoding-native", runtime)
-  else await writeExecutable(runtime, kind === "empty" ? "" : kind === "wrong signature" ? nativeExecutable : kind === "wrong version" ? runtimeExecutable.replace("0.14.0", "0.1.0") : runtimeExecutable)
+  else await writeExecutable(runtime, kind === "empty" ? "" : kind === "wrong signature" ? nativeExecutable : kind === "wrong version" ? runtimeScript("0.1.0") : runtimeScript(version))
   if (kind === "nonexecutable") await chmod(runtime, 0o644)
   if (kind === "writable") await chmod(runtime, 0o777)
-  const entries = kind === "missing" ? [] : kind === "duplicate" ? ["ycoding-runtime", "ycoding-runtime"] : kind === "unsafe" ? ["./ycoding-runtime"] : ["ycoding-runtime"]
+  const host = path.join(f.fixture, interactionChromeHostExecutable)
+  if (kind !== "missing host") await writeExecutable(host, chromeHostExecutable)
+  const entries = kind === "missing" ? [] : kind === "duplicate" ? ["ycoding-runtime", "ycoding-runtime"] : kind === "unsafe" ? ["./ycoding-runtime"]
+    : kind === "missing host" ? ["ycoding-runtime"] : ["ycoding-runtime", ...(usesChromeHostLayout(version) ? [interactionChromeHostExecutable] : [])]
   expect(Bun.spawnSync(["tar", "-czf", f.asset, "ycoding-native", ...entries, app, "ycoding-chrome-extension"], { cwd: f.fixture, env: { COPYFILE_DISABLE: "1", PATH: f.path } }).exitCode).toBe(0)
   await writeChecksum(f.fixture, f.asset)
   const script = path.join(f.fixture, "install.sh")
@@ -973,13 +1009,14 @@ if [ "$2" = --deep ]; then shift; fi
 case "\${5##*/}" in
   ycoding-native) id=app.ycoding.cli ;;
   ycoding-runtime) id=app.ycoding.runtime; [ "$(tail -n 1 "$5")" = '# synthetic runtime signature' ] ;;
+  ycoding-chrome-host) id=app.ycoding.chrome-host ;;
   'YCoding Interaction.app') id=app.ycoding.interaction ;;
   *) exit 22 ;;
 esac
 [ "$4" = "=identifier \\\"$id\\\" and certificate leaf = H\\\"${pinnedSigner}\\\"" ]
 printf '%s\\n' "$id" >> "$FIXTURE/signatures"
 `)
-  return { ...f, run: () => runInstaller(f, { YCODING_VERSION: "0.14.0" }, [], script) }
+  return { ...f, run: () => runInstaller(f, { YCODING_VERSION: version }, [], script) }
 }
 
 async function nativeInstallFixture(entries = ["ycoding-native"], version = "0.13.1") {

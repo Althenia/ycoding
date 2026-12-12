@@ -85,53 +85,7 @@ pub async fn get(
         .into_iter()
         .filter(|provider| provider.disabled != Some(true))
         .collect::<Vec<_>>();
-    let models = catalog
-        .available(&saved)
-        .into_iter()
-        .filter_map(|model| {
-            let provider = providers
-                .iter()
-                .find(|provider| provider.id == model.provider_id)?;
-            if !model.enabled
-                && model
-                    .profiles
-                    .as_ref()
-                    .is_none_or(|profiles| profiles.is_empty())
-            {
-                return None;
-            }
-            Some(v5::ConnectorCatalogModelsItem {
-                provider_id: convert::wire(&model.provider_id.0),
-                provider_name: Some(convert::wire(&provider.name)),
-                id: convert::wire(&model.id),
-                name: convert::wire(&model.name),
-                variants: v5::ConnectorCatalogModelsItemVariants {
-                    items: model
-                        .variants
-                        .iter()
-                        .map(|variant| convert::wire(&variant.id))
-                        .collect(),
-                },
-                enabled: (!model.enabled).then_some(false),
-                profiles: model.profiles.as_ref().map(|profiles| {
-                    v5::ConnectorCatalogModelsItemProfiles {
-                        items: profiles
-                            .iter()
-                            .map(|profile| v5::ConnectorCatalogModelsItemProfilesItem {
-                                name: convert::wire(&profile.name.0),
-                                active: profile.active,
-                                variants: profile.variants.as_ref().map(|variants| {
-                                    v5::ConnectorCatalogModelsItemProfilesItemVariants {
-                                        items: variants.iter().map(convert::wire).collect(),
-                                    }
-                                }),
-                            })
-                            .collect(),
-                    }
-                }),
-            })
-        })
-        .collect();
+    let models = connector_models(catalog.available(&saved), &providers);
     let agents = agents
         .iter()
         .map(|agent| {
@@ -175,7 +129,7 @@ pub async fn get(
     Ok(v5::CatalogGetResult {
         data: v5::ConnectorCatalog {
             agents: v5::ConnectorCatalogAgents { items: agents },
-            models: v5::ConnectorCatalogModels { items: models },
+            models,
             default_model: services
                 .models
                 .catalog()
@@ -218,4 +172,157 @@ pub async fn get(
             },
         },
     })
+}
+
+fn connector_models(
+    models: Vec<ycoding_core::ycoding_schema::model::Info>,
+    providers: &[&ycoding_core::ycoding_schema::provider::Info],
+) -> v5::ConnectorCatalogModels {
+    v5::ConnectorCatalogModels {
+        items: ycoding_core::resources::picker::standard(models)
+            .into_iter()
+            .filter_map(|model| {
+                let provider = providers
+                    .iter()
+                    .find(|provider| provider.id == model.provider_id)?;
+                if !model.enabled
+                    && model
+                        .profiles
+                        .as_ref()
+                        .is_none_or(|profiles| profiles.is_empty())
+                {
+                    return None;
+                }
+                Some(v5::ConnectorCatalogModelsItem {
+                    provider_id: convert::wire(&model.provider_id.0),
+                    provider_name: Some(convert::wire(&provider.name)),
+                    id: convert::wire(&model.id),
+                    name: convert::wire(&model.name),
+                    variants: v5::ConnectorCatalogModelsItemVariants {
+                        items: model
+                            .variants
+                            .iter()
+                            .map(|variant| convert::wire(&variant.id))
+                            .collect(),
+                    },
+                    enabled: (!model.enabled).then_some(false),
+                    speed: crate::catalog_convert::speed(&model),
+                    profiles: model.profiles.as_ref().map(|profiles| {
+                        v5::ConnectorCatalogModelsItemProfiles {
+                            items: profiles
+                                .iter()
+                                .map(|profile| v5::ConnectorCatalogModelsItemProfilesItem {
+                                    name: convert::wire(&profile.name.0),
+                                    active: profile.active,
+                                    variants: profile.variants.as_ref().map(|variants| {
+                                        v5::ConnectorCatalogModelsItemProfilesItemVariants {
+                                            items: variants.iter().map(convert::wire).collect(),
+                                        }
+                                    }),
+                                })
+                                .collect(),
+                        }
+                    }),
+                })
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connector_models;
+    use ycoding_core::ycoding_schema::{DomainDecode, model, parse_json, provider};
+    use ycoding_protocol::v5;
+
+    fn info(id: &str, base: &str, provider: &str, family: &str, body: &str) -> model::Info {
+        model::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","modelID":"{base}","providerID":"{provider}","family":"{family}","name":"{id}","package":"@ycoding-ai/ai/providers/openai","body":{body},"capabilities":{{"tools":true,"input":["text"],"output":["text"]}},"variants":[{{"id":"high"}}],"time":{{"released":1}},"cost":[],"status":"active","enabled":true,"limit":{{"context":4096,"output":96}}}}"#)).unwrap()).unwrap()
+    }
+
+    fn provider(id: &str) -> provider::Info {
+        provider::Info::decode(
+            &parse_json(&format!(
+                r#"{{"id":"{id}","name":"{id}","package":"@ycoding-ai/ai/providers/openai"}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn remote_catalog_carries_typed_base_and_tier_and_omits_specialty_entries() {
+        let models = vec![
+            info("sol", "sol", "openai", "gpt-sol", "{}"),
+            info(
+                "sol-x",
+                "sol",
+                "openai",
+                "gpt-sol",
+                r#"{"service_tier":"priority"}"#,
+            ),
+            info(
+                "sol-y",
+                "sol",
+                "openai",
+                "gpt-sol",
+                r#"{"service_tier":"ultrafast"}"#,
+            ),
+            info(
+                "sol-z",
+                "sol",
+                "openai",
+                "gpt-sol",
+                r#"{"service_tier":"flex"}"#,
+            ),
+            info(
+                "gpt-6.2-sol-healthcare",
+                "gpt-6.2-sol-healthcare",
+                "openai",
+                "gpt-sol",
+                "{}",
+            ),
+            info("clinic", "clinic", "openai", "gpt-sol", "{}"),
+            info("elder", "elder", "openai", "gpt-pro", "{}"),
+            info("claude", "claude", "anthropic", "claude", "{}"),
+            info(
+                "claude-x",
+                "claude",
+                "anthropic",
+                "claude",
+                r#"{"speed":"fast"}"#,
+            ),
+        ];
+        let owned = [provider("openai"), provider("anthropic")];
+        let providers = owned.iter().collect::<Vec<_>>();
+        let items = connector_models(models, &providers).items;
+        let text = |value: &v5::LosslessString| {
+            crate::convert::domain(value)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let seen = items
+            .iter()
+            .map(|item| {
+                (
+                    text(&item.id),
+                    item.speed
+                        .as_ref()
+                        .map(|speed| (text(&speed.base), speed.tier)),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                ("sol".to_owned(), None),
+                ("sol-x".to_owned(), Some(("sol".to_owned(), 1))),
+                ("sol-y".to_owned(), Some(("sol".to_owned(), 2))),
+                ("clinic".to_owned(), None),
+                ("claude".to_owned(), None),
+                ("claude-x".to_owned(), Some(("claude".to_owned(), 1))),
+            ]
+        );
+    }
 }

@@ -67,6 +67,7 @@ async fn connection_ends_record_the_closing_side_and_reason() {
         .await;
         let origin = format!("http://{}", server.address());
         let endpoint = || Endpoint::explicit(&origin, Some("synthetic".into())).unwrap();
+        let start_offset = log.len();
         let client = Client::connect(endpoint()).await.unwrap();
         client
             .close("fixture link lost: event stream interrupted")
@@ -75,7 +76,20 @@ async fn connection_ends_record_the_closing_side_and_reason() {
         log.wait_for(&[
             "v5 peer closed the connection",
             "code=Some(1000)",
-            "reason=\"fixture link lost: event stream interrupted\"",
+            "reason=\"other\"",
+        ])
+        .await;
+        assert!(
+            !log.since(start_offset)
+                .contains("fixture link lost: event stream interrupted"),
+            "free-text peer close reasons must be redacted to fixed labels"
+        );
+        let labelled = Client::connect(endpoint()).await.unwrap();
+        labelled.close("client_closed").await.unwrap();
+        log.wait_for(&[
+            "v5 peer closed the connection",
+            "code=Some(1000)",
+            "reason=\"client_closed\"",
         ])
         .await;
         let _connected = Client::connect(endpoint()).await.unwrap();
@@ -110,6 +124,35 @@ async fn native_client_connects_over_webtransport_with_pinned_certificate_and_se
             for result in futures_util::future::join_all(calls).await {
                 result.unwrap_or_else(|error| panic!("batch {batch}: {error}"));
             }
+        }
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_client_burst_exceeding_pending_requests_queues_and_completes() {
+    timeout(Duration::from_secs(60), async {
+        let server = start(
+            services(LocalAuth::with_password("secret"), false),
+            standard().unwrap(),
+        )
+        .await;
+        let origin = format!("http://{}", server.address());
+        let client = Client::connect(Endpoint::explicit(&origin, Some("secret".into())).unwrap())
+            .await
+            .unwrap();
+        let request = || from_json(parse_json("{}").unwrap());
+        let burst = ycoding_protocol::limits::PENDING_REQUESTS as usize + 16;
+        let calls = (0..burst).map(|_| client.call("health.get", Scope::Machine, request()));
+        for (index, result) in futures_util::future::join_all(calls)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            result.unwrap_or_else(|error| panic!("burst call {index} failed: {error}"));
         }
         client.shutdown().await.unwrap();
         server.shutdown().await.unwrap();

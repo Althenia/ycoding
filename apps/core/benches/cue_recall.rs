@@ -1183,10 +1183,9 @@ async fn prefix_metrics(root: &std::path::Path) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn audit_benchmark_rejects_existing_scratch_directory() {
+        use super::*;
         let parent =
             std::env::temp_dir().join(format!("cue-bench-scratch-test-{}", std::process::id()));
         fs::create_dir(&parent).unwrap();
@@ -1203,6 +1202,7 @@ mod tests {
 
     #[test]
     fn audit_benchmark_wasted_tokens_only_consider_injected_results() {
+        use super::*;
         let corpus = Corpus {
             concepts: Vec::new(),
             skills: ["a", "b", "c", "d"]

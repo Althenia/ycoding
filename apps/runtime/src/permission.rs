@@ -92,13 +92,10 @@ pub async fn list(
     request: v5::SessionPermissionListRequest,
 ) -> Result<v5::SessionPermissionListResult, Failure> {
     let session = invocation.session(&request.params.session_id)?;
-    let (_, services) = invocation.core()?.locations.session_async(&session).await?;
+    let sets = invocation.core()?.locations.session_policy_sets(&session)?;
     Ok(v5::SessionPermissionListResult {
         data: v5::SessionPermissionListResultData {
-            items: invocation
-                .core()?
-                .locations
-                .policy_sets(&services.info)
+            items: sets
                 .iter()
                 .flat_map(|services| services.permissions.for_session(&session))
                 .map(|request| wire(&request))
@@ -303,14 +300,15 @@ pub(crate) fn wire(request: &permission::Request) -> Result<v5::PermissionReques
                     })
                     .collect(),
             }),
-        source: request.source.as_ref().map(|source| {
-            let (message_id, call_id) = source.identity();
-            v5::PermissionSource {
+        source: request
+            .source
+            .as_ref()
+            .and_then(|source| source.assistant())
+            .map(|source| v5::PermissionSource {
                 r#type: v5::PermissionSourceType::Tool as i32,
-                message_id: convert::wire(message_id),
-                call_id: convert::wire(call_id),
-            }
-        }),
+                message_id: convert::wire(source.message_id.as_lossless()),
+                call_id: convert::wire(&source.call_id),
+            }),
         escalation: request.escalation.as_ref().map(convert::escalation),
         coordination_escalation: request
             .coordination_escalation

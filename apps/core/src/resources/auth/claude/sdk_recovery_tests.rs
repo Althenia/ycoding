@@ -146,66 +146,90 @@ fn claude_invalid_requests_keep_only_safe_diagnostics() {
         .unwrap()
         .remove("api_error_type");
     let invalid_metadata = frame(999, "fixture_private_type", "system");
-    for (name, frame, expected) in [
+    for (name, frame, expected, expected_status, expected_code) in [
         (
             "recognized field",
             recognized,
             "The Claude service rejected the thinking token budget (HTTP status: 400; upstream type: invalid_request_error; rejected field: thinking.enabled.budget_tokens)",
+            Some(400u16),
+            Some("invalid_request_error"),
         ),
         (
             "tool schema family",
             schema,
             "The Claude service rejected a tool input schema (HTTP status: 400; upstream type: invalid_request_error; rejected field: tools[].custom.input_schema)",
+            Some(400),
+            Some("invalid_request_error"),
         ),
         (
             "unlisted field",
             unlisted,
             "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)",
+            Some(400),
+            Some("invalid_request_error"),
         ),
         (
             "another HTTP status",
             oversized,
             "The Claude service rejected the output token budget (HTTP status: 413; upstream type: request_too_large; rejected field: max_tokens)",
+            Some(413),
+            Some("request_too_large"),
         ),
         (
             "result frame",
             result,
             "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)",
+            Some(400),
+            Some("invalid_request_error"),
         ),
         (
             "unflagged assistant",
             unflagged,
             "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)",
+            Some(400),
+            Some("invalid_request_error"),
         ),
         (
             "mismatched text status",
             mismatched,
             "The Claude service rejected the request as invalid (HTTP status: 422; upstream type: invalid_request_error; rejected field: unknown)",
+            Some(422),
+            Some("invalid_request_error"),
         ),
         (
             "non-text content",
             nontext,
             "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)",
+            Some(400),
+            Some("invalid_request_error"),
         ),
         (
             "missing upstream type",
             missing_type,
             "The Claude service rejected the thinking token budget (HTTP status: 400; upstream type: unknown; rejected field: thinking.enabled.budget_tokens)",
+            Some(400),
+            None,
         ),
         (
             "invalid metadata",
             invalid_metadata,
             "The Claude service rejected the request as invalid (HTTP status: unknown; upstream type: unknown; rejected field: unknown)",
+            None,
+            None,
         ),
         (
             "missing metadata",
             json!({"type":"result","is_error":true,"error":"invalid_request"}),
             "The Claude service rejected the request as invalid (HTTP status: unknown; upstream type: unknown; rejected field: unknown)",
+            None,
+            None,
         ),
         (
             "unrelated provider error",
             json!({"type":"result","is_error":true,"error":"rate_limit","api_error_status":429}),
             "The selected Claude subscription reached a usage limit",
+            Some(429),
+            Some("rate_limit"),
         ),
     ] {
         let mut stream = Stream::default();
@@ -216,36 +240,56 @@ fn claude_invalid_requests_keep_only_safe_diagnostics() {
         let error = stream
             .raw(&frame, "claude-test", "2.1.334", &BTreeMap::new())
             .unwrap_err();
-        let expected = if name == "unrelated provider error" {
-            AiError::output(expected)
+        let mut expected = if name == "unrelated provider error" {
+            AiError::new(ycoding_ai::provider_error::Reason::RateLimit, expected)
         } else {
             AiError::invalid(expected)
         };
+        expected.status = expected_status;
+        expected.code = expected_code.map(str::to_owned);
         assert_eq!(error, expected, "{name}");
     }
 }
 
 #[test]
 fn claude_invalid_requests_keep_safe_fields_from_structured_stream_errors() {
+    let invalid_system = {
+        let mut error = AiError::invalid(
+            "The Claude service rejected the system prompt field (HTTP status: unknown; upstream type: invalid_request_error; rejected field: system)",
+        );
+        error.code = Some("invalid_request_error".into());
+        error
+    };
+    let invalid_unknown = {
+        let mut error = AiError::invalid(
+            "The Claude service rejected the request as invalid (HTTP status: unknown; upstream type: invalid_request_error; rejected field: unknown)",
+        );
+        error.code = Some("invalid_request_error".into());
+        error
+    };
+    let overloaded = {
+        let mut error = AiError::new(
+            ycoding_ai::provider_error::Reason::ProviderInternal,
+            "The Claude service could not complete the request",
+        );
+        error.code = Some("overloaded_error".into());
+        error
+    };
     for (kind, message, expected) in [
         (
             "invalid_request_error",
             "system: fixture-private-body",
-            AiError::invalid(
-                "The Claude service rejected the system prompt field (HTTP status: unknown; upstream type: invalid_request_error; rejected field: system)",
-            ),
+            invalid_system,
         ),
         (
             "invalid_request_error",
             "fixture_private_field: system: fixture-private-body",
-            AiError::invalid(
-                "The Claude service rejected the request as invalid (HTTP status: unknown; upstream type: invalid_request_error; rejected field: unknown)",
-            ),
+            invalid_unknown,
         ),
         (
             "overloaded_error",
             "system: fixture-private-body",
-            AiError::output("The Claude service could not complete the request"),
+            overloaded,
         ),
     ] {
         let error = Stream::new(true)
@@ -422,6 +466,46 @@ fn a_claude_segment_can_have_inclusive_output_without_a_complete_thinking_breakd
 }
 
 #[test]
+fn claude_cache_creation_buckets_merge_and_sum_across_messages() {
+    let mut stream = Stream::new(true);
+    for (id, five_minute, one_hour) in [("msg_first", 600, 400), ("msg_second", 50, 150)] {
+        for event in [
+            json!({"type":"message_start","message":{"id":id,"model":"claude-test","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":five_minute + one_hour,"cache_creation":{"ephemeral_5m_input_tokens":five_minute},"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"fixture"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":one_hour}}}),
+            json!({"type":"message_stop"}),
+        ] {
+            stream_frame(&mut stream, json!({"type":"stream_event","event":event}));
+        }
+    }
+    stream_frame(
+        &mut stream,
+        json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":4}}),
+    );
+    let frame = stream.finish("end_turn").unwrap();
+    let events = AgentResult::default()
+        .push(&ycoding_schema::parse_json(&frame.to_string()).unwrap())
+        .unwrap();
+    let Some(Event::Finish(Finish {
+        usage: Some(usage), ..
+    })) = events.last()
+    else {
+        panic!("expected settled Claude usage");
+    };
+    assert_eq!(usage.cache_write_input_tokens, Some(1200.0));
+    assert_eq!(
+        usage.provider_metadata.as_ref(),
+        Some(
+            &ycoding_schema::parse_json(
+                r#"{"anthropic":{"cache_creation":{"ephemeral_5m_input_tokens":650,"ephemeral_1h_input_tokens":550}}}"#
+            )
+            .unwrap()
+        )
+    );
+}
+
+#[test]
 fn a_late_tool_receipt_cannot_confirm_a_call_from_another_message() {
     let mut stream = Stream::new(true);
     let tools = BTreeMap::from([("mcp__ycoding__read".into(), "read".into())]);
@@ -520,10 +604,12 @@ fn claude_stream_surfaces_stream_event_errors() {
             &tools,
         )
         .unwrap_err();
-    assert_eq!(
-        error,
-        AiError::output("The Claude service could not complete the request")
+    let mut expected = AiError::new(
+        ycoding_ai::provider_error::Reason::ProviderInternal,
+        "The Claude service could not complete the request",
     );
+    expected.code = Some("overloaded_error".into());
+    assert_eq!(error, expected);
 }
 
 fn contains_key_recursive(value: &Value, needle: &str) -> bool {
@@ -678,9 +764,11 @@ fn claude_agent_protocol_injects_downstream_contract_defaults_to_override_and_un
             &BTreeMap::new(),
         )
         .unwrap_err();
-    let expected = AiError::invalid(
+    let mut expected = AiError::invalid(
         "The Claude service rejected the thinking configuration (HTTP status: 400; upstream type: invalid_request_error; rejected field: thinking)",
     );
+    expected.status = Some(400);
+    expected.code = Some("invalid_request_error".into());
     assert_eq!(error, expected);
 }
 
@@ -1032,5 +1120,222 @@ async fn claude_mid_tool_steer_reopens_on_canonical_history_with_tool_result_and
     assert!(
         prompt.ends_with("Current user request:\nActually stop and summarize"),
         "{prompt}"
+    );
+}
+
+#[test]
+fn claude_stream_maps_provider_errors_to_typed_reasons_with_status_and_code() {
+    use ycoding_ai::provider_error::{AuthenticationKind, Reason};
+
+    for (frame, expected_reason, expected_status, expected_code, expected_auth) in [
+        (
+            json!({"type":"result","is_error":true,"error":"authentication_failed","api_error_status":401}),
+            Reason::Authentication,
+            Some(401),
+            Some("authentication_failed"),
+            Some(AuthenticationKind::Invalid),
+        ),
+        (
+            json!({"type":"result","is_error":true,"error":"permission_error","api_error_status":403}),
+            Reason::Authentication,
+            Some(403),
+            Some("permission_error"),
+            Some(AuthenticationKind::InsufficientPermissions),
+        ),
+        (
+            json!({"type":"result","is_error":true,"error":"billing_error","api_error_status":402}),
+            Reason::QuotaExceeded,
+            Some(402),
+            Some("billing_error"),
+            None,
+        ),
+        (
+            json!({"type":"result","is_error":true,"error":"model_not_found","api_error_status":404}),
+            Reason::InvalidRequest,
+            Some(404),
+            Some("model_not_found"),
+            None,
+        ),
+        (
+            json!({"type":"result","is_error":true,"error":"rate_limit_error","api_error_status":429}),
+            Reason::RateLimit,
+            Some(429),
+            Some("rate_limit_error"),
+            None,
+        ),
+        (
+            json!({"type":"result","is_error":true,"error":"server_error","api_error_status":503}),
+            Reason::ProviderInternal,
+            Some(503),
+            Some("server_error"),
+            None,
+        ),
+    ] {
+        let error = Stream::new(true)
+            .raw(&frame, "claude-test", "2.1.334", &BTreeMap::new())
+            .unwrap_err();
+        assert_eq!(error.reason, expected_reason, "{frame}");
+        assert_eq!(error.status, expected_status, "{frame}");
+        assert_eq!(error.code.as_deref(), expected_code, "{frame}");
+        assert_eq!(error.authentication_kind, expected_auth, "{frame}");
+    }
+}
+
+#[test]
+fn non_streamed_assistant_frame_preserves_output_and_bounded_thinking_tokens() {
+    let mut stream = Stream::new(true);
+    let tools = BTreeMap::new();
+    stream
+        .raw(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_non_streamed",
+                    "model": "claude-test",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "direct answer"}],
+                    "usage": {
+                        "input_tokens": 120,
+                        "cache_read_input_tokens": 30,
+                        "output_tokens": 55,
+                        "output_tokens_details": {"thinking_tokens": 20}
+                    }
+                }
+            }),
+            "claude-test",
+            "2.1.334",
+            &tools,
+        )
+        .unwrap();
+    stream
+        .raw(
+            &json!({"type": "result", "subtype": "success", "is_error": false}),
+            "claude-test",
+            "2.1.334",
+            &tools,
+        )
+        .unwrap();
+    let finished = stream.finish("end_turn").unwrap();
+    assert_eq!(finished["usage"]["input_tokens"], json!(120));
+    assert_eq!(finished["usage"]["output_tokens"], json!(55));
+    assert_eq!(
+        finished["usage"]["output_tokens_details"]["thinking_tokens"],
+        json!(20)
+    );
+    assert_eq!(finished["contextUsed"], json!(205));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sdk_session_lru_evicts_oldest_idle_slot_at_capacity_and_rejects_when_all_active() {
+    let idle_sdk = sdk();
+    let mut idle_ids = Vec::new();
+    for index in 0..32 {
+        let id: ycoding_schema::LosslessString = format!("ses_idle_{index}").into();
+        let _ = idle_sdk.session(&id).await.unwrap();
+        idle_ids.push(id);
+    }
+    let overflow = idle_sdk.session(&"ses_overflow_idle".into()).await;
+    assert!(
+        overflow.is_ok(),
+        "capacity cap should evict an idle slot instead of failing"
+    );
+
+    let active_sdk = sdk();
+    let mut active_holders = Vec::new();
+    for index in 0..32 {
+        let id: ycoding_schema::LosslessString = format!("ses_active_{index}").into();
+        let slot = active_sdk.session(&id).await.unwrap();
+        active_holders.push(slot);
+    }
+    let blocked = active_sdk.session(&"ses_overflow_active".into()).await;
+    assert!(
+        blocked
+            .err()
+            .is_some_and(|err| err.message.contains("Claude Code session capacity reached"))
+    );
+    drop(active_holders);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_warm_reuse_recheck_blocks_shell_deny() {
+    use crate::{
+        process::guardrails::{Guardrails, Limits, Settings},
+        tools::policy::{Authority, permissions::Permissions},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ycoding_schema::{DomainDecode, parse_json, permission, project_id::ProjectId};
+
+    let store = crate::test_support::store();
+    store
+        .submit(|tx| {
+            let mut row = crate::test_support::record("ses_claude_deny");
+            row.directory = "/tmp".into();
+            row.agent = Some("build".into());
+            ycoding_store::session::SessionTable::put(tx, &row)?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let allow_rules = permission::Ruleset::decode(
+        &parse_json(r#"[{"action":"*","resource":"*","effect":"allow"}]"#).unwrap(),
+    )
+    .unwrap();
+    let deny_rules = permission::Ruleset::decode(
+        &parse_json(r#"[{"action":"shell","resource":"*","effect":"deny"}]"#).unwrap(),
+    )
+    .unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let flag = denied.clone();
+    let authority = Authority {
+        store: store.client(),
+        agents: Arc::new(move |_| {
+            Some((
+                "build".into(),
+                if flag.load(Ordering::Acquire) {
+                    deny_rules.clone()
+                } else {
+                    allow_rules.clone()
+                },
+            ))
+        }),
+    };
+    let publish: crate::tools::policy::Publisher = Arc::new(|_| Ok(()));
+    let policy = LeafPolicy {
+        permissions: Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_claude").unwrap(),
+            publish.clone(),
+        ),
+        guardrails: Guardrails::new(
+            authority,
+            Settings {
+                workdir: "/tmp".into(),
+                custom: Arc::new(Vec::new),
+                enabled: false,
+                limits: Limits::default(),
+            },
+            publish,
+        ),
+    };
+    let ctx = Context::new("ses_claude_deny", "build", "msg_1", "call_1").unwrap();
+    assert!(
+        ensure_reuse_not_denied(
+            &policy,
+            &ctx,
+            std::path::Path::new("/usr/bin/claude-agent-acp")
+        )
+        .is_ok()
+    );
+    denied.store(true, Ordering::Release);
+    assert!(
+        ensure_reuse_not_denied(
+            &policy,
+            &ctx,
+            std::path::Path::new("/usr/bin/claude-agent-acp")
+        )
+        .is_err()
     );
 }

@@ -36,7 +36,15 @@ const NOT_RESUMED_AGAIN: &str = "The service restarted again before the recovere
 
 impl Service {
     pub async fn recover_restart(&self) -> Result<usize, Error> {
-        self.recover_restart_with_processes(ledger::processes).await
+        self.recover_restart_with_snapshot(None).await
+    }
+
+    pub async fn recover_restart_with_snapshot(
+        &self,
+        processes: Option<&ledger::ProcessSnapshot>,
+    ) -> Result<usize, Error> {
+        self.recover_restart_inner(processes, ledger::processes)
+            .await
     }
 
     pub async fn recover_restart_with_processes<P, F>(&self, processes: P) -> Result<usize, Error>
@@ -44,33 +52,57 @@ impl Service {
         P: FnOnce() -> F,
         F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
     {
-        let mut rows = self
-            .sessions
-            .client
-            .snapshot()?
-            .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
-            .into_iter()
-            .filter(|row| {
-                matches!(
-                    row.state.as_str(),
-                    Some("starting" | "running" | "waiting" | "cancelling")
-                )
+        self.recover_restart_inner(None, processes).await
+    }
+
+    async fn recover_restart_inner<P, F>(
+        &self,
+        snapshot: Option<&ledger::ProcessSnapshot>,
+        processes: P,
+    ) -> Result<usize, Error>
+    where
+        P: FnOnce() -> F,
+        F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
+    {
+        let client = self.sessions.client.clone();
+        let rows =
+            tokio::task::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
+                let mut rows = client
+                    .snapshot()?
+                    .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
+                    .into_iter()
+                    .filter(|row| {
+                        matches!(
+                            row.state.as_str(),
+                            Some("starting" | "running" | "waiting" | "cancelling")
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                rows.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+                Ok(rows)
             })
-            .collect::<Vec<_>>();
-        rows.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+            .await
+            .map_err(|_| ycoding_store::Error::Rejected("task recovery scan failed"))??;
         if rows.is_empty() {
             return Ok(0);
         }
-        let processes = match processes().await {
-            Ok(processes) => processes,
-            Err(error) => {
-                tracing::warn!(%error, "could not list processes; active child tasks were not recovered");
-                return Ok(0);
-            }
+        let owned;
+        let processes: &[ledger::Process] = match snapshot {
+            Some(snapshot) => snapshot.as_slice(),
+            None => match processes().await {
+                Ok(processes) => {
+                    owned = processes;
+                    &owned
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not list processes; active child tasks were not recovered");
+                    return Ok(0);
+                }
+            },
         };
         let mut recovered = 0;
         for row in rows {
-            if ledger::alive(&processes, row.owner_pid, row.owner_started.as_ref()) {
+            if ledger::alive(processes, row.owner_pid, row.owner_started.as_ref()) {
                 continue;
             }
             let child_id = session_id(&row.session_id)?;
@@ -529,14 +561,22 @@ impl Service {
     }
 
     pub async fn recover(&self) -> Result<usize, Error> {
-        let mut rows = self.sessions.client.snapshot()?.scan::<TaskTable>(
-            Bound::Unbounded,
-            Bound::Unbounded,
-            usize::MAX,
-        )?;
-        rows.sort_by(|left, right| {
-            (left.time_created, &left.session_id).cmp(&(right.time_created, &right.session_id))
-        });
+        let client = self.sessions.client.clone();
+        let rows =
+            tokio::task::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
+                let mut rows = client.snapshot()?.scan::<TaskTable>(
+                    Bound::Unbounded,
+                    Bound::Unbounded,
+                    usize::MAX,
+                )?;
+                rows.sort_by(|left, right| {
+                    (left.time_created, &left.session_id)
+                        .cmp(&(right.time_created, &right.session_id))
+                });
+                Ok(rows)
+            })
+            .await
+            .map_err(|_| ycoding_store::Error::Rejected("task recovery scan failed"))??;
         let mut acted = 0;
         for row in rows {
             let child_id = session_id(&row.session_id)?;
@@ -780,5 +820,123 @@ fn delivery_error(error: Error) -> DeliveryError {
     match error {
         Error::Store(error) => DeliveryError::Store(error),
         error => DeliveryError::Conflict(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{
+        orchestration::service::Execution,
+        run_coordinator::{self, RunFuture},
+        store,
+    };
+    use std::sync::Arc;
+    use ycoding_schema::{parse_json, tool_invocation};
+    use ycoding_store::session::Document;
+
+    struct NoopExecution;
+    impl Execution for NoopExecution {
+        fn wake(&self, _id: &session::Id) -> run_coordinator::Outcome {
+            Ok(())
+        }
+        fn resume(&self, _id: &session::Id) -> RunFuture {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt(&self, _id: &session::Id) -> RunFuture {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn seed_running_task(sessions: &store::Service, owner: &ledger::Process) -> session::Id {
+        let parent = session::Id::new("ses_one").unwrap();
+        let child = session::Id::new("ses_two").unwrap();
+        let source = tool_invocation::Source::External(tool_invocation::ExternalSource {
+            invocation_id: "inv_1".into(),
+        });
+        let task = Task {
+            session_id: child.as_lossless().clone(),
+            parent_id: parent.as_lossless().clone(),
+            parent_assistant_message_id: None,
+            tool_call_id: None,
+            source: Some(Document::from_domain(&source).unwrap()),
+            invocation_id: Some("inv_1".into()),
+            input_id: "msg_input_1".into(),
+            description: "desc".into(),
+            agent: "build".into(),
+            model: Document::new(parse_json(r#"{"providerID":"local","id":"test"}"#).unwrap())
+                .unwrap(),
+            prompt_digest: "digest".into(),
+            background: 1,
+            delivery: "steer".into(),
+            state: "running".into(),
+            progress: None,
+            progress_time: None,
+            question_id: None,
+            question: None,
+            question_data: None,
+            question_time: None,
+            attempt_started: 0,
+            owner_pid: Some(i64::from(owner.pid)),
+            owner_started: Some(owner.started.clone().into()),
+            revision: 1,
+            time_created: 1,
+            time_updated: 1,
+            usage_anchor: None,
+        };
+        sessions
+            .client
+            .submit(move |tx| TaskTable::put(tx, &task))
+            .unwrap()
+            .await
+            .unwrap();
+        child
+    }
+
+    #[tokio::test]
+    async fn recover_restart_and_reconcile_stale_reuse_supplied_process_snapshot() {
+        let store = crate::test_support::store();
+        let sessions = store::Service::new(store.client());
+        let service = Service::new(sessions.clone(), Arc::new(NoopExecution));
+        let synthetic_owner = ledger::Process {
+            pid: 2_000_000_000,
+            pgid: 2_000_000_000,
+            started: "Thu Jan 1 00:00:00 1970".into(),
+        };
+        let _child = seed_running_task(&sessions, &synthetic_owner).await;
+        let snapshot = ledger::ProcessSnapshot::new(vec![synthetic_owner]);
+
+        assert_eq!(
+            service
+                .recover_restart_with_snapshot(Some(&snapshot))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            service
+                .reconcile_stale_with_snapshot(Some(&snapshot))
+                .await
+                .unwrap(),
+            0
+        );
+
+        let fresh_store = crate::test_support::store();
+        let fresh_sessions = store::Service::new(fresh_store.client());
+        let fresh_service = Service::new(fresh_sessions.clone(), Arc::new(NoopExecution));
+        let dead_owner = ledger::Process {
+            pid: 2_000_000_001,
+            pgid: 2_000_000_001,
+            started: "Thu Jan 1 00:00:00 1970".into(),
+        };
+        let _child2 = seed_running_task(&fresh_sessions, &dead_owner).await;
+        let empty = ledger::ProcessSnapshot::default();
+        assert_eq!(
+            fresh_service
+                .reconcile_stale_with_snapshot(Some(&empty))
+                .await
+                .unwrap(),
+            1
+        );
     }
 }

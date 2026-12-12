@@ -61,7 +61,15 @@ test("reports paced queue time separately from the completed request round trip 
     f.advance(17)
     f.sockets[0]!.result(dispatch, listResult("ses_private"))
     expect(await outcome).toMatchObject({ status: "ok", value: listResult("ses_private") })
-    expect(timings).toEqual([{ operation: "session.list", outcome: "ok", queueMs: 9_975, settlementMs: 17, totalMs: 9_992 }])
+    expect(timings).toEqual([{
+      operation: "session.list",
+      outcome: "ok",
+      queueMs: 9_975,
+      settlementMs: 17,
+      totalMs: 9_992,
+      connection: f.sockets[0]!.connection.connectionEpoch,
+      requestID: dispatch.requestID,
+    }])
     expect(JSON.stringify(timings)).not.toMatch(/private|query|response"/)
   } finally { f.transport.close() }
 })
@@ -77,7 +85,15 @@ test("records a queued cancellation without inventing response time or sending a
     f.advance(7)
     controller.abort()
     expect(await outcome).toEqual({ status: "unavailable", reason: "cancelled" })
-    expect(timings).toEqual([{ operation: "session.list", outcome: "unavailable", reason: "cancelled", queueMs: 7, totalMs: 7 }])
+    expect(timings).toEqual([{
+      operation: "session.list",
+      outcome: "unavailable",
+      reason: "cancelled",
+      queueMs: 7,
+      totalMs: 7,
+      connection: f.sockets[0]!.connection.connectionEpoch,
+      requestID: expect.stringMatching(/^[0-9]+$/),
+    }])
     f.advance(WireLimit.RATE_WINDOW_MS)
     expect(timings).toHaveLength(1)
   } finally { f.transport.close() }
@@ -94,7 +110,15 @@ test("records sent timeout once and a rejected preflight with no wire time", asy
     f.advance(35)
     expect((await outcome).status).toBe("unknown")
     expect(socket.cancelled.has(id)).toBe(true)
-    expect(timings).toEqual([{ operation: "session.snapshot", outcome: "unknown", queueMs: 0, settlementMs: 35, totalMs: 35 }])
+    expect(timings).toEqual([{
+      operation: "session.snapshot",
+      outcome: "unknown",
+      queueMs: 0,
+      settlementMs: 35,
+      totalMs: 35,
+      connection: socket.connection.connectionEpoch,
+      requestID: id,
+    }])
     f.transport.close()
     expect(timings).toHaveLength(1)
     expect((await f.transport.request("session.list")).status).toBe("unavailable")
@@ -133,8 +157,24 @@ test("keeps sent and unsent close outcomes distinct in the timing record", async
     f.sockets[1]!.open()
     expect(await queued).toEqual({ status: "unavailable", reason: "connection-changed" })
     expect(timings).toEqual([
-      { operation: "session.interrupt", outcome: "unknown", queueMs: 0, settlementMs: 9, totalMs: 9 },
-      { operation: "session.interrupt", outcome: "unavailable", reason: "not-connected", queueMs: 9, totalMs: 9 },
+      {
+        operation: "session.interrupt",
+        outcome: "unknown",
+        queueMs: 0,
+        settlementMs: 9,
+        totalMs: 9,
+        connection: f.sockets[0]!.connection.connectionEpoch,
+        requestID: expect.stringMatching(/^[0-9]+$/),
+      },
+      {
+        operation: "session.interrupt",
+        outcome: "unavailable",
+        reason: "not-connected",
+        queueMs: 9,
+        totalMs: 9,
+        connection: f.sockets[0]!.connection.connectionEpoch,
+        requestID: expect.stringMatching(/^[0-9]+$/),
+      },
     ])
   } finally { f.transport.close() }
 })

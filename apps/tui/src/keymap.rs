@@ -899,7 +899,7 @@ mod tests {
             ["command_list", "input_delete_to_line_end"]
         );
         assert_eq!(keys.commands(true, &Key::Char('K')), ["command_list"]);
-        assert!(keys.commands(true, &Key::Char('k')).is_empty());
+        assert_eq!(keys.commands(true, &Key::Char('k')), ["dot_thread_list"]);
         assert_eq!(
             keys.commands(false, &Key::Function(2, false)),
             ["model_list", "model_cycle_recent"]

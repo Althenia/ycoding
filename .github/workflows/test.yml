@@ -317,18 +317,18 @@ jobs:
         if: needs.build-inputs.outputs.clients != 'false'
         uses: ./.github/actions/setup-rust
         with:
-          cache-profile: clients
+          cache-profile: linux-debug
 
       - name: Check native client formatting
         if: needs.build-inputs.outputs.clients != 'false'
-        run: cargo fmt --manifest-path Cargo.toml --check -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop
+        run: cargo fmt --manifest-path Cargo.toml --check -p ycoding-crash -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop
 
       # Desktop's AppKit callers are macOS-only, so Linux reports their helpers as dead code;
       # its warnings stay visible here without failing the job.
       - name: Lint native clients
         if: needs.build-inputs.outputs.clients != 'false'
         run: |
-          cargo clippy --locked --manifest-path Cargo.toml -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path Cargo.toml -p ycoding-crash -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
           cargo clippy --locked --manifest-path Cargo.toml -p ycoding-desktop --all-targets
 
       - name: Test native clients
@@ -336,7 +336,7 @@ jobs:
         if: needs.build-inputs.outputs.clients != 'false'
         run: |
           cargo test --locked --manifest-path Cargo.toml -p native-executor --test native_app_server
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-crash -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
           cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
 
       - name: Save Rust dependencies

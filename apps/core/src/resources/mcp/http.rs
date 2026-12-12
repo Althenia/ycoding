@@ -16,7 +16,7 @@ use rmcp::{
         },
     },
 };
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use ycoding_schema::{LosslessString, credential, mcp::RemoteConfig};
 
@@ -149,8 +149,12 @@ impl Http {
     ) -> Result<Self, oauth::Error> {
         let service =
             service.filter(|_| !matches!(config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled)));
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| oauth::Error::Discovery)?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
             authentication: service
                 .map(|service| {
                     let current = oauth::stored(service, name, config)?;

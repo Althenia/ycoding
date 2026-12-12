@@ -325,11 +325,11 @@ export function LatencySettings(): JSX.Element {
       <div class="defs__row">
         <label class="defs__key" for="latency-report">Report</label>
         <span class="defs__value">
-          <span class="field__hint">{report().samples.length === 0 ? "No samples yet." : `Latest ${report().samples.length} samples (up to 60).`} Cleared on machine switch, sign-out, or reload. Clearing this tab does not delete saved machine samples.</span>
+          <span class="field__hint">{report().samples.length === 0 ? "No samples yet." : `Latest ${report().samples.length} samples (up to 60).`} {`Connection trace: ${report().trace.length} events (up to 40), kept in this tab only.`} Cleared on machine switch, sign-out, or reload. Clearing this tab does not delete saved machine samples.</span>
           <textarea ref={field} id="latency-report" class="textarea latency-settings__report" aria-label="Web latency report" readOnly value={text()} rows={8} />
           <button type="button" class="button button--secondary button--small" aria-label="Copy latency report" onClick={copy}>Copy report</button>
-          <button type="button" class="button button--ghost button--small" aria-label="Clear latency report" disabled={report().samples.length === 0}
-            onClick={() => { remote.store.latency.clear(); setReport(remote.store.latency.snapshot()); setCopyStatus("Cleared this tab; saved machine samples remain.") }}>Clear this tab</button>
+          <button type="button" class="button button--ghost button--small" aria-label="Clear latency report" disabled={report().samples.length === 0 && report().trace.length === 0}
+            onClick={() => { remote.store.latency.clear(); remote.store.latency.clearTrace(); setReport(remote.store.latency.snapshot()); setCopyStatus("Cleared this tab; saved machine samples remain.") }}>Clear this tab</button>
           <span class="field__hint" role="status" aria-live="polite">{copyStatus()}</span>
         </span>
       </div>

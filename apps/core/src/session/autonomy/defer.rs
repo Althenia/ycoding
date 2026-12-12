@@ -157,40 +157,71 @@ impl Service {
     }
 
     pub async fn rehydrate(&self) -> Result<(), Error> {
+        struct RehydrateRow {
+            in_flight_goal: Option<(session::Id, u64)>,
+            deferred_root: Option<LosslessString>,
+        }
         let awake = shared(&self.client).awake();
-        let snapshot = self.client.snapshot()?;
-        let mut after = None;
-        loop {
-            let page = snapshot.scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                128,
-            )?;
-            let Some(last) = page.last() else {
-                return Ok(());
-            };
-            after = Some(SessionTable::primary_key(last));
-            for row in page {
-                let state = State::read(row.autonomy.as_ref());
-                if let Some(request) = &state.goal_request
-                    && request.status.in_flight()
-                    && let Ok(id) = session::Id::new(row.id.clone())
-                {
-                    self.goal_progress(
-                        &id,
-                        request.generation,
-                        super::RequestStatus::Failed(super::RequestFailure::Interrupted),
-                    )
-                    .await?;
+        let has_awake = awake.is_some();
+        let client = self.client.clone();
+        let rows = tokio::task::spawn_blocking(
+            move || -> Result<Vec<RehydrateRow>, ycoding_store::Error> {
+                let snapshot = client.snapshot()?;
+                let mut after = None;
+                let mut collected = Vec::new();
+                loop {
+                    let page = snapshot.scan::<SessionTable>(
+                        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                        Bound::Unbounded,
+                        128,
+                    )?;
+                    let Some(last) = page.last() else {
+                        return Ok(collected);
+                    };
+                    after = Some(SessionTable::primary_key(last));
+                    for row in page {
+                        let state = State::read(row.autonomy.as_ref());
+                        let in_flight_goal = state
+                            .goal_request
+                            .as_ref()
+                            .filter(|request| request.status.in_flight())
+                            .and_then(|request| {
+                                session::Id::new(row.id.clone())
+                                    .ok()
+                                    .map(|id| (id, request.generation))
+                            });
+                        let deferred_root = (has_awake
+                            && row.parent_id.as_ref().is_none_or(LosslessString::is_empty)
+                            && state.is_deferred())
+                        .then_some(row.id);
+                        if in_flight_goal.is_some() || deferred_root.is_some() {
+                            collected.push(RehydrateRow {
+                                in_flight_goal,
+                                deferred_root,
+                            });
+                        }
+                    }
                 }
-                if let Some(awake) = &awake
-                    && row.parent_id.as_ref().is_none_or(LosslessString::is_empty)
-                    && State::read(row.autonomy.as_ref()).is_deferred()
-                {
-                    awake.hold(&hold_key(&row.id)).await;
-                }
+            },
+        )
+        .await
+        .map_err(|_| ycoding_store::Error::Rejected("autonomy rehydrate scan failed"))??;
+        for row in rows {
+            if let Some((id, generation)) = row.in_flight_goal {
+                self.goal_progress(
+                    &id,
+                    generation,
+                    super::RequestStatus::Failed(super::RequestFailure::Interrupted),
+                )
+                .await?;
+            }
+            if let Some(awake) = &awake
+                && let Some(id) = row.deferred_root
+            {
+                awake.hold(&hold_key(&id)).await;
             }
         }
+        Ok(())
     }
 
     pub async fn admit(

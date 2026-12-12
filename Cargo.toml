@@ -2,6 +2,7 @@
 members = [
   "apps/schema",
   "apps/jsonc",
+  "apps/crash",
   "apps/protocol",
   "apps/store",
   "apps/ai",

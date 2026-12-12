@@ -4,6 +4,7 @@ import { readdir, writeFile, rm } from "node:fs/promises"
 import { BackendController } from "../../../../packages/desktop/src/backend-controller"
 import { syntheticBundle, launch, peer } from "../../../../packages/desktop/test/synthetic-backend"
 import { createRequire } from "node:module"
+import relay from "../../cloudflare.config"
 import { isAbsolute, resolve } from "node:path"
 import { test } from "bun:test"
 import { createRemoteTransport } from "../../../../apps/web/src/remote/transport"
@@ -410,11 +411,9 @@ function isMiniflare(value: unknown): value is MiniflareModule {
 
 async function startWorker() {
   const require = createRequire(import.meta.url)
-  const runtime: unknown = createRequire(require.resolve("wrangler/package.json"))("miniflare")
+  const runtime: unknown = createRequire(require.resolve("@cloudflare/vite-plugin/package.json"))("miniflare")
   assert.ok(isMiniflare(runtime))
   const root = resolve(import.meta.dirname, "../..")
-  const config: unknown = Bun.JSONC.parse(await Bun.file(resolve(root, "wrangler.jsonc")).text())
-  assert.ok(record(config) && typeof config.compatibility_date === "string")
   const build = await Bun.build({
     entrypoints: [resolve(import.meta.dirname, "moq-attachment-worker.ts")],
     external: ["cloudflare:workers"],
@@ -428,8 +427,7 @@ async function startWorker() {
       host: "127.0.0.1",
       modules: true,
       script: await build.outputs[0].text(),
-      compatibilityDate: config.compatibility_date,
-      compatibilityFlags: config.compatibility_flags,
+      compatibilityDate: relay.worker.compatibilityDate,
       d1Databases: { DB: "moq-test" },
       durableObjects: {
         DEVICE_RELAY: { className: "DeviceRelay", useSQLite: true },

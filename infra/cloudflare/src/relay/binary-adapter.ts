@@ -72,6 +72,7 @@ export class BinaryRelayAdapter {
       monotonic: () => performance.now(),
       scheduleProtocol: () => this.#settle(),
       newID: () => randomToken(24),
+      diagnostic: (record) => console.info(JSON.stringify({ component: "relay-v5", ...record })),
       send: (connectionID, bytes) => {
         const socket = this.#socketFor(connectionID)
         const carrier = this.#carriers.get(connectionID)
@@ -266,7 +267,7 @@ export class BinaryRelayAdapter {
       else if (received.close) {
         if (received.close.code === undefined) closeSocket(socket, undefined, received.close.reason)
         else this.#close(socket, connectionID, received.close.code, received.close.reason)
-        await this.#closed(identity)
+        await this.#closed(identity, received.close.code ?? 1005)
       }
     } catch {
       this.#failSocket(socket, connectionID)
@@ -276,7 +277,7 @@ export class BinaryRelayAdapter {
     this.#settle()
   }
 
-  async webSocketClose(socket: WebSocket): Promise<void> {
+  async webSocketClose(socket: WebSocket, code = 1005): Promise<void> {
     const attachment = this.#attachmentID(socket)
     if (attachment !== undefined) {
       const transfer = this.#attachments.get(attachment)
@@ -291,17 +292,17 @@ export class BinaryRelayAdapter {
     }
     const identity = this.#identity(socket)
     if (!identity) return
-    await this.#closed(identity)
+    await this.#closed(identity, code)
     this.#settle()
     await this.#armAlarm()
   }
 
-  async #closed(identity: RelayConnection): Promise<void> {
+  async #closed(identity: RelayConnection, code: number): Promise<void> {
     if (!this.#attached.delete(identity.connectionID)) return
     this.#carriers.delete(identity.connectionID)
     this.#saved.delete(identity.connectionID)
-    if (identity.role === "agent") await this.#relay.agentClosed(identity)
-    else this.#relay.detach(identity.connectionID)
+    if (identity.role === "agent") await this.#relay.agentClosed(identity, code)
+    else this.#relay.detach(identity.connectionID, code)
   }
 
   async alarm(): Promise<void> {

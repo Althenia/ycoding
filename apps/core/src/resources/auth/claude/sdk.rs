@@ -93,24 +93,64 @@ impl Sdk {
     }
 
     async fn session(&self, key: &ycoding_schema::LosslessString) -> Result<SessionSlot, AiError> {
-        let mut sessions = self.sessions.lock().await;
-        sessions.retain(|_, slot| {
-            if Arc::strong_count(slot) > 1 {
-                return true;
+        let mut evicted = Vec::new();
+        let slot = {
+            let mut sessions = self.sessions.lock().await;
+            let expired_keys: Vec<_> = sessions
+                .iter()
+                .filter_map(|(id, slot)| {
+                    if Arc::strong_count(slot) > 1 {
+                        return None;
+                    }
+                    let keep = slot.state.try_lock().is_ok_and(|session| {
+                        session.as_ref().is_some_and(|session| {
+                            session.last_used.elapsed() < Duration::from_secs(1800)
+                        })
+                    });
+                    (!keep).then(|| id.clone())
+                })
+                .collect();
+            for id in expired_keys {
+                if let Some(slot) = sessions.remove(&id) {
+                    evicted.push(slot);
+                }
             }
-            slot.state.try_lock().is_ok_and(|session| {
-                session
-                    .as_ref()
-                    .is_some_and(|session| session.last_used.elapsed() < Duration::from_secs(1800))
-            })
-        });
-        if let Some(slot) = sessions.get(key) {
-            return Ok(slot.clone());
+            if let Some(slot) = sessions.get(key) {
+                Ok(slot.clone())
+            } else {
+                while sessions.len() >= 32 {
+                    let oldest_idle = sessions
+                        .iter()
+                        .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+                        .filter_map(|(id, slot)| {
+                            let guard = slot.state.try_lock().ok()?;
+                            let timestamp = guard.as_ref().map(|session| session.last_used);
+                            Some((id.clone(), timestamp))
+                        })
+                        .min_by_key(|(_, timestamp)| *timestamp)
+                        .map(|(id, _)| id);
+                    let Some(victim_key) = oldest_idle else {
+                        break;
+                    };
+                    if let Some(victim) = sessions.remove(&victim_key) {
+                        evicted.push(victim);
+                    }
+                }
+                if sessions.len() >= 32 {
+                    Err(AiError::invalid("Claude Code session capacity reached"))
+                } else {
+                    Ok(sessions.entry(key.clone()).or_default().clone())
+                }
+            }
+        };
+        for slot in evicted {
+            tokio::spawn(async move {
+                if let Some(session) = slot.state.lock().await.take() {
+                    session.native.close(false).await;
+                }
+            });
         }
-        if sessions.len() >= 32 {
-            return Err(AiError::invalid("Claude Code session capacity reached"));
-        }
-        Ok(sessions.entry(key.clone()).or_default().clone())
+        slot
     }
 
     pub(crate) async fn cancel(&self, id: &ycoding_schema::LosslessString) {
@@ -504,6 +544,8 @@ impl AgentAttempt {
                 "Claude Code transcript or session capability changed; start a fresh session",
             )
         };
+        let context = self.context.as_ref().ok_or_else(invalid)?;
+        let policy = self.policy.as_ref().ok_or_else(invalid)?;
         let selected = self
             .credentials
             .current_account(&self.selected)
@@ -518,118 +560,154 @@ impl AgentAttempt {
             .ok_or_else(incompatible)?;
         let binding = tokio::select! {
             _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
+            _ = parts.closed() => return Err(interrupted()),
             result = self.sdk.adapter.bind(&self.source, &selected) => result.map_err(cli_error)?,
         };
         let fingerprint = json!({"request":envelope,"model":self.resolved,"modelOption":self.model_option,"effort":self.effort,
-            "directory":binding.directory,"version":binding.version,"credential":selected.id().as_str(),
+            "agent":context.agent.as_str(),"directory":binding.directory,"version":binding.version,"credential":selected.id().as_str(),
             "generation":selected.account_generation()});
         let mut state = tokio::select! {
             _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
+            _ = parts.closed() => return Err(interrupted()),
             state = slot.state.lock() => state,
         };
         let current = if let Some(previous) = state.take() {
+            let auth_matches = previous.fingerprint["credential"] == fingerprint["credential"]
+                && previous.fingerprint["generation"] == fingerprint["generation"];
+            if !auth_matches {
+                previous.native.close(true).await;
+                return Err(credential_error());
+            }
             let tail = history
                 .strip_prefix(previous.history.as_slice())
-                .and_then(|tail| tail.split_first());
-            let Some((_, tail)) = tail.filter(|(assistant, _)| *assistant == &previous.assistant)
-            else {
-                previous.native.close(true).await;
-                return Err(incompatible());
-            };
-            let first_new_user = previous
-                .history
-                .iter()
-                .filter(|entry| entry["role"] == "user")
-                .count();
-            let has_steer = input
-                .current_user_inputs
-                .iter()
-                .any(|index| *index >= first_new_user);
-            if previous.fingerprint == fingerprint {
-                let mut native = previous.native;
-                if self.credentials.current_account(&selected).is_err() {
-                    native.close(true).await;
-                    return Err(credential_error());
+                .and_then(|tail| tail.split_first())
+                .filter(|(assistant, _)| *assistant == &previous.assistant)
+                .map(|(_, tail)| tail);
+            match tail {
+                None => {
+                    let active = previous.native.turn.is_some();
+                    previous.native.close(active).await;
+                    if active {
+                        return Err(incompatible());
+                    }
+                    None
                 }
-                if native.turn.is_some() {
-                    if has_steer {
-                        // A user steer arrived while a tool batch was pending; cancel the
-                        // suspended provider turn and reopen cleanly on canonical history.
-                        native.close(true).await;
-                        None
-                    } else {
-                        match native.resume(tail, false).await {
-                            Ok(observations) => {
-                                native.observations.extend(observations);
-                                Some(native)
-                            }
-                            Err(error) => {
+                Some(tail) => {
+                    let first_new_user = previous
+                        .history
+                        .iter()
+                        .filter(|entry| entry["role"] == "user")
+                        .count();
+                    let has_steer = input
+                        .current_user_inputs
+                        .iter()
+                        .any(|index| *index >= first_new_user);
+                    if previous.fingerprint == fingerprint {
+                        let mut native = previous.native;
+                        if self.credentials.current_account(&selected).is_err() {
+                            native.close(true).await;
+                            return Err(credential_error());
+                        }
+                        if ensure_reuse_not_denied(policy, context, self.sdk.adapter.executable())
+                            .is_err()
+                        {
+                            native.close(true).await;
+                            return Err(AiError::output(
+                                "Claude Agent ACP launch was rejected by YCoding policy",
+                            ));
+                        }
+                        if native.turn.is_some() {
+                            if has_steer {
                                 native.close(true).await;
-                                return Err(error);
+                                None
+                            } else {
+                                match native.resume(tail, false).await {
+                                    Ok(observations) => {
+                                        native.observations.extend(observations);
+                                        Some(native)
+                                    }
+                                    Err(error) => {
+                                        native.close(true).await;
+                                        return Err(error);
+                                    }
+                                }
+                            }
+                        } else if let Some(prompt) = user_prompt(tail) {
+                            native.begin(prompt).await?;
+                            Some(native)
+                        } else {
+                            native.close(false).await;
+                            None
+                        }
+                    } else {
+                        let identity_matches = [
+                            "model",
+                            "modelOption",
+                            "effort",
+                            "agent",
+                            "directory",
+                            "version",
+                            "credential",
+                            "generation",
+                        ]
+                        .into_iter()
+                        .all(|key| previous.fingerprint[key] == fingerprint[key]);
+                        let mut native = previous.native;
+                        let mut reused = None;
+                        let can_dynamic_update = identity_matches
+                            && native.turn.is_none()
+                            && only_tools_changed(
+                                &previous.fingerprint["request"],
+                                &fingerprint["request"],
+                            );
+                        if can_dynamic_update
+                            && let Some(prompt) = user_prompt(tail)
+                            && let Ok((name_map, tools, definitions)) =
+                                build_bridged_tools(&envelope)
+                            && !definitions.is_empty()
+                            && native.bridge.is_some()
+                        {
+                            if self.credentials.current_account(&selected).is_err() {
+                                native.close(true).await;
+                                return Err(credential_error());
+                            }
+                            if ensure_reuse_not_denied(
+                                policy,
+                                context,
+                                self.sdk.adapter.executable(),
+                            )
+                            .is_err()
+                            {
+                                native.close(true).await;
+                                return Err(AiError::output(
+                                    "Claude Agent ACP launch was rejected by YCoding policy",
+                                ));
+                            }
+                            if let Some(bridge) = native.bridge.as_ref()
+                                && matches!(bridge.update_tools(&definitions).await, Ok(true))
+                            {
+                                native.name_map = name_map;
+                                native.tools = tools;
+                                native
+                                    .session
+                                    .set_authorized_tools(native.tools.keys().cloned().collect());
+                                native.begin(prompt).await?;
+                                reused = Some(native);
+                            } else {
+                                native.close(false).await;
+                            }
+                        } else if native.turn.is_none() {
+                            native.close(false).await;
+                        } else {
+                            let permitted = identity_matches && has_steer;
+                            native.close(true).await;
+                            if !permitted {
+                                return Err(incompatible());
                             }
                         }
-                    }
-                } else {
-                    let Some(prompt) = user_prompt(tail) else {
-                        native.close(true).await;
-                        return Err(incompatible());
-                    };
-                    native.begin(prompt).await?;
-                    Some(native)
-                }
-            } else {
-                let identity_matches = [
-                    "model",
-                    "modelOption",
-                    "effort",
-                    "directory",
-                    "version",
-                    "credential",
-                    "generation",
-                ]
-                .into_iter()
-                .all(|key| previous.fingerprint[key] == fingerprint[key]);
-                let mut native = previous.native;
-                let mut reused = None;
-                let dynamic_update = if identity_matches
-                    && native.turn.is_none()
-                    && only_tools_changed(&previous.fingerprint["request"], &fingerprint["request"])
-                    && let Some(prompt) = user_prompt(tail)
-                    && let Ok((name_map, tools, definitions)) = build_bridged_tools(&envelope)
-                    && !definitions.is_empty()
-                {
-                    if let Some(bridge) = native.bridge.as_ref() {
-                        matches!(bridge.update_tools(&definitions).await, Ok(true))
-                            .then_some((prompt, name_map, tools))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some((prompt, name_map, tools)) = dynamic_update {
-                    if self.credentials.current_account(&selected).is_err() {
-                        native.close(true).await;
-                        return Err(credential_error());
-                    }
-                    native.name_map = name_map;
-                    native.tools = tools;
-                    native
-                        .session
-                        .set_authorized_tools(native.tools.keys().cloned().collect());
-                    native.begin(prompt).await?;
-                    reused = Some(native);
-                } else {
-                    let permitted = identity_matches
-                        && ((native.turn.is_none() && user_prompt(tail).is_some())
-                            || (native.turn.is_some() && has_steer));
-                    let interrupt = native.turn.is_some() || !permitted;
-                    native.close(interrupt).await;
-                    if !permitted {
-                        return Err(incompatible());
+                        reused
                     }
                 }
-                reused
             }
         } else {
             None
@@ -645,6 +723,7 @@ impl AgentAttempt {
             .ok_or_else(incompatible)?;
             let mut native = tokio::select! {
                 _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
+                _ = parts.closed() => return Err(interrupted()),
                 result = self.open(&binding, &envelope) => result?,
             };
             self.credentials
@@ -798,6 +877,48 @@ fn only_tools_changed(previous: &Value, current: &Value) -> bool {
         && prev.get("systemMode") == curr.get("systemMode")
         && prev.get("allowTools") == curr.get("allowTools")
         && prev.get("outputTokens") == curr.get("outputTokens")
+}
+
+fn ensure_reuse_not_denied(
+    policy: &LeafPolicy,
+    context: &Context,
+    executable: &std::path::Path,
+) -> Result<(), Error> {
+    let resource: ycoding_schema::LosslessString = format!("{} ", executable.display()).into();
+    let permission = policy.permissions.evaluate_effective(
+        &context.session_id,
+        Some(&context.agent),
+        &"shell".into(),
+        &resource,
+    );
+    if !matches!(
+        permission,
+        Ok(crate::tools::policy::Effect::Allow | crate::tools::policy::Effect::Ask)
+    ) {
+        return Err(Error::ClaudeAgent(
+            "Claude Agent ACP launch was rejected by YCoding policy",
+        ));
+    }
+    let guardrail = policy
+        .guardrails
+        .evaluate(&crate::process::guardrails::Input {
+            session_id: context.session_id.clone(),
+            action: "shell".into(),
+            resources: vec![resource],
+            metadata: None,
+            skip_review: true,
+            holder: Some(context.invocation_id().clone()),
+            source: Some(context.source.clone()),
+        });
+    if !matches!(
+        guardrail,
+        Ok(evaluation) if evaluation.effect != crate::tools::policy::Effect::Deny
+    ) {
+        return Err(Error::ClaudeAgent(
+            "Claude Agent ACP launch was rejected by YCoding policy",
+        ));
+    }
+    Ok(())
 }
 
 type BridgedTools = (
@@ -1535,9 +1656,10 @@ impl StreamParser for AgentResult {
         }
         let usage = field(event, "usage").and_then(|usage| {
             let tokens = |usage, name| match field(usage, name) {
-                Some(JsonValue::Number(value)) => {
-                    (*value >= 0.0 && value.is_finite() && value.fract() == 0.0).then_some(*value)
-                }
+                Some(JsonValue::Number(value)) => ((0.0..=super::stream::MAX_TOKEN_COUNT as f64)
+                    .contains(value)
+                    && value.fract() == 0.0)
+                    .then_some(*value),
                 _ => None,
             };
             let input = tokens(usage, "input_tokens");
@@ -1565,6 +1687,17 @@ impl StreamParser for AgentResult {
                     || field(usage, "output_may_include_unreported_reasoning")
                         == Some(&JsonValue::Bool(true)))
                 .then_some(true),
+                provider_metadata: field(usage, "cache_creation").and_then(|creation| {
+                    let buckets = super::stream::CACHE_CREATION_BUCKETS
+                        .into_iter()
+                        .filter_map(|key| {
+                            tokens(creation, key).map(|count| (key, JsonValue::Number(count)))
+                        })
+                        .collect::<Vec<_>>();
+                    (!buckets.is_empty()).then(|| {
+                        object(&[("anthropic", object(&[("cache_creation", object(&buckets))]))])
+                    })
+                }),
                 ..Default::default()
             })
         });

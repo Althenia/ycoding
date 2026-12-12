@@ -48,7 +48,8 @@ fn retained_snapshot_during_reconnect_replay() {
         true
     });
     let mut commit_times = Vec::new();
-    for event in events.iter().cloned() {
+    for event in &events {
+        let event = event.clone();
         let start = Instant::now();
         store
             .submit(move |tx| session::append(tx, &event, None))
@@ -74,7 +75,8 @@ fn retained_snapshot_during_reconnect_replay() {
     let started = Instant::now();
     let mut latencies = Vec::new();
     for wave in 1..=8 {
-        for (n, event) in events.iter().cloned().enumerate() {
+        for (n, event) in events.iter().enumerate() {
+            let event = event.clone();
             let start = Instant::now();
             let reply = store
                 .submit(move |tx| {

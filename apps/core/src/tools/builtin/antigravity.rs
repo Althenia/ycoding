@@ -198,9 +198,9 @@ pub enum Error {
     #[error("The official Antigravity CLI execution boundary could not be verified.")]
     ConfinementUnavailable,
     #[error(
-        "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+        "Running the Antigravity CLI outside the sandbox was not approved. Approve the sandbox escalation or switch this Session to Full Access in /autonomous."
     )]
-    FullAccessRequired,
+    EscalationRejected,
     #[error("Enter a nonempty Antigravity prompt of at most 16 KiB.")]
     InvalidPrompt,
     #[error("The official Antigravity CLI could not complete this run.")]
@@ -498,7 +498,7 @@ impl CatalogSource {
     }
 
     pub async fn connect(&self) -> Result<Arc<LinkedCatalog>, Error> {
-        let current = self.check(true).await;
+        let current = self.check(true, true).await;
         if let Some(failure) = current.failure {
             return Err(failure);
         }
@@ -506,7 +506,7 @@ impl CatalogSource {
     }
 
     pub async fn discover(&self) -> Option<Arc<LinkedCatalog>> {
-        self.check(false).await.inventory
+        self.check(false, true).await.inventory
     }
 
     pub(crate) fn invalidate(&self, catalog: &LinkedCatalog, failure: &Error) {
@@ -528,7 +528,7 @@ impl CatalogSource {
         }
     }
 
-    async fn check(&self, force: bool) -> Observation {
+    async fn check(&self, force: bool, background: bool) -> Observation {
         let requested = self.observation().clone();
         let refresh = match self.state.refresh.clone().try_lock_owned() {
             Ok(refresh) => refresh,
@@ -558,6 +558,10 @@ impl CatalogSource {
         }
         let cached = (!force && previous.executable == executable && previous.inventory.is_some())
             .then(|| previous.clone());
+        if !background {
+            let _refresh = refresh;
+            return self.refresh(executable, previous).await;
+        }
         let source = self.clone();
         let producer = tokio::spawn(async move {
             let _refresh = refresh;
@@ -652,10 +656,40 @@ impl CatalogSource {
         if !selected(selection) || selection.profile.is_some() {
             return Err(Error::InvalidSelection);
         }
-        let current = self.check(false).await;
+        let current = self.observation().clone();
+        if current.executable != self.executable() {
+            return Err(Error::CatalogUnavailable);
+        }
         current
             .inventory
             .ok_or_else(|| current.failure.unwrap_or(Error::CatalogUnavailable))
+    }
+
+    pub(crate) fn executable_path(&self) -> Result<PathBuf, Error> {
+        self.executable()
+            .map(|executable| executable.path)
+            .ok_or(Error::MissingExecutable)
+    }
+
+    pub(crate) async fn selection_authorized(
+        &self,
+        selection: &model::Ref,
+        executable: &Path,
+    ) -> Result<Arc<LinkedCatalog>, Error> {
+        if !selected(selection) || selection.profile.is_some() {
+            return Err(Error::InvalidSelection);
+        }
+        if self.executable_path()? != executable {
+            return Err(Error::MissingExecutable);
+        }
+        let current = self.check(false, false).await;
+        let catalog = current
+            .inventory
+            .ok_or_else(|| current.failure.unwrap_or(Error::CatalogUnavailable))?;
+        if catalog.executable != executable {
+            return Err(Error::MissingExecutable);
+        }
+        Ok(catalog)
     }
 }
 
@@ -939,13 +973,17 @@ async fn output(
     command: &mut Command,
     deadline: Duration,
 ) -> Result<(bool, Vec<u8>, Vec<u8>), Error> {
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| Error::ExecutionFailed)?;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = crate::platform::process::tree::Owned::new(
+        command.spawn().map_err(|_| Error::ExecutionFailed)?,
+        cfg!(unix),
+    );
     let stdout = child.stdout.take().ok_or(Error::ExecutionFailed)?;
     let stderr = child.stderr.take().ok_or(Error::ExecutionFailed)?;
 
@@ -961,6 +999,12 @@ async fn output(
         Ok(Err(error)) => error,
         Err(_) => Error::TimedOut,
     };
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
     Err(error)
@@ -1261,16 +1305,29 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         );
     }
 
+    fn acp_fixture_script() -> String {
+        include_str!("../../../tests/fixtures/antigravity/acp.sh").replace(
+            "*) exit 9 ;;\nesac",
+            "'{\"modelProvider\":\"\",\"useG1Credits\":false}') ;;\n*) exit 9 ;;\nesac",
+        )
+    }
+
     #[tokio::test]
     async fn backend_runner_catalog_shares_one_listing_across_callers() {
         let fixture = Fixture::new();
-        let script = include_str!("../../../tests/fixtures/antigravity/acp.sh");
+        let script = acp_fixture_script();
         let executable = fixture.executable(&format!(
             "if [ \"$3\" = models ]; then printf '%s\\n' listing >> calls; fi\n{script}"
         ));
         let backend = CatalogSource::new(Some(executable), Some(fixture.0.clone()));
         let other_location = backend.clone();
         let selection = model_ref("gemini-4-neon", Some("low"));
+        assert!(matches!(
+            backend.selection(&selection).await,
+            Err(Error::CatalogUnavailable)
+        ));
+        assert!(!fixture.0.join("calls").exists());
+        backend.discover().await.unwrap();
         let (first, second) = tokio::join!(
             backend.selection(&selection),
             other_location.selection(&selection),
@@ -1288,7 +1345,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
     #[tokio::test]
     async fn dropping_a_cold_catalog_reader_does_not_restart_backend_discovery() {
         let fixture = Fixture::new();
-        let script = include_str!("../../../tests/fixtures/antigravity/acp.sh");
+        let script = acp_fixture_script();
         let executable = fixture.executable(&format!(
             "if [ \"$3\" = models ]; then printf '%s\\n' listing >> calls; fi\n{script}"
         ));
@@ -1317,7 +1374,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
     #[tokio::test]
     async fn verified_catalog_read_keeps_the_private_execution_link_until_observed_loss() {
         let fixture = Fixture::new();
-        let script = include_str!("../../../tests/fixtures/antigravity/acp.sh");
+        let script = acp_fixture_script();
         let executable = fixture.executable(&format!(
             "if [ \"$3\" = models ] && [ -f signed-out ]; then printf '%s\\n' 'You are not logged into Antigravity.' >&2; exit 1; fi\n{script}"
         ));
@@ -1339,7 +1396,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
     #[tokio::test]
     async fn connection_requires_a_reported_subscription_after_catalog() {
         let fixture = Fixture::new();
-        let script = include_str!("../../../tests/fixtures/antigravity/acp.sh");
+        let script = acp_fixture_script();
         for (tier, expected) in [
             ("g1-pro-tier", Ok(2)),
             ("g1-ultra-tier", Ok(2)),
@@ -1672,6 +1729,40 @@ printf '%s\n' 'Permission denied for fixture action.' >&2"#,
                 b""
             ),
             Err(Error::InvalidResponse),
+        );
+    }
+
+    #[tokio::test]
+    async fn output_timeout_kills_forked_descendant_process_group() {
+        let fixture = Fixture::new();
+        let pid_file = fixture.0.join("descendant-pid");
+        let executable = fixture.executable(&format!(
+            "sleep 30 >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{}\"\nwait",
+            pid_file.display()
+        ));
+        let mut command = Command::new(&executable);
+        command.current_dir(&fixture.0).env_clear();
+        let result = output(&mut command, Duration::from_millis(400)).await;
+        assert_eq!(result, Err(Error::TimedOut));
+        let descendant: u32 = fs::read_to_string(&pid_file)
+            .expect("descendant pid file must exist")
+            .trim()
+            .parse()
+            .expect("valid descendant pid");
+        let gone = tokio::time::timeout(Duration::from_secs(3), async {
+            while crate::platform::process::is_alive(descendant).unwrap_or(false) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if gone.is_err() {
+            unsafe {
+                libc::kill(descendant as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        assert!(
+            gone.is_ok(),
+            "forked descendant remained alive after timeout"
         );
     }
 }

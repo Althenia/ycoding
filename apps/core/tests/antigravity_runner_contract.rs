@@ -57,7 +57,7 @@ mod runner {
     *'Third question'*) usage=',"usage":{"inputTokens":-1,"cachedReadTokens":20,"outputTokens":8,"totalTokens":108}' ;;
     *'Follow-up question'*) usage='' ;;
     *'New sample'*|*'Zero sample'*) usage='' ;;
-    *'First question'*) usage=',"usage":{"inputTokens":80,"cachedReadTokens":20,"outputTokens":8,"thoughtTokens":3,"totalTokens":108}' ;;
+    *'First question'*) usage=',"usage":{"inputTokens":80,"cachedReadTokens":20,"outputTokens":8,"thoughtTokens":3,"totalTokens":111}' ;;
     *) exit 9 ;;
     esac
     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"%s}}\n' "$id" "$usage" ;;"#,
@@ -85,6 +85,11 @@ mod runner {
             false,
             tools.clone(),
         );
+        let mut catalog = (*services.models.catalog()).clone();
+        catalog
+            .configure(&[parse_json(r#"{"providers":{"google":{"models":{"gemini-4-neon":{"cost":{"input":2,"output":6,"cache":{"read":0.5}}}}}}}"#).unwrap()])
+            .unwrap();
+        services.models.replace(catalog).unwrap();
         services
             .instructions
             .push(ycoding_core::instructions::constant(
@@ -171,7 +176,7 @@ mod runner {
         let mut coordinator = coordinator;
         for (message, text, now, restart, expected_context) in [
             ("msg_foo", "First question", 4, false, Some(42_000)),
-            ("msg_bar", "Follow-up question", 5, false, Some(42_000)),
+            ("msg_bar", "Follow-up question", 5, false, None),
             ("msg_next", "New sample", 6, false, Some(57_000)),
             ("msg_baz", "Third question", 7, true, None),
             ("msg_zero", "Zero sample", 8, false, Some(0)),
@@ -248,14 +253,25 @@ mod runner {
                     &ycoding_core::generation_activity::Service::new(0, 0),
                 )
                 .unwrap();
-            let used = diagnostics.as_ref().map(|info| info.context.total.get());
+            let diagnostics = diagnostics.unwrap();
+            let used = diagnostics
+                .context
+                .percent
+                .map(|_| diagnostics.context.total.get());
             assert_eq!(used, expected_context, "{message}");
-            if let Some(diagnostics) = diagnostics {
+            if expected_context.is_some() {
                 assert_eq!(
                     diagnostics.context.limit.map(|limit| limit.get()),
                     Some(500_000),
                     "YCoding's effective context window must cap ACP's reported capacity"
                 );
+            }
+            if message == "msg_foo" {
+                assert_eq!(
+                    diagnostics.estimated_cost.unwrap().get(),
+                    236.0 / 1_000_000.0
+                );
+                assert_eq!(diagnostics.cache.hit_ratio, Some(0.2));
             }
             assert!(
                 events.try_recv().is_err(),
@@ -291,13 +307,15 @@ mod runner {
                 })
                 .collect::<Vec<_>>(),
             [
-                (80.0, 5.0, 3.0, 20.0, Some(1)),
+                (80.0, 8.0, 3.0, 20.0, Some(1)),
                 (0.0, 0.0, 0.0, 0.0, Some(0)),
                 (0.0, 0.0, 0.0, 0.0, Some(0)),
-                (0.0, 0.0, 0.0, 0.0, Some(0)),
+                (0.0, 8.0, 0.0, 20.0, Some(1)),
                 (0.0, 0.0, 0.0, 0.0, Some(0))
             ]
         );
+        assert_eq!(requests[0].record.cost, Some(236.0 / 1_000_000.0));
+        assert_eq!(requests[3].record.cost, None);
         let prompts = std::fs::read_to_string(fixture.0.join("prompts")).unwrap();
         let prompts: Vec<serde_json::Value> = prompts
             .lines()
@@ -1024,6 +1042,344 @@ mod runner {
     }
 
     #[tokio::test]
+    async fn antigravity_compaction_with_active_skills_preserves_acp_prompt_format_across_turns_and_resume()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            resources::domain_state::DomainState,
+            session::{
+                autonomy::{ExecutionMode, Service as AutonomyService},
+                runner::AntigravityHost,
+                skill::{InstructionsFuture, Resolver, SkillsFuture},
+            },
+            tools::{
+                builtin::antigravity::CatalogSource,
+                context::policy::LeafPolicy,
+                policy::{
+                    Authority, Event,
+                    helper::{CompactionScope, ModelSelection},
+                    permissions::Permissions,
+                },
+            },
+        };
+        use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId, skill};
+        use ycoding_store::session::ContextStateTable;
+
+        struct SkillFixture(skill::Info);
+        impl Resolver for SkillFixture {
+            fn list(&self) -> SkillsFuture<'_> {
+                let skill = self.0.clone();
+                Box::pin(async move { Ok(vec![skill]) })
+            }
+
+            fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+                Box::pin(async move {
+                    Ok(format!(
+                        "<skill_content name=\"{}\">\n{}\n</skill_content>",
+                        info.name.as_str().unwrap(),
+                        info.content.as_str().unwrap()
+                    )
+                    .into())
+                })
+            }
+        }
+
+        async fn approve_launch(
+            events: &mut mpsc::UnboundedReceiver<Event>,
+            permissions: &Permissions,
+            guardrails: &Guardrails,
+            id: &session::Id,
+        ) {
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.type_, "permission.asked");
+            let pending = permissions.list();
+            assert_eq!(pending.len(), 1);
+            permissions
+                .reply(&pending[0].id, permission::Reply("once".into()), None)
+                .unwrap();
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.type_, "guardrail.asked");
+            let pending = guardrails.list_ordered();
+            assert_eq!(pending.len(), 1);
+            guardrails
+                .reply(id, &pending[0].1.id, guardrail::Reply::Once)
+                .unwrap();
+        }
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let script = include_str!("fixtures/antigravity/acp.sh")
+            .replace(
+                r#"  *'"method":"session/new"'*)
+    case "$line" in
+    *'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/new"'*)
+    case "$line" in
+    *'You are a downstream inference provider operating within YCoding.'*'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
+    esac
+    count=0
+    if [ -f "$marker_dir/sessions" ]; then count=$(wc -l < "$marker_dir/sessions" | tr -d ' '); fi
+    count=$((count + 1))
+    session_id="fixture-session-$count"
+    printf '%s\n' "$session_id" >> "$marker_dir/sessions"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}}}\n' "$id" "$session_id" ;;"#,
+            )
+            .replace(
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$options"
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;"#,
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$session_id" "$options"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}\n' "$session_id" ;;"#,
+            )
+            .replace(
+                r#"  *'"method":"session/prompt"'*)
+    case "$line" in *'"text":"."'*|*'Current user request:\n."'*|*'\"text\":\".\"'*) ;; *) exit 9 ;; esac
+    [ -f "$marker_dir/instructions" ] || exit 9
+    printf '%s\n' \
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity "}}}}' \
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixture reply."}}}}'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/prompt"'*)
+    [ -f "$marker_dir/instructions" ] || exit 9
+    printf '%s\n' "$session_id" >> "$marker_dir/prompt-sessions"
+    printf '%s\n' "$line" >> "$marker_dir/prompts"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity "}}}}\n' "$session_id"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixture reply."}}}}\n' "$session_id"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+            );
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_compact_skills");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| {
+                ycoding_store::session::SessionTable::insert(tx, &record)?;
+                ycoding_store::session::RevisionTable::insert(
+                    tx,
+                    &ycoding_store::session::Revision {
+                        session_id: "ses_agy_compact_skills".into(),
+                        revision: 0,
+                        parent_revision: None,
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activation_event_id: None,
+                        activation_sequence: None,
+                        time_created: 0,
+                    },
+                )?;
+                ContextStateTable::insert(
+                    tx,
+                    &ycoding_store::session::ContextState {
+                        session_id: "ses_agy_compact_skills".into(),
+                        status: "active".into(),
+                        revision: 0,
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activated_event_id: None,
+                        time_activated: None,
+                        error_code: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let skill_path = fixture.write("skills/audit/SKILL.md", "Audit guidance");
+        let skill = skill::Info::decode(
+            &parse_json(
+                &serde_json::json!({
+                    "id": "audit",
+                    "name": "Audit",
+                    "location": skill_path.to_str().unwrap(),
+                    "content": "Audit guidance"
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut services = recovery_services(
+            &store,
+            "http://127.0.0.1:1",
+            &fixture.0,
+            Vec::new(),
+            false,
+            registry(),
+        );
+        services.skill_resolver = Some(Arc::new(SkillFixture(skill)));
+        services.compaction.keep_recent_messages = 0;
+        services
+            .helpers
+            .compaction_scopes
+            .insert(CompactionScope::Main, ModelSelection::Session);
+        let mut build_agent = agent::empty("build".into());
+        build_agent.permissions = permission::Ruleset::decode(
+            &parse_json(r#"[{"action":"skill","resource":"*","effect":"allow"}]"#).unwrap(),
+        )
+        .unwrap();
+        let mut compaction_agent = agent::empty("compaction".into());
+        compaction_agent.model = Some(
+            Ref::decode(&parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap())
+                .unwrap(),
+        );
+        services.agents =
+            DomainState::new(agent::Service::new(vec![build_agent, compaction_agent]));
+        services
+            .instructions
+            .push(ycoding_core::instructions::constant(
+                "fixture/antigravity",
+                "Normal runner fixture instruction",
+            ));
+        let service = services.store.clone();
+        let (requests, mut events) = mpsc::unbounded_channel();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests.send(event).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(|| {
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "acp-review".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Ask,
+                            actions: vec!["shell".into()],
+                            resources: vec!["*".into()],
+                            reason: "Review shell launch".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        services.guardrails = guardrails.clone();
+        let autonomy = AutonomyService::new(store.client());
+        let runner = Arc::new(Local::new(services).with_antigravity(AntigravityHost::new(
+            CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+            Some(executable.clone()),
+            LeafPolicy {
+                permissions: permissions.clone(),
+                guardrails: guardrails.clone(),
+            },
+            autonomy.clone(),
+        )));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_compact_skills").unwrap();
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+
+        let prompts = || {
+            std::fs::read_to_string(fixture.0.join("prompts"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(runner.load_skill(&id, None, &"audit".into()).await.unwrap());
+        let turn_one = format!(
+            "Objective: verify ACP prompt assembly with skills and compaction. {}",
+            "Synthetic context filler for compaction boundary reduction. ".repeat(120)
+        );
+        checkpoint::admit(&service, "ses_agy_compact_skills", "msg_1", &turn_one, 4).await;
+        let run_one = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        approve_launch(&mut events, &permissions, &guardrails, &id).await;
+        run_one.await.unwrap().unwrap();
+
+        let compaction = tokio::spawn({
+            let runner = runner.clone();
+            let id = id.clone();
+            async move { runner.compact(&id, None).await }
+        });
+        approve_launch(&mut events, &permissions, &guardrails, &id).await;
+        let job = compaction.await.unwrap().unwrap();
+        assert_eq!(job.status.as_str(), Some("ended"));
+
+        // Forced resume right after compaction (with restored skill and no remaining User message)
+        // anchors on the compaction checkpoint rather than failing with invalid user message format.
+        coordinator.run(&id).await.unwrap();
+        let after_resume = prompts();
+        assert_eq!(after_resume.len(), 2);
+        let resume_text = after_resume[1]["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            resume_text.contains(r#"<skill_content name=\"Audit\">"#),
+            "{resume_text}"
+        );
+        assert!(resume_text.contains("Audit guidance"), "{resume_text}");
+        assert!(
+            resume_text.contains("Current user request:\n<conversation-checkpoint>"),
+            "{resume_text}"
+        );
+
+        // Next user turn after compaction + restored skill succeeds and preserves all content.
+        checkpoint::admit(
+            &service,
+            "ses_agy_compact_skills",
+            "msg_2",
+            "Continue with audit skill",
+            6,
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        let after_turn_two = prompts();
+        assert_eq!(after_turn_two.len(), 3);
+        assert_eq!(
+            after_turn_two[2]["params"]["prompt"],
+            serde_json::json!([{"type":"text","text":"Continue with audit skill"}])
+        );
+        coordinator.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn antigravity_headless_streams_tools_and_reuses_session_across_turns_and_restarts() {
         use std::os::unix::fs::PermissionsExt;
         use ycoding_core::{
@@ -1036,59 +1392,145 @@ mod runner {
             tools::{
                 builtin::antigravity::{CatalogSource, Route},
                 context::policy::LeafPolicy,
+                registry::{DynamicTool, Options},
             },
         };
         use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
 
         let fixture = delegation_filesystem_fixture::Fixture::new();
         let acp_script = include_str!("fixtures/antigravity/acp.sh");
+        let acp_helper = fixture.write("acp-helper", acp_script);
+        std::fs::set_permissions(&acp_helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let headless_py = fixture.write(
+            "headless-driver.py",
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys, threading, traceback
+
+marker_dir = sys.argv[1]
+try:
+    argv = sys.argv[2:]
+    with open(os.path.join(marker_dir, "headless-argv"), "a", encoding="utf-8") as f:
+        f.write(" ".join(argv) + "\n")
+    with open(os.path.join(marker_dir, "headless-launches"), "a", encoding="utf-8") as f:
+        f.write("launched\n")
+
+    conv = "cid-headless-1"
+    for i, arg in enumerate(argv):
+        if arg == "--conversation" and i + 1 < len(argv):
+            conv = argv[i + 1]
+
+    cfg_path = os.path.join(os.environ["HOME"], ".gemini", "config", "mcp_config.json")
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    yc = cfg["mcpServers"]["ycoding"]
+    sock_path = yc["env"]["YCODING_PROVIDER_MCP_SOCKET"]
+    cap = yc["env"]["YCODING_PROVIDER_MCP_CAPABILITY"]
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall(cap.encode("ascii"))
+    rfile = s.makefile("r", encoding="utf-8", buffering=1)
+    wfile = s.makefile("w", encoding="utf-8", buffering=1)
+    lock = threading.Lock()
+    pending = {}
+
+    def reader():
+        for line in rfile:
+            msg = json.loads(line)
+            mid = msg.get("id")
+            if mid in pending:
+                ev, box = pending[mid]
+                box.append(msg)
+                ev.set()
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def rpc(mid, method, params=None):
+        ev = threading.Event()
+        box = []
+        pending[mid] = (ev, box)
+        req = {"jsonrpc": "2.0", "id": mid, "method": method}
+        if params is not None:
+            req["params"] = params
+        with lock:
+            wfile.write(json.dumps(req) + "\n")
+            wfile.flush()
+        assert ev.wait(timeout=10), f"timeout waiting for {method}"
+        return box[0]
+
+    def notify(method):
+        with lock:
+            wfile.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
+            wfile.flush()
+
+    rpc(1, "initialize", {
+        "protocolVersion": "2026-07-28",
+        "capabilities": {},
+        "clientInfo": {"name": "fake-agy-headless", "version": "1.0"},
+    })
+    notify("notifications/initialized")
+    listed = rpc(2, "tools/list", {})
+    tool_names = sorted(t["name"] for t in listed["result"]["tools"])
+    assert "subagent_control" in tool_names, f"missing subagent_control in {tool_names}"
+    assert "read" in tool_names, f"missing read in {tool_names}"
+    assert "project" not in tool_names, f"non-project session leaked project into {tool_names}"
+    assert "denied_tool" not in tool_names, f"denied_tool leaked into {tool_names}"
+
+    sys.stdout.write(json.dumps({
+        "event": "init",
+        "conversation_id": conv,
+        "init": {"cwd": os.getcwd(), "tools": [f"mcp_ycoding_{n}" for n in tool_names], "permission_mode": "request-review"},
+    }) + "\n")
+    sys.stdout.flush()
+
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        with open(os.path.join(marker_dir, "headless-prompts"), "a", encoding="utf-8") as f:
+            f.write(raw + "\n")
+        msg = json.loads(raw)
+        content = msg["message"]["content"]
+        if "First headless question" in content:
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 0, "state": "DONE", "step_type": "user_input"}}) + "\n")
+            sys.stdout.flush()
+
+            sub = rpc(10, "tools/call", {"name": "subagent_control", "arguments": {"action": "list"}})
+            rd = rpc(11, "tools/call", {"name": "read", "arguments": {"path": "README.md"}})
+            sub_txt = sub["result"]["content"][0]["text"]
+            rd_txt = rd["result"]["content"][0]["text"]
+            reply = f"Headless reply one: {sub_txt} | {rd_txt}"
+
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Headless "}}) + "\n")
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": reply[len("Headless "):], "usage": {"input_tokens": 1000, "output_tokens": 20, "thinking_tokens": 5, "cache_read_tokens": 200, "total_tokens": 1020}}}) + "\n")
+            sys.stdout.write(json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": reply, "duration_seconds": 1.2, "num_turns": 1, "usage": {"input_tokens": 1000, "output_tokens": 20, "thinking_tokens": 5, "cache_read_tokens": 200, "total_tokens": 1020}}}) + "\n")
+            sys.stdout.flush()
+        elif "Follow-up headless question" in content:
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "Headless reply two.", "usage": {"input_tokens": 150, "output_tokens": 10, "thinking_tokens": 2, "cache_read_tokens": 1100, "total_tokens": 160}}}) + "\n")
+            sys.stdout.write(json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": "Headless reply two.", "duration_seconds": 2.0, "num_turns": 2, "usage": {"input_tokens": 1150, "output_tokens": 30, "thinking_tokens": 7, "cache_read_tokens": 1300, "total_tokens": 1180}}}) + "\n")
+            sys.stdout.flush()
+        elif "After restart headless question" in content:
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 4, "state": "DONE", "step_type": "agent_response", "text_delta": "Resumed after restart.", "usage": {"input_tokens": 200, "output_tokens": 12, "thinking_tokens": 3, "cache_read_tokens": 1250, "total_tokens": 212}}}) + "\n")
+            sys.stdout.write(json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": "Resumed after restart.", "duration_seconds": 0.9, "num_turns": 3, "usage": {"input_tokens": 200, "output_tokens": 12, "thinking_tokens": 3, "cache_read_tokens": 1250, "total_tokens": 212}}}) + "\n")
+            sys.stdout.flush()
+        else:
+            sys.exit(9)
+except Exception:
+    with open(os.path.join(marker_dir, "headless-err"), "a", encoding="utf-8") as f:
+        traceback.print_exc(file=f)
+    sys.exit(1)
+"#,
+        );
+        std::fs::set_permissions(&headless_py, std::fs::Permissions::from_mode(0o700)).unwrap();
         let script = format!(
             r#"#!/bin/sh
 if [ "$3" = models ] || [ "$3" = acp ]; then
-{acp_script}
-  exit $?
+  exec "{acp_helper}" "$@"
 fi
-marker_dir=$(dirname "$0")
-printf '%s\n' "$*" >> "$marker_dir/headless-argv"
-printf '%s\n' launched >> "$marker_dir/headless-launches"
-conv="cid-headless-1"
-prev_conv=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--conversation" ]; then
-    prev_conv="$arg"
-  fi
-  prev="$arg"
-done
-if [ -n "$prev_conv" ]; then
-  conv="$prev_conv"
-fi
-printf '{{"event":"init","conversation_id":"%s","init":{{"cwd":"%s","tools":["run_command"],"permission_mode":"always-proceed"}}}}\n' "$conv" "$PWD"
-turn=0
-while IFS= read -r line; do
-  turn=$((turn + 1))
-  printf '%s\n' "$line" >> "$marker_dir/headless-prompts"
-  case "$line" in
-  *'First headless question'*)
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$conv"
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}}}\n' "$conv"
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"echo ok"}},"output":"ok\\n"}}}}}}\n' "$conv"
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Headless "}}}}\n' "$conv"
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"reply one.","usage":{{"input_tokens":1000,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":1020}}}}}}\n' "$conv"
-    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Headless reply one.","duration_seconds":1.2,"num_turns":1,"usage":{{"input_tokens":1000,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":1020}}}}}}\n' "$conv"
-    ;;
-  *'Follow-up headless question'*)
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Headless reply two.","usage":{{"input_tokens":150,"output_tokens":10,"thinking_tokens":2,"cache_read_tokens":1100,"total_tokens":160}}}}}}\n' "$conv"
-    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Headless reply two.","duration_seconds":2.0,"num_turns":2,"usage":{{"input_tokens":1150,"output_tokens":30,"thinking_tokens":7,"cache_read_tokens":1300,"total_tokens":1180}}}}}}\n' "$conv"
-    ;;
-  *'After restart headless question'*)
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Resumed after restart.","usage":{{"input_tokens":200,"output_tokens":12,"thinking_tokens":3,"cache_read_tokens":1250,"total_tokens":212}}}}}}\n' "$conv"
-    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Resumed after restart.","duration_seconds":0.9,"num_turns":3,"usage":{{"input_tokens":200,"output_tokens":12,"thinking_tokens":3,"cache_read_tokens":1250,"total_tokens":212}}}}}}\n' "$conv"
-    ;;
-  *) exit 9 ;;
-  esac
-done
-"#
+exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
+"#,
+            acp_helper = acp_helper.display(),
+            headless_py = headless_py.display(),
         );
         let executable = fixture.write("agy", &script);
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1104,15 +1546,129 @@ done
             .await
             .unwrap();
 
-        let make_services = |guardrails: &Guardrails| {
+        let build_tools = || {
+            let tools = registry();
+            let registration = tools
+                .register(
+                    vec![
+                        (
+                            "subagent_control".into(),
+                            Arc::new(DynamicTool::new(
+                                "Control YCoding subagents",
+                                parse_json(
+                                    r#"{"type":"object","properties":{"action":{"type":"string"}},"required":["action"]}"#,
+                                )
+                                .unwrap(),
+                                None,
+                                Some("subagent_control".into()),
+                                |_, _| {
+                                    Box::pin(async {
+                                        Ok(ycoding_ai::llm::ToolOutput {
+                                            structured: parse_json(r#"{"subagents":0}"#).unwrap(),
+                                            content: vec![ycoding_schema::llm::ToolContent::Text(
+                                                ycoding_schema::llm::ToolTextContent {
+                                                    text: "subagents=0".into(),
+                                                },
+                                            )],
+                                        })
+                                    })
+                                },
+                            )),
+                        ),
+                        (
+                            "read".into(),
+                            Arc::new(DynamicTool::new(
+                                "Read a workspace file",
+                                parse_json(
+                                    r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+                                )
+                                .unwrap(),
+                                None,
+                                Some("read".into()),
+                                |_, _| {
+                                    Box::pin(async {
+                                        Ok(ycoding_ai::llm::ToolOutput {
+                                            structured: parse_json(r#"{"content":"readme"}"#)
+                                                .unwrap(),
+                                            content: vec![ycoding_schema::llm::ToolContent::Text(
+                                                ycoding_schema::llm::ToolTextContent {
+                                                    text: "readme".into(),
+                                                },
+                                            )],
+                                        })
+                                    })
+                                },
+                            )),
+                        ),
+                        (
+                            "project".into(),
+                            Arc::new(DynamicTool::new(
+                                "Coordinate YCoding project",
+                                parse_json(
+                                    r#"{"type":"object","properties":{"action":{"type":"string"}},"required":["action"]}"#,
+                                )
+                                .unwrap(),
+                                None,
+                                Some("project".into()),
+                                |_, _| {
+                                    Box::pin(async {
+                                        Ok(ycoding_ai::llm::ToolOutput {
+                                            structured: parse_json(r#"{"state":"active"}"#).unwrap(),
+                                            content: vec![ycoding_schema::llm::ToolContent::Text(
+                                                ycoding_schema::llm::ToolTextContent {
+                                                    text: "project=active".into(),
+                                                },
+                                            )],
+                                        })
+                                    })
+                                },
+                            )),
+                        ),
+                        (
+                            "denied_tool".into(),
+                            Arc::new(DynamicTool::new(
+                                "Denied by YCoding permissions",
+                                parse_json(r#"{"type":"object","properties":{}}"#).unwrap(),
+                                None,
+                                Some("denied_tool".into()),
+                                |_, _| {
+                                    Box::pin(async {
+                                        panic!("denied_tool must never be exposed or executed");
+                                    })
+                                },
+                            )),
+                        ),
+                    ],
+                    Options::direct(),
+                )
+                .unwrap();
+            (tools, registration)
+        };
+
+        let mut registrations = Vec::new();
+        let mut make_services = |guardrails: &Guardrails| {
+            let (tools, registration) = build_tools();
+            registrations.push(registration);
             let mut services = recovery_services(
                 &store,
                 "http://127.0.0.1:1",
                 &fixture.0,
                 Vec::new(),
                 false,
-                registry(),
+                tools,
             );
+            let mut build_agent = agent::empty("build".into());
+            build_agent.permissions = permission::Ruleset::decode(
+                &parse_json(
+                    r#"[{"action":"*","resource":"*","effect":"allow"},{"action":"denied_tool","resource":"*","effect":"deny"}]"#,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            services.agents =
+                ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(vec![
+                    build_agent,
+                ]));
             let mut catalog = (*services.models.catalog()).clone();
             catalog.set_antigravity_route(Route::Headless);
             services.models.replace(catalog).unwrap();
@@ -1128,7 +1684,16 @@ done
         });
         let authority = Authority {
             store: store.client(),
-            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+            agents: Arc::new(|_| {
+                Some((
+                    "build".into(),
+                    permission::Ruleset::decode(
+                        &parse_json(r#"[{"action":"denied_tool","resource":"*","effect":"deny"}]"#)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                ))
+            }),
         };
         let permissions = Permissions::new(
             authority.clone(),
@@ -1187,22 +1752,43 @@ done
 
         let service = ycoding_core::session::store::Service::new(store.client());
 
-        // Sandboxed execution must fail closed.
+        // Sandboxed execution asks sandbox_escalation; a rejection launches nothing.
         checkpoint::admit(&service, "ses_agy_headless", "msg_h0", "blocked", 3).await;
-        let sandbox_err = coordinator.run(&id).await.unwrap_err().to_string();
+        let done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "permission.asked");
+        let pending = permissions.list();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action.as_str(), Some("sandbox_escalation"));
+        assert_eq!(
+            pending[0].resources,
+            vec![executable.display().to_string().into()]
+        );
+        permissions
+            .reply(&pending[0].id, permission::Reply("reject".into()), None)
+            .unwrap();
+        let sandbox_err = done.await.unwrap().unwrap_err().to_string();
         assert!(
             sandbox_err.contains(
-                "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+                "Running the Antigravity CLI outside the sandbox was not approved. Approve the sandbox escalation or switch this Session to Full Access in /autonomous."
             ),
-            "expected the Full Access requirement while Sandboxed, got: {sandbox_err}"
+            "expected the rejected escalation while Sandboxed, got: {sandbox_err}"
         );
+        assert!(!fixture.0.join("headless-launches").exists());
 
         autonomy
             .set_execution(&id, ExecutionMode::FullAccess)
             .await
             .unwrap();
 
-        // Turn 1: fresh headless process + provider-executed tool + launch approval once.
+        // Turn 1: fresh headless process calls YCoding subagent_control and project tools through the private MCP bridge.
         checkpoint::admit(
             &service,
             "ses_agy_headless",
@@ -1236,13 +1822,44 @@ done
         guardrails
             .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
             .unwrap();
-        done.await.unwrap().unwrap();
+        if let Err(err) = done.await.unwrap() {
+            let py_err =
+                std::fs::read_to_string(fixture.0.join("headless-err")).unwrap_or_default();
+            panic!("Turn 1 failed: {err}\npython stderr:\n{py_err}");
+        }
         assert_eq!(
             std::fs::read_to_string(fixture.0.join("headless-launches"))
                 .unwrap()
                 .lines()
                 .count(),
             1
+        );
+
+        let messages = service.context(&id).unwrap();
+        let tool_names_executed: Vec<String> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ycoding_schema::session_message::Info::Assistant(assistant) => Some(assistant),
+                _ => None,
+            })
+            .flat_map(|assistant| assistant.content.iter())
+            .filter_map(|part| match part {
+                ycoding_schema::session_message::AssistantContent::Tool(tool) => {
+                    assert!(
+                        matches!(
+                            tool.state,
+                            ycoding_schema::session_message::ToolState::Completed(_)
+                        ),
+                        "expected completed YCoding tool state: {tool:?}"
+                    );
+                    tool.name.as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_names_executed,
+            vec!["subagent_control".to_owned(), "read".to_owned()]
         );
 
         // Turn 2: reuses the exact warm headless process without re-launching or re-asking.
@@ -1319,7 +1936,11 @@ done
                 guardrail::Reply::Once,
             )
             .unwrap();
-        done.await.unwrap().unwrap();
+        if let Err(err) = done.await.unwrap() {
+            let py_err =
+                std::fs::read_to_string(fixture.0.join("headless-err")).unwrap_or_default();
+            panic!("Turn 1 failed: {err}\npython stderr:\n{py_err}");
+        }
 
         let argv_lines: Vec<String> = std::fs::read_to_string(fixture.0.join("headless-argv"))
             .unwrap()
@@ -1327,6 +1948,27 @@ done
             .map(str::to_owned)
             .collect();
         assert_eq!(argv_lines.len(), 2);
+        for argv in &argv_lines {
+            assert!(!argv.contains("--dangerously-skip-permissions"));
+            assert!(argv.contains("\"allow\":[\"mcp(ycoding/*)\"]"));
+            assert!(argv.contains("\"ask\":[]"));
+            assert!(argv.contains("\"deny\":["));
+            for action in [
+                "read_file",
+                "write_file",
+                "command",
+                "read_url",
+                "execute_url",
+                "download_url",
+                "subagent",
+            ] {
+                assert!(
+                    argv.contains(&format!("\"{action}(*)\"")),
+                    "missing deny for {action}: {argv}"
+                );
+            }
+            assert!(!argv.contains("\"mcp(*)\""));
+        }
         assert!(argv_lines[0].contains("--input-format stream-json"));
         assert!(argv_lines[0].contains("--output-format stream-json"));
         assert!(argv_lines[0].contains("--model gemini-4-neon-low"));
@@ -1357,7 +1999,9 @@ done
             10,
         )
         .unwrap();
-        assert_eq!(requests.len(), 3);
+        // Turn 1 has 3 logical requests (initial -> subagent_control result -> project result -> final),
+        // plus Turn 2 and Turn 3 = 5 logical requests total.
+        assert_eq!(requests.len(), 5);
         let usage = |index: usize| {
             let row = &requests[index].record;
             let tokens = row.tokens.domain().unwrap();
@@ -1368,9 +2012,9 @@ done
                 tokens.cache.read.get(),
             )
         };
-        assert_eq!(usage(0), (1000.0, 15.0, 5.0, 200.0));
-        assert_eq!(usage(1), (150.0, 8.0, 2.0, 1100.0));
-        assert_eq!(usage(2), (200.0, 9.0, 3.0, 1250.0));
+        assert_eq!(usage(2), (1000.0, 15.0, 5.0, 200.0));
+        assert_eq!(usage(3), (150.0, 8.0, 2.0, 1100.0));
+        assert_eq!(usage(4), (200.0, 9.0, 3.0, 1250.0));
 
         restarted.shutdown().await.unwrap();
     }

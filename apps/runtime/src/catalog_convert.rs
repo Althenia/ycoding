@@ -334,6 +334,17 @@ pub fn skill(
     })
 }
 
+pub fn speed(model: &model::Info) -> Option<v5::ModelSpeed> {
+    let speed = ycoding_core::resources::picker::speed(model)?;
+    Some(v5::ModelSpeed {
+        base: convert::text(&speed.base),
+        tier: match speed.tier {
+            ycoding_core::resources::picker::Tier::Fast => 1,
+            ycoding_core::resources::picker::Tier::Ultrafast => 2,
+        },
+    })
+}
+
 pub fn model(info: &model::Info) -> Result<v5::ModelInfo, Failure> {
     Ok(v5::ModelInfo {
         id: convert::wire(&info.id),
@@ -477,6 +488,7 @@ pub fn model(info: &model::Info) -> Result<v5::ModelInfo, Failure> {
             input: info.limit.input.map(|value| value.get()),
             output: info.limit.output.get(),
         },
+        speed: None,
     })
 }
 

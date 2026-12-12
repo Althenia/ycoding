@@ -1898,7 +1898,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     let selected = app
         .preferred_models
         .get(&app.id)
-        .unwrap_or(&app.transcript.info["model"]);
+        .unwrap_or(&app.session_info()["model"]);
     let model = field(selected, "id");
     let profile = field(selected, "profile");
     let review = review_count_label(app);
@@ -2446,21 +2446,53 @@ fn picker(
     );
 }
 
+fn agent_display_name(agents: &[Value], id: &str) -> String {
+    agents
+        .iter()
+        .find(|agent| field(agent, "id") == Some(id))
+        .and_then(|agent| field(agent, "name"))
+        .map_or_else(|| chrome::titlecase(id), str::to_owned)
+}
+
+pub(crate) fn resolved_session_agent(app: &App) -> Option<&str> {
+    let info = app.session_info();
+    if let Some(agent) = field(info, "agent") {
+        return Some(agent);
+    }
+    if let Some(agent) = app
+        .transcript
+        .messages
+        .iter()
+        .rev()
+        .filter(|message| message["type"] == "assistant")
+        .find_map(|message| field(message, "agent"))
+    {
+        return Some(agent);
+    }
+    (info.is_object() && field(info, "parentID").is_none())
+        .then(|| {
+            app.selectable_agents()
+                .first()
+                .and_then(|agent| field(agent, "id"))
+        })
+        .flatten()
+}
+
 pub(crate) fn session_identity<'a>(
     app: &'a App,
     version: &'a str,
     home: Option<&'a str>,
 ) -> chrome::Identity<'a> {
-    let info = &app.transcript.info;
+    let info = app.session_info();
     let model = app.preferred_models.get(&app.id).unwrap_or(&info["model"]);
     chrome::Identity {
         version,
         path: Some(app.location.directory.as_str()),
         home,
         branch: app.branch.as_deref(),
-        agent: field(info, "agent").map(|agent| {
+        agent: resolved_session_agent(app).map(|agent| {
             (
-                chrome::titlecase(agent),
+                agent_display_name(&app.agents, agent),
                 chrome::agent_color(&app.agents, agent),
             )
         }),
@@ -2476,14 +2508,8 @@ pub(crate) fn session_identity<'a>(
 
 fn pending_agent(app: &App) -> Option<String> {
     let pending = app.preferred_agents.get(&app.id)?;
-    let agent = app
-        .agents
-        .iter()
-        .find(|agent| field(agent, "id") == Some(pending.as_str()));
-    let name = agent
-        .and_then(|agent| field(agent, "name"))
-        .map_or_else(|| chrome::titlecase(pending), str::to_owned);
-    let current = field(&app.transcript.info, "agent").map(chrome::titlecase);
+    let name = agent_display_name(&app.agents, pending);
+    let current = resolved_session_agent(app).map(|id| agent_display_name(&app.agents, id));
     (current.map(|agent| agent.to_lowercase()) != Some(name.to_lowercase()))
         .then(|| format!("→ {name}"))
 }
@@ -5169,5 +5195,72 @@ mod tests {
         assert!(text[0].starts_with("ok     Decision · unknown provider · 0 questions"));
         assert!(text[0].ends_with("done"));
         assert_eq!(text[1..], ["YCODING", "Reply"]);
+    }
+
+    #[test]
+    fn session_identity_resolves_agent_from_preview_messages_and_root_default() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_root".into()),
+        );
+        app.online = true;
+        app.agents = vec![
+            json!({"id": "god", "name": "God", "mode": "primary", "hidden": false}),
+            json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false}),
+            json!({"id": "explore", "name": "Explore", "mode": "subagent", "hidden": false}),
+        ];
+        app.models = vec![json!({"providerID": "test", "id": "m1", "name": "Model 1"})];
+
+        app.session_preview = Some(json!({
+            "id": "ses_root",
+            "agent": "god",
+            "model": {"providerID": "test", "id": "m1"},
+        }));
+        let loading_identity = session_identity(&app, "local", None);
+        assert_eq!(
+            loading_identity
+                .agent
+                .as_ref()
+                .map(|(name, _)| name.as_str()),
+            Some("God")
+        );
+        assert_eq!(loading_identity.model.as_deref(), Some("test/Model 1"));
+        assert_eq!(session_status(&app, 0).label, "Loading session…");
+        assert!(!crate::rail::visible(&app, 140));
+
+        app.session_preview = None;
+        app.transcript.info = json!({"id": "ses_root", "title": "Root"});
+        app.transcript.messages = vec![json!({
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "god",
+            "content": []
+        })];
+        app.preferred_agents.insert(app.id.clone(), "god".into());
+        let from_message = session_identity(&app, "local", None);
+        assert_eq!(
+            from_message.agent.as_ref().map(|(name, _)| name.as_str()),
+            Some("God")
+        );
+        assert!(from_message.pending.is_empty());
+
+        app.preferred_agents.insert(app.id.clone(), "build".into());
+        let pending_switch = session_identity(&app, "local", None);
+        assert_eq!(pending_switch.pending, vec!["→ Build".to_owned()]);
+
+        app.preferred_agents.clear();
+        app.transcript.messages.clear();
+        let root_default = session_identity(&app, "local", None);
+        assert_eq!(
+            root_default.agent.as_ref().map(|(name, _)| name.as_str()),
+            Some("God")
+        );
+
+        app.transcript.info = json!({"id": "ses_child", "parentID": "ses_root", "title": "Child"});
+        let child_without_agent = session_identity(&app, "local", None);
+        assert!(child_without_agent.agent.is_none());
     }
 }

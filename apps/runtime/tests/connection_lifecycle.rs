@@ -3,7 +3,7 @@ mod support;
 use std::time::{Duration, Instant};
 use support::*;
 use tokio::time::timeout;
-use ycoding_client::{Client, Domain, Endpoint, Error, Scope, Subscription, from_json};
+use ycoding_client::{Client, Domain, Endpoint, Error, Location, Scope, Subscription, from_json};
 use ycoding_core::event_feed::{Data, Ephemeral};
 use ycoding_core::ycoding_schema::parse_json;
 use ycoding_protocol::connection::Budgets;
@@ -219,4 +219,228 @@ async fn lost_connection_ends_each_stream_once_and_a_new_connection_recovers() {
     health(&client).await.unwrap();
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_connect_create_reconnect_resync_and_protocol_rejection_log_safe_diagnostics() {
+    let _guard = EXCLUSIVE.lock().await;
+    let log = runtime_log();
+    let log_start = log.len();
+    let root =
+        std::env::temp_dir().join(format!("ycoding-local-diag-{}-project", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let canonical = std::fs::canonicalize(&root).unwrap();
+    let directory = canonical.to_str().unwrap().to_owned();
+    insert_project("prj_local_diag", &directory).await;
+
+    let secret = "local-secret-token";
+    let session_id = "ses_local_diag_retry";
+    let missing_id = "ses_local_diag_missing";
+    let server = start(
+        services(LocalAuth::with_password(secret), true),
+        standard().unwrap(),
+    )
+    .await;
+    let origin = format!("http://{}", server.address());
+    let endpoint = || Endpoint::explicit(&origin, Some(secret.into())).unwrap();
+
+    let first = Client::connect(endpoint()).await.unwrap();
+    let (_events, first_epoch) = global(&first).await;
+    let established = log
+        .wait_for(&[
+            "v5 connection established",
+            &format!("connection={first_epoch}"),
+            "revision=5",
+            "local_contract=",
+            "peer_contract=",
+            "elapsed_ms=",
+        ])
+        .await;
+    assert!(
+        established.contains("mapping=\"tracks\"") || established.contains("mapping=\"legacy\""),
+        "{established}"
+    );
+    assert!(established.contains("version="), "{established}");
+
+    let location = Scope::Location(Location {
+        directory: directory.clone(),
+        workspace_id: None,
+    });
+    let create_payload = || {
+        json(&format!(
+            r#"{{"payload":{{"id":"{session_id}","location":{{"directory":"{directory}"}}}}}}"#
+        ))
+    };
+    let created = first
+        .call("session.create", location.clone(), create_payload())
+        .await
+        .unwrap();
+    log.wait_for(&[
+        "v5 request settled",
+        "route=\"local\"",
+        &format!("connection={first_epoch}"),
+        "operation=\"session.create\"",
+        "outcome=\"success\"",
+        "elapsed_ms=",
+    ])
+    .await;
+
+    let missing = first
+        .call(
+            "session.get",
+            Scope::Session(missing_id.into()),
+            json(&format!(r#"{{"params":{{"sessionID":"{missing_id}"}}}}"#)),
+        )
+        .await;
+    assert!(missing.is_err());
+    log.wait_for(&[
+        "v5 request settled",
+        "route=\"local\"",
+        &format!("connection={first_epoch}"),
+        "operation=\"session.get\"",
+        "outcome=\"error\"",
+        "error_type=\"ycoding.v5.SessionNotFoundError\"",
+    ])
+    .await;
+
+    first.close("client_closed").await.unwrap();
+    log.wait_for(&[
+        "v5 peer closed the connection",
+        &format!("connection={first_epoch}"),
+        "initiator=\"peer\"",
+        "code=Some(1000)",
+        "reason=\"client_closed\"",
+        "uptime_ms=",
+    ])
+    .await;
+
+    let second = Client::connect(endpoint()).await.unwrap();
+    let (_events_after, second_epoch) = global(&second).await;
+    assert_ne!(first_epoch, second_epoch);
+    log.wait_for(&[
+        "v5 connection established",
+        &format!("connection={second_epoch}"),
+        "revision=5",
+    ])
+    .await;
+
+    let fetched = second
+        .call(
+            "session.get",
+            Scope::Session(session_id.into()),
+            json(&format!(r#"{{"params":{{"sessionID":"{session_id}"}}}}"#)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched, created);
+    log.wait_for(&[
+        "v5 request settled",
+        "route=\"local\"",
+        &format!("connection={second_epoch}"),
+        "operation=\"session.get\"",
+        "outcome=\"success\"",
+    ])
+    .await;
+
+    let _snapshot = second
+        .call(
+            "session.snapshot",
+            Scope::Session(session_id.into()),
+            json(&format!(
+                r#"{{"params":{{"sessionID":"{session_id}"}},"query":{{"limit":100}}}}"#
+            )),
+        )
+        .await
+        .unwrap();
+    log.wait_for(&[
+        "v5 request settled",
+        "route=\"local\"",
+        &format!("connection={second_epoch}"),
+        "operation=\"session.snapshot\"",
+        "outcome=\"success\"",
+    ])
+    .await;
+
+    let retried = second
+        .call("session.create", location, create_payload())
+        .await
+        .unwrap();
+    assert_eq!(
+        retried, created,
+        "retrying session.create with the same ID after reconnect must not create a duplicate"
+    );
+    log.wait_for(&[
+        "v5 request settled",
+        "route=\"local\"",
+        &format!("connection={second_epoch}"),
+        "operation=\"session.create\"",
+        "outcome=\"success\"",
+    ])
+    .await;
+
+    let listed = second
+        .call(
+            "session.list",
+            Scope::Machine,
+            json(&format!(r#"{{"query":{{"directory":"{directory}"}}}}"#)),
+        )
+        .await
+        .unwrap();
+    let Domain::Object(listed_fields) = listed else {
+        panic!("expected session.list result object");
+    };
+    let rows = listed_fields
+        .into_iter()
+        .find_map(|(key, value)| match value {
+            Domain::Object(inner) if String::from_utf16_lossy(&key) == "data" => {
+                inner.into_iter().find_map(|(k, v)| match v {
+                    Domain::List(items) if String::from_utf16_lossy(&k) == "data" => Some(items),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("session.list data.data array");
+    let matching = rows
+        .into_iter()
+        .filter(|row| match row {
+            Domain::Object(fields) => fields.iter().any(|(k, v)| match v {
+                Domain::Text(units) => {
+                    String::from_utf16_lossy(k) == "id"
+                        && String::from_utf16_lossy(units) == session_id
+                }
+                _ => false,
+            }),
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        matching, 1,
+        "session.create retry must leave exactly one session"
+    );
+
+    let mut malformed =
+        support::Client::open(server.address(), &[("authorization", basic(secret))])
+            .await
+            .unwrap();
+    malformed.socket.send_binary(&[0xff, 0xff, 0xff]).await;
+    assert_eq!(malformed.closed().await.0, 1002);
+    log.wait_for(&["closing v5 connection", "initiator=\"local\"", "code=1002"])
+        .await;
+
+    health(&second)
+        .await
+        .expect("sibling local client stays healthy after peer 1002 close");
+    second.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+
+    let captured = log.since(log_start);
+    for forbidden in [secret, session_id, missing_id, directory.as_str()] {
+        assert!(
+            !captured.contains(forbidden),
+            "diagnostic logs must redact {forbidden:?}:\n{captured}"
+        );
+    }
 }

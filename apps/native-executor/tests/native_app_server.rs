@@ -502,7 +502,6 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
                 fetch: false,
                 user_agent: "fixture".into(),
             },
-            cursor: None,
             steer: None,
             ripgrep: "rg".into(),
             meeting: false,

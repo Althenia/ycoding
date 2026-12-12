@@ -31,7 +31,7 @@ const skipsPreparation = "needs.release-target.outputs.target != 'prepare'"
 const packagesAppleRuntime = `${targetIs("full")} || ${targetIs("desktop")}`
 const completeNativeSet = `${targetIs("full")} || ${targetIs("prepare")}`
 const needsNativeCompile = "steps.prepared.outputs.usable != 'true'"
-const defaultBranchDispatch = "github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+const defaultBranchDispatch = "(github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
 const tuiPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} }}`
 const desktopPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/desktop-v') && ${targetIs("desktop")} }}`
 const webDeployment = `\${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} && needs.release-tui.result == 'success' && ${webOptIn} }}`
@@ -789,7 +789,7 @@ test("one release run gates publication and deployment on its own verification a
   const jobs = workflow.split("\njobs:\n")[1]!.split(/(?:^|\n)  ([\w-]+):\n/).slice(1)
   const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v')"
   const dependencies = [
-    ["release-target", "resolve release target", undefined, `\${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (${releaseTag})) }}`],
+    ["release-target", "resolve release target", undefined, `\${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (${releaseTag} || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}`],
     ["verify-source", "verify release source (${{ matrix.suite }})", "release-target", skipsPreparation],
     [darwinJob, "build Apple Silicon release packages", "release-target", buildsAppleRuntime],
     ["finalize-release", "finalize release archives and checksums", `[release-target, verify-source, ${darwinJob}]`, buildsDesktop],
@@ -849,6 +849,8 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
     'codesign --verify --strict -R "$requirement" "$RUNNER_TEMP/release-runtime/ycoding-runtime"',
     'shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json"',
     `printf 'receipt-sha256=%s\\n' "$digest" >> "$GITHUB_OUTPUT"`,
+    `install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"`,
+    `codesign --sign ${signer} --force --timestamp=none --identifier app.ycoding.chrome-host "$host"`,
   ].map((command) => stage.indexOf(command))
   expect(stage).toContain(`requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"${signer}"'`)
   expect(stages.every((index) => index >= 0)).toBe(true)
@@ -858,7 +860,7 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
   expect(upload).toContain("name: release-runtime-darwin-arm64-${{ github.run_attempt }}")
   expect(upload).toContain("if-no-files-found: error")
   expect(jobStep(darwinJob, "Upload Apple Silicon release runtime").with?.path).toBe(
-    "${{ runner.temp }}/release-runtime/ycoding-runtime\n${{ runner.temp }}/release-runtime/receipt.json\n",
+    "${{ runner.temp }}/release-runtime/ycoding-runtime\n${{ runner.temp }}/release-runtime/ycoding-chrome-host\n${{ runner.temp }}/release-runtime/receipt.json\n",
   )
   const order = prerequisites.map((name) => darwinBuild.indexOf(`- name: ${name}\n`))
   expect(order).toEqual([...order].sort((a, b) => a - b))
@@ -874,6 +876,8 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
   expect(darwinStep("Stage native executables")).toContain(String.raw`codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"`)
   expect(darwinStep("Build desktop app")).toContain("YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime\n")
   expect(darwinStep("Verify packaged macOS signatures")).toContain('cmp "$payload/ycoding-runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
+  expect(darwinStep("Verify packaged macOS signatures")).toContain('cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/release-runtime/ycoding-chrome-host"')
+  expect(darwinStep("Stage native executables")).toContain(String.raw`codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-chrome-host"`)
   expect(darwinStep("Verify archived Desktop signatures")).toContain('cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
 })
 
@@ -903,7 +907,7 @@ test.each(["complete", "missing executable", "wrong architecture"] as const)("a 
     const output = path.join(directory, "output")
     fs.writeFileSync(output, "")
     fs.mkdirSync(path.join(directory, "launchers"))
-    for (const binary of ["ycoding-runtime", "launchers/ycoding-desktop", "launchers/ycoding-tui"]) {
+    for (const binary of ["ycoding-runtime", "ycoding-chrome-host", "launchers/ycoding-desktop", "launchers/ycoding-tui"]) {
       if (state === "missing executable" && binary.endsWith("ycoding-tui")) continue
       fs.writeFileSync(path.join(directory, binary), state === "wrong architecture" && binary.endsWith("ycoding-runtime") ? "x86_64\n" : "arm64\n", { mode: 0o755 })
     }
@@ -1250,6 +1254,7 @@ test.each([
   ["a web-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0" }, "web", ["types", "web"]],
   ["a tag push that ignores a stray target input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0", REQUESTED_RELEASE_TARGET: "desktop" }, "web", ["types", "web"]],
   ["a tag push that ignores the preparation input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v0.13.7", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main" }, "full", fullSuites],
+  ["a release-note push to the default branch", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main", RELEASE_DEFAULT_BRANCH: "main" }, "prepare", []],
   ["a manual run without a target", { GITHUB_EVENT_NAME: "workflow_dispatch" }, "full", fullSuites],
   ["a manual full run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full" }, "full", fullSuites],
   ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, "desktop", fullSuites.filter((suite) => suite !== "web")],
@@ -1273,7 +1278,7 @@ test.each([
 ] as const)("manual preparation refuses %s before selecting any jobs", (_, ref, branch) => {
   const result = releaseTarget({ GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: ref, REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: branch })
   expect(result.exitCode).toBe(1)
-  expect(result.stderr).toBe("Release cache preparation requires a manual run on the default branch\n")
+  expect(result.stderr).toBe("Release cache preparation requires a run on the default branch\n")
   expect(result.output).toBe("")
 })
 
@@ -1393,7 +1398,7 @@ test("preparation builds the full unsigned native set without running Desktop pa
   ])
   const conditional = Object.fromEntries(steps.filter((step) => step.if !== undefined).map((step) => [step.name, step.if]))
   expect(conditional).toEqual({
-    "Verify release tag provenance": "github.event_name == 'push'",
+    "Verify release tag provenance": "github.event_name == 'push' && needs.release-target.outputs.target != 'prepare'",
     "Restore prepared Apple Silicon executables": "steps.native-key.outcome == 'success'",
     "Check prepared Apple Silicon executables": "steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'",
     "Compile native release launchers": needsNativeCompile,

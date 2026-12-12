@@ -104,11 +104,23 @@ fn calls(part: &JsonValue) -> Vec<JsonValue> {
     let Some(state) = field(part, "state") else {
         return Vec::new();
     };
+    let executed = field(part, "executed") == Some(&JsonValue::Bool(true));
     if string(part, "name") == Some("execute") {
         return field(state, "structured")
             .and_then(|structured| field(structured, "toolCalls"))
             .and_then(|value| match value {
-                JsonValue::Array(calls) => Some(calls.clone()),
+                JsonValue::Array(calls) => Some(
+                    calls
+                        .iter()
+                        .cloned()
+                        .map(|mut call| {
+                            if executed && let JsonValue::Object(map) = &mut call {
+                                map.insert("executed".into(), JsonValue::Bool(true));
+                            }
+                            call
+                        })
+                        .collect(),
+                ),
                 _ => None,
             })
             .unwrap_or_default();
@@ -120,7 +132,13 @@ fn calls(part: &JsonValue) -> Vec<JsonValue> {
     if let Some(name) = field(part, "name") {
         state.insert("name".into(), name.clone());
     }
+    if executed {
+        state.insert("executed".into(), JsonValue::Bool(true));
+    }
     vec![JsonValue::Object(state)]
+}
+fn local_shell(call: &JsonValue) -> bool {
+    string(call, "name") == Some("shell") && field(call, "executed") != Some(&JsonValue::Bool(true))
 }
 fn change(call: &JsonValue) -> bool {
     string(call, "status") == Some("completed")
@@ -172,7 +190,7 @@ pub(crate) fn check_rejection(
     let mut unmet = Vec::new();
     for check in checks {
         let latest = calls.iter().rposition(|(_, call)| {
-            string(call, "name") == Some("shell")
+            local_shell(call)
                 && matches!(string(call, "status"), Some("completed" | "error"))
                 && field(call, "input")
                     .and_then(|input| string(input, "command"))
@@ -221,7 +239,7 @@ pub(crate) fn change_rejection(
     };
     if calls[last_change..]
         .iter()
-        .any(|(_, call)| string(call, "name") == Some("shell") && passed(call))
+        .any(|(_, call)| local_shell(call) && passed(call))
     {
         return Ok(None);
     }
@@ -365,11 +383,43 @@ pub fn verification(messages: &[session_message::Info]) -> &'static str {
     };
     if calls
         .iter()
-        .rposition(|call| string(call, "name") == Some("shell"))
+        .rposition(local_shell)
         .is_some_and(|index| index > last)
     {
         "Verification: a check ran after the latest file change; confirm it passed before completion."
     } else {
         "Verification: files changed or rework opened after the latest check; the next step must run the checks that verify them."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verification;
+    use ycoding_schema::{DomainDecode, parse_json, session_message};
+
+    fn assistant(parts: &str) -> session_message::Info {
+        session_message::Info::decode(
+            &parse_json(&format!(
+                r#"{{"id":"msg_1","type":"assistant","time":{{"created":1}},"agent":"build","model":{{"providerID":"antigravity","id":"gemini-4-neon"}},"content":[{parts}]}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn provider_executed_shell_does_not_satisfy_goal_verification() {
+        let edit = r#"{"type":"tool","id":"call_edit","name":"edit","time":{"created":1,"completed":2},"state":{"status":"completed","input":{},"structured":{},"content":[]}}"#;
+        let provider_shell = r#"{"type":"tool","id":"call_shell_remote","name":"shell","executed":true,"time":{"created":3,"completed":4},"state":{"status":"completed","input":{"command":"cargo test"},"structured":{"exit":0},"content":[]}}"#;
+        let local_shell = r#"{"type":"tool","id":"call_shell_local","name":"shell","time":{"created":5,"completed":6},"state":{"status":"completed","input":{"command":"cargo test"},"structured":{"exit":0},"content":[]}}"#;
+
+        assert_eq!(
+            verification(&[assistant(&format!("{edit},{provider_shell}"))]),
+            "Verification: files changed or rework opened after the latest check; the next step must run the checks that verify them."
+        );
+        assert_eq!(
+            verification(&[assistant(&format!("{edit},{provider_shell},{local_shell}"))]),
+            "Verification: a check ran after the latest file change; confirm it passed before completion."
+        );
     }
 }

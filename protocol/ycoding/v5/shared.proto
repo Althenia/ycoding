@@ -186,6 +186,16 @@ message Location_Info_project {
   required LosslessString directory = 2;
 }
 
+enum Model_Speed_tier {
+  MODEL_SPEED_TIER_FAST = 1 [(ycoding.v5.domain_label) = "fast"];
+  MODEL_SPEED_TIER_ULTRAFAST = 2 [(ycoding.v5.domain_label) = "ultrafast"];
+}
+
+message Model_Speed {
+  required LosslessString base = 1;
+  required Model_Speed_tier tier = 2;
+}
+
 message Model_Ref {
   required LosslessString id = 1;
   required LosslessString providerID = 2;

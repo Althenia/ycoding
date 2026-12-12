@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
-import { access, mkdir, readdir, readFile, writeFile } from "node:fs/promises"
+import { access, rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { base64UrlEncode, sha256Hex } from "../../src/auth/crypto"
+import { createLocalWorker, migrateLocal, queryLocal, reservePort, startLocalWorker, type LocalWorker } from "../support/local-worker"
 
 const repository = resolve(import.meta.dirname, "../../../..")
 const cloudflare = join(repository, "infra/cloudflare")
-const wrangler = join(repository, "node_modules/.bin/wrangler")
 const accounts = ["owner", "other"] as const
 
 export function record(value: unknown): value is Record<string, unknown> {
@@ -23,14 +23,8 @@ export function isolatedEnvironment(root: string) {
   }
 }
 
-export async function startWorker(root: string, assetsDirectory?: string) {
-  await mkdir(root, { recursive: true })
-  const persist = join(root, "state")
-  const config = join(root, "wrangler.json")
-  const source: unknown = Bun.JSONC.parse(await readFile(join(cloudflare, "wrangler.jsonc"), "utf8"))
-  assert.ok(record(source) && typeof source.main === "string" && typeof source.compatibility_date === "string")
-  assert.ok(record(source.assets) && typeof source.assets.directory === "string")
-  const directory = assetsDirectory ?? resolve(cloudflare, source.assets.directory)
+export async function startWorker(_root: string, assetsDirectory?: string) {
+  const directory = assetsDirectory ?? join(repository, "apps/web/dist")
   await access(join(directory, "index.html"))
   const generated = await crypto.subtle.generateKey(
     { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
@@ -58,106 +52,43 @@ export async function startWorker(root: string, assetsDirectory?: string) {
     },
   })
   const issuer = oidc.url.origin
-  const env = { ...isolatedEnvironment(root), WRANGLER_SEND_METRICS: "false", WRANGLER_HIDE_BANNER: "true", CI: "1" }
-  const database = "relay-acceptance"
-  const d1 = async (...args: string[]) => {
-    const child = Bun.spawn(
-      [wrangler, "d1", "execute", database, "--local", "--config", config, "--persist-to", persist, "--json", ...args],
-      {
-        cwd: root,
-        env,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    )
-    const [code, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ])
-    assert.equal(code, 0, `local fixture D1 command failed: ${stderr}\n${stdout}`)
-    const result: unknown = JSON.parse(stdout)
-    assert.ok(Array.isArray(result) && result.every(record))
-    return result
-  }
-  let worker: ReturnType<typeof Bun.spawn> | undefined
+  let local: LocalWorker | undefined
+  let worker: Awaited<ReturnType<typeof startLocalWorker>> | undefined
   const close = async () => {
     await oidc.stop(true)
-    if (!worker) return
-    worker.kill("SIGTERM")
+    worker?.kill("SIGTERM")
     const timer = setTimeout(() => worker?.kill("SIGKILL"), 5000)
     try {
-      await worker.exited
+      await worker?.exited
     } finally {
       clearTimeout(timer)
     }
+    if (local) await rm(local.root, { recursive: true, force: true })
   }
   try {
-    await writeFile(
-      config,
-      JSON.stringify({
-        name: "ycoding-relay-acceptance",
-        main: resolve(cloudflare, source.main),
-        compatibility_date: source.compatibility_date,
-        assets: { ...source.assets, directory },
-        durable_objects: source.durable_objects,
-        exports: source.exports,
-        d1_databases: [{ binding: "DB", database_name: database, database_id: crypto.randomUUID() }],
-        vars: {
-          GOOGLE_CLIENT_ID: "local-test",
-          GOOGLE_CLIENT_SECRET: "local-test",
-          GOOGLE_ALLOWED_EMAILS: accounts.map((account) => `${account}@example.invalid`).join(","),
-          GOOGLE_ISSUER: issuer,
-          GOOGLE_AUTHORIZATION_ENDPOINT: `${issuer}/authorize`,
-          GOOGLE_TOKEN_ENDPOINT: `${issuer}/token`,
-          GOOGLE_JWKS_URI: `${issuer}/certs`,
-        },
-      }),
-    )
-    const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } })
-    const port = listener.port
-    listener.stop(true)
-    const origin = `http://127.0.0.1:${port}`
-    worker = Bun.spawn(
-      [
-        wrangler,
-        "dev",
-        "--local",
-        "--config",
-        config,
-        "--persist-to",
-        persist,
-        "--ip",
-        "127.0.0.1",
-        "--port",
-        String(port),
-        "--inspector-port",
-        "0",
-      ],
-      {
-        cwd: root,
-        env,
-        stdin: "ignore",
-        stdout: "inherit",
-        stderr: "inherit",
+    local = await createLocalWorker({
+      name: "ycoding-relay-acceptance",
+      publicDir: directory,
+      vars: {
+        GOOGLE_CLIENT_ID: "local-test",
+        GOOGLE_CLIENT_SECRET: "local-test",
+        GOOGLE_ALLOWED_EMAILS: accounts.map((account) => `${account}@example.invalid`).join(","),
+        GOOGLE_ISSUER: issuer,
+        GOOGLE_AUTHORIZATION_ENDPOINT: `${issuer}/authorize`,
+        GOOGLE_TOKEN_ENDPOINT: `${issuer}/token`,
+        GOOGLE_JWKS_URI: `${issuer}/certs`,
       },
-    )
-    await eventually("local workerd readiness", async () => {
-      assert.equal(worker?.exitCode, null, "Wrangler exited during startup")
-      const response = await fetch(`${origin}/health`, {
-        signal: AbortSignal.timeout(1000),
-      }).catch(() => undefined)
-      return response?.status === 200 ? true : undefined
     })
+    const database = local
+    const port = await reservePort()
+    const origin = `http://127.0.0.1:${port}`
+    worker = await startLocalWorker(database, port)
     return {
       origin,
       assetsDirectory: directory,
       close,
       async initializeDatabase() {
-        const ddl = join(cloudflare, "migrations")
-        for (const file of (await readdir(ddl)).filter((name) => name.endsWith(".sql")).sort())
-          await d1("--file", join(ddl, file))
+        await migrateLocal(database, join(cloudflare, "migrations"))
       },
       async signIn(account: (typeof accounts)[number], returnPath = "/remote/") {
         const startURL = new URL("/api/auth/google/start", origin)
@@ -168,8 +99,8 @@ export async function startWorker(root: string, assetsDirectory?: string) {
         const state = new URL(start.headers.get("location") ?? "").searchParams.get("state")
         assert.ok(state)
         const transaction = await sha256Hex(oauth.slice("yc_oauth=".length))
-        const [query] = await d1("--command", `SELECT nonce FROM oauth_transaction WHERE id = '${transaction}'`)
-        const rows = query?.results
+        const [query]: unknown[] = JSON.parse(await queryLocal(database, `SELECT nonce FROM oauth_transaction WHERE id = '${transaction}'`))
+        const rows = record(query) ? query.results : undefined
         const row: unknown = Array.isArray(rows) ? rows[0] : undefined
         const nonce = record(row) ? row.nonce : undefined
         assert.ok(typeof nonce === "string" && nonce, "OAuth start must persist a nonce in local D1")

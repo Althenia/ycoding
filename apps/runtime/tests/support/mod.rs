@@ -280,7 +280,7 @@ pub fn world() -> &'static World {
     })
 }
 
-fn message(session: &str, id: &str, kind: &str, seq: i64, data: &str) -> session::Message {
+pub fn message(session: &str, id: &str, kind: &str, seq: i64, data: &str) -> session::Message {
     session::Message {
         id: id.into(),
         session_id: session.into(),
@@ -1448,6 +1448,15 @@ pub fn runtime_log() -> &'static RuntimeLog {
 }
 
 impl RuntimeLog {
+    pub fn len(&self) -> usize {
+        self.lines.lock().unwrap().len()
+    }
+
+    pub fn since(&self, offset: usize) -> String {
+        let bytes = self.lines.lock().unwrap();
+        String::from_utf8_lossy(&bytes[offset.min(bytes.len())..]).into_owned()
+    }
+
     pub fn line(&self, expected: &[&str]) -> Option<String> {
         String::from_utf8_lossy(&self.lines.lock().unwrap())
             .lines()

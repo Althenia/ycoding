@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "089ac3e7f9dc94fcfbeb76f96229f3a2877c51eff154b8430988ad2c65b99860"
+export const CONTRACT_DIGEST = "bbf03e6c2cebb34b9c1fede428225f0f71ca9cde14af401420e7927b4b7077e8"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -2481,6 +2481,27 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.LosslessString",
+      },
+    ],
+  },
+  "ycoding.v5.Model_Speed": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "base",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "tier",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Model_Speed_tier",
       },
     ],
   },
@@ -50001,6 +50022,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.Connector_Catalog_modelsItem_profiles",
       },
+      {
+        tag: 8,
+        name: "speed",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Model_Speed",
+      },
     ],
   },
   "ycoding.v5.Connector_Catalog_modelsItem_variants": {
@@ -81430,6 +81459,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.Model_Info_limit",
       },
+      {
+        tag: 20,
+        name: "speed",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Model_Speed",
+      },
     ],
   },
   "ycoding.v5.Model_Info_settings": {
@@ -85332,6 +85369,7 @@ export const enums = {
   "ycoding.v5.SessionUsageReportQuery_group": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
   "ycoding.v5.SessionUsageReportQuery_sort": [1, 2, 3, 4, 5, 6, 7, 8, 9],
   "ycoding.v5.SessionUsageReportQuery_order": [1, 2],
+  "ycoding.v5.Model_Speed_tier": [1, 2],
   "ycoding.v5.SessionNotFoundError__tag": [1],
   "ycoding.v5.ForbiddenError__tag": [1],
   "ycoding.v5.Pty_status": [1, 2],

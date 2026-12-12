@@ -3,8 +3,8 @@ use crate::{
     cache::{Capabilities, Hint, ThinkingMode, anthropic_capabilities},
     json::{self, get, s},
     llm::{
-        BlockEvent, DeltaEvent, Event, Finish, FinishReason, Media, MediaData, Part, Request, Role,
-        ToolCall, ToolChoice, ToolInputEvent, ToolResult, ToolResultValue, Usage,
+        BlockEvent, DeltaEvent, Event, Finish, FinishReason, Media, MediaData, Message, Part,
+        Request, Role, ToolCall, ToolChoice, ToolInputEvent, ToolResult, ToolResultValue, Usage,
     },
     provider_error::{Failure, classify},
     route::{Executor, Prepared, Protocol, StreamParser},
@@ -114,6 +114,7 @@ impl Protocol for AnthropicMessages {
 struct Breakpoints {
     remaining: usize,
     dropped: usize,
+    seen_five_minute: bool,
 }
 impl Breakpoints {
     fn attach(&mut self, mut block: JsonValue, hint: Option<&Hint>) -> JsonValue {
@@ -124,8 +125,10 @@ impl Breakpoints {
             }
             self.remaining -= 1;
             let mut control = json::object([("type", s("ephemeral"))]);
-            if hint.one_hour() {
+            if hint.one_hour() && !self.seen_five_minute {
                 json::set(&mut control, "ttl", s("1h"));
+            } else {
+                self.seen_five_minute = true;
             }
             json::set(&mut block, "cache_control", control);
         }
@@ -159,6 +162,131 @@ fn append_user(
         ("role", s("user")),
         ("content", JsonValue::Array(content)),
     ]));
+}
+// A content-bearing system group must follow a user turn and precede an
+// assistant turn or end the array; empty effort-only directives are judged
+// with the group they touch. An update followed by user input before any
+// assistant turn moves after that input so it keeps system authority; an
+// update that cannot follow a user turn stays in place for wrapping, which
+// keeps already-sent wrapped history byte-identical.
+pub(crate) fn place_system_updates(messages: &[Message]) -> Vec<(&Message, bool)> {
+    let directive = |message: &&Message| message.role == Role::System && message.content.is_empty();
+    let mut placed = Vec::with_capacity(messages.len());
+    let mut held = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::System || message.content.is_empty() {
+            if message.role == Role::Assistant {
+                placed.append(&mut held);
+            }
+            placed.push((message, false));
+            continue;
+        }
+        let follows = messages[..index]
+            .iter()
+            .rev()
+            .find(|message| !directive(message))
+            .is_some_and(|message| matches!(message.role, Role::User | Role::Tool | Role::System));
+        let precedes = messages[index + 1..]
+            .iter()
+            .find(|message| message.role != Role::System)
+            .is_none_or(|message| message.role == Role::Assistant);
+        if follows && !precedes {
+            held.push((message, true));
+            continue;
+        }
+        if follows {
+            placed.append(&mut held);
+        }
+        placed.push((message, follows));
+    }
+    placed.append(&mut held);
+    placed
+}
+pub(crate) fn wrap_system<'a>(texts: impl Iterator<Item = &'a LosslessString>) -> LosslessString {
+    let mut units = Vec::new();
+    for (i, text) in texts.enumerate() {
+        if i > 0 {
+            units.push(10);
+        }
+        for unit in text.code_units() {
+            match unit {
+                38 => units.extend("&amp;".encode_utf16()),
+                60 => units.extend("&lt;".encode_utf16()),
+                62 => units.extend("&gt;".encode_utf16()),
+                _ => units.push(unit),
+            }
+        }
+    }
+    LosslessString::from_utf16(
+        "<system-update>\n"
+            .encode_utf16()
+            .chain(units)
+            .chain("\n</system-update>".encode_utf16())
+            .collect(),
+    )
+}
+// Pair repair drops messages after lowering. A system update stranded before
+// user input moves after it; one left without a preceding user turn and with
+// no user input after it is wrapped as user text.
+pub(crate) fn place_repaired_system(messages: Vec<JsonValue>) -> Vec<JsonValue> {
+    let role = |message: &JsonValue| get(message, "role").and_then(json::text).map(str::to_owned);
+    let content = |message: &JsonValue| {
+        get(message, "content")
+            .and_then(json::array)
+            .unwrap_or(&[])
+            .to_vec()
+    };
+    let roles = messages.iter().map(role).collect::<Vec<_>>();
+    let mut placed: Vec<JsonValue> = Vec::with_capacity(messages.len());
+    let mut held = Vec::new();
+    for (index, message) in messages.into_iter().enumerate() {
+        let blocks = content(&message);
+        if roles[index].as_deref() != Some("system") || blocks.is_empty() {
+            if roles[index].as_deref() == Some("assistant") {
+                placed.append(&mut held);
+            }
+            placed.push(message);
+            continue;
+        }
+        let next = roles[index + 1..]
+            .iter()
+            .find(|role| role.as_deref() != Some("system"));
+        if next.is_some_and(|role| role.as_deref() == Some("user")) {
+            held.push(message);
+            continue;
+        }
+        let follows = placed
+            .iter()
+            .rev()
+            .find(|message| {
+                role(message).as_deref() != Some("system") || !content(message).is_empty()
+            })
+            .is_some_and(|message| matches!(role(message).as_deref(), Some("user" | "system")));
+        if follows {
+            placed.append(&mut held);
+            placed.push(message);
+            continue;
+        }
+        let texts = blocks
+            .iter()
+            .filter_map(|block| get(block, "text").and_then(json::string))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut block = text_block(wrap_system(texts.iter()));
+        if let Some(control) = blocks
+            .iter()
+            .rev()
+            .find_map(|block| get(block, "cache_control"))
+        {
+            json::set(&mut block, "cache_control", control.clone());
+        }
+        placed.push(json::object([
+            ("role", s("user")),
+            ("content", JsonValue::Array(vec![block])),
+        ]));
+    }
+    placed.append(&mut held);
+    placed
 }
 fn server_type(name: &LosslessString) -> Option<&'static str> {
     match name.as_str() {
@@ -201,6 +329,12 @@ fn thinking(request: &Request, capabilities: &Capabilities) -> Result<Option<Jso
                     "Anthropic model {} requires adaptive thinking",
                     request.model.id.as_str().unwrap_or("")
                 )));
+            }
+            if capabilities.family == "sonnet"
+                && capabilities.generation == Some(5)
+                && capabilities.minor == Some(5)
+            {
+                return Ok(Some(json::object([("type", s("between_tools"))])));
             }
             if let Some(maximum) = capabilities.disable_thinking_max_effort
                 && let Some(effort) = options(request)
@@ -250,6 +384,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let mut breakpoints = Breakpoints {
         remaining: 4,
         dropped: 0,
+        seen_five_minute: false,
     };
     let tools = if request.tools.is_empty() {
         None
@@ -292,7 +427,16 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let mut messages = Vec::new();
     let mut pending = Vec::new();
     let mut last_user_volatile = false;
-    for (index, message) in request.messages.iter().enumerate() {
+    let placed = if capabilities.mid_conversation_system {
+        place_system_updates(&request.messages)
+    } else {
+        request
+            .messages
+            .iter()
+            .map(|message| (message, false))
+            .collect()
+    };
+    for (message, native) in placed {
         if let Some(effort) = crate::effort::update(message, crate::effort::Provider::Anthropic) {
             let valid = ["low", "medium", "high", "xhigh", "max"].contains(&effort)
                 || crate::effort::openrouter_endpoint(&request.model.route.endpoint.base_url)
@@ -333,18 +477,6 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let previous = index
-                .checked_sub(1)
-                .and_then(|index| request.messages.get(index));
-            let native = capabilities.mid_conversation_system
-                && previous.is_some_and(|message| {
-                    matches!(message.role, Role::User | Role::Tool | Role::System)
-                        || message.role == Role::Assistant
-                            && matches!(
-                                message.content.last(),
-                                Some(Part::ToolCall(call)) if call.provider_executed == Some(true)
-                            )
-                });
             if native {
                 last_user_volatile = false;
                 messages.push(json::object([
@@ -363,27 +495,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                     ),
                 ]));
             } else {
-                let mut units = Vec::new();
-                for (i, part) in parts.iter().enumerate() {
-                    if i > 0 {
-                        units.push(10);
-                    }
-                    for unit in part.text.code_units() {
-                        match unit {
-                            38 => units.extend("&amp;".encode_utf16()),
-                            60 => units.extend("&lt;".encode_utf16()),
-                            62 => units.extend("&gt;".encode_utf16()),
-                            _ => units.push(unit),
-                        }
-                    }
-                }
-                let text = LosslessString::from_utf16(
-                    "<system-update>\n"
-                        .encode_utf16()
-                        .chain(units)
-                        .chain("\n</system-update>".encode_utf16())
-                        .collect(),
-                );
+                let text = wrap_system(parts.iter().map(|part| &part.text));
                 append_user(
                     &mut messages,
                     &mut last_user_volatile,
@@ -1063,19 +1175,30 @@ impl Parser {
                     .and_then(|error| get(error, "type"))
                     .and_then(json::text)
                     .filter(|value| !value.is_empty());
+                let details_code = error
+                    .and_then(|error| get(error, "details"))
+                    .and_then(|details| get(details, "error_code"))
+                    .and_then(json::text)
+                    .filter(|value| !value.is_empty());
                 let message = error
                     .and_then(|error| get(error, "message"))
                     .and_then(json::text)
                     .filter(|value| !value.is_empty());
-                let message = match (kind, message) {
-                    (Some(kind), Some(message)) => format!("{kind}: {message}"),
+                let code = details_code.or(kind);
+                let message = match (code, message) {
+                    (Some(code), Some(message)) => format!("{code}: {message}"),
                     (None, Some(message)) => message.into(),
-                    (Some(kind), None) => kind.into(),
+                    (Some(code), None) => code.into(),
                     _ => "Anthropic Messages stream error".into(),
                 };
+                let request_id = get(event, "request_id")
+                    .and_then(json::text)
+                    .filter(|value| !value.is_empty());
+                let provider_metadata = request_id.and_then(|id| metadata("requestId", s(id)));
                 return Err(classify(Failure {
                     message,
-                    code: kind.map(String::from),
+                    code: code.map(String::from),
+                    provider_metadata,
                     ..Failure::default()
                 }));
             }
@@ -1122,6 +1245,16 @@ impl Parser {
             }
             json::set(&mut decoded, "cache_creation", value);
         }
+        if let Some(details) = get(raw, "output_tokens_details") {
+            let mut value = json::empty();
+            if let Some(field) = get(details, "thinking_tokens") {
+                json::set(&mut value, "thinking_tokens", field.clone());
+            }
+            if matches!(details, JsonValue::Null) {
+                value = JsonValue::Null;
+            }
+            json::set(&mut decoded, "output_tokens_details", value);
+        }
         let creation = json::merge(
             get(&native, "cache_creation")
                 .filter(|value| matches!(value, JsonValue::Object(_)))
@@ -1130,9 +1263,20 @@ impl Parser {
                 .filter(|value| matches!(value, JsonValue::Object(_)))
                 .unwrap_or(&json::empty()),
         );
+        let output_details = json::merge(
+            get(&native, "output_tokens_details")
+                .filter(|value| matches!(value, JsonValue::Object(_)))
+                .unwrap_or(&json::empty()),
+            get(&decoded, "output_tokens_details")
+                .filter(|value| matches!(value, JsonValue::Object(_)))
+                .unwrap_or(&json::empty()),
+        );
         native = json::merge(&native, &decoded);
         if matches!(&creation,JsonValue::Object(fields) if !fields.is_empty()) {
             json::set(&mut native, "cache_creation", creation);
+        }
+        if matches!(&output_details,JsonValue::Object(fields) if !fields.is_empty()) {
+            json::set(&mut native, "output_tokens_details", output_details);
         }
         let previous = self.usage.clone().unwrap_or_default();
         let count = |key: &str| {
@@ -1146,7 +1290,14 @@ impl Parser {
         let write = count("cache_creation_input_tokens").or(previous.cache_write_input_tokens);
         let output = get(raw, "output_tokens")
             .and_then(json::number)
+            .filter(|number| number.is_finite() && *number >= 0.0)
             .or(previous.output_tokens);
+        let thinking = get(raw, "output_tokens_details")
+            .and_then(|details| get(details, "thinking_tokens"))
+            .and_then(json::number)
+            .filter(|number| number.is_finite() && *number >= 0.0)
+            .or(previous.reasoning_tokens)
+            .filter(|thinking| output.is_none_or(|output| *thinking <= output));
         let input = crate::route::sum_tokens(&[non_cached, read, write]);
         self.usage = Some(Usage {
             input_tokens: input,
@@ -1154,8 +1305,10 @@ impl Parser {
             cache_read_input_tokens: read,
             cache_write_input_tokens: write,
             output_tokens: output,
+            reasoning_tokens: thinking,
             total_tokens: crate::route::sum_tokens(&[input, output]),
-            output_may_include_unreported_reasoning: self.unreported.then_some(true),
+            output_may_include_unreported_reasoning: (self.unreported && thinking.is_none())
+                .then_some(true),
             provider_metadata: Some(json::object([("anthropic", native)])),
             ..Usage::default()
         });
@@ -1175,6 +1328,7 @@ impl StreamParser for Parser {
             .filter(|usage| {
                 usage.input_tokens.is_some()
                     || usage.output_tokens.is_some()
+                    || usage.reasoning_tokens.is_some()
                     || usage
                         .provider_metadata
                         .as_ref()
@@ -1220,9 +1374,16 @@ fn validate_event(event: &JsonValue) -> Result<(), Error> {
                         &[],
                     )
             })
+            && get(value, "output_tokens_details").is_none_or(|value| {
+                matches!(value, JsonValue::Null)
+                    || (matches!(value, JsonValue::Object(_))
+                        && get(value, "thinking_tokens").is_none_or(|value| {
+                            matches!(value, JsonValue::Number(_) | JsonValue::Null)
+                        }))
+            })
     }
     let valid = get(event, "type").is_some_and(|value| matches!(value, JsonValue::String(_)))
-        && fields(event, &[], &["index"], &[])
+        && fields(event, &[], &["index"], &["request_id"])
         && get(event, "message").is_none_or(|value| {
             matches!(value, JsonValue::Object(_)) && get(value, "usage").is_none_or(usage)
         })
@@ -1253,7 +1414,12 @@ fn validate_event(event: &JsonValue) -> Result<(), Error> {
                 &["stop_reason", "stop_sequence"],
             )
         })
-        && get(event, "error").is_none_or(|value| fields(value, &["type", "message"], &[], &[]));
+        && get(event, "error").is_none_or(|value| {
+            fields(value, &["type", "message"], &[], &[])
+                && get(value, "details").is_none_or(|details| {
+                    matches!(details, JsonValue::Null) || fields(details, &[], &[], &["error_code"])
+                })
+        });
     if valid {
         Ok(())
     } else {

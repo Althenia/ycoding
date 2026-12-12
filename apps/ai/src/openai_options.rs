@@ -21,6 +21,11 @@ pub fn store(request: &Request) -> Option<bool> {
 pub fn gpt56(model: &LosslessString) -> bool {
     cache::supports_prompt_cache_breakpoints("openai-responses", model.as_str().unwrap_or(""))
 }
+pub fn gpt62(model: &LosslessString) -> bool {
+    let id = model.as_str().unwrap_or("").to_lowercase();
+    let id = id.rsplit('/').next().unwrap_or("");
+    id == "gpt-6.2" || id.starts_with("gpt-6.2-")
+}
 pub fn breakpoints(request: &Request) -> bool {
     cache::supports_prompt_cache_breakpoints(
         &request.model.route.id,
@@ -46,9 +51,13 @@ pub fn cache_options(request: &Request) -> Option<JsonValue> {
     let mode = get(value, "mode")
         .and_then(json::text)
         .filter(|value| matches!(*value, "implicit" | "explicit"));
+    let responses = matches!(
+        request.model.route.id.as_str(),
+        "openai-responses" | "openai-responses-websocket" | "openrouter-responses"
+    );
     let ttl = get(value, "ttl")
         .and_then(json::text)
-        .filter(|value| *value == "30m");
+        .filter(|value| *value == "30m" || (responses && *value == "12h"));
     if mode.is_none() && ttl.is_none() {
         return None;
     }
@@ -72,10 +81,16 @@ pub fn include(request: &Request) -> Option<JsonValue> {
         "reasoning.encrypted_content",
         "message.output_text.logprobs",
     ];
+    let strip_logprobs = gpt62(&request.model.id);
     let items = value(request, "include")
         .and_then(json::array)?
         .iter()
-        .filter(|value| json::text(value).is_some_and(|value| ALLOWED.contains(&value)))
+        .filter(|value| {
+            json::text(value).is_some_and(|value| {
+                ALLOWED.contains(&value)
+                    && !(strip_logprobs && value == "message.output_text.logprobs")
+            })
+        })
         .cloned()
         .collect::<Vec<_>>();
     (!items.is_empty()).then_some(JsonValue::Array(items))
@@ -184,7 +199,7 @@ pub fn lower(request: &Request, responses: bool) -> JsonValue {
                 key != "serviceTier"
                     || matches!(
                         value.as_str(),
-                        Some("auto" | "default" | "flex" | "priority")
+                        Some("auto" | "default" | "flex" | "priority" | "ultrafast")
                     )
             })
         {

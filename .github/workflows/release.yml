@@ -6,6 +6,10 @@ on:
       - v*
       - desktop-v*
       - web-v*
+    branches:
+      - main
+    paths:
+      - 'docs/releases/**'
   workflow_dispatch:
     inputs:
       version:
@@ -41,7 +45,7 @@ env:
 jobs:
   release-target:
     name: resolve release target
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v'))) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v') || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -160,7 +164,7 @@ jobs:
         if: matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'
         uses: ./.github/actions/setup-rust
         with:
-          cache-profile: dev
+          cache-profile: linux-debug
           components: ""
 
       - name: Build native runtime
@@ -259,7 +263,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify release tag provenance
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && needs.release-target.outputs.target != 'prepare'
         run: bash script/release-version.sh --verify-tag
 
       - name: Resolve release version
@@ -296,6 +300,7 @@ jobs:
         with:
           path: |
             ${{ runner.temp }}/ycoding-runtime
+            ${{ runner.temp }}/ycoding-chrome-host
             ${{ runner.temp }}/launchers/ycoding-desktop
             ${{ runner.temp }}/launchers/ycoding-tui
           key: ${{ steps.native-key.outputs.key }}
@@ -305,7 +310,7 @@ jobs:
         if: steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'
         run: |
           set -euo pipefail
-          for name in ycoding-runtime launchers/ycoding-desktop launchers/ycoding-tui; do
+          for name in ycoding-runtime ycoding-chrome-host launchers/ycoding-desktop launchers/ycoding-tui; do
             file="$RUNNER_TEMP/$name"
             if [[ ! -s "$file" || ! -f "$file" || -L "$file" || ! -x "$file" ]] || [[ $(lipo -archs "$file") != arm64 ]]; then
               echo "::warning::The exact unsigned cache has an invalid $name; compiling instead."
@@ -344,10 +349,11 @@ jobs:
               print("Missing or invalid Antigravity identity: " + ", ".join(invalid), file=sys.stderr)
               raise SystemExit(1)
           PY
-          rm -f "$RUNNER_TEMP/ycoding-runtime"
-          cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime
+          rm -f "$RUNNER_TEMP/ycoding-runtime" "$RUNNER_TEMP/ycoding-chrome-host"
+          cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime --bin ycoding-chrome-host
           target=$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)
           install -m 755 "$target/release/ycoding-runtime" "$RUNNER_TEMP/ycoding-runtime"
+          install -m 755 "$target/release/ycoding-chrome-host" "$RUNNER_TEMP/ycoding-chrome-host"
 
       - name: Upload release build timings
         if: steps.compile-runtime.outcome == 'success' && (needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop')
@@ -396,12 +402,13 @@ jobs:
           fi
 
       - name: Save prepared Apple Silicon executables
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && needs.release-target.outputs.target == 'prepare'
+        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && needs.release-target.outputs.target == 'prepare'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/ycoding-runtime
+            ${{ runner.temp }}/ycoding-chrome-host
             ${{ runner.temp }}/launchers/ycoding-desktop
             ${{ runner.temp }}/launchers/ycoding-tui
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
@@ -456,6 +463,10 @@ jobs:
           codesign --verify --strict -R "$requirement" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
           digest=$(shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json" | cut -d' ' -f1)
           printf 'receipt-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          host="$RUNNER_TEMP/release-runtime/ycoding-chrome-host"
+          install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"
+          codesign --sign 9dd524184b0db949ffac7f0ada0ae860ac7f5f85 --force --timestamp=none --identifier app.ycoding.chrome-host "$host"
+          codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"9dd524184b0db949ffac7f0ada0ae860ac7f5f85\"" "$host"
 
       - name: Upload Apple Silicon release runtime
         if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
@@ -464,6 +475,7 @@ jobs:
           name: release-runtime-darwin-arm64-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/release-runtime/ycoding-runtime
+            ${{ runner.temp }}/release-runtime/ycoding-chrome-host
             ${{ runner.temp }}/release-runtime/receipt.json
           compression-level: 0
           if-no-files-found: error
@@ -483,6 +495,8 @@ jobs:
           RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 \
             bash script/runtime-receipt.sh verify "$RUNNER_TEMP/release-runtime" "$staging/ycoding-runtime"
           codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"
+          install -m 755 "$RUNNER_TEMP/release-runtime/ycoding-chrome-host" "$staging/ycoding-chrome-host"
+          codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-chrome-host"
           bun script/chrome-extension.ts "$staging"
           bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app" "$YCODING_MACOS_SIGNING_SHA1"
 
@@ -502,8 +516,10 @@ jobs:
           executable="$(bun script/release-archive.ts executable darwin-arm64 "$RELEASE_VERSION")"
           cmp "$payload/$executable" dist/release-bin/darwin-arm64/ycoding
           cmp "$payload/ycoding-runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
+          cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/release-runtime/ycoding-chrome-host"
           codesign --verify --strict -R "=identifier \"app.ycoding.cli\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/$executable"
           codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/ycoding-runtime"
+          codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/ycoding-chrome-host"
           codesign --verify --deep --strict -R "=identifier \"app.ycoding.interaction\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/YCoding Interaction.app"
 
       - name: Upload native archive

@@ -667,3 +667,142 @@ async fn websocket_incremental_handles_reformatted_function_call_arguments_and_s
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn websocket_upgrade_http_errors_preserve_status_headers_and_redaction() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use ycoding_ai::provider_error::{AuthenticationKind, Reason};
+
+    for (status_line, extra_headers, body, expected_reason, expected_code, expected_retry_ms) in [
+        (
+            "401 Unauthorized",
+            "X-Request-ID: ws-req-401\r\nX-Should-Retry: false\r\n",
+            r#"{"error":{"code":"invalid_api_key","message":"bad fixture-key"}}"#,
+            Reason::Authentication,
+            "invalid_api_key",
+            None,
+        ),
+        (
+            "429 Too Many Requests",
+            "X-Request-ID: ws-req-429\r\nRetry-After: 12\r\nX-Should-Retry: true\r\n",
+            r#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
+            Reason::RateLimit,
+            "rate_limit_exceeded",
+            Some(12_000.0),
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let transport = JsonTransport::new(|_| {
+            Ok(parse_json(r#"{"type":"response.create","input":"hello"}"#).unwrap())
+        });
+        let error = match transport.open(&prepared(address), None).await {
+            Ok(_) => panic!("expected upgrade HTTP failure"),
+            Err(error) => error,
+        };
+        server.await.unwrap();
+        assert_eq!(error.reason, expected_reason, "{status_line}");
+        assert_eq!(error.code.as_deref(), Some(expected_code), "{status_line}");
+        assert_eq!(error.retry_after_ms, expected_retry_ms, "{status_line}");
+        let http = error.http.as_ref().expect("http context preserved");
+        if expected_reason == Reason::Authentication {
+            assert_eq!(error.status, Some(401));
+            assert_eq!(error.authentication_kind, Some(AuthenticationKind::Invalid));
+            assert_eq!(error.should_retry, Some(false));
+            assert_eq!(http.request_id.as_deref(), Some("ws-req-401"));
+            assert!(!format!("{error:?} {error}").contains("fixture-key"));
+        } else {
+            assert_eq!(error.status, Some(429));
+            assert_eq!(error.should_retry, Some(true));
+            assert_eq!(http.request_id.as_deref(), Some("ws-req-429"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn previous_response_not_found_code_and_connection_limit_reset_session() {
+    for (error_frame, expected_kind) in [
+        (
+            r#"{"type":"error","error":{"code":"previous_response_not_found","message":"stale state"}}"#,
+            "websocket-continuation",
+        ),
+        (
+            r#"{"type":"error","error":{"code":"websocket_connection_limit_reached","message":"60 minute connection limit reached"}}"#,
+            "websocket-reconnect",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(socket).await.unwrap();
+            socket.next().await.unwrap().unwrap();
+            socket
+                .send(Message::Text(
+                    r#"{"type":"response.output_item.done","item":{"role":"assistant","content":"answer"}}"#
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(Message::Text(
+                    r#"{"type":"response.completed","response":{"id":"response_1"}}"#.into(),
+                ))
+                .await
+                .unwrap();
+            let continued = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(continued.contains("previous_response_id"), "{continued}");
+            socket
+                .send(Message::Text(error_frame.into()))
+                .await
+                .unwrap();
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(socket).await.unwrap();
+            let replay = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(
+                !replay.contains("previous_response_id"),
+                "session must reset without previous_response_id: {replay}"
+            );
+            socket
+                .send(Message::Text(
+                    r#"{"type":"response.completed","response":{"id":"response_2"}}"#.into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let mut transport = JsonTransport::new(|_| {
+            Ok(parse_json(r#"{"type":"response.create","model":"fixture","input":[{"role":"user","content":"hello"}]}"#).unwrap())
+        });
+        transport.continuation = Some(continuation());
+        let mut first = transport.open(&prepared(address), None).await.unwrap();
+        assert!(first.next().await.unwrap().is_some());
+        assert!(first.next().await.unwrap().is_some());
+        drop(first);
+
+        let mut request = Request::new(prepared_model(address));
+        request
+            .messages
+            .push(ycoding_ai::llm::Message::user("next"));
+        let prepared = request.model.route.prepare(&request).unwrap();
+        let mut second = transport.open(&prepared, None).await.unwrap();
+        let error = second.next().await.unwrap_err();
+        assert_eq!(error.transport_kind, Some(expected_kind), "{error_frame}");
+        drop(second);
+
+        let mut third = transport.open(&prepared, None).await.unwrap();
+        assert!(third.next().await.unwrap().unwrap().contains("response_2"));
+        drop(third);
+        server.await.unwrap();
+    }
+}
