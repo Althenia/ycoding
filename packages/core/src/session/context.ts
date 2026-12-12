@@ -11,6 +11,7 @@ import { InstructionBuiltIns } from "../instructions/builtins"
 import { ProjectArtifactInstructions } from "../project-artifact/instructions"
 import { Location } from "../location"
 import { McpInstructions } from "../mcp/instructions"
+import { MemoryInstructions } from "../memory/instructions"
 import { PluginSupervisor } from "../plugin/supervisor"
 import { ReferenceInstructions } from "../reference/instructions"
 import { SkillInstructions } from "../skill/instructions"
@@ -73,6 +74,7 @@ const layer = Layer.effect(
     const referenceInstructions = yield* ReferenceInstructions.Service
     const skillInstructions = yield* SkillInstructions.Service
     const projectArtifactInstructions = ProjectArtifactInstructions.make()
+    const memoryInstructions = MemoryInstructions.make()
     const store = yield* SessionStore.Service
 
     const revision = Effect.fn("SessionContext.revision")(function* (sessionID: SessionSchema.ID) {
@@ -103,6 +105,7 @@ const layer = Layer.effect(
           referenceInstructions.load(),
           mcpInstructions.load(agent),
           Effect.succeed(projectArtifactInstructions),
+          Effect.succeed(memoryInstructions),
           entries.load(sessionID),
         ],
         { concurrency: "unbounded" },
@@ -113,7 +116,7 @@ const layer = Layer.effect(
     const load = Effect.fn("SessionContext.load")(function* (selection: Selection) {
       const contextRevision = yield* revision(selection.session.id)
       const model = yield* models.resolve(selection.session)
-      const history = yield* SessionHistory.entriesForRunner(db, selection.session.id, selection.instructions)
+      const history = yield* SessionHistory.entriesForRunner(db, selection.session.id, selection.instructions, model.ref)
       const live = yield* liveState.load(selection.session.id).pipe(Effect.orDie)
       return {
         session: selection.session,

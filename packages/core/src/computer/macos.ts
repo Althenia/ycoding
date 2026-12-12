@@ -1,10 +1,13 @@
 export * as MacOSComputer from "./macos"
 
 import path from "node:path"
+import os from "node:os"
+import { mkdtemp, open, rm, writeFile } from "node:fs/promises"
+import { watch } from "node:fs"
 import { Effect, Schema } from "effect"
 import { ChildProcess } from "effect/unstable/process"
 import { AppProcess } from "../process"
-import { NativeError, type Capability, type NativeSuccess } from "./types"
+import { NativeError, type Capability, type ComputerFrame, type NativeSuccess } from "./types"
 
 export interface ItermTarget {
   readonly platform: "macos"
@@ -19,12 +22,54 @@ export interface FinderTarget {
   readonly application: "finder"
   readonly path: string
 }
+export interface DesktopTarget {
+  readonly platform: "macos"
+  readonly application: "desktop"
+  readonly bundleID: string
+  readonly pid: number
+  readonly windowID: number
+}
 
-export type Target = ItermTarget | FinderTarget
+export interface BrowserTarget {
+  readonly platform: "macos"
+  readonly application: "webbrowser"
+  readonly bundleID: "com.apple.Safari" | "com.google.Chrome"
+  readonly windowID: string
+  readonly tabIndex: number
+}
+
+export type BrowserAction =
+  | { readonly type: "webbrowser.navigate"; readonly url: string }
+  | { readonly type: "webbrowser.back" | "webbrowser.forward" | "webbrowser.reload" | "webbrowser.close_tab" }
+  | { readonly type: "webbrowser.new_tab"; readonly url?: string }
+  | { readonly type: "webbrowser.eval"; readonly script: string }
+
+export interface BrowserTab {
+  readonly index: number
+  readonly title: string
+  readonly url: string
+  readonly active: boolean
+}
+
+export interface BrowserWindow {
+  readonly window_id: string
+  readonly index: number
+  readonly revision: string
+  readonly tabs: ReadonlyArray<BrowserTab>
+}
+
+export type Target = ItermTarget | FinderTarget | DesktopTarget | BrowserTarget
 
 export type Action =
   | { readonly type: "iterm.send_text"; readonly text: string; readonly newline: boolean }
   | { readonly type: "finder.move"; readonly destination: string }
+  | { readonly type: "desktop.click"; readonly element: ReadonlyArray<number> }
+  | { readonly type: "desktop.click"; readonly x: number; readonly y: number; readonly button?: "left" | "right"; readonly count?: 1 | 2 }
+  | { readonly type: "desktop.drag"; readonly fromX: number; readonly fromY: number; readonly toX: number; readonly toY: number }
+  | { readonly type: "desktop.type"; readonly element?: ReadonlyArray<number>; readonly text: string }
+  | { readonly type: "desktop.scroll"; readonly element: ReadonlyArray<number>; readonly direction: "up" | "down" }
+  | { readonly type: "desktop.scroll"; readonly x: number; readonly y: number; readonly deltaX: number; readonly deltaY: number }
+  | { readonly type: "desktop.key"; readonly element?: ReadonlyArray<number>; readonly key: string; readonly modifiers?: ReadonlyArray<"command" | "shift" | "option" | "control" | "fn"> }
 
 interface Owner {
   readonly sessionID: string
@@ -32,6 +77,15 @@ interface Owner {
 }
 
 export type Request =
+  | { readonly action: "display.hold"; readonly owner: Owner; readonly controlDirectory: string; readonly ownerPID: number }
+  | { readonly action: "webbrowser.tabs"; readonly owner: Owner; readonly bundleID: BrowserTarget["bundleID"] }
+  | { readonly action: "webbrowser.navigate"; readonly owner: Owner; readonly target: BrowserTarget; readonly expectedRevision: string; readonly url: string }
+  | { readonly action: "webbrowser.back" | "webbrowser.forward" | "webbrowser.reload" | "webbrowser.close_tab"; readonly owner: Owner; readonly target: BrowserTarget; readonly expectedRevision: string }
+  | { readonly action: "webbrowser.new_tab"; readonly owner: Owner; readonly target: BrowserTarget; readonly expectedRevision: string; readonly url?: string }
+  | { readonly action: "webbrowser.eval"; readonly owner: Owner; readonly target: BrowserTarget; readonly expectedRevision: string; readonly script: string }
+  | { readonly action: "desktop.list"; readonly owner: Owner }
+  | { readonly action: "desktop.launch"; readonly owner: Owner; readonly bundleID: string; readonly remoteDebugging?: boolean }
+  | { readonly action: "desktop.quit"; readonly owner: Owner; readonly bundleID: string; readonly pid: number }
   | { readonly action: "iterm.inspect"; readonly owner: Owner; readonly target: ItermTarget }
   | {
       readonly action: "iterm.send_text"
@@ -42,6 +96,30 @@ export type Request =
       readonly newline: boolean
     }
   | { readonly action: "finder.inspect"; readonly owner: Owner; readonly target: FinderTarget }
+  | { readonly action: "desktop.inspect" | "desktop.capture"; readonly owner: Owner; readonly target: DesktopTarget }
+  | { readonly action: "desktop.stage"; readonly owner: Owner; readonly target: DesktopTarget; readonly expectedRevision: string; readonly display: ComputerFrame }
+  | { readonly action: "desktop.unstage"; readonly owner: Owner; readonly target: DesktopTarget; readonly originalFrame: ComputerFrame }
+  | {
+      readonly action: "desktop.click" | "desktop.drag" | "desktop.type" | "desktop.scroll" | "desktop.key"
+      readonly owner: Owner
+      readonly target: DesktopTarget
+      readonly expectedRevision: string
+      readonly element?: ReadonlyArray<number>
+      readonly text?: string
+      readonly direction?: "up" | "down"
+      readonly key?: string
+      readonly modifiers?: ReadonlyArray<"command" | "shift" | "option" | "control" | "fn">
+      readonly x?: number
+      readonly y?: number
+      readonly button?: "left" | "right"
+      readonly count?: 1 | 2
+      readonly fromX?: number
+      readonly fromY?: number
+      readonly toX?: number
+      readonly toY?: number
+      readonly deltaX?: number
+      readonly deltaY?: number
+    }
   | {
       readonly action: "finder.move"
       readonly owner: Owner
@@ -66,26 +144,79 @@ export const capabilities = [
     identity: { kind: "macos.bundle_id", value: "com.apple.finder" },
     operations: ["inspect", "move"],
   },
+  {
+    platform: "macos",
+    application: "desktop",
+    identity: { kind: "macos.bundle_id", value: "explicit-running-app" },
+    operations: ["list", "launch", "inspect", "capture", "click", "drag", "type", "scroll", "key", "stage", "unstage"],
+  },
+  {
+    platform: "macos",
+    application: "webbrowser",
+    identity: { kind: "macos.bundle_id", value: "com.apple.Safari,com.google.Chrome" },
+    operations: ["tabs", "navigate", "back", "forward", "reload", "new_tab", "close_tab", "eval"],
+  },
 ] as const satisfies ReadonlyArray<Capability>
 
 export const targetKey = (target: Target) =>
   target.application === "iterm"
     ? `${target.platform}\0${target.application}\0${target.windowID}\0${target.tabIndex}\0${target.sessionID}`
-    : `${target.platform}\0${target.application}\0${target.path}`
+    : target.application === "finder"
+      ? `${target.platform}\0${target.application}\0${target.path}`
+      : target.application === "webbrowser"
+        ? `${target.platform}\0${target.application}\0${target.bundleID}\0${target.windowID}`
+        : `${target.platform}\0${target.application}\0${target.bundleID}\0${target.pid}\0${target.windowID}`
 
 export const identity = (target: Target) => {
   if (target.application === "iterm") return capabilities[0].identity
-  return capabilities[1].identity
+  if (target.application === "finder") return capabilities[1].identity
+  return { kind: "macos.bundle_id", value: target.bundleID }
 }
 
 export const matches = (target: Target, action: Action) =>
   (target.application === "iterm" && action.type === "iterm.send_text") ||
-  (target.application === "finder" && action.type === "finder.move")
+  (target.application === "finder" && action.type === "finder.move") ||
+  (target.application === "desktop" && action.type.startsWith("desktop."))
+
+export const browserTabsRequest = (owner: Owner, bundleID: BrowserTarget["bundleID"]): Request => ({
+  action: "webbrowser.tabs",
+  owner,
+  bundleID,
+})
+
+export const browserActionRequest = (
+  owner: Owner,
+  target: BrowserTarget,
+  expectedRevision: string,
+  action: BrowserAction,
+): Request => {
+  if (action.type === "webbrowser.navigate") return { action: action.type, url: action.url, owner, target, expectedRevision }
+  if (action.type === "webbrowser.new_tab") return { action: action.type, url: action.url, owner, target, expectedRevision }
+  if (action.type === "webbrowser.eval") return { action: action.type, script: action.script, owner, target, expectedRevision }
+  return { action: action.type, owner, target, expectedRevision }
+}
 
 export const inspectRequest = (owner: Owner, target: Target): Request =>
   target.application === "iterm"
     ? { action: "iterm.inspect", owner, target }
-    : { action: "finder.inspect", owner, target }
+    : target.application === "finder"
+      ? { action: "finder.inspect", owner, target }
+      : target.application === "desktop"
+        ? { action: "desktop.inspect", owner, target }
+        : browserTabsRequest(owner, target.bundleID)
+
+export const captureRequest = (owner: Owner, target: DesktopTarget): Request => ({
+  action: "desktop.capture",
+  owner,
+  target,
+})
+
+export const listRequest = (owner: Owner): Request => ({ action: "desktop.list", owner })
+export const launchRequest = (owner: Owner, bundleID: string, remoteDebugging?: boolean): Request => ({ action: "desktop.launch", owner, bundleID, remoteDebugging })
+export const quitRequest = (owner: Owner, bundleID: string, pid: number): Request => ({ action: "desktop.quit", owner, bundleID, pid })
+export const displayHoldRequest = (owner: Owner, controlDirectory: string, ownerPID: number): Request => ({ action: "display.hold", owner, controlDirectory, ownerPID })
+export const stageRequest = (owner: Owner, target: DesktopTarget, expectedRevision: string, display: ComputerFrame): Request => ({ action: "desktop.stage", owner, target, expectedRevision, display })
+export const unstageRequest = (owner: Owner, target: DesktopTarget, originalFrame: ComputerFrame): Request => ({ action: "desktop.unstage", owner, target, originalFrame })
 
 export function actionRequest(
   owner: Owner,
@@ -110,19 +241,90 @@ export function actionRequest(
       expectedRevision,
       destination: action.destination,
     }
+  if (
+    target.application === "desktop" &&
+    (action.type === "desktop.click" ||
+      action.type === "desktop.type" ||
+      action.type === "desktop.scroll" ||
+      action.type === "desktop.drag" ||
+      action.type === "desktop.key")
+  )
+    return { action: action.type, owner, target, expectedRevision, ...action }
   return undefined
 }
 
-export const helperBinary = "ycoding-computer-helper"
-export const developmentHelperPath = () => path.resolve(import.meta.dir, "../../.cache/computer-helper", helperBinary)
-export const helperPath = (executable = process.execPath) =>
-  path.parse(executable).name === "bun" ? developmentHelperPath() : path.join(path.dirname(executable), helperBinary)
+function bridgeAction(request: Request): Action | undefined {
+  if (request.action === "desktop.click")
+    return request.element ? { type: "desktop.click", element: request.element }
+      : request.x !== undefined && request.y !== undefined
+        ? { type: "desktop.click", x: request.x, y: request.y, button: request.button, count: request.count } : undefined
+  if (request.action === "desktop.drag")
+    return request.fromX !== undefined && request.fromY !== undefined && request.toX !== undefined && request.toY !== undefined
+      ? { type: "desktop.drag", fromX: request.fromX, fromY: request.fromY, toX: request.toX, toY: request.toY } : undefined
+  if (request.action === "desktop.scroll")
+    return request.element && request.direction ? { type: "desktop.scroll", element: request.element, direction: request.direction }
+      : request.x !== undefined && request.y !== undefined && request.deltaX !== undefined && request.deltaY !== undefined
+        ? { type: "desktop.scroll", x: request.x, y: request.y, deltaX: request.deltaX, deltaY: request.deltaY } : undefined
+  if (request.action === "desktop.type") return request.text === undefined ? undefined : { type: "desktop.type", text: request.text, element: request.element }
+  if (request.action === "desktop.key") return request.key === undefined ? undefined : { type: "desktop.key", key: request.key, modifiers: request.modifiers, element: request.element }
+  return undefined
+}
+
+export const helperBinary = "ycoding-computer-use"
+// macOS privacy settings display an app bundle by its filename.
+export const helperApplication = "YCoding Computer Use.app"
+export const applicationPath = (executable = process.execPath) =>
+  path.parse(executable).name === "bun"
+    ? path.resolve(import.meta.dir, "../../.cache/computer-use", helperApplication)
+    : path.join(path.dirname(executable), helperApplication)
 
 const Response = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("ok"),
-    action: Schema.Literals(["iterm.inspect", "iterm.send_text", "finder.inspect", "finder.move"]),
+    action: Schema.Literals([
+      "iterm.inspect",
+      "iterm.send_text",
+      "finder.inspect",
+      "finder.move",
+      "desktop.inspect",
+      "desktop.list",
+      "desktop.launch",
+      "desktop.quit",
+      "desktop.capture",
+      "desktop.click",
+      "desktop.drag",
+      "desktop.type",
+      "desktop.scroll",
+      "desktop.key",
+      "desktop.stage", "desktop.unstage", "display.hold",
+      "webbrowser.tabs", "webbrowser.navigate", "webbrowser.back", "webbrowser.forward", "webbrowser.reload", "webbrowser.new_tab", "webbrowser.close_tab", "webbrowser.eval",
+    ]),
     revision: Schema.String,
+    accessible: Schema.Boolean.pipe(Schema.optional),
+    effect: Schema.Literals(["changed", "unchanged", "unverified"]).pipe(Schema.optional),
+    elements: Schema.Array(Schema.Struct({ path: Schema.Array(Schema.Int), role: Schema.String, label: Schema.String,
+      frame: Schema.Tuple([Schema.Number, Schema.Number, Schema.Number, Schema.Number]),
+      actions: Schema.Array(Schema.Literals(["press", "confirm", "increment", "decrement", "show_menu"])),
+      enabled: Schema.Boolean, focused: Schema.Boolean, value: Schema.String.pipe(Schema.optional),
+    })).pipe(Schema.optional),
+    image: Schema.String.pipe(Schema.optional),
+    width: Schema.Number.pipe(Schema.optional), height: Schema.Number.pipe(Schema.optional), scale: Schema.Number.pipe(Schema.optional),
+    apps: Schema.Array(Schema.Struct({ bundle_id: Schema.String, pid: Schema.Int, name: Schema.String,
+      is_active: Schema.Boolean, is_hidden: Schema.Boolean,
+      windows: Schema.Array(Schema.Struct({ window_id: Schema.Int, title: Schema.String,
+        bounds: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }), on_screen: Schema.Boolean })),
+    })).pipe(Schema.optional),
+    pid: Schema.Int.pipe(Schema.optional),
+    windows: Schema.Array(Schema.Struct({ window_id: Schema.Int, title: Schema.String,
+      bounds: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }), on_screen: Schema.Boolean })).pipe(Schema.optional),
+    exited: Schema.Boolean.pipe(Schema.optional),
+    browserWindows: Schema.Array(Schema.Struct({ window_id: Schema.String, index: Schema.Int, revision: Schema.String,
+      tabs: Schema.Array(Schema.Struct({ index: Schema.Int, title: Schema.String, url: Schema.String, active: Schema.Boolean })) })).pipe(Schema.optional),
+    tabIndex: Schema.Int.pipe(Schema.optional),
+    value: Schema.String.pipe(Schema.optional),
+    truncated: Schema.Boolean.pipe(Schema.optional),
+    display: Schema.Struct({ id: Schema.Int, x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }).pipe(Schema.optional),
+    originalFrame: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }).pipe(Schema.optional),
   }),
   Schema.Struct({
     status: Schema.Literal("error"),
@@ -136,9 +338,9 @@ const decodeResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(Response
 export function invokeWith(
   processes: AppProcess.Interface,
   platform: NodeJS.Platform = process.platform,
-  executable = helperPath(),
+  application = applicationPath(),
 ): Invoke {
-  return (request, signal) => {
+  return (request) => {
     if (platform !== "darwin")
       return Effect.fail(
         new NativeError({
@@ -147,52 +349,205 @@ export function invokeWith(
           outcome: "not_started",
         }),
       )
-    return processes
-      .run(ChildProcess.make(executable, [], { stdin: "pipe" }), {
-        stdin: JSON.stringify(request),
-        signal,
-        timeout: "30 seconds",
-        maxOutputBytes: 64 * 1024,
-        maxErrorBytes: 8 * 1024,
-      })
-      .pipe(
-        Effect.flatMap(AppProcess.requireSuccess),
-        Effect.flatMap((result) => decodeResponse(result.stdout.toString("utf8"))),
-        Effect.mapError((error) =>
-          error instanceof NativeError
-            ? error
-            : new NativeError({
-                code:
-                  request.action === "iterm.send_text" || request.action === "finder.move"
-                    ? "unknown_outcome"
-                    : "helper_unavailable",
-                message:
-                  request.action === "iterm.send_text" || request.action === "finder.move"
-                    ? "Native helper settlement is unknown; inspect the target before any further mutation"
-                    : "Native computer helper is unavailable or returned invalid output",
-                outcome:
-                  request.action === "iterm.send_text" || request.action === "finder.move" ? "unknown" : "not_started",
-              }),
+    const mutating =
+      request.action === "iterm.send_text" ||
+      request.action === "finder.move" || request.action === "desktop.launch" || request.action === "desktop.quit" ||
+      request.action.startsWith("webbrowser.") && request.action !== "webbrowser.tabs" ||
+      (request.action.startsWith("desktop.") &&
+        request.action !== "desktop.inspect" &&
+        request.action !== "desktop.capture" && request.action !== "desktop.list")
+    // Every request runs inside the app so its Accessibility, Screen Recording, and Automation grants apply.
+    const output = Effect.uninterruptible(
+      Effect.scoped(
+        Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () => mkdtemp(path.join(os.tmpdir(), "ycoding-computer-")),
+            catch: (cause) => cause,
+          }),
+          (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+        ).pipe(
+          Effect.flatMap((directory) =>
+            Effect.tryPromise({
+              try: () => writeFile(path.join(directory, "request.json"), JSON.stringify(request), { mode: 0o600 }),
+              catch: (cause) => cause,
+            }).pipe(
+              Effect.andThen(
+                processes.run(
+                  ChildProcess.make("/usr/bin/open", [
+                    "-n",
+                    "-g",
+                    "-a",
+                    application,
+                    "--args",
+                    path.join(directory, "request.json"),
+                    path.join(directory, "response.json"),
+                  ]),
+                  {
+                    timeout: "10 seconds",
+                    maxOutputBytes: 1024,
+                    maxErrorBytes: 1024,
+                  },
+                ),
+              ),
+              Effect.flatMap(AppProcess.requireSuccess),
+              Effect.flatMap(() => Effect.tryPromise({ try: () => awaitResponse(directory), catch: (cause) => cause })),
+            ),
+          ),
         ),
-        Effect.flatMap((response) =>
-          response.status === "ok"
-            ? response.action === request.action
-              ? Effect.succeed(response)
-              : Effect.fail(
-                  new NativeError({
-                    code: "invalid_response",
-                    message: "Native computer helper returned a mismatched action",
-                    outcome: "unknown",
-                  }),
-                )
+      ),
+    )
+    return output.pipe(
+      Effect.flatMap(decodeResponse),
+      Effect.mapError((error) =>
+        error instanceof NativeError
+          ? error
+          : new NativeError({
+              code: mutating ? "unknown_outcome" : "helper_unavailable",
+              message: mutating
+                ? "Native helper settlement is unknown; inspect the target before any further mutation"
+                : "Native computer helper is unavailable or returned invalid output",
+              outcome: mutating ? "unknown" : "not_started",
+            }),
+      ),
+      Effect.flatMap((response) =>
+        response.status === "ok"
+          ? response.action === request.action
+            ? Effect.succeed(response)
             : Effect.fail(
                 new NativeError({
-                  code: response.code,
-                  message: response.message,
-                  outcome: response.outcome,
+                  code: "invalid_response",
+                  message: "Native computer helper returned a mismatched action",
+                  outcome: "unknown",
                 }),
-              ),
-        ),
-      )
+              )
+          : Effect.fail(
+              new NativeError({
+                code: response.code,
+                message: response.message,
+                outcome: response.outcome,
+              }),
+            ),
+      ),
+    )
   }
+}
+
+export function invokeWithBridge(processes: AppProcess.Interface, platform: NodeJS.Platform = process.platform, application = applicationPath(), electron?: ReturnType<typeof import("./electron").make>): Invoke {
+  const native = invokeWith(processes, platform, application)
+  return (request, signal) => {
+    if (platform !== "darwin" || !request.action.startsWith("desktop.")) return native(request, signal)
+    if (request.action === "desktop.list" || request.action === "desktop.inspect" || request.action === "desktop.quit") return native(request, signal)
+    return Effect.gen(function* () {
+      const { ElectronComputer } = yield* Effect.promise(() => import("./electron"))
+      const bridge = electron ?? ElectronComputer.make()
+      if (request.action === "desktop.launch") {
+        if (!request.remoteDebugging) return yield* native(request, signal)
+        const listed = yield* native({ action: "desktop.list", owner: request.owner }, signal)
+        const existing = listed.apps?.find((app) => app.bundle_id === request.bundleID)
+        if (existing) {
+          const active = yield* Effect.promise(() => bridge.ownedEndpoint(existing.pid))
+          if (active?.targets.some((entry) => entry.type === "page"))
+            return yield* native({ ...request, remoteDebugging: false }, signal)
+        }
+        const launched = yield* native(request, signal)
+        if (launched.pid === undefined) return yield* new NativeError({ code: "unknown_outcome", message: "Electron relaunch returned no PID", outcome: "unknown" })
+        const ready = yield* Effect.promise(async () => {
+          const deadline = Date.now() + 3000
+          while (Date.now() < deadline) {
+            if ((await bridge.ownedEndpoint(launched.pid!))?.targets.some((entry) => entry.type === "page")) return true
+            await Bun.sleep(50)
+          }
+          return false
+        })
+        if (!ready) return yield* new NativeError({ code: "unknown_outcome", message: "Electron relaunch did not expose a PID-owned renderer endpoint", outcome: "unknown" })
+        return launched
+      }
+      if (request.action === "desktop.capture" || request.action === "desktop.click" || request.action === "desktop.drag" ||
+          request.action === "desktop.scroll" || request.action === "desktop.type" || request.action === "desktop.key") {
+        if ("element" in request && request.element) return yield* native(request, signal)
+        if (!(yield* Effect.promise(() => bridge.isElectron(request.target.pid)))) return yield* native(request, signal)
+        const listed = yield* native({ action: "desktop.list", owner: request.owner }, signal)
+        const target = request.target
+        const window = listed.apps?.find((app) => app.pid === target.pid && app.bundle_id === target.bundleID)?.windows.find((item) => item.window_id === target.windowID)
+        if (!window) return yield* new NativeError({ code: "target_not_found", message: "Exact Core Graphics window is unavailable", outcome: "not_started" })
+        if (window.on_screen && request.action !== "desktop.capture") return yield* native(request, signal)
+        const nativeCapture = window.on_screen && request.action === "desktop.capture"
+          ? yield* native(request, signal).pipe(
+              Effect.map((value) => ({ value })),
+              Effect.catch((error) => Effect.succeed({ error })),
+            ) : undefined
+        if (nativeCapture && "value" in nativeCapture) return nativeCapture.value
+        if ("expectedRevision" in request) {
+          const before = yield* native({ action: "desktop.inspect", owner: request.owner, target }, signal)
+          if (before.revision !== request.expectedRevision)
+            return yield* new NativeError({ code: "stale_revision", message: "Target state changed; inspect again", outcome: "not_started" })
+        }
+        const action = bridgeAction(request)
+        if (request.action !== "desktop.capture" && !action)
+          return yield* new NativeError({ code: "invalid_request", message: "Invalid Electron desktop action", outcome: "not_started" })
+        const operation = request.action === "desktop.capture" ? { type: "capture" as const }
+          : { type: "action" as const, action: action! }
+        const performed = yield* Effect.tryPromise({
+          try: () => bridge.perform(target, window, operation, signal),
+          catch: (cause) => cause instanceof NativeError ? cause : new NativeError({
+            code: operation.type === "action" ? "unknown_outcome" : "native_failure",
+            message: "Electron bridge failed; inspect before retrying", outcome: operation.type === "action" ? "unknown" : "not_started",
+          }),
+        })
+        if (performed) {
+          if (performed.type === "capture") {
+            const inspected = yield* native({ action: "desktop.inspect", owner: request.owner, target }, signal)
+            return { status: "ok" as const, action: request.action, revision: inspected.revision,
+              image: performed.image, width: performed.width, height: performed.height, scale: performed.scale }
+          }
+          const inspected = yield* native({ action: "desktop.inspect", owner: request.owner, target }, signal)
+          if (request.action === "desktop.capture") return yield* new NativeError({ code: "invalid_response", message: "Electron bridge returned an action for capture", outcome: "unknown" })
+          return { status: "ok" as const, action: request.action, revision: inspected.revision, effect: performed.effect }
+        }
+        if (nativeCapture && "error" in nativeCapture) return yield* nativeCapture.error
+        return yield* native(request, signal)
+      }
+      return yield* native(request, signal)
+    })
+  }
+}
+
+function awaitResponse(directory: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const responsePath = path.join(directory, "response.json")
+    const observer = watch(directory, (_event, filename) => {
+      if (filename === "response.json") void read()
+    })
+    const timer = setTimeout(() => settle(new Error("Native helper did not settle within 30 seconds")), 30_000)
+    let completed = false
+    const settle = (result: string | Error) => {
+      if (completed) return
+      completed = true
+      observer.close()
+      clearTimeout(timer)
+      if (result instanceof Error) reject(result)
+      else resolve(result)
+    }
+    observer.on("error", settle)
+    const read = async () => {
+      try {
+        const response = await open(responsePath, "r")
+        try {
+          const buffer = Buffer.alloc(2 * 1024 * 1024 + 1)
+          const { bytesRead } = await response.read(buffer, 0, buffer.length, 0)
+          settle(
+            bytesRead > 2 * 1024 * 1024
+              ? new Error("Native helper response exceeds the output limit")
+              : buffer.subarray(0, bytesRead).toString("utf8"),
+          )
+        } finally {
+          await response.close()
+        }
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") return
+        settle(error instanceof Error ? error : new Error("Native helper response could not be read"))
+      }
+    }
+    void read()
+  })
 }

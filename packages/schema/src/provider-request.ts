@@ -43,11 +43,18 @@ export type CostProvenance = typeof CostProvenance.Type
 export const ReportGroup = Schema.Literals(["model", "hour", "day", "month", "session", "project", "agent"])
 export type ReportGroup = typeof ReportGroup.Type
 
-export const ReportSort = Schema.Literals(["key", "tokens", "cost"])
+export const ReportSort = Schema.Literals(["key", "tokens", "cost", "steps", "input", "output", "reasoning", "cacheRead", "cacheWrite"])
 export type ReportSort = typeof ReportSort.Type
 
 export const ReportOrder = Schema.Literals(["asc", "desc"])
 export type ReportOrder = typeof ReportOrder.Type
+
+export const Timing = Schema.Struct({
+  promptEvalDurationNs: NonNegativeInt.pipe(optional),
+  generationDurationNs: NonNegativeInt.pipe(optional),
+  loadDurationNs: NonNegativeInt.pipe(optional),
+}).annotate({ identifier: "ProviderRequest.Timing" })
+export interface Timing extends Schema.Schema.Type<typeof Timing> {}
 
 const ReportLimit = PositiveInt.check(Schema.isLessThanOrEqualTo(200))
 
@@ -89,6 +96,7 @@ export const Record = Schema.Struct({
   continuation: Continuation,
   /** Whether the provider explicitly reported cache-read usage; absent for historical records. */
   cacheReadReported: Schema.Boolean.pipe(optional),
+  timing: Timing.pipe(optional),
   /** Persisted provider-reported USD cost. */
   cost: Money.USD.pipe(optional),
   tokens: TokenUsage.Info,
@@ -103,7 +111,7 @@ export const ModelSpend = Schema.Struct({
   tokens: TokenUsage.Info,
   /** True only when every request for this model explicitly reported cache-read usage. */
   cacheReadReported: Schema.Boolean.pipe(optional),
-  /** Absent when any request in the group has neither persisted nor catalog-estimated cost. */
+  /** Absent when no request in the group has persisted or catalog-estimated cost. */
   cost: Money.USD.pipe(optional),
   /** Recorded provider billing or a query-time current-catalog estimate; required when cost is present. */
   costProvenance: CostProvenance.pipe(optional),
@@ -135,6 +143,7 @@ export const Summary = Schema.Struct({
   tokens: TokenUsage.Info,
   latestInvalidation: Invalidation.pipe(optional),
   latestNamespace: Schema.String.check(Schema.isMinLength(8), Schema.isMaxLength(8)).pipe(optional),
+  latestTiming: Timing.pipe(optional),
 }).annotate({ identifier: "ProviderRequest.Summary" })
 export interface Summary extends Schema.Schema.Type<typeof Summary> {}
 
@@ -145,7 +154,7 @@ const ReportMetricsFields = {
   continued: NonNegativeInt,
   fallback: NonNegativeInt,
   tokens: TokenUsage.Info,
-  /** Absent when any contributing request has no recorded or current-catalog-estimated cost. */
+  /** Absent when no contributing request has recorded or current-catalog-estimated cost. */
   cost: Money.USD.pipe(optional),
   /** Required exactly when cost is present. */
   costProvenance: CostProvenance.pipe(optional),

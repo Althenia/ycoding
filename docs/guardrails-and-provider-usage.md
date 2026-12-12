@@ -83,7 +83,7 @@ reviews enforced. The TUI has no separate permission auto-approve mode. The term
 - `Allow for this session`
 - `Deny`
 
-**Hard reviews** offer only `Allow once` and `Deny` and require a fresh human decision. No YOLO level, active goal, agent automation, previous reusable approval, custom allow rule, or disabled optional guardrails can bypass a built-in hard review. An `always` reply to a hard review is rejected.
+**Hard reviews** offer only `Allow once` and `Deny` and require a fresh human decision. No YOLO level, active goal, agent automation, previous reusable approval, custom allow rule, or disabled optional guardrails can bypass a built-in hard review. An `always` reply to a hard review is rejected. `computer` and `browser` tool calls are the exception: they are never reviewed, including for hard review decisions (see Standard policy).
 
 The durable `always` reply, rendered as `Allow for this session`, is not a durable permission grant. It reuses approval only in the current Location-service/process lifetime for the exact root Session family, action, ordered matched rule IDs, ordered resources, and request metadata. Each action is freshly evaluated first; a deny, a changed match, or a non-review result cannot reuse it. `once` is never reusable, and descendants share the root-family key.
 
@@ -110,6 +110,7 @@ The code-owned standard profile:
 
 - hard-denies recognized catastrophic host-destruction commands before process creation, including recursive deletion of a filesystem root or the home directory;
 - requires hard human review for recognized recursive deletion of a complete current project, its ancestors, or a direct child of the home directory, unoverrideable by custom allow rules, while retaining stricter root/home catastrophic denials;
+- never reviews `computer` and `browser` tool calls: their guardrail evaluations (desktop `computer`, iTerm text as `shell`, Finder moves as `file_mutation`, and Chrome `browser_owned_open`, `browser_mutation`, and `browser_profile_mutation`) admit ordinary and hard review decisions without a request, while catastrophic standard denies and custom `deny` rules still block them; their `computer` permission and Chrome site and control permissions still apply;
 - requires an ordinary human review for recognized recursive deletion of multiple narrow targets;
 - requires a human review for recognized destructive Git operations, bulk deletion, publishing and deployment, destructive database operations, access-control changes, likely secret transmission, and other high-impact mutation patterns;
 - fails closed with a review for mutation actions when an enabled custom guardrail file is malformed;
@@ -211,7 +212,7 @@ The TUI waits 500 ms after a pending guardrail checkpoint. If the review is stil
 
 The provider-usage service is read-only and best effort. A refresh failure never blocks Session startup or model execution. The TUI keeps a previous valid snapshot as `stale` when a later refresh fails.
 
-The Session footer's **usage** action and `<leader>Shift+U` open the dedicated Usage screen; `<leader>u` remains Undo. Escape or **back** returns to the Session with its draft intact, and `r` or **refresh** reloads statistics and quotas. It is not a command-palette item. Overview, Models, Daily, Hourly, Monthly, Sessions, Projects, Stats, and Agents show retained usage across all Sessions in the local backend. The Usage view renders provider-reported quotas, with one section per available configured provider in the current Location, including connected providers not selected by any Session. Account-level percentages are never combined. Backend statistics describe retained records, not complete historical invoices. See [runtime report controls](./runtime.md#telemetry).
+The Session footer's **usage** action and `<leader>Shift+U` open the dedicated Usage screen; `<leader>u` remains Undo. Escape or **back** returns to the Session with its draft intact, and `r` or **refresh** reloads statistics and quotas. It is not a command-palette item. Overview, Models, Daily, Hourly, Monthly, Sessions, Projects, Stats, and Agents show retained usage across all Sessions in the local backend. The Usage view renders provider-reported quotas, with one section per available configured provider in the current Location, including connected providers not selected by any Session. A provider with several stored credential profiles renders one section per profile, named by its stored profile name. Account-level percentages are never combined. Backend statistics describe retained records, not complete historical invoices. See [runtime report controls](./runtime.md#telemetry).
 
 ```text
 Provider Usage
@@ -224,9 +225,9 @@ Weekly        ███░░░░░░░ 31% used
 Spark weekly  █░░░░░░░░░ 7% used
 ```
 
-Percentage windows show stable ten-cell progress bars, reset times, freshness, and source stability. Claude Pro/Max and ChatGPT Plus/Pro are included in the safe provider label only when the account source reports the tier; YCoding does not infer a tier from missing quota categories. Claude session, all-model, model-specific, and extra-usage windows and Codex weekly, Spark, credit, and additional named windows render only when reported. Percentages below 70% use normal styling, 70–89% use warning styling, and 90% or above use error styling. Unsupported, unauthorized, and failed providers remain visible with their status and safe message. A failed request retains a prior snapshot as stale and surfaces a partial-refresh warning.
+Percentage windows show stable ten-cell progress bars, reset times, freshness, and source stability. Claude Pro/Max and ChatGPT Plus/Pro are included in the safe provider label only when the account source reports the tier; YCoding does not infer a tier from missing quota categories. Claude session, all-model, model-specific, and extra-usage windows and Codex weekly, Spark, credit, and additional named windows render only when reported. Percentages below 70% use normal styling, 70–89% use warning styling, and 90% or above use error styling. Providers without a supported quota path or usable credential are hidden. Unauthorized and failed providers remain visible with their status and safe message. A failed request retains a prior snapshot as stale and surfaces a partial-refresh warning.
 
-Unknown values render as `Not reported`; they are never rendered as zero.
+Unknown quota values render as `Not reported`; unreported steps, reasoning, cache reads, and token totals render as `-`. Displayed report costs are catalog/provider estimates, not provider bills; unpriced requests contribute $0, and aggregates include cost and provenance when any request is priced.
 
 For Meta Model API credentials, YCoding sums the USD cost buckets reported for the adapter's current UTC calendar-month query into one **Current bill** row. When current-period cost data is present, the row labels the next UTC month boundary as **Bill due**, following Meta's documented automatic charge on the first of each month. Missing cost data or an unverified billing period leaves the amount or date unreported; YCoding does not estimate either from local Session tokens.
 

@@ -634,6 +634,7 @@ async function positiveDownloadControl(origin: string) {
       "--headless=new",
       `--user-data-dir=${join(root, "profile")}`,
       "--remote-debugging-pipe",
+      "--use-mock-keychain",
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-background-networking",
@@ -666,7 +667,8 @@ async function positiveDownloadControl(origin: string) {
 
 async function runPositiveDownloadControl(cdp: Client, origin: string, downloads: string) {
   const version = testRecord(await cdp.send("Browser.getVersion"))
-  expect(version.product).toMatch(/^Chrome\/152\./)
+  expect(version.product).toMatch(/^Chrome\/\d+\./)
+  expect(Number(/^Chrome\/(\d+)\./.exec(String(version.product))?.[1])).toBeGreaterThanOrEqual(152)
   const context = testRecord(await cdp.send("Target.createBrowserContext", { disposeOnDetach: true }))
   const browserContextId = testString(context.browserContextId)
   await cdp.send("Browser.setDownloadBehavior", {

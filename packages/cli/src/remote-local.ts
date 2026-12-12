@@ -5,6 +5,8 @@ import {
   YCoding,
   type FormAnswer,
   type FormInfo,
+  type Project,
+  type ProjectDirectory,
   type SessionInfo,
   type SessionMessageInfo,
   type YCodingClient,
@@ -57,10 +59,15 @@ export type LocalServer = {
     readonly data: readonly SessionInfo[]
     readonly next?: string
   }>
+  readonly projectList: () => Promise<readonly Project[]>
+  readonly projectDirectories: (projectID: string) => Promise<readonly ProjectDirectory[]>
+  readonly projectCurrent: (location: LocalLocation) => Promise<{ readonly id: string; readonly directory: string }>
+  readonly createSession: (id: string, location: LocalLocation) => Promise<SessionInfo>
   readonly getSession: (sessionID: string, location: LocalLocation) => Promise<SessionInfo>
   /** Process-wide running status; the caller filters it to the current inventory. */
   readonly activeSessions: () => Promise<unknown>
   readonly snapshot: (sessionID: string, location: LocalLocation) => Promise<unknown>
+  readonly subagentPage: (parentID: string, location: LocalLocation, cursor?: string) => Promise<unknown>
   readonly messages: (sessionID: string, location: LocalLocation) => Promise<readonly SessionMessageInfo[]>
   readonly log: (sessionID: string, location: LocalLocation, after?: number) => Promise<readonly unknown[]>
   readonly autonomyGet: (sessionID: string, location: LocalLocation) => Promise<unknown>
@@ -134,6 +141,18 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
         )
         return { data: page.data, next: page.cursor.next ?? undefined }
       }),
+    projectList: () => call(() => client.project.list({ signal: AbortSignal.timeout(timeoutMs) })),
+    projectDirectories: (projectID) =>
+      call(() => client.project.directories({ projectID }, { signal: AbortSignal.timeout(timeoutMs) })),
+    projectCurrent: (location) =>
+      call(() => client.project.current({}, request(location, timeoutMs))),
+    createSession: (id, location) =>
+      call(() =>
+        client.session.create(
+          { id, location } as Parameters<YCodingClient["session"]["create"]>[0],
+          request(location, timeoutMs),
+        ),
+      ),
     getSession: (sessionID, location) =>
       call(async () => {
         const info = await client.session.get({ sessionID }, request(location, timeoutMs))
@@ -146,6 +165,8 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     activeSessions: () => call(() => client.session.active({ signal: AbortSignal.timeout(timeoutMs) })),
     snapshot: (sessionID, location) =>
       call(() => client.session.snapshot({ sessionID }, request(location, timeoutMs))),
+    subagentPage: (parentID, location, cursor) =>
+      call(() => client.session.subagent.list({ parentID, ...(cursor === undefined ? {} : { cursor }) }, request(location, timeoutMs))),
     autonomyGet: (sessionID, location) =>
       call(() => client.session.autonomy.get({ sessionID }, request(location, timeoutMs))),
     permissionList: (sessionID, location) =>

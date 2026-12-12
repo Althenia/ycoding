@@ -1,10 +1,11 @@
 import { For, Show, createSignal, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
-import { CustomSelect } from "../../ui/custom-select"
 import { useTheme } from "../../theme/theme-store"
 import type { ThemePreference } from "../../theme/theme"
 import type { SessionView } from "../projection"
 import { useRemote } from "../context"
+import type { OfficeSettingsStore, WorkspacePresentation } from "../office/storage"
+import type { OfficePreferences } from "../office/types"
 import {
   accountReadState,
   accountSectionView,
@@ -25,10 +26,29 @@ import {
 } from "../preferences"
 
 const themeOptions: readonly { readonly id: ThemePreference; readonly label: string }[] = [
+  { id: "system", label: "System" },
   { id: "light", label: "Light" },
   { id: "dark", label: "Dark" },
-  { id: "system", label: "System" },
 ]
+
+const autonomyOptions = [
+  { level: 0 as const, label: "Standard", detail: "Manual questions and approval requests." },
+  { level: 1 as const, label: "YOLO 1", detail: "Automatically answers questions." },
+  { level: 2 as const, label: "YOLO 2", detail: "Answers questions and approves tool permissions." },
+  { level: 3 as const, label: "YOLO 3", detail: "Also approves ordinary guardrail reviews." },
+]
+
+export function moveRadio(event: KeyboardEvent, index: number, count: number, select: (next: number) => void) {
+  const next = event.key === "ArrowRight" || event.key === "ArrowDown" ? (index + 1) % count
+    : event.key === "ArrowLeft" || event.key === "ArrowUp" ? (index - 1 + count) % count
+    : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : undefined
+  if (next === undefined) return
+  event.preventDefault()
+  select(next)
+  if (event.currentTarget instanceof HTMLButtonElement) {
+    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus()
+  }
+}
 
 function permissionDescription(): string {
   if (typeof Notification === "undefined") return describeNotificationPermission(undefined)
@@ -84,10 +104,13 @@ export function AccountSettings(): JSX.Element {
       title="Account"
       hint="This workspace reaches your machines with the account this browser is signed in with."
     >
-      <div class="defs">
+      <div class="account-card">
         <div class="defs__row">
           <span class="defs__key">Account</span>
-          <span class="defs__value">{signedIn() ? "Signed in" : detail()}</span>
+          <span class="defs__value">
+            <strong>{signedIn() ? state().owner?.id : detail()}</strong>
+            <Show when={signedIn()}><span class="chip">Signed in</span></Show>
+          </span>
         </div>
         <Show when={expiry()}>
           {(label) => (
@@ -107,11 +130,6 @@ export function AccountSettings(): JSX.Element {
               <button type="button" class="button button--ghost button--small" onClick={() => void remote.store.load()}>
                 <Icon name="refresh" size={16} />
                 Refresh account
-              </button>
-            </Show>
-            <Show when={actions().includes("sign-in")}>
-              <button type="button" class="button button--primary button--small" onClick={() => remote.signIn()}>
-                Sign in with Google
               </button>
             </Show>
             <Show when={actions().includes("retry")}>
@@ -148,21 +166,35 @@ export function DeviceSettings(): JSX.Element {
           : "A machine appears here after the CLI enrolls it with a one-use code."
       }
     >
+      <p class="device-access-note">
+        <Icon name="shield" size={16} />
+        All existing and future Sessions are accessible while this device is connected.
+      </p>
       <Show when={state().devices.length > 0}>
-        <div class="list">
+        <div class="device-table" role="table" aria-label="Registered devices">
+          <div class="device-table__head" role="row">
+            <span role="columnheader">Device name</span>
+            <span role="columnheader">Registration</span>
+            <span role="columnheader">Connection</span>
+            <span role="columnheader">Last seen</span>
+            <span role="columnheader">Action</span>
+          </div>
           <For each={state().devices}>
             {(device) => (
-              <div class="device">
-                <div class="device__body">
+              <div class="device" role="row">
+                <div class="device__body" role="cell">
                   <span class="device__name">{device.name}</span>
-                  <span class="device__meta">
-                    <span class={`status-dot status-dot--${device.status === "active" && device.online ? "online" : "offline"}`} aria-hidden="true" />
-                    {device.status === "revoked" ? "Revoked" : device.online ? "Enrolled · online" : "Enrolled · offline"}
-                    {device.lastSeenAt === undefined ? "" : ` · last seen ${new Date(device.lastSeenAt).toLocaleString()}`}
-                  </span>
                 </div>
+                <span class="device__registration" role="cell">{device.status === "revoked" ? "Revoked" : "Enrolled"}</span>
+                <span class="device__connection" role="cell">
+                  <span class={`status-dot status-dot--${device.status === "active" && device.online ? "online" : "offline"}`} aria-hidden="true" />
+                  {device.status === "revoked" ? "Disconnected" : device.online ? "Online" : "Offline"}
+                </span>
+                <span class="device__last-seen" role="cell">
+                  {device.lastSeenAt === undefined ? "Not reported" : new Date(device.lastSeenAt).toLocaleString()}
+                </span>
                 <Show when={device.status === "active"}>
-                  <span class="device__action">
+                  <span class="device__action" role="cell">
                     <button
                       type="button"
                       class="button button--danger button--small"
@@ -278,20 +310,25 @@ export function AppearanceSettings(): JSX.Element {
       title="Appearance"
       hint="Light, dark, or system. The choice is stored in this browser and applied before the first paint."
     >
-      <div class="list">
+      <div class="list appearance-segments">
         <div class="list__row">
           <span class="list__label" id="theme-label">
             Theme
           </span>
           <span class="list__control filters" role="radiogroup" aria-labelledby="theme-label">
             <For each={themeOptions}>
-              {(option) => (
+              {(option, index) => (
                 <button
                   type="button"
                   role="radio"
                   aria-checked={theme.preference() === option.id}
+                  tabIndex={theme.preference() === option.id ? 0 : -1}
                   class={`filters__option${theme.preference() === option.id ? " filters__option--active" : ""}`}
                   onClick={() => theme.setPreference(option.id)}
+                  onKeyDown={(event) => moveRadio(event, index(), themeOptions.length, (next) => {
+                    const selected = themeOptions[next]
+                    if (selected) theme.setPreference(selected.id)
+                  })}
                 >
                   {option.label}
                 </button>
@@ -301,6 +338,110 @@ export function AppearanceSettings(): JSX.Element {
         </div>
       </div>
     </Section>
+  )
+}
+
+const presentationOptions: readonly { readonly id: WorkspacePresentation; readonly label: string }[] = [
+  { id: "conversation", label: "Conversation" },
+  { id: "office", label: "Office" },
+]
+const motionOptions: readonly { readonly id: OfficePreferences["motion"]; readonly label: string }[] = [
+  { id: "system", label: "Follow system" },
+  { id: "reduced", label: "Reduce" },
+]
+const bubbleOptions: readonly { readonly id: OfficePreferences["bubbles"]; readonly label: string }[] = [
+  { id: "off", label: "Off" },
+  { id: "status", label: "Status" },
+  { id: "excerpt", label: "Completed text" },
+]
+const switchOptions: readonly { readonly id: boolean; readonly label: string }[] = [
+  { id: true, label: "On" },
+  { id: false, label: "Off" },
+]
+const qualityOptions: readonly { readonly id: OfficePreferences["quality"]; readonly label: string }[] = [
+  { id: "standard", label: "Standard · 30 FPS" },
+  { id: "battery", label: "Battery · 20 FPS" },
+]
+
+export function OfficeSettings(props: { readonly office: OfficeSettingsStore }): JSX.Element {
+  const [reset, setReset] = createSignal(false)
+  const preferences = () => props.office.preferences()
+  return (
+    <Section
+      id="office-settings"
+      category="Office"
+      title="Office"
+      hint="Presentation choices for the Office view, stored in this browser. They never change Sessions, drafts, requests, or your account."
+    >
+      <div class="list office-settings">
+        <ChoiceRow id="office-view" label="Workspace view" detail="Conversation stays the default. Office shows the same Session, requests, and composer." options={presentationOptions} value={props.office.presentation()} onChange={props.office.present} />
+        <ChoiceRow id="office-motion" label="Motion" detail="Your system's reduced-motion setting always applies." options={motionOptions} value={preferences().motion} onChange={(motion) => props.office.update({ motion })} />
+        <ChoiceRow id="office-bubbles" label="Bubbles" detail="Status describes reported activity. Completed text shows short excerpts of finished replies above characters." options={bubbleOptions} value={preferences().bubbles} onChange={(bubbles) => props.office.update({ bubbles })} />
+        <ChoiceRow id="office-labels" label="Character labels" detail="The office session list always stays labelled." options={switchOptions} value={preferences().labels} onChange={(labels) => props.office.update({ labels })} />
+        <ChoiceRow id="office-follow" label="Follow selected character" detail="Panning pauses following until you select a character again." options={switchOptions} value={preferences().followSelected} onChange={(followSelected) => props.office.update({ followSelected })} />
+        <ChoiceRow id="office-quality" label="Rendering quality" detail="Changing quality restarts only the office renderer, not the connection." options={qualityOptions} value={preferences().quality} onChange={(quality) => props.office.update({ quality })} />
+        <div class="list__row">
+          <span class="list__label" id="office-reset">
+            Reset office appearance
+            <span class="list__detail" id="office-reset-detail">Restores these defaults and recenters the office. Sessions, drafts, and your account stay unchanged.</span>
+          </span>
+          <span class="list__control">
+            <button
+              type="button"
+              class="button button--secondary button--small"
+              aria-describedby="office-reset-detail"
+              onClick={() => {
+                props.office.reset()
+                setReset(true)
+              }}
+            >
+              Reset
+            </button>
+          </span>
+        </div>
+      </div>
+      <Show when={reset()}>
+        <p class="settings__hint" role="status">Office appearance reset.</p>
+      </Show>
+    </Section>
+  )
+}
+
+function ChoiceRow<Value extends string | boolean>(props: {
+  readonly id: string
+  readonly label: string
+  readonly detail: string
+  readonly options: readonly { readonly id: Value; readonly label: string }[]
+  readonly value: Value
+  readonly onChange: (value: Value) => void
+}): JSX.Element {
+  return (
+    <div class="list__row">
+      <span class="list__label">
+        <span id={`${props.id}-label`}>{props.label}</span>
+        <span class="list__detail" id={`${props.id}-detail`}>{props.detail}</span>
+      </span>
+      <span class="list__control filters" role="radiogroup" aria-labelledby={`${props.id}-label`} aria-describedby={`${props.id}-detail`}>
+        <For each={props.options}>
+          {(option, index) => (
+            <button
+              type="button"
+              role="radio"
+              aria-checked={props.value === option.id}
+              tabIndex={props.value === option.id ? 0 : -1}
+              class={`filters__option${props.value === option.id ? " filters__option--active" : ""}`}
+              onClick={() => props.onChange(option.id)}
+              onKeyDown={(event) => moveRadio(event, index(), props.options.length, (next) => {
+                const selected = props.options[next]
+                if (selected) props.onChange(selected.id)
+              })}
+            >
+              {option.label}
+            </button>
+          )}
+        </For>
+      </span>
+    </div>
   )
 }
 
@@ -317,24 +458,28 @@ export function AutonomySettings(): JSX.Element {
   return (
     <Section id="autonomy-settings" category="Autonomy" title="Autonomy" hint={autonomyHint(view())}>
       <Show when={view() !== undefined}>
+        <p class="settings__hint settings__guardrail-note">Hard guardrail reviews always require a human decision, even at level 3.</p>
         <div class="defs">
-          <div class="defs__row">
-            <span class="defs__key">Autonomy level</span>
-            <span class="defs__value">
-              <CustomSelect
-                class="autonomy-select"
-                label="Autonomy level"
-                value={String(autonomy()?.yolo ?? 0)}
-                placeholder="Standard"
-                options={[
-                  { value: "0", label: "Standard", detail: "Manual questions and approvals" },
-                  { value: "1", label: "YOLO 1", detail: "Automatically answers questions" },
-                  { value: "2", label: "YOLO 2", detail: "Answers questions and approves permissions" },
-                  { value: "3", label: "YOLO 3", detail: "Also approves ordinary guardrail reviews" },
-                ]}
-                onChange={(value) => void remote.store.setYolo(level(value))}
-              />
-            </span>
+          <div class="autonomy-choices" role="radiogroup" aria-label="Autonomy level">
+            <For each={autonomyOptions}>
+              {(option, index) => (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={(autonomy()?.yolo ?? 0) === option.level}
+                  tabIndex={(autonomy()?.yolo ?? 0) === option.level ? 0 : -1}
+                  class={`autonomy-choice${(autonomy()?.yolo ?? 0) === option.level ? " autonomy-choice--active" : ""}`}
+                  onClick={() => void remote.store.setYolo(option.level)}
+                  onKeyDown={(event) => moveRadio(event, index(), autonomyOptions.length, (next) => {
+                    const selected = autonomyOptions[next]
+                    if (selected) void remote.store.setYolo(selected.level)
+                  })}
+                >
+                  <strong>{option.label}</strong>
+                  <span>{option.detail}</span>
+                </button>
+              )}
+            </For>
           </div>
           <div class="defs__row">
             <span class="defs__key">Goal</span>
@@ -366,7 +511,6 @@ export function AutonomySettings(): JSX.Element {
             </span>
           </div>
         </div>
-        <p class="settings__hint">Hard guardrail reviews always require a human decision, even at level 3.</p>
       </Show>
     </Section>
   )
@@ -466,11 +610,4 @@ function autonomyHint(view: SessionView | undefined): string {
   if (autonomy.mode === "goal") return `Goal active: ${autonomy.goal?.text ?? ""}`
   if (autonomy.yolo === 0) return "Standard mode: every review and question waits for you."
   return `YOLO ${autonomy.yolo}: levels 1-3 answer questions, permissions, then ordinary guardrail reviews.`
-}
-
-function level(value: string): 0 | 1 | 2 | 3 {
-  if (value === "1") return 1
-  if (value === "2") return 2
-  if (value === "3") return 3
-  return 0
 }

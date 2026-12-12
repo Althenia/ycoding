@@ -54,6 +54,43 @@ describe("remote envelope: request", () => {
     })
   })
 
+  test("validates the exact workspace inventory and Session creation request shapes", () => {
+    expect(parseClientMessage('{"type":"request","id":"a","operation":"workspace.list"}')).toEqual({
+      ok: true,
+      value: { type: "request", id: "a", operation: "workspace.list" },
+    })
+    expect(parseClientMessage('{"type":"request","id":"a","operation":"workspace.list","input":{"sessionsOnly":true}}')).toMatchObject({
+      ok: true,
+      value: { operation: "workspace.list", input: { sessionsOnly: true } },
+    })
+    expect(
+      parseClientMessage('{"type":"request","id":"a","operation":"session.create","input":{"id":"ses_new","workspace":"wsp_1"}}'),
+    ).toMatchObject({
+      ok: true,
+      value: { operation: "session.create", input: { id: "ses_new", workspace: "wsp_1" } },
+    })
+    for (const frame of [
+      '{"type":"request","id":"a","operation":"workspace.list","input":{}}',
+      '{"type":"request","id":"a","operation":"workspace.list","input":{"directory":"/tmp"}}',
+      '{"type":"request","id":"a","operation":"session.create"}',
+      '{"type":"request","id":"a","operation":"session.create","input":{"id":"ses_new"}}',
+      '{"type":"request","id":"a","operation":"session.create","input":{"id":"bad","workspace":"wsp_1"}}',
+      '{"type":"request","id":"a","operation":"session.create","input":{"id":"ses_new","workspace":"wsp_1","directory":"/tmp"}}',
+      `{"type":"request","id":"a","operation":"session.create","input":{"id":"ses_new","workspace":"${"w".repeat(129)}"}}`,
+    ]) expect(parseClientMessage(frame)).toMatchObject({ ok: false, error: { code: "invalid_message" } })
+  })
+
+  test("admits only bounded parent-scoped subagent page inputs", () => {
+    expect(parseClientMessage('{"type":"request","id":"a","operation":"session.subagent.list","sessionID":"ses_parent"}')).toMatchObject({ ok: true })
+    expect(parseClientMessage('{"type":"request","id":"a","operation":"session.subagent.list","sessionID":"ses_parent","input":{"cursor":"page_2"}}')).toMatchObject({ ok: true })
+    for (const raw of [
+      '{"type":"request","id":"a","operation":"session.subagent.list"}',
+      '{"type":"request","id":"a","operation":"session.subagent.list","sessionID":"ses_parent","input":{"limit":11}}',
+      '{"type":"request","id":"a","operation":"session.subagent.list","sessionID":"ses_parent","input":{"directory":"/other"}}',
+      '{"type":"request","id":"a","operation":"session.subagent.list","sessionID":"ses_parent","input":{"cursor":""}}',
+    ]) expect(parseClientMessage(raw).ok).toBe(false)
+  })
+
   test("rejects malformed frames, unknown operations, and unknown keys", () => {
     expect(parseClientMessage("not json")).toEqual({
       ok: false,
@@ -244,11 +281,13 @@ describe("remote envelope: event, advertisement, heartbeat", () => {
 describe("remote operations", () => {
   test("exposes exactly the session operations the relay proxies", () => {
     expect(remoteOperations).toEqual([
+      "workspace.list",
       "session.list",
       "session.active",
       "session.get",
       "session.messages",
       "session.snapshot",
+      "session.subagent.list",
       "session.log",
       "session.subscribe",
       "session.unsubscribe",
@@ -268,11 +307,15 @@ describe("remote operations", () => {
       "session.autonomy.set",
       "session.goal.set",
       "session.goal.stop",
+      "session.create",
     ])
-    expect(remoteOperations).toEqual(["session.list", "session.active", ...remoteSessionOperations])
+    expect(remoteOperations).toEqual(["workspace.list", "session.list", "session.active", ...remoteSessionOperations, "session.create"])
+    expect(requireSession("workspace.list")).toBe(false)
+    expect(requireSession("session.create")).toBe(false)
     expect(requireSession("session.list")).toBe(false)
     expect(requireSession("session.active")).toBe(false)
     expect(requireSession("session.prompt")).toBe(true)
+    expect(requireSession("session.subagent.list")).toBe(true)
     expect(requireSession("session.goal.stop")).toBe(true)
     expect(RemoteProtocolVersion).toBe(3)
     expect(RemoteWebSocketPath).toEqual({ client: "/ws/v3/client", agent: "/ws/v3/agent" })

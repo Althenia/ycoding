@@ -75,7 +75,8 @@ describe("built web output", () => {
     const response = await fetch(`${serverOrigin}/sw.js`)
     expect(response.status).toBe(200)
     const source = await response.text()
-    expect(source).toContain("ycoding-web-shell-v1")
+    expect(source).toContain("ycoding-web-shell-v2")
+    expect(source).not.toContain("ycoding-web-shell-v1")
     // The blocked-path policy ships with the worker, so it skips API, auth, and socket traffic.
     expect(source).toContain('"/api"')
     expect(source).toContain('"/auth"')
@@ -95,6 +96,22 @@ describe("built web output", () => {
     }
   })
 
+  test("serves the machine-readable documentation files as text beside the page routes", async () => {
+    const llms = await fetch(`${serverOrigin}/llms.txt`)
+    expect(llms.status).toBe(200)
+    expect(await llms.text()).toContain("- [Quickstart](https://ycoding.althenia.app/docs/quickstart.md): ")
+    for (const path of ["/llms-full.txt", "/docs/index.md", "/docs/quickstart.md", "/docs/configuration.md", "/docs/configuration/guardrails.md"]) {
+      const response = await fetch(`${serverOrigin}${path}`)
+      const body = await response.text()
+      expect({ path, status: response.status, shell: body.includes('id="app"') }).toEqual({ path, status: 200, shell: false })
+    }
+    // Page routes whose Markdown copies create same-named directories still reach the application shell.
+    for (const route of ["/docs", "/docs/configuration", "/docs/usage"]) {
+      const response = await fetch(`${serverOrigin}${route}`)
+      expect({ route, shell: (await response.text()).includes('id="app"') }).toEqual({ route, shell: true })
+    }
+  })
+
   test("ships responsive breakpoints for desktop, tablet, and mobile", async () => {
     const html = await (await fetch(`${serverOrigin}/`)).text()
     // Resolve the linked stylesheet instead of assuming a chunk name, so the check
@@ -108,6 +125,8 @@ describe("built web output", () => {
     expect(css).toMatch(/\[data-theme=?["']?dark["']?\]/)
     // Mobile is the default composition: a single column until the tablet query.
     expect(css).toContain("grid-template-columns:minmax(0,1fr)")
-    expect(css).toContain(".workspace__rail,.workspace__activity{display:none")
+    expect(css).toContain(".workspace__rail{display:none")
+    expect(css).toContain(".app--conversation.app--selected.workspace{grid-template-columns:minmax(220px,256px)minmax(0,1fr)")
+    expect(css).not.toContain(".workspace__activity")
   })
 })

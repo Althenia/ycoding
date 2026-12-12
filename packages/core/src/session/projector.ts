@@ -47,6 +47,8 @@ type MessageEvent =
       | typeof SessionEvent.Deleted.Type
       | typeof SessionEvent.Archived.Type
       | typeof SessionEvent.Unarchived.Type
+      | typeof SessionEvent.Pinned.Type
+      | typeof SessionEvent.Unpinned.Type
       | typeof SessionEvent.InstructionsUpdated.Type
       | typeof SessionEvent.Task.Updated.Type
       | typeof SessionEvent.ProviderRequestRecorded.Type
@@ -835,6 +837,22 @@ const layer = Layer.effectDiscard(
         .run()
         .pipe(Effect.orDie),
     )
+    yield* events.project(SessionEvent.Pinned, (event) =>
+      db
+        .update(SessionTable)
+        .set({ time_pinned: DateTime.toEpochMillis(event.created), time_updated: sql`${SessionTable.time_updated}` })
+        .where(eq(SessionTable.id, event.data.sessionID))
+        .run()
+        .pipe(Effect.orDie),
+    )
+    yield* events.project(SessionEvent.Unpinned, (event) =>
+      db
+        .update(SessionTable)
+        .set({ time_pinned: null, time_updated: sql`${SessionTable.time_updated}` })
+        .where(eq(SessionTable.id, event.data.sessionID))
+        .run()
+        .pipe(Effect.orDie),
+    )
     yield* events.project(SessionEvent.AgentSelected, (event) =>
       db
         .update(SessionTable)
@@ -894,6 +912,7 @@ const layer = Layer.effectDiscard(
             invalidation: event.data.invalidation,
             continuation: event.data.continuation,
             cache_read_reported: event.data.cacheReadReported,
+            timing: event.data.timing,
             cost: event.data.cost,
             tokens: event.data.tokens,
             time_created: DateTime.toEpochMillis(event.data.time),
@@ -931,8 +950,8 @@ const layer = Layer.effectDiscard(
               fallback: sql`${SessionUsageTable.fallback} + ${event.data.continuation === "fallback" ? 1 : 0}`,
               cost:
                 event.data.cost === undefined
-                  ? null
-                  : sql`case when ${SessionUsageTable.cost} is null then null else ${SessionUsageTable.cost} + ${event.data.cost} end`,
+                  ? SessionUsageTable.cost
+                  : sql`coalesce(${SessionUsageTable.cost}, 0) + ${event.data.cost}`,
               input: sql`${SessionUsageTable.input} + ${event.data.tokens.input}`,
               output: sql`${SessionUsageTable.output} + ${event.data.tokens.output}`,
               reasoning: sql`${SessionUsageTable.reasoning} + ${event.data.tokens.reasoning}`,

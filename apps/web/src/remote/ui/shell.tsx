@@ -1,11 +1,12 @@
-import { For, Show, createMemo, createSignal, type JSX } from "solid-js"
-import { Link } from "../../router/router"
+import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { Link, useRouter } from "../../router/router"
 import { Chip } from "../../ui/chip"
 import { Icon, type IconName } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
-import { ThemeToggle } from "../../ui/site"
+import { BrandMark, ThemeToggle } from "../../ui/site"
 import { CustomSelect } from "../../ui/custom-select"
 import { useRemote } from "../context"
+import { SIGN_IN_PROVIDERS } from "../http"
 import {
   modelLabel,
   type ActivityItem,
@@ -17,115 +18,250 @@ import type { SessionInfoView } from "../store"
 import type { RemoteTransportStatus } from "../transport"
 import {
   accountReadState,
+  cachedSessionsView,
   connectionBanner,
   deviceAvailabilityView,
+  devicePickerNote,
+  remoteEntryView,
   sessionAvailabilityView,
+  sessionProjectLabel,
   sessionStateChips,
   summarizeConnection,
   type ConnectionTone,
+  type DeviceAvailabilityView,
   type RemoteConnectionState,
   type RemoteSessionStatus,
   type RemoteSessionSummary,
   type SessionChip,
 } from "../view-model"
+import { officeInputFromRemote } from "../office/adapter"
+import { projectOffice } from "../office/model"
+import { OfficeWorkspace } from "../office/OfficeWorkspace"
+import { createOfficeSettings, type OfficeSettingsStore, type WorkspacePresentation } from "../office/storage"
 import { Composer } from "./composer"
-import { AccountSettings, AppearanceSettings, AutonomySettings, DeviceSettings, NotificationSettings } from "./settings"
+import { NewSessionButton, NewSessionDialog } from "./new-session"
+import {
+  AccountSettings,
+  AppearanceSettings,
+  AutonomySettings,
+  DeviceSettings,
+  NotificationSettings,
+  OfficeSettings,
+  moveRadio,
+} from "./settings"
 import { ActivityRow, MessageRow, RequestCard } from "./conversation"
 
 const views = ["/remote", "/remote/sessions", "/remote/activity", "/remote/settings"] as const
 
 export type RemoteView = (typeof views)[number]
 
-const sessionsSupport = "All sessions on the connected machine."
-const settingsSupport = "Account, devices, appearance, autonomy, and notifications for this workspace."
+const settingsSupport = "Account, devices, appearance, office view, autonomy, and notifications for this workspace."
 
 export function RemoteShell(props: { readonly path: string }): JSX.Element {
   const remote = useRemote()
+  const router = useRouter()
   const [navOpen, setNavOpen] = createSignal(false)
+  const [railCollapsed, setRailCollapsed] = createSignal(false)
   const [activityOpen, setActivityOpen] = createSignal(false)
+  const [newSessionOpen, setNewSessionOpen] = createSignal(false)
+  const tabletQuery = window.matchMedia("(min-width: 768px) and (max-width: 1023px)")
+  const [tabletLayout, setTabletLayout] = createSignal(tabletQuery.matches)
+  const updateTabletLayout = (event: MediaQueryListEvent) => setTabletLayout(event.matches)
+  tabletQuery.addEventListener("change", updateTabletLayout)
+  onCleanup(() => tabletQuery.removeEventListener("change", updateTabletLayout))
 
+  const office = createOfficeSettings()
   const state = () => remote.state()
   const view: RemoteView = views.find((entry) => entry === props.path) ?? "/remote"
-  const activeSession = () => state().sessions.find((session) => session.id === state().activeSessionID)
-  const activeChips = (): readonly SessionChip[] => {
-    const session = activeSession()
-    return session === undefined ? [] : sessionChips(session, state().view)
+  const officeShown = () => view === "/remote" && office.presentation() === "office"
+  const activeSession = () => state().selectedSessionInfo ?? state().sessions.find((session) => session.id === state().activeSessionID)
+  const selected = () => activeSession() !== undefined
+  const composition = () => remoteSurfaceComposition(view, selected())
+  const viewClass = view === "/remote" ? "conversation" : view.slice("/remote/".length)
+  const entry = () => remoteEntryView(accountReadState({ connection: state().connection, owner: state().owner }))
+  const tabletRailToggle = () => tabletLayout() && composition().showSessionRail
+  const navExpanded = () => tabletRailToggle() ? !railCollapsed() : navOpen()
+  const navLabel = () => tabletRailToggle() ? railCollapsed() ? "Show sessions sidebar" : "Hide sessions sidebar" : "Open sessions"
+  const canCreateSession = () => state().connection.kind === "connected" && state().transport.kind === "open"
+  const openSessionsNavigation = () => {
+    if (tabletRailToggle()) {
+      setRailCollapsed((collapsed) => !collapsed)
+      return
+    }
+    setNavOpen(true)
   }
-  const sessionRow = () => (showsSessionRow(view, activeSession() !== undefined) ? activeSession()?.title : undefined)
+  const openNewSession = () => {
+    if (!canCreateSession()) return
+    setNewSessionOpen(true)
+    void remote.store.loadWorkspaces()
+  }
+  const openSession = (sessionID: string) => {
+    setNewSessionOpen(false)
+    setNavOpen(false)
+    void remote.store.selectSession(sessionID)
+    router.navigate("/remote")
+  }
 
   return (
-    <div class="app">
-      <RemoteHeader
-        navOpen={navOpen()}
-        activityOpen={activityOpen()}
-        onOpenNav={() => setNavOpen(true)}
-        onOpenActivity={() => setActivityOpen(true)}
-        sessionTitle={sessionRow()}
-        chips={activeChips()}
-      />
+    <Show when={entry() === "workspace"} fallback={<SignInScreen />}>
+      <div class={`app app--${viewClass}${selected() ? " app--selected" : view === "/remote" ? " app--empty" : ""}${railCollapsed() ? " app--rail-collapsed" : ""}${officeShown() ? " app--office" : ""}`}>
+        <a class="skip-link" href="#remote-main">Skip to content</a>
+        <RemoteHeader
+          navExpanded={navExpanded()}
+          navLabel={navLabel()}
+          navControls={tabletRailToggle() ? "session-rail" : undefined}
+          activityOpen={activityOpen()}
+          onOpenNav={openSessionsNavigation}
+          onOpenActivity={() => setActivityOpen(true)}
+          view={view}
+        />
 
-      <ConnectionStrip />
+        <ConnectionStrip />
 
-      <div class="workspace">
-        <aside class="workspace__rail" aria-label="Sessions">
-          <SessionPanel />
-        </aside>
-
-        <div class="workspace__main">
-          <div class="workspace__scroll">
-            <Notices />
-            <Show when={view === "/remote"}>
-              <ConversationView title={activeSession()?.title ?? noSessionTitle} chips={activeChips()} />
-            </Show>
-            <Show when={view === "/remote/sessions"}>
-              <SessionsPage />
-            </Show>
-            <Show when={view === "/remote/activity"}>
-              <ActivityPage />
-            </Show>
-            <Show when={view === "/remote/settings"}>
-              <SettingsPage />
-            </Show>
-          </div>
-          <Show when={view === "/remote"}>
-            <Composer
-              sessionID={state().activeSessionID}
-              running={state().view?.status === "running"}
-              canSend={state().transport.kind === "open" && state().activeSessionID !== undefined}
-            />
+        <div class="workspace">
+          <Show when={composition().showSessionRail}>
+            <aside id="session-rail" class="workspace__rail" aria-label="Sessions">
+              <SessionPanel canCreateSession={canCreateSession()} onNewSession={openNewSession} />
+            </aside>
           </Show>
+
+          <main id="remote-main" tabindex="-1" class="workspace__main">
+            <div class="workspace__scroll">
+              <Notices />
+              <Show when={view === "/remote"}>
+                <PresentationSwitch value={office.presentation()} onChange={office.present} />
+                <Show
+                  when={officeShown()}
+                  fallback={
+                    <ConversationView
+                      title={activeSession()?.title ?? noSessionTitle}
+                      canCreateSession={canCreateSession()}
+                      onNewSession={openNewSession}
+                    />
+                  }
+                >
+                  <OfficePresentation
+                    office={office}
+                    inspector={
+                      <ConversationView
+                        title={activeSession()?.title ?? noSessionTitle}
+                        canCreateSession={canCreateSession()}
+                        onNewSession={openNewSession}
+                      />
+                    }
+                  />
+                </Show>
+              </Show>
+              <Show when={view === "/remote/sessions"}>
+                <SessionsPage
+                  canCreateSession={canCreateSession()}
+                  onNewSession={openNewSession}
+                  onSelectSession={openSession}
+                />
+              </Show>
+              <Show when={view === "/remote/activity"}>
+                <ActivityPage />
+              </Show>
+              <Show when={view === "/remote/settings"}>
+                <SettingsPage office={office} />
+              </Show>
+            </div>
+            <Show when={composition().showComposer}>
+              <Composer
+                sessionID={state().activeSessionID}
+                running={state().view?.status === "running"}
+                canSend={
+                  state().transport.kind === "open" &&
+                  state().connection.kind !== "offline" &&
+                  state().activeSessionID !== undefined
+                }
+              />
+            </Show>
+          </main>
+
         </div>
 
-        <aside class="workspace__activity" aria-label="Activity and requests">
-          <ActivityPanel />
-        </aside>
+        <BottomNav view={view} />
+
+        <Show when={navOpen()}>
+          <Modal class="overlay--slideover" label="Sessions" onClose={() => setNavOpen(false)}>
+            <SessionPanel
+              canCreateSession={canCreateSession()}
+              onNewSession={openNewSession}
+              onSelectSession={openSession}
+              onNavigate={() => setNavOpen(false)}
+            />
+          </Modal>
+        </Show>
+
+        <Show when={activityOpen()}>
+          <Modal class="overlay--slideover" label="Activity" onClose={() => setActivityOpen(false)}>
+            <ActivityPanel onNavigate={() => setActivityOpen(false)} />
+          </Modal>
+        </Show>
+        <Show when={newSessionOpen()}>
+          <NewSessionDialog onClose={() => setNewSessionOpen(false)} onCreated={openSession} />
+        </Show>
       </div>
-
-      <BottomNav view={view} />
-
-      <Show when={navOpen()}>
-        <Modal class="overlay--slideover" label="Sessions" onClose={() => setNavOpen(false)}>
-          <SessionPanel onNavigate={() => setNavOpen(false)} />
-        </Modal>
-      </Show>
-
-      <Show when={activityOpen()}>
-        <Modal class="overlay--slideover" label="Activity" onClose={() => setActivityOpen(false)}>
-          <ActivityPanel onNavigate={() => setActivityOpen(false)} />
-        </Modal>
-      </Show>
-    </div>
+    </Show>
   )
 }
 
 /**
- * A selected session keeps its own row under the bar row on the surfaces that carry the
- * workspace, so the session title and its state chips never compete with the device
- * control for one line. Settings names itself with the page head alone, and a surface
- * without a selected session renders the bar row alone.
+ * A signed-out browser sees one task: choose an OAuth provider. The workspace chrome is
+ * absent because nothing in it can load before the account is known.
  */
-export function showsSessionRow(path: string, hasSession: boolean): boolean {
-  return hasSession && path !== "/remote/settings"
+function SignInScreen(): JSX.Element {
+  const remote = useRemote()
+  return (
+    <main id="remote-main" class="sign-in">
+      <div class="sign-in__panel">
+        <div class="sign-in__top">
+          <Link href="/" class="brand" title="YCoding home">
+            <BrandMark compact />
+          </Link>
+          <ThemeToggle />
+        </div>
+        <div class="sign-in__head">
+          <h1 class="sign-in__title">Sign in to your workspace</h1>
+          <p class="sign-in__lede">
+            Continue the sessions running on your machines. The workspace reaches only the machines enrolled to
+            the account you sign in with.
+          </p>
+        </div>
+        <Show when={remote.authError}>
+          {(error) => (
+            <p class="sign-in__error" role="alert">
+              <Icon name="alert" size={16} />
+              <span>{error()}</span>
+            </p>
+          )}
+        </Show>
+        <div class="sign-in__providers">
+          <For each={SIGN_IN_PROVIDERS}>
+            {(provider, index) => (
+              <button
+                type="button"
+                class={`button ${index() === 0 ? "button--primary" : "button--secondary"} sign-in__provider`}
+                onClick={() => remote.signIn(provider.id)}
+              >
+                {provider.label}
+              </button>
+            )}
+          </For>
+        </div>
+        <p class="sign-in__note">
+          <Link href="/docs/usage/remote" class="text-link">How remote access works</Link>
+        </p>
+      </div>
+    </main>
+  )
+}
+
+/** The rail and composer belong only to an active conversation, never every remote screen. */
+export function remoteSurfaceComposition(path: RemoteView, hasSession: boolean) {
+  const selectedConversation = path === "/remote" && hasSession
+  return { showSessionRail: selectedConversation, showComposer: selectedConversation }
 }
 
 export type ConnectionStripView = {
@@ -168,6 +304,7 @@ export function summarizeSession(session: SessionInfoView, view: SessionView | u
     id: session.id,
     title: session.title,
     status: sessionStatus(session, active),
+    ...(session.pinnedAt === undefined ? {} : { pinned: true }),
     agent: active?.agent ?? session.agent,
     model,
     autonomy: autonomy?.mode,
@@ -194,13 +331,13 @@ export function awaitsApproval(view: SessionView | undefined, sessionID: string)
 export function sessionChips(session: SessionInfoView, view: SessionView | undefined): readonly SessionChip[] {
   const chips = sessionStateChips(summarizeSession(session, view))
   if (!awaitsApproval(view, session.id)) return chips
-  return [...chips, { label: "Waiting for approval", tone: "attention" }]
+  return [{ label: "Waiting for approval", tone: "attention" }, ...chips]
 }
 
 /**
  * The client-side session filter. It reads the sessions the workspace already holds and
  * issues no request, so an empty result means the filter matched nothing rather than that
- * the device advertises nothing.
+ * the device advertises nothing. Pinned sessions come first, in pin order.
  */
 export type SessionFilter = "all" | "running" | "idle"
 
@@ -210,7 +347,10 @@ export function filterSessions(
   filter: SessionFilter = "all",
 ): readonly SessionInfoView[] {
   const needle = query.trim().toLowerCase()
-  return sessions.filter((session) => {
+  const pinned = sessions
+    .filter((session) => session.pinnedAt !== undefined)
+    .toSorted((left, right) => left.pinnedAt! - right.pinnedAt!)
+  return [...pinned, ...sessions.filter((session) => session.pinnedAt === undefined)].filter((session) => {
     if (filter === "running" && session.running !== true) return false
     if (filter === "idle" && (session.running === true || session.archived)) return false
     if (needle.length === 0) return true
@@ -224,6 +364,8 @@ export type QueueRowView = {
   readonly kind: string
   readonly title: string
   readonly detail: string
+  /** A hard review needs a human answer at every autonomy level and is drawn apart. */
+  readonly hard: boolean
 }
 
 /**
@@ -282,7 +424,7 @@ export function reportedEvents(view: SessionView | undefined): readonly Activity
 export function queueRowView(request: PendingRequestView): QueueRowView {
   if (request.kind === "permission") {
     const target = request.resources.length === 0 ? request.action : `${request.action} on ${request.resources.join(", ")}`
-    return { id: request.id, icon: "shield", kind: "Permission", title: target, detail: "waits for a decision" }
+    return { id: request.id, icon: "shield", kind: "Permission", title: target, detail: "waits for a decision", hard: false }
   }
   if (request.kind === "guardrail") {
     return {
@@ -291,6 +433,7 @@ export function queueRowView(request: PendingRequestView): QueueRowView {
       kind: request.hardReview ? "Guardrail review (human decision required)" : "Guardrail review",
       title: request.action,
       detail: request.reason,
+      hard: request.hardReview,
     }
   }
   return {
@@ -299,37 +442,36 @@ export function queueRowView(request: PendingRequestView): QueueRowView {
     kind: request.form.metadata?.kind === "question" ? "Question" : "Form",
     title: request.form.title,
     detail: "waits for your answer",
+    hard: false,
   }
 }
 
 const noSessionTitle = "No session selected"
 
 function RemoteHeader(props: {
-  readonly navOpen: boolean
+  readonly navExpanded: boolean
+  readonly navLabel: string
+  readonly navControls?: string
   readonly activityOpen: boolean
   readonly onOpenNav: () => void
   readonly onOpenActivity: () => void
-  readonly sessionTitle?: string
-  readonly chips: readonly SessionChip[]
+  readonly view: RemoteView
 }): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
   const connection = () => summarizeConnection(state().connection)
-  const devices = () =>
-    deviceAvailabilityView(
-      accountReadState({ connection: state().connection, owner: state().owner }),
-      state().devices.length,
-      { devices: state().devices, activeDeviceID: state().activeDeviceID, sessionCount: state().sessions.length },
-    )
+  const devices = useDeviceAvailability()
   const selectableDevices = () => state().devices.filter((device) => device.status === "active" && device.online)
+  const pickerNote = () => devicePickerNote(state().devices)
   return (
     <header class="app-header">
       <div class="app-header__inner">
         <button
           type="button"
           class="button button--ghost button--icon app-header__menu"
-          aria-label="Open sessions"
-          aria-expanded={props.navOpen}
+          aria-label={props.navLabel}
+          aria-expanded={props.navExpanded}
+          aria-controls={props.navControls}
           onClick={props.onOpenNav}
         >
           <Icon name="menu" />
@@ -338,21 +480,24 @@ function RemoteHeader(props: {
           <img class="brand__mark" src="/brand/ycoding-mark.svg" alt="YCoding" width={28} height={28} />
         </Link>
         <nav class="remote-nav" aria-label="Remote workspace">
-          <Link href="/remote/sessions" class="remote-nav__link">Sessions</Link>
-          <Link href="/remote" class="remote-nav__link">Conversation</Link>
-          <Link href="/remote/activity" class="remote-nav__link">Activity</Link>
-          <Link href="/remote/settings" class="remote-nav__link">Settings</Link>
+          <Link href="/remote/sessions" class={`remote-nav__link${props.view === "/remote/sessions" ? " remote-nav__link--active" : ""}`} ariaCurrent={props.view === "/remote/sessions" ? "page" : undefined}>Sessions</Link>
+          <Link href="/remote" class={`remote-nav__link${props.view === "/remote" ? " remote-nav__link--active" : ""}`} ariaCurrent={props.view === "/remote" ? "page" : undefined}>Conversation</Link>
+          <Link href="/remote/activity" class={`remote-nav__link${props.view === "/remote/activity" ? " remote-nav__link--active" : ""}`} ariaCurrent={props.view === "/remote/activity" ? "page" : undefined}>Activity</Link>
+          <Link href="/remote/settings" class={`remote-nav__link${props.view === "/remote/settings" ? " remote-nav__link--active" : ""}`} ariaCurrent={props.view === "/remote/settings" ? "page" : undefined}>Settings</Link>
         </nav>
         <div class="remote-device">
           <CustomSelect
             class="remote-device__select"
-            label="Device"
-            sheetTitle="Select active device"
+            surfaceClass="remote-device__surface"
+            label="Machine"
+            sheetTitle="Select Active Machine"
+            sheetSubtitle="Online machines you can connect to"
             value={state().activeDeviceID}
             placeholder={devices().placeholder}
             disabled={!devices().selectable}
             options={selectableDevices().map((device) => ({ value: device.id, label: device.name, badge: "Online" }))}
             onChange={(deviceID) => remote.store.connect(deviceID)}
+            footer={pickerNote() === undefined ? undefined : <Link href="/remote/settings">{pickerNote()}</Link>}
           />
           <span class="remote-connection">
             <span class={`status-dot status-dot--${connection().tone}`} aria-hidden="true" />
@@ -382,16 +527,6 @@ function RemoteHeader(props: {
           </Link>
         </div>
       </div>
-      <Show when={props.sessionTitle !== undefined}>
-        <div class="remote-title">
-          <h1 class="remote-title__text">{props.sessionTitle}</h1>
-          <Show when={props.chips.length > 0}>
-            <div class="remote-title__chips">
-              <For each={props.chips}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
-            </div>
-          </Show>
-        </div>
-      </Show>
     </header>
   )
 }
@@ -404,7 +539,8 @@ function RemoteHeader(props: {
 function Notices(): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
-  const unsettled = () => state().mutations.filter((mutation) => mutation.state === "unknown").length
+  const unsettled = () => state().mutations.filter((mutation) =>
+    mutation.state === "unknown" && mutation.sessionID === state().activeSessionID).length
   return (
     <>
       <Show when={state().notice}>
@@ -423,6 +559,25 @@ function Notices(): JSX.Element {
           </span>
         </p>
       </Show>
+      <For each={state().notifications}>
+        {(notification) => (
+          <div class="notice-strip" role="status">
+            <Icon name="bell" size={16} />
+            <span class="notice-strip__body">
+              <span class="notice-strip__title">{notification.title}</span>
+              <span>{notification.body}</span>
+            </span>
+            <button
+              type="button"
+              class="button button--ghost button--icon notice-strip__dismiss"
+              aria-label={`Dismiss ${notification.title}`}
+              onClick={() => remote.store.dismissNotification(notification.id)}
+            >
+              <Icon name="close" size={16} />
+            </button>
+          </div>
+        )}
+      </For>
     </>
   )
 }
@@ -441,7 +596,7 @@ function ConnectionStrip(): JSX.Element {
     const sessions = state().sessions.length
     if (sessions === 0) return undefined
     const waiting = state().view?.requests.length ?? 0
-    const count = `${sessions} ${sessions === 1 ? "session" : "sessions"}`
+    const count = `${sessions} ${sessions === 1 ? "session" : "sessions"} loaded`
     return waiting === 0 ? count : `${count} · ${waiting} waiting for you`
   }
   return (
@@ -472,22 +627,31 @@ function ConnectionStrip(): JSX.Element {
   )
 }
 
-function SessionPanel(props: { readonly onNavigate?: () => void }): JSX.Element {
+function SessionPanel(props: {
+  readonly canCreateSession: boolean
+  readonly onNewSession: () => void
+  readonly onSelectSession?: (sessionID: string) => void
+  readonly onNavigate?: () => void
+}): JSX.Element {
   const remote = useRemote()
-  const [query, setQuery] = createSignal("")
   const state = () => remote.state()
+  let feed: HTMLDivElement | undefined
+  let detachFeed = () => {}
+  onMount(() => { if (feed) detachFeed = attachSessionFeed(feed, remote.store) })
+  onCleanup(() => detachFeed())
   const deviceName = () => state().devices.find((device) => device.id === state().activeDeviceID)?.name
-  const sessions = () => filterSessions(state().sessions, query())
+  const cached = () => cachedSessionsView(state().connection, state().sessions.length)
   const advertised = () => {
     const total = state().sessions.length
     const name = deviceName()
     if (total === 0 || name === undefined) return undefined
-    return `${total} ${total === 1 ? "session" : "sessions"} on ${name}.`
+    return `${total} ${total === 1 ? "session" : "sessions"} loaded from ${name}.`
   }
   return (
-    <div class="pane">
-      <div class="pane__head">
+    <div class="pane" ref={feed}>
+      <div class="pane__head pane__head--sessions">
         <p class="pane__title">Sessions</p>
+        <NewSessionButton disabled={!props.canCreateSession} onClick={props.onNewSession} />
       </div>
       <Show
         when={
@@ -496,42 +660,62 @@ function SessionPanel(props: { readonly onNavigate?: () => void }): JSX.Element 
             state().connection.kind === "connecting" ||
             state().connection.kind === "loading")
         }
-        fallback={<DeviceEmptyState onNavigate={props.onNavigate} />}
+        fallback={
+          <>
+            <DeviceEmptyState onNavigate={props.onNavigate} />
+            <Show when={cached()}>
+              {(view) => (
+                <>
+                  <p class="panel__note">{view().note}</p>
+                  <div class="session-list">
+                    <For each={state().sessions}>{(session) => <SessionRow session={session} readOnly />}</For>
+                  </div>
+                </>
+              )}
+            </Show>
+          </>
+        }
       >
-        <Show when={state().sessions.length > 0} fallback={<NoSessionsState />}>
+        <WorkspaceSelector />
+        <Show when={state().sessionGroups.length > 0 || state().sessionListStatus === "loading"} fallback={<NoSessionsState />}>
           <label class="field">
             <span class="visually-hidden">Filter sessions</span>
             <input
               class="input"
               type="search"
               placeholder="Filter sessions"
-              value={query()}
-              onInput={(event) => setQuery(event.currentTarget.value)}
+              value={state().sessionQuery}
+              disabled={state().transport.kind !== "open" || cached() !== undefined}
+              onInput={(event) => remote.store.searchSessions(event.currentTarget.value)}
             />
           </label>
-          <Show
-            when={sessions().length > 0}
-            fallback={
-              <div class="empty">
-                <p class="empty__title">No session matches that filter</p>
-                <p>The machine has {advertisedCount(state().sessions.length)}; none matches “{query()}”.</p>
-              </div>
-            }
-          >
+          <Show when={state().sessions.length > 0} fallback={<NoSessionsState />}>
             <div class="session-list">
-              <For each={sessions()}>
-                {(session) => <SessionRow session={session} onNavigate={props.onNavigate} />}
+              <For each={state().sessions}>
+                {(session) => (
+                  <SessionRow
+                    session={session}
+                    onSelectSession={props.onSelectSession}
+                    onNavigate={props.onNavigate}
+                  />
+                )}
               </For>
             </div>
           </Show>
           <Show when={advertised()}>{(note) => <p class="panel__note">{note()}</p>}</Show>
+          <Show when={state().sessionPageLoading}><p role="status">Loading more sessions…</p></Show>
         </Show>
       </Show>
     </div>
   )
 }
 
-function SessionRow(props: { readonly session: SessionInfoView; readonly onNavigate?: () => void }): JSX.Element {
+function SessionRow(props: {
+  readonly session: SessionInfoView
+  readonly readOnly?: boolean
+  readonly onSelectSession?: (sessionID: string) => void
+  readonly onNavigate?: () => void
+}): JSX.Element {
   const remote = useRemote()
   const active = () => remote.state().activeSessionID === props.session.id
   const chips = () => sessionChips(props.session, remote.state().view)
@@ -540,32 +724,57 @@ function SessionRow(props: { readonly session: SessionInfoView; readonly onNavig
       type="button"
       class={`session-row${active() ? " session-row--active" : ""}`}
       aria-pressed={active()}
+      disabled={props.readOnly}
       onClick={() => {
-        void remote.store.selectSession(props.session.id)
+        if (props.onSelectSession) props.onSelectSession(props.session.id)
+        else void remote.store.selectSession(props.session.id)
         props.onNavigate?.()
       }}
     >
-      <span class="session-row__mark">
-        <Icon name={active() ? "chat" : "sessions"} size={16} />
-      </span>
       <span class="session-row__body">
         <span class="session-row__title">{props.session.title}</span>
         <span class="session-row__meta">
+          <span title={props.session.directory}>{sessionProjectLabel(props.session)}</span>
           <span class="session-row__status">
-            <For each={chips()}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
+            <For each={chips().slice(0, 1)}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
           </span>
-          <Show when={props.session.agent}>
-            <span>{props.session.agent}</span>
-          </Show>
-          <Show when={props.session.modelLabel}>
-            <span>{props.session.modelLabel}</span>
-          </Show>
-          <Show when={props.session.updatedAt > 0}>
-            <span>{new Date(props.session.updatedAt).toLocaleString()}</span>
-          </Show>
         </span>
       </span>
     </button>
+  )
+}
+
+function SessionSummaryRow(props: {
+  readonly session: SessionInfoView
+  readonly readOnly?: boolean
+  readonly onSelectSession: (sessionID: string) => void
+}): JSX.Element {
+  const remote = useRemote()
+  const summary = () => summarizeSession(props.session, remote.state().view)
+  const chips = () => sessionChips(props.session, remote.state().view)
+  return (
+    <div class="sessions-table__row" role="row">
+      <span class="sessions-table__title" role="cell">
+        <button
+          type="button"
+          class="sessions-table__select"
+          disabled={props.readOnly}
+          onClick={() => props.onSelectSession(props.session.id)}
+        >
+          {props.session.title}
+        </button>
+      </span>
+      <span class="sessions-table__project" role="cell" title={props.session.directory}>
+        {sessionProjectLabel(props.session)}
+      </span>
+      <span class="sessions-table__status" role="cell">
+        <For each={chips().slice(0, 1)}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
+        <Show when={chips().length === 0}><Chip label="Idle" tone="neutral" /></Show>
+      </span>
+      <span class="sessions-table__updated" role="cell">
+        {summary().updatedAt === undefined ? "Not reported" : new Date(props.session.updatedAt).toLocaleString()}
+      </span>
+    </div>
   )
 }
 
@@ -575,8 +784,52 @@ function SessionRow(props: { readonly session: SessionInfoView; readonly onNavig
  * never reported as having no machines at all.
  */
 function DeviceEmptyState(props: { readonly onNavigate?: () => void }): JSX.Element {
+  const devices = useDeviceAvailability()
+  return (
+    <div class="empty">
+      <p class="empty__title">{devices().title}</p>
+      <p>{devices().body}</p>
+      <DeviceActions view={devices} onNavigate={props.onNavigate} />
+    </div>
+  )
+}
+
+/** What the reader can do about the device state: run the connect command or open settings. */
+function DeviceActions(props: { readonly view: () => DeviceAvailabilityView; readonly onNavigate?: () => void }): JSX.Element {
+  return (
+    <>
+      <Show when={props.view().command}>
+        {(command) => (
+          <figure class="code-block">
+            <figcaption class="code-block__head">
+              <span class="code-block__label">On the machine running YCoding</span>
+              <button
+                type="button"
+                class="button button--ghost button--small code-block__copy"
+                onClick={() => void navigator.clipboard?.writeText(command())}
+              >
+                <Icon name="copy" size={16} />
+                Copy command
+              </button>
+            </figcaption>
+            <pre tabindex="0">
+              <code>{command()}</code>
+            </pre>
+          </figure>
+        )}
+      </Show>
+      <Show when={props.view().showSettings}>
+        <Link href="/remote/settings" class="button button--secondary button--small" onClick={props.onNavigate}>
+          Open settings
+        </Link>
+      </Show>
+    </>
+  )
+}
+
+function useDeviceAvailability() {
   const remote = useRemote()
-  const devices = () =>
+  return () =>
     deviceAvailabilityView(
       accountReadState({ connection: remote.state().connection, owner: remote.state().owner }),
       remote.state().devices.length,
@@ -584,42 +837,41 @@ function DeviceEmptyState(props: { readonly onNavigate?: () => void }): JSX.Elem
         devices: remote.state().devices,
         activeDeviceID: remote.state().activeDeviceID,
         sessionCount: remote.state().sessions.length,
+        unreachable: remote.state().connection.kind === "offline",
       },
     )
-  return (
-    <div class="empty">
-      <p class="empty__title">{devices().title}</p>
-      <p>{devices().body}</p>
-      <Show when={devices().showSettings}>
-        <Link href="/remote/settings" class="button button--secondary button--small" onClick={props.onNavigate}>
-          Open settings
-        </Link>
-      </Show>
-    </div>
-  )
 }
 
 function NoSessionsState(): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
-  const availability = () => sessionAvailabilityView(state().connection, state().sessions.length)
+  const availability = () => sessionAvailabilityView(state().connection, state().sessions.length, state().sessionListStatus)
   return (
     <div class="empty">
-      <p class="empty__title">{availability()?.title ?? "No sessions"}</p>
-      <p>{availability()?.body ?? "Start YCoding in your project folder on this machine."}</p>
+      <p class="empty__title">{availability()?.title ?? (state().sessionQuery || state().sessionFilter !== "all" ? "No matching sessions" : "No sessions")}</p>
+      <p>{availability()?.body ?? (state().sessionQuery || state().sessionFilter !== "all" ? "No matching sessions in this workspace." : "Start YCoding in your project folder on this machine.")}</p>
+      <Show when={availability()?.note}>{(note) => <p class="panel__note">{note()}</p>}</Show>
     </div>
   )
 }
 
-function ConversationView(props: { readonly title: string; readonly chips: readonly SessionChip[] }): JSX.Element {
+function ConversationView(props: {
+  readonly title: string
+  readonly canCreateSession: boolean
+  readonly onNewSession: () => void
+}): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
   const view = () => state().view
   const requests = () => view()?.requests ?? []
   const messages = () => view()?.messages ?? []
-  const availability = () => state().activeDeviceID === undefined
-    ? undefined
-    : sessionAvailabilityView(state().connection, state().sessions.length)
+  const selectedSession = () => state().selectedSessionInfo ?? state().sessions.find((session) => session.id === state().activeSessionID)
+  const devices = useDeviceAvailability()
+  // Without a reachable machine the device state is the page's one explanation.
+  const blocked = () => state().activeDeviceID === undefined || state().connection.kind === "offline"
+  const availability = () => blocked()
+    ? devices()
+    : sessionAvailabilityView(state().connection, state().sessions.length, state().sessionListStatus)
   return (
     <Show
       when={state().activeSessionID !== undefined}
@@ -629,14 +881,15 @@ function ConversationView(props: { readonly title: string; readonly chips: reado
             <div>
               <h1 class="page-head__title">{availability()?.title ?? noSessionTitle}</h1>
               <p class="page-head__support">
-                {availability()?.body ?? "Connect a machine and select a session to view its conversation."}
+                {availability()?.body ?? "Select a session to view its conversation."}
               </p>
             </div>
           </div>
           <div class="pane">
-            <Show when={state().activeDeviceID === undefined || state().connection.kind === "offline"}>
-              <DeviceEmptyState />
+            <Show when={blocked()}>
+              <DeviceActions view={devices} />
             </Show>
+            <NewSessionButton disabled={!props.canCreateSession} onClick={props.onNewSession} />
             <Link href="/docs/usage/remote" class="button button--secondary button--small">
               How remote access works
             </Link>
@@ -644,22 +897,21 @@ function ConversationView(props: { readonly title: string; readonly chips: reado
         </>
       }
     >
-      <div class="page-head compact-head">
-        <div>
-          <h1 class="page-head__title">{props.title}</h1>
-          <Show when={props.chips.length > 0}>
-            <div class="remote-title__chips" style={{ "margin-block-start": "var(--yc-space-2)" }}>
-              <For each={props.chips}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
-            </div>
-          </Show>
-        </div>
-      </div>
-      <div class="pane">
-        <Show when={requests().length > 0}>
-          <div class="requests">
-            <RequestCards requests={requests} activeSessionID={state().activeSessionID} />
-          </div>
+      <div class="conversation-breadcrumb" aria-label="Selected workspace and session">
+        <span title={selectedSession()?.directory}>{sessionProjectLabel(selectedSession() ?? {})}</span>
+        <span aria-hidden="true">/</span>
+        <strong>{props.title}</strong>
+        <Show when={selectedSession()}>
+          {(session) => (
+            <span class="conversation-breadcrumb__status">
+              <For each={sessionChips(session(), view()).slice(0, 1)}>
+                {(chip) => <Chip label={chip.label} tone={chip.tone} />}
+              </For>
+            </span>
+          )}
         </Show>
+      </div>
+      <div class="pane conversation-pane">
         <Show
           when={messages().length > 0}
           fallback={
@@ -671,8 +923,75 @@ function ConversationView(props: { readonly title: string; readonly chips: reado
         >
           <Transcript messages={messages} />
         </Show>
+        <Show when={requests().length > 0}>
+          <div id="pending-requests" class="requests" tabindex="-1" aria-label="Pending requests">
+            <RequestCards requests={requests} activeSessionID={state().activeSessionID} />
+          </div>
+        </Show>
       </div>
     </Show>
+  )
+}
+
+const presentations: readonly { readonly id: WorkspacePresentation; readonly label: string }[] = [
+  { id: "conversation", label: "Conversation" },
+  { id: "office", label: "Office" },
+]
+
+function PresentationSwitch(props: {
+  readonly value: WorkspacePresentation
+  readonly onChange: (value: WorkspacePresentation) => void
+}): JSX.Element {
+  return (
+    <div class="presentation-switch filters" role="radiogroup" aria-label="Workspace view">
+      <For each={presentations}>
+        {(option, index) => (
+          <button
+            type="button"
+            role="radio"
+            aria-checked={props.value === option.id}
+            tabIndex={props.value === option.id ? 0 : -1}
+            class={`filters__option${props.value === option.id ? " filters__option--active" : ""}`}
+            onClick={() => props.onChange(option.id)}
+            onKeyDown={(event) => moveRadio(event, index(), presentations.length, (next) => {
+              const selected = presentations[next]
+              if (selected) props.onChange(selected.id)
+            })}
+          >
+            {option.label}
+          </button>
+        )}
+      </For>
+    </div>
+  )
+}
+
+function OfficePresentation(props: { readonly office: OfficeSettingsStore; readonly inspector: JSX.Element }): JSX.Element {
+  const remote = useRemote()
+  onMount(() => remote.store.watchTeam(true))
+  onCleanup(() => remote.store.watchTeam(false))
+  const snapshot = createMemo(() => projectOffice(officeInputFromRemote(remote.state()), props.office.preferences()))
+  const requestCount = () => {
+    const state = remote.state()
+    return state.view?.id === state.activeSessionID ? state.view?.requests.length ?? 0 : 0
+  }
+  const showRequests = () => {
+    const target = document.getElementById("pending-requests")
+    target?.scrollIntoView({ block: "start" })
+    target?.focus()
+  }
+  return (
+    <OfficeWorkspace
+      snapshot={snapshot()}
+      preferences={props.office.preferences()}
+      renderKey={`${props.office.preferences().quality}:${props.office.generation()}`}
+      requestCount={requestCount()}
+      onSelectSession={(sessionID) => void remote.store.selectSession(sessionID)}
+      onNormalView={() => props.office.present("conversation")}
+      onShowRequests={showRequests}
+      onLoadMoreTeam={() => void remote.store.loadMoreTeam()}
+      inspector={props.inspector}
+    />
   )
 }
 
@@ -706,98 +1025,212 @@ function RequestCards(props: {
   )
 }
 
-function SessionsPage(): JSX.Element {
+function SessionsPage(props: {
+  readonly canCreateSession: boolean
+  readonly onNewSession: () => void
+  readonly onSelectSession: (sessionID: string) => void
+}): JSX.Element {
   const remote = useRemote()
-  const [query, setQuery] = createSignal("")
-  const [filter, setFilter] = createSignal<SessionFilter>("all")
-  const sessions = () => filterSessions(remote.state().sessions, query(), filter())
+  let feed: HTMLDivElement | undefined
+  let detachFeed = () => {}
+  onMount(() => { if (feed) detachFeed = attachSessionFeed(feed, remote.store) })
+  onCleanup(() => detachFeed())
+  const sessions = () => remote.state().sessions
+  const cached = () => cachedSessionsView(remote.state().connection, remote.state().sessions.length)
   return (
-    <div class="pane">
-      <div class="page-head" style={{ padding: "0 0 var(--yc-space-4)" }}>
-        <div>
-          <h1 class="page-head__title">Sessions</h1>
-          <p class="page-head__support">{sessionsSupport}</p>
-        </div>
+    <div class="pane sessions-page" ref={feed}>
+      <h1 class="visually-hidden">Sessions</h1>
+      <div class="sessions-page__toolbar">
+        <NewSessionButton disabled={!props.canCreateSession} onClick={props.onNewSession} />
       </div>
+      <WorkspaceSelector />
       <Show
-        when={remote.state().sessions.length > 0}
+        when={remote.state().sessionGroups.length > 0 || remote.state().sessionListStatus === "loading"}
         fallback={
           <Show when={remote.state().activeDeviceID !== undefined} fallback={<DeviceEmptyState />}>
             <NoSessionsState />
           </Show>
         }
       >
-        <div class="filter-bar" style={{ padding: "0" }}>
+        <Show when={cached()}>{(view) => <p class="panel__note">{view().note}</p>}</Show>
+        <div class="filter-bar">
           <label class="field" style={{ flex: "1" }}>
             <span class="visually-hidden">Filter sessions</span>
             <input
               class="input"
               type="search"
-              placeholder="Filter by title, agent, or model"
-              value={query()}
-              onInput={(event) => setQuery(event.currentTarget.value)}
+              placeholder="Search sessions…"
+              value={remote.state().sessionQuery}
+              disabled={remote.state().transport.kind !== "open" || cached() !== undefined}
+              onInput={(event) => remote.store.searchSessions(event.currentTarget.value)}
             />
           </label>
-          <span class="chip">{advertisedCount(sessions().length)}</span>
+          <span class="chip">{advertisedCount(sessions().length)} loaded</span>
         </div>
         <div class="session-filters" role="group" aria-label="Session status">
           <For each={["all", "running", "idle"] as const}>
             {(value) => (
               <button
                 type="button"
-                class={`session-filters__option${filter() === value ? " session-filters__option--active" : ""}`}
-                aria-pressed={filter() === value}
-                onClick={() => setFilter(value)}
+                  class={`session-filters__option${remote.state().sessionFilter === value ? " session-filters__option--active" : ""}`}
+                  aria-pressed={remote.state().sessionFilter === value}
+                  disabled={remote.state().transport.kind !== "open" || cached() !== undefined}
+                  onClick={() => remote.store.searchSessions(remote.state().sessionQuery, value)}
               >
                 {value[0]?.toUpperCase()}{value.slice(1)}
               </button>
             )}
           </For>
         </div>
-        <Show
-          when={sessions().length > 0}
-          fallback={
-            <div class="empty">
-              <p class="empty__title">No session matches that filter</p>
-              <p>The machine has {advertisedCount(remote.state().sessions.length)}; none matches “{query()}”.</p>
+        <Show when={sessions().length > 0} fallback={<NoSessionsState />}>
+          <div class="sessions-results">
+            <div class="sessions-table" role="table" aria-label="Sessions">
+              <div class="sessions-table__head" role="row">
+                <span role="columnheader">Title</span>
+                <span role="columnheader">Project</span>
+                <span role="columnheader">Status</span>
+                <span role="columnheader">Updated</span>
+              </div>
+              <For each={sessions()}>
+                {(session) => (
+                  <SessionSummaryRow
+                    session={session}
+                    readOnly={cached() !== undefined}
+                    onSelectSession={props.onSelectSession}
+                  />
+                )}
+              </For>
             </div>
-          }
-        >
-          <div class="session-list">
-            <For each={sessions()}>{(session) => <SessionRow session={session} />}</For>
           </div>
         </Show>
+        <Show when={remote.state().sessionPageLoading}><p role="status">Loading more sessions…</p></Show>
       </Show>
     </div>
   )
+}
+
+function WorkspaceSelector(): JSX.Element {
+  const remote = useRemote()
+  return (
+    <Show when={remote.state().sessionGroups.length > 0}>
+      <label class="field">
+        <span>Workspace / repository</span>
+        <select class="select" value={remote.state().selectedWorkspaceID ?? ""} disabled={remote.state().transport.kind !== "open" || remote.state().connection.kind === "offline"}
+          onChange={(event) => remote.store.selectWorkspace(event.currentTarget.value)}>
+          <For each={remote.state().sessionGroups}>{(group) => (
+            <option value={group.id}>{group.name ?? group.projectID} — {group.directory}{group.workspaceID ? ` · ${group.workspaceID}` : ""}</option>
+          )}</For>
+        </select>
+      </label>
+    </Show>
+  )
+}
+
+function attachSessionFeed(element: HTMLDivElement, store: ReturnType<typeof useRemote>["store"]) {
+  const root = element.closest<HTMLElement>(".workspace__scroll, .workspace__rail") ??
+    (document.scrollingElement instanceof HTMLElement ? document.scrollingElement : undefined)
+  if (!root) return () => {}
+  let direction = 0
+  let gesture = false
+  let lastTop = root.scrollTop
+  let context = `${store.state().activeDeviceID}:${store.state().selectedWorkspaceID}:${store.state().sessionQuery}:${store.state().sessionFilter}`
+  const unsubscribe = store.subscribe(() => {
+    const next = `${store.state().activeDeviceID}:${store.state().selectedWorkspaceID}:${store.state().sessionQuery}:${store.state().sessionFilter}`
+    if (next === context) return
+    context = next
+    gesture = false
+    direction = 0
+    lastTop = root.scrollTop
+  })
+  const check = () => {
+    if (!gesture || direction === 0 || store.state().sessionPageLoading || store.state().sessionListStatus !== "ready") return
+    if (direction > 0 && root.scrollHeight - root.scrollTop - root.clientHeight < 250 && store.state().sessionHasNext) {
+      const before = store.state().sessions[0]?.id
+      const removed = store.state().sessions.length >= 150
+        ? [...element.querySelectorAll<HTMLElement>(".session-row, .sessions-table__row")].slice(0, 50).reduce((height, row) => height + row.offsetHeight, 0)
+        : 0
+      gesture = false
+      direction = 0
+      void store.nextSessionsPage().then(() => requestAnimationFrame(() => {
+        if (removed > 0 && store.state().sessions[0]?.id !== before) root.scrollTop = Math.max(0, root.scrollTop - removed)
+        lastTop = root.scrollTop
+      }))
+    }
+    if (direction < 0 && root.scrollTop < 250 && store.state().sessionHasPrevious) {
+      const before = store.state().sessions[0]?.id
+      gesture = false
+      direction = 0
+      void store.previousSessionsPage().then(() => requestAnimationFrame(() => {
+        if (store.state().sessions[0]?.id !== before) {
+          const added = [...element.querySelectorAll<HTMLElement>(".session-row, .sessions-table__row")].slice(0, 50)
+            .reduce((height, row) => height + row.offsetHeight, 0)
+          root.scrollTop += added
+        }
+        lastTop = root.scrollTop
+      }))
+    }
+  }
+  const wheel = (event: WheelEvent) => { gesture = true; direction = Math.sign(event.deltaY); check() }
+  let touchY = 0
+  const touchStart = (event: TouchEvent) => { gesture = true; touchY = event.changedTouches[0]?.clientY ?? 0 }
+  const touch = (event: TouchEvent) => { direction = Math.sign(touchY - (event.changedTouches[0]?.clientY ?? touchY)); check() }
+  const pointer = () => { gesture = true }
+  const key = (event: KeyboardEvent) => {
+    if (!root.contains(document.activeElement) && document.activeElement !== document.body) return
+    if (["ArrowDown", "PageDown", "End", " "].includes(event.key)) direction = 1
+    if (["ArrowUp", "PageUp", "Home"].includes(event.key)) direction = -1
+    if (direction !== 0) gesture = true
+  }
+  const scroll = () => {
+    if (gesture && root.scrollTop !== lastTop) direction = Math.sign(root.scrollTop - lastTop)
+    lastTop = root.scrollTop
+    check()
+  }
+  root.addEventListener("wheel", wheel, { passive: true })
+  root.addEventListener("touchstart", touchStart, { passive: true })
+  root.addEventListener("touchend", touch, { passive: true })
+  root.addEventListener("pointerdown", pointer, { passive: true })
+  document.addEventListener("keydown", key)
+  root.addEventListener("scroll", scroll, { passive: true })
+  return () => {
+    unsubscribe()
+    root.removeEventListener("wheel", wheel)
+    root.removeEventListener("touchstart", touchStart)
+    root.removeEventListener("touchend", touch)
+    root.removeEventListener("pointerdown", pointer)
+    document.removeEventListener("keydown", key)
+    root.removeEventListener("scroll", scroll)
+  }
 }
 
 function ActivityPage(): JSX.Element {
   const remote = useRemote()
   const requests = () => remote.state().view?.requests ?? []
   return (
-    <div class="pane">
-      <div class="queue">
+    <div class="pane activity-page">
+      <div class="activity-page__events">
         <div class="queue__head">
-          <h1 class="page-head__title" style={{ "font-size": "var(--yc-size-xl)" }}>
-            Activity
-          </h1>
+          <h1 class="page-head__title">Reported events</h1>
+          <span class="panel__note">Chronological feed</span>
+        </div>
+        <ActivityList />
+      </div>
+      <div class="queue activity-page__decisions">
+        <div class="queue__head">
+          <h2 class="page-head__title">Pending decisions</h2>
           <Show when={requests().length > 0}>
             <span class="queue__count">{requestCount(requests().length)}</span>
           </Show>
         </div>
-        <Show when={requests().length > 0}>
-          <p class="pane__title">Waiting for you</p>
+        <Show when={requests().length > 0} fallback={<p class="panel__note">Nothing is waiting for you.</p>}>
           <RequestCards requests={requests} activeSessionID={remote.state().activeSessionID} />
         </Show>
       </div>
-      <h3 style={{ "font-size": "var(--yc-size-md)", "margin-block-start": "var(--yc-space-6)" }}>Reported events</h3>
-      <ActivityList />
     </div>
   )
 }
 
-function SettingsPage(): JSX.Element {
+function SettingsPage(props: { readonly office: OfficeSettingsStore }): JSX.Element {
   return (
     <>
       <div class="page-head">
@@ -811,6 +1244,7 @@ function SettingsPage(): JSX.Element {
           <AccountSettings />
           <DeviceSettings />
           <AppearanceSettings />
+          <OfficeSettings office={props.office} />
           <AutonomySettings />
           <NotificationSettings />
         </div>
@@ -825,9 +1259,6 @@ function ActivityPanel(props: { readonly onNavigate?: () => void }): JSX.Element
   const requests = () => remote.state().view?.requests ?? []
   return (
     <div class="pane">
-      <div class="pane__head">
-        <p class="pane__title">Activity</p>
-      </div>
       <Show when={requests().length > 0}>
         <div class="queue">
           <div class="queue__head">
@@ -845,7 +1276,7 @@ function ActivityPanel(props: { readonly onNavigate?: () => void }): JSX.Element
 function QueueRow(props: { readonly request: PendingRequestView; readonly onNavigate?: () => void }): JSX.Element {
   const row = () => queueRowView(props.request)
   return (
-    <div class="queue-row">
+    <div class={`queue-row${row().hard ? " queue-row--hard" : ""}`}>
       <span class="queue-row__icon" aria-hidden="true">
         <Icon name={row().icon} size={16} />
       </span>
@@ -866,6 +1297,8 @@ function ActivityList(): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
   const activity = () => reportedEvents(state().view)
+  const ids = createMemo(() => [...activity()].reverse().map((item) => item.id))
+  const item = (id: string) => activity().find((entry) => entry.id === id)!
   return (
     <Show
       when={state().view !== undefined}
@@ -886,7 +1319,7 @@ function ActivityList(): JSX.Element {
         }
       >
         <ul class="activity">
-          <For each={[...activity()].reverse()}>{(item) => <ActivityRow item={item} />}</For>
+          <For each={ids()}>{(id) => <ActivityRow item={() => item(id)} fileChange={() => state().view?.fileChanges.find((change) => id === `file-${change.path}`)} />}</For>
         </ul>
         <p class="panel__note">
           {state().unhandledEvents === 0
@@ -900,10 +1333,10 @@ function ActivityList(): JSX.Element {
 
 function BottomNav(props: { readonly view: RemoteView }): JSX.Element {
   const items: readonly { readonly view: RemoteView; readonly label: string; readonly icon: IconName }[] = [
-    { view: "/remote", label: "Chat", icon: "chat" },
-    { view: "/remote/activity", label: "Activity", icon: "activity" },
     { view: "/remote/sessions", label: "Sessions", icon: "sessions" },
-    { view: "/remote/settings", label: "More", icon: "settings" },
+    { view: "/remote", label: "Conversation", icon: "chat" },
+    { view: "/remote/activity", label: "Activity", icon: "activity" },
+    { view: "/remote/settings", label: "Settings", icon: "settings" },
   ]
   return (
     <nav class="bottom-nav" aria-label="Workspace">
@@ -913,6 +1346,7 @@ function BottomNav(props: { readonly view: RemoteView }): JSX.Element {
             href={item.view}
             class={`bottom-nav__item${props.view === item.view ? " bottom-nav__item--active" : ""}`}
             ariaLabel={item.label}
+            ariaCurrent={props.view === item.view ? "page" : undefined}
           >
             <Icon name={item.icon} size={20} />
             <span>{item.label}</span>

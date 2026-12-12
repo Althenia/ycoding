@@ -15,6 +15,7 @@ import { Config } from "@ycoding-ai/core/config"
 import { Project } from "@ycoding-ai/core/project"
 import { ProjectTable } from "@ycoding-ai/core/project/sql"
 import { ProjectArtifactInstructions } from "@ycoding-ai/core/project-artifact/instructions"
+import { MemoryInstructions } from "@ycoding-ai/core/memory/instructions"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
 import { SessionV2 } from "@ycoding-ai/core/session"
 import { Snapshot } from "@ycoding-ai/core/snapshot"
@@ -26,6 +27,7 @@ import { SessionRunCoordinator } from "@ycoding-ai/core/session/run-coordinator"
 import { SessionRunner } from "@ycoding-ai/core/session/runner"
 import * as SessionRunnerLLM from "@ycoding-ai/core/session/runner/llm"
 import { SessionRunnerModel } from "@ycoding-ai/core/session/runner/model"
+import { SessionRunnerCache } from "@ycoding-ai/core/session/runner/cache"
 import { ToolRegistry } from "@ycoding-ai/core/tool/registry"
 import { ToolOutputStore } from "@ycoding-ai/core/tool-output-store"
 import { SessionTable } from "@ycoding-ai/core/session/sql"
@@ -50,8 +52,13 @@ import { agentHost, catalogHost, host } from "./plugin/host"
 
 const cassetteName = "session-runner/openai-chat-streams-text"
 const cassetteDirectory = path.resolve(import.meta.dir, "fixtures/recordings")
-// provider-native/v8 owns this stable namespace for the recorded prompt.
-const expectedPromptCacheKey = "37a99799f1e7e76bea634e42c89228f923b9ce7b1b37792ff5cee024371c5474"
+const sessionID = SessionV2.ID.make("ses_runner_recorded")
+// provider-native/v8 owns this stable namespace for the recorded prompt; the
+// wire key is scoped to the recorded Session.
+const expectedPromptCacheKey = SessionRunnerCache.promptCacheKeyForGeneration(
+  sessionID,
+  "b262c30baea8fc90ee7f7d4d335518f539c2d84701e3ae4fe84c49d543d89696",
+)
 if (process.env.RECORD === "true") {
   if (process.env.CI !== undefined) throw new Error("Unset CI before recording HTTP cassettes")
   HttpRecorder.removeCassetteSync(cassetteName, { directory: cassetteDirectory })
@@ -60,9 +67,11 @@ const cassette = HttpRecorder.layerFetch(cassetteName, {
   directory: cassetteDirectory,
   match: (incoming, recorded) => {
     const expected = JSON.parse(recorded.body)
-    expected.messages[0].content = [expected.messages[0].content.trimEnd(), ProjectArtifactInstructions.content].join(
-      "\n\n",
-    )
+    expected.messages[0].content = [
+      expected.messages[0].content.trimEnd(),
+      ProjectArtifactInstructions.content,
+      MemoryInstructions.content,
+    ].join("\n\n")
     expected.prompt_cache_key = expectedPromptCacheKey
     // Current requests append trusted Session state after the admitted user text.
     expected.messages[1].content +=
@@ -190,7 +199,6 @@ const it = testEffect(
     ],
   ),
 )
-const sessionID = SessionV2.ID.make("ses_runner_recorded")
 
 describe("SessionRunnerLLM recorded", () => {
   it.effect("executes one recorded V2 prompt through the recorded HTTP transport", () =>

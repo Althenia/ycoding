@@ -94,6 +94,16 @@ export type ToolFileContent = { type: "file"; uri: string; mime: string; name?: 
 
 export type SessionStructuredError = { type: string; message: string }
 
+export type SessionContextBreakdown = {
+  system: number
+  tools: number
+  user: number
+  assistant: number
+  reasoning: number
+  toolCalls: number
+  other: number
+}
+
 export type SessionCacheMechanism =
   | "openai-prefix-cache"
   | "openrouter-cache-control"
@@ -126,6 +136,12 @@ export type SessionCompactionMetrics = {
 }
 
 export type EventLogSynced = { type: "log.synced"; aggregateID: string; seq?: number }
+
+export type ProviderRequestTiming = {
+  promptEvalDurationNs?: number
+  generationDurationNs?: number
+  loadDurationNs?: number
+}
 
 export type SessionAutonomyMode = "normal"
 
@@ -203,6 +219,8 @@ export type ModelVariant = {
 }
 
 export type MoneyUSDPerMillionTokens = number
+
+export type ModelAPI = "chat" | "responses"
 
 export type GenerateTextResponse = { data: { text: string } }
 
@@ -456,6 +474,8 @@ export type ProjectArtifactConfidence = {
 
 export type BrowserStatus = {
   state: "unavailable" | "pairing" | "connected" | "paused"
+  paired?: boolean
+  profileGranted?: boolean
   generation?: number
   pairingExpiresAt?: number
   extensionID?: string
@@ -506,39 +526,6 @@ export type SessionMessageCompactionCompletedV1 = {
   recent: string
   messages?: number
   tokens?: TokenUsageInfo
-}
-
-export type ProviderRequestSummary = {
-  logical: number
-  physical: number
-  helpers: number
-  continued: number
-  fallback: number
-  cacheReadReported?: boolean
-  cost?: MoneyUSD
-  models?: Array<{
-    model: ModelRef
-    requests: number
-    tokens: TokenUsageInfo
-    cacheReadReported?: boolean
-    cost?: MoneyUSD
-    costProvenance?: "recorded" | "current_catalog"
-  }>
-  tokens: TokenUsageInfo
-  latestInvalidation?:
-    | "first-request"
-    | "compaction-reset"
-    | "model-switched"
-    | "model-variant-switched"
-    | "stable-hit"
-    | "prefix-changed"
-    | "system-prefix-changed"
-    | "tool-prefix-changed"
-    | "below-minimum"
-    | "provider-not-reported"
-    | "cache-disabled"
-    | "retry-fallback"
-  latestNamespace?: string
 }
 
 export type ProviderRequestReport = {
@@ -715,6 +702,28 @@ export type SessionUnarchived = {
   sourceEpoch?: string
   type: "session.unarchived"
   durable: { aggregateID: string; seq: number; version: 2 }
+  location?: LocationRef
+  data: { sessionID: string }
+}
+
+export type SessionPinned = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.pinned"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string }
+}
+
+export type SessionUnpinned = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.unpinned"
+  durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string }
 }
@@ -1483,6 +1492,40 @@ export type SessionCompactionEnded = {
   }
 }
 
+export type ProviderRequestSummary = {
+  logical: number
+  physical: number
+  helpers: number
+  continued: number
+  fallback: number
+  cacheReadReported?: boolean
+  cost?: MoneyUSD
+  models?: Array<{
+    model: ModelRef
+    requests: number
+    tokens: TokenUsageInfo
+    cacheReadReported?: boolean
+    cost?: MoneyUSD
+    costProvenance?: "recorded" | "current_catalog"
+  }>
+  tokens: TokenUsageInfo
+  latestInvalidation?:
+    | "first-request"
+    | "compaction-reset"
+    | "model-switched"
+    | "model-variant-switched"
+    | "stable-hit"
+    | "prefix-changed"
+    | "system-prefix-changed"
+    | "tool-prefix-changed"
+    | "below-minimum"
+    | "provider-not-reported"
+    | "cache-disabled"
+    | "retry-fallback"
+  latestNamespace?: string
+  latestTiming?: ProviderRequestTiming
+}
+
 export type SessionAutonomyGoal = {
   text: string
   status: SessionAutonomyGoalStatus
@@ -2101,6 +2144,7 @@ export type BrowserTab = {
   observationRevision: number
   pauseReason?: "user_active" | "requested" | "uncertain" | "disconnected"
   uncertainCallID?: string
+  mode?: "owned" | "profile"
 }
 
 export type BrowserElement = {
@@ -2113,23 +2157,6 @@ export type BrowserElement = {
 }
 
 export type PermissionV2Ruleset = Array<PermissionV2Rule>
-
-export type SessionCacheDiagnostics = {
-  model: ModelRef
-  context: { total: number; limit?: number; remaining?: number; percent?: number }
-  tokens: { uncachedInput: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
-  cache: {
-    eligible: number
-    hitRatio?: number
-    mechanism: SessionCacheMechanism
-    readReported: boolean
-    writeReported: boolean
-    minimumTokens?: number
-    belowMinimum?: boolean
-  }
-  estimatedCost?: MoneyUSD
-  requests?: ProviderRequestSummary
-}
 
 export type SessionRevertStaged = {
   id: string
@@ -2226,6 +2253,7 @@ export type SessionStepEnded = {
     cost: MoneyUSD
     tokens: TokenUsageInfo
     contextLimit?: number
+    contextBreakdown?: SessionContextBreakdown
     providerCache?: SessionProviderCacheDiagnostics
     snapshot?: string
     files?: Array<string>
@@ -2247,6 +2275,7 @@ export type SessionStepFailed = {
     cost?: MoneyUSD
     tokens?: TokenUsageInfo
     contextLimit?: number
+    contextBreakdown?: SessionContextBreakdown
     providerCache?: SessionProviderCacheDiagnostics
     snapshot?: string
     files?: Array<string>
@@ -2261,6 +2290,24 @@ export type SessionMessageCompaction =
   | SessionMessageCompactionCompleted
   | SessionMessageCompactionFailedV1
   | SessionMessageCompactionFailed
+
+export type SessionCacheDiagnostics = {
+  model: ModelRef
+  contextBreakdown?: SessionContextBreakdown
+  context: { total: number; limit?: number; remaining?: number; percent?: number }
+  tokens: { uncachedInput: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
+  cache: {
+    eligible: number
+    hitRatio?: number
+    mechanism: SessionCacheMechanism
+    readReported: boolean
+    writeReported: boolean
+    minimumTokens?: number
+    belowMinimum?: boolean
+  }
+  estimatedCost?: MoneyUSD
+  requests?: ProviderRequestSummary
+}
 
 export type SessionAutonomyState = {
   mode: SessionAutonomyMode
@@ -2301,6 +2348,7 @@ export type ModelInfo = {
   status: "alpha" | "beta" | "deprecated" | "active"
   enabled: boolean
   daybreak?: Array<ModelDaybreak>
+  api?: ModelAPI
   limit: { context: number; input?: number; output: number }
 }
 
@@ -2440,6 +2488,8 @@ export type BrowserActionResult = {
   status: "completed" | "paused" | "rejected" | "uncertain"
   message?: string
   capture?: BrowserCaptureOutput
+  groupID?: number
+  input?: "trusted" | "scripted"
 }
 
 export type IsolatedBrowserStatus = {
@@ -2510,7 +2560,7 @@ export type SessionInfo = {
   permissionCeiling?: PermissionV2Ruleset
   cost: MoneyUSD
   tokens: TokenUsageInfo
-  time: { created: number; updated: number; archived?: number }
+  time: { created: number; updated: number; archived?: number; pinned?: number }
   title: string
   location: LocationRef
   subpath?: string
@@ -2546,16 +2596,6 @@ export type ProjectArtifactAgentDefinition = {
   system: ProjectArtifactAgentSystem
   mode: "subagent"
   permissions: PermissionV2Ruleset
-}
-
-export type SessionDiagnosticsUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "session.diagnostics.updated"
-  location?: LocationRef
-  data: { sessionID: string; diagnostics: SessionCacheDiagnostics }
 }
 
 export type SessionMessageUser = {
@@ -2595,6 +2635,16 @@ export type SessionMessageAssistantTool = {
     | SessionMessageToolStateCompleted
     | SessionMessageToolStateError
   time: { created: number; ran?: number; completed?: number }
+}
+
+export type SessionDiagnosticsUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.diagnostics.updated"
+  location?: LocationRef
+  data: { sessionID: string; diagnostics: SessionCacheDiagnostics }
 }
 
 export type GuardrailStatus = GuardrailStatus1
@@ -2653,7 +2703,11 @@ export type SessionMessageAssistant = {
   finish?: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
   cost?: MoneyUSD
   tokens?: TokenUsageInfo
-  diagnostics?: { contextLimit?: number; providerCache?: SessionProviderCacheDiagnostics }
+  diagnostics?: {
+    contextLimit?: number
+    contextBreakdown?: SessionContextBreakdown
+    providerCache?: SessionProviderCacheDiagnostics
+  }
   error?: SessionStructuredError
   retry?: SessionMessageAssistantRetry
 }
@@ -2827,6 +2881,26 @@ export type SessionLogItem =
       sourceEpoch: string
       type: "session.unarchived"
       durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: { sessionID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.pinned"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.unpinned"
+      durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
       data: { sessionID: string }
     }
@@ -3052,6 +3126,7 @@ export type SessionLogItem =
         cost: MoneyUSD
         tokens: TokenUsageInfo
         contextLimit?: number
+        contextBreakdown?: SessionContextBreakdown
         providerCache?: SessionProviderCacheDiagnostics
         snapshot?: string
         files?: Array<string>
@@ -3072,6 +3147,7 @@ export type SessionLogItem =
         cost?: MoneyUSD
         tokens?: TokenUsageInfo
         contextLimit?: number
+        contextBreakdown?: SessionContextBreakdown
         providerCache?: SessionProviderCacheDiagnostics
         snapshot?: string
         files?: Array<string>
@@ -3373,6 +3449,8 @@ export type V2Event =
   | SessionDeleted
   | SessionArchived
   | SessionUnarchived
+  | SessionPinned
+  | SessionUnpinned
   | SessionForked
   | SessionInputPromoted
   | SessionInputAdmitted
@@ -3943,6 +4021,14 @@ export type SessionUnarchiveInput = { readonly sessionID: { readonly sessionID: 
 
 export type SessionUnarchiveOutput = void
 
+export type SessionPinInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type SessionPinOutput = void
+
+export type SessionUnpinInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type SessionUnpinOutput = void
+
 export type SessionSubagentListInput = {
   readonly parentID: { readonly parentID: string }["parentID"]
   readonly limit?: { readonly limit?: number | undefined; readonly cursor?: string | undefined }["limit"]
@@ -4463,7 +4549,17 @@ export type SessionUsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["group"]
   readonly from?: {
@@ -4472,7 +4568,17 @@ export type SessionUsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["from"]
   readonly to?: {
@@ -4481,7 +4587,17 @@ export type SessionUsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["to"]
   readonly offset?: {
@@ -4490,7 +4606,17 @@ export type SessionUsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["offset"]
   readonly limit?: {
@@ -4499,7 +4625,17 @@ export type SessionUsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["limit"]
   readonly sort?: {
@@ -4508,7 +4644,17 @@ export type SessionUsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["sort"]
   readonly order?: {
@@ -4517,7 +4663,17 @@ export type SessionUsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["order"]
 }
@@ -4821,6 +4977,7 @@ export type ProviderUsageListOutput = {
   data: Array<{
     providerID: string
     label: string
+    profile?: string
     status: ProviderUsageStatus
     source: ProviderUsageSource
     stability: ProviderUsageStability
@@ -4857,6 +5014,7 @@ export type ProviderUsageGetOutput = {
   data: {
     providerID: string
     label: string
+    profile?: string
     status: ProviderUsageStatus
     source: ProviderUsageSource
     stability: ProviderUsageStability
@@ -7396,6 +7554,24 @@ export type BrowserObserveInput = {
 
 export type BrowserObserveOutput = { data: BrowserObservation }["data"]
 
+export type BrowserOpenInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly generation: { readonly generation: number; readonly url: string; readonly callID: string }["generation"]
+  readonly url: { readonly generation: number; readonly url: string; readonly callID: string }["url"]
+  readonly callID: { readonly generation: number; readonly url: string; readonly callID: string }["callID"]
+}
+
+export type BrowserOpenOutput = { data: BrowserTab }["data"]
+
+export type BrowserCloseInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly tabID: { readonly tabID: string; readonly generation: number; readonly callID: string }["tabID"]
+  readonly generation: { readonly tabID: string; readonly generation: number; readonly callID: string }["generation"]
+  readonly callID: { readonly tabID: string; readonly generation: number; readonly callID: string }["callID"]
+}
+
+export type BrowserCloseOutput = void
+
 export type BrowserActionInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
   readonly tabID: {
@@ -7410,6 +7586,8 @@ export type BrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
   }["tabID"]
   readonly generation: {
     readonly tabID: string
@@ -7423,6 +7601,8 @@ export type BrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
   }["generation"]
   readonly documentGeneration: {
     readonly tabID: string
@@ -7436,6 +7616,8 @@ export type BrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
   }["documentGeneration"]
   readonly observationRevision: {
     readonly tabID: string
@@ -7449,6 +7631,8 @@ export type BrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
   }["observationRevision"]
   readonly callID: {
     readonly tabID: string
@@ -7462,6 +7646,8 @@ export type BrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
   }["callID"]
   readonly action: {
     readonly tabID: string
@@ -7475,6 +7661,8 @@ export type BrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
   }["action"]
 }
 
@@ -7554,6 +7742,8 @@ export type IsolatedBrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
     readonly instanceID: string
   }["tabID"]
   readonly generation: {
@@ -7568,6 +7758,8 @@ export type IsolatedBrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
     readonly instanceID: string
   }["generation"]
   readonly documentGeneration: {
@@ -7582,6 +7774,8 @@ export type IsolatedBrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
     readonly instanceID: string
   }["documentGeneration"]
   readonly observationRevision: {
@@ -7596,6 +7790,8 @@ export type IsolatedBrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
     readonly instanceID: string
   }["observationRevision"]
   readonly callID: {
@@ -7610,6 +7806,8 @@ export type IsolatedBrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
     readonly instanceID: string
   }["callID"]
   readonly action: {
@@ -7624,6 +7822,8 @@ export type IsolatedBrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
     readonly instanceID: string
   }["action"]
   readonly instanceID: {
@@ -7638,6 +7838,8 @@ export type IsolatedBrowserActionInput = {
       | { readonly type: "type"; readonly ref: string; readonly text: string }
       | { readonly type: "scroll"; readonly deltaY: number }
       | { readonly type: "capture" }
+      | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
+      | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
     readonly instanceID: string
   }["instanceID"]
 }
@@ -7664,7 +7866,17 @@ export type UsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["group"]
   readonly from?: {
@@ -7673,7 +7885,17 @@ export type UsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["from"]
   readonly to?: {
@@ -7682,7 +7904,17 @@ export type UsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["to"]
   readonly offset?: {
@@ -7691,7 +7923,17 @@ export type UsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["offset"]
   readonly limit?: {
@@ -7700,7 +7942,17 @@ export type UsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["limit"]
   readonly sort?: {
@@ -7709,7 +7961,17 @@ export type UsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["sort"]
   readonly order?: {
@@ -7718,7 +7980,17 @@ export type UsageReportInput = {
     readonly to?: number | undefined
     readonly offset?: number | undefined
     readonly limit?: number | undefined
-    readonly sort?: "key" | "tokens" | "cost" | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
     readonly order?: "asc" | "desc" | undefined
   }["order"]
 }

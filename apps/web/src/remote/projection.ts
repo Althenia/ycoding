@@ -32,7 +32,7 @@ export function modelLabel(model: ModelRefView | undefined): string | undefined 
 }
 
 export type ToolContentBlock =
-  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "text"; readonly text: string; readonly sourceTruncated?: boolean }
   | { readonly kind: "other"; readonly type: string; readonly summary: string }
 
 /**
@@ -140,6 +140,7 @@ export type RemoteMessageView =
       readonly kind: "compaction"
       readonly id: string
       readonly status: "pending" | "running" | "completed" | "failed"
+      readonly boundaryMessageID?: string
       readonly trigger?: string
       readonly summary?: string
       readonly error?: string
@@ -225,6 +226,35 @@ export type SessionView = {
   readonly watermark?: number
   /** Server process epoch the current projection came from. */
   readonly sourceEpoch?: string
+}
+
+export type TeamCue =
+  | { readonly id: string; readonly kind: "delegated"; readonly childID: string }
+  | { readonly id: string; readonly kind: "reported"; readonly childID: string; readonly outcome: "completed" | "failed" | "cancelled" | "lost" }
+
+export function readTeamCue(payload: unknown): TeamCue | undefined {
+  if (!isRecord(payload) || !isRecord(payload.durable) || !isRecord(payload.data)) return undefined
+  const id = stringField(payload.id)
+  const parentID = stringField(payload.data.sessionID)
+  if (id === undefined || !id.startsWith("evt_") || parentID === undefined || payload.durable.aggregateID !== parentID ||
+    typeof payload.durable.seq !== "number" || !Number.isInteger(payload.durable.seq) || payload.durable.seq < 0) return undefined
+  if (payload.type === "session.tool.progress" || payload.type === "session.tool.success") {
+    const structured = recordField(payload.data.structured)
+    const childID = structured && stringField(structured.sessionID)
+    const callID = stringField(payload.data.callID)
+    const messageID = stringField(payload.data.assistantMessageID)
+    if (childID === undefined || callID === undefined || messageID === undefined || structured?.status !== "running") return undefined
+    return { id: `${messageID}:${callID}:${childID}`, kind: "delegated", childID }
+  }
+  if (payload.type !== "session.synthetic") return undefined
+  const metadata = recordField(payload.data.metadata)
+  if (metadata?.source !== "subagent_notification") return undefined
+  const childID = stringField(metadata.childID)
+  const outcome = metadata.type
+  const revision = metadata.revision
+  if (childID === undefined || (outcome !== "completed" && outcome !== "failed" && outcome !== "cancelled" && outcome !== "lost") ||
+    typeof revision !== "number" || !Number.isInteger(revision) || revision < 0) return undefined
+  return { id: `${id}:${revision}:${childID}`, kind: "reported", childID, outcome }
 }
 
 /** Caps a derived summary (compaction, non-text tool content) so it cannot dominate the page. */
@@ -781,7 +811,12 @@ export function readToolContent(content: unknown): readonly ToolContentBlock[] {
     const type = stringField(item.type) ?? "unknown"
     if (type === "text") {
       const text = stringField(item.text)
-      return text === undefined ? [] : [{ kind: "text" as const, text }]
+      if (text === undefined) return []
+      const visible = text.replace(
+        /\.\.\. output truncated; full content saved to [^\r\n]*|\[output truncated; full output saved to: [^\r\n]*/g,
+        "[full output retained on the device]",
+      )
+      return [{ kind: "text", text: visible, ...(visible === text ? {} : { sourceTruncated: true }) }]
     }
     const summary = Object.entries(item)
       .flatMap(([key, entry]) => (typeof entry === "string" ? [`${key}: ${boundedText(entry, 200).text}`] : []))
@@ -1077,14 +1112,29 @@ function withCompaction(
   const id = stringField(data.jobID) ?? stringField(data.inputID) ?? `compaction_${view.messages.length}`
   const trigger = stringField(data.reason) ?? stringField(data.trigger)
   const existing = view.messages.find((message) => message.id === id)
+  const boundary = isRecord(data.boundary) ? stringField(data.boundary.messageID) : undefined
   const message: Extract<RemoteMessageView, { kind: "compaction" }> = {
     kind: "compaction",
     id,
     status,
+    ...(status === "completed" && boundary !== undefined ? { boundaryMessageID: boundary } : {}),
     ...(trigger === undefined ? {} : { trigger }),
     ...(error === undefined ? {} : { error }),
   }
-  return existing ? replaceMessage(view, message) : pushMessage(view, message)
+  const updated = existing ? replaceMessage(view, message) : pushMessage(view, message)
+  return { ...updated, messages: visibleTranscript(updated.messages) }
+}
+
+export function visibleTranscript(messages: readonly RemoteMessageView[]): readonly RemoteMessageView[] {
+  const positions = new Map(messages.map((message, index) => [message.id, index]))
+  const boundary = messages.reduce((latest, message, index) => {
+    if (message.kind !== "compaction" || message.status !== "completed" || !message.boundaryMessageID) return latest
+    const position = positions.get(message.boundaryMessageID)
+    return position !== undefined && position < index ? Math.max(latest, position) : latest
+  }, -1)
+  const retained = boundary < 0 ? messages : messages.filter((message, index) => index > boundary || message.kind === "compaction")
+  const latestCompaction = retained.findLast((message) => message.kind === "compaction")?.id
+  return latestCompaction === undefined ? retained : retained.filter((message) => message.kind !== "compaction" || message.id === latestCompaction)
 }
 
 /** Mirrors one tool call into the activity stream so the panel reflects live work. */
@@ -1186,12 +1236,15 @@ function readSnapshotMessage(value: unknown): RemoteMessageView | undefined {
   }
   if (type === "compaction") {
     const status = stringField(value.status)
+    if (status !== "pending" && status !== "running" && status !== "failed" && status !== "completed") return undefined
     const summary = stringField(value.summary)
     const trigger = stringField(value.reason)
+    const boundary = isRecord(value.boundary) ? stringField(value.boundary.messageID) : undefined
     return {
       kind: "compaction",
       id,
-      status: status === "pending" || status === "running" || status === "failed" ? status : "completed",
+      status,
+      ...(status === "completed" && boundary !== undefined ? { boundaryMessageID: boundary } : {}),
       ...(trigger === undefined ? {} : { trigger }),
       ...(summary === undefined ? {} : { summary: boundedText(summary).text }),
     }
@@ -1271,7 +1324,9 @@ function stringList(value: unknown): readonly string[] {
 
 export type SessionSnapshot = {
   readonly messages: readonly RemoteMessageView[]
+  readonly coveredAssistantIDs: readonly string[]
   readonly title?: string
+  readonly parentID?: string
   readonly agent?: string
   readonly model?: ModelRefView
   readonly archived?: boolean
@@ -1292,12 +1347,17 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
   const sourceEpoch = stringField(payload.sourceEpoch)
   const archived = isRecord(session.time) && numberField(session.time.archived) !== undefined
   const model = readModelRef(session.model)
+  const allMessages = payload.messages.flatMap((item) => {
+    const message = readSnapshotMessage(item)
+    return message ? [message] : []
+  })
+  const messages = visibleTranscript(allMessages)
+  const visibleIDs = new Set(messages.map((message) => message.id))
   return {
-    messages: payload.messages.flatMap((item) => {
-      const message = readSnapshotMessage(item)
-      return message ? [message] : []
-    }),
+    messages,
+    coveredAssistantIDs: allMessages.flatMap((message) => message.kind === "assistant" && !visibleIDs.has(message.id) ? [message.id] : []),
     ...(stringField(session.title) === undefined ? {} : { title: stringField(session.title) }),
+    ...(stringField(session.parentID) === undefined ? {} : { parentID: stringField(session.parentID) }),
     ...(stringField(session.agent) === undefined ? {} : { agent: stringField(session.agent) }),
     ...(model === undefined ? {} : { model }),
     ...(archived ? { archived: true } : {}),
@@ -1334,6 +1394,11 @@ export function ephemeralPartKey(payload: unknown): string | undefined {
   const ordinal = numberField(payload.data.ordinal)
   if (ordinal === undefined) return undefined
   return partKey(assistantMessageID, payload.type.startsWith("session.reasoning.") ? "reasoning" : "text", String(ordinal))
+}
+
+export function ephemeralAssistantID(payload: unknown): string | undefined {
+  if (ephemeralPartKey(payload) === undefined || !isRecord(payload) || !isRecord(payload.data)) return undefined
+  return stringField(payload.data.assistantMessageID)
 }
 
 /** Part key that a durable boundary re-opens. */

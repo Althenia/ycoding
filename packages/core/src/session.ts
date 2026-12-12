@@ -264,6 +264,8 @@ export interface Interface {
   readonly remove: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly archive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly unarchive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
+  readonly pin: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
+  readonly unpin: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly messages: (input: {
     sessionID: SessionSchema.ID
     limit?: number
@@ -422,6 +424,7 @@ export class Service extends Context.Service<Service, Interface>()("@ycoding/v2/
 function usageReportGroup(
   group: ProviderRequest.ReportGroup,
   item: { readonly record: SessionProviderRequest.CostedRecord; readonly session: SessionSchema.Info },
+  projects: ReadonlyArray<ProjectV2.Info>,
 ) {
   if (group === "model") {
     const variant = item.record.model.variant
@@ -434,7 +437,15 @@ function usageReportGroup(
     }
   }
   if (group === "session") return { key: item.session.id, label: item.session.title }
-  if (group === "project") return { key: item.session.projectID, label: item.session.projectID }
+  if (group === "project") {
+    if (item.session.projectID === ProjectV2.ID.global)
+      return { key: item.session.projectID, label: "Global (no project)" }
+    const project = projects.find((project) => project.id === item.session.projectID)
+    return {
+      key: item.session.projectID,
+      label: project ? (project.name ? `${project.name} · ${project.worktree}` : project.worktree) : item.session.projectID,
+    }
+  }
   if (group === "agent") return { key: item.record.agent, label: item.record.agent }
   const iso = new Date(DateTime.toEpochMillis(item.record.time)).toISOString()
   if (group === "hour") return { key: `${iso.slice(0, 13)}:00:00.000Z`, label: `${iso.slice(0, 13)}:00 UTC` }
@@ -450,16 +461,20 @@ function usageReportComparator(sort: ProviderRequest.ReportSort, order: Provider
   return (left: ProviderRequest.ReportRow, right: ProviderRequest.ReportRow) => {
     const key = left.key < right.key ? -1 : left.key > right.key ? 1 : 0
     if (sort === "key") return order === "asc" ? key : -key
-    if (sort === "cost") {
-      if (left.cost === undefined) return right.cost === undefined ? key : 1
-      if (right.cost === undefined) return -1
-      const cost = left.cost < right.cost ? -1 : left.cost > right.cost ? 1 : 0
-      return (order === "asc" ? cost : -cost) || key
+    const metric = (row: ProviderRequest.ReportRow) => {
+      if (sort === "cost") return row.cost ?? 0
+      if (sort === "tokens") return usageReportTokenTotal(row)
+      if (sort === "steps") return row.logical
+      if (sort === "input") return row.tokens.input
+      if (sort === "output") return row.tokens.output
+      if (sort === "reasoning") return row.tokens.reasoning
+      if (sort === "cacheRead") return row.tokens.cache.read
+      return row.tokens.cache.write
     }
-    const leftTokens = usageReportTokenTotal(left)
-    const rightTokens = usageReportTokenTotal(right)
-    const tokens = leftTokens < rightTokens ? -1 : leftTokens > rightTokens ? 1 : 0
-    return (order === "asc" ? tokens : -tokens) || key
+    const leftMetric = metric(left)
+    const rightMetric = metric(right)
+    const comparison = leftMetric < rightMetric ? -1 : leftMetric > rightMetric ? 1 : 0
+    return (order === "asc" ? comparison : -comparison) || key
   }
 }
 
@@ -469,6 +484,7 @@ function buildUsageReport(
     readonly record: SessionProviderRequest.CostedRecord
     readonly session: SessionSchema.Info
   }>,
+  projects: ReadonlyArray<ProjectV2.Info>,
 ): ProviderRequest.Report {
   const records = items.filter(({ record }) => {
     const time = DateTime.toEpochMillis(record.time)
@@ -479,7 +495,7 @@ function buildUsageReport(
     { readonly label: string; readonly records: SessionProviderRequest.CostedRecord[] }
   >()
   for (const item of records) {
-    const group = usageReportGroup(input.group, item)
+    const group = usageReportGroup(input.group, item, projects)
     const current = grouped.get(group.key)
     if (current) {
       current.records.push(item.record)
@@ -894,11 +910,13 @@ const layer = Layer.effect(
       }),
       usageReport: Effect.fn("V2Session.usageReport")(function* (input) {
         const session = yield* result.get(input.sessionID)
+        const projectInfos = input.group === "project" ? yield* projects.list() : []
         return buildUsageReport(
           input,
           yield* Effect.forEach(yield* family(session), (item) =>
             costedRecords(item).pipe(Effect.map((records) => records.map((record) => ({ record, session: item })))),
           ).pipe(Effect.map((items) => items.flat())),
+          projectInfos,
         )
       }),
       usageAll: Effect.fn("V2Session.usageAll")(function* () {
@@ -912,11 +930,13 @@ const layer = Layer.effect(
       }),
       usageReportAll: Effect.fn("V2Session.usageReportAll")(function* (input) {
         const sessions = (yield* result.list({ order: "asc" })).data
+        const projectInfos = input.group === "project" ? yield* projects.list() : []
         return buildUsageReport(
           input,
           yield* Effect.forEach(sessions, (session) =>
             costedRecords(session).pipe(Effect.map((records) => records.map((record) => ({ record, session })))),
           ).pipe(Effect.map((items) => items.flat())),
+          projectInfos,
         )
       }),
       autonomy: {
@@ -1019,6 +1039,32 @@ const layer = Layer.effect(
                 const session = yield* result.get(sessionID)
                 if (!session.time.archived) return
                 yield* events.publish(SessionEvent.Unarchived, { sessionID })
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.catch((error) => (error instanceof NotFoundError ? Effect.fail(error) : Effect.die(error)))),
+      ),
+      pin: Effect.fn("V2Session.pin")((sessionID) =>
+        db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const session = yield* result.get(sessionID)
+                if (session.time.pinned) return
+                yield* events.publish(SessionEvent.Pinned, { sessionID })
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.catch((error) => (error instanceof NotFoundError ? Effect.fail(error) : Effect.die(error)))),
+      ),
+      unpin: Effect.fn("V2Session.unpin")((sessionID) =>
+        db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const session = yield* result.get(sessionID)
+                if (!session.time.pinned) return
+                yield* events.publish(SessionEvent.Unpinned, { sessionID })
               }),
             { behavior: "immediate" },
           )
@@ -1171,36 +1217,48 @@ const layer = Layer.effect(
             // continues from the reverted boundary rather than stale post-boundary history.
             if (session.revert)
               yield* SessionRevert.commit(session).pipe(Effect.provideService(EventV2.Service, events))
-            // Resolved lazily so prompt admission only boots location services when an
-            // image attachment actually needs the resizer.
-            const image = Image.Service.pipe(Effect.provide(locations.get(session.location)))
-            const prompt = yield* resolvePrompt(
-              { text: input.text, files: input.files, agents: input.agents },
-              image,
-              attachments,
-            ).pipe(Effect.provideService(FSUtil.Service, fs))
             const messageID = input.id ?? SessionMessage.ID.create()
-            const admittedInput = SessionPending.Message.make({
-              type: "user",
-              data: { ...prompt, metadata: input.metadata },
-              delivery: input.delivery ?? "steer",
-            })
-            const admitted = yield* SessionPending.admit(db, events, {
-              id: messageID,
-              sessionID: input.sessionID,
-              input: admittedInput,
-            }).pipe(
+            // A reused prompt message ID is the same input: return the durable record and
+            // wake without re-resolving attachments, whose re-derived shape can differ from
+            // the admitted record (a directory attachment's derived mime, for example).
+            const prior = yield* SessionPending.lookup(db, input.sessionID, messageID).pipe(
               Effect.catchDefect((defect) =>
                 defect instanceof SessionPending.LifecycleConflict
                   ? new PromptConflictError({ sessionID: input.sessionID, messageID })
                   : Effect.die(defect),
               ),
             )
-            if (
-              admitted.type !== "user" ||
-              !SessionPending.equivalent(admitted, { sessionID: input.sessionID, input: admittedInput })
-            )
-              return yield* new PromptConflictError({ sessionID: input.sessionID, messageID })
+            const admitted =
+              prior?.type === "user" && prior.sessionID === input.sessionID
+                ? prior
+                : yield* Effect.gen(function* () {
+                    // Resolved lazily so prompt admission only boots location services when an
+                    // image attachment actually needs the resizer.
+                    const image = Image.Service.pipe(Effect.provide(locations.get(session.location)))
+                    const prompt = yield* resolvePrompt(
+                      { text: input.text, files: input.files, agents: input.agents },
+                      image,
+                      attachments,
+                    ).pipe(Effect.provideService(FSUtil.Service, fs))
+                    const admitted = yield* SessionPending.admit(db, events, {
+                      id: messageID,
+                      sessionID: input.sessionID,
+                      input: SessionPending.Message.make({
+                        type: "user",
+                        data: { ...prompt, metadata: input.metadata },
+                        delivery: input.delivery ?? "steer",
+                      }),
+                    }).pipe(
+                      Effect.catchDefect((defect) =>
+                        defect instanceof SessionPending.LifecycleConflict
+                          ? new PromptConflictError({ sessionID: input.sessionID, messageID })
+                          : Effect.die(defect),
+                      ),
+                    )
+                    if (admitted.type !== "user" || admitted.sessionID !== input.sessionID)
+                      return yield* new PromptConflictError({ sessionID: input.sessionID, messageID })
+                    return admitted
+                  })
             if (input.resume !== false) {
               if (activeShells.has(admitted.sessionID)) {
                 // Admit-only during an active shell strands the prompt until
@@ -1738,31 +1796,42 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             yield* result.get(input.sessionID)
             const inputID = input.id ?? SessionMessage.ID.create()
-            const admittedInput = SessionPending.Message.make({
-              type: "synthetic",
-              data: {
-                text: input.text,
-                description: input.description,
-                metadata: input.metadata,
-              },
-              delivery: input.delivery ?? "steer",
-            })
-            const admitted = yield* SessionPending.admit(db, events, {
-              id: inputID,
-              sessionID: input.sessionID,
-              input: admittedInput,
-            }).pipe(
+            // A reused input ID is the same input: return the durable record and wake without
+            // re-deriving content, matching prompt admission's idempotent retry semantics.
+            const prior = yield* SessionPending.lookup(db, input.sessionID, inputID).pipe(
               Effect.catchDefect((defect) =>
                 defect instanceof SessionPending.LifecycleConflict
                   ? new SyntheticConflictError({ sessionID: input.sessionID, inputID })
                   : Effect.die(defect),
               ),
             )
-            if (
-              admitted.type !== "synthetic" ||
-              !SessionPending.equivalent(admitted, { sessionID: input.sessionID, input: admittedInput })
-            )
-              return yield* new SyntheticConflictError({ sessionID: input.sessionID, inputID })
+            const admitted =
+              prior?.type === "synthetic" && prior.sessionID === input.sessionID
+                ? prior
+                : yield* Effect.gen(function* () {
+                    const admitted = yield* SessionPending.admit(db, events, {
+                      id: inputID,
+                      sessionID: input.sessionID,
+                      input: SessionPending.Message.make({
+                        type: "synthetic",
+                        data: {
+                          text: input.text,
+                          description: input.description,
+                          metadata: input.metadata,
+                        },
+                        delivery: input.delivery ?? "steer",
+                      }),
+                    }).pipe(
+                      Effect.catchDefect((defect) =>
+                        defect instanceof SessionPending.LifecycleConflict
+                          ? new SyntheticConflictError({ sessionID: input.sessionID, inputID })
+                          : Effect.die(defect),
+                      ),
+                    )
+                    if (admitted.type !== "synthetic" || admitted.sessionID !== input.sessionID)
+                      return yield* new SyntheticConflictError({ sessionID: input.sessionID, inputID })
+                    return admitted
+                  })
             if (input.resume !== false && !(yield* result.get(input.sessionID)).revert)
               yield* execution.wake(input.sessionID)
             return admitted

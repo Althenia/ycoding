@@ -327,6 +327,48 @@ test("keeps the rail top below the header across autonomy modes and retained goa
   }
 }, 60_000)
 
+test("does not render a shell rail section for running and just-finished session shells", async () => {
+  const app = await mountSidebar({ width: 189, height: 69 }, [], undefined, (url) => {
+    if (url.pathname !== "/api/shell") return undefined
+    return json({
+      location,
+      data: [
+        { id: "sh_running", status: "running", command: "bun test", cwd: directory, shell: "bash", file: "/tmp/sh_running", metadata: { sessionID }, time: { started: 1 } },
+        { id: "sh_finished", status: "success", command: "bun run check", cwd: directory, shell: "bash", file: "/tmp/sh_finished", metadata: { sessionID }, time: { started: 1, completed: 2 } },
+      ],
+    })
+  })
+  try {
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("SESSION")
+    expect(frame).toContain("CONTEXT")
+    expect(frame).not.toContain("SHELLS")
+  } finally {
+    app.dispose()
+  }
+})
+
+function runningShell(id: string, ownerID: string) {
+  return {
+    id,
+    status: "running",
+    command: "bun test",
+    cwd: directory,
+    shell: "/bin/sh",
+    file: `/tmp/${id}`,
+    metadata: { sessionID: ownerID },
+    time: { started: 1 },
+  }
+}
+
+async function waitFor(condition: () => boolean, timeout = 2000) {
+  const deadline = Date.now() + timeout
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for condition")
+    await Bun.sleep(10)
+  }
+}
+
 async function mount(body: () => JSX.Element, dimensions: { width: number; height: number }) {
   const app = await testRender(
     () => (
@@ -356,9 +398,10 @@ async function mountSidebar(
   viewport: { width: number; height: number },
   mcp: ReadonlyArray<McpFixture> = [],
   autonomy: SessionAutonomyState = { mode: "normal", yolo: false },
+  override?: (url: URL) => Response | Promise<Response> | undefined,
 ) {
   const events = createEventStream()
-  const calls = createFetch((url) => route(url, mcp), events)
+  const calls = createFetch((url) => override?.(url) ?? route(url, mcp), events)
   const [canvas, setCanvas] = createSignal<ReturnType<typeof useTheme>["themeV2"]>()
   const [rail, setRail] = createSignal<ReturnType<typeof useTheme>["themeV2"]>()
 

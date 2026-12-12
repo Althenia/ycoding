@@ -234,7 +234,9 @@ Relay rules:
   Unknown or already-settled IDs are dropped.
 - `event` frames are delivered only to clients subscribed to that `sessionID`.
 - `sessions` is a bounded invalidation, never an inventory. The client responds by
-  paging `session.list` until its cursor is exhausted.
+  rereading the Session groups and the selected group's first `session.list` page.
+  The agent sends it for membership and list-metadata changes, not for activity
+  that only advances a Session's updated time.
 - The client's registered subscription is updated when a `session.subscribe` or
   `session.unsubscribe` response succeeds.
 - The relay is the only per-client subscription authority. After each successful
@@ -291,17 +293,19 @@ the incremental/paginated read via `after`, and `session.snapshot`
 
 ### 3.4 Operations (closed operation set)
 
-The relay rejects anything outside this list with `unknown_operation`. `input`
-field names below are the local Protocol names; the agent maps them onto the
-corresponding route.
+The relay rejects anything outside this list with `unknown_operation`. The agent
+validates the listed `input` fields and maps them onto local operations; workspace
+grouping and Session-list filters are derived from backend metadata.
 
 | Remote operation | Session-scoped | Local Protocol identifier | Local route | `input` fields |
 | --- | --- | --- | --- | --- |
-| `session.list` | no | `v2.session.list` | `GET /api/session` | `limit?`, `order?`, `search?`, `parentID?`, `cursor?` |
+| `workspace.list` | no | `v2.session.list`, `v2.project.list`, `v2.project.directories` | `GET /api/session`, `GET /api/project`, `GET /api/project/:projectID/directories` | `sessionsOnly?` |
+| `session.list` | no | `v2.session.list`, `v2.session.active` | `GET /api/session`, `GET /api/session/active` | `limit?`, `order?`, `search?`, `searchFields?`, `workspace?`, `status?`, `parentID?`, `cursor?` |
 | `session.active` | no | `v2.session.active` | `GET /api/session/active` | — |
 | `session.get` | yes | `v2.session.get` | `GET /api/session/:sessionID` | — |
 | `session.messages` | yes | `v2.message.list` | `GET /api/session/:sessionID/message` | — |
 | `session.snapshot` | yes | `v2.session.snapshot` | `GET /api/session/:sessionID/snapshot` | — |
+| `session.subagent.list` | yes | `v2.session.subagent.list` | `GET /api/session/:parentID/subagent` | `cursor?` |
 | `session.log` | yes | `v2.session.log` | `GET /api/experimental/session/:sessionID/log` | `after?` |
 | `session.subscribe` | yes | `v2.event.subscribe` | `GET /api/event` (SSE) | — |
 | `session.unsubscribe` | yes | — (tears down the agent's `v2.event.subscribe` stream for that session) | — | — |
@@ -320,9 +324,55 @@ corresponding route.
 | `session.autonomy.set` | yes | `v2.session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `yolo`, `maxNoProgress?` |
 | `session.goal.set` | yes | `v2.session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `goal` (non-empty string), `maxNoProgress?` |
 | `session.goal.stop` | yes | `v2.session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `goal: null` |
+| `session.create` | no | `v2.session.create`, `v2.project.current` | `POST /api/session`, `GET /api/project/current` | `id`, `workspace` |
 
-Response `value` is the local route's HTTP JSON body **verbatim**: no reshaping, no
-field renaming, and no second schema. A `204 NoContent` response becomes
+`workspace.list` returns `{ data: RemoteWorkspaceInfo[] }`, where each item is
+`{ id, projectID, directory, workspaceID?, name? }`. Without `sessionsOnly: true`,
+the backend builds the creation inventory from existing Session Locations,
+persisted ProjectDirectories, and non-global Project worktrees, then omits
+directories that are unavailable. With `sessionsOnly: true`, it returns groups
+from recorded Session Locations in the connector's inventory, including historical
+directories that are currently unavailable. A Session group is not permission to
+create a Session in an unavailable directory.
+`id` is a deterministic, domain-separated SHA-256 identifier over the exact
+project ID, directory, and optional Location workspace ID tuple; clients treat
+it as opaque and backend-specific. The global Project's worktree is never a
+workspace choice; non-Git directories come from recorded directories and Sessions.
+
+`session.list` applies filters before cursor pagination. `workspace` selects the
+opaque ID of one backend-derived Session group; it never supplies an execution
+Location. `search` matches titles by default; `searchFields: "summary"` also
+matches agent and `provider/model#variant` labels. `status: "running" | "idle"`
+uses current backend activity; archived Sessions are not idle. Omitted status
+includes all states. `order` accepts `"asc"`, `"desc"` (default), or `"pinned"`.
+Pinned order lists pins by ascending pin time, then unpinned Sessions by descending
+update time and ID. Its opaque cursors include the pin sort key and support both
+directions. `limit` defaults to 50 and is capped at 200. Search, group, status,
+and order changes start a new cursor traversal.
+
+`session.subagent.list` reads one existing Protocol task page (at most 10 direct
+children) for the verified parent Session at its backend Location. The optional
+opaque `cursor` continues that parent's page; no browser-selected Location,
+larger limit, mutation, or child subscription is accepted. The response keeps
+the Protocol `{ data, summary, cursor }` shape and is chunked if needed. An
+agent without this operation replies `unknown_operation`, which is an
+unsupported team read rather than an empty team.
+
+`session.create` accepts exactly `{ id, workspace }`. `id` is a client-generated
+Session ID; `workspace` must match an ID in a freshly rederived backend inventory.
+Before creation, the backend checks that the directory exists and that
+`project.current` reports the inventory's project ID. A mismatch or unavailable
+workspace is rejected with `invalid_message` and refresh/reopen guidance. The
+Location is derived only from the matched backend inventory; no browser path,
+model, agent, parent, title, URL, method, or header is accepted. Creation uses
+runtime defaults and does not prompt or wake a model. A retry adopts an existing
+root Session only when its project and exact Location match; mismatched placement
+is rejected with `invalid_message`. The returned and re-read Session must match
+the requested ID, project, Location, and root status before success is returned.
+
+For operations mapped to one local route, response `value` is that route's HTTP
+JSON body: no field renaming or second schema. `workspace.list` is the
+agent-derived inventory described above. A `204 NoContent` response becomes
 `{"ok":true,"value":null}`. A local error response becomes
 `{"ok":false,"error":{"code":...,"message":...}}` with a stable contract code.
 Required reconnect reads — `session.snapshot` (the Protocol `SessionProjection`
@@ -346,17 +396,20 @@ parameter. The corresponding identifier is therefore explicit in each mutation's
 
 ### 3.5 Idempotency and indeterminate outcomes
 
-Only `session.prompt` accepts a durable idempotency key: `input.id` is the
-`SessionMessage.ID`, and the local server reconciles an exact retry only when the
-session, prompt, and delivery mode match (`v2.session.prompt` documents this). A
+`session.create` uses its required Session ID to reconcile an exact retry at the
+same root Location; another placement with that ID is rejected. Only
+`session.prompt` accepts a durable prompt idempotency key: `input.id` is the
+`SessionMessage.ID`. That ID belongs to one Session and input kind; its first
+admission wins, including its text and delivery mode. A
 client retrying an indeterminate `session.prompt` must reuse the same `input.id`.
 
-The reply operations carry **no** idempotency key: `PermissionV2.Reply` and
-`Guardrail.Reply` are `"once" | "always" | "reject"`, and `QuestionV2.Reply` is
-`{ answers }`. A retried reply is therefore a new decision, not a reconciliation.
+The reply operations carry **no** idempotency key: permission and guardrail
+replies use `"once" | "always" | "reject"`, and native Form replies carry typed
+answer records. A retried reply is a new decision, not a reconciliation.
 Clients must never automatically replay any request that failed with
-`outcome_unknown` (`session.prompt`, `session.interrupt`, and every reply
-included); they surface the outcome as unknown and let the user decide.
+`outcome_unknown` (`session.create`, `session.prompt`, `session.interrupt`, and
+every reply included); they surface the outcome as unknown and let the user
+decide.
 
 ### 3.6 Session discovery and authorization
 
@@ -367,11 +420,20 @@ Location from that record, and verifies the Session there before executing the
 operation. Deleted and unknown IDs fail with `session_not_allowed`; moved Sessions
 use their new backend-derived Location. No remote field selects a folder or URL.
 
-The agent sends `{ "type": "sessions" }` after connect and on Session creation,
-movement, or deletion. The relay broadcasts that small frame without persisting an
-inventory or treating it as authorization. A connected client pages `session.list`
-using the existing cursor until exhausted and fences publication by connection and
-list generation.
+The agent sends `{ "type": "sessions" }` after connect and when an inventory
+refresh changes membership or Session metadata used for grouping, filtering, and
+ordering. The relay broadcasts that small frame without persisting an inventory
+or treating it as authorization. List and Session-group reads use the connector's
+current inventory; they do not each trigger a full backend page sweep. Scoped
+operations still verify the addressed Session at its authoritative Location.
+
+The browser groups Sessions by workspace/repository in both the Sessions table and
+the conversation sidebar. It requests 50 rows initially and fetches another cursor
+page only on scroll demand. It retains at most three pages; scrolling back can
+fetch an evicted page. Device, workspace, search, or filter changes invalidate the
+old traversal. Connection and query-generation fences reject late results, and
+only one page request is active for a traversal. Displayed counts describe loaded
+rows, not an unreported backend total.
 
 ### 3.7 Bounds and close codes
 

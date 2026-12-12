@@ -42,6 +42,7 @@ export interface CompleteInput {
   readonly invalidation?: ProviderRequest.Invalidation
   readonly continuation: ProviderRequest.Continuation
   readonly cacheReadReported?: boolean
+  readonly timing?: ProviderRequest.Timing
   readonly cost?: Money.USD
   readonly tokens: TokenUsage.Info
 }
@@ -98,7 +99,7 @@ const addTokens = (left: TokenUsage.Info, right: TokenUsage.Info): TokenUsage.In
 export type CostedRecord = ProviderRequest.Record & { readonly costProvenance?: ProviderRequest.CostProvenance }
 
 export function reportMetrics(records: readonly CostedRecord[]): ProviderRequest.ReportMetrics {
-  const priced = records.length > 0 && records.every((record) => record.cost !== undefined)
+  const priced = records.some((record) => record.cost !== undefined)
   return {
     logical: records.length,
     physical: records.reduce((total, record) => total + record.attempts, 0),
@@ -151,7 +152,7 @@ export function summarize(records: readonly CostedRecord[]): ProviderRequest.Sum
     }
     current.requests += 1
     current.tokens = addTokens(current.tokens, record.tokens)
-    current.priced &&= record.cost !== undefined
+    current.priced ||= record.cost !== undefined
     current.cost = Money.USD.make(current.cost + (record.cost ?? 0))
     current.currentCatalog ||= record.costProvenance === "current_catalog"
     current.cacheReadReported &&= record.cacheReadReported === true
@@ -188,12 +189,13 @@ export function summarize(records: readonly CostedRecord[]): ProviderRequest.Sum
     continued: metrics.continued,
     fallback: metrics.fallback,
     ...(metrics.cacheReadReported === undefined ? {} : { cacheReadReported: metrics.cacheReadReported }),
-    ...(records.length === 0 ? { cost: Money.USD.zero } : metrics.cost === undefined ? {} : { cost: metrics.cost }),
+    ...(metrics.cost === undefined ? {} : { cost: metrics.cost }),
     ...(items.length === 0 ? {} : { models: items }),
     tokens: metrics.tokens,
     ...(latest === undefined
       ? {}
-      : { latestInvalidation: latest.invalidation, latestNamespace: latest.promptCacheKey.slice(0, 8) }),
+      : { latestInvalidation: latest.invalidation, latestNamespace: latest.promptCacheKey.slice(0, 8),
+          ...(latest.timing === undefined ? {} : { latestTiming: latest.timing }) }),
   }
 }
 
@@ -250,6 +252,7 @@ const rowRecord = (row: typeof SessionProviderRequestTable.$inferSelect): Provid
   invalidation: row.invalidation,
   continuation: row.continuation,
   ...(row.cache_read_reported === null ? {} : { cacheReadReported: row.cache_read_reported }),
+  ...(row.timing === null ? {} : { timing: row.timing }),
   ...(row.cost === null ? {} : { cost: Money.USD.make(row.cost) }),
   tokens: row.tokens,
   time: DateTime.makeUnsafe(row.time_created),
@@ -297,6 +300,7 @@ const layer = Layer.effect(
             .select({
               invalidation: SessionProviderRequestTable.invalidation,
               promptCacheKey: SessionProviderRequestTable.prompt_cache_key,
+              timing: SessionProviderRequestTable.timing,
             })
             .from(SessionProviderRequestTable)
             .where(eq(SessionProviderRequestTable.session_id, sessionID))
@@ -330,7 +334,7 @@ const layer = Layer.effect(
               left.model.id.localeCompare(right.model.id) ||
               (left.model.variant ?? "").localeCompare(right.model.variant ?? ""),
           )
-        const cost = rows.every((row) => row.cost !== null)
+        const cost = rows.some((row) => row.cost !== null)
           ? Money.USD.make(rows.reduce((total, row) => total + (row.cost ?? 0), 0))
           : undefined
         return {
@@ -353,7 +357,8 @@ const layer = Layer.effect(
           ),
           ...(last === undefined
             ? {}
-            : { latestInvalidation: last.invalidation, latestNamespace: last.promptCacheKey.slice(0, 8) }),
+            : { latestInvalidation: last.invalidation, latestNamespace: last.promptCacheKey.slice(0, 8),
+                ...(last.timing === null ? {} : { latestTiming: last.timing }) }),
         }
       })
 
@@ -450,6 +455,7 @@ const layer = Layer.effect(
                       invalidation: completion.invalidation ?? current.defaultInvalidation,
                       continuation: completion.continuation,
                       ...(completion.cacheReadReported === undefined ? {} : { cacheReadReported: completion.cacheReadReported }),
+                      ...(completion.timing === undefined ? {} : { timing: completion.timing }),
                       ...(completion.cost === undefined ? {} : { cost: completion.cost }),
                       tokens: completion.tokens,
                       time,

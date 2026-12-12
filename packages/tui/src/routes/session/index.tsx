@@ -133,7 +133,7 @@ import {
 import { daybreakPlan, daybreakSuccessLabel, daybreakTitle } from "../../util/session-daybreak"
 import { promptSkillsFromMetadata, segmentPromptSkills } from "../../prompt/skill"
 import { sessionSkillContent } from "../../util/session-skills"
-import { Header, sessionRetryHeaderState, type SessionHeaderOperationalState, type SessionHeaderState } from "./header"
+import { Header, headerModelRef, pendingVariantSelection, sessionRetryHeaderState, type SessionHeaderOperationalState, type SessionHeaderState } from "./header"
 import { railPlacement, railWidth } from "./rail"
 import { InlineDiff, inlineDiffGroups, parseInlineDiff, type InlineDiffFile, type InlineDiffGroup } from "./inline-diff"
 import { parseInlineCommandResult, type InlineCommandResult } from "./inline-command"
@@ -486,7 +486,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     if (running) return { type: "working" } as const
     const latest = messages().findLast((item) => item.type === "assistant")
     if (latest?.type === "assistant" && latest.error?.type.startsWith("provider."))
-      return { type: "provider-error", message: safeProviderErrorMessage(latest.error.message) } as const
+      return { type: "provider-error", message: safeProviderErrorMessage(latest.error) } as const
     const waiting = data.session.subagent.summary(route.sessionID)?.active ?? 0
     if (waiting) return { type: "waiting", count: waiting } as const
     return { type: "ready" } as const
@@ -503,14 +503,22 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     const message = messages().findLast((item) => item.type === "assistant")
     return message?.type === "assistant" ? message : undefined
   })
+  const currentHeaderModel = createMemo(() => headerModelRef(session()?.model, headerMessage()?.model))
   const headerModel = createMemo(() => {
-    const model = session()?.model ?? headerMessage()?.model
+    const model = currentHeaderModel()
     if (!model) return
     const info = models().find((item) => item.providerID === model.providerID && item.id === model.id)
     const name = info?.name ?? Locale.titlecase(model.id.replaceAll("-", " "))
     return `${model.providerID}/${name}`
   })
-  const headerVariant = createMemo(() => session()?.model?.variant ?? headerMessage()?.model.variant)
+  const headerVariant = createMemo(() => currentHeaderModel()?.variant)
+  const headerDaybreak = createMemo(() => {
+    const program = session()?.daybreak
+    if (!program) return
+    const model = currentHeaderModel()
+    const info = models().find((item) => item.providerID === model?.providerID && item.id === model?.id)
+    return { program, active: model?.providerID === "openai" && info?.daybreak?.includes(program) === true }
+  })
   const pendingHeaderModel = createMemo(() => {
     // While a switch is in flight, show the desired target as pending progress. The durable Session
     // model is still the active one until the switch settles.
@@ -521,8 +529,8 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     const name = info?.name ?? Locale.titlecase(selected.modelID.replaceAll("-", " "))
     return `${selected.providerID}/${name}`
   })
-  const pendingHeaderVariant = createMemo(
-    () => local.model.pendingTarget(route.sessionID)?.variant ?? local.model.variant.current(),
+  const pendingHeaderVariant = createMemo(() =>
+    pendingVariantSelection(local.model.pendingTarget(route.sessionID), local.model.variant.current()),
   )
   const headerAgent = createMemo(() => {
     const agent = session()?.agent ?? headerMessage()?.agent
@@ -536,7 +544,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   // names it beside the agent. A provider with a single credential keeps the plain `provider/model`
   // label, and only the user-facing credential label is exposed — never a credential ID or token.
   const headerProfile = createMemo(() => {
-    const model = session()?.model ?? headerMessage()?.model
+    const model = currentHeaderModel()
     if (!model) return undefined
     const target = location()
     const integrationID =
@@ -1477,6 +1485,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         pendingAgent={pendingHeaderAgent()}
         profile={headerProfile()}
         model={headerModel()}
+        daybreak={headerDaybreak()}
         variant={headerVariant()}
         pendingModel={pendingHeaderModel()}
         pendingVariant={pendingHeaderVariant()}
@@ -1647,7 +1656,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         <Show when={sidebarVisible()}>
           <Switch>
             <Match when={wide()}>
-              <Sidebar sessionID={route.sessionID} autonomy={autonomy()} shellSurface={composer.open} />
+              <Sidebar sessionID={route.sessionID} autonomy={autonomy()} />
             </Match>
             <Match when={!wide()}>
               <box
@@ -1659,7 +1668,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                 alignItems="flex-end"
                 backgroundColor={RGBA.fromInts(0, 0, 0, 70)}
               >
-                <Sidebar sessionID={route.sessionID} autonomy={autonomy()} shellSurface={composer.open} />
+                <Sidebar sessionID={route.sessionID} autonomy={autonomy()} />
               </box>
             </Match>
           </Switch>
@@ -2244,7 +2253,7 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
       <Show when={providerError()}>
         <box paddingLeft={3} flexDirection="column">
           <text fg={themeV2.text.feedback.error.default}>{Locale.titlecase(props.message.agent)}</text>
-          <text fg={themeV2.text.feedback.error.default}>{safeProviderErrorMessage(props.message.error?.message ?? "")}</text>
+          <text fg={themeV2.text.feedback.error.default}>{safeProviderErrorMessage(props.message.error)}</text>
         </box>
       </Show>
       <AssistantRetry retry={props.message.retry} />
@@ -2831,7 +2840,7 @@ function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
       {(retry) => (
         <box paddingLeft={3} marginTop={1}>
           <text fg={themeV2.text.subdued}>
-            Retry attempt {retry().attempt} scheduled: {safeProviderErrorMessage(retry().error.message)}
+            Retry attempt {retry().attempt} scheduled: {safeProviderErrorMessage(retry().error)}
           </text>
         </box>
       )}
@@ -3552,8 +3561,29 @@ function safeToolDetailText(value: string) {
   return text
 }
 
-function safeProviderErrorMessage(value: string) {
-  return safeToolDetailText(value) || "Provider request failed."
+function safeProviderErrorMessage(error: SessionMessageAssistant["error"]) {
+  const message = safeToolDetailText(error?.message ?? "")
+  if (message && message !== "Sensitive response detail omitted.") return message
+  switch (error?.type) {
+    case "provider.auth":
+      return "Provider authentication failed. Check the provider connection."
+    case "provider.internal":
+      return "The provider encountered an internal error. Retry the request."
+    case "provider.transport":
+      return "The provider connection was interrupted. Retry the request."
+    case "provider.rate-limit":
+      return "The provider rate limit was reached. Try again later."
+    case "provider.quota":
+      return "The provider quota was exhausted. Check the provider account."
+    case "provider.content-filter":
+      return "The provider blocked the response."
+    case "provider.invalid-request":
+      return "The provider rejected the request. Sensitive details omitted."
+    case "provider.invalid-output":
+      return "The provider returned an incomplete or invalid response. Retry the request."
+    default:
+      return "Provider request failed. Sensitive details omitted."
+  }
 }
 
 function GenericTool(props: ToolProps) {

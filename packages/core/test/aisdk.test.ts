@@ -405,12 +405,12 @@ it.effect("rolls both message cache breakpoints on the Anthropic AI SDK route", 
       }),
     )
 
-    // The two most recent cacheable messages are anchored so the older marker
-    // stays inside the provider's 20-block lookback.
+    // The previous request's final anchor ("first") stays marked so the next
+    // read hits it exactly, and the newest cacheable message writes the tail.
     const rolling = { anthropic: { cacheControl: { type: "ephemeral", ttl: "5m" } } }
     expect(prepared.body.prompt).toEqual([
-      { role: "user", content: [{ type: "text", text: "first" }] },
-      { role: "assistant", content: [{ type: "text", text: "reply", providerOptions: rolling }] },
+      { role: "user", content: [{ type: "text", text: "first", providerOptions: rolling }] },
+      { role: "assistant", content: [{ type: "text", text: "reply" }] },
       {
         role: "user",
         content: [
@@ -635,6 +635,58 @@ it.effect("projects replay metadata onto AI SDK prompt parts", () =>
         ],
       },
     ])
+  }),
+)
+
+it.effect("lowers tool-result media as native AI SDK content instead of JSON text", () =>
+  Effect.gen(function* () {
+    const aisdk = yield* AISDK.Service
+    yield* aisdk.hook.sdk((event) => {
+      event.sdk = {
+        languageModel: () => ({ provider: event.model.providerID }),
+      }
+    })
+    const resolved = yield* aisdk.model(model("@ai-sdk/anthropic"))
+    const prepared = yield* LLMClient.prepare<LanguageModelV3CallOptions>(
+      LLM.request({
+        model: resolved,
+        cache: "none",
+        messages: [
+          Message.assistant([{ type: "tool-call", id: "call_1", name: "read", input: { path: "a.png" } }]),
+          Message.tool({
+            id: "call_1",
+            name: "read",
+            result: {
+              type: "content",
+              value: [
+                { type: "text", text: "Image read successfully" },
+                { type: "file", uri: "data:image/png;base64,iVBORw0KGgo=", mime: "image/png", name: "a.png" },
+                { type: "file", uri: "data:application/pdf;base64,JVBERi0=", mime: "application/pdf", name: "a.pdf" },
+              ],
+            },
+          }),
+        ],
+      }),
+    )
+
+    expect(prepared.body.prompt.at(-1)).toEqual({
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call_1",
+          toolName: "read",
+          output: {
+            type: "content",
+            value: [
+              { type: "text", text: "Image read successfully" },
+              { type: "image-data", data: "iVBORw0KGgo=", mediaType: "image/png" },
+              { type: "file-data", data: "JVBERi0=", mediaType: "application/pdf", filename: "a.pdf" },
+            ],
+          },
+        },
+      ],
+    })
   }),
 )
 
@@ -1172,6 +1224,43 @@ it.effect("repairs overlapping AI SDK cache-write usage", () =>
       nonCachedInputTokens: 0,
       cacheReadInputTokens: 0,
       cacheWriteInputTokens: 2_000,
+    })
+  }),
+)
+
+it.effect("retains validated Anthropic cache-write TTL buckets from AI SDK finish metadata", () =>
+  Effect.gen(function* () {
+    const aisdk = yield* AISDK.Service
+    yield* aisdk.hook.sdk((event) => {
+      event.sdk = {
+        languageModel: () => streamModel([
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: {
+              inputTokens: { total: 2_000, noCache: 0, cacheRead: 0, cacheWrite: 2_000 },
+              outputTokens: { total: 0, text: 0, reasoning: 0 },
+              raw: {},
+            },
+            providerMetadata: {
+              anthropic: { usage: { cache_creation: {
+                ephemeral_5m_input_tokens: 1_000,
+                ephemeral_1h_input_tokens: 1_000,
+                ignored: "raw response detail",
+              } } },
+            },
+          },
+        ]),
+      }
+    })
+
+    const resolved = yield* aisdk.model(model("@ai-sdk/anthropic"))
+    const response = yield* LLMClient.generate(LLM.request({ model: resolved, prompt: "Hello" })).pipe(
+      Effect.provide(client),
+    )
+
+    expect(response.usage?.providerMetadata).toEqual({
+      anthropic: { cache_creation: { ephemeral_5m_input_tokens: 1_000, ephemeral_1h_input_tokens: 1_000 } },
     })
   }),
 )

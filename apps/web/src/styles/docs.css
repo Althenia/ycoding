@@ -1,11 +1,5 @@
-/**
- * Public documentation and changelog surfaces: the bar, the shell tracks, the
- * article body, the search overlay, release rows, and the filter rail.
- *
- * The rail arithmetic is why the tracks return where they do: the navigation rail
- * needs 248px and the article needs 640px, so 248 + 640 = 888 fits from 1024 and not
- * from 768.
- */
+/* Public documentation and changelog surfaces: the bar, shell tracks, article,
+   search overlay, release rows, and filter rail. */
 
 /* --- bar ---------------------------------------------------------------- */
 
@@ -104,7 +98,8 @@
   .docs-shell__nav {
     display: block;
     border-inline-end: var(--yc-border-width) solid var(--yc-border);
-    padding: var(--yc-space-5) var(--yc-space-4);
+    /* Link highlights start on the container edge shared with the header. */
+    padding: var(--yc-space-5) var(--yc-space-4) var(--yc-space-5) 0;
   }
 }
 
@@ -155,6 +150,11 @@
   color: var(--yc-text-muted);
   text-decoration: none;
   font-size: var(--yc-size-sm);
+}
+
+/* Links sit one step inside their group title, so the rail reads as a hierarchy. */
+.docs-nav__group .docs-nav__link {
+  padding-inline-start: var(--yc-space-6);
 }
 
 .docs-nav__link:hover {
@@ -214,6 +214,65 @@
   color: var(--yc-text-muted);
   max-inline-size: var(--yc-measure);
   margin-block: var(--yc-space-3) var(--yc-space-6);
+}
+
+.docs--index .docs-article > h1 {
+  font-size: 24px;
+  line-height: 32px;
+}
+
+.docs--article .docs-article > h1 {
+  font-size: 26px;
+  line-height: 32px;
+}
+
+.docs--changelog .docs-article > h1 {
+  font-size: 20px;
+  line-height: 28px;
+}
+
+@media (min-width: 640px) and (max-width: 1023px) {
+  .docs--index .docs-article > h1 {
+    font-size: 20px;
+    line-height: 28px;
+  }
+
+  .docs--article .docs-article > h1 {
+    font-size: 24px;
+    line-height: 30px;
+  }
+}
+
+@media (max-width: 639px) {
+  .docs--index .docs-article > h1,
+  .docs--changelog .docs-article > h1 {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .docs--article .docs-article > h1 {
+    font-size: 22px;
+    line-height: 22px;
+  }
+}
+
+@media (min-width: 640px) and (max-width: 1023px) {
+  .overlay--docs-nav .overlay__surface {
+    inset-block-start: calc(var(--yc-header-h) + var(--yc-border-width));
+    inset-block-end: 0;
+    inset-inline-start: 0;
+    inset-inline-end: auto;
+    inline-size: 320px;
+    max-block-size: none;
+    border-radius: 0;
+    padding-block-end: 0;
+  }
+}
+
+@media (min-width: 768px) {
+  .overlay--docs-search .overlay__surface {
+    inline-size: min(620px, calc(100vw - 2 * var(--yc-gutter)));
+  }
 }
 
 .doc-section {
@@ -287,9 +346,22 @@
   color: var(--yc-text-muted);
 }
 
+/* Every documentation card has one anatomy: the whole card is the link, holding a
+   title and a one-line summary. The index and article pages differ only in tracks. */
+/* Backtick spans in documentation text: commands, keys, paths, and literal values. */
+.inline-code {
+  padding: 1px 5px;
+  border: var(--yc-border-width) solid var(--yc-border);
+  border-radius: var(--yc-radius-sm);
+  background: var(--yc-surface-sunken);
+  font-family: var(--yc-font-mono);
+  font-size: 0.875em;
+  overflow-wrap: anywhere;
+}
+
 .card-grid {
   display: grid;
-  gap: var(--yc-space-4);
+  gap: var(--yc-space-3);
 }
 
 @media (min-width: 640px) {
@@ -298,9 +370,19 @@
   }
 }
 
+.card-grid > .card {
+  padding: 0;
+  border-radius: var(--yc-radius-md);
+}
+
 .card__link {
   display: grid;
+  align-content: start;
   gap: var(--yc-space-1);
+  block-size: 100%;
+  min-block-size: var(--yc-hit-min);
+  padding: var(--yc-space-4);
+  border-radius: inherit;
   text-decoration: none;
   color: inherit;
 }
@@ -349,7 +431,6 @@
 
 .doc-table td:first-child {
   font-weight: var(--yc-weight-semibold);
-  white-space: nowrap;
 }
 
 .docs-toc {
@@ -432,6 +513,29 @@
 }
 
 /* --- changelog ---------------------------------------------------------- */
+
+.release__inline-filters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--yc-space-1);
+  margin-block-end: var(--yc-space-4);
+  padding: 0;
+  border: 0;
+}
+
+.release__inline-filters .filters__option {
+  justify-content: center;
+  min-inline-size: 0;
+  padding-inline: var(--yc-space-1);
+  border-color: var(--yc-border-strong);
+  font-size: var(--yc-size-xs);
+}
+
+@media (min-width: 1024px) {
+  .release__inline-filters {
+    display: none;
+  }
+}
 
 .releases {
   display: grid;
@@ -575,4 +679,245 @@
   border-radius: var(--yc-radius-pill);
   border-color: var(--yc-border-strong);
   background: var(--yc-surface-raised);
+}
+
+/* The topic index shares the bounded public container; group headings divide
+   sections while individual links carry the card treatment. */
+.docs--index .docs-article {
+  max-inline-size: none;
+}
+
+@media (min-width: 1280px) {
+  .docs--index .docs-shell {
+    grid-template-columns: var(--yc-docs-nav-w) minmax(0, 1fr);
+  }
+}
+
+.docs--index .doc-section {
+  gap: var(--yc-space-3);
+  padding-block: var(--yc-space-5);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.docs--index .doc-section + .doc-section {
+  margin-block-start: 0;
+}
+
+.docs--index .doc-section h2 {
+  font-size: var(--yc-size-md);
+}
+
+@media (min-width: 1024px) {
+  /* Every group shares one three-track grid, so cards align across groups and an
+     incomplete row reads left to right like the rest of the page. */
+  .docs--index .card-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 639px) {
+  .docs--index .docs-article {
+    padding-block-start: var(--yc-space-4);
+  }
+
+  .docs--index .docs-article__lede {
+    font-size: var(--yc-size-sm);
+    line-height: var(--yc-leading-sm);
+    margin-block: var(--yc-space-1) var(--yc-space-3);
+  }
+
+  .docs--index .doc-section {
+    gap: var(--yc-space-2);
+    padding-block: var(--yc-space-3);
+  }
+}
+
+/* Articles keep a readable measure while the rail and TOC keep their responsive
+   thresholds. */
+.docs--article .docs-article {
+  max-inline-size: calc(var(--yc-measure) + var(--yc-gutter) * 2);
+  padding-block-end: var(--yc-space-10);
+}
+
+.docs--article .doc-section {
+  gap: var(--yc-space-3);
+  padding-block: var(--yc-space-6);
+}
+
+@media (max-width: 639px) {
+  .docs--article .docs-article__lede {
+    margin-block: var(--yc-space-1) var(--yc-space-3);
+    font-size: var(--yc-size-sm);
+    line-height: var(--yc-leading-sm);
+  }
+
+  .docs--article .doc-section {
+    gap: var(--yc-space-2);
+    padding-block: var(--yc-space-3);
+  }
+
+  .docs--article .doc-section h2 {
+    font-size: var(--yc-size-lg);
+    line-height: var(--yc-leading-lg);
+  }
+
+  .docs--article .code-block pre,
+  .docs--article .doc-table th,
+  .docs--article .doc-table td {
+    padding: var(--yc-space-2);
+  }
+
+  .docs--article .code-block__copy {
+    min-block-size: var(--yc-hit-min);
+  }
+}
+
+.docs-search-pane .search__results {
+  gap: 0;
+  border-block-start: var(--yc-border-width) solid var(--yc-border);
+}
+
+.docs-search-pane .search__result {
+  min-block-size: 0;
+  padding: var(--yc-space-3);
+  border-radius: 0;
+  border-inline: 0;
+  border-block: 0;
+  border-block-end: var(--yc-border-width) solid var(--yc-border);
+}
+
+.docs-search-pane .search__result--active {
+  border-inline-start: 3px solid var(--yc-green-strong);
+  padding-inline-start: calc(var(--yc-space-3) - 2px);
+}
+
+.releases--timeline {
+  gap: var(--yc-space-4);
+}
+
+.releases--timeline .release {
+  padding: var(--yc-space-5);
+  border: var(--yc-border-width) solid var(--yc-border-strong);
+  border-radius: var(--yc-radius-md);
+  background: var(--yc-surface);
+}
+
+@media (min-width: 768px) {
+  .releases--timeline .release {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.release__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2) var(--yc-space-3);
+  padding-block-end: var(--yc-space-3);
+  border-block-end: var(--yc-border-width) solid var(--yc-border);
+}
+
+.release__tags {
+  margin-inline-start: auto;
+}
+
+.release__changes {
+  gap: var(--yc-space-4);
+}
+
+.release__change {
+  gap: var(--yc-space-2);
+  padding-block-start: var(--yc-space-3);
+  border-block-start: var(--yc-border-width) solid var(--yc-border);
+}
+
+.release__change h4 {
+  line-height: 1;
+}
+
+.release__change li {
+  display: list-item;
+  margin-inline-start: var(--yc-space-4);
+  color: var(--yc-text-muted);
+  list-style: disc;
+}
+
+@media (min-width: 1280px) {
+  .docs--changelog .docs-shell {
+    grid-template-columns: var(--yc-docs-nav-w) minmax(0, 1fr);
+  }
+
+  .docs--changelog .docs-article {
+    max-inline-size: calc(768px + var(--yc-gutter) * 2);
+  }
+}
+
+@media (max-width: 1023px) {
+  .docs--changelog .docs-article {
+    padding-inline: 0;
+  }
+
+  .docs--changelog .docs-article__lede {
+    margin-block: var(--yc-space-1) var(--yc-space-3);
+    font-size: var(--yc-size-sm);
+    line-height: var(--yc-leading-sm);
+  }
+
+  .releases--timeline .release {
+    gap: var(--yc-space-2);
+    padding: var(--yc-space-3);
+  }
+
+  .release__meta {
+    gap: var(--yc-space-1) var(--yc-space-2);
+    padding-block-end: var(--yc-space-2);
+  }
+
+  .release__changes {
+    gap: var(--yc-space-2);
+  }
+
+  .release__change {
+    gap: var(--yc-space-1);
+    padding-block-start: var(--yc-space-2);
+  }
+
+  .release__change ul {
+    gap: var(--yc-space-1);
+  }
+}
+
+.filters--release {
+  gap: var(--yc-space-3);
+}
+
+/* In the desktop rail each filter sits one step inside its group legend, like the
+   documentation navigation. */
+@media (min-width: 1024px) {
+  .filters--release .filters__option {
+    padding-inline-start: var(--yc-space-6);
+  }
+}
+
+.docs-bar__nav-toggle,
+.docs-search-trigger,
+.docs--index .doc-section,
+.docs--index .card,
+.docs--article .code-block,
+.docs--article .callout,
+.docs .filters__option,
+.releases--timeline .release {
+  border-radius: var(--yc-radius-md);
+}
+
+@media (max-width: 1023px) {
+  .filters--release .filters__group {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .filters--release .filters__group legend {
+    grid-column: 1 / -1;
+  }
 }

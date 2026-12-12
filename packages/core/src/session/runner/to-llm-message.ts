@@ -183,9 +183,12 @@ const assistant = (
     return result ? [call, result] : [call]
   })
   const meaningful = content.filter((part) => {
-    if (part.type === "text") return part.text !== ""
+    if (part.type === "text") return part.text.trim().length > 0
     if (part.type !== "reasoning") return true
-    return part.text !== "" || (part.providerMetadata !== undefined && Object.keys(part.providerMetadata).length > 0)
+    return (
+      part.text.trim().length > 0 ||
+      (part.providerMetadata !== undefined && Object.keys(part.providerMetadata).length > 0)
+    )
   })
   const results = message.content
     .flatMap((item, ordinal) => (item.type === "tool" && item.executed !== true ? [{ item, ordinal }] : []))
@@ -256,6 +259,15 @@ function toLLMMessage(
         }),
       ]
     case "synthetic":
+      if (message.metadata?.remoteCompactionV2 === true) {
+        const state = materialized.get(SessionProviderState.key(message.id, 0, "reasoning"))
+        if (!state?.opaqueCompactionItem) return []
+        return [Message.assistant([{
+          type: "reasoning",
+          text: "",
+          providerMetadata: { openai: { remoteCompactionV2: true, opaqueCompactionItem: state.opaqueCompactionItem } },
+        }])]
+      }
       return [Message.make({ id: message.id, role: "user", content: message.text })]
     case "skill":
       return [Message.make({ id: message.id, role: "user", content: message.text, metadata: message.metadata })]

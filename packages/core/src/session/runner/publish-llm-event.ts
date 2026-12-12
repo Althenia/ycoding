@@ -12,6 +12,7 @@ import { AgentV2 } from "../../agent"
 import { Snapshot } from "../../snapshot"
 import { RelativePath } from "../../schema"
 import { SessionUsage } from "../usage"
+import type { ContextBreakdown } from "@ycoding-ai/schema/session-cache-diagnostics"
 
 type Input = {
   readonly sessionID: SessionSchema.ID
@@ -104,7 +105,9 @@ export const createLLMEventPublisher = (events: Pick<EventV2.Interface, "publish
     | {
         readonly finish: Extract<LLMEvent, { type: "step-finish" }>["reason"]
         readonly tokens: ReturnType<typeof SessionUsage.tokens>
+        readonly oneHourCacheWrites?: number
         readonly reporting: ReturnType<typeof SessionUsage.providerCache>
+        readonly timing?: ReturnType<typeof SessionUsage.timing>
         readonly providerState?: Record<string, unknown>
       }
     | undefined
@@ -327,6 +330,7 @@ export const createLLMEventPublisher = (events: Pick<EventV2.Interface, "publish
     readonly cost?: Money.USD
     readonly tokens?: ReturnType<typeof SessionUsage.tokens>
     readonly providerCache?: Session.ProviderCacheDiagnostics
+    readonly contextBreakdown?: ContextBreakdown
     readonly snapshot?: Snapshot.ID
     readonly files?: readonly RelativePath[]
   }) {
@@ -569,7 +573,9 @@ export const createLLMEventPublisher = (events: Pick<EventV2.Interface, "publish
         stepSettlement = {
           finish: event.reason,
           tokens: SessionUsage.tokens(event.usage),
+          oneHourCacheWrites: SessionUsage.oneHourCacheWrites(event.usage),
           reporting: SessionUsage.providerCache(event.usage),
+          timing: SessionUsage.timing(event.usage),
           providerState: providerState(event.providerMetadata),
         }
         if (event.reason === "content-filter") {

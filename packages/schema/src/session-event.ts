@@ -207,6 +207,26 @@ export const Unarchived = Event.durable({
 })
 export type Unarchived = typeof Unarchived.Type
 
+export const Pinned = Event.durable({
+  type: "session.pinned",
+  durable: {
+    aggregate: "sessionID",
+    version: 1,
+  },
+  schema: Base,
+})
+export type Pinned = typeof Pinned.Type
+
+export const Unpinned = Event.durable({
+  type: "session.unpinned",
+  durable: {
+    aggregate: "sessionID",
+    version: 1,
+  },
+  schema: Base,
+})
+export type Unpinned = typeof Unpinned.Type
+
 export const Forked = Event.durable({
   type: "session.forked",
   durable: {
@@ -395,6 +415,7 @@ export namespace Step {
       cost: Money.USD,
       tokens: TokenUsage.Info,
       contextLimit: NonNegativeInt.pipe(optional),
+      contextBreakdown: SessionCacheDiagnostics.ContextBreakdown.pipe(optional),
       providerCache: SessionCacheDiagnostics.ProviderCache.pipe(optional),
       snapshot: Snapshot.ID.pipe(optional),
       files: Schema.Array(RelativePath).pipe(optional),
@@ -412,6 +433,7 @@ export namespace Step {
       cost: Money.USD.pipe(optional),
       tokens: TokenUsage.Info.pipe(optional),
       contextLimit: NonNegativeInt.pipe(optional),
+      contextBreakdown: SessionCacheDiagnostics.ContextBreakdown.pipe(optional),
       providerCache: SessionCacheDiagnostics.ProviderCache.pipe(optional),
       snapshot: Snapshot.ID.pipe(optional),
       files: Schema.Array(RelativePath).pipe(optional),
@@ -786,6 +808,8 @@ export const Definitions = Event.inventory(
   Deleted,
   Archived,
   Unarchived,
+  Pinned,
+  Unpinned,
   Forked,
   InputPromoted,
   InputAdmitted,

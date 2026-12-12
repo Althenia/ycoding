@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
+  readTeamCue,
   appendShellOutputPage,
   applySessionEvent,
   boundedText,
@@ -11,9 +12,11 @@ import {
   readFileChangeEvent,
   readFileChangeList,
   readMessageList,
+  readSnapshot,
   readForms,
   readShellOutputPage,
   readSnapshotParts,
+  sealedPartKeys,
   shellOutputFetchFor,
   shellOutputFor,
   shellOutputNotice,
@@ -24,10 +27,33 @@ import {
   type SessionView,
 } from "./projection"
 
+test("extracts only durable live subagent delegation and terminal notification identities", () => {
+  expect(readTeamCue({ id: "evt_1", type: "session.tool.progress", durable: { aggregateID: "ses_root", seq: 1 }, data: {
+    sessionID: "ses_root", assistantMessageID: "msg_1", callID: "call_1", structured: { sessionID: "ses_child", status: "running" },
+  } })).toEqual({ id: "msg_1:call_1:ses_child", kind: "delegated", childID: "ses_child" })
+  expect(readTeamCue({ id: "evt_success", type: "session.tool.success", durable: { aggregateID: "ses_root", seq: 2 }, data: {
+    sessionID: "ses_root", assistantMessageID: "msg_1", callID: "call_1", structured: { sessionID: "ses_child", status: "running" },
+  } })).toEqual({ id: "msg_1:call_1:ses_child", kind: "delegated", childID: "ses_child" })
+  expect(readTeamCue({ id: "evt_2", type: "session.synthetic", durable: { aggregateID: "ses_root", seq: 2 }, data: {
+    sessionID: "ses_root", metadata: { source: "subagent_notification", childID: "ses_child", type: "completed", revision: 3 },
+  } })).toEqual({ id: "evt_2:3:ses_child", kind: "reported", childID: "ses_child", outcome: "completed" })
+  expect(readTeamCue({ id: "evt_3", type: "session.synthetic", data: { sessionID: "ses_root", metadata: { source: "subagent_notification", childID: "ses_child", type: "completed", revision: 3 } } })).toBeUndefined()
+  expect(readTeamCue({ id: "evt_4", type: "session.synthetic", durable: { aggregateID: "ses_root", seq: 4 }, data: { sessionID: "ses_root", metadata: { source: "other", childID: "ses_child", type: "completed", revision: 4 } } })).toBeUndefined()
+})
+
 const event = (type: string, data: Record<string, unknown>) => ({ id: `evt_${type}`, type, data })
 
 function apply(view: SessionView, type: string, data: Record<string, unknown>, now = 1) {
   return applySessionEvent(view, event(type, data), now)
+}
+
+function completedCompaction(id: string, jobID: string, messageID: string, seq: number, created: number) {
+  return {
+    id, type: "compaction", jobID, trigger: "manual", status: "completed", revision: 1,
+    boundary: { messageID, seq },
+    metrics: { excludedMessages: seq, excludedParts: 0, inputTokens: 100, retainedTokens: 40 },
+    time: { created },
+  }
 }
 
 describe("assistant streaming", () => {
@@ -226,6 +252,73 @@ describe("unknown and ignored events", () => {
 })
 
 describe("snapshot readers", () => {
+  test("keeps only the latest compaction lifecycle without discarding uncompleted history", () => {
+    const messages = [
+      { id: "msg_before", type: "user", text: "keep", time: { created: 1 } },
+      { id: "msg_failed", type: "compaction", jobID: "cmp_failed", trigger: "manual", status: "failed", code: "provider_failed", error: { type: "compaction.failed", message: "Failed" }, time: { created: 2 } },
+      { id: "msg_pending", type: "compaction", jobID: "cmp_pending", trigger: "manual", status: "pending", time: { created: 3 } },
+    ]
+    expect(readSnapshot({ session: {}, messages })?.messages.map((message) => message.id)).toEqual(["msg_before", "msg_pending"])
+    const initial = { ...createSessionView("ses_a"), messages: readMessageList({ data: messages.slice(0, 2) }) }
+    const admitted = apply(initial, "session.compaction.admitted", { sessionID: "ses_a", jobID: "cmp_pending" })
+    expect(admitted.messages.map((message) => message.id)).toEqual(["msg_before", "cmp_pending"])
+    const failed = apply(admitted, "session.compaction.failed", { sessionID: "ses_a", jobID: "cmp_pending", code: "provider_failed", error: { type: "compaction.failed", message: "Retry failed" } })
+    expect(failed.messages).toMatchObject([{ id: "msg_before" }, { id: "cmp_pending", status: "failed", error: "Retry failed" }])
+  })
+
+  test("keeps only post-boundary content and the latest completed compaction on reconnect", () => {
+    const messages = [
+      { id: "msg_old", type: "assistant", content: [{ type: "text", text: "old" }], time: { created: 1 } },
+      { id: "msg_boundary", type: "user", text: "covered", time: { created: 2 } },
+      completedCompaction("msg_compaction", "cmp_1", "msg_boundary", 2, 3),
+      { id: "msg_new", type: "assistant", content: [{ type: "text", text: "new" }], time: { created: 4 } },
+      completedCompaction("msg_compaction_2", "cmp_2", "msg_new", 4, 5),
+      { id: "msg_after", type: "user", text: "after", time: { created: 6, consumed: 7 } },
+    ]
+    expect(readSnapshot({ session: {}, messages, watermark: { seq: 8 } })?.messages.map((message) => message.id)).toEqual([
+      "msg_compaction_2", "msg_after",
+    ])
+    expect(readSnapshot({ session: {}, messages, watermark: { seq: 8 } })?.messages.at(-1)).toMatchObject({ state: "consumed" })
+  })
+
+  test("retains history when completion has no resident boundary or compaction is pending or failed", () => {
+    const base = [
+      { id: "msg_before", type: "user", text: "keep", time: { created: 1 } },
+      { id: "msg_running", type: "compaction", jobID: "cmp_1", trigger: "manual", status: "running", time: { created: 2 } },
+      { id: "msg_failed", type: "compaction", jobID: "cmp_2", trigger: "manual", status: "failed", code: "provider_failed", error: { type: "compaction.failed", message: "Failed" }, time: { created: 3 } },
+    ]
+    expect(readSnapshot({ session: {}, messages: base })?.messages.map((message) => message.id)).toContain("msg_before")
+    expect(readSnapshot({ session: {}, messages: [...base, completedCompaction("msg_bad", "cmp_3", "msg_missing", 4, 4)] })?.messages.map((message) => message.id)).toContain("msg_before")
+    expect(readSnapshot({ session: {}, messages: [completedCompaction("msg_bad", "cmp_3", "msg_before", 4, 0), ...base] })?.messages.map((message) => message.id)).toContain("msg_before")
+    const live = { ...createSessionView("ses_a"), messages: readMessageList({ data: base }) }
+    expect(apply(live, "session.compaction.ended", { jobID: "cmp_missing", boundary: { messageID: "msg_absent", seq: 4 } }).messages.map((message) => message.id)).toContain("msg_before")
+  })
+
+  test("bounds only successfully covered old content at a large synthetic history", () => {
+    const messages = Array.from({ length: 3_000 }, (_, index) => ({
+      id: `msg_${index}`, type: "assistant", content: [{ type: "reasoning", text: "x".repeat(600) }, { type: "text", text: "y".repeat(600) }], time: { created: index },
+    }))
+    const compacted = [...messages.slice(0, 2_700), completedCompaction("msg_compaction", "cmp_1", "msg_2699", 2_700, 2_700), ...messages.slice(2_700)]
+    const snapshot = readSnapshot({ session: {}, messages: compacted })
+    const retained = snapshot?.messages ?? []
+    expect(retained).toHaveLength(301)
+    expect(retained.filter((message) => message.kind === "assistant").flatMap((message) => message.kind === "assistant" ? message.parts : [])).toHaveLength(600)
+    expect(snapshot?.coveredAssistantIDs).toHaveLength(2_700)
+    expect(snapshot?.coveredAssistantIDs.at(0)).toBe("msg_0")
+    expect(snapshot?.coveredAssistantIDs.at(-1)).toBe("msg_2699")
+    expect(sealedPartKeys(retained)).toHaveLength(600)
+    expect(retained.at(-1)?.id).toBe("msg_2999")
+    const uncompleted = readSnapshot({ session: {}, messages })
+    expect(uncompleted?.messages).toHaveLength(3_000)
+    expect(uncompleted?.coveredAssistantIDs).toHaveLength(0)
+  })
+
+  test("consumed is the only snapshot read receipt; promoted and pending are not read", () => {
+    expect(readMessageList({ data: [
+      { id: "msg_sent", type: "user", text: "sent", time: { created: 1 } },
+      { id: "msg_read", type: "user", text: "read", time: { created: 2, consumed: 3 } },
+    ] }).map((message) => message.kind === "user" ? message.state : undefined)).toEqual(["promoted", "consumed"])
+  })
   test("reads projected messages and rejects unknown shapes", () => {
     const messages = readMessageList({
       data: [
@@ -509,6 +602,31 @@ describe("previewText", () => {
 })
 
 describe("tool structured metadata", () => {
+  test("removes device-local capture paths from projected tool text without discarding other output", () => {
+    const text = "before\n... output truncated; full content saved to /private/fixture/a file.txt ...\nafter\n[output truncated; full output saved to: C:\\fixture\\shell.log]"
+    const parts = readSnapshotParts([
+      { type: "tool", id: "call_1", name: "read", state: { status: "completed", content: [{ type: "text", text }] } },
+    ])
+    const part = parts[0]
+    if (part?.kind !== "tool") throw new Error("expected a tool part")
+    expect(part.content[0]).toMatchObject({ kind: "text", sourceTruncated: true })
+    if (part.content[0]?.kind !== "text") throw new Error("expected text")
+    expect(part.content[0].text).toContain("before")
+    expect(part.content[0].text).toContain("after")
+    expect(part.content[0].text).toContain("retained on the device")
+    expect(part.content[0].text).not.toContain("/private/fixture/")
+    expect(part.content[0].text).not.toContain("C:\\fixture\\")
+  })
+
+  test("hides a capture marker cut short by the device output limit", () => {
+    const parts = readSnapshotParts([
+      { type: "tool", id: "call_1", name: "read", state: { status: "completed", content: [{ type: "text", text: "... output truncated; full content saved to /private/fixture/partial" }] } },
+    ])
+    const part = parts[0]
+    if (part?.kind !== "tool") throw new Error("expected a tool part")
+    expect(part.content[0]).toEqual({ kind: "text", text: "[full output retained on the device]", sourceTruncated: true })
+  })
+
   test("keeps the structured record the device sent, live and from a snapshot", () => {
     let view = createSessionView("ses_a")
     view = apply(view, "session.tool.success", {

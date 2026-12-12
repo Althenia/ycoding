@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test"
-import { SystemPart, ToolDefinition } from "@ycoding-ai/ai"
+import { LLM, Message, SystemPart, ToolDefinition } from "@ycoding-ai/ai"
 import { CACHE_POLICY_REVISION } from "@ycoding-ai/ai/cache-policy"
+import { configure } from "@ycoding-ai/ai/providers/openai"
+import type { OpenAIResponsesBody } from "@ycoding-ai/ai/protocols/openai-responses"
+import { LLMClient } from "@ycoding-ai/ai/route"
 import { PermissionV2 } from "@ycoding-ai/core/permission"
 import { SessionRunnerCache } from "@ycoding-ai/core/session/runner/cache"
 import { ExecuteTool } from "@ycoding-ai/core/tool/execute"
@@ -57,7 +60,25 @@ test("keeps ordinary keys stable while isolating compaction cache scope", () => 
   expect(compaction).not.toBe(normal)
 })
 
-test("preserves generation zero and derives a generated provider key", () => {
+test("applies bounded cache policy only to Copilot Claude Chat models", () => {
+  const options = (apiModelID: string) =>
+    SessionRunnerCache.providerOptions({
+      ...base,
+      providerID: "github-copilot",
+      modelID: apiModelID,
+      apiModelID,
+      sessionID: `ses_${apiModelID}`,
+      routeID: "ai-sdk:@ai-sdk/github-copilot",
+      anthropicTtlSeconds: 300,
+    })
+
+  expect(options("claude-sonnet-4.6").cache).toEqual({ tools: false, system: true, messages: { tail: 2 } })
+  for (const model of ["gpt-5.6", "gemini-2.5-flash", "grok-4", "gpt-5.5"]) {
+    expect(options(model).cache).toBeUndefined()
+  }
+})
+
+test("derives Session-scoped provider keys for every generation", () => {
   const now = SessionRunnerCache.PROMPT_CACHE_ROTATION_INTERVAL_MS * 5
   const input = {
     ...base,
@@ -69,15 +90,20 @@ test("preserves generation zero and derives a generated provider key", () => {
   const generationOne = SessionRunnerCache.providerOptions({ ...input, generation: 1 }, now)
 
   expect(generationZero.promptCacheKey).toBe(baseline)
-  expect(generationOne.promptCacheKey).not.toBe(baseline)
-  expect(generationOne.promptCacheKey).toMatch(/^[0-9a-f]{64}$/)
-  expect(generationOne.providerOptions.openai.promptCacheKey).toBe(generationOne.promptCacheKey)
-  expect(generationOne.providerOptions.openrouter.promptCacheKey).toBe(generationOne.promptCacheKey)
+  expect(generationZero.providerOptions.openai.promptCacheKey).not.toBe(baseline)
+  expect(
+    SessionRunnerCache.providerOptions({ ...input, generation: 0 }, now).providerOptions.openai.promptCacheKey,
+  ).toBe(generationZero.providerOptions.openai.promptCacheKey)
+  expect(generationOne.promptCacheKey).toBe(baseline)
+  expect(generationOne.providerOptions.openai.promptCacheKey).not.toBe(baseline)
+  expect(generationOne.providerOptions.openai.promptCacheKey).not.toBe(generationZero.providerOptions.openai.promptCacheKey)
+  expect(generationOne.providerOptions.openai.promptCacheKey).toMatch(/^[0-9a-f]{64}$/)
+  expect(generationOne.providerOptions.openrouter.promptCacheKey).toBe(generationOne.providerOptions.openai.promptCacheKey)
 
   const other = { ...input, sessionID: "ses_other_generation" }
   expect(SessionRunnerCache.providerOptions({ ...other, generation: 0 }, now).promptCacheKey).toBe(baseline)
   expect(SessionRunnerCache.providerOptions({ ...other, generation: 1 }, now).promptCacheKey).not.toBe(
-    generationOne.promptCacheKey,
+    generationOne.providerOptions.openai.promptCacheKey,
   )
 })
 
@@ -99,6 +125,37 @@ test("canonicalizes object order and preserves JSON array positions", () => {
   expect(namespaceWithSchema({ values: [undefined, "tail"] })).toBe(namespaceWithSchema({ values: [null, "tail"] }))
   expect(namespaceWithSchema({ value: undefined })).toBe(namespaceWithSchema({}))
   expect(namespaceWithSchema({ value: null })).not.toBe(namespaceWithSchema({}))
+})
+
+test("canonicalizes unordered tool discovery and schema keys in the provider request", async () => {
+  const model = configure({ apiKey: "fixture-key" }).responses("gpt-5.6")
+  const tools = [
+    ToolDefinition.make({ name: "zeta", description: "Z", inputSchema: { type: "object" } }),
+    ToolDefinition.make({ name: "alpha", description: "A", inputSchema: {
+      type: "object", properties: { z: { type: "string" }, a: { type: "number" } },
+    } }),
+  ]
+  const reversed = [
+    ToolDefinition.make({ name: "alpha", description: "A", inputSchema: {
+      properties: { a: { type: "number" }, z: { type: "string" } }, type: "object",
+    } }),
+    tools[0],
+  ]
+  const prepare = (input: ReadonlyArray<ToolDefinition>) => {
+    const ordered = SessionRunnerCache.canonicalTools(input)
+    return LLMClient.prepare<OpenAIResponsesBody>(LLM.request({ model, system: "Stable", messages: [Message.user("First")], tools: ordered }))
+  }
+  const first = await Effect.runPromise(prepare(tools))
+  const second = await Effect.runPromise(prepare(reversed))
+  expect(SessionRunnerCache.toolDigest(SessionRunnerCache.canonicalTools(tools))).toBe(
+    SessionRunnerCache.toolDigest(SessionRunnerCache.canonicalTools(reversed)),
+  )
+  expect(JSON.stringify(first.body)).toBe(JSON.stringify(second.body))
+  const changedUser = await Effect.runPromise(LLMClient.prepare<OpenAIResponsesBody>(LLM.request({
+    model, system: "Stable", messages: [Message.user("Second")], tools: SessionRunnerCache.canonicalTools(tools),
+  })))
+  expect(JSON.stringify(first.body.tools)).toBe(JSON.stringify(changedUser.body.tools))
+  expect(JSON.stringify(first.body.input?.[0])).toBe(JSON.stringify(changedUser.body.input?.[0]))
 })
 
 test("uses deterministic code-point ordering for integer-like and non-BMP keys", () => {
@@ -201,7 +258,7 @@ test("separates provider session namespace from the shared prefix key", () => {
   expect(second).toMatch(/^[0-9a-f]{64}$/)
 })
 
-test("different sessions share a prompt cache key but not an OpenRouter session identity", () => {
+test("different sessions keep the baseline key but use distinct wire keys and OpenRouter identities", () => {
   const input = {
     ...base,
     sessionID: "ses_aaa",
@@ -224,13 +281,37 @@ test("different sessions share a prompt cache key but not an OpenRouter session 
   expect(first.promptCacheKey).toBe(third.promptCacheKey)
   expect(first.promptCacheKey).toMatch(/^[0-9a-f]{64}$/)
   expect(first.providerOptions.openrouter.session_id).not.toBe(third.providerOptions.openrouter.session_id)
-  expect(first.providerOptions.openrouter.prompt_cache_key).toBe(third.providerOptions.openrouter.prompt_cache_key)
+  expect(first.providerOptions.openrouter.prompt_cache_key).not.toBe(third.providerOptions.openrouter.prompt_cache_key)
   expect(first.providerOptions.openrouter.session_id).toMatch(/^[0-9a-f]{64}$/)
   expect(first.providerOptions.openrouter.prompt_cache_key).toMatch(/^[0-9a-f]{64}$/)
-  expect(first.providerOptions.openai.promptCacheKey).toBe(third.providerOptions.openai.promptCacheKey)
+  expect(first.providerOptions.openai.promptCacheKey).not.toBe(third.providerOptions.openai.promptCacheKey)
+  expect(first.providerOptions.openai.promptCacheKey).toBe(first.providerOptions.openrouter.promptCacheKey)
 
   expect(first.providerOptions.openrouter.session_id).toBe(second.providerOptions.openrouter.session_id)
   expect(first.providerOptions.openrouter.prompt_cache_key).toBe(second.providerOptions.openrouter.prompt_cache_key)
+})
+
+test("isolates key-carrying sibling Sessions while retaining the shared non-key baseline", () => {
+  const first = SessionRunnerCache.providerOptions({ ...base, sessionID: "ses_sibling_a", routeID: "openai-responses" })
+  const sibling = SessionRunnerCache.providerOptions({ ...base, sessionID: "ses_sibling_b", routeID: "openai-responses" })
+  const copilot = SessionRunnerCache.providerOptions({
+    ...base,
+    sessionID: "ses_sibling_b",
+    routeID: "ai-sdk:@ai-sdk/github-copilot",
+  })
+  const anthropic = SessionRunnerCache.providerOptions({ ...base, sessionID: "ses_sibling_b", routeID: "anthropic-messages" })
+
+  expect(first.promptCacheKey).toBe(sibling.promptCacheKey)
+  expect(first.providerOptions.openai.promptCacheKey).not.toBe(sibling.providerOptions.openai.promptCacheKey)
+  expect(copilot.providerOptions.openai.promptCacheKey).not.toBe(first.providerOptions.openai.promptCacheKey)
+  expect(first.promptCacheKey).toBe(
+    SessionRunnerCache.promptCacheNamespace(base),
+  )
+  expect(anthropic.promptCacheKey).toBe(
+    SessionRunnerCache.promptCacheNamespace(base),
+  )
+  expect(anthropic.providerOptions.openai.promptCacheKey).toBe(anthropic.promptCacheKey)
+  expect(anthropic.providerOptions.openrouter.promptCacheKey).toBe(anthropic.promptCacheKey)
 })
 
 test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () => {
@@ -241,7 +322,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     openaiMode: "auto",
   })
   expect(automatic.providerOptions.openai).toEqual({
-    promptCacheKey: automatic.promptCacheKey,
+    promptCacheKey: automatic.providerOptions.openai.promptCacheKey,
     promptCacheOptions: { mode: "implicit", ttl: "30m" },
   })
   expect(automatic.cache).toEqual({ tools: false, system: true, messages: { tail: 50 } })
@@ -259,7 +340,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     aliasedNow,
   )
   expect(aliased.providerOptions.openai).toEqual({
-    promptCacheKey: aliased.promptCacheKey,
+    promptCacheKey: aliased.providerOptions.openai.promptCacheKey,
     promptCacheOptions: { mode: "implicit", ttl: "30m" },
   })
   expect(aliased.promptCacheKey).toBe(
@@ -278,7 +359,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     openaiMode: "auto",
   })
   expect(directRoute.providerOptions.openai).toEqual({
-    promptCacheKey: directRoute.promptCacheKey,
+    promptCacheKey: directRoute.providerOptions.openai.promptCacheKey,
     promptCacheOptions: { mode: "implicit", ttl: "30m" },
   })
   expect(directRoute.cache).toEqual({ tools: false, system: true, messages: { tail: 50 } })
@@ -290,7 +371,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     openaiMode: "explicit",
   })
   expect(webSocket.providerOptions.openai).toEqual({
-    promptCacheKey: webSocket.promptCacheKey,
+    promptCacheKey: webSocket.providerOptions.openai.promptCacheKey,
     promptCacheOptions: { mode: "explicit", ttl: "30m" },
   })
   expect(webSocket.cache).toEqual({ tools: false, system: true, messages: { tail: 50 } })
@@ -302,7 +383,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     openaiMode: "explicit",
   })
   expect(explicit.providerOptions.openai).toEqual({
-    promptCacheKey: explicit.promptCacheKey,
+    promptCacheKey: explicit.providerOptions.openai.promptCacheKey,
     promptCacheOptions: { mode: "explicit", ttl: "30m" },
   })
   expect(explicit.cache).toEqual({ tools: false, system: true, messages: { tail: 50 } })
@@ -317,7 +398,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     openaiExtendedRetention: true,
   })
   expect(legacy.providerOptions.openai).toEqual({
-    promptCacheKey: legacy.promptCacheKey,
+    promptCacheKey: legacy.providerOptions.openai.promptCacheKey,
     promptCacheRetention: "24h",
   })
   expect(legacy.cache).toBeUndefined()
@@ -332,7 +413,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     openaiExtendedRetention: true,
   })
   expect(unsupportedLegacy.providerOptions.openai).toEqual({
-    promptCacheKey: unsupportedLegacy.promptCacheKey,
+    promptCacheKey: unsupportedLegacy.providerOptions.openai.promptCacheKey,
   })
   expect(unsupportedLegacy.cache).toBeUndefined()
 
@@ -343,7 +424,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     openaiMode: "explicit",
     openaiExtendedRetention: true,
   })
-  expect(compatible.providerOptions.openai).toEqual({ promptCacheKey: compatible.promptCacheKey })
+  expect(compatible.providerOptions.openai).toEqual({ promptCacheKey: compatible.wirePromptCacheKey })
   expect(compatible.cache).toBeUndefined()
 
   const codexBackend = SessionRunnerCache.providerOptions({
@@ -353,7 +434,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     openaiMode: "auto",
   })
   expect(codexBackend.providerOptions.openai).toEqual({
-    promptCacheKey: codexBackend.promptCacheKey,
+    promptCacheKey: codexBackend.providerOptions.openai.promptCacheKey,
   })
   expect(codexBackend.cache).toBeUndefined()
 
@@ -366,7 +447,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
       openaiMode: "auto",
     })
     expect(unsupportedCodex.providerOptions.openai).toMatchObject({
-      promptCacheKey: unsupportedCodex.promptCacheKey,
+      promptCacheKey: unsupportedCodex.wirePromptCacheKey,
     })
     expect(unsupportedCodex.providerOptions.openai).not.toHaveProperty("promptCacheOptions")
     expect(unsupportedCodex.providerOptions.openai).not.toHaveProperty("promptCacheRetention")
@@ -379,7 +460,7 @@ test("selects breakpoint caching only for supported GPT-5.6 OpenAI routes", () =
     routeID: "openai-chat",
     openaiMode: "implicit",
   })
-  expect(implicit.providerOptions.openai).toEqual({ promptCacheKey: implicit.promptCacheKey })
+  expect(implicit.providerOptions.openai).toEqual({ promptCacheKey: implicit.wirePromptCacheKey })
   expect(implicit.cache).toBeUndefined()
 })
 
@@ -483,8 +564,8 @@ test("rotates prompt_cache_key every 15m for providers that support it", () => {
   const openAIOptionsNext = SessionRunnerCache.providerOptions({ ...base, sessionID: "ses_rot", routeID: "openai-responses", apiModelID: "gpt-5.6" }, t1)
   expect(openAIOptions0.promptCacheKey).toBe(openAIKey0)
   expect(openAIOptions0.promptCacheKey).toBe(openAIOptionsNext.promptCacheKey)
-  expect(openAIOptions0.providerOptions.openai.promptCacheKey).toBe(openAIKey0)
-  expect(openAIOptions0.providerOptions.openrouter.promptCacheKey).toBe(openAIKey0)
+  expect(openAIOptions0.providerOptions.openai.promptCacheKey).not.toBe(openAIOptions0.promptCacheKey)
+  expect(openAIOptions0.providerOptions.openrouter.promptCacheKey).toBe(openAIOptions0.providerOptions.openai.promptCacheKey)
 
   // OpenRouter routes are also stable now (no time rotation)
   const openRouter0 = SessionRunnerCache.promptCacheNamespace({ ...base, routeID: "openrouter" }, t0)
@@ -511,7 +592,7 @@ test("rotation is per-provider and stable for non-supporting routes", () => {
   const anthropicMsg1 = SessionRunnerCache.promptCacheNamespace({ ...base, providerID: "anthropic", routeID: "anthropic-messages" }, t1)
   expect(anthropicMsg0).toBe(anthropicMsg1)
 
-  // Generic namespace without routeID stays stable (used for cache-runtime policy)
+  // Generic namespace without routeID stays stable
   const generic0 = SessionRunnerCache.promptCacheNamespace(base, t0)
   const generic1 = SessionRunnerCache.promptCacheNamespace(base, t1)
   expect(generic0).toBe(generic1)
@@ -519,4 +600,14 @@ test("rotation is per-provider and stable for non-supporting routes", () => {
   // Window helper is deprecated — now always 0 (stable namespace, no time rotation)
   expect(SessionRunnerCache.promptCacheRotationWindow(t0)).toBe(0)
   expect(SessionRunnerCache.promptCacheRotationWindow(t1)).toBe(0)
+})
+
+test("anthropicTtlSeconds fixes one TTL per request source", () => {
+  const ttl = (configured: "adaptive" | "5m" | "1h", interactive: boolean, modelID = "claude-sonnet-4-5") =>
+    SessionRunnerCache.anthropicTtlSeconds({ modelID, configured, interactive })
+
+  expect([ttl("adaptive", true), ttl("adaptive", false)]).toEqual([3600, 300])
+  expect([ttl("1h", true), ttl("1h", false)]).toEqual([3600, 3600])
+  expect([ttl("5m", true), ttl("5m", false)]).toEqual([300, 300])
+  expect([ttl("adaptive", true, "custom-model"), ttl("1h", true, "custom-model")]).toEqual([300, 300])
 })

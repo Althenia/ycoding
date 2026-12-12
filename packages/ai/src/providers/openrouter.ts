@@ -4,7 +4,7 @@ import { Endpoint } from "../route/endpoint"
 import { Framing } from "../route/framing"
 import { Protocol } from "../route/protocol"
 import { AuthOptions, type ProviderAuthOption } from "../route/auth-options"
-import { LLMRequest, ProviderID, type ModelID, type ProviderOptions } from "../schema"
+import { LLMRequest, ProviderID, mergeProviderOptions, type ModelID, type ProviderOptions } from "../schema"
 import type { ProviderPackage } from "../provider-package"
 import * as OpenAICompatibleProfiles from "./openai-compatible-profile"
 import * as OpenAIResponses from "../protocols/openai-responses"
@@ -158,15 +158,33 @@ export const protocol: any = Protocol.make({
         const body = (yield* OpenAIResponses.protocol.body.from(sanitized)) as unknown as Record<string, unknown>
         const extras = bodyOptions(request.providerOptions?.openrouter)
         const cacheControl = autoPlacementHint(request)
+        const anthropicModel = /^(?:~?anthropic)\//i.test(request.model.id)
         const promptExtra = promptCacheKey && !body.prompt_cache_key ? { prompt_cache_key: promptCacheKey } : {}
         const sessionExtra = sessionID && !(body as Record<string, unknown>).session_id ? { session_id: sessionID } : {}
-        const { store: _store, previous_response_id: _prev, ...rest } = body
+        const { store: _store, previous_response_id: _prev, prompt_cache_options: _cacheOptions, reasoning: _reasoning, ...rest } = body
+        const reasoning = {
+          ...(isRecord(body.reasoning) ? body.reasoning : {}),
+          ...(isRecord(extras.reasoning) ? extras.reasoning : {}),
+        }
+        const { reasoning: _openrouterReasoning, ...otherExtras } = extras
+        const include =
+          OpenAIOptions.include(request) ??
+          (request.providerOptions?.openai?.include === undefined &&
+          request.model.id.startsWith("openai/") &&
+          OpenAIOptions.isGpt56OrLater(request.model.id)
+            ? ["reasoning.encrypted_content"]
+            : undefined)
         return {
           ...rest,
+          ...(include ? { include } : {}),
+          ...(Object.keys(reasoning).length > 0 ? { reasoning } : {}),
           ...promptExtra,
           ...sessionExtra,
-          ...extras,
-          ...(cacheControl
+          ...otherExtras,
+          ...(OpenAIOptions.promptCacheOptions(request)?.mode === "explicit" && _cacheOptions
+            ? { prompt_cache_options: _cacheOptions }
+            : {}),
+          ...(anthropicModel && cacheControl
             ? {
                 cache_control: {
                   type: "ephemeral",
@@ -188,6 +206,8 @@ export const route = Route.make({
   protocol,
   endpoint: Endpoint.path("/responses", { baseURL: profile.baseURL }),
   framing: Framing.sse,
+  providerMetadataKey: "openai",
+  defaults: { providerOptions: { openai: { store: false } } },
 })
 
 export const routes = [route]
@@ -204,6 +224,8 @@ const configuredRoute = (input: ModelOptions) => {
 export interface Settings extends ProviderPackage.Settings {
   readonly apiKey?: string
   readonly baseURL?: string
+  // Catalog reasoning variants (`effort`, `enabled`, `max_tokens`, ...).
+  readonly reasoning?: Record<string, unknown>
   readonly providerOptions?: OpenRouterProviderOptionsInput
 }
 
@@ -224,6 +246,10 @@ export const model: ProviderPackage.Definition<Settings>["model"] = (modelID, se
     headers: settings.headers === undefined ? undefined : { ...settings.headers },
     http: settings.body === undefined ? undefined : { body: { ...settings.body } },
     limits: settings.limits,
-    providerOptions: settings.providerOptions,
+    // The selected variant's reasoning wins over configured defaults.
+    providerOptions: mergeProviderOptions(
+      settings.providerOptions,
+      settings.reasoning === undefined ? undefined : { openrouter: { reasoning: settings.reasoning } },
+    ),
   }).model(modelID)
 export const responses = model

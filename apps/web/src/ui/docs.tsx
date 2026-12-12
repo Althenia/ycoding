@@ -5,6 +5,7 @@ import { searchDocs } from "../content/docs/search"
 import type { DocBlock, DocPage, DocSection } from "../content/docs/types"
 import { Modal } from "./modal"
 import { Icon } from "./icon"
+import { inlineSegments } from "../content/docs/inline"
 
 export function DocsNav(props: { readonly onNavigate?: () => void }): JSX.Element {
   const router = useRouter()
@@ -14,13 +15,14 @@ export function DocsNav(props: { readonly onNavigate?: () => void }): JSX.Elemen
     <nav class="docs-nav" aria-label="Documentation">
       <For each={groups}>
         {(group) => (
-          <div class="docs-nav__group">
-            <p class="docs-nav__title">{group.group}</p>
+          <div class="docs-nav__group" data-doc-group={docGroupID(group.group)}>
+            <p class="docs-nav__title">{docGroupLabel(group.group)}</p>
             <For each={group.pages}>
               {(page) => (
                 <Link
                   href={`/docs/${page.slug}`}
                   class={`docs-nav__link${current() === `/docs/${page.slug}` ? " docs-nav__link--active" : ""}`}
+                  ariaCurrent={current() === `/docs/${page.slug}` ? "page" : undefined}
                   onClick={props.onNavigate}
                 >
                   {page.title}
@@ -75,21 +77,30 @@ export function CodeBlock(props: {
   )
 }
 
+/** Documentation text with its backtick spans rendered as inline code. */
+function Inline(props: { readonly text: string }): JSX.Element {
+  return (
+    <For each={inlineSegments(props.text)}>
+      {(segment) => (segment.code ? <code class="inline-code">{segment.text}</code> : segment.strong ? <strong>{segment.text}</strong> : segment.text)}
+    </For>
+  )
+}
+
 function Block(props: { readonly block: DocBlock }): JSX.Element {
   const block = props.block
   switch (block.kind) {
     case "paragraph":
-      return <p class="prose">{block.text}</p>
+      return <p class="prose"><Inline text={block.text} /></p>
     case "code":
       return <CodeBlock code={block.code} language={block.language} label={block.label} />
     case "list":
       return block.ordered ? (
         <ol class="prose">
-          <For each={block.items}>{(item) => <li>{item}</li>}</For>
+          <For each={block.items}>{(item) => <li><Inline text={item} /></li>}</For>
         </ol>
       ) : (
         <ul class="prose">
-          <For each={block.items}>{(item) => <li>{item}</li>}</For>
+          <For each={block.items}>{(item) => <li><Inline text={item} /></li>}</For>
         </ul>
       )
     case "steps":
@@ -99,8 +110,8 @@ function Block(props: { readonly block: DocBlock }): JSX.Element {
             {(item) => (
               <li class="steps__item">
                 <div>
-                  <p class="steps__title">{item.title}</p>
-                  <p class="steps__text">{item.text}</p>
+                  <p class="steps__title"><Inline text={item.title} /></p>
+                  <p class="steps__text"><Inline text={item.text} /></p>
                 </div>
               </li>
             )}
@@ -110,8 +121,8 @@ function Block(props: { readonly block: DocBlock }): JSX.Element {
     case "callout":
       return (
         <aside class={`callout callout--${block.tone}`}>
-          <p class="callout__title">{block.title}</p>
-          <p>{block.text}</p>
+          <p class="callout__title"><Inline text={block.title} /></p>
+          <p><Inline text={block.text} /></p>
         </aside>
       )
     case "table":
@@ -120,14 +131,14 @@ function Block(props: { readonly block: DocBlock }): JSX.Element {
           <table class="doc-table">
             <thead>
               <tr>
-                <For each={block.head}>{(cell) => <th scope="col">{cell}</th>}</For>
+                <For each={block.head}>{(cell) => <th scope="col"><Inline text={cell} /></th>}</For>
               </tr>
             </thead>
             <tbody>
               <For each={block.rows}>
                 {(row) => (
                   <tr>
-                    <For each={row}>{(cell) => <td>{cell}</td>}</For>
+                    <For each={row}>{(cell) => <td><Inline text={cell} /></td>}</For>
                   </tr>
                 )}
               </For>
@@ -143,8 +154,7 @@ function Block(props: { readonly block: DocBlock }): JSX.Element {
               <li class="card">
                 <Link href={item.href} class="card__link">
                   <span class="card__title">{item.title}</span>
-                  <span class="card__text">{item.text}</span>
-                  <Icon name="chevron-right" size={16} />
+                  <span class="card__text"><Inline text={item.text} /></span>
                 </Link>
               </li>
             )}
@@ -202,15 +212,33 @@ export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Ele
   const [query, setQuery] = createSignal("")
   const [active, setActive] = createSignal(0)
   const router = useRouter()
+  let trigger: HTMLButtonElement | undefined
   const hits = createMemo(() => searchDocs(query(), 8))
   const optionId = (index: number) => `docs-search-option-${index}`
+
+  const ownsShortcut = () => {
+    const openDialogs = document.querySelectorAll("dialog[open]")
+    const activeDialog = openDialogs.item(openDialogs.length - 1)
+    return activeDialog === trigger?.closest("dialog[open]")
+  }
+
+  const closeSearch = () => {
+    setOpen(false)
+    setTimeout(() => trigger?.focus())
+  }
 
   const keydown = (event: KeyboardEvent) => {
     const target = event.target
     const typing =
       target instanceof HTMLElement &&
       (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+    if (event.key === "Escape" && open()) {
+      event.preventDefault()
+      closeSearch()
+      return
+    }
     if ((event.key === "k" && (event.metaKey || event.ctrlKey)) || (event.key === "/" && !typing)) {
+      if (!ownsShortcut()) return
       event.preventDefault()
       setOpen(true)
       return
@@ -246,6 +274,7 @@ export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Ele
   return (
     <>
       <button
+        ref={trigger}
         type="button"
         class="docs-search-trigger"
         aria-label="Search docs"
@@ -258,8 +287,8 @@ export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Ele
         <kbd>/</kbd>
       </button>
       <Show when={open()}>
-        <Modal class="overlay--dialog" label="Search docs" onClose={() => setOpen(false)}>
-          <div class="pane">
+        <Modal class="overlay--dialog overlay--docs-search" label="Search docs" onClose={closeSearch}>
+          <div class="pane docs-search-pane">
             <label class="field" for="docs-search-field">
               <span class="visually-hidden">Search documentation</span>
               <input
@@ -326,13 +355,14 @@ export function DocsShell(props: {
   readonly navLabel: string
   readonly children: JSX.Element
   readonly rail?: JSX.Element
+  readonly class?: "docs--article" | "docs--changelog" | "docs--index"
 }): JSX.Element {
   const [navOpen, setNavOpen] = createSignal(false)
   // A surface without sections has nothing to put on this page, so it renders no
   // rail instead of an empty one.
-  const showToc = () => props.page.sections.length > 0
+  const showToc = () => props.class !== "docs--index" && props.page.sections.length > 0
   return (
-    <div class="docs">
+    <div class={`docs${props.class ? ` ${props.class}` : ""}`}>
       <div class="docs-bar">
         <div class="container docs-bar__inner">
           <button
@@ -362,7 +392,7 @@ export function DocsShell(props: {
         <article class="docs-article">
           <Breadcrumbs page={props.page} label={props.crumbLabel} class="breadcrumbs--article" />
           <h1>{props.page.title}</h1>
-          <p class="docs-article__lede">{props.page.description}</p>
+          <p class="docs-article__lede"><Inline text={props.page.description} /></p>
           {props.children}
         </article>
         <Show when={showToc()}>
@@ -379,7 +409,7 @@ export function DocsShell(props: {
         </Show>
       </div>
       <Show when={navOpen()}>
-        <Modal class="overlay--sheet" label={props.navLabel} onClose={() => setNavOpen(false)}>
+        <Modal class="overlay--sheet overlay--docs-nav" label={props.navLabel} onClose={() => setNavOpen(false)}>
           <div class="pane">
             <Show when={props.rail} fallback={<DocsNav onNavigate={() => setNavOpen(false)} />}>
               {props.rail}
@@ -393,19 +423,46 @@ export function DocsShell(props: {
 
 export function DocsIndexPage(): JSX.Element {
   return (
-    <DocsShell page={DOC_INDEX} title="Docs" crumbLabel="Docs" navLabel="Docs menu">
-      <For each={DOC_INDEX.sections}>
-        {(section, index) => <Section page={DOC_INDEX} section={section} index={index()} />}
-      </For>
+    <DocsShell page={DOC_INDEX} title="Docs" crumbLabel="Docs" navLabel="Docs menu" class="docs--index">
+      <div class="docs-topic-index">
+        <For each={docsByGroup()}>
+          {(group) => (
+            <section class="doc-section" data-doc-group={docGroupID(group.group)}>
+              <h2>{docGroupLabel(group.group)}</h2>
+              <ul class="card-grid">
+                <For each={group.pages}>
+                  {(page) => (
+                    <li class="card">
+                      <Link href={`/docs/${page.slug}`} class="card__link">
+                        <span class="card__title">{page.title}</span>
+                        <span class="card__text"><Inline text={page.description} /></span>
+                      </Link>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </section>
+          )}
+        </For>
+      </div>
     </DocsShell>
   )
+}
+
+function docGroupID(group: string): string {
+  return group.toLowerCase().replaceAll(" ", "-")
+}
+
+function docGroupLabel(group: string): string {
+  if (group === "Get started") return "Getting started"
+  return group === "Use" ? "Usage" : group
 }
 
 export function DocsPage(props: { readonly slug: string }): JSX.Element {
   const page = () => findDocPage(props.slug)
   return (
     <Show when={page()} fallback={<DocsNotFound />}>
-      <DocsShell page={page()!} title="Docs" crumbLabel="Docs" navLabel="Docs menu">
+      <DocsShell page={page()!} title="Docs" crumbLabel="Docs" navLabel="Docs menu" class="docs--article">
         <For each={page()!.sections}>
           {(section, index) => <Section page={page()!} section={section} index={index()} />}
         </For>

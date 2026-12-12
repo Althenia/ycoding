@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "6d7f2e02-d9f1-439b-9c08-923c8f46c587",
+  "id": "3a4ca26f-598b-416b-ae75-bac8c4d9002e",
   "prevIds": [
-    "1944ca5b-ab2f-48db-be76-437981bdfe39"
+    "ddff8b25-eb08-45a9-a0f4-8ac27d292aed"
   ],
   "ddl": [
     {
@@ -3665,6 +3665,16 @@
       "table": "session_provider_request"
     },
     {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "timing",
+      "entityType": "columns",
+      "table": "session_provider_request"
+    },
+    {
       "type": "real",
       "notNull": false,
       "autoincrement": false,
@@ -4111,6 +4121,16 @@
       "default": null,
       "generated": null,
       "name": "time_archived",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_pinned",
       "entityType": "columns",
       "table": "session"
     },

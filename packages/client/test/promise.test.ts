@@ -83,6 +83,8 @@ test("exposes every standard HTTP API group", () => {
     "tabs",
     "start",
     "observe",
+    "open",
+    "close",
     "action",
     "control",
     "stop",
@@ -153,6 +155,7 @@ test("session diagnostics expose only bounded provider-request telemetry", async
   let request: Request | undefined
   const diagnostics = {
     model: { providerID: "openai", id: "gpt-5.6" },
+    contextBreakdown: { system: 100, tools: 200, user: 300, assistant: 400, reasoning: 50, toolCalls: 60, other: 10 },
     context: { total: 32_600 },
     tokens: { uncachedInput: 12_000, output: 900, reasoning: 300, cacheRead: 18_200, cacheWrite: 1_200 },
     cache: {
@@ -170,6 +173,7 @@ test("session diagnostics expose only bounded provider-request telemetry", async
       tokens: { input: 12_000, output: 900, reasoning: 300, cache: { read: 18_200, write: 1_200 } },
       latestInvalidation: "tool-prefix-changed" as const,
       latestNamespace: "a1b2c3d4",
+      latestTiming: { promptEvalDurationNs: 4_000_000, generationDurationNs: 8_000_000 },
     },
   }
   const client = YCoding.make({
@@ -183,7 +187,9 @@ test("session diagnostics expose only bounded provider-request telemetry", async
   const result = await client.session.diagnostics({ sessionID: "ses_test" })
 
   expect(result).toEqual(diagnostics)
+  expect(result?.contextBreakdown?.toolCalls).toBe(60)
   expect(result?.requests?.latestNamespace).toBe("a1b2c3d4")
+  expect(result?.requests?.latestTiming?.promptEvalDurationNs).toBe(4_000_000)
   expect(JSON.stringify(result)).not.toContain("promptCacheKey")
   expect(request && new URL(request.url).pathname).toBe("/api/session/ses_test/diagnostics")
 })
@@ -213,13 +219,13 @@ test("session usage report uses the generated filtered report contract", async (
       to: 200,
       offset: 20,
       limit: 25,
-      sort: "tokens",
+      sort: "cacheRead",
       order: "desc",
     }),
   ).toEqual(report)
   expect(request?.method).toBe("GET")
   expect(request && `${new URL(request.url).pathname}${new URL(request.url).search}`).toBe(
-    "/api/session/ses_usage/usage/report?group=day&from=100&to=200&offset=20&limit=25&sort=tokens&order=desc",
+    "/api/session/ses_usage/usage/report?group=day&from=100&to=200&offset=20&limit=25&sort=cacheRead&order=desc",
   )
 })
 

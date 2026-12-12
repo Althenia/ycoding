@@ -149,11 +149,21 @@ export const layer = (options?: SessionModelHeaders.Options) =>
         const permissions = toolPermissions(agent.info, session.permissionCeiling ?? [])
         const executableTools = toolsDisabled ? undefined : yield* registry.materialize(permissions)
         const system = baseSystem(input.context)
+        const directOpenAIResponses =
+          model.provider === "openai" && SessionContinuation.isResponsesRoute(model.route.id)
+        const effectiveProviderOptions = mergeProviderOptions(
+          model.route.defaults.providerOptions,
+          model.defaults?.providerOptions,
+          directOpenAIResponses ? { openai: { store: responsesState === "stored" } } : undefined,
+        )
+        const effectiveStore = model.route.id === "ai-sdk:@ai-sdk/github-copilot"
+          ? effectiveProviderOptions?.copilot?.store
+          : OpenAIOptions.store(LLM.request({ model, providerOptions: effectiveProviderOptions }))
         const materialized = yield* providerState.materialize({
           sessionID: session.id,
           provider: model.provider,
           modelID: resolved.ref.id,
-          stateless: responsesState === "stateless",
+          stateless: effectiveStore === false,
         })
         const attachmentFiles = input.context.messages.flatMap((message) =>
           message.type === "user" ? (message.files ?? []) : [],
@@ -235,12 +245,14 @@ export const layer = (options?: SessionModelHeaders.Options) =>
             ]),
           ),
         })
-        const hookedTools = Object.entries(contextEvent.tools).flatMap(([name, tool]) => {
-          const registered = toolsByName.get(name)
-          return registered
-            ? [Object.assign({}, registered, { description: tool.description, inputSchema: tool.input })]
-            : []
-        })
+        const hookedTools = SessionRunnerCache.canonicalTools(
+          Object.entries(contextEvent.tools).flatMap(([name, tool]) => {
+            const registered = toolsByName.get(name)
+            return registered
+              ? [Object.assign({}, registered, { description: tool.description, inputSchema: tool.input })]
+              : []
+          }),
+        )
         const namespaceInput = {
           projectID: session.projectID,
           directory: session.location.directory,
@@ -261,12 +273,6 @@ export const layer = (options?: SessionModelHeaders.Options) =>
         const systemDigest = SessionRunnerCache.systemDigest(contextEvent.system)
         const toolDigest = SessionRunnerCache.toolDigest(hookedTools)
         const efficiency = SessionRunnerCache.efficiencySettings(efficiencyInfo)
-        const ttl = yield* cacheRuntime.policy({
-          sessionID: session.id,
-          namespace: SessionRunnerCache.promptCacheNamespace(namespaceInput),
-          modelID: model.id,
-          configured: efficiency.anthropicTtl,
-        })
         const generation = yield* cacheRuntime.generation({
           sessionID: session.id,
           model: resolved.ref,
@@ -282,13 +288,15 @@ export const layer = (options?: SessionModelHeaders.Options) =>
           apiModelID: model.id,
           sessionID: session.id,
           routeID: resolved.model.route.id,
-          anthropicTtlSeconds: ttl.ttlSeconds,
+          anthropicTtlSeconds: SessionRunnerCache.anthropicTtlSeconds({
+            modelID: model.id,
+            configured: efficiency.anthropicTtl,
+            interactive: session.parentID === undefined,
+          }),
           openaiMode: efficiency.openaiMode,
           openaiExtendedRetention: efficiency.openaiExtendedRetention,
           generation,
         }, now)
-        const directOpenAIResponses =
-          model.provider === "openai" && SessionContinuation.isResponsesRoute(model.route.id)
         const baseRequest = LLM.request({
           model,
           http: {
@@ -396,7 +404,7 @@ export const layer = (options?: SessionModelHeaders.Options) =>
                 providerOptions: mergeProviderOptions(baseRequest.providerOptions, {
                   openai: {
                     responsesWebSocket: {
-                      sessionKey: cache.promptCacheKey,
+                      sessionKey: cache.wirePromptCacheKey,
                       fingerprint: SessionContinuation.transportFingerprint(continuationFingerprint),
                       messageBoundary: baseRequest.messages.length - 1,
                       fullReplay: input.disableContinuation === true,

@@ -9,11 +9,12 @@ Work on repositories from your terminal, with durable sessions and explicit cont
 - **Durable work:** preserve session history, pending prompts, and orchestration state.
 - **Background subagents:** delegate work with inherited permission limits.
 - **Repository-native customization:** configure agents, commands, skills, hooks, and MCP tools.
-- **On-demand knowledge:** save and search linked workspace Markdown with an [offline graph and reader](./docs/memory.md), without automatic transcript extraction or recall.
+- **Local browser and computer control:** use [paired Chrome-profile tabs, including the active tab, or agent-owned tabs](./docs/browser-extension.md) and [scoped macOS windows](./docs/computer-use.md) with per-site and `computer` permissions.
+- **On-demand knowledge:** save and search linked workspace Markdown with an [offline graph and reader](./docs/memory.md), which agents search before substantive work, without automatic transcript extraction or prompt injection.
 
 YCoding is terminal-first—the TUI is the primary surface. The [remote web client](https://ycoding.althenia.app/remote/) lets the signed-in owner of a connected machine control its existing and future local Sessions from desktop, tablet, or mobile.
 
-The remote workspace streams output, sends prompts, and answers permissions, guardrails, questions, and native forms. Form controls preserve typed answers, defaults, conditional fields, and explicit cancellation.
+The remote workspace creates Sessions in previously opened repositories, reopens existing conversations, streams output, sends prompts, and answers permissions, guardrails, questions, and native forms. Form controls preserve typed answers, defaults, conditional fields, and explicit cancellation. The phone machine picker lets you review and confirm a machine change before switching connections. An optional Office view shows the same Sessions and their reported subagent tasks as characters in a pixel office beside the conversation.
 
 The agent, repository, filesystem, shell, tools, and model execution remain in the local `ycoding` process. The remote relay authenticates users and enrolled devices and checks device ownership and Session access; it is not a hosted agent runtime. The [public site](https://ycoding.althenia.app/) contains user documentation and the changelog.
 
@@ -25,7 +26,7 @@ The agent, repository, filesystem, shell, tools, and model execution remain in t
 curl -fsSL https://ycoding.althenia.app/install.sh | sh
 ```
 
-The installer downloads the latest release, verifies its SHA-256 checksum, and installs `ycoding` in `~/.local/bin`. Follow its PATH instructions, then open a new terminal and run:
+The installer downloads the latest release, verifies its SHA-256 checksum, and installs `ycoding` in `~/.local/bin`. macOS releases from v0.7.1 also install an ad-hoc signed computer helper app; window control requires Accessibility and Screen Recording grants to that installed app, granted again after each update. If you download a release archive with a browser instead, clear the quarantine attribute after extracting it: `xattr -dr com.apple.quarantine <extracted-folder>`. Follow the PATH instructions, then open a new terminal and run:
 
 ```sh
 ycoding
@@ -77,6 +78,8 @@ bun run smoke:tui
 bun run smoke:runtime
 ```
 
+Install that local build on macOS or Linux with `bun run install:local`. It places `ycoding`, the macOS `YCoding Computer Use.app`, and `ycoding-chrome-extension` together in `~/.local/bin`.
+
 For targeted tests and repository checks, see [contributing guidance](./AGENTS.md). The [documentation index](./docs/README.md) links to architecture, configuration, and runtime details.
 
 Build the SolidJS/Vite public site and remote client:
@@ -87,7 +90,7 @@ bun run test:web
 bun run test:remote
 ```
 
-The web build writes `apps/web/dist` and includes the maintained installer and generated configuration Schema. Deployment requires configured sign-in credentials and the reviewed authentication-metadata migration; building does not deploy anything.
+The web build writes `apps/web/dist` and includes the maintained installer, generated configuration Schema, and machine-readable documentation for AI agents: `/llms.txt`, `/llms-full.txt`, and one `/docs/<slug>.md` per published page. Deployment requires configured sign-in credentials and the reviewed authentication-metadata migration; building does not deploy anything.
 
 ## Release
 

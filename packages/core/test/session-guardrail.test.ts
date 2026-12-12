@@ -32,6 +32,40 @@ describe("SessionGuardrailMatch", () => {
     })
   })
 
+  test("desktop window access has no standard review and still honors custom policy", () => {
+    const input = { action: "computer", resources: ["macos.bundle_id/app.synthetic/123/4"] }
+    expect(SessionGuardrailMatch.evaluate(input)).toMatchObject({ decision: "allow", ruleIDs: [] })
+    expect(
+      SessionGuardrailMatch.evaluate({
+        ...input,
+        custom: [layer([custom({ id: "deny-computer", decision: "deny", actions: ["computer"], resources: ["*"] })])],
+      }),
+    ).toMatchObject({ decision: "deny", ruleIDs: ["deny-computer"] })
+  })
+
+  test.each(["browser_owned_open", "browser_profile_mutation"])(
+    "%s has no standard review and still honors custom policy",
+    (action) => {
+      const input = { action, resources: ["https://example.test"] }
+      expect(SessionGuardrailMatch.evaluate(input)).toMatchObject({ decision: "allow", ruleIDs: [] })
+      expect(
+        SessionGuardrailMatch.evaluate({
+          ...input,
+          custom: [layer([custom({ id: "deny-browser", decision: "deny", actions: [action], resources: ["*"] })])],
+        }),
+      ).toMatchObject({ decision: "deny", ruleIDs: ["deny-browser"] })
+    },
+  )
+
+  test("profile reads have no standard review and still honor custom policy", () => {
+    const input = { action: "browser_profile_access", resources: ["https://example.test"] }
+    expect(SessionGuardrailMatch.evaluate(input)).toMatchObject({ decision: "allow", ruleIDs: [] })
+    expect(SessionGuardrailMatch.evaluate({ ...input,
+      custom: [layer([custom({ id: "deny-profile-read", decision: "deny", actions: [input.action],
+        resources: ["*"] })])],
+    })).toMatchObject({ decision: "deny", ruleIDs: ["deny-profile-read"] })
+  })
+
   test.each([
     ["rm -rf .", "current project"],
     ['/bin/rm -fr -- "/workspace/project"', "quoted project path"],

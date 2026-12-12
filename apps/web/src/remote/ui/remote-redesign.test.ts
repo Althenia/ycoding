@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { AssistantPart, PendingRequestView, SessionView } from "../projection"
-import type { SessionInfoView } from "../store"
+import { readSessionInfo, type SessionInfoView } from "../store"
+import { sessionStateChips } from "../view-model"
 import { partKey, toolPartExpanded } from "./conversation"
 import {
   awaitsApproval,
@@ -9,7 +10,7 @@ import {
   queueRowView,
   reportedEvents,
   sessionChips,
-  showsSessionRow,
+  remoteSurfaceComposition,
   summarizeSession,
 } from "./shell"
 
@@ -39,19 +40,13 @@ const view = (patch: Partial<SessionView> = {}): SessionView => ({
   ...patch,
 })
 
-describe("selected session row", () => {
-  test("keeps its own row on the surfaces that carry the workspace", () => {
-    expect(showsSessionRow("/remote", true)).toBe(true)
-    expect(showsSessionRow("/remote/sessions", true)).toBe(true)
-    expect(showsSessionRow("/remote/activity", true)).toBe(true)
-  })
-
-  test("is absent for settings, which names itself in the page head alone", () => {
-    expect(showsSessionRow("/remote/settings", true)).toBe(false)
-  })
-
-  test("is absent without a selected session", () => {
-    expect(showsSessionRow("/remote", false)).toBe(false)
+describe("screen-specific workspace composition", () => {
+  test("keeps the session rail and composer only on a selected conversation", () => {
+    expect(remoteSurfaceComposition("/remote", true)).toEqual({ showSessionRail: true, showComposer: true })
+    expect(remoteSurfaceComposition("/remote", false)).toEqual({ showSessionRail: false, showComposer: false })
+    expect(remoteSurfaceComposition("/remote/sessions", true)).toEqual({ showSessionRail: false, showComposer: false })
+    expect(remoteSurfaceComposition("/remote/activity", true)).toEqual({ showSessionRail: false, showComposer: false })
+    expect(remoteSurfaceComposition("/remote/settings", true)).toEqual({ showSessionRail: false, showComposer: false })
   })
 })
 
@@ -169,6 +164,36 @@ describe("resident session filter", () => {
   })
 })
 
+describe("pinned sessions", () => {
+  test("lists pinned sessions first in pin order and keeps the rest in their order", () => {
+    const listed = [
+      session({ id: "ses_recent" }),
+      session({ id: "ses_pinned_late", pinnedAt: 2_000 }),
+      session({ id: "ses_older" }),
+      session({ id: "ses_pinned_early", pinnedAt: 1_000 }),
+    ]
+    expect(filterSessions(listed, "").map((entry) => entry.id)).toEqual([
+      "ses_pinned_early",
+      "ses_pinned_late",
+      "ses_recent",
+      "ses_older",
+    ])
+  })
+
+  test("labels a pinned session", () => {
+    expect(sessionStateChips(summarizeSession(session({ pinnedAt: 1_000 }), undefined))).toContainEqual({
+      label: "Pinned",
+      tone: "neutral",
+    })
+    expect(sessionStateChips(summarizeSession(session(), undefined)).map((chip) => chip.label)).not.toContain("Pinned")
+  })
+
+  test("reads the server pin time from the session list", () => {
+    expect(readSessionInfo({ id: "ses_a", time: { updated: 5, pinned: 3 } })?.pinnedAt).toBe(3)
+    expect(readSessionInfo({ id: "ses_a", time: { updated: 5 } })?.pinnedAt).toBeUndefined()
+  })
+})
+
 describe("session summary", () => {
   test("keeps archived ahead of the live report", () => {
     expect(summarizeSession(session({ archived: true, running: true }), undefined).status).toBe("archived")
@@ -210,6 +235,7 @@ describe("waiting request row", () => {
     } satisfies PendingRequestView)
     expect(row.icon).toBe("shield")
     expect(row.kind).toBe("Permission")
+    expect(row.hard).toBe(false)
     expect(row.title).toBe("shell on bun test *")
     expect(row.detail).toBe("waits for a decision")
   })
@@ -227,6 +253,7 @@ describe("waiting request row", () => {
     } satisfies PendingRequestView)
     expect(row.icon).toBe("alert")
     expect(row.kind).toBe("Guardrail review (human decision required)")
+    expect(row.hard).toBe(true)
     expect(row.title).toBe("rm -rf build")
     expect(row.detail).toBe("Recursive deletion needs a human decision")
   })
@@ -273,13 +300,13 @@ describe("waiting for a decision", () => {
     expect(awaitsApproval(view({ id: "ses_other", requests: [permission] }), "ses_a")).toBe(false)
   })
 
-  test("adds the attention chip after the reported status without changing it", () => {
+  test("puts the pending approval first so compact session rows cannot hide it", () => {
     const chips = sessionChips(
       session({ running: true }),
       view({ requests: [permission], autonomy: { mode: "normal", yolo: 2 } }),
     )
-    expect(chips.map((chip) => chip.label)).toEqual(["Running", "Standard", "Guardrails enforced", "Waiting for approval"])
-    expect(chips.at(-1)?.tone).toBe("attention")
+    expect(chips.map((chip) => chip.label)).toEqual(["Waiting for approval", "Running", "Standard", "Guardrails enforced"])
+    expect(chips[0]?.tone).toBe("attention")
   })
 
   test("keeps the unloaded session's chips exactly as the device reported them", () => {

@@ -9,7 +9,9 @@ import { modeChips } from "../src/component/prompt/mode-chips"
 import {
   Header,
   headerModelLabel,
+  headerModelRef,
   pendingModelVariant,
+  pendingVariantSelection,
   sessionRetryHeaderState,
   headerSegments,
   headerStatusLabel,
@@ -195,6 +197,26 @@ test("shows the selected model and variant only while the session still uses a d
   ).toBeUndefined()
 })
 
+test("cycling back to default shows the pending default rather than the saved variant", () => {
+  expect(
+    pendingModelVariant(
+      { model: "GPT-5.6 Terra", variant: "high" },
+      { pendingModel: "GPT-5.6 Terra", pendingVariant: pendingVariantSelection({ variant: undefined }, "high") },
+    ),
+  ).toBe("→ GPT-5.6 Terra")
+})
+
+test("keeps the header model and variant from one source after a model switch", () => {
+  const durable = { providerID: "qwen", id: "Qwen 3.8" }
+  const previousMessage = { providerID: "anthropic", id: "claude-opus-5", variant: "max" }
+  expect(headerModelRef(durable, previousMessage)).toEqual(durable)
+})
+
+test("uses the last assistant message model only when the session model is absent", () => {
+  const previousMessage = { providerID: "anthropic", id: "claude-opus-5", variant: "max" }
+  expect(headerModelRef(undefined, previousMessage)).toEqual(previousMessage)
+})
+
 test("never displays the default variant sentinel", () => {
   expect(headerSegments({ width: 160, model: "openai/GPT-5.6 Terra", variant: "default" }).map((segment) => segment.key)).toEqual([
     "model",
@@ -266,6 +288,47 @@ describe("header profile segment", () => {
     expect(line).toContain("Build · anthropic/claude-opus-5 · max")
     expect(line.match(/·/g) ?? []).toHaveLength(4)
     app.renderer.destroy()
+  })
+})
+
+describe("header Daybreak indicator", () => {
+  for (const width of [80, 120, 160]) {
+    test(`renders active Daybreak beside the model at ${width} columns`, async () => {
+      const app = await renderHeader(width, { type: "ready" }, {
+        identity: {
+          ...identity,
+          model: "openai/GPT 6 Luna",
+          variant: "high",
+          daybreak: { program: "daybreak_blue", active: true },
+        },
+      })
+      try {
+        expect(app.captureCharFrame()).toContain("openai/GPT 6 Luna · Daybreak Blue · high")
+        expect(app.captureCharFrame()).not.toContain("inactive")
+      } finally {
+        app.renderer.destroy()
+      }
+    })
+  }
+
+  test("distinguishes a saved but inactive program from an active one", async () => {
+    const app = await renderHeader(120, { type: "ready" }, {
+      identity: { ...identity, daybreak: { program: "daybreak_red", active: false } },
+    })
+    try {
+      expect(app.captureCharFrame()).toContain("anthropic/claude-opus-5 · Daybreak Red (inactive) · max")
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("omits the indicator when Daybreak is off", async () => {
+    const app = await renderHeader(120, { type: "ready" })
+    try {
+      expect(app.captureCharFrame()).not.toContain("Daybreak")
+    } finally {
+      app.renderer.destroy()
+    }
   })
 })
 
@@ -769,6 +832,9 @@ describe("header rendering", () => {
       .find((span) => span.text.includes("→ GPT-5.6 Terra · high"))
 
     expect(highlight?.fg.toInts()).toEqual(theme.text.subdued.toInts())
+    setPending({ pendingModel: "anthropic/claude-opus-5", pendingVariant: undefined })
+    await app.waitForFrame((frame) => frame.includes("→ anthropic/claude-opus-5"))
+    expect(app.captureCharFrame()).not.toContain("→ anthropic/claude-opus-5 · max")
     setSubagent(true)
     await app.waitForFrame((frame) => frame.includes("subagent"))
     expect(app.captureCharFrame()).not.toContain("→ Zeus")

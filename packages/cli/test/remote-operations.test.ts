@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
 import type { SessionInfo } from "@ycoding-ai/client/promise"
 import { RemoteLimits, parseChunkedValue, requireSession, type RemoteRequest } from "@ycoding-ai/remote"
@@ -68,7 +71,6 @@ async function harness(options: {
   const { local, calls } = fakeLocal(results)
   const registry = createSessionRegistry({
     local,
-    staleMs: 0,
   })
   await registry.refresh()
   // Registry verification is setup, not part of the operation under test.
@@ -116,7 +118,54 @@ function errorOf(frames: readonly { ok: boolean }[]) {
   return frame.error
 }
 
+function recordOf(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error("expected an object")
+  return value
+}
+
+function arrayOf(value: unknown): readonly unknown[] {
+  if (!Array.isArray(value)) throw new Error("expected an array")
+  return value
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 describe("backend Session authorization", () => {
+  test("notifies changed metadata when a scoped verification sees it before periodic refresh", async () => {
+    let current = sessionInfo("ses_1", { updated: 1, title: "Initial" })
+    let invalidations = 0
+    const { local } = fakeLocal({ listPage: async () => ({ data: [current] }), getSession: async () => current })
+    const registry = createSessionRegistry({ local, onChange: () => invalidations++ })
+    await registry.refresh()
+    invalidations = 0
+    current = { ...current, title: "Renamed" }
+    await registry.verify("ses_1")
+    expect(invalidations).toBe(1)
+    await registry.refresh()
+    expect(invalidations).toBe(1)
+    current = { ...current, location: { directory: "/work/moved" }, time: { ...current.time, pinned: 2 } }
+    await registry.verify("ses_1")
+    expect(invalidations).toBe(2)
+  })
+
+  test("keeps activity that only advances the updated time out of client list invalidations", async () => {
+    let current = sessionInfo("ses_1", { updated: 1, title: "Initial" })
+    let invalidations = 0
+    const { local } = fakeLocal({ listPage: async () => ({ data: [current] }), getSession: async () => current })
+    const registry = createSessionRegistry({ local, onChange: () => invalidations++ })
+    await registry.refresh()
+    invalidations = 0
+    for (let updated = 2; updated <= 50; updated++) {
+      current = { ...current, time: { ...current.time, updated } }
+      await registry.verify("ses_1")
+    }
+    await registry.refresh()
+    expect(invalidations).toBe(0)
+    expect(registry.snapshot().map((session) => session.time.updated)).toEqual([50])
+  })
+
   test("refuses a session absent from the authoritative backend inventory", async () => {
     const { local, registry, subscriptions, calls } = await harness({})
     const outcome = await executeRemoteOperation({
@@ -167,7 +216,110 @@ describe("backend Session authorization", () => {
   })
 })
 
+describe("workspace inventory and Session creation", () => {
+  test("uses backend inventory only, rejects changed project and child-ID reuse, and verifies a root create", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "ycoding-remote-workspace-unit-"))
+    const globalWorktree = await mkdtemp(join(tmpdir(), "ycoding-global-project-worktree-"))
+    try {
+      let sessions = [sessionInfo("ses_seed", { updated: 1, directory })]
+      let currentProjectID = "prj_changed"
+      const results: Partial<Record<keyof LocalServer, unknown>> = {
+        listPage: async () => ({ data: sessions }),
+        getSession: async (sessionID: string) => sessions.find((session) => session.id === sessionID),
+        projectList: async () => [
+          { id: "global", worktree: globalWorktree, time: { created: 1, updated: 1 }, sandboxes: [] },
+          { id: "prj_1", worktree: "/", name: "Test project", time: { created: 1, updated: 1 }, sandboxes: [] },
+        ],
+        projectDirectories: async (projectID: string) => (projectID === "prj_1" ? [{ directory }] : []),
+        projectCurrent: async () => ({ id: currentProjectID, directory: "/" }),
+        createSession: async (id: string, location: { directory: string; workspaceID?: string }) => {
+          const created = { ...sessionInfo(id, { updated: 2, directory }), location }
+          sessions = [...sessions, created]
+          return created
+        },
+      }
+      const { local, calls } = fakeLocal(results)
+      const registry = createSessionRegistry({ local })
+      await registry.refresh()
+      calls.length = 0
+      const subscriptions = createSubscriptions()
+      const inventoryResponse = await executeRemoteOperation({
+        request: request("workspace.list"),
+        sessions: registry,
+        subscriptions,
+        local,
+      })
+      const inventory = arrayOf(recordOf(valueOf(inventoryResponse)).data)
+      expect(inventory).toHaveLength(1)
+      expect(recordOf(inventory[0])).toMatchObject({ projectID: "prj_1", directory, name: "Test project" })
+      expect(inventory.map((workspace) => recordOf(workspace).directory)).not.toContain(globalWorktree)
+      expect(calls.some((call) => call.method === "projectCurrent")).toBe(false)
+      const workspace = recordOf(inventory[0]).id
+      if (typeof workspace !== "string") throw new Error("workspace identifier was missing")
+
+      const changed = await executeRemoteOperation({
+        request: request("session.create", { id: "ses_created", workspace }),
+        sessions: registry,
+        subscriptions,
+        local,
+      })
+      expect(errorOf(changed).code).toBe("invalid_message")
+      expect(calls.some((call) => call.method === "createSession")).toBe(false)
+
+      currentProjectID = "prj_1"
+      const created = await executeRemoteOperation({
+        request: request("session.create", { id: "ses_created", workspace }),
+        sessions: registry,
+        subscriptions,
+        local,
+      })
+      expect(valueOf(created)).toMatchObject({ data: { id: "ses_created", projectID: "prj_1", location: { directory } } })
+      expect(calls.some((call) => call.method === "projectCurrent")).toBe(true)
+      expect(calls.find((call) => call.method === "createSession")).toEqual({
+        method: "createSession",
+        args: ["ses_created", { directory }],
+      })
+
+      sessions = [...sessions, sessionInfo("ses_child_taken", { updated: 3, directory, parentID: "ses_seed" })]
+      const childReuse = await executeRemoteOperation({
+        request: request("session.create", { id: "ses_child_taken", workspace }),
+        sessions: registry,
+        subscriptions,
+        local,
+      })
+      expect(errorOf(childReuse).code).toBe("invalid_message")
+      expect(calls.filter((call) => call.method === "createSession")).toHaveLength(1)
+
+      results.createSession = () => Promise.reject(new LocalFailureClass("transport", "no response"))
+      const uncertain = await executeRemoteOperation({
+        request: request("session.create", { id: "ses_create_uncertain", workspace }),
+        sessions: registry,
+        subscriptions,
+        local,
+      })
+      expect(errorOf(uncertain).code).toBe("outcome_unknown")
+      expect(calls.filter((call) => call.method === "createSession")).toHaveLength(2)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+      await rm(globalWorktree, { recursive: true, force: true })
+    }
+  })
+})
+
 describe("operation mapping", () => {
+  test("reads the bounded direct-child task page at the verified parent Location", async () => {
+    const page = { data: [{ sessionID: "ses_child", parentID: "ses_1", state: "running", revision: 1 }], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: { next: "opaque" } }
+    const { local, registry, subscriptions, calls } = await harness({ results: { subagentPage: async () => page } })
+    const outcome = await executeRemoteOperation({ request: request("session.subagent.list", { cursor: "opaque" }), sessions: registry, subscriptions, local })
+    expect(valueOf(outcome)).toEqual(page)
+    expect(calls.at(-1)).toEqual({ method: "subagentPage", args: ["ses_1", { directory: "/work" }, "opaque"] })
+    expect(calls.some((call) => call.method === "getSession")).toBe(true)
+
+    calls.length = 0
+    const missing = await executeRemoteOperation({ request: { ...request("session.subagent.list"), sessionID: "ses_missing" }, sessions: registry, subscriptions, local })
+    expect(errorOf(missing).code).toBe("session_not_allowed")
+    expect(calls.some((call) => call.method === "subagentPage")).toBe(false)
+  })
   test("maps each mutation onto its exact Protocol call and payload", async () => {
     const { local, registry, subscriptions, calls } = await harness({
       results: {
@@ -366,6 +518,7 @@ describe("operation mapping", () => {
     })
     expect(valueOf(outcome)).toEqual({ data: { ses_1: { type: "running" } } })
     expect(calls.filter((call) => call.method === "activeSessions")).toHaveLength(1)
+    expect(calls.filter((call) => call.method === "listPage")).toEqual([])
 
     const rejected = await executeRemoteOperation({
       request: request("session.active", { sessionID: "ses_1" }),
@@ -386,7 +539,6 @@ describe("operation mapping", () => {
     const { local, calls } = fakeLocal(results)
     const registry = createSessionRegistry({
       local,
-      staleMs: 0,
     })
     await registry.refresh()
     calls.length = 0
@@ -677,6 +829,9 @@ describe("strict validation and error mapping", () => {
       [request("session.prompt", { text: "hi", delivery: "now" }), "invalid_message"],
       [request("session.prompt", { text: "hi", files: [{ uri: 4 }] }), "invalid_message"],
       [request("session.log", { after: -1 }), "invalid_message"],
+      [request("session.subagent.list", { cursor: "" }), "invalid_message"],
+      [request("session.subagent.list", { limit: 11 }), "invalid_message"],
+      [request("session.subagent.list", { directory: "/etc" }), "invalid_message"],
       [request("session.permission.reply", { requestID: "grq_1", reply: "once" }), "invalid_message"],
       [request("session.permission.reply", { requestID: "per_1", reply: "maybe" }), "invalid_message"],
       [request("session.form.reply", { formID: "frm_1", answer: { invalid: { nested: true } } }), "invalid_message"],
@@ -687,6 +842,9 @@ describe("strict validation and error mapping", () => {
       [request("session.goal.stop", { goal: "stop" }), "invalid_message"],
       [request("session.list", { limit: 0 }), "invalid_message"],
       [request("session.list", { order: "sideways" }), "invalid_message"],
+      [request("workspace.list", { directory: "/etc" }), "invalid_message"],
+      [request("session.create", { id: "invalid", workspace: "wsp_1" }), "invalid_message"],
+      [request("session.create", { id: "ses_new", workspace: "wsp_1", directory: "/etc" }), "invalid_message"],
       [request("session.get", { directory: "/etc" }), "invalid_message"],
       [request("session.active", { limit: 1 }), "invalid_message"],
       // A frame outside the shared contract; the relay parser rejects it before this layer.
@@ -786,6 +944,56 @@ describe("local endpoint scope", () => {
 })
 
 describe("session list paging", () => {
+  test("distinguishes recorded workspace identities in the same directory", async () => {
+    const first = { ...sessionInfo("ses_one", { updated: 1, directory: "/gone" }), location: { directory: "/gone", workspaceID: "one" } }
+    const second = { ...sessionInfo("ses_two", { updated: 2, directory: "/gone" }), location: { directory: "/gone", workspaceID: "two" } }
+    const test = await harness({ sessions: [first, second], results: { projectList: [] } })
+    const response = valueOf(await executeRemoteOperation({ request: request("workspace.list", { sessionsOnly: true }),
+      local: test.local, sessions: test.registry, subscriptions: test.subscriptions })) as { data: { id: string; workspaceID?: string }[] }
+    expect(response.data.map((group) => group.workspaceID)).toEqual(["one", "two"])
+    expect(response.data[0]?.id).not.toBe(response.data[1]?.id)
+    expect(listPage([first, second], parseListQuery({ workspace: response.data[0]?.id, limit: 10 })).data.map((session) => session.id)).toEqual(["ses_one"])
+  })
+
+  test("pages a selected recorded workspace with summary search, status, and stable pinned order", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "ycoding-inventory-"))
+    try {
+      const first = { ...sessionInfo("ses_first", { updated: 1, title: "First", directory }), agent: "builder",
+        model: { providerID: "test", id: "model", variant: "high" }, time: { created: 1, updated: 1, pinned: 2 } }
+      const second = { ...sessionInfo("ses_second", { updated: 2, title: "Second", directory }), time: { created: 2, updated: 2, pinned: 1 } }
+      const third = sessionInfo("ses_third", { updated: 3, title: "Third", directory })
+      const elsewhere = sessionInfo("ses_elsewhere", { updated: 4, title: "Elsewhere", directory: "/other" })
+      const test = await harness({ sessions: [first, second, third, elsewhere], results: { projectList: [] } })
+      const groups = valueOf(await executeRemoteOperation({
+        request: request("workspace.list", { sessionsOnly: true }), local: test.local, sessions: test.registry, subscriptions: test.subscriptions,
+      })) as { data: { id: string; directory: string }[] }
+      const workspace = groups.data.find((group) => group.directory === directory)
+      expect(workspace).toBeDefined()
+      expect(test.calls.filter((call) => call.method === "listPage")).toEqual([])
+      const wirePage = valueOf(await executeRemoteOperation({ request: request("session.list", { workspace: workspace?.id, order: "pinned", limit: 1 }),
+        local: test.local, sessions: test.registry, subscriptions: test.subscriptions })) as { data: SessionInfo[] }
+      expect(wirePage.data.map((session) => session.id)).toEqual(["ses_second"])
+      expect(test.calls.filter((call) => call.method === "listPage")).toEqual([])
+      const page = listPage([first, second, third, elsewhere], parseListQuery({ workspace: workspace?.id, order: "pinned", limit: 1 }))
+      expect(page.data.map((session) => session.id)).toEqual(["ses_second"])
+      const following = listPage([first, second, third, elsewhere], parseListQuery({ workspace: workspace?.id, order: "pinned", limit: 2, cursor: page.cursor.next }))
+      expect(following.data.map((session) => session.id)).toEqual(["ses_first", "ses_third"])
+      const backwards = listPage([first, second, third, elsewhere], parseListQuery({ workspace: workspace?.id, order: "pinned", limit: 1, cursor: following.cursor.previous }))
+      expect(backwards.data.map((session) => session.id)).toEqual(["ses_second"])
+      const searched = listPage([first, second, third], parseListQuery({ workspace: workspace?.id, search: "builder", searchFields: "summary", limit: 10 }))
+      expect(searched.data.map((session) => session.id)).toEqual(["ses_first"])
+      expect(listPage([first, second], parseListQuery({ workspace: workspace?.id, search: "#high", searchFields: "summary", limit: 10 })).data.map((session) => session.id)).toEqual(["ses_first"])
+      expect(listPage([first, second], parseListQuery({ search: "#high", limit: 10 })).data).toEqual([])
+      const noModel = { ...second, model: undefined }
+      expect(listPage([noModel], parseListQuery({ search: "/", searchFields: "summary", limit: 10 })).data).toEqual([])
+      expect(listPage([first, second, third], parseListQuery({ search: "builder", limit: 10 })).data).toEqual([])
+      const running = listPage([first, second, third], parseListQuery({ workspace: workspace?.id, status: "running", limit: 10 }), new Set(["ses_third"]))
+      expect(running.data.map((session) => session.id)).toEqual(["ses_third"])
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   test("orders, searches, limits, and pages the advertised set without leaking unlisted sessions", () => {
     const sessions = [
       sessionInfo("ses_a", { updated: 1, title: "Alpha" }),

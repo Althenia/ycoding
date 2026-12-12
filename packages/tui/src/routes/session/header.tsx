@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, useContext } from "solid-js"
 import { useTerminalDimensions } from "@opentui/solid"
 import { InstallationVersion } from "@ycoding-ai/core/installation/version"
-import type { SessionMessageAssistant } from "@ycoding-ai/client"
+import type { ModelDaybreak, SessionMessageAssistant } from "@ycoding-ai/client"
 import { useData } from "../../context/data"
 import { Keymap } from "../../context/keymap"
 import { LocalContext } from "../../context/local"
@@ -38,7 +38,7 @@ type SessionHeaderTimedState = Extract<
   { type: "working" } | { type: "thinking" } | { type: "tool-running" }
 >
 
-export type SessionHeaderSegmentKey = "path" | "branch" | "agent" | "profile" | "model" | "variant"
+export type SessionHeaderSegmentKey = "path" | "branch" | "agent" | "profile" | "model" | "daybreak" | "variant"
 
 export type SessionHeaderIdentity = {
   path?: string
@@ -52,6 +52,7 @@ export type SessionHeaderIdentity = {
    */
   profile?: string
   model?: string
+  daybreak?: { program: ModelDaybreak; active: boolean }
   variant?: string
   pendingAgent?: string
   pendingModel?: string
@@ -78,6 +79,20 @@ export function headerModelLabel(input: {
 }
 
 /**
+ * The header names one model at a time: the durable Session model wins, and the last assistant
+ * message's model is a whole-reference fallback used only when the Session model is absent.
+ * Taking the model from one source and its variant from the other keeps a stale variant beside a
+ * newly selected model after a model switch, because the durable ref then omits its variant while
+ * the message ref still carries the previous model's.
+ */
+export function headerModelRef<T extends { providerID: string; id: string; variant?: string }>(
+  sessionModel: T | undefined,
+  messageModel: T | undefined,
+) {
+  return sessionModel ?? messageModel
+}
+
+/**
  * Truncation ladder from the design contract: ellipsize identifiers and drop them whole rather than
  * shorten status labels; below 120 columns, only working drops its state word.
  */
@@ -95,6 +110,9 @@ export function headerSegments(input: SessionHeaderIdentity & { width: number })
     ["agent", input.agent],
     ["profile", profile],
     ["model", model],
+    ["daybreak", model && input.daybreak
+      ? `Daybreak ${input.daybreak.program === "daybreak_blue" ? "Blue" : "Red"}${input.daybreak.active ? "" : " (inactive)"}`
+      : undefined],
     ["variant", variant],
   ]
   return ordered.flatMap(([key, label]) => (label ? [{ key, label }] : []))
@@ -109,6 +127,10 @@ export function pendingModelVariant(
   const pendingVariant = normalizeModelVariant(pending.pendingVariant)
   if (current.model === pending.pendingModel && currentVariant === pendingVariant) return
   return `→ ${pending.pendingModel}${pendingVariant ? ` · ${pendingVariant}` : ""}`
+}
+
+export function pendingVariantSelection(pending: { variant?: string } | undefined, current: string | undefined) {
+  return pending ? pending.variant : current
 }
 
 function pendingAgent(current: string | undefined, pending: string | undefined) {
@@ -230,6 +252,7 @@ export function Header(
       agent: identity().agent,
       profile: identity().profile,
       model: identity().model,
+      daybreak: identity().daybreak,
       variant: identity().variant,
     }),
   )
@@ -256,6 +279,8 @@ export function Header(
     // secondary ink instead of competing with the agent's own configured colour.
     if (key === "profile") return themeV2.text.subdued
     if (key === "model") return themeV2.text.subdued
+    if (key === "daybreak")
+      return identity().daybreak?.active ? themeV2.text.feedback.info.default : themeV2.text.feedback.warning.default
     if (key === "variant") return themeV2.text.feedback.success.default
     // The agent carries its own configured colour, so the header names it the way every other
     // agent affordance does instead of rendering it as plain default ink.

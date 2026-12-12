@@ -78,6 +78,7 @@ export const SessionTable = sqliteTable(
     daybreak: text().$type<Model.Daybreak>(),
     ...Timestamps,
     time_archived: integer(),
+    time_pinned: integer(),
     time_suspended: integer(),
   },
   (table) => [
@@ -111,6 +112,7 @@ export const SessionProviderRequestTable = sqliteTable(
     invalidation: text().$type<ProviderRequest.Invalidation>().notNull(),
     continuation: text().$type<ProviderRequest.Continuation>().notNull(),
     cache_read_reported: integer({ mode: "boolean" }),
+    timing: text({ mode: "json" }).$type<ProviderRequest.Timing>(),
     cost: real(),
     tokens: text({ mode: "json" }).$type<TokenUsage.Info>().notNull(),
     time_created: integer().notNull(),

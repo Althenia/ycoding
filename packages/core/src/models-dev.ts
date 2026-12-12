@@ -143,7 +143,11 @@ function normalize(input: Record<string, SourceProvider>): readonly Snapshot[] {
       const baseCost = cost(model.cost)
       const variants = reasoningVariants(item, model)
       const id = ModelV2.ID.make(model.id)
-      models.push(modelInfo(providerID, id, model, { cost: baseCost, variants }))
+      models.push(modelInfo(providerID, id, model, {
+        cost: baseCost,
+        variants,
+        providerNpm: model.provider?.npm ?? item.npm,
+      }))
       for (const [mode, options] of Object.entries(model.experimental?.modes ?? {})) {
         const modeID = ModelV2.ID.make(`${model.id}-${mode}`)
         models.push(
@@ -152,6 +156,7 @@ function normalize(input: Record<string, SourceProvider>): readonly Snapshot[] {
             cost: mergeCost(baseCost, options.cost),
             request: options.provider,
             variants,
+            providerNpm: model.provider?.npm ?? item.npm,
           }),
         )
       }
@@ -464,9 +469,11 @@ function normalizeDeepseekEffort(effort: string): string {
 
 function settingsForEffort(npm: string, modelID: string, effort: string): ProviderV2.Settings | undefined {
   const normalized = modelID.includes("deepseek") ? normalizeDeepseekEffort(effort) : effort
+  // DeepSeek's OpenAI-format API accepts the requested effort and maps it
+  // server-side; Chat lowering reads `reasoningEffort` and `thinking`.
   if (npm === "@ai-sdk/openai-compatible" && modelID.includes("deepseek")) {
-    if (normalized === "none") return { thinking: { type: "disabled" } }
-    return { reasoning_effort: normalized, thinking: { type: "enabled" } }
+    if (effort === "none") return { thinking: { type: "disabled" } }
+    return { reasoningEffort: effort, thinking: { type: "enabled" } }
   }
   if (npm === "@openrouter/ai-sdk-provider") {
     if (modelID.includes("deepseek")) return { reasoning: { effort: normalized } }
@@ -558,7 +565,7 @@ function toggleVariants(npm: string, modelID: string): NonNullable<ModelV2.Info[
       { id: ModelV2.VariantID.make("none"), settings: { thinking: { type: "disabled" } } },
       {
         id: ModelV2.VariantID.make("thinking"),
-        settings: { thinking: { type: "enabled" }, reasoning_effort: "high" },
+        settings: { thinking: { type: "enabled" }, reasoningEffort: "high" },
       },
     ]
   if (npm === "@ai-sdk/gateway") {
@@ -748,6 +755,7 @@ function modelInfo(
     readonly cost?: ModelV2.Info["cost"]
     readonly request?: NonNullable<NonNullable<SourceModel["experimental"]>["modes"]>[string]["provider"]
     readonly variants?: NonNullable<ModelV2.Info["variants"]>
+    readonly providerNpm?: string
   } = {},
 ): ModelV2.Info {
   return {
@@ -757,7 +765,15 @@ function modelInfo(
     name: input.name ?? model.name,
     family: model.family ? ModelV2.Family.make(model.family) : undefined,
     package: model.provider?.npm ? ProviderV2.aisdk(model.provider.npm) : undefined,
-    settings: model.provider?.api ? { baseURL: model.provider.api } : undefined,
+    settings:
+      model.provider?.api || (input.providerNpm === "@ai-sdk/openai" && model.reasoning)
+        ? {
+            ...(model.provider?.api ? { baseURL: model.provider.api } : {}),
+            ...(input.providerNpm === "@ai-sdk/openai" && model.reasoning
+              ? { include: OPENAI_INCLUDE_ENCRYPTED_REASONING }
+              : {}),
+          }
+        : undefined,
     capabilities: {
       tools: model.tool_call,
       input: [...(model.modalities?.input ?? [])],

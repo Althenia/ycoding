@@ -23,13 +23,13 @@ import { SessionHelperPolicy, localTitle } from "@ycoding-ai/core/session/helper
 import { SessionMessage } from "@ycoding-ai/core/session/message"
 import { SessionProjector } from "@ycoding-ai/core/session/projector"
 import { SessionExecution } from "@ycoding-ai/core/session/execution"
-import { SessionCacheRuntime } from "@ycoding-ai/core/session/runner/cache-runtime"
 import { SessionRunnerModel } from "@ycoding-ai/core/session/runner/model"
-import { SessionTable } from "@ycoding-ai/core/session/sql"
+import { SessionProviderRequestTable, SessionTable } from "@ycoding-ai/core/session/sql"
 import { SessionStore } from "@ycoding-ai/core/session/store"
 import { SessionV2 } from "@ycoding-ai/core/session"
 import { Money } from "@ycoding-ai/schema/money"
 import { Deferred, Effect, Fiber, Layer, LayerMap, Stream } from "effect"
+import { eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 
 const model = Model.make({
@@ -72,6 +72,7 @@ const client = Layer.mock(LLMClient.Service)({
           cacheReadInputTokens: 3,
           cacheWriteInputTokens: 2,
           reasoningTokens: 2,
+          providerMetadata: { anthropic: { cache_creation: { ephemeral_1h_input_tokens: 1 } } },
         },
       }),
       LLMEvent.finish({ reason: "stop" }),
@@ -94,20 +95,6 @@ const helperPolicy = Layer.succeed(
       modelAvailable
         ? Effect.succeed(SessionRunnerModel.resolved(model, undefined, cost))
         : Effect.succeed(undefined),
-  }),
-)
-const cachePolicies: SessionCacheRuntime.PolicyInput[] = []
-const cacheObservations: SessionCacheRuntime.Observation[] = []
-const cacheRuntime = Layer.succeed(
-  SessionCacheRuntime.Service,
-  SessionCacheRuntime.Service.of({
-    policy: (input) =>
-      Effect.sync(() => {
-        cachePolicies.push(input)
-        return { ttlSeconds: 300 as const, promoted: false }
-      }),
-    observe: (input) => Effect.sync(() => void cacheObservations.push(input)),
-    generation: () => Effect.succeed(0),
   }),
 )
 const config = Layer.succeed(
@@ -143,7 +130,6 @@ const it = testEffect(
       [SessionRunnerModel.node, models],
       [SessionHelperPolicy.node, helperPolicy],
       [Config.node, config],
-      [SessionCacheRuntime.node, cacheRuntime],
     ],
   ),
 )
@@ -155,6 +141,7 @@ const projects = Layer.succeed(
     list: () => Effect.succeed([]),
     resolve: (directory) => Effect.succeed({ id: ProjectV2.ID.global, directory }),
     directories: () => Effect.succeed([]),
+    recordOpened: () => Effect.void,
     commit: () => Effect.void,
   }),
 )
@@ -274,6 +261,14 @@ it.effect("synthesizes the goal through the configured goal model without a loca
     ).toBe("Repair the migration and verify the suite passes.")
     expect(requests).toHaveLength(1)
     expect(yield* store.context(sessionID)).toEqual(before)
+    const { db } = yield* Database.Service
+    expect(
+      yield* db
+        .select({ cost: SessionProviderRequestTable.cost })
+        .from(SessionProviderRequestTable)
+        .where(eq(SessionProviderRequestTable.session_id, sessionID))
+        .get(),
+    ).toMatchObject({ cost: 0.0000248 })
   }),
 )
 
@@ -300,8 +295,6 @@ it.effect("fails with goal.model_unavailable instead of falling back to the Sess
 it.effect("preserves conversation-aware goal synthesis", () =>
   Effect.gen(function* () {
     requests = []
-    cachePolicies.length = 0
-    cacheObservations.length = 0
     modelAvailable = true
     yield* configureGoalAgent
     const sessionID = SessionV2.ID.make("ses_goal_synthesis")
@@ -328,19 +321,6 @@ it.effect("preserves conversation-aware goal synthesis", () =>
     const promptCacheKey = requests[0]?.providerOptions?.openai?.promptCacheKey
     expect(typeof promptCacheKey).toBe("string")
     if (typeof promptCacheKey !== "string") return yield* Effect.die("prompt cache key missing")
-    expect(cachePolicies).toHaveLength(1)
-    expect(cachePolicies[0]).toMatchObject({
-      modelID: "goal-model",
-      configured: "adaptive",
-    })
-    expect(cacheObservations).toEqual([
-      {
-        namespace: promptCacheKey,
-        cacheRead: 3,
-        cacheWrite: 2,
-        eligible: 15,
-      },
-    ])
   }),
 )
 

@@ -20,6 +20,7 @@ import { Icon } from "./icon"
 export function Modal(props: {
   readonly class?: string
   readonly label: string
+  readonly header?: JSX.Element
   readonly onClose: () => void
   readonly children: JSX.Element
 }) {
@@ -37,10 +38,21 @@ export function Modal(props: {
       aria-label={props.label}
       onClose={props.onClose}
       onCancel={props.onClose}
+      onKeyDown={(event) => {
+        if (event.key !== "Tab") return
+        const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        )].filter((control) => control.getClientRects().length > 0)
+        const next = event.shiftKey && document.activeElement === controls[0] ? controls.at(-1)
+          : !event.shiftKey && document.activeElement === controls.at(-1) ? controls[0] : undefined
+        if (!next) return
+        event.preventDefault()
+        next.focus()
+      }}
     >
       <div class="overlay__surface">
         <div class="overlay__head">
-          <span class="overlay__title">{props.label}</span>
+          {props.header ?? <span class="overlay__title">{props.label}</span>}
           <button
             type="button"
             class="button button--ghost button--icon overlay__close"

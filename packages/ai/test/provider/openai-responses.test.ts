@@ -213,7 +213,7 @@ describe("OpenAI Responses route", () => {
     }),
   )
 
-  it.effect("flattens top-level object unions in function schemas", () =>
+  it.effect("flattens top-level object unions without discarding property alternatives", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(
         LLM.updateRequest(request, {
@@ -256,7 +256,12 @@ describe("OpenAI Responses route", () => {
             properties: {
               path: { type: "string" },
               reference: { type: "string" },
-              limit: { type: "integer", maximum: 2000 },
+              limit: {
+                anyOf: [
+                  { type: "integer", maximum: 2000 },
+                  { type: "integer", maximum: 51200 },
+                ],
+              },
               resource: { type: "string" },
             },
             additionalProperties: false,
@@ -901,6 +906,65 @@ describe("OpenAI Responses route", () => {
       expect(prepared.body.include).toEqual(["reasoning.encrypted_content"])
       expect(prepared.body.reasoning).toEqual({ effort: "high", summary: "auto" })
       expect(prepared.body.text).toEqual({ verbosity: "low" })
+    }),
+  )
+
+  it.effect("defaults GPT-5.6 direct Responses retained reasoning context", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(
+        LLM.request({
+          model: OpenAIResponses.route.with({ auth: Auth.bearer("test") }).model({ id: "gpt-5.6" }),
+          prompt: "Think.",
+          providerOptions: { openai: { promptCacheKey: "session-key" } },
+        }),
+      )
+
+      expect(prepared.body.reasoning?.context).toBe("all_turns")
+    }),
+  )
+
+  it.effect("does not default retained reasoning context before GPT-5.6 or on the Codex route", () =>
+    Effect.gen(function* () {
+      const oldModel = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(
+        LLM.request({
+          model: OpenAI.configure({ baseURL: "https://api.openai.test/v1/", apiKey: "test" }).responses("gpt-5.5"),
+          prompt: "Think.",
+        }),
+      )
+      const codex = OpenAI.configure({ baseURL: "https://api.openai.test/v1/", apiKey: "test" }).responses("gpt-5.6")
+      const codexRoute = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(
+        LLM.request({
+          model: Model.update(codex, { route: codex.route.with({ id: "openai-codex-responses" }) }),
+          prompt: "Think.",
+        }),
+      )
+
+      expect(oldModel.body.reasoning?.context).toBeUndefined()
+      expect(codexRoute.body.reasoning?.context).toBeUndefined()
+    }),
+  )
+
+  it.effect("supports 24h prompt-cache retention for Meta Muse Spark", () =>
+    Effect.gen(function* () {
+      const route = OpenAI.configure({ baseURL: "https://api.openai.test/v1/", apiKey: "test" })
+        .responses("muse-spark-1.3").route
+      const supported = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(
+        LLM.request({
+          model: Model.make({ id: "muse-spark-1.3", provider: "meta", route }),
+          prompt: "Think.",
+          providerOptions: { openai: { promptCacheRetention: "24h" } },
+        }),
+      )
+      const unsupported = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(
+        LLM.request({
+          model: Model.make({ id: "meta/unsupported-model", provider: "meta", route }),
+          prompt: "Think.",
+          providerOptions: { openai: { promptCacheRetention: "24h" } },
+        }),
+      )
+
+      expect(supported.body.prompt_cache_retention).toBe("24h")
+      expect(unsupported.body.prompt_cache_retention).toBeUndefined()
     }),
   )
 
@@ -1646,6 +1710,102 @@ describe("OpenAI Responses route", () => {
     }),
   )
 
+  for (const boundary of ["text", "part", "item", "response"] as const) {
+    it.effect(`retains final answer text supplied only at the ${boundary} completion boundary`, () =>
+      Effect.gen(function* () {
+        const part = { type: "output_text", text: "Recovered final answer" }
+        const item = { type: "message", id: "msg_final", phase: "final_answer", content: [part] }
+        const response = yield* LLMClient.generate(request).pipe(
+          Effect.provide(fixedResponse(sseEvents(
+            { type: "response.output_item.added", item: { type: "message", id: item.id, phase: item.phase } },
+            ...(boundary === "text" ? [{ type: "response.output_text.done", item_id: item.id, content_index: 0, text: part.text }] : []),
+            ...(boundary === "part" ? [{ type: "response.content_part.done", item_id: item.id, content_index: 0, part }] : []),
+            ...(boundary === "item" ? [{ type: "response.output_item.done", item }] : []),
+            { type: "response.completed", response: {
+              id: "resp_final",
+              ...(boundary === "response" ? { output: [item] } : {}),
+              usage: { input_tokens: 10, output_tokens: 6, output_tokens_details: { reasoning_tokens: 2 } },
+            } },
+          ))),
+        )
+
+        expect(response.text).toBe(part.text)
+        expect(response.message.content).toMatchObject([
+          { type: "text", text: part.text, providerMetadata: { openai: { phase: "final_answer" } } },
+        ])
+        expect(response.usage).toMatchObject({ outputTokens: 6, reasoningTokens: 2 })
+        expect(response.events.filter(LLMEvent.is.textStart)).toHaveLength(1)
+        expect(response.events.filter(LLMEvent.is.textEnd)).toHaveLength(1)
+        expect(response.events.filter(LLMEvent.is.finish)).toHaveLength(1)
+      }),
+    )
+  }
+
+  it.effect("reconciles partial text once across repeated completion snapshots and content parts", () =>
+    Effect.gen(function* () {
+      const first = { type: "output_text", text: "First answer" }
+      const second = { type: "output_text", text: "Second answer" }
+      const item = { type: "message", id: "msg_final", content: [first, second] }
+      const response = yield* LLMClient.generate(request).pipe(
+        Effect.provide(fixedResponse(sseEvents(
+          { type: "response.output_text.delta", item_id: item.id, content_index: 0, delta: "First" },
+          { type: "response.output_text.done", item_id: item.id, content_index: 0, text: first.text },
+          { type: "response.content_part.done", item_id: item.id, content_index: 0, part: first },
+          { type: "response.output_text.done", item_id: item.id, content_index: 1, text: second.text },
+          { type: "response.output_item.done", item },
+          { type: "response.completed", response: { id: "resp_final", output: [item] } },
+        ))),
+      )
+
+      expect(response.message.content).toMatchObject([
+        { type: "text", text: first.text },
+        { type: "text", text: second.text },
+      ])
+      expect(response.events.filter(LLMEvent.is.textStart)).toHaveLength(2)
+      expect(response.events.filter(LLMEvent.is.textEnd)).toHaveLength(2)
+      expect(response.events.filter(LLMEvent.is.toolCall)).toEqual([])
+    }),
+  )
+
+  it.effect("rejects final text that contradicts already streamed text without rewriting it", () =>
+    Effect.gen(function* () {
+      const events: LLMEvent[] = []
+      const error = yield* LLMClient.stream(request).pipe(
+        Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+        Effect.provide(fixedResponse(sseEvents(
+          { type: "response.output_text.delta", item_id: "msg_final", delta: "First" },
+          { type: "response.output_text.done", item_id: "msg_final", text: "Different" },
+          { type: "response.completed", response: { id: "resp_final" } },
+        ))),
+        Effect.flip,
+      )
+
+      expect(error.reason).toMatchObject({ _tag: "InvalidProviderOutput" })
+      expect(events.filter(LLMEvent.is.textDelta).map((event) => event.text)).toEqual(["First"])
+      expect(events.filter(LLMEvent.is.finish)).toEqual([])
+    }),
+  )
+
+  it.effect("does not repeat streamed tool calls while reconciling the completed response", () =>
+    Effect.gen(function* () {
+      const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: "{}" }
+      const response = yield* LLMClient.generate(request).pipe(
+        Effect.provide(fixedResponse(sseEvents(
+          { type: "response.output_item.done", item: call },
+          { type: "response.completed", response: { id: "resp_final", output: [
+            call,
+            { type: "message", id: "msg_final", content: [{ type: "output_text", text: "Done" }] },
+          ] } },
+        ))),
+      )
+
+      expect(response.text).toBe("Done")
+      expect(response.events.filter(LLMEvent.is.toolCall)).toMatchObject([{ id: "call_1", name: "lookup", input: {} }])
+      expect(response.events.filter(LLMEvent.is.stepFinish)).toHaveLength(1)
+      expect(response.events.filter(LLMEvent.is.finish)).toHaveLength(1)
+    }),
+  )
+
   // OpenAI's documented stream orders output text within one message item; no
   // provider-valid same-kind overlap is evidenced, so done boundaries close it.
   it.effect("closes sequential output messages before starting the next", () =>
@@ -1936,6 +2096,73 @@ describe("OpenAI Responses route", () => {
         opaque,
         { role: "user", content: [{ type: "input_text", text: "After compaction." }] },
       ])
+    }),
+  )
+
+  it.effect("keeps retained users before an installed Codex remote checkpoint and uses the latest later boundary", () =>
+    Effect.gen(function* () {
+      const first = { type: "reasoning" as const, text: "", providerMetadata: { openai: { opaqueCompactionItem: { type: "compaction", id: "old", encrypted_content: "old" } } } }
+      const remote = { type: "reasoning" as const, text: "", providerMetadata: { openai: { remoteCompactionV2: true, opaqueCompactionItem: { type: "compaction", id: "remote", encrypted_content: "remote" } } } }
+      const direct = Model.update(model, { route: model.route.with({ id: "openai-codex-responses" }) })
+      const request = LLM.request({
+        model: direct,
+        messages: [Message.assistant([first]), Message.user("Retained real user"), Message.assistant([remote]), Message.user("Continue")],
+        providerOptions: { openai: { store: false } },
+      })
+      const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(request)
+      expect(prepared.body.input).toMatchObject([
+        { role: "user", content: [{ type: "input_text", text: "Retained real user" }] },
+        { type: "compaction", id: "remote", encrypted_content: "remote" },
+        { role: "user", content: [{ type: "input_text", text: "Continue" }] },
+      ])
+    }),
+  )
+
+  it.effect("selects a Copilot stateless compaction boundary for the shared context gate", () => Effect.sync(() => {
+    const request = LLM.request({
+      model: Model.update(model, { route: model.route.with({ id: "ai-sdk:@ai-sdk/github-copilot" }) }),
+      messages: [
+        Message.user("Old prefix"),
+        Message.assistant([{ type: "reasoning", text: "", providerMetadata: {
+          copilot: { opaqueCompactionItem: { type: "compaction", encrypted_content: "opaque" } },
+        } }]),
+        Message.user("New suffix"),
+      ],
+      providerOptions: { copilot: { store: false } },
+    })
+    expect(OpenAIResponses.pruneMessagesForServerCompaction(request).length).toBe(2)
+  }))
+
+  it.effect("lowers the Codex remote-v2 trigger only on a Codex route", () =>
+    Effect.gen(function* () {
+      const trigger = Message.make({ role: "user", content: [], native: { openai: { compactionTrigger: true } } })
+      const codex = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(LLM.request({
+        model: Model.update(model, { route: model.route.with({ id: "openai-codex-responses" }) }),
+        messages: [Message.user("Earlier context"), trigger],
+        providerOptions: { openai: { parallelToolCalls: true } },
+      }))
+      expect(codex.body.input.at(-1)).toEqual({ type: "compaction_trigger" })
+      expect(codex.body.parallel_tool_calls).toBe(true)
+      const publicRoute = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(LLM.request({
+        model,
+        messages: [trigger],
+      })).pipe(Effect.flip)
+      expect(publicRoute).toBeInstanceOf(LLMError)
+    }),
+  )
+
+  it.effect("distinguishes completed remote compaction from incomplete response settlement", () =>
+    Effect.gen(function* () {
+      const codex = Model.update(model, { route: model.route.with({ id: "openai-codex-responses" }) })
+      const request = LLM.request({ model: codex, messages: [Message.make({ role: "user", content: [], native: { openai: { compactionTrigger: true } } })] })
+      const completed = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(sseEvents(
+        { type: "response.completed", response: {} },
+      ))))
+      const incomplete = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(sseEvents(
+        { type: "response.incomplete", response: {} },
+      ))))
+      expect(completed.events.find(LLMEvent.is.stepFinish)?.providerMetadata?.openai?.remoteCompactionCompleted).toBe(true)
+      expect(incomplete.events.find(LLMEvent.is.stepFinish)?.providerMetadata?.openai?.remoteCompactionCompleted).toBe(false)
     }),
   )
 

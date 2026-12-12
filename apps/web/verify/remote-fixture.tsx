@@ -8,11 +8,13 @@
  * run without a hosted relay or credentials.
  */
 import { render } from "solid-js/web"
+import { onMount } from "solid-js"
 import { RouterProvider } from "../src/router/router"
 import { ThemeProvider } from "../src/theme/theme-store"
-import { RemoteProvider } from "../src/remote/context"
-import { RemoteShell } from "../src/remote/ui/shell"
+import { App } from "../src/app"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
+import { createRemoteTransport } from "../src/remote/transport"
+import { OFFICE_PREFERENCES_KEY, WORKSPACE_PRESENTATION_KEY } from "../src/remote/office/storage"
 import type { RemoteHttp, RemoteHttpResult } from "../src/remote/http"
 import type {
   RemoteRequestOutcome,
@@ -21,6 +23,7 @@ import type {
   RemoteTransportStatus,
 } from "../src/remote/transport"
 import type { RemoteDeviceInfo, RemoteOperation } from "@ycoding-ai/remote"
+import { remoteScenario } from "./remote-scenarios"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/site.css"
@@ -43,19 +46,33 @@ let devices: readonly RemoteDeviceInfo[] = [
 ]
 
 const accountParams = new URLSearchParams(window.location.search)
+if (accountParams.get("presentation") !== "keep") {
+  window.localStorage.setItem(WORKSPACE_PRESENTATION_KEY, accountParams.get("presentation") === "office" ? "office" : "conversation")
+  window.localStorage.removeItem(OFFICE_PREFERENCES_KEY)
+}
+const relayURL = accountParams.get("relay")
+const relayAddress = relayURL === null ? undefined : new URL(relayURL)
+if (relayAddress !== undefined && (relayAddress.protocol !== "ws:" || relayAddress.hostname !== "127.0.0.1")) throw new Error("Verification relay must be loopback")
+const remoteScenarioData = remoteScenario(accountParams)
 /** `?account=pending|signedout|unavailable` plus `?accountDelay=<ms>` for a slow answer. */
-const accountMode = accountParams.get("account") ?? "ok"
+const accountMode = remoteScenarioData?.account ?? accountParams.get("account") ?? "ok"
 const accountDelayMs = Number(accountParams.get("accountDelay") ?? 0)
 /** `?connection=offline` selects a signed-in device whose open relay has no local agent. */
-const connectionMode = accountParams.get("connection") ?? "open"
+const connectionMode = remoteScenarioData?.connection ?? accountParams.get("connection") ?? "open"
 /** `?form=all` adds every native field kind for browser verification. */
 const formMode = accountParams.get("form") ?? "question"
 /** Delays native Form settlement so the browser can observe disabled duplicate controls. */
 const formDelayMs = Number(accountParams.get("formDelay") ?? 0)
 /** `?formOutcome=unknown` leaves the native Form mutation unresolved without replay. */
 const formOutcome = accountParams.get("formOutcome")
+const promptOutcome = accountParams.get("promptOutcome")
 const deviceMode = accountParams.get("devices")
-const emptyBackend = accountParams.get("sessions") === "empty"
+const emptyBackend = remoteScenarioData?.emptyBackend ?? accountParams.get("sessions") === "empty"
+const fixtureTheme = accountParams.get("theme") ?? remoteScenarioData?.theme
+if (fixtureTheme !== undefined) localStorage.setItem("ycoding.theme", fixtureTheme)
+if (remoteScenarioData !== undefined) devices = remoteScenarioData.devices
+const machineName = accountParams.get("machineName")
+if (machineName !== null) devices = devices.map((device, index) => index === 0 ? { ...device, name: machineName } : device)
 if (deviceMode === "none") devices = []
 if (deviceMode === "offline") devices = devices.map((device) => ({ ...device, online: false }))
 if (deviceMode === "revoked") devices = devices.map((device) => ({ ...device, status: "revoked", online: false }))
@@ -67,7 +84,7 @@ const syntheticHttp: RemoteHttp = {
     if (accountMode === "signedout") return { ok: false, status: 401, message: "unauthorized", kind: "http" }
     if (accountMode === "unavailable")
       return { ok: false, status: 200, message: "The response was not an API document", kind: "unexpected-body" }
-    return ok({ user: { id: "user_fixture" }, session: { expiresAt: Date.now() + 86_400_000 }, devices })
+    return ok({ user: { id: remoteScenarioData?.accountID ?? "user_fixture" }, session: { expiresAt: Date.now() + 86_400_000 }, devices })
   },
   devices: async () => ok(devices),
   createEnrollment: async () =>
@@ -81,11 +98,13 @@ const syntheticHttp: RemoteHttp = {
   logout: async () => ok(undefined),
 }
 
-const sessions = [
-  { id: sessionID, title: "Stream remote output safely", agent: "god", model, time: { created: ago(42), updated: ago(1) }, running: true },
+const defaultSessions = [
+  { id: sessionID, title: "Stream remote output safely", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(42), updated: ago(1) }, running: true },
   { id: "ses_archived", title: "Archived: release notes", time: { created: ago(300), updated: ago(280), archived: ago(280) } },
   { id: "ses_child", title: "Child: fix flaky suite", parentID: sessionID, time: { created: ago(30), updated: ago(4) } },
 ]
+const sessions = remoteScenarioData?.sessions ?? defaultSessions
+const inventoryCount = Math.min(15_000, Math.max(0, Number(accountParams.get("inventoryCount") ?? 0) || 0))
 
 const longOutput = Array.from({ length: 60 }, (_, index) => `line ${index + 1}: bun test test/remote-sync.test.ts --filter case-${index}`).join("\n")
 
@@ -113,7 +132,7 @@ const byteLength = (text: string) => new TextEncoder().encode(text).length
  */
 const unbrokenCommand = `printf REMOTE_DENIAL_MUST_NOT_RUN_${"0123456789abcdef".repeat(8)}`
 
-const messages = [
+const defaultMessages = [
   { id: "msg_user", type: "user", text: "Refactor the session sync and run the targeted tests.", time: { created: ago(40), consumed: ago(39) } },
   {
     id: "msg_assistant",
@@ -286,6 +305,7 @@ const messages = [
     time: { created: ago(2), completed: ago(2) },
   },
 ]
+const messages = remoteScenarioData?.messages ?? defaultMessages
 
 const permission = { id: "per_fixture", sessionID, action: "shell", resources: ["bun test *"], metadata: {} }
 const guardrail = {
@@ -299,6 +319,8 @@ const guardrail = {
   standard: true,
   hardReview: true,
 }
+const permissions = remoteScenarioData?.permissions ?? [permission]
+const guardrails = remoteScenarioData?.guardrails ?? [guardrail]
 const form = {
   id: "frm_fixture",
   sessionID,
@@ -358,15 +380,44 @@ type Fixture = {
   readonly store: RemoteStore
   readonly drop: () => void
   readonly stream: () => void
+  readonly team: () => void
   readonly formRequests: () => readonly { readonly operation: string; readonly input: Readonly<Record<string, unknown>> | undefined }[]
+  readonly mutationRequests: () => readonly { readonly operation: string; readonly input: Readonly<Record<string, unknown>> | undefined }[]
+  readonly inventoryRequests: () => number
+  readonly operationReport: () => { readonly transports: number; readonly operations: Readonly<Record<string, number>> }
 }
 
 function createFixtureStore(): Fixture {
   let handlers: RemoteTransportHandlers | undefined
   let open = true
   let streamed = false
+  let nextSeq = 43
+  let teamReported = false
   let liveReads = 0
   const formRequests: { operation: string; input: Readonly<Record<string, unknown>> | undefined }[] = []
+  const mutationRequests: { operation: string; input: Readonly<Record<string, unknown>> | undefined }[] = []
+  let inventoryRequests = 0
+  let transportsCreated = 0
+  const operationCounts = new Map<string, number>()
+  const workspaces = [
+    { id: "workspace_fixture", projectID: "prj_remote", directory: "/workspace/ycoding", name: "YCoding" },
+    { id: "workspace_other", projectID: "prj_other", directory: "/workspace/other", name: "Other repository" },
+  ]
+  const createdSessions = new Map<string, {
+    id: string
+    title: string
+    projectID: string
+    location: { directory: string }
+    time: { created: number; updated: number }
+  }>()
+  const groupOf = (value: unknown) => {
+    const record = value as { readonly projectID?: string; readonly location?: { readonly directory?: string } }
+    const projectID = record.projectID ?? "prj_remote"
+    const directory = record.location?.directory ?? "/workspace/ycoding"
+    return { id: projectID === "prj_remote" && directory === "/workspace/ycoding"
+      ? "workspace_fixture" : `wsp_${projectID}_${directory.replaceAll("/", "_")}`,
+      projectID, directory, name: directory.split("/").at(-1) ?? projectID }
+  }
   /** Requests this synthetic agent has already answered; a later list read omits them. */
   const answered = new Set<string>()
   const unreplied = <T extends { readonly id: string }>(requests: readonly T[]) => requests.filter((request) => !answered.has(request.id))
@@ -413,28 +464,89 @@ function createFixtureStore(): Fixture {
   const outcome = (
     operation: RemoteOperation,
     input?: Readonly<Record<string, unknown>>,
+    targetSessionID = sessionID,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
-    if (connectionMode === "offline" && (operation === "session.list" || operation === "session.active")) {
-      return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
+    operationCounts.set(operation, (operationCounts.get(operation) ?? 0) + 1)
+    if (connectionMode === "offline") return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
+    if (operation === "session.prompt" || operation === "session.autonomy.set" || operation === "session.guardrail.reply" || operation === "session.create") {
+      mutationRequests.push({ operation, input })
     }
-    if (operation === "session.list") return { status: "ok", value: { data: emptyBackend ? [] : sessions } }
+    if (operation === "workspace.list") {
+      if (accountParams.get("workspaces") === "error" && input?.sessionsOnly !== true) return { status: "failed", error: { code: "internal_error", message: "Workspace inventory unavailable" } }
+      if (input?.sessionsOnly === true && inventoryCount > 0) return { status: "ok", value: { data: workspaces } }
+      if (input?.sessionsOnly === true) return { status: "ok", value: { data: [...new Map([...(emptyBackend ? [] : sessions), ...createdSessions.values()].map((session) => {
+        const group = groupOf(session)
+        return [group.id, group] as const
+      })).values()] } }
+      return { status: "ok", value: { data: accountParams.get("workspaces") === "empty" ? [] : workspaces } }
+    }
+    if (operation === "session.create") {
+      const workspace = workspaces.find((item) => item.id === input?.workspace)
+      if (!workspace || typeof input?.id !== "string") return { status: "failed", error: { code: "invalid_message", message: "Unknown workspace" } }
+      if (accountParams.get("creation") === "failed") return { status: "failed", error: { code: "invalid_message", message: "Workspace directory is unavailable" } }
+      const existing = createdSessions.get(input.id)
+      const created = existing ?? { id: input.id, title: "New session", projectID: workspace.projectID, location: { directory: workspace.directory }, time: { created: Date.now(), updated: Date.now() } }
+      createdSessions.set(created.id, created)
+      if (existing === undefined) setTimeout(() => handlers?.onSessions?.(), 0)
+      if (accountParams.get("creation") === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Connection closed before creation settled" } }
+      const result: RemoteRequestOutcome = { status: "ok", value: { data: created } }
+      const delay = Number(accountParams.get("creationDelay") ?? 0)
+      return delay > 0 ? new Promise((resolve) => setTimeout(() => resolve(result), delay)) : result
+    }
+    if (operation === "session.get") {
+      const info = createdSessions.get(targetSessionID) ?? sessions.find((item) => item.id === targetSessionID)
+      return info ? { status: "ok", value: { data: info } } : { status: "failed", error: { code: "session_not_allowed", message: "Session not found" } }
+    }
+    if (operation === "session.list") {
+      inventoryRequests += 1
+      if (inventoryCount > 0) {
+        const offset = Number(input?.cursor ?? 0)
+        const limit = Math.min(50, Number(input?.limit ?? 50))
+        const odd = input?.workspace === "workspace_other"
+        const sought = typeof input?.search === "string" ? Number(input.search.match(/\d+$/)?.[0]) : NaN
+        const ids = input?.status === "running" ? [14_000] : typeof input?.search === "string"
+          ? Number.isInteger(sought) && sought >= 0 && sought < inventoryCount && (input.status !== "idle" || sought !== 14_000) ? [sought] : []
+          : undefined
+        const count = ids === undefined ? odd ? Math.floor(inventoryCount / 2) : Math.ceil(inventoryCount / 2)
+          : ids.filter((id) => id % 2 === Number(odd)).length
+        const data = Array.from({ length: Math.min(limit, Math.max(0, count - offset)) }, (_, index) => {
+          const number = ids === undefined ? (offset + index) * 2 + Number(odd) : ids[offset + index]!
+          return { id: `ses_inventory_${number}`, title: `Inventory Session ${number}`, projectID: odd ? "prj_other" : "prj_remote",
+            location: { directory: odd ? "/workspace/other" : "/workspace/ycoding" }, time: { created: number, updated: inventoryCount - number } }
+        })
+        return { status: "ok", value: { data, cursor: { ...(offset > 0 ? { previous: String(Math.max(0, offset - limit)) } : {}),
+          ...(offset + data.length < count ? { next: String(offset + data.length) } : {}) } } }
+      }
+      return { status: "ok", value: { data: [...createdSessions.values(), ...(emptyBackend ? [] : sessions)]
+        .filter((session) => input?.workspace === undefined || groupOf(session).id === input.workspace) } }
+    }
     if (operation === "session.active") return { status: "ok", value: { data: { [sessionID]: { type: "running" } } } }
+    if (operation === "session.subagent.list") {
+      if (accountParams.get("team") === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } }
+      const tasks = targetSessionID === sessionID && accountParams.get("team") !== "none" ? [{
+        sessionID: "ses_child", parentID: sessionID, description: "Fix flaky suite", agent: "general", model, background: true,
+        state: teamReported ? "completed" : "running", revision: teamReported ? 2 : 1,
+        time: { created: ago(30), updated: ago(teamReported ? 0 : 4) },
+      }] : []
+      return { status: "ok", value: { data: tasks, summary: { total: tasks.length }, cursor: {} } }
+    }
     if (operation === "session.snapshot") {
       return {
         status: "ok",
         value: {
           sourceEpoch: "epoch_fixture",
-          session: sessions[0],
-          messages,
-          watermark: { type: "log.synced", aggregateID: sessionID, seq: 42 },
+          session: createdSessions.get(targetSessionID) ?? sessions.find((item) => item.id === targetSessionID),
+          messages: targetSessionID === sessionID ? messages : [],
+          watermark: { type: "log.synced", aggregateID: targetSessionID, seq: targetSessionID === sessionID ? 42 : 0 },
         },
       }
     }
     if (operation === "session.autonomy.get") {
+      if (createdSessions.has(targetSessionID)) return { status: "ok", value: { data: { mode: "normal", yolo: 0 } } }
       return {
         status: "ok",
         value: {
-          data: {
+          data: remoteScenarioData?.autonomy ?? {
             mode: "normal",
             yolo: 2,
             goal: { text: "Ship the remote workspace", status: "active", iteration: 3, noProgress: 0, maxNoProgress: 5 },
@@ -442,9 +554,18 @@ function createFixtureStore(): Fixture {
         },
       }
     }
-    if (operation === "session.permission.list") return { status: "ok", value: { data: unreplied([permission]) } }
-    if (operation === "session.guardrail.request.list") return { status: "ok", value: { data: unreplied([guardrail]) } }
-    if (operation === "session.form.list") return { status: "ok", value: formMode === "constraints" ? unreplied([constraintsForm]) : unreplied(formMode === "all" ? [form, allForm] : [form]) }
+    if (operation === "session.permission.list") return { status: "ok", value: { data: targetSessionID === sessionID ? unreplied(permissions) : [] } }
+    if (operation === "session.guardrail.request.list") return { status: "ok", value: { data: targetSessionID === sessionID ? unreplied(guardrails) : [] } }
+    if (operation === "session.form.list") return {
+      status: "ok",
+      value: targetSessionID !== sessionID ? [] : remoteScenarioData === undefined
+        ? formMode === "constraints" ? unreplied([constraintsForm]) : unreplied(formMode === "all" ? [form, allForm] : [form])
+        : unreplied(remoteScenarioData.forms),
+    }
+    if (operation === "session.fileChange.list" && accountParams.get("files") === "recorded") return {
+      status: "ok",
+      value: { data: [{ path: "src/remote/store.ts", patch: `@@ -1 +1 @@\n-old\n+${"updated".repeat(80)}<img src=x onerror=alert(1)>`, additions: 1, deletions: 1 }] },
+    }
     if (
       operation === "session.permission.reply" ||
       operation === "session.guardrail.reply" ||
@@ -462,7 +583,9 @@ function createFixtureStore(): Fixture {
       if (formID !== undefined && formDelayMs > 0) return new Promise((resolve) => setTimeout(() => resolve({ status: "ok", value: null }), formDelayMs))
       return { status: "ok", value: null }
     }
-    if (operation === "session.prompt") return { status: "ok", value: { data: { ...input, admittedSeq: 43 } } }
+    if (operation === "session.prompt") return promptOutcome === "unknown"
+      ? { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown prompt outcome" } }
+      : { status: "ok", value: { data: { ...input, admittedSeq: 43 } } }
     if (operation === "session.shell.output") return shellOutputPage(input)
     if (operation === "session.goal.set" || operation === "session.goal.stop" || operation === "session.autonomy.set") {
       return { status: "ok", value: { data: { mode: "normal", yolo: typeof input?.yolo === "number" ? input.yolo : 2 } } }
@@ -479,14 +602,27 @@ function createFixtureStore(): Fixture {
     status: (): RemoteTransportStatus => ({ kind: open ? "open" : "closed", code: open ? 1000 : 1006, reason: "", retryable: false }),
     request: async (operation, request) => {
       if (!open) return { status: "unavailable", reason: "not-connected" }
-      return outcome(operation, request?.input)
+      return outcome(operation, request?.input, request?.sessionID)
     },
   }
 
   const store = createRemoteStore({
     http: syntheticHttp,
     createTransport: (_deviceID, transportHandlers) => {
+      transportsCreated += 1
       handlers = transportHandlers
+      if (relayAddress !== undefined) {
+        const wire = createRemoteTransport({ url: relayAddress.href, handlers: transportHandlers })
+        return {
+          ...wire,
+          request: async (operation, request) => {
+            if (operation !== "session.guardrail.reply" && operation !== "session.shell.output") return outcome(operation, request?.input, request?.sessionID)
+            const result = await wire.request(operation, request)
+            if (result.status === "ok" && typeof request?.input?.requestID === "string") answered.add(request.input.requestID)
+            return result
+          },
+        }
+      }
       return transport
     },
     deviceName: () => "Studio Mac",
@@ -508,19 +644,19 @@ function createFixtureStore(): Fixture {
     streamed = true
     const steps: readonly unknown[] = [
       { type: "session.status", data: { sessionID, status: { type: "busy" } } },
-      { type: "session.step.started", durable: { aggregateID: sessionID, seq: 43, version: 1 }, data: { assistantMessageID: "msg_live", agent: "god", model } },
-      { type: "session.text.started", durable: { aggregateID: sessionID, seq: 44, version: 1 }, data: { assistantMessageID: "msg_live", ordinal: 0 } },
+      { type: "session.step.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "msg_live", agent: "god", model } },
+      { type: "session.text.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "msg_live", ordinal: 0 } },
       { type: "session.text.delta", data: { assistantMessageID: "msg_live", ordinal: 0, delta: "Streaming " } },
       { type: "session.text.delta", data: { assistantMessageID: "msg_live", ordinal: 0, delta: "through " } },
       { type: "session.text.delta", data: { assistantMessageID: "msg_live", ordinal: 0, delta: "the relay." } },
       {
         type: "session.tool.success",
-        durable: { aggregateID: sessionID, seq: 45, version: 1 },
+        durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
         data: { assistantMessageID: "msg_live", callID: "call_live", content: [{ type: "text", text: "bound output kept locally scrollable" }] },
       },
       {
         type: "session.text.ended",
-        durable: { aggregateID: sessionID, seq: 46, version: 1 },
+        durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
         data: { assistantMessageID: "msg_live", ordinal: 0, text: "Streaming through the relay with bounded tool output." },
       },
     ]
@@ -529,10 +665,39 @@ function createFixtureStore(): Fixture {
     }
   }
 
-  return { store, drop, stream, formRequests: () => formRequests }
+  const team = () => {
+    handlers?.onEvent?.(sessionID, {
+      id: "evt_team_delegate",
+      type: "session.tool.progress",
+      durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
+      data: { sessionID, assistantMessageID: "msg_team", callID: "call_subagent", structured: { sessionID: "ses_child", status: "running" } },
+    })
+    setTimeout(() => {
+      teamReported = true
+      handlers?.onEvent?.(sessionID, {
+        id: "evt_team_report",
+        type: "session.synthetic",
+        durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
+        data: {
+          sessionID,
+          messageID: "msg_team_report",
+          text: "Subagent ses_child completed.",
+          metadata: { source: "subagent_notification", childID: "ses_child", type: "completed", revision: 2 },
+        },
+      })
+    }, 400)
+  }
+
+  return {
+    store, drop, stream, team, formRequests: () => formRequests, mutationRequests: () => mutationRequests, inventoryRequests: () => inventoryRequests,
+    operationReport: () => ({ transports: transportsCreated, operations: Object.fromEntries(operationCounts) }),
+  }
 }
 
 const fixture = createFixtureStore()
+Object.assign(window, { remoteInventoryReport: () => ({ requests: fixture.inventoryRequests(), rows: fixture.store.state().sessions.length,
+  groups: fixture.store.state().sessionGroups.length, next: fixture.store.state().sessionHasNext,
+  first: fixture.store.state().sessions[0]?.id, last: fixture.store.state().sessions.at(-1)?.id }) })
 
 /** Picks the device and session a user would pick, so the fixture opens on a live workspace. */
 async function openFixtureWorkspace(store: RemoteStore) {
@@ -653,6 +818,10 @@ function remoteFormReport() {
   }
 }
 
+function remoteMutationReport() {
+  return fixture.mutationRequests()
+}
+
 ;(window as typeof window & { remoteShellOutputReport?: typeof remoteShellOutputReport }).remoteShellOutputReport =
   remoteShellOutputReport
 
@@ -660,15 +829,39 @@ function remoteFormReport() {
   remoteOverflowReport
 
 ;(window as typeof window & { remoteFormReport?: typeof remoteFormReport }).remoteFormReport = remoteFormReport
+;(window as typeof window & { remoteMutationReport?: typeof remoteMutationReport }).remoteMutationReport = remoteMutationReport
+;(window as typeof window & { remoteOperationReport?: typeof fixture.operationReport }).remoteOperationReport = fixture.operationReport
 
-const fixtureView = new URLSearchParams(window.location.search).get("view") ?? "chat"
+const fixtureView = remoteScenarioData?.view ?? new URLSearchParams(window.location.search).get("view") ?? "chat"
 const fixturePath = fixtureView === "chat" ? "/remote" : `/remote/${fixtureView}`
+window.history.replaceState(null, "", `${fixturePath}${window.location.search}`)
 
 function FixturePage() {
+  onMount(() => {
+    if (remoteScenarioData?.openControl === undefined) return
+    let attempts = 0
+    const open = () => {
+      attempts += 1
+      if (remoteScenarioData.openControl === "device") {
+        const button = document.querySelector<HTMLButtonElement>('[aria-label="Machine"]')
+        if (button !== null && !button.disabled) button.click()
+        if ((button !== null && !button.disabled) || attempts === 40) clearInterval(timer)
+        return
+      }
+      const button = [...document.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("Create enrollment code"))
+      if (button !== undefined) button.click()
+      if (button !== undefined || attempts === 40) clearInterval(timer)
+    }
+    const timer = setInterval(open, 50)
+    open()
+  })
   return (
     <div class="fixture">
       <p class="fixture__banner" role="status">
-        Synthetic fixture build — transport and account calls are local stubs. Not a real session, account, or relay.
+        {relayAddress === undefined
+          ? "Synthetic fixture build — transport and account calls are local stubs. Not a real session, account, or relay."
+          : "Verification fixture — account and session reads are synthetic; guardrail replies and shell output use a loopback relay socket."}
       </p>
       <div class="fixture__controls">
         <button type="button" class="button button--secondary button--small" onClick={() => fixture.stream()}>
@@ -677,8 +870,11 @@ function FixturePage() {
         <button type="button" class="button button--secondary button--small" onClick={() => fixture.drop()}>
           Simulate disconnect and reconnect
         </button>
+        <button type="button" class="button button--secondary button--small" onClick={() => fixture.team()}>
+          Simulate subagent handoff
+        </button>
       </div>
-      <RemoteShell path={fixturePath} />
+      <App createRemoteStore={() => fixture.store} />
     </div>
   )
 }
@@ -689,9 +885,7 @@ render(
   () => (
     <RouterProvider>
       <ThemeProvider>
-        <RemoteProvider createStore={() => fixture.store}>
-          <FixturePage />
-        </RemoteProvider>
+        <FixturePage />
       </ThemeProvider>
     </RouterProvider>
   ),

@@ -36,7 +36,7 @@ function variants(value: unknown) {
 }
 
 export function normalizeModelVariant(value: string | undefined) {
-  return value === "default" || value === "none" ? undefined : value
+  return value === "default" ? undefined : value
 }
 
 export function modelPreferenceKey(model: ModelPreferenceModel) {
@@ -44,7 +44,7 @@ export function modelPreferenceKey(model: ModelPreferenceModel) {
 }
 
 export function cycleModelVariant(current: string | undefined, variants: string[]) {
-  const named = variants.filter((variant) => variant !== "default")
+  const named = variants.filter((variant) => normalizeModelVariant(variant) !== undefined)
   if (named.length === 0) return undefined
   const value = normalizeModelVariant(current)
   if (value === undefined) return named[0]

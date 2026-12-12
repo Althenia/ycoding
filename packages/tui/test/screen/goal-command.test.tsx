@@ -11,6 +11,7 @@ import { renderScreen } from "./harness"
 // Distinct Location and Session from every other screen suite so the shared module mocks
 // installed by renderScreen cannot collide with a concurrent lane.
 const sessionID = "ses_goal_command"
+const landingSessionID = "ses_goal_command_landing"
 const directory = "/tmp/ycoding/goal-command"
 const location = { directory, project: { id: "proj_goal_command", directory } }
 const session = {
@@ -39,6 +40,10 @@ let autonomySets: Array<Record<string, unknown>> = []
 let promptRequests: Array<{ id: string; text: string; resume?: boolean }> = []
 let failNextAutonomySet = false
 let modelSwitchStarted = false
+let failNextModelSwitch = false
+let switchRequests: unknown[] = []
+let requestOrder: string[] = []
+let landingCreates = 0
 
 function resetFixture(state: SessionAutonomyState) {
   autonomyState = state
@@ -46,9 +51,25 @@ function resetFixture(state: SessionAutonomyState) {
   promptRequests = []
   failNextAutonomySet = false
   modelSwitchStarted = false
+  failNextModelSwitch = false
+  switchRequests = []
+  requestOrder = []
+  landingCreates = 0
 }
 
 const route: FetchHandler = async (url, request) => {
+  if (url.pathname === "/api/session" && request.method === "POST") {
+    landingCreates++
+    return json({ data: { ...session, id: landingSessionID } })
+  }
+  if (url.pathname === `/api/session/${landingSessionID}`) return json({ data: { ...session, id: landingSessionID } })
+  if (url.pathname === `/api/session/${landingSessionID}/autonomy`) {
+    if (request.method === "PUT") {
+      const body: unknown = await request.json()
+      if (body && typeof body === "object" && "goal" in body) autonomySets.push({ goal: body.goal })
+    }
+    return json({ data: autonomyState })
+  }
   if (url.pathname === "/api/fs/list") return json({ location, data: [] })
   if (url.pathname === "/api/location") return json(location)
   if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
@@ -56,6 +77,7 @@ const route: FetchHandler = async (url, request) => {
   if (url.pathname === `/api/session/${sessionID}/autonomy`) {
     if (request.method === "PUT") {
       const body = (await request.json()) as Record<string, unknown>
+      requestOrder.push("goal")
       autonomySets.push(body)
       if (failNextAutonomySet) {
         failNextAutonomySet = false
@@ -67,6 +89,14 @@ const route: FetchHandler = async (url, request) => {
   }
   if (url.pathname === `/api/session/${sessionID}/model` && request.method === "POST") {
     modelSwitchStarted = true
+    requestOrder.push("model")
+    const body: unknown = await request.json()
+    if (!body || typeof body !== "object" || !("model" in body)) throw new Error("missing model")
+    switchRequests.push(body.model)
+    if (failNextModelSwitch) {
+      failNextModelSwitch = false
+      return json({ error: "simulated model switch failure" }, { status: 500 })
+    }
     return new Response(null, { status: 204 })
   }
   if (url.pathname === `/api/session/${sessionID}/prompt` && request.method === "POST") {
@@ -208,6 +238,23 @@ test("replaces an active goal with the exact /goal text and never admits a promp
   }
 }, 30_000)
 
+test("creates a landing session and sets its goal with the returned session ID", async () => {
+  resetFixture({ mode: "normal", yolo: 0 })
+  const screen = await renderScreen({ width: 100, height: 69, route, settle: "Message YCoding…" })
+  try {
+    await focusComposer(screen)
+    await screen.input.typeText("/goal Investigate $reviewer and /command references")
+    await submitComposer(screen)
+    await waitFor(() => autonomySets.length > 0 || screen.frame().includes("Failed to create a session with the goal"), "landing goal result")
+
+    expect(landingCreates).toBe(1)
+    expect(autonomySets).toEqual([{ goal: "Investigate $reviewer and /command references" }])
+    expect(screen.frame()).not.toContain("Invalid session ID")
+  } finally {
+    await screen.dispose()
+  }
+}, 30_000)
+
 test("expands a tracked long paste after /goal and keeps the surrounding text", async () => {
   resetFixture(goalState("active", "Old objective"))
   const pasted = Array.from({ length: 12 }, (_, index) => `paste-line-${index}-${"x".repeat(80)}`).join("\n")
@@ -259,7 +306,7 @@ test("keeps the draft and attachment and reports an error when goal calculation 
   }
 }, 30_000)
 
-test("keeps a model selection pending while an explicit /goal changes autonomy", async () => {
+test("switches the selected variant before an explicit /goal activates its steer", async () => {
   resetFixture(goalState("active", "Old objective"))
   const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
   try {
@@ -275,9 +322,41 @@ test("keeps a model selection pending while an explicit /goal changes autonomy",
     await screen.input.typeText("/goal replace the migration plan")
     await submit(screen)
     await waitFor(() => autonomySets.length > 0, "the goal replacement")
+    expect(requestOrder).toEqual(["model", "goal"])
+    expect(switchRequests).toEqual([{ providerID: "openai", id: "gpt-5.6-terra", variant: "low" }])
     expect(autonomySets).toEqual([{ goal: "replace the migration plan" }])
-    expect(modelSwitchStarted).toBe(false)
     expect(promptRequests).toEqual([])
+  } finally {
+    await screen.dispose()
+  }
+}, 30_000)
+
+test("a rejected selected variant keeps /goal editable and does not activate a steer", async () => {
+  resetFixture(goalState("active", "Old objective"))
+  failNextModelSwitch = true
+  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  try {
+    await focusComposer(screen)
+    await screen.input.typeText("/variants")
+    await submit(screen)
+    await waitFor(() => screen.frame().includes("Select variant"), "the variant dialog")
+    screen.input.pressKey("ARROW_DOWN")
+    screen.input.pressEnter()
+    await waitFor(() => screen.frame().includes("Message YCoding…"), "the composer after selection")
+
+    await screen.input.typeText("/goal replace the migration plan")
+    await submit(screen)
+    await waitFor(() => screen.frame().includes("Model switch needs attention"), "model rejection")
+    expect(switchRequests).toEqual([{ providerID: "openai", id: "gpt-5.6-terra", variant: "low" }])
+    expect(requestOrder).toEqual(["model"])
+    expect(autonomySets).toEqual([])
+    expect(promptRequests).toEqual([])
+    expect(screen.frame()).toContain("replace the migration plan")
+
+    await submit(screen)
+    await waitFor(() => autonomySets.length > 0, "the retried goal replacement")
+    expect(requestOrder).toEqual(["model", "model", "goal"])
+    expect(switchRequests).toHaveLength(2)
   } finally {
     await screen.dispose()
   }

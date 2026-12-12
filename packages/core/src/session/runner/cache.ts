@@ -1,9 +1,10 @@
 export * as SessionRunnerCache from "./cache"
 
-import type { CachePolicy, LLMRequest } from "@ycoding-ai/ai"
+import { ToolDefinition, type CachePolicy, type LLMRequest } from "@ycoding-ai/ai"
 import { OPENAI_PROMPT_CACHE_READ_CANDIDATE_LIMIT } from "@ycoding-ai/ai/cache-policy"
 import { cacheProfile } from "@ycoding-ai/ai/cache-profile"
 import { OpenAIOptions } from "@ycoding-ai/ai/protocols/utils/openai-options"
+import { Schema } from "effect"
 import type { ConfigEfficiency } from "../../config/efficiency"
 import type { PermissionV2 } from "../../permission"
 import { Hash } from "../../util/hash"
@@ -32,6 +33,19 @@ export const systemDigest = (system: LLMRequest["system"]): string =>
       })),
     ),
   )
+
+const decodeSchema = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))
+
+export const canonicalTools = (tools: LLMRequest["tools"]): LLMRequest["tools"] =>
+  tools.map((tool) => ToolDefinition.make({
+    name: tool.name,
+    description: tool.description,
+    inputSchema: decodeSchema(canonicalJson(tool.inputSchema)),
+    ...(tool.outputSchema === undefined ? {} : { outputSchema: decodeSchema(canonicalJson(tool.outputSchema)) }),
+    ...(tool.cache === undefined ? {} : { cache: tool.cache }),
+    ...(tool.metadata === undefined ? {} : { metadata: tool.metadata }),
+    ...(tool.native === undefined ? {} : { native: decodeSchema(canonicalJson(tool.native)) }),
+  })).toSorted((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
 
 export const toolDigest = (tools: LLMRequest["tools"]): string =>
   Hash.sha256(
@@ -67,6 +81,7 @@ const PROMPT_CACHE_KEY_ROUTES = new Set([
   "openai-compatible-responses",
   "github-copilot-chat",
   "github-copilot-responses",
+  "ai-sdk:@ai-sdk/github-copilot",
   "ai-sdk:@openrouter/ai-sdk-provider",
   "openrouter",
   "openrouter-responses",
@@ -115,7 +130,6 @@ export const promptCacheNamespace = (
   )
 
 export const promptCacheKeyForGeneration = (sessionID: string, baselineKey: string, generation = 0): string => {
-  if (generation === 0) return baselineKey
   return Hash.sha256(
     canonicalJson({
       namespace: "session-prompt-cache-generation/v1",
@@ -154,6 +168,20 @@ export const efficiencySettings = (input?: ConfigEfficiency.Info): EfficiencySet
   openaiExtendedRetention: input?.prompt_cache?.openai_extended_retention ?? false,
 })
 
+// Changing a breakpoint's TTL within a Session misses every earlier cache
+// write, so one TTL is chosen per request source and never changes. Adaptive
+// gives human-paced root Sessions the one-hour bucket, which survives
+// think-time gaps. Machine-paced child Sessions and one-shot background
+// requests use the cheaper five-minute bucket.
+export const anthropicTtlSeconds = (input: {
+  readonly modelID: string
+  readonly configured: EfficiencySettings["anthropicTtl"]
+  readonly interactive: boolean
+}): 300 | 3600 => {
+  if (cacheProfile(input.modelID)?.extendedTtl !== true || input.configured === "5m") return 300
+  return input.configured === "1h" || input.interactive ? 3600 : 300
+}
+
 export interface ProviderOptionsInput extends PromptCacheNamespaceInput {
   readonly apiModelID: string
   readonly sessionID: string
@@ -183,7 +211,7 @@ const PROFILE_GATED_ANTHROPIC_CACHE_ROUTES = new Set([
 
 export const providerOptions = (input: ProviderOptionsInput, now = Date.now()) => {
   const baselineKey = promptCacheNamespace(input, now)
-  const promptCacheKey = supportsPromptCacheKey(input.routeID)
+  const wirePromptCacheKey = supportsPromptCacheKey(input.routeID)
     ? promptCacheKeyForGeneration(input.sessionID, baselineKey, input.generation)
     : baselineKey
   const providerSessionID = providerSessionNamespace({
@@ -197,12 +225,12 @@ export const providerOptions = (input: ProviderOptionsInput, now = Date.now()) =
     input.routeID === "openrouter"
   const openrouter = isOpenRouter
     ? {
-        prompt_cache_key: promptCacheKey,
+        prompt_cache_key: wirePromptCacheKey,
         session_id: providerSessionID,
-        promptCacheKey,
+        promptCacheKey: wirePromptCacheKey,
         sessionID: providerSessionID,
       }
-    : { promptCacheKey, sessionID: providerSessionID }
+    : { promptCacheKey: wirePromptCacheKey, sessionID: providerSessionID }
   const isCopilotGpt56 =
     (input.routeID === "github-copilot-chat" || input.routeID === "github-copilot-responses") &&
     OpenAIOptions.isGpt56OrLater(input.apiModelID)
@@ -217,7 +245,7 @@ export const providerOptions = (input: ProviderOptionsInput, now = Date.now()) =
     (input.openaiMode === "auto" || input.openaiMode === "explicit")
   const controlledOpenAI = openaiCacheCapability === "gpt-5.6" && breakpointOpenAI
   const openai = {
-    promptCacheKey,
+    promptCacheKey: wirePromptCacheKey,
     ...(controlledOpenAI
       ? {
           promptCacheOptions: {
@@ -231,6 +259,8 @@ export const providerOptions = (input: ProviderOptionsInput, now = Date.now()) =
         ? { promptCacheRetention: "24h" as const }
         : {}),
   }
+  const copilotClaudeChat =
+    input.routeID === "ai-sdk:@ai-sdk/github-copilot" && input.apiModelID.toLowerCase().includes("claude")
   const cache: CachePolicy | undefined = breakpointOpenAI
     ? {
         tools: false,
@@ -239,14 +269,17 @@ export const providerOptions = (input: ProviderOptionsInput, now = Date.now()) =
         // selects the newest eligible boundaries within this provider limit.
         messages: { tail: OPENAI_PROMPT_CACHE_READ_CANDIDATE_LIMIT },
       }
-    : input.anthropicTtlSeconds !== undefined &&
+    : copilotClaudeChat
+      ? { tools: false, system: true, messages: { tail: 2 } }
+      : input.anthropicTtlSeconds !== undefined &&
         ANTHROPIC_CACHE_ROUTES.has(input.routeID) &&
         (!PROFILE_GATED_ANTHROPIC_CACHE_ROUTES.has(input.routeID) ||
           cacheProfile(input.apiModelID)?.extendedTtl === true)
       ? { tools: true, system: true, messages: { tail: 2 }, ttlSeconds: input.anthropicTtlSeconds }
       : undefined
   return {
-    promptCacheKey,
+    promptCacheKey: baselineKey,
+    wirePromptCacheKey,
     systemDigest: systemDigest(input.system),
     toolDigest: toolDigest(input.tools),
     providerOptions: { openai, openrouter },

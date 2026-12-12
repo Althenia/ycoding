@@ -8,10 +8,12 @@ import {
   toolShellID,
   type ActivityItem,
   type AssistantPart,
+  type FileChangeView,
   type PendingRequestView,
   type RemoteMessageView,
   type ShellOutputFetch,
   type ShellOutputView,
+  type ToolContentBlock,
 } from "../projection"
 import { shellOutputPaging } from "../view-model"
 import { FormRequest } from "./form-request"
@@ -108,6 +110,22 @@ function ShellOutputSection(props: {
 function ToolPart(props: { readonly part: () => ToolPartView }): JSX.Element {
   const [touched, setTouched] = createSignal(false)
   const [manual, setManual] = createSignal(false)
+  const output = createMemo(() => {
+    let remaining = 4_000
+    const content = props.part().content.flatMap((block): readonly ToolContentBlock[] => {
+      if (block.kind !== "text") return [block]
+      if (remaining === 0) return []
+      const visible = block.text.slice(0, remaining)
+      remaining -= visible.length
+      return [{ ...block, text: visible }]
+    })
+    return {
+      content,
+      clientTruncated: props.part().content.reduce((length, block) => length + (block.kind === "text" ? block.text.length : 0), 0) > 4_000,
+      sourceTruncated: props.part().structured?.truncated === true ||
+        props.part().content.some((block) => block.kind === "text" && block.sourceTruncated === true),
+    }
+  })
   const expanded = () => toolPartExpanded({ touched: touched(), manual: manual(), status: props.part().status })
   const shellID = () => toolShellID(props.part())
   const statusLabel = () => {
@@ -140,7 +158,7 @@ function ToolPart(props: { readonly part: () => ToolPartView }): JSX.Element {
             <code>{props.part().inputText ?? JSON.stringify(props.part().input, null, 2)}</code>
           </pre>
         </Show>
-        <For each={props.part().content}>
+        <For each={output().content}>
           {(block) =>
             block.kind === "text" ? (
               <pre class="output" tabindex="0">
@@ -153,6 +171,12 @@ function ToolPart(props: { readonly part: () => ToolPartView }): JSX.Element {
             )
           }
         </For>
+        <Show when={output().clientTruncated}>
+          <p class="tool__note">Showing the first 4,000 characters of available tool output in this browser.</p>
+        </Show>
+        <Show when={output().sourceTruncated}>
+          <p class="tool__note">Tool output was truncated on the device.</p>
+        </Show>
         <Show when={shellID()}>
           {(id) => <ShellOutputSection shellID={id()} output={props.part().shellOutput} fetch={props.part().shellOutputFetch} />}
         </Show>
@@ -172,33 +196,57 @@ function ToolPart(props: { readonly part: () => ToolPartView }): JSX.Element {
  * open reasoning block, and the focus of the control that was used to open it.
  */
 function AssistantParts(props: { readonly parts: () => readonly AssistantPart[] }): JSX.Element {
-  const keys = createMemo(() => props.parts().map(partKey))
-  // A live key was produced by this same list, so it always resolves to a part.
-  const part = (key: string) => props.parts().find((entry) => partKey(entry) === key)!
+  const groups = createMemo(() => props.parts().reduce<{ readonly key: string; readonly parts: readonly AssistantPart[] }[]>((result, part) => {
+    if (part.kind === "reasoning" && !part.text.trim()) return result
+    const previous = result.at(-1)
+    if (part.kind === "reasoning" && previous?.parts[0]?.kind === "reasoning") {
+      result[result.length - 1] = { ...previous, parts: [...previous.parts, part] }
+      return result
+    }
+    result.push({ key: partKey(part), parts: [part] })
+    return result
+  }, []))
+  const keys = createMemo(() => groups().map((group) => group.key))
+  const group = (key: string) => groups().find((entry) => entry.key === key)!
   return (
     <For each={keys()}>
-      {(key) => <PartView part={() => part(key)} />}
+      {(key) => <PartView parts={() => group(key).parts} />}
     </For>
   )
 }
 
-function PartView(props: { readonly part: () => AssistantPart }): JSX.Element {
-  const kind = () => props.part().kind
+function PartView(props: { readonly parts: () => readonly AssistantPart[] }): JSX.Element {
+  const part = () => props.parts()[0]!
+  const reasoning = () => props.parts().map((item) => partText(item)).join("\n\n")
+  const kind = () => part().kind
   return (
     <>
       <Show when={kind() === "text"}>
-        <p class="message__text">{partText(props.part())}</p>
+        <p class="message__text">{partText(part())}</p>
       </Show>
       <Show when={kind() === "reasoning"}>
-        <details class="reasoning">
-          <summary>Reasoning</summary>
-          <p>{partText(props.part())}</p>
-        </details>
+        <ReasoningPart text={reasoning} />
       </Show>
       <Show when={kind() === "tool"}>
-        <ToolPart part={() => toolOf(props.part())!} />
+        <ToolPart part={() => toolOf(part())!} />
       </Show>
     </>
+  )
+}
+
+function ReasoningPart(props: { readonly text: () => string }): JSX.Element {
+  const [open, setOpen] = createSignal(false)
+  return (
+    <details class="reasoning" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>Reasoning <span class="reasoning__hint">Show details</span></summary>
+      <Show when={open()}>
+        <div class="reasoning__body">{props.text().split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g).filter(Boolean).map((fragment) =>
+          fragment.startsWith("**") && fragment.endsWith("**") ? <strong>{fragment.slice(2, -2)}</strong>
+            : fragment.startsWith("`") && fragment.endsWith("`") ? <code>{fragment.slice(1, -1)}</code>
+            : fragment.startsWith("*") && fragment.endsWith("*") ? <em>{fragment.slice(1, -1)}</em> : fragment,
+        )}</div>
+      </Show>
+    </details>
   )
 }
 
@@ -214,20 +262,19 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView })
             <Show when={userDelivery(props.message()) === "queue"}>
               <span class="message__hint">queued</span>
             </Show>
-            <Show when={userState(props.message()) === "pending"}>
-              <span class="message__hint">pending</span>
-            </Show>
-            <Show when={userState(props.message()) === "promoted"}>
-              <Icon name="check" size={14} />
-            </Show>
           </div>
           <p class="message__text">{userText(props.message())}</p>
+          <span class="message__receipt" aria-label={userState(props.message()) === "consumed" ? "Read by YCoding" : userState(props.message()) === "pending" ? "Pending delivery" : "Sent, not yet read"}>
+            <Show when={userState(props.message()) === "consumed"} fallback={<Show when={userState(props.message()) === "pending"} fallback={<Icon name="check" size={14} />}><span aria-hidden="true">◷</span></Show>}><span aria-hidden="true">✓✓</span></Show>
+            {userState(props.message()) === "consumed" ? "Read" : userState(props.message()) === "pending" ? "Pending" : "Sent"}
+          </span>
         </Show>
 
         <Show when={kind() === "assistant"}>
           <div class="message__meta">
             <Icon name="terminal" size={14} />
-            <span>{assistantOf(props.message())?.agent ?? "agent"}</span>
+            <span>YCoding</span>
+            <Show when={assistantOf(props.message())?.agent}><span class="message__hint">{assistantOf(props.message())?.agent}</span></Show>
             <Show when={modelLabel(assistantOf(props.message())?.model)}>
               <span class="message__hint">{modelLabel(assistantOf(props.message())?.model)}</span>
             </Show>
@@ -319,6 +366,9 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
         <header class="request__header">
           <Icon name="alert" size={16} />
           <span>Guardrail review{isHardReview(props.request()) ? " (human decision required)" : ""}</span>
+          <Show when={isHardReview(props.request())}>
+            <span class="request__badge">Human only</span>
+          </Show>
         </header>
         <p class="request__body">
           <strong>{guardrailAction(props.request())}</strong>
@@ -364,19 +414,20 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
   )
 }
 
-export function ActivityRow(props: { readonly item: ActivityItem }): JSX.Element {
+export function ActivityRow(props: { readonly item: () => ActivityItem; readonly fileChange: () => FileChangeView | undefined }): JSX.Element {
+  const [expanded, setExpanded] = createSignal(false)
   return (
-    <li class={`activity-row activity-row--${props.item.kind}`}>
+    <li class={`activity-row activity-row--${props.item().kind}`}>
       <span class="activity-row__icon" aria-hidden="true">
         <Icon
           name={
-            props.item.kind === "terminal"
+            props.item().kind === "terminal"
               ? "terminal"
-              : props.item.kind === "file"
+              : props.item().kind === "file"
                 ? "file"
-                : props.item.kind === "approval"
+                : props.item().kind === "approval"
                   ? "shield"
-                  : props.item.kind === "status"
+                  : props.item().kind === "status"
                     ? "activity"
                     : "settings"
           }
@@ -384,12 +435,20 @@ export function ActivityRow(props: { readonly item: ActivityItem }): JSX.Element
         />
       </span>
       <span class="activity-row__body">
-        <span class="activity-row__title">{props.item.title}</span>
-        <Show when={props.item.detail}>
-          <span class="activity-row__detail">{props.item.detail}</span>
+        <span class="activity-row__title">{props.item().title}</span>
+        <Show when={props.item().detail}>
+          <span class="activity-row__detail">{props.item().detail}</span>
+        </Show>
+        <Show when={props.fileChange()}>
+          <button type="button" class="button button--ghost button--small activity-row__view" aria-expanded={expanded()} aria-label={`${expanded() ? "Hide" : "View"} diff for ${props.fileChange()?.path}`} onClick={() => setExpanded(!expanded())}>
+            {expanded() ? "Hide diff" : "View diff"}
+          </button>
         </Show>
       </span>
-      <span class="activity-row__status">{props.item.status}</span>
+      <span class="activity-row__status">{props.item().status}</span>
+      <Show when={expanded() && props.fileChange()}>
+        {(change) => <pre class="output activity-row__patch" tabindex="0"><code>{change().patch || "No patch recorded."}</code></pre>}
+      </Show>
     </li>
   )
 }
