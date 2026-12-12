@@ -1261,6 +1261,7 @@ pub(crate) fn message_overlay(
         .p_1()
         .rounded(px(8.))
         .bg(rgb(palette.sheet))
+        .shadow(super::desk::raised(palette))
         .border_1()
         .border_color(rgb(palette.subtle))
         .text_color(rgb(palette.ink))
@@ -1350,7 +1351,7 @@ pub(crate) fn message_overlay(
             gpui::anchored()
                 .position(position + gpui::point(OVERLAY_OFFSET, OVERLAY_OFFSET))
                 .snap_to_window_with_margin(px(8.))
-                .child(menu),
+                .child(crate::gpui_host::motion::enter(menu, "message-menu-in")),
         )
         .with_priority(1)
         .into_any_element(),
@@ -1380,6 +1381,7 @@ pub(crate) fn feedback_view(
                     .py_1()
                     .rounded(px(6.))
                     .bg(rgb(palette.sheet))
+                    .shadow(super::desk::raised(palette))
                     .border_1()
                     .border_color(rgb(if error {
                         palette.danger_graphic

@@ -4626,10 +4626,10 @@ impl App {
                                     return Action::Switch(message);
                                 }
                             }
-                            Hit::Toggle {
-                                message, target, ..
-                            } if target == "subagent-task" => {
-                                if let Some(next) = crate::composer::picker_task(self, &message) {
+                            Hit::SubagentTask { id, right } => {
+                                if col < right
+                                    && let Some(next) = crate::composer::picker_task(self, &id)
+                                {
                                     return self.compose(next);
                                 }
                             }
@@ -15397,14 +15397,14 @@ mod tests {
         assert_eq!(first, at(&mut app, 1_100));
         assert_ne!(
             first,
-            at(&mut app, 1_160),
+            at(&mut app, 1_250),
             "running Sessions spin on the step"
         );
         app.apply_settings(crate::settings::Settings::with(
             json!({"animations": false}),
         ));
         let still = at(&mut app, 1_000);
-        assert_eq!(still, at(&mut app, 1_160));
+        assert_eq!(still, at(&mut app, 1_250));
         assert_eq!(still, at(&mut app, 9_000));
         let lines = still
             .lines
@@ -15433,7 +15433,7 @@ mod tests {
         ]})));
         let idle = at(&mut app, 1_000);
         assert!(idle.lines.iter().any(|line| line.text.contains("Scout")));
-        assert_eq!(idle, at(&mut app, 1_160));
+        assert_eq!(idle, at(&mut app, 1_250));
         assert_eq!(idle, at(&mut app, 9_000));
     }
 
@@ -19062,17 +19062,17 @@ mod tests {
         assert_eq!(
             style.background_color,
             Some(crate::style::Color::Rgb {
-                r: 0xf6,
-                g: 0xf3,
-                b: 0xec
+                r: 251,
+                g: 249,
+                b: 244
             })
         );
         assert_eq!(
             style.foreground_color,
             Some(crate::style::Color::Rgb {
-                r: 0x18,
-                g: 0x16,
-                b: 0x13
+                r: 27,
+                g: 28,
+                b: 25
             })
         );
     }
@@ -22401,11 +22401,11 @@ mod tests {
             assert!(!frame0.contains("send error"), "{case}: {frame0}");
             assert!(!frame0.contains("Send not confirmed"), "{case}: {frame0}");
 
-            app.transcript.clock = Some(160);
+            app.transcript.clock = Some(250);
             let frame1 = image_frame(&app);
             assert!(frame1.contains(".●."), "{case}: {frame1}");
 
-            app.transcript.clock = Some(320);
+            app.transcript.clock = Some(500);
             let frame2 = image_frame(&app);
             assert!(frame2.contains("●.."), "{case}: {frame2}");
 
@@ -22445,7 +22445,7 @@ mod tests {
 
         assert_ne!(view::session_status(&app, 0).label, "send error");
         app.transcript.still = false;
-        app.transcript.clock = Some(160);
+        app.transcript.clock = Some(250);
         let rendered = image_frame(&app);
         assert!(rendered.contains("timeout check"), "{rendered}");
         assert!(rendered.contains(".●."), "{rendered}");
@@ -22662,8 +22662,8 @@ mod tests {
         assert_eq!(
             consumed.color,
             crate::style::Color::Rgb {
-                r: 130,
-                g: 180,
+                r: 173,
+                g: 198,
                 b: 255
             }
         );

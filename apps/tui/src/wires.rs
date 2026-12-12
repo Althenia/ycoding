@@ -150,12 +150,18 @@ impl Curve {
 /// A fluid sweep from `start` to `end`: horizontal where it leaves and where it arrives, with a
 /// gentle bow through the middle that the seed picks, so wires from one raiser fan out instead of
 /// stacking.
-pub(crate) fn sweep(start: Cell, end: Cell, seed: u64) -> Curve {
+pub(crate) fn sweep(start: Cell, end: Cell, seed: u64, top: usize) -> Curve {
     let from = (start.0 as f64 * 2.0 + 0.5, centre(start).1);
     let to = ((end.0 as f64 + 1.0) * 2.0 - 0.5, centre(end).1);
     let sign = if seed & 1 == 0 { 1.0 } else { -1.0 };
     let bow = sign * (1 + (seed >> 8) % 3) as f64 * 4.0;
-    let middle = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0 + bow);
+    let mid_y = (from.1 + to.1) / 2.0;
+    let bow = if mid_y + bow < top as f64 * 4.0 {
+        bow.abs()
+    } else {
+        bow
+    };
+    let middle = ((from.0 + to.0) / 2.0, mid_y + bow);
     let mut points = Vec::new();
     for (a, b) in [(from, middle), (middle, to)] {
         let reach = (b.0 - a.0) / 2.0;

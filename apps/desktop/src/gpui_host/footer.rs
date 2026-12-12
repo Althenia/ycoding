@@ -1,7 +1,3 @@
-//! The status footer: one quiet row under every page that carries the Session's agent, model,
-//! autonomy and resource state on the left and its context, cache, Usage and Commands on the
-//! right. Every value comes from a reported read; a missing value is omitted or `unreported`.
-
 use gpui::{FontWeight, Stateful};
 
 use super::*;
@@ -11,7 +7,7 @@ use crate::{
     ui::{SpeedTier, TeamChild},
 };
 
-const GAP: f32 = 24.;
+const GAP: f32 = 18.;
 const CHAR: f32 = 7.3;
 const INSET: f32 = 20.;
 
@@ -85,8 +81,6 @@ pub(crate) struct Facts<'a> {
     pub update: Option<ui::UpdateNotice>,
 }
 
-/// Left and right footer items. The left side lists agent, model, approval, execution, Goal,
-/// defer, subagents and shells; the right side lists context, cache, Usage and Commands.
 pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
     let mut left = vec![Item::new(
         "composer-agent",
@@ -114,6 +108,15 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
         });
         left.push(model);
     }
+    let mut right = Vec::new();
+    if let Some(notice) = &facts.update {
+        right.push(Item::new(
+            "footer-update",
+            None,
+            notice.label(),
+            Tone::Accent,
+        ));
+    }
     match facts.policy {
         Some(policy) => {
             let (goal, approval, _) = SessionPolicy::labels(Some(policy));
@@ -134,7 +137,7 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
                 },
             ));
             let goal = goal.strip_prefix("Goal · ").unwrap_or(&goal).to_lowercase();
-            left.push(Item::new(
+            right.push(Item::new(
                 "composer-goal",
                 Some("Goal"),
                 goal,
@@ -144,7 +147,7 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
                     Tone::Plain
                 },
             ));
-            left.push(Item::new(
+            right.push(Item::new(
                 "footer-defer",
                 Some("defer"),
                 if policy.deferred { "on" } else { "off" },
@@ -171,7 +174,7 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
             .iter()
             .filter(|child| matches!(child.status.as_str(), "running" | "busy" | "pending"))
             .count();
-        left.push(Item::new(
+        right.push(Item::new(
             "footer-subagents",
             Some("subagents"),
             active.to_string(),
@@ -179,24 +182,15 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
         ));
     }
     if let Some(shells) = facts.shells {
-        left.push(Item::new(
+        right.push(Item::new(
             "footer-shells",
             Some("shells"),
             shells.to_string(),
             Tone::Strong,
         ));
     }
-    let mut right = Vec::new();
-    if let Some(notice) = &facts.update {
-        right.push(Item::new(
-            "footer-update",
-            None,
-            notice.label(),
-            Tone::Accent,
-        ));
-    }
     if let Some(hit) = facts.cache_tenths {
-        right.extend([
+        left.extend([
             Item::new(
                 "companion-context",
                 Some("ctx"),
@@ -395,7 +389,7 @@ impl Desktop {
                 row.child(
                     div()
                         .text_color(rgb(match bolt {
-                            Bolt::Fast => palette.accent_graphic,
+                            Bolt::Fast => palette.current_ink,
                             Bolt::Ultrafast => palette.note_graphic,
                             Bolt::Standard => palette.tertiary_ink,
                         }))
@@ -465,9 +459,17 @@ impl Desktop {
             .justify_between()
             .h(px(36.))
             .px(px(INSET - 4.))
-            .bg(rgb(palette.canvas))
-            .border_t_1()
-            .border_color(rgb(palette.divider))
+            .relative()
+            .bg(rgb(palette.chrome))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(rgb(palette.divider)),
+            )
             .font_family("Menlo")
             .text_size(px(12.))
             .line_height(px(16.))
@@ -558,17 +560,22 @@ mod tests {
                 "ϟ claude-opus high",
                 "Approval: Always Ask",
                 "Sandboxed",
-                "Goal off",
-                "defer off",
-                "subagents 1",
-                "shells 1",
+                "ctx 33%",
+                "cache unreported",
             ]
         );
         assert_eq!(left[1].bolt, Some(Bolt::Fast));
         assert_eq!(left[3].tone, Tone::Sage);
         assert_eq!(
             texts(&right),
-            ["ctx 33%", "cache unreported", "Usage", "Commands"]
+            [
+                "Goal off",
+                "defer off",
+                "subagents 1",
+                "shells 1",
+                "Usage",
+                "Commands",
+            ]
         );
     }
 
@@ -578,13 +585,13 @@ mod tests {
         assert_eq!(texts(&left), ["Default agent"]);
         assert!(left.iter().all(|item| item.id != "composer-model"));
         assert_eq!(texts(&right), ["Usage", "Commands"]);
-        let (_, session) = items(&Facts {
+        let (session, _) = items(&Facts {
             cache_tenths: Some(None),
             ..Facts::default()
         });
         assert_eq!(
             texts(&session),
-            ["ctx unreported", "cache unreported", "Usage", "Commands"]
+            ["Default agent", "ctx unreported", "cache unreported"]
         );
         assert!(
             texts(&left)
@@ -604,8 +611,8 @@ mod tests {
         });
         let execution = left.iter().find(|item| item.id == "composer-execution");
         assert_eq!(execution.map(|item| item.tone), Some(Tone::Caution));
-        assert!(texts(&left).contains(&"defer on".to_owned()));
-        assert_eq!(right[1].text(), "cache 81%");
+        assert!(texts(&right).contains(&"defer on".to_owned()));
+        assert_eq!(left.last().unwrap().text(), "cache 81%");
     }
 
     #[test]

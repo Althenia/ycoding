@@ -5,11 +5,7 @@ use crate::{
     terminal::{self, Editor, Key, Line},
 };
 
-const FORMFIELD: Color = Color::Rgb {
-    r: 154,
-    g: 166,
-    b: 190,
-};
+const FORMFIELD: Color = crate::chrome::LABEL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Glyph {
@@ -431,7 +427,7 @@ fn option_row(width: usize, grid: Grid, item: &Item, active: bool) -> Line {
     let bg = if active { SELECTED } else { PANEL };
     let mut cells = Vec::new();
     if active {
-        cells.push((1, "▌".to_owned(), style(INFO, bg, false)));
+        cells.push((1, "▌".to_owned(), style(crate::chrome::ACTIVE, bg, false)));
     }
     if let Some(state) = item.state {
         let (symbol, color) = state.symbol();
@@ -537,7 +533,7 @@ pub(crate) fn prompt(
         row(
             panel,
             vec![
-                (3, "▌".into(), style(dialog::INFO, PANEL, false)),
+                (3, "▌".into(), style(crate::chrome::ACTIVE, PANEL, false)),
                 (6, "Search".into(), style(SUBDUED, PANEL, false)),
             ],
         ),

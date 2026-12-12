@@ -12,6 +12,7 @@ describe("public landing copy", () => {
       ],
     })
     expect(SITE.installing.command).toBe("curl -fsSL https://ycoding.althenia.app/install.sh | sh")
+    expect(SITE.installing.platforms).toEqual(["macOS · Apple Silicon"])
     expect(SITE.features.map((feature) => feature.title)).toEqual([
       "Durable Sessions",
       "Explicit autonomy",

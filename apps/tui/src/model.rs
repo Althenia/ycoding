@@ -168,6 +168,7 @@ struct Picker {
     view: crate::dialog::View,
     checked: Vec<usize>,
     viewport: usize,
+    preview: Option<(String, String, String)>,
 }
 
 fn picker_width(size: (usize, usize)) -> usize {
@@ -197,6 +198,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     let width = picker_width(size);
     let first_catalog = choices.iter().position(|choice| choice.catalog);
     let mut checked = Vec::new();
+    let mut preview = None;
     let options = choices
         .into_iter()
         .enumerate()
@@ -231,6 +233,16 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 {
                     model["limit"]["context"] = json!(capacity as u64);
                 }
+            }
+            if index == selected
+                && size.0 >= 136
+                && let Pick::Model(model) = &choice.pick
+            {
+                preview = Some((
+                    field(model, "providerID").unwrap_or_default().to_owned(),
+                    field(model, "id").unwrap_or_default().to_owned(),
+                    context_window(model, None),
+                ));
             }
             let footer = if matches!(stage, Stage::Variant(..)) {
                 String::new()
@@ -295,6 +307,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
         options,
         view,
         checked,
+        preview,
         viewport,
     })
 }
@@ -317,6 +330,7 @@ fn render_picker(
         options,
         view,
         checked,
+        preview,
         viewport,
     } = picker;
     let crate::session::Modal::Models { stage, .. } = &app.modal else {
@@ -375,6 +389,20 @@ fn render_picker(
             .map(|(column, _)| (column, 1))
             .filter(|_| size.1 >= 2);
     }
+    if let Some((provider, id, context)) = preview
+        && let Some(selected) = options.get(select.selected)
+    {
+        panel.inspect(
+            size,
+            "MODEL DETAILS",
+            &selected.title,
+            &[
+                ("PROVIDER", provider),
+                ("MODEL ID", id),
+                ("CONTEXT", context),
+            ],
+        );
+    }
     let original = (panel.x, panel.y);
     (panel.x, panel.y) = crate::dialog::centered_origin(size, panel.width, panel.lines.len());
     if let Some((column, row)) = &mut panel.cursor {
@@ -417,7 +445,7 @@ pub(crate) fn hit(
 ) -> Option<usize> {
     let picker = dialog_state(app, size)?;
     let panel = render_picker(app, size, &picker)?;
-    if !(panel.x..panel.x + panel.width).contains(&col) {
+    if !(panel.x..panel.x + panel.width.min(crate::dialog::PANEL_WIDTH)).contains(&col) {
         return None;
     }
     let row = row.checked_sub(panel.y)?;
@@ -1607,9 +1635,9 @@ mod tests {
         assert_eq!(
             buffer.cell((check_col as u16, low_row as u16)).unwrap().fg,
             iocraft::Color::Rgb {
-                r: 110,
-                g: 224,
-                b: 168
+                r: 98,
+                g: 220,
+                b: 173
             }
         );
         assert!(!rows[medium_row].contains('✓'));

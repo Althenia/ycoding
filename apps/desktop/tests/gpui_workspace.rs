@@ -286,6 +286,7 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
     cx.simulate_click(grid, Default::default());
     assert!(cx.debug_bounds("team-table-columns").is_none());
     let first = cx.debug_bounds("team-card-ses_first").unwrap().center();
+    assert!(cx.debug_bounds("team-content").unwrap().contains(&first));
     cx.simulate_click(first, Default::default());
     cx.update(|window, cx| {
         window.focus_next(cx);

@@ -43,6 +43,13 @@
 .settings .settings__head {
   grid-template-columns: minmax(0, 1fr);
   row-gap: var(--yc-space-2);
+  padding-inline-start: var(--yc-space-3);
+  box-shadow: inset 2px 0 0 var(--yc-line-divider);
+  transition: box-shadow var(--yc-motion-effect-dur) var(--yc-motion-ease);
+}
+
+.settings__section:focus-within > .settings__head {
+  box-shadow: inset 2px 0 0 var(--yc-accent-graphic);
 }
 
 .settings__body {
@@ -93,6 +100,7 @@
 
 .settings .filters .filters__option {
   border-radius: var(--yc-radius-control);
+  transition: color var(--yc-motion-feedback-dur) var(--yc-motion-ease), background-color var(--yc-motion-effect-dur) var(--yc-motion-ease);
 }
 
 .settings__action {
@@ -105,6 +113,7 @@
   background: transparent;
   color: var(--yc-ink);
   font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
+  transition: background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease);
 }
 
 @media (hover: hover) { .settings__action:hover { background: var(--yc-plane-hover); } }
@@ -120,6 +129,7 @@
   gap: var(--yc-space-1);
   font-size: var(--yc-size-sm);
   line-height: var(--yc-leading-sm);
+  animation: yc-motion-fade var(--yc-motion-effect-dur) var(--yc-ease-quint-out);
 }
 
 .settings__disclosure[hidden] {

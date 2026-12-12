@@ -39,6 +39,7 @@ fn main() {
         writeln!(output, "const {name}: ShellPalette = ShellPalette {{").unwrap();
         for (field, role) in [
             ("canvas", "plane-canvas"),
+            ("chrome", "plane-chrome"),
             ("sheet", "plane-sheet"),
             ("recess", "plane-recess"),
             ("dot", "line-dot"),
@@ -54,6 +55,7 @@ fn main() {
             ("warning_solid", "warning-solid"),
             ("on_warning", "on-warning"),
             ("hover", "plane-hover"),
+            ("selected", "plane-selected"),
             ("current", "accent-tonal"),
             ("current_ink", "accent-ink"),
             ("focus", "focus"),

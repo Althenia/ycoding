@@ -275,7 +275,7 @@ fn register(
             .w_full()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_1()
             .child(
                 div()
                     .flex()
@@ -287,8 +287,8 @@ fn register(
                             .min_w_0()
                             .truncate()
                             .font_family(desk::SERIF)
-                            .text_size(px(20.))
-                            .line_height(px(28.))
+                            .text_size(px(15.))
+                            .line_height(px(22.))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(palette.ink))
                             .child(name.clone()),
@@ -299,9 +299,7 @@ fn register(
             .child(
                 desk::tabular(
                     div()
-                        .pt_3()
-                        .border_t_1()
-                        .border_color(rgb(palette.divider))
+                        .pt_1()
                         .font_family(MONO)
                         .text_size(px(12.))
                         .line_height(px(16.))
@@ -322,16 +320,15 @@ fn register(
         )
         .track_focus(&list.focus[index])
         .w_full()
-        .px(px(24.))
-        .py(px(20.))
-        .rounded(px(8.))
-        .border_1()
+        .px_3()
+        .py_2()
+        .rounded_none()
+        .border_b_1()
         .border_color(rgb(palette.divider))
-        .bg(rgb(palette.sheet))
         .hover(move |style| style.bg(rgb(palette.hover)))
         .when(selected, |row| {
-            row.bg(rgb(palette.current))
-                .border_0()
+            row.bg(rgb(palette.selected))
+                .pl(px(9.))
                 .border_l(px(3.))
                 .border_color(rgb(palette.accent_graphic))
         })
@@ -340,17 +337,21 @@ fn register(
         .id("projects-register")
         .role(Role::List)
         .aria_label("Projects")
-        .w(px(380.))
+        .w(px(292.))
+        .bg(rgb(palette.chrome))
+        .border_r_1()
+        .border_color(rgb(palette.divider))
         .flex_none()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_1()
         .on_key_down(list.on_key())
         .child(
             div()
                 .flex()
                 .justify_between()
-                .px_1()
+                .px_3()
+                .py_3()
                 .child(desk::stat_label(
                     &format!("Register ({})", projects.len()),
                     palette,
@@ -370,7 +371,7 @@ fn register(
     div()
         .flex()
         .items_start()
-        .gap_6()
+        .gap_4()
         .child(list_column)
         .children(detail)
 }
@@ -396,7 +397,7 @@ fn master_line(project: &ui::ProjectGroup, palette: ShellPalette) -> Div {
         .child(
             div()
                 .text_size(px(9.))
-                .text_color(rgb(palette.accent_graphic))
+                .text_color(rgb(palette.current_ink))
                 .child("◆"),
         )
         .child("master:")
@@ -444,7 +445,7 @@ fn detail(
             None,
             Rc::new(move || action(Intent::ToggleProjectBoard(toggle.clone()))),
         )
-        .text_color(rgb(palette.accent_graphic))
+        .text_color(rgb(palette.current_ink))
         .hover(move |style| style.bg(rgb(palette.hover)))
     } else {
         super::disabled_button(button_id, label, aria).text_color(rgb(palette.tertiary_ink))
@@ -490,7 +491,7 @@ fn detail(
                     .font_family(MONO)
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.accent_graphic))
+                    .text_color(rgb(palette.current_ink))
                     .child(div().text_size(px(9.)).child("◆"))
                     .child("master")
             } else {

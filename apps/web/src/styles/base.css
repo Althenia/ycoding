@@ -507,7 +507,7 @@ kbd {
   border: var(--yc-border-width) solid var(--yc-line-field);
   border-radius: var(--yc-radius-card);
   font-size: var(--yc-size-sm);
-  transition: border-color var(--yc-dur-quick) var(--yc-ease-standard);
+  transition: border-color var(--yc-motion-feedback-dur) var(--yc-motion-ease), box-shadow var(--yc-motion-effect-dur) var(--yc-motion-ease);
 }
 
 .textarea {
@@ -539,7 +539,7 @@ kbd {
 .textarea:focus-visible {
   outline: none;
   border-color: var(--yc-focus);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--yc-focus) 24%, transparent);
+  box-shadow: var(--yc-focus-glow);
 }
 
 .input[aria-invalid="true"],
@@ -644,7 +644,7 @@ kbd {
   border-radius: var(--yc-radius-pill);
   background: var(--yc-line-field);
   display: flex;
-  transition: background-color var(--yc-dur-quick) var(--yc-ease-standard);
+  transition: background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease);
 }
 
 .switch input::after {
@@ -653,7 +653,7 @@ kbd {
   block-size: 20px;
   border-radius: 50%;
   background: var(--yc-plane-recess);
-  transition: translate var(--yc-dur-quick) var(--yc-ease-standard);
+  transition: translate var(--yc-motion-spatial-dur) var(--yc-ease-quint-out);
 }
 
 .switch input:checked {

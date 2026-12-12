@@ -82,14 +82,8 @@ impl RenderOnce for Row {
         let state = window.use_keyed_state(self.key.clone(), cx, |_, _| Disclosure::default());
         let open = state.read(cx).open;
         let withheld = state.read(cx).withheld;
-        let (muted, edge) = if matches!(
-            window.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        ) {
-            (0xa0a9b6, 0x424a55)
-        } else {
-            (0x57616f, 0xc9d0d7)
-        };
+        let palette = frame_palette();
+        let (muted, edge) = (palette.secondary_ink, palette.divider);
         let title = crate::view::safe_text(&self.title);
         let label = format!("{title} · {}", self.meta);
         let is_recall = matches!(self.notice, TranscriptNotice::Recall(_));

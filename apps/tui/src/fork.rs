@@ -147,7 +147,7 @@ fn pending(app: &App, size: (usize, usize)) -> Panel {
             .transcript
             .clock
             .unwrap_or_else(crate::session::epoch_millis);
-        let frame = SPINNER[(now / 80 % SPINNER.len() as u64) as usize];
+        let frame = SPINNER[crate::ink::step(now) % SPINNER.len()];
         vec![
             (2, frame.to_owned(), subdued),
             (4, "Forking session...".to_owned(), subdued),

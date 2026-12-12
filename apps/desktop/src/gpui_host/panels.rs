@@ -174,7 +174,7 @@ fn effort_slider(
                         .text_color(rgb(palette.secondary_ink))
                         .when(i == active, |el| {
                             el.font_weight(FontWeight::BOLD)
-                                .text_color(rgb(palette.accent_graphic))
+                                .text_color(rgb(palette.current_ink))
                         })
                         .child(label)
                 })),
@@ -350,29 +350,26 @@ impl Desktop {
                 self.sender.clone(),
                 palette,
             ),
-        )
-        .anchor_scroll(Some(self.updates_anchor.clone()));
-        let wide = window.viewport_size().width >= px(1280.);
-        let mut page = column().gap_0().child(
-            div()
-                .flex()
-                .items_start()
-                .min_w_0()
-                .when(wide, |row| row.gap_6())
-                .when(!wide, |row| row.flex_col())
-                .child(
-                    machine
-                        .when(wide, |section| section.flex_1())
-                        .when(!wide, |section| section.w_full())
-                        .border_t_0(),
-                )
-                .child(
-                    updates
-                        .when(wide, |section| section.flex_1().border_t_0())
-                        .when(!wide, |section| section.w_full()),
-                ),
         );
-
+        let mut index = Vec::new();
+        let mut link = |id: &'static str, label: &'static str, section: Stateful<Div>| {
+            let anchor = if id == "settings-updates" {
+                self.updates_anchor.clone()
+            } else {
+                gpui::ScrollAnchor::for_handle(self.settings_scroll.clone())
+            };
+            index.push(index_link(
+                format!("jump-{id}"),
+                label.to_owned(),
+                anchor.clone(),
+                palette,
+            ));
+            section.anchor_scroll(Some(anchor))
+        };
+        let mut page = column()
+            .gap_4()
+            .child(link("settings-machine", "Machine", machine))
+            .child(link("settings-updates", "Updates", updates));
         let mut appearance = column()
             .gap(px(12.))
             .child(hint(
@@ -406,11 +403,10 @@ impl Desktop {
             self.sender.clone(),
             palette,
         ));
-        page = page.child(settings_section(
+        page = page.child(link(
             "settings-appearance",
             "Appearance",
-            palette,
-            appearance,
+            settings_section("settings-appearance", "Appearance", palette, appearance),
         ));
 
         let mut attention_panel = column().gap(px(4.));
@@ -487,11 +483,10 @@ impl Desktop {
             }
             attention_panel = attention_panel.child(volumes);
         }
-        page = page.child(settings_section(
+        page = page.child(link(
             "settings-attention",
             "Attention",
-            palette,
-            attention_panel,
+            settings_section("settings-attention", "Attention", palette, attention_panel),
         ));
 
         let mut shortcuts = column().gap(px(12.));
@@ -599,67 +594,106 @@ impl Desktop {
                     .child(view::safe_text(error)),
             );
         }
-        page = page.child(settings_section(
+        page = page.child(link(
             "settings-shortcuts",
             "Keyboard shortcuts",
-            palette,
-            shortcuts,
+            settings_section(
+                "settings-shortcuts",
+                "Keyboard shortcuts",
+                palette,
+                shortcuts,
+            ),
         ));
 
         page = page
-            .child(settings_section(
+            .child(link(
                 "settings-models",
                 "Models & Providers",
-                palette,
-                div().flex().child(secondary(
-                    self.button(
-                        "settings-providers",
-                        "Open providers",
-                        None,
-                        Action::System(management::Tab::Providers),
-                    )
-                    .track_focus(&self.settings_service_focus[0]),
+                settings_section(
+                    "settings-models",
+                    "Models & Providers",
                     palette,
-                )),
+                    div().flex().child(secondary(
+                        self.button(
+                            "settings-providers",
+                            "Open providers",
+                            None,
+                            Action::System(management::Tab::Providers),
+                        )
+                        .track_focus(&self.settings_service_focus[0]),
+                        palette,
+                    )),
+                ),
             ))
-            .child(settings_section(
+            .child(link(
                 "settings-mcp",
                 "MCP",
-                palette,
-                div().flex().child(secondary(
-                    self.button(
-                        "settings-mcp",
-                        "Open MCP servers",
-                        None,
-                        Action::System(management::Tab::Mcp),
-                    )
-                    .track_focus(&self.settings_service_focus[1]),
+                settings_section(
+                    "settings-mcp",
+                    "MCP",
                     palette,
-                )),
+                    div().flex().child(secondary(
+                        self.button(
+                            "settings-mcp",
+                            "Open MCP servers",
+                            None,
+                            Action::System(management::Tab::Mcp),
+                        )
+                        .track_focus(&self.settings_service_focus[1]),
+                        palette,
+                    )),
+                ),
             ));
         if let Some(diagnostics) = backend.diagnostics {
-            page = page.child(diagnostics);
+            page = page.child(link("settings-diagnostics", "Diagnostics", diagnostics));
         }
         if let Some(permissions) = backend.permissions {
-            page = page.child(permissions);
+            page = page.child(link("settings-permissions", "Permissions", permissions));
         }
-        let page = page.child(settings_section(
+        let page = page.child(link(
             "settings-system",
-            management::TITLE,
-            palette,
-            div().flex().flex_wrap().gap_2().children(
-                management::Tab::ALL
-                    .into_iter()
-                    .filter(|tab| tab.service().is_none())
-                    .map(|tab| {
-                        secondary(
-                            self.button(tab.label(), tab.label(), None, Action::System(tab)),
-                            palette,
-                        )
-                    }),
+            "System tools",
+            settings_section(
+                "settings-system",
+                management::TITLE,
+                palette,
+                div().flex().flex_wrap().gap_2().children(
+                    management::Tab::ALL
+                        .into_iter()
+                        .filter(|tab| tab.service().is_none())
+                        .map(|tab| {
+                            secondary(
+                                self.button(tab.label(), tab.label(), None, Action::System(tab)),
+                                palette,
+                            )
+                        }),
+                ),
             ),
         ));
-        settings_page("Settings", page, palette)
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .when(window.viewport_size().width >= px(1100.), |body| {
+                body.child(section_index("settings-index", "Settings", palette).children(index))
+            })
+            .child(
+                div()
+                    .id("settings-body")
+                    .scene_probe("settings-body")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll)
+                    .child(
+                        page_column(palette)
+                            .gap_4()
+                            .child(page_head("Preferences · Runtime", "Settings", palette))
+                            .child(page.id("settings-card").scene_probe("settings-card")),
+                    ),
+            )
     }
 
     pub(super) fn focus_updates(&self, window: &mut Window, cx: &mut App) {
@@ -1466,6 +1500,7 @@ impl Desktop {
                 .gap(px(10.))
                 .px(px(18.))
                 .py(px(14.))
+                .bg(rgb(palette.chrome))
                 .border_b_1()
                 .border_color(rgb(palette.divider))
                 .child(icons::icon(icons::Icon::Search, 16., palette.secondary_ink))
@@ -1504,6 +1539,8 @@ impl Desktop {
                 .overflow_y_scroll()
                 .track_scroll(&self.model_scroll);
             let mut section = None;
+            let mut providers = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for row in &rows {
                 let recent = row.recent.is_some();
                 if section != Some(recent) {
@@ -1584,6 +1621,16 @@ impl Desktop {
                     .flatten()
                     .map(view::safe_text);
                 let sender = self.sender.clone();
+                let anchor = (!recent && seen.insert(&item.identity.provider_id)).then(|| {
+                    let anchor = gpui::ScrollAnchor::for_handle(self.model_scroll.clone());
+                    providers.push(index_link(
+                        format!("model-provider-{}", seen.len()),
+                        owner.clone(),
+                        anchor.clone(),
+                        palette,
+                    ));
+                    anchor
+                });
                 list = list.child(
                     gpui_view::action_button_with_body(
                         format!("model-{key:?}"),
@@ -1602,7 +1649,8 @@ impl Desktop {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .flex_none()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(15.))
                                             .font_weight(if selected {
                                                 FontWeight::SEMIBOLD
@@ -1632,7 +1680,7 @@ impl Desktop {
                                         .font_family(MONO)
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(palette.accent_graphic))
+                                        .text_color(rgb(palette.current_ink))
                                         .child(effort),
                                 )
                             }),
@@ -1643,6 +1691,7 @@ impl Desktop {
                         }),
                     )
                     .flex_none()
+                    .anchor_scroll(anchor)
                     .tab_stop(false)
                     .w_full()
                     .min_h(px(40.))
@@ -1652,7 +1701,7 @@ impl Desktop {
                     .rounded_none()
                     .font_weight(FontWeight::NORMAL)
                     .when(cursor, |row| {
-                        row.bg(rgb(palette.sheet))
+                        row.bg(rgb(palette.selected))
                             .border_l(px(3.))
                             .border_color(rgb(palette.accent_graphic))
                     })
@@ -1675,7 +1724,23 @@ impl Desktop {
                 .min_h_0()
                 .child(search)
                 .children(facts)
-                .child(list);
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .when(
+                            !seen.is_empty() && window.viewport_size().width >= px(880.),
+                            |columns| {
+                                columns.child(
+                                    section_index("model-providers", "Providers", palette)
+                                        .children(providers),
+                                )
+                            },
+                        )
+                        .child(list),
+                );
         }
         let Some(item) = catalog
             .items
@@ -1897,6 +1962,33 @@ impl Desktop {
         .into_any_element()
     }
 
+    pub(super) fn system_index(
+        &self,
+        tab: management::Tab,
+        palette: ShellPalette,
+    ) -> Stateful<Div> {
+        section_index("system-tabs", "System tools", palette).children(management::Tab::ALL.map(
+            |item| {
+                self.button(
+                    item.label(),
+                    item.label(),
+                    Some(item == tab),
+                    Action::System(item),
+                )
+                .flex_none()
+                .py_2()
+                .text_size(px(13.))
+                .when(item == tab, |row| {
+                    row.bg(rgb(palette.selected))
+                        .border_l_2()
+                        .border_color(rgb(palette.accent_graphic))
+                        .text_color(rgb(palette.current_ink))
+                })
+                .hover(move |style| style.bg(rgb(palette.hover)))
+            },
+        ))
+    }
+
     pub(super) fn system_panel(
         &mut self,
         tab: management::Tab,
@@ -1945,20 +2037,24 @@ impl Desktop {
                         palette,
                     )),
             );
-        let tabs =
-            segmented("system-tabs", "System tools").children(management::Tab::ALL.map(|item| {
-                segment(
-                    self.button(
-                        item.label(),
-                        item.label(),
-                        Some(item == tab),
-                        Action::System(item),
-                    ),
-                    item == tab,
-                    palette,
-                )
-            }));
-        panel = panel.child(tabs).when(!providers, |panel| {
+        if window.viewport_size().width < px(1100.) {
+            let tabs = segmented("system-tabs", "System tools").children(management::Tab::ALL.map(
+                |item| {
+                    segment(
+                        self.button(
+                            item.label(),
+                            item.label(),
+                            Some(item == tab),
+                            Action::System(item),
+                        ),
+                        item == tab,
+                        palette,
+                    )
+                },
+            ));
+            panel = panel.child(tabs);
+        }
+        panel = panel.when(!providers, |panel| {
             if state.system_busy
                 || (tab == management::Tab::RemotePairing && state.remote_pending.is_some())
             {
@@ -2591,7 +2687,14 @@ fn sessions_panel_view(
             )),
     );
 
-    let mut list = column().id("sessions-list").gap(px(2.));
+    let mut list = column()
+        .id("sessions-list")
+        .gap(px(2.))
+        .rounded(px(8.))
+        .p_2()
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .bg(rgb(palette.chrome));
     let mut empty = true;
     for row in items
         .into_iter()
@@ -3126,7 +3229,7 @@ fn segment(button: Stateful<Div>, active: bool, palette: ShellPalette) -> AnyEle
             FontWeight::NORMAL
         })
         .text_color(rgb(if active {
-            palette.accent_graphic
+            palette.current_ink
         } else {
             palette.secondary_ink
         }))
@@ -3206,8 +3309,8 @@ fn page_column(_palette: ShellPalette) -> Div {
         .max_w(px(1024.))
         .mx_auto()
         .px_6()
-        .pt(px(40.))
-        .pb(px(64.))
+        .pt(px(24.))
+        .pb(px(40.))
 }
 
 pub(super) fn page_title(text: &'static str, palette: ShellPalette) -> Div {
@@ -3223,30 +3326,72 @@ pub(super) fn page_title(text: &'static str, palette: ShellPalette) -> Div {
 pub(super) fn page_head(kicker: &str, heading: &'static str, palette: ShellPalette) -> Div {
     column()
         .gap_1()
-        .pb_2()
+        .pl_3()
+        .border_l_2()
+        .border_color(rgb(palette.accent_graphic))
         .child(
             div()
                 .font_family(MONO)
                 .text_size(px(11.))
-                .text_color(rgb(palette.tertiary_ink))
+                .text_color(rgb(palette.current_ink))
                 .child(kicker.to_uppercase()),
         )
         .child(page_title(heading, palette))
 }
 
-/// The Settings page: the page head over one card whose sections are separated by hairlines.
-fn settings_page(heading: &'static str, card: Div, palette: ShellPalette) -> Div {
-    page_column(palette)
-        .gap(px(16.))
-        .child(page_head("Preferences · Runtime", heading, palette))
-        .child(
-            shell::paper(column(), palette)
-                .id("settings-card")
-                .scene_probe("settings-card")
-                .px(px(28.))
-                .pb_2()
-                .child(card),
-        )
+fn section_index(id: &'static str, title: &'static str, palette: ShellPalette) -> Stateful<Div> {
+    column()
+        .id(id)
+        .scene_probe(id)
+        .aria_label(title)
+        .role(Role::Group)
+        .flex_none()
+        .w(px(202.))
+        .min_h_0()
+        .overflow_y_scroll()
+        .gap_1()
+        .p_2()
+        .bg(rgb(palette.chrome))
+        .border_r_1()
+        .border_color(rgb(palette.divider))
+        .child(caps(title, palette).px_2().py_3())
+}
+
+fn index_link(
+    id: String,
+    label: String,
+    anchor: gpui::ScrollAnchor,
+    palette: ShellPalette,
+) -> Stateful<Div> {
+    let keyboard = anchor.clone();
+    div()
+        .id(id.clone())
+        .scene_probe(&id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex_none()
+        .truncate()
+        .px_2()
+        .py_2()
+        .rounded(px(4.))
+        .text_size(px(13.))
+        .text_color(rgb(palette.secondary_ink))
+        .child(label)
+        .hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
+        .focus_visible(move |style| style.shadow(shell::glow(palette)))
+        .on_key_down(move |event, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                keyboard.scroll_to(window, cx);
+                cx.stop_propagation();
+            }
+        })
+        .on_click(move |_, window, cx| {
+            anchor.scroll_to(window, cx);
+            cx.stop_propagation();
+        })
 }
 
 fn settings_section(
@@ -3264,13 +3409,15 @@ fn settings_section(
         .flex_col()
         .min_w_0()
         .gap(px(12.))
-        .py(px(20.))
-        .border_t_1()
+        .p(px(20.))
+        .rounded(px(8.))
+        .bg(rgb(palette.sheet))
+        .border_1()
         .border_color(rgb(palette.divider))
         .child(
             div()
                 .font_family("Geist Pixel")
-                .text_size(px(20.))
+                .text_size(px(18.))
                 .line_height(px(28.))
                 .text_color(rgb(palette.ink))
                 .child(label),
@@ -3331,7 +3478,7 @@ pub(super) fn choice(button: Stateful<Div>, active: bool, palette: ShellPalette)
         .py_0()
         .rounded(px(6.))
         .text_size(px(12.))
-        .font_family("Menlo")
+        .font_family("Geist Pixel")
         .border_color(gpui::transparent_black())
         .font_weight(if active {
             FontWeight::BOLD
@@ -3409,7 +3556,7 @@ fn session_signal(status: &str, palette: ShellPalette) -> Div {
                 .size(px(12.))
                 .rounded_full()
                 .border_2()
-                .border_color(rgb(palette.info_graphic)),
+                .border_color(rgb(palette.accent_graphic)),
         ),
         "Idle" => slot.child(
             div()
@@ -3458,11 +3605,14 @@ fn list_row(
         .text_color(rgb(palette.ink))
         .border_1()
         .border_color(gpui::transparent_black())
+        .when(pressed == Some(true), |row| {
+            row.bg(rgb(palette.current))
+                .border_color(rgb(palette.accent_line))
+        })
         .hover(|style| {
             style
                 .bg(rgb(palette.hover))
                 .border_color(rgb(palette.subtle))
-                .shadow(shell::paper_shadow(palette))
         })
         .focus_visible(|style| {
             style
@@ -3650,16 +3800,6 @@ pub(super) fn appearance_panel(
 ) -> Div {
     use gpui::AnimationExt as _;
     let colors = presentation::shell_palette(appearance.theme, system_dark);
-    let dark = presentation::resolve_theme(appearance.theme, system_dark).0
-        == presentation::Appearance::Dark;
-    let (near_opacity, far_opacity) = if dark { (0.35, 0.5) } else { (0.08, 0.12) };
-    let elevation = vec![
-        gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(near_opacity))
-            .blur_radius(px(2.)),
-        gpui::BoxShadow::new(px(0.), px(12.), gpui::black().opacity(far_opacity))
-            .blur_radius(px(32.))
-            .spread_radius(px(-8.)),
-    ];
     let keyboard = sender.clone();
     let backdrop = sender.clone();
     let scroll = dialog.scroll.clone();
@@ -3775,12 +3915,12 @@ pub(super) fn appearance_panel(
         .aria_label("Appearance")
         .max_h_full()
         .min_h_0()
-        .rounded_lg()
+        .rounded(px(8.))
         .overflow_hidden()
         .border_1()
         .border_color(rgb(colors.subtle))
         .bg(rgb(colors.sheet))
-        .shadow(elevation)
+        .shadow(shell::paper_shadow(colors))
         .on_key_down(move |event, window, cx| {
             let modifiers = event.keystroke.modifiers;
             if modifiers.alt || modifiers.control || modifiers.platform {
@@ -3817,6 +3957,7 @@ pub(super) fn appearance_panel(
                 .flex()
                 .h(px(40.))
                 .px_4()
+                .bg(rgb(colors.chrome))
                 .border_b_1()
                 .border_color(rgb(colors.divider))
                 .justify_between()
@@ -3935,7 +4076,7 @@ fn color_scheme_choices(
                     .flex()
                     .w(px(84.))
                     .h(px(24.))
-                    .rounded_sm()
+                    .rounded(px(4.))
                     .overflow_hidden()
                     .border_1()
                     .border_color(gpui::rgb(colors.subtle))
@@ -3945,7 +4086,7 @@ fn color_scheme_choices(
                             .w(px(20.))
                             .border_r_1()
                             .border_color(gpui::rgb(colors.subtle))
-                            .bg(gpui::rgb(colors.sheet)),
+                            .bg(gpui::rgb(colors.chrome)),
                     )
                     .child(
                         div()

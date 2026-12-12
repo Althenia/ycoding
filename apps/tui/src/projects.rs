@@ -15,18 +15,18 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 
 /// The leading rows the Projects page hides under the top bar: the blank row and the title row.
 pub(crate) const PAGE_SKIP: usize = 2;
-pub(crate) const BACKGROUND: Color = rgb(17, 22, 34);
-pub(crate) const TEXT: Color = rgb(242, 239, 233);
+pub(crate) const BACKGROUND: Color = crate::chrome::BACKGROUND;
+pub(crate) const TEXT: Color = crate::chrome::TEXT;
 pub(crate) const PLAIN: Color = rgb(255, 255, 255);
-pub(crate) const QUIET: Color = rgb(182, 192, 212);
-pub(crate) const INFO: Color = rgb(130, 180, 255);
-pub(crate) const BORDER: Color = rgb(44, 58, 84);
+pub(crate) const QUIET: Color = crate::chrome::SUBDUED;
+pub(crate) const INFO: Color = crate::chrome::INFO;
+pub(crate) const BORDER: Color = crate::chrome::BORDER;
 /// A selected row or control: the raised band under ink, never a cobalt fill chip.
 pub(crate) const SELECTED: Color = crate::chrome::RAISED;
 pub(crate) const SELECTED_TEXT: Color = crate::chrome::TEXT;
-pub(crate) const SUCCESS: Color = rgb(110, 224, 168);
-pub(crate) const WARNING: Color = rgb(246, 195, 107);
-pub(crate) const ERROR: Color = rgb(255, 135, 107);
+pub(crate) const SUCCESS: Color = crate::chrome::SUCCESS;
+pub(crate) const WARNING: Color = crate::chrome::WARNING;
+pub(crate) const ERROR: Color = crate::chrome::ERROR;
 pub(crate) const TRACK: Color = rgb(37, 37, 39);
 pub(crate) const THUMB: Color = rgb(154, 158, 163);
 pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -826,7 +826,7 @@ impl Projects {
             let selected = cursor == index;
             if selected {
                 canvas.band(x, row, limit - x, SELECTED);
-                canvas.text(x, row, limit, "▌", INFO, false);
+                canvas.text(x, row, limit, "▌", crate::chrome::ACTIVE, false);
             }
             let plain = if selected { SELECTED_TEXT } else { TEXT };
             let mut at = canvas.text(inner, row, limit, "  ", plain, false);
@@ -836,7 +836,7 @@ impl Projects {
                 limit,
                 &format!("{} ", cell(&project.name, 16)),
                 plain,
-                false,
+                selected,
             );
             if status {
                 at = canvas.text(
@@ -888,7 +888,7 @@ impl Projects {
         if row < bottom {
             if cursor == len {
                 canvas.band(x, row, limit - x, SELECTED);
-                canvas.text(x, row, limit, "▌", INFO, false);
+                canvas.text(x, row, limit, "▌", crate::chrome::ACTIVE, false);
             }
 
             canvas.text(inner, row, limit, "  [n] + New project", INFO, false);

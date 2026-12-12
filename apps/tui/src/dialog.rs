@@ -6,12 +6,12 @@ pub(crate) const PANEL_WIDTH: usize = 98;
 pub(crate) const INSET_RIGHT: usize = 3;
 const BACKDROP_ALPHA: u16 = 150;
 
-pub(crate) const TEXT: Color = rgb(242, 239, 233);
-pub(crate) const SUBDUED: Color = rgb(182, 192, 212);
-pub(crate) const INFO: Color = rgb(130, 180, 255);
-pub(crate) const PANEL: Color = rgb(24, 32, 50);
-pub(crate) const FOCUSED: Color = rgb(130, 180, 255);
-pub(crate) const FOCUSED_TEXT: Color = rgb(13, 19, 32);
+pub(crate) const TEXT: Color = crate::chrome::TEXT;
+pub(crate) const SUBDUED: Color = crate::chrome::SUBDUED;
+pub(crate) const INFO: Color = crate::chrome::INFO;
+pub(crate) const PANEL: Color = rgb(29, 32, 39);
+pub(crate) const FOCUSED: Color = crate::chrome::INFO;
+pub(crate) const FOCUSED_TEXT: Color = rgb(0, 46, 106);
 /// A selected list row or focused control: the raised band under its own inks. Selection is a
 /// band and a cobalt `▌`, never a filled chip.
 pub(crate) const SELECTED: Color = crate::chrome::RAISED;
@@ -304,6 +304,44 @@ impl Panel {
         self
     }
 
+    pub(crate) fn inspect(
+        &mut self,
+        size: (usize, usize),
+        title: &str,
+        subject: &str,
+        fields: &[(&str, &str)],
+    ) {
+        if size.0 < 136 || self.lines.len() < 9 {
+            return;
+        }
+        let list = self.width;
+        self.width = (size.0 - 4).min(list + 64);
+        let mut rows = vec![
+            vec![(0, title.to_owned(), style(INFO, PANEL, true))],
+            Vec::new(),
+        ];
+        let room = self.width - list - 3 - INSET_RIGHT;
+        let body = |text: &str, bold: bool| {
+            terminal::wrap(&terminal::safe(text), room)
+                .into_iter()
+                .map(move |line| vec![(0, line, style(TEXT, PANEL, bold))])
+        };
+        rows.extend(body(subject, true).take(3));
+        for (label, value) in fields.iter().filter(|(_, value)| !value.trim().is_empty()) {
+            rows.push(Vec::new());
+            rows.push(vec![(
+                0,
+                label.to_string(),
+                style(crate::chrome::LABEL, PANEL, false),
+            )]);
+            rows.extend(body(value, false));
+        }
+        detail_pane(self, list, 2, rows);
+        for line in self.lines.iter_mut().take(2) {
+            *line = crate::chrome::line(std::mem::take(&mut line.spans), self.width, PANEL);
+        }
+    }
+
     pub(crate) fn centered(mut self, size: (usize, usize)) -> Self {
         let (x, y) = centered_origin(size, self.width, self.lines.len());
         self.cursor = self.cursor.map(|(column, row)| {
@@ -576,7 +614,7 @@ fn compact_option(width: usize, right: usize, option: &CompactOption, active: bo
     let next = 6 + terminal::cell_width(&title);
     let mut cells = Vec::new();
     if active {
-        cells.push((1, "▌".into(), style(INFO, bg, false)));
+        cells.push((1, "▌".into(), style(crate::chrome::ACTIVE, bg, false)));
     }
     cells.push((6, title, style(TEXT, bg, active)));
     if let Some(description) = &option.description {
@@ -676,7 +714,7 @@ pub(crate) fn search_field(
     lines.push(row(
         width,
         vec![
-            (3, "━━━".into(), style(INFO, PANEL, false)),
+            (3, "━━━".into(), style(crate::chrome::ACTIVE, PANEL, false)),
             (
                 6,
                 "─".repeat(right.saturating_sub(6)),
@@ -694,7 +732,11 @@ pub(crate) fn search_field(
         terminal::trim_cells(&text, room)
     };
     let mut field = vec![
-        (3, "▌".to_owned(), style(INFO, PANEL, false)),
+        (
+            3,
+            "▌".to_owned(),
+            style(crate::chrome::ACTIVE, PANEL, false),
+        ),
         (
             6,
             value,
@@ -707,16 +749,21 @@ pub(crate) fn search_field(
             field.push((right - count.len(), count, style(SUBDUED, PANEL, false)));
         }
     }
+    let cursor =
+        (!empty && width > 6).then(|| (x + 6 + filter.cursor_cells().min(room), y + lines.len()));
+    lines.push(inset_well(width, field));
+    lines.push(row(width, Vec::new()));
+    cursor
+}
+
+fn inset_well(width: usize, field: Vec<(usize, String, ContentStyle)>) -> Line {
+    let right = width.saturating_sub(INSET_RIGHT + 1);
     let line = row(width, field);
     let mut cells = terminal::cells(&line, width);
     for (ink, _) in cells.iter_mut().take(right + 1).skip(3) {
         ink.background_color = Some(crate::chrome::BAND);
     }
-    let cursor =
-        (!empty && width > 6).then(|| (x + 6 + filter.cursor_cells().min(room), y + lines.len()));
-    lines.push(from_cells(&line, cells));
-    lines.push(row(width, Vec::new()));
-    cursor
+    from_cells(&line, cells)
 }
 
 pub(crate) fn select_panel(
@@ -738,6 +785,13 @@ pub(crate) fn select_panel(
         "esc".into(),
         style(SUBDUED, PANEL, false),
     ));
+    if layout == Layout::Palette && !view.order.is_empty() {
+        let position = format!("{} / {}", select.selected + 1, view.order.len());
+        let at = content.saturating_sub(INSET_RIGHT + 6 + position.len());
+        if at > terminal::cell_width(title) + 4 {
+            header.insert(1, (at, position, style(INFO, PANEL, false)));
+        }
+    }
     lines.push(row(width, header));
     let cursor = search_field(&mut lines, (x, y, width), &select.filter, view.order.len());
     if view.order.is_empty() {
@@ -746,9 +800,13 @@ pub(crate) fn select_panel(
         } else {
             "No results found"
         };
-        lines.push(row(
+        lines.push(inset_well(
             width,
-            vec![(6, message.into(), style(SUBDUED, PANEL, false))],
+            vec![(
+                6,
+                clip(message, width.saturating_sub(6 + INSET_RIGHT)),
+                style(SUBDUED, PANEL, false),
+            )],
         ));
     } else {
         let rows = view.rows();
@@ -790,19 +848,30 @@ pub(crate) fn select_panel(
     if let Some(last) = lines.last_mut()
         && height > LIST_TOP + viewport
     {
-        let run = if layout == Layout::Palette {
-            "enter run"
+        let action = if layout == Layout::Palette {
+            "run"
         } else {
-            "enter select"
+            "select"
         };
-        *last = row(
-            width,
-            vec![(
-                3,
-                format!("↑↓ move · {run} · esc close"),
-                style(crate::chrome::LABEL, PANEL, false),
-            )],
-        );
+        let mut hints = Vec::new();
+        let mut at = 3;
+        for (key, verb) in [("↑↓", "move"), ("enter", action), ("esc", "close")] {
+            let end = at + terminal::cell_width(key) + 1 + verb.len();
+            if end > width.saturating_sub(INSET_RIGHT) {
+                break;
+            }
+            if at > 3 {
+                hints.push((
+                    at - 3,
+                    " · ".into(),
+                    style(crate::chrome::LABEL, PANEL, false),
+                ));
+            }
+            hints.push((at, key.into(), style(TEXT, PANEL, true)));
+            hints.push((end - verb.len(), verb.into(), style(SUBDUED, PANEL, false)));
+            at = end + 3;
+        }
+        *last = row(width, hints);
     }
     Panel {
         x,
@@ -867,13 +936,13 @@ fn option_row(
     );
     let mut cells = Vec::new();
     if active {
-        cells.push((1, "▌".to_owned(), style(INFO, bg, false)));
+        cells.push((1, "▌".to_owned(), style(crate::chrome::ACTIVE, bg, false)));
     }
     if option.current {
         cells.push((3, "●".into(), style(INFO, bg, false)));
     }
     let mut at = 6;
-    for (glyph, ink) in matched(&title, query, title_fg, bg, false) {
+    for (glyph, ink) in matched(&title, query, title_fg, bg, active) {
         let cells_wide = terminal::cell_width(&glyph);
         cells.push((at, glyph, ink));
         at += cells_wide;
@@ -1256,6 +1325,94 @@ mod tests {
     }
 
     #[test]
+    fn signal_structure_palette_position() {
+        let options = catalog(&fixture("palette-catalog-session.tsv"));
+        let view = View::new(&options, "");
+        let mut select = Select::default();
+        select.key(Key::Down, &view, palette_viewport(50));
+        let panel = select_panel(
+            "Commands",
+            &select,
+            &options,
+            &view,
+            (110, 50),
+            Layout::Palette,
+        );
+        assert!(
+            panel.lines[2]
+                .text
+                .contains(&format!("2 / {}", view.order.len()))
+        );
+    }
+
+    #[test]
+    fn signal_selection_follows_navigation_and_search_recovers() {
+        let options = catalog(&fixture("palette-catalog-session.tsv"));
+        for size in [(32, 24), (110, 50)] {
+            let mut select = Select::default();
+            let draw = |select: &Select| {
+                let view = View::new(&options, &select.filter.text());
+                select_panel("Commands", select, &options, &view, size, Layout::Palette)
+            };
+            let press = |select: &mut Select, key| {
+                let view = View::new(&options, &select.filter.text());
+                select.key(key, &view, palette_viewport(size.1));
+            };
+            press(&mut select, Key::Down);
+            let panel = draw(&select);
+            let current = panel
+                .lines
+                .iter()
+                .find(|line| column(line, "▌") == Some(1))
+                .unwrap();
+            let cells = terminal::cells(current, panel.width);
+            assert!(cells[6].0.attributes.has(Attribute::Bold));
+            assert_eq!(
+                cells[1].0.foreground_color,
+                Some(Color::Rgb {
+                    r: 77,
+                    g: 142,
+                    b: 255
+                })
+            );
+            let hints = panel.lines.last().unwrap();
+            assert!(
+                terminal::cells(hints, panel.width)[3]
+                    .0
+                    .attributes
+                    .has(Attribute::Bold)
+            );
+            assert!(hints.text.trim_end().ends_with(if size.0 == 32 {
+                "enter run"
+            } else {
+                "esc close"
+            }));
+            for key in typed("zzqx") {
+                press(&mut select, key);
+            }
+            let empty = draw(&select);
+            let row = empty
+                .lines
+                .iter()
+                .find(|line| line.text.contains("No results found"))
+                .unwrap();
+            assert_eq!(
+                terminal::cells(row, empty.width)[6].0.background_color,
+                Some(crate::chrome::BAND)
+            );
+            for _ in 0..4 {
+                press(&mut select, Key::Backspace);
+            }
+            assert!(
+                draw(&select)
+                    .lines
+                    .iter()
+                    .any(|line| column(line, "▌") == Some(1))
+            );
+        }
+    }
+
+    #[test]
     fn centered_palette_preserves_backdrop_and_reference_cell_insets() {
         let source = fixture("palette-catalog-session.tsv");
         let options = catalog(&source);
@@ -1365,7 +1522,7 @@ mod tests {
         type Case<'a> = (&'a str, &'a str, (usize, usize), Vec<Key>);
         let cases: Vec<Case> = vec![
             ("home-189x69", &home, (189, 69), vec![]),
-            ("home-110x50", &home, (110, 50), vec![]),
+            ("catalog-home-110x50", &home, (110, 50), vec![]),
             ("session-189x69", &session, (189, 69), vec![]),
             ("session-110x50", &session, (110, 50), vec![]),
             ("session-down1-189x69", &session, (189, 69), down(1)),

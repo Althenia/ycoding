@@ -12,16 +12,8 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use ycoding_client::{Client, Error, Scope};
 
-const OVERLAY: Color = Color::Rgb {
-    r: 20,
-    g: 27,
-    b: 43,
-};
-const FORMFIELD: Color = Color::Rgb {
-    r: 154,
-    g: 166,
-    b: 190,
-};
+const OVERLAY: Color = crate::chrome::BAND;
+const FORMFIELD: Color = crate::chrome::LABEL;
 const TOAST_WIDTH: usize = 60;
 const TOAST_TOP: usize = 3;
 
@@ -88,13 +80,12 @@ pub(crate) enum Next {
 
 impl Variant {
     fn color(self) -> Color {
-        let (r, g, b) = match self {
-            Self::Info => (130, 180, 255),
-            Self::Success => (110, 224, 168),
-            Self::Warning => (246, 195, 107),
-            Self::Error => (255, 135, 107),
-        };
-        Color::Rgb { r, g, b }
+        match self {
+            Self::Info => crate::chrome::INFO,
+            Self::Success => crate::chrome::SUCCESS,
+            Self::Warning => crate::chrome::WARNING,
+            Self::Error => crate::chrome::ERROR,
+        }
     }
 
     fn label(self) -> &'static str {
@@ -1602,7 +1593,7 @@ mod tests {
         let lines = render.lines().collect::<Vec<_>>();
         lines
             .windows(2)
-            .find(|pair| pair[1].contains("82b4ff/20293f"))
+            .find(|pair| pair[1].contains("4d8eff/272a32"))
             .map(|pair| {
                 pair[0]
                     .trim_start_matches(['|', ' ', '▌'])

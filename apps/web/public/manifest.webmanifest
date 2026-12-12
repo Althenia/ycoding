@@ -6,8 +6,8 @@
   "start_url": "/remote",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#111622",
-  "theme_color": "#111622",
+  "background_color": "#0b0e15",
+  "theme_color": "#0b0e15",
   "icons": [
     {
       "src": "/icons/icon-192.png",

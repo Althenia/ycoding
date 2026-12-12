@@ -91,7 +91,7 @@ describe("web color schemes", () => {
       await waitFor(page, `document.documentElement.dataset.scheme === 'onedark-pro'`)
       await page.evaluate(`[...document.querySelectorAll('section[aria-labelledby="appearance-settings"] [role="radio"]')].find(option => option.textContent?.trim() === 'Light')?.click()`)
       await waitFor(page, `document.documentElement.dataset.theme === 'light'`)
-      expect(await page.evaluate(`({ scheme: document.documentElement.dataset.scheme, background: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim() })`)).toEqual({ scheme: "onedark-pro", background: "#f6f3ec" })
+      expect(await page.evaluate(`({ scheme: document.documentElement.dataset.scheme, background: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim() })`)).toEqual({ scheme: "onedark-pro", background: "#fbf9f4" })
 
       await selectScheme(page, "High contrast")
       await waitFor(page, `document.documentElement.dataset.scheme === 'high-contrast'`)

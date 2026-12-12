@@ -1175,7 +1175,7 @@ fn provider_layout(registry: Div, detail: Div, palette: presentation::ShellPalet
         .min_w_0()
         .scene_probe("provider-discovery")
         .debug_selector(|| "provider-discovery".into())
-        .child(registry)
+        .child(registry.bg(rgb(palette.chrome)).rounded(px(8.)))
         .child(
             shell::paper(detail, palette)
                 .flex_1()
@@ -1213,7 +1213,7 @@ fn registry_row(
         .border_color(rgb(palette.divider))
         .font_weight(gpui::FontWeight::NORMAL)
         .when(selected, |row| {
-            row.bg(rgb(palette.hover))
+            row.bg(rgb(palette.current))
                 .border_l(px(3.))
                 .border_color(rgb(palette.accent_graphic))
         })

@@ -5,6 +5,7 @@ import { Icon } from "../../ui/icon"
 import type { RemoteUsageForecast } from "@ycoding-ai/remote"
 import { UsageFilterControls, UsageFilterSummary, UsageGroupControl } from "./usage-filters"
 import { defaultUsageFilters, defaultUsageGroup, usageGroups, type UsageFiltersPresentation, type UsageGroupPresentation } from "./usage-filter-model"
+import { ManagementIndex } from "./shared-workspace"
 import { createUsagePhone } from "./usage-phone"
 import { ModelIncidents } from "./model-incidents"
 import { ProviderLogo } from "./provider-logo"
@@ -288,7 +289,13 @@ export function UsagePage(props: { readonly active?: boolean }) {
     })
   })
 
-  return <div class="usage-page" ref={usagePhone.ref}>
+  return <div class="management-layout">
+    <ManagementIndex label="Usage" sections={[
+      ["usage-spend-title", "Spend overview", "usage"], ["usage-generation-title", "Generation", "zap"],
+      ["usage-allowances", "Quotas", "list"], ["usage-consumption-title", "Token consumption", "hash"],
+      ["usage-breakdown-title", "Breakdown", "sessions"], ["incidents-title", "Incidents", "alert"],
+    ]} />
+    <div class="usage-page" ref={usagePhone.ref}>
     <header class="usage-head"><div class="usage-head__title"><h1><Icon name="usage" />Usage</h1><p role="status">{info()?.backfilling ? "Loading older usage. Totals are partial." : `Quotas and spend from ${machine() ?? "your machine"}`}</p></div>
       <div class="usage-head__actions"><Show when={latest() !== undefined}><span class="usage-head__freshness">Updated {relativeFreshness(latest()!, now())}</span></Show>
         <div class="usage-toggle" role="group" aria-label="Usage range"><For each={["today", "last7", "last30"] as const}>{(range) => <button type="button" aria-pressed={range === "today" ? filters().range === "custom" && filters().from === todayBounds().from && filters().to === todayBounds().to : filters().range === range} onClick={() => {
@@ -408,7 +415,7 @@ export function UsagePage(props: { readonly active?: boolean }) {
     <Show when={dailyData()}><UsageTrends daily={dailyData()} now={now()} timeZone={selectedZone()} zoneLabel={zoneLabel()} scope={dailyScope()} /></Show>
     <Show when={monthlyData()}><ModelSpeedComparison monthly={monthlyData()} providers={providerData() ?? []} /></Show>
 
-    <section class="usage-breakdown-section usage-consumption" aria-label="Recorded token consumption"><div class="usage-section-head"><UsageHeading level={2}><Icon name="zap" />Recorded consumption · Backend</UsageHeading></div>
+    <section class="usage-breakdown-section usage-consumption" aria-label="Recorded token consumption"><div class="usage-section-head"><UsageHeading level={2} id="usage-consumption-title"><Icon name="zap" />Recorded consumption · Backend</UsageHeading></div>
       <UsageSectionFeedback state={quota()} connected={connected()} label="recorded consumption" retry={() => retry("quota")} />
       <Show when={!forecastData() && !quota() && !connected()}><p class="usage-message" role="status">Connect to a machine to see recorded consumption.</p></Show>
       <Show when={forecastData()?.localRates?.length}><ul class="usage-consumption__list"><For each={forecastData()?.localRates}>{(rate) => {
@@ -452,6 +459,7 @@ export function UsagePage(props: { readonly active?: boolean }) {
     </section>
     <ModelIncidents phone={usagePhone.phone()} />
     <footer class="usage-cost-note">Costs are estimates from recorded usage and model pricing, not provider bills. Analytics use configurable request-date retention (default 30 days), independently of Session deletion. Session-owned prompt and task views can have a shorter retained history.</footer>
+    </div>
   </div>
 }
 

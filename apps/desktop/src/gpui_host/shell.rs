@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use gpui::{
     Animation, BoxShadow, ElementId, FontWeight, Hsla, SharedString, Stateful, ease_out_quint,
     point,
@@ -11,9 +9,9 @@ use super::{
 };
 use crate::{presentation::ShellPalette, view::PageLabel};
 
-const TAB_WIDTHS: [f32; 3] = [60., 60., 80.];
-const TAB_GAP: f32 = 20.;
-const SWITCHER_WIDTH: f32 = 420.;
+const TAB_WIDTHS: [f32; 3] = [56., 56., 76.];
+const TAB_GAP: f32 = 14.;
+const SWITCHER_WIDTH: f32 = 380.;
 const RECENT: usize = 3;
 const STARTERS: [(&str, &str, &str); 4] = [
     ("Explain this repository", "Explain", "architecture"),
@@ -85,37 +83,30 @@ pub(crate) fn alpha(color: u32, opacity: f32) -> Hsla {
     color
 }
 
-pub(super) fn raised(palette: ShellPalette) -> Vec<BoxShadow> {
-    let shade = alpha(palette.terminal, 0.5);
-    vec![
-        BoxShadow {
-            color: shade,
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(2.),
-            spread_radius: px(0.),
-            inset: false,
-        },
-        BoxShadow {
-            color: alpha(palette.terminal, 0.42),
-            offset: point(px(0.), px(12.)),
-            blur_radius: px(32.),
-            spread_radius: px(-8.),
-            inset: false,
-        },
-    ]
-}
-
-pub(super) fn soft(palette: ShellPalette) -> Vec<BoxShadow> {
-    [(1., 2., 0., 0.3), (6., 14., -4., 0.22)]
+fn elevation(palette: ShellPalette, layers: [(f32, f32, f32, f32); 2]) -> Vec<BoxShadow> {
+    let strength = if super::glow::daylight(palette) {
+        0.3
+    } else {
+        1.
+    };
+    layers
         .into_iter()
         .map(|(lift, blur, spread, level)| BoxShadow {
-            color: alpha(palette.terminal, level),
+            color: alpha(palette.terminal, level * strength),
             offset: point(px(0.), px(lift)),
             blur_radius: px(blur),
             spread_radius: px(spread),
             inset: false,
         })
         .collect()
+}
+
+pub(super) fn raised(palette: ShellPalette) -> Vec<BoxShadow> {
+    elevation(palette, [(1., 2., 0., 0.4), (6., 20., -4., 0.34)])
+}
+
+pub(super) fn soft(palette: ShellPalette) -> Vec<BoxShadow> {
+    elevation(palette, [(1., 2., 0., 0.3), (4., 12., -3., 0.22)])
 }
 
 pub(super) const GLASS_ALPHA: f32 = 0.88;
@@ -150,28 +141,13 @@ pub(super) fn scrim(palette: ShellPalette, working: bool) -> gpui::Background {
     )
 }
 
-pub(super) fn lifted(palette: ShellPalette) -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: alpha(palette.terminal, 0.55),
-            offset: point(px(0.), px(2.)),
-            blur_radius: px(4.),
-            spread_radius: px(0.),
-            inset: false,
-        },
-        BoxShadow {
-            color: alpha(palette.terminal, 0.5),
-            offset: point(px(0.), px(18.)),
-            blur_radius: px(40.),
-            spread_radius: px(-8.),
-            inset: false,
-        },
-    ]
+pub(crate) fn lifted(palette: ShellPalette) -> Vec<BoxShadow> {
+    elevation(palette, [(2., 3., 0., 0.45), (10., 26., -5., 0.4)])
 }
 
 pub(crate) const GATE_REST_BREATH: f32 = 0.5;
 
-const GATE_LAYERS: [(f32, f32, f32); 3] = [(10., 1., 0.42), (26., 2., 0.26), (48., 4., 0.14)];
+const GATE_LAYERS: [(f32, f32, f32); 3] = [(6., 0., 0.22), (14., 1., 0.13), (26., 2., 0.07)];
 
 pub(crate) fn gate_glow(tone: u32, breath: f32) -> Vec<BoxShadow> {
     let level = 0.6 + 0.8 * breath;
@@ -196,19 +172,19 @@ pub(crate) fn gate_edge(palette: ShellPalette, breath: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
-pub(super) fn glow(palette: ShellPalette) -> Vec<BoxShadow> {
+pub(crate) fn glow(palette: ShellPalette) -> Vec<BoxShadow> {
     vec![
         BoxShadow {
-            color: alpha(palette.focus, 0.85),
+            color: alpha(palette.focus, 1.),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(1.),
             inset: false,
         },
         BoxShadow {
-            color: alpha(palette.focus, 0.28),
+            color: alpha(palette.focus, 0.35),
             offset: point(px(0.), px(0.)),
-            blur_radius: px(14.),
+            blur_radius: px(8.),
             spread_radius: px(2.),
             inset: false,
         },
@@ -219,7 +195,7 @@ pub(super) fn mono() -> Div {
     div().font_family("Menlo")
 }
 
-pub(super) fn paper_shadow(palette: ShellPalette) -> Vec<BoxShadow> {
+pub(crate) fn paper_shadow(palette: ShellPalette) -> Vec<BoxShadow> {
     let mut shadow = raised(palette);
     shadow.push(BoxShadow {
         color: alpha(
@@ -238,7 +214,7 @@ pub(super) fn paper_shadow(palette: ShellPalette) -> Vec<BoxShadow> {
     shadow
 }
 
-pub(super) fn paper<E: Styled>(surface: E, palette: ShellPalette) -> E {
+pub(crate) fn paper<E: Styled>(surface: E, palette: ShellPalette) -> E {
     surface
         .rounded(px(8.))
         .border_1()
@@ -377,7 +353,7 @@ pub(super) fn wordmark(palette: ShellPalette) -> Stateful<Div> {
         .items_center()
         .gap(px(8.))
         .text_size(px(16.))
-        .font_family("Menlo")
+        .font_family("Geist Pixel")
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(palette.ink))
         .aria_label(WORDMARK)
@@ -411,6 +387,15 @@ fn roving(event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App) {
         _ => return,
     }
     cx.stop_propagation();
+}
+
+fn landing_motion(state: &State, animate: bool) -> bool {
+    animate
+        && view::visible(&state.sessions, state.connection.revision()).is_some_and(|page| {
+            page.items
+                .iter()
+                .any(|row| row.status_known && row.running && !row.waiting)
+        })
 }
 
 fn row_tone(row: &ui::SessionRow) -> Tone {
@@ -518,6 +503,10 @@ impl Desktop {
         let (from_x, to_x) = (starts[from], starts[to]);
         let (from_w, to_w) = (TAB_WIDTHS[from], TAB_WIDTHS[to]);
         let indicator = div()
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(0.), alpha(palette.accent_graphic, 0.32))
+                    .blur_radius(px(6.)),
+            ])
             .absolute()
             .bottom_0()
             .h(px(2.))
@@ -529,7 +518,7 @@ impl Desktop {
                 .w(px(from_w))
                 .with_animation(
                     ElementId::NamedInteger("atelier-tab-slide".into(), generation as u64),
-                    Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                    Animation::new(motion::QUICK).with_easing(ease_out_quint()),
                     move |element, delta| {
                         element
                             .left(px(from_x + (to_x - from_x) * delta))
@@ -593,7 +582,7 @@ impl Desktop {
                 .h(px(36.))
                 .p_0()
                 .rounded(px(4.))
-                .font_family("Menlo")
+                .font_family("Geist Pixel")
                 .text_size(px(13.))
                 .font_weight(if selected {
                     FontWeight::BOLD
@@ -660,7 +649,6 @@ impl Desktop {
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .when(session.is_none(), |title| title.font_family("Menlo"))
                             .text_color(rgb(palette.ink))
                             .child(title),
                     )
@@ -675,8 +663,10 @@ impl Desktop {
                     .child(
                         div()
                             .flex_none()
-                            .max_w(px(160.))
+                            .max_w(px(if compact { 76. } else { 160. }))
                             .truncate()
+                            .font_family("Menlo")
+                            .text_size(px(11.))
                             .text_color(rgb(palette.secondary_ink))
                             .child(workspace),
                     )
@@ -743,7 +733,11 @@ impl Desktop {
                 palette.warning_graphic,
             )
         } else if session.is_some_and(|row| row.running) {
-            ("processing".to_owned(), palette.ink, palette.accent_graphic)
+            (
+                "Running".to_owned(),
+                palette.current_ink,
+                palette.accent_graphic,
+            )
         } else {
             ("idle".to_owned(), palette.ink, palette.success_graphic)
         };
@@ -757,7 +751,9 @@ impl Desktop {
                 .text_size(px(13.))
                 .child(status_dot_colored(
                     dot,
-                    animate && session.is_some_and(|row| row.running),
+                    animate
+                        && session
+                            .is_some_and(|row| row.status_known && row.running && !row.waiting),
                 ))
                 .child(
                     div()
@@ -846,26 +842,33 @@ impl Desktop {
         div()
             .id("main-header")
             .scene_probe("main-header")
-            .h(px(56.))
+            .h(px(48.))
             .px(px(16.))
             .flex()
             .flex_none()
             .items_center()
-            .gap_4()
-            .bg(rgb(palette.canvas))
-            .border_b_1()
-            .border_color(rgb(palette.divider))
+            .gap(px(if compact { 8. } else { 16. }))
+            .relative()
+            .bg(rgb(palette.chrome))
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(rgb(palette.divider)),
+            )
             .child(
                 side()
-                    .gap_3()
+                    .gap(px(if compact { 6. } else { 12. }))
                     .overflow_hidden()
                     .child(wordmark(palette))
                     .child(
-                        div()
+                        mono()
                             .flex_none()
-                            .w(px(1.))
-                            .h(px(18.))
-                            .bg(rgb(palette.divider)),
+                            .text_color(rgb(palette.tertiary_ink))
+                            .child("/"),
                     )
                     .child(switcher),
             )
@@ -1088,7 +1091,7 @@ impl Desktop {
             .flex_none()
             .items_center()
             .gap_3()
-            .h(px(56.))
+            .h(px(48.))
             .px_4()
             .child(
                 div()
@@ -1160,7 +1163,7 @@ impl Desktop {
                             FontWeight::NORMAL
                         })
                         .text_color(rgb(if button.pressed {
-                            palette.accent_graphic
+                            palette.current_ink
                         } else {
                             palette.secondary_ink
                         })),
@@ -1371,16 +1374,16 @@ impl Desktop {
             .aria_label("Sessions and navigation")
             .absolute()
             .top_0()
-            .right_0()
+            .left_0()
             .bottom_0()
             .w(px(SWITCHER_WIDTH))
             .flex()
             .flex_col()
             .occlude()
-            .bg(rgb(palette.sheet))
-            .border_l_1()
+            .bg(rgb(palette.chrome))
+            .border_r_1()
             .border_color(rgb(palette.divider))
-            .shadow(raised(palette))
+            .shadow(lifted(palette))
             .child(header)
             .child(
                 div().px_4().pb_3().child(
@@ -1393,6 +1396,7 @@ impl Desktop {
                         .rounded(px(6.))
                         .border_1()
                         .border_color(rgb(palette.field_edge))
+                        .bg(rgb(palette.recess))
                         .child(icon(Icon::Search, 14., palette.secondary_ink))
                         .child(div().flex_1().min_w_0().child(search)),
                 ),
@@ -1405,10 +1409,10 @@ impl Desktop {
             sheet
                 .with_animation(
                     "session-switcher-in",
-                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                    Animation::new(motion::QUICK).with_easing(ease_out_quint()),
                     move |element, delta| {
                         element
-                            .right(px(-SWITCHER_WIDTH * 0.12 * (1. - delta)))
+                            .left(px(-motion::TRAVEL * (1. - delta)))
                             .opacity(delta)
                     },
                 )
@@ -1779,8 +1783,7 @@ impl Desktop {
                     .to_owned()
             }
         };
-        let hero_width = (width - 48.).clamp(320., 680.);
-        let wide = width >= 1200.;
+        let hero_width = (width - 48.).clamp(320., 768.);
         let compact = hero_width < 560.;
         let columns = if compact { 2. } else { 4. };
         let card_width = ((hero_width - 10. * (columns - 1.)) / columns).floor();
@@ -1795,8 +1798,26 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .items_start()
-                        .gap(px(10.))
+                        .gap_1()
                         .size_full()
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(icon(
+                                    [Icon::Lines, Icon::Refresh, Icon::Search, Icon::Folder][index],
+                                    14.,
+                                    palette.current_ink,
+                                ))
+                                .child(
+                                    mono()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(palette.tertiary_ink))
+                                        .child(format!("0{}", index + 1)),
+                                ),
+                        )
                         .child(
                             div()
                                 .text_size(px(14.))
@@ -1817,16 +1838,18 @@ impl Desktop {
                     }),
                 )
                 .w(px(card_width))
-                .h(px(72.))
+                .h(px(90.))
                 .px(px(14.))
                 .py_3()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(palette.divider))
                 .bg(rgb(palette.sheet))
+                .shadow(paper_shadow(palette))
                 .hover(move |style| {
                     style
-                        .border_color(rgb(palette.field_edge))
+                        .border_color(rgb(palette.accent_graphic))
+                        .shadow(lifted(palette))
                         .bg(rgb(palette.hover))
                 })
                 .focus_visible(move |style| style.shadow(glow(palette)))
@@ -1940,6 +1963,10 @@ impl Desktop {
                 .id("landing-recent")
                 .role(Role::Group)
                 .aria_label("Recent Sessions")
+                .rounded(px(8.))
+                .bg(rgb(palette.chrome))
+                .border_1()
+                .border_color(rgb(palette.divider))
                 .flex()
                 .flex_col()
                 .on_key_down(roving)
@@ -1980,46 +2007,21 @@ impl Desktop {
                         )),
                 )
             });
-        let (greeting_size, line) = if compact { (34., 40.) } else { (44., 52.) };
-        let heading = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_3()
-            .child(
-                mono()
-                    .id("landing-brand")
-                    .scene_probe("landing-brand")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.ink))
-                    .child(brand_mark(22., palette))
-                    .child(WORDMARK),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_x_3()
-                    .font_family("Geist Pixel")
-                    .text_size(px(greeting_size))
-                    .line_height(px(line))
-                    .child(
-                        div()
-                            .text_color(rgb(palette.ink))
-                            .child(greeting(local_hour())),
-                    )
-                    .child(
-                        div()
-                            .italic()
-                            .text_color(rgb(palette.secondary_ink))
-                            .child("What shall we build?"),
-                    ),
-            );
+        let heading = div().flex().justify_center().child(
+            div()
+                .id("landing-brand")
+                .scene_probe("landing-brand")
+                .flex()
+                .items_center()
+                .gap_3()
+                .font_family("Geist Pixel")
+                .text_size(px(28.))
+                .line_height(px(34.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.ink))
+                .child(brand_mark(30., palette))
+                .child(WORDMARK),
+        );
         let hero = column()
             .id("landing")
             .scene_probe("landing")
@@ -2038,7 +2040,7 @@ impl Desktop {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(palette.tertiary_ink))
-                            .child(hint),
+                            .child(format!("{} {hint}", greeting(local_hour()))),
                     ),
             )
             .child(starters)
@@ -2050,27 +2052,21 @@ impl Desktop {
                             .px_3()
                             .text_size(px(11.))
                             .text_color(rgb(palette.tertiary_ink))
-                            .child("R E C E N T"),
+                            .child("RECENT SESSIONS"),
                     )
                     .child(shelf),
             );
-        let placement = if wide {
-            ((width - 1200.) / 6. + 64.).max(48.)
-        } else {
-            0.
-        };
         let living = div()
             .scene_probe("living-canvas")
             .absolute()
             .top_0()
             .bottom_0()
             .right_0()
-            .when(wide, |layer| layer.left(px(placement + hero_width)))
-            .when(!wide, |layer| layer.left_0())
+            .left_0()
             .child(atelier::living::element(
                 palette,
-                animate,
-                if wide { 0.95 } else { 0.3 } * if focused { 0.6 } else { 1. },
+                landing_motion(state, animate),
+                if focused { 0.06 } else { 0.1 },
             ));
         div()
             .relative()
@@ -2093,8 +2089,7 @@ impl Desktop {
                             .w_full()
                             .min_h_full()
                             .items_center()
-                            .when(!wide, |row| row.justify_center())
-                            .pl(px(placement))
+                            .justify_center()
                             .child(hero),
                     ),
             )
@@ -2174,6 +2169,69 @@ mod tests {
             status_dot(tone, palette, animate, "ses_a");
             assert_eq!(motion::running(), expected);
         }
+    }
+
+    #[test]
+    fn signal_landing_requires_confirmed_current_work_and_motion() {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 3,
+            version: "fixture".into(),
+            pid: 1,
+        };
+        for (revision, status_known, running, waiting, expected) in [
+            (3, true, true, false, 1),
+            (3, true, true, true, 0),
+            (3, true, false, false, 0),
+            (3, false, true, false, 0),
+            (2, true, true, false, 0),
+        ] {
+            state.sessions = ui::Read::Ready(ui::AtRevision {
+                revision,
+                value: ui::SessionPage {
+                    items: vec![ui::SessionRow {
+                        id: "ses_board".into(),
+                        title: "Sort files".into(),
+                        directory: None,
+                        parent_id: None,
+                        origin: None,
+                        activity: 1,
+                        archived: false,
+                        pinned: false,
+                        ordinary: true,
+                        status_known,
+                        running,
+                        waiting,
+                    }],
+                    next: None,
+                },
+            });
+            for animate in [true, false] {
+                motion::begin_frame();
+                atelier::living::element(
+                    shell_palette("dark", true),
+                    landing_motion(&state, animate),
+                    1.,
+                );
+                assert_eq!(motion::running(), if animate { expected } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn signal_paper_keeps_the_reflection_tight_and_lightens_daylight_shadows() {
+        let dark = paper_shadow(shell_palette("dark", true));
+        let light = paper_shadow(shell_palette("light", false));
+        for layers in [&dark, &light] {
+            assert_eq!(layers.len(), 3);
+            assert_eq!(layers[0].offset.y, px(1.));
+            assert_eq!(layers[1].offset.y, px(6.));
+            assert_eq!(layers[1].blur_radius, px(20.));
+            assert!(layers[2].inset);
+            assert_eq!(layers[2].offset.y, px(1.));
+        }
+        assert!(light[0].color.a < dark[0].color.a);
+        assert!(light[1].color.a < dark[1].color.a);
     }
 
     #[test]

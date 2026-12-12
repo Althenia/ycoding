@@ -417,7 +417,7 @@ fn count_patch(patch: &str) -> (u64, u64) {
     })
 }
 
-fn excerpt(patch: &str) -> Vec<DiffLine> {
+pub(crate) fn excerpt(patch: &str) -> Vec<DiffLine> {
     patch
         .lines()
         .filter(|line| {

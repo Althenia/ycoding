@@ -6,7 +6,12 @@ import { folioSummary, followState, navigationTargets, pillClearance, promptPrev
 test("Atelier Focus map gains a quiet sheet edge and emphasizes the current prompt without recoloring it on hover", async () => {
   const sheet = await readStylesheet("../remote/ui/transcript-nav.css")
   const base = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
-  expect(base(".transcript-navigation__rail:is(:hover, :focus-within)").border).toBe("var(--yc-border-width) solid var(--yc-line-divider)")
+  const focus = base(".transcript-navigation__rail:focus-within")
+  expect(focus.border).toBe("var(--yc-border-width) solid var(--yc-line-divider)")
+  const hover = sheet.rules.filter((rule) => rule.header === ".transcript-navigation__rail:hover" && rule.conditions.includes("@media (hover: hover)"))
+  expect(hover.find((rule) => rule.conditions.length === 1)?.declarations).toEqual(focus)
+  expect(hover.find((rule) => rule.conditions.includes("@media (forced-colors: active)"))?.declarations.border).toBe("1px solid CanvasText")
+  expect(sheet.rules.filter((rule) => rule.header.includes(":hover")).every((rule) => rule.conditions.includes("@media (hover: hover)"))).toBe(true)
   expect(base(".transcript-navigation__tick--visible")).toMatchObject({ color: "var(--yc-accent-ink)", "font-weight": "var(--yc-weight-semibold)" })
   expect(sheet.rules.find((rule) => rule.header === ".transcript-navigation__tick:hover")?.declarations.color).toBeUndefined()
 })

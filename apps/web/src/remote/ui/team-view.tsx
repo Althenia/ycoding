@@ -327,7 +327,9 @@ export function TeamView(props: {
     <Show when={error()}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
     <Show when={props.swarmReadStatus?.()}>{(status) => <p class="team-view__note" role="status">{status() === "loading" ? "Loading Swarm Board…" : "Swarm Board unavailable."}</p>}</Show>
     <Show when={tabbed()} fallback={<>{shellPanel}{subagentsPanel}{sideChatsPanel}{swarmPanel}</>}>
-      {subagentsPanel}<Show when={props.reviewEnabled}><section id="team-panel-review" role="tabpanel" aria-label="Review" hidden={tab() !== "review"} inert={tab() !== "review"}>{props.reviewContent}</section></Show>{shellPanel}{sideChatsPanel}{swarmPanel}
+      {subagentsPanel}<Show when={props.reviewEnabled}><section id="team-panel-review" role="tabpanel" aria-label="Review" hidden={tab() !== "review"} inert={tab() !== "review"}>
+        <header class="team-view__review-head"><span>Review queue</span><Show when={props.reviewCount?.() !== undefined}><span>{props.reviewCount?.()} pending</span></Show></header>
+        {props.reviewContent}</section></Show>{shellPanel}{sideChatsPanel}{swarmPanel}
     </Show>
   </section>
   return <>

@@ -39,30 +39,38 @@ export function ChangelogPage(): JSX.Element {
       rail={filters}
       class="docs--changelog"
     >
-      <fieldset class="release__inline-filters">
-        <legend class="visually-hidden">Change type</legend>
-        <button
-          type="button"
-          class={`filters__option${tag() === "all" ? " filters__option--active" : ""}`}
-          aria-pressed={tag() === "all"}
-          onClick={() => setTag("all")}
-        >
-          All
-        </button>
-        <For each={tags}>
-          {(value) => (
-            <button
-              type="button"
-              class={`filters__option${tag() === value ? " filters__option--active" : ""}`}
-              aria-pressed={tag() === value}
-              onClick={() => setTag(value)}
-            >
-              {value}
-            </button>
-          )}
-        </For>
-      </fieldset>
-      <Show when={releases().length > 0} fallback={<p class="prose">No releases match these filters.</p>}>
+      <div class="release-toolbar">
+        <fieldset class="release__inline-filters">
+          <legend class="visually-hidden">Change type</legend>
+          <button
+            type="button"
+            class={`filters__option${tag() === "all" ? " filters__option--active" : ""}`}
+            aria-pressed={tag() === "all"}
+            onClick={() => setTag("all")}
+          >
+            All
+          </button>
+          <For each={tags}>
+            {(value) => (
+              <button
+                type="button"
+                class={`filters__option${tag() === value ? " filters__option--active" : ""}`}
+                aria-pressed={tag() === value}
+                onClick={() => setTag(value)}
+              >
+                {value}
+              </button>
+            )}
+          </For>
+        </fieldset>
+        <p role="status">{releases().length} {releases().length === 1 ? "release" : "releases"} · {year() === "all" ? "All years" : year()}</p>
+      </div>
+      <Show when={releases().length > 0} fallback={
+        <div class="release-empty">
+          <p>No releases match these filters.</p>
+          <button class="button button--secondary" type="button" onClick={() => { setYear("all"); setTag("all") }}>Reset filters</button>
+        </div>
+      }>
         <ol class="releases releases--timeline motion-reveal">
           <For each={releases()}>
             {(release) => (

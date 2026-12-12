@@ -147,6 +147,20 @@ export type SharedDestination = {
   readonly badge?: { readonly count: number; readonly label: string }
 }
 
+export function ManagementIndex(props: { readonly label: string; readonly sections: readonly (readonly [string, string, IconName])[] }): JSX.Element {
+  const jump = (id: string) => {
+    const heading = document.getElementById(id)
+    if (!heading) return
+    heading.tabIndex = -1
+    heading.focus({ preventScroll: true })
+    heading.scrollIntoView({ block: "start", behavior: document.documentElement.dataset.motion === "on" && document.documentElement.dataset.animations !== "off" ? "smooth" : "instant" })
+  }
+  return <nav class="management-index" aria-label={`${props.label} sections`}>
+    <span class="management-index__title">{props.label}</span>
+    <For each={props.sections}>{(entry) => <button type="button" aria-controls={entry[0]} onClick={() => jump(entry[0])}><Icon name={entry[2]} size={16} />{entry[1]}</button>}</For>
+  </nav>
+}
+
 /** The workspace routes, listed in the switcher sheet (Atelier has no permanent navigation rail). */
 export function SharedDestinations(props: { readonly label: string; readonly items: readonly SharedDestination[]; readonly onNavigate?: (item: SharedDestination) => void }): JSX.Element {
   return <nav class="destinations" aria-label={props.label}><ul class="destinations__list"><For each={props.items}>{(entry) => <li><a class="destinations__item" href={entry.href} data-destination={entry.id} aria-current={entry.current ? "page" : undefined} aria-label={entry.ariaLabel} onClick={(event) => {
@@ -271,10 +285,11 @@ export function SharedCopyButton(props: { readonly text: string; readonly class?
   return <button type="button" class={props.class ? `transcript-message__copy ${props.class}` : "transcript-message__copy"} aria-label={label()} data-tooltip={state() === "failed" ? "Copy failed" : undefined} aria-live="polite" data-state={state()} onClick={(event) => { event.stopPropagation(); void copy() }}><Icon name={state() === "copied" ? "check" : state() === "failed" ? "alert" : "copy"} size={14} /></button>
 }
 
-export function SharedMessageTurn(props: { readonly kind: string; readonly bubble?: boolean; readonly articleLabel?: string; readonly deliveryState?: string; readonly markdownText?: string; readonly origin?: "chatgpt"; readonly steer?: boolean; readonly copyText?: string; readonly bubbleAttachments?: JSX.Element; readonly attachments?: JSX.Element; readonly receipt?: JSX.Element; readonly receiptLabel?: string; readonly receiptTitle?: string; readonly sendError?: JSX.Element; readonly actions?: JSX.Element; readonly head?: JSX.Element; readonly agent?: JSX.Element; readonly body?: JSX.Element; readonly error?: JSX.Element; readonly fileChanges?: JSX.Element; readonly shellHeader?: JSX.Element; readonly shellOutput?: JSX.Element; readonly unavailable?: JSX.Element; readonly onRetry?: () => void; readonly peerLabel?: string; readonly peerText?: string; readonly content?: JSX.Element; readonly compaction?: JSX.Element; readonly recall?: JSX.Element; readonly lifecycle?: JSX.Element; readonly onPointerDown?: JSX.EventHandlerUnion<HTMLElement, PointerEvent>; readonly onClick?: JSX.EventHandlerUnion<HTMLElement, MouseEvent> }): JSX.Element {
+export function SharedMessageTurn(props: { readonly kind: string; readonly bubble?: boolean; readonly promptTime?: string; readonly articleLabel?: string; readonly deliveryState?: string; readonly markdownText?: string; readonly origin?: "chatgpt"; readonly steer?: boolean; readonly copyText?: string; readonly bubbleAttachments?: JSX.Element; readonly attachments?: JSX.Element; readonly receipt?: JSX.Element; readonly receiptLabel?: string; readonly receiptTitle?: string; readonly sendError?: JSX.Element; readonly actions?: JSX.Element; readonly head?: JSX.Element; readonly agent?: JSX.Element; readonly body?: JSX.Element; readonly error?: JSX.Element; readonly fileChanges?: JSX.Element; readonly shellHeader?: JSX.Element; readonly shellOutput?: JSX.Element; readonly unavailable?: JSX.Element; readonly onRetry?: () => void; readonly peerLabel?: string; readonly peerText?: string; readonly content?: JSX.Element; readonly compaction?: JSX.Element; readonly recall?: JSX.Element; readonly lifecycle?: JSX.Element; readonly onPointerDown?: JSX.EventHandlerUnion<HTMLElement, PointerEvent>; readonly onClick?: JSX.EventHandlerUnion<HTMLElement, MouseEvent> }): JSX.Element {
   const promptBubble = () => props.kind === "user" || props.bubble === true
   return <article class={`transcript-message transcript-message--${props.kind}${props.bubble && props.kind !== "user" ? " transcript-message--user" : ""}`} aria-label={props.articleLabel} data-delivery-state={props.deliveryState} onPointerDown={props.onPointerDown} onClick={props.onClick}>
     <Show when={promptBubble()}>
+      <header class="transcript-message__prompt" data-copy-skip><span>{props.steer ? "Steer" : "Prompt"}</span><Show when={props.promptTime}>{(stamp) => <span>{stamp()}</span>}</Show></header>
       <Show when={props.markdownText !== undefined || props.bubbleAttachments !== undefined}><div class="transcript-message__bubble"><Show when={props.origin === "chatgpt"}><span class="transcript-message__origin" role="img" aria-label="ChatGPT" title="Sent via ChatGPT"><ProviderLogo providerID="openai" /></span><Show when={props.steer}><span class="transcript-message__steer">Steer</span></Show></Show><Show when={props.markdownText}>{(text) => <div class="transcript-message__bubble-text"><Markdown text={text()} /></div>}</Show>{props.bubbleAttachments}</div></Show>
       {props.attachments}<Show when={props.receipt !== undefined || props.copyText !== undefined || props.actions !== undefined}><div class="transcript-message__meta" data-copy-skip>{props.actions}<Show when={props.copyText !== undefined}><SharedCopyButton text={props.copyText!} /></Show><Show when={props.receipt !== undefined}><span class="transcript-message__receipt" role="status" aria-label={props.receiptLabel} data-tooltip={props.receiptTitle} tabindex={props.receiptTitle ? 0 : undefined}>{props.receipt}</span></Show></div></Show>{props.sendError}
     </Show>
@@ -289,8 +304,20 @@ export function SharedMessageTurn(props: { readonly kind: string; readonly bubbl
   </article>
 }
 
-export function SharedComposerSurface(props: { readonly formClass?: string; readonly classList?: Record<string, boolean | undefined>; readonly ariaLabel?: string; readonly busy?: boolean; readonly collapsed?: boolean; readonly dragging?: boolean; readonly onSubmit?: JSX.EventHandlerUnion<HTMLFormElement, SubmitEvent>; readonly onDragOver?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly onDragLeave?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly onDrop?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly field: JSX.Element; readonly fieldRef?: (element: HTMLDivElement) => void; readonly tray?: JSX.Element; readonly accessories?: JSX.Element; readonly feedback?: JSX.Element; readonly controls?: JSX.Element; readonly effort?: JSX.Element; readonly status?: JSX.Element }): JSX.Element {
-  return <form class={props.formClass ?? "composer"} classList={props.classList} aria-label={props.ariaLabel} aria-busy={props.busy} onSubmit={props.onSubmit}><div class="composer__row" data-composer-frame classList={{ "composer__row--dragging": props.dragging }} onDragOver={props.onDragOver} onDragLeave={props.onDragLeave} onDrop={props.onDrop}>{props.tray}<div class="composer__body" aria-hidden={props.collapsed} inert={props.collapsed}><div class="composer__body-inner">{props.accessories}<SharedComposerCapsule ref={props.fieldRef}>{props.field}</SharedComposerCapsule>{props.feedback}</div></div><div class="composer__controls">{props.controls}</div></div>{props.effort}{props.status}</form>
+export function SharedComposerSurface(props: { readonly formClass?: string; readonly classList?: Record<string, boolean | undefined>; readonly ariaLabel?: string; readonly busy?: boolean; readonly collapsed?: boolean; readonly dragging?: boolean; readonly onSubmit?: JSX.EventHandlerUnion<HTMLFormElement, SubmitEvent>; readonly onDragOver?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly onDragLeave?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly onDrop?: JSX.EventHandlerUnion<HTMLDivElement, DragEvent>; readonly field: JSX.Element; readonly landing?: boolean; readonly actions?: JSX.Element; readonly fieldRef?: (element: HTMLDivElement) => void; readonly tray?: JSX.Element; readonly accessories?: JSX.Element; readonly feedback?: JSX.Element; readonly controls?: JSX.Element; readonly effort?: JSX.Element; readonly status?: JSX.Element }): JSX.Element {
+  const controls = () => <div class="composer__controls">{props.controls}</div>
+  return <form class={props.formClass ?? "composer"} classList={props.classList} aria-label={props.ariaLabel} aria-busy={props.busy} onSubmit={props.onSubmit}><div class="composer__row" data-composer-frame classList={{ "composer__row--dragging": props.dragging }} onDragOver={props.onDragOver} onDragLeave={props.onDragLeave} onDrop={props.onDrop}>
+    {props.tray}
+    <div class="composer__body" aria-hidden={props.collapsed} inert={props.collapsed}>
+      <div class="composer__body-inner">
+        {props.accessories}
+        <SharedComposerCapsule ref={props.fieldRef}>{props.field}<Show when={!props.landing}>{props.actions}</Show></SharedComposerCapsule>
+        <Show when={props.landing}><div class="composer__draft-toolbar">{controls()}{props.actions}</div></Show>
+        {props.feedback}
+      </div>
+    </div>
+    <Show when={!props.landing}>{controls()}</Show>
+  </div>{props.effort}{props.status}</form>
 }
 
 export function SharedPageSurface(props: { readonly title: string; readonly sub?: string; readonly icon?: JSX.Element; readonly mobileMenu?: JSX.Element; readonly actions?: JSX.Element; readonly onBack?: () => void; readonly children: JSX.Element }): JSX.Element {

@@ -56,8 +56,11 @@
   gap: var(--yc-space-3);
   min-block-size: calc(var(--yc-header-h) - 4px);
   padding-inline: var(--yc-space-4);
-  border-block-end: var(--yc-border-width) solid var(--yc-line-subtle);
+  border-block-end: var(--yc-border-width) solid var(--yc-line-divider);
   touch-action: pan-x pinch-zoom;
+  background: var(--yc-plane-chrome);
+  border-start-start-radius: inherit;
+  border-start-end-radius: inherit;
 }
 
 .overlay__title {
@@ -157,15 +160,15 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .overlay[open] .overlay__surface {
-    animation: yc-sheet-in var(--yc-dur-base) var(--yc-ease-entrance) both;
+    animation: yc-sheet-in var(--yc-dur-base) var(--yc-ease-quint-out) both;
   }
 
   .overlay[open]::backdrop {
-    animation: yc-fade-in var(--yc-dur-quick) var(--yc-ease-entrance) both;
+    animation: yc-fade-in var(--yc-dur-quick) var(--yc-ease-quint-out) both;
   }
 
   .overlay--slideover[open] .overlay__surface {
-    animation: yc-slide-in var(--yc-dur-base) var(--yc-ease-entrance) both;
+    animation: yc-slide-in var(--yc-dur-base) var(--yc-ease-quint-out) both;
   }
 
   .overlay[data-closing]::before {
@@ -246,18 +249,18 @@
 @keyframes yc-dialog-in {
   from {
     opacity: 0;
-    scale: 0.98;
+    transform: translateY(calc(var(--yc-space-1) * var(--yc-motion-travel))) scale(0.985);
   }
 
   to {
     opacity: 1;
-    scale: 1;
+    transform: none;
   }
 }
 
 @keyframes yc-dialog-out {
   to {
     opacity: 0;
-    scale: 0.98;
+    transform: translateY(calc(var(--yc-space-1) * var(--yc-motion-travel))) scale(0.985);
   }
 }

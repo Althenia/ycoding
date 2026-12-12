@@ -361,8 +361,10 @@ impl Desktop {
             .max_h(px(FRAME_HEIGHT))
             .relative()
             .aspect_ratio(RATIO)
-            .rounded(px(8.))
-            .bg(rgb(palette.hover))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .bg(rgb(palette.recess))
             .overflow_hidden();
         let note = |frame: Stateful<Div>, text: String| {
             frame
@@ -402,7 +404,7 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .px_2()
-                        .text_color(rgb(palette.accent_graphic)),
+                        .text_color(rgb(palette.current_ink)),
                     )
                     .into_any_element()
             }

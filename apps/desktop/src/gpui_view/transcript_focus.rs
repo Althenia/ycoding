@@ -22,9 +22,9 @@ use crate::{
 const DASH: f32 = 6.;
 const GAP: f32 = 5.;
 const MARCH: f32 = 4.;
-const ENTRY_MS: f32 = 360.;
-const STAGGER_MS: f32 = 30.;
-const STAGGER_CAP: usize = 10;
+const ENTRY_MS: f32 = 110.;
+const STAGGER_MS: f32 = 10.;
+const STAGGER_CAP: usize = 3;
 const REST: f32 = 0.5;
 
 /// What a tool row stands for: an ordinary tool, a subagent launch or a failed tool.
@@ -662,7 +662,9 @@ impl Reveal {
                     }
                     let local = ((delta * total - delay) / ENTRY_MS).clamp(0., 1.);
                     let eased = desk::reveal(local);
-                    element.top(px(10. * (1. - eased))).opacity(eased)
+                    element
+                        .top(px(motion::TRAVEL * (1. - eased)))
+                        .opacity(eased)
                 },
             )
             .into_any_element()
@@ -784,7 +786,7 @@ impl RenderOnce for InkChip {
                         .shadow(desk::raised(palette))
                 })
             })
-            .focus_visible(|style| style.shadow(desk::focus_ring()))
+            .focus_visible(move |style| style.shadow(shell::glow(palette)))
             .child(mono_caps(self.tool.family.clone(), palette.tertiary_ink).flex_none())
             .child(
                 div()
@@ -860,10 +862,13 @@ impl RenderOnce for InkChip {
                 sections
                     .with_animation(
                         ElementId::Name(format!("{id}-reveal-{generation}").into()),
-                        gpui::Animation::new(Duration::from_millis(320)),
+                        gpui::Animation::new(motion::QUICK),
                         |sections, delta| {
                             let eased = desk::reveal(delta);
-                            sections.max_h(px(640. * eased)).opacity(eased)
+                            sections
+                                .relative()
+                                .top(px(motion::TRAVEL * (1. - eased)))
+                                .opacity(eased)
                         },
                     )
                     .into_any_element()
@@ -1166,6 +1171,17 @@ pub fn focus_sheet(
                                     .inset_0(),
                                 )
                             })
+                            .child(
+                                mono_caps(
+                                    if message.author.is_empty() {
+                                        "You"
+                                    } else {
+                                        &message.author
+                                    },
+                                    palette.current_ink,
+                                )
+                                .scene_probe("focus-author"),
+                            )
                             .child(quote)
                             .when(!attachments.is_empty(), |column| {
                                 column.child(div().flex().flex_wrap().gap_2().children(attachments))
@@ -1329,7 +1345,70 @@ pub fn focus_sheet(
                 let scoper = Scoper::new(interaction, message.id.clone());
                 let disclosures = captured_disclosures(captured, message, theme, &scoper);
                 if !disclosures.is_empty() {
-                    rows.push(row(0.).child(div().flex().flex_col().gap_1().children(disclosures)));
+                    let previews = captured
+                        .into_iter()
+                        .flat_map(|origins| &origins.groups)
+                        .filter(|group| group.message == message.id)
+                        .filter_map(|group| {
+                            group.files.iter().find_map(|file| {
+                                let patch = file.patch.as_deref()?;
+                                let changes = crate::atelier::excerpt(patch);
+                                if changes.is_empty() {
+                                    return None;
+                                }
+                                let lines = changes.into_iter().map(|line| {
+                                    use crate::atelier::DiffKind;
+                                    let (ink, plane) = match line.kind {
+                                        DiffKind::Added => {
+                                            (palette.success_ink, palette.success_tonal)
+                                        }
+                                        DiffKind::Removed => {
+                                            (palette.danger_ink, palette.danger_tonal)
+                                        }
+                                        DiffKind::Hunk => (palette.current_ink, palette.chrome),
+                                        DiffKind::Context => {
+                                            (palette.secondary_ink, palette.recess)
+                                        }
+                                    };
+                                    div()
+                                        .px_3()
+                                        .truncate()
+                                        .bg(rgb(plane))
+                                        .text_color(rgb(ink))
+                                        .child(crate::view::safe_text(&line.text))
+                                });
+                                Some(
+                                    div()
+                                        .scene_probe("focus-patch")
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(rgb(palette.divider))
+                                        .overflow_hidden()
+                                        .font_family(desk::MONO)
+                                        .text_size(px(12.))
+                                        .line_height(px(20.))
+                                        .child(
+                                            div()
+                                                .px_3()
+                                                .py_2()
+                                                .truncate()
+                                                .bg(rgb(palette.sheet))
+                                                .child(crate::view::safe_text(&file.path)),
+                                        )
+                                        .children(lines),
+                                )
+                            })
+                        });
+                    rows.push(
+                        row(0.).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(previews)
+                                .children(disclosures),
+                        ),
+                    );
                 }
             }
             Entry::Notice(notice) => {
@@ -1381,6 +1460,16 @@ pub fn focus_sheet(
         .line_height(px(22.))
         .debug_selector(|| "focus-manuscript".into())
         .scene_probe("focus-manuscript")
+        .child(
+            div()
+                .scene_probe("focus-seam")
+                .absolute()
+                .left(px(-20.))
+                .top_0()
+                .bottom_0()
+                .w(px(1.))
+                .bg(rgb(palette.divider)),
+        )
         .children(
             rows.into_iter()
                 .enumerate()
@@ -1423,7 +1512,7 @@ fn gate_card(card: AnyElement, id: &str, breathe: bool, palette: ShellPalette) -
             move || id
         })
         .rounded(px(10.))
-        .border_2()
+        .border_1()
         .bg(rgb(palette.sheet))
         .child(card);
     let glow = move |frame: Div, breath: f32| {
@@ -1471,7 +1560,7 @@ pub fn gate_decision(
             .children(hint.map(|hint| {
                 div()
                     .text_color(rgb(if primary {
-                        palette.current_ink
+                        palette.on_accent
                     } else {
                         palette.tertiary_ink
                     }))
@@ -1485,12 +1574,12 @@ pub fn gate_decision(
     .flex()
     .flex_none()
     .items_center()
-    .h(px(30.))
+    .h(px(28.))
     .px_2()
     .py_0()
     .rounded(px(6.))
     .font_family(desk::MONO)
-    .text_size(px(12.))
+    .text_size(px(11.))
     .font_weight(if primary {
         FontWeight::BOLD
     } else {
@@ -1499,16 +1588,19 @@ pub fn gate_decision(
     .text_color(rgb(if negative {
         palette.danger_ink
     } else if primary {
-        palette.current_ink
+        palette.on_accent
     } else {
         palette.ink
     }))
-    .when(primary, |button| {
-        button
-            .border_l_2()
-            .border_color(rgb(palette.accent_graphic))
-    })
-    .hover(move |style| style.bg(rgb(palette.hover)))
+    .border_1()
+    .border_color(rgb(if primary {
+        palette.accent_solid
+    } else {
+        palette.field_edge
+    }))
+    .when(primary, |button| button.bg(rgb(palette.accent_solid)))
+    .hover(move |style| style.border_color(rgb(palette.focus)))
+    .focus_visible(move |style| style.shadow(shell::glow(palette)))
 }
 
 #[cfg(test)]

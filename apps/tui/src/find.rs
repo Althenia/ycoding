@@ -10,26 +10,10 @@ use std::cell::RefCell;
 use unicode_segmentation::UnicodeSegmentation;
 
 const HINT: &str = "enter/↓ next · shift+enter/↑ previous · esc close";
-const LABEL: Color = Color::Rgb {
-    r: 154,
-    g: 166,
-    b: 190,
-};
-const SUBDUED: Color = Color::Rgb {
-    r: 182,
-    g: 192,
-    b: 212,
-};
-const BACKGROUND: Color = Color::Rgb {
-    r: 17,
-    g: 22,
-    b: 34,
-};
-pub(crate) const ACTIVE: Color = Color::Rgb {
-    r: 130,
-    g: 180,
-    b: 255,
-};
+const LABEL: Color = crate::chrome::LABEL;
+const SUBDUED: Color = crate::chrome::SUBDUED;
+const BACKGROUND: Color = crate::chrome::BACKGROUND;
+pub(crate) const ACTIVE: Color = crate::chrome::INFO;
 
 #[derive(Default)]
 pub(crate) struct State {

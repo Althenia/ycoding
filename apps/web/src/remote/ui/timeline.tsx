@@ -4,6 +4,7 @@ import { relativeStamp, type Swimlanes, type TimelineLane, type TimelineNode } f
 import "./timeline.css"
 
 const laneWord: Readonly<Record<TimelineNode["state"], string>> = { interrupted: "Interrupted", done: "Done", running: "Running", waiting: "Waiting on you", failed: "Failed" }
+const kindLabel = { prompt: "Prompt", reply: "Reply", artifact: "Changes", tool: "Tool", fork: "Delegation", merge: "Return", gate: "Request" } as const
 const ROW = 64
 const COLUMN = 28
 const ORIGIN = 18
@@ -79,6 +80,7 @@ export function SwimlaneGraph(props: { readonly lanes: Swimlanes; readonly onOpe
         <span class="swimlanes__time">{node.at === undefined ? "" : relativeStamp(node.at)}</span>
         <Show when={gate(node)} fallback={
           <button type="button" class="swimlanes__card" data-kind={node.kind} data-state={node.state} data-sheet-id={`event:${node.id}`} onClick={() => props.onOpen(node)}>
+            <span class="swimlanes__kind">{kindLabel[node.kind]}<Show when={node.column > 0}> · Lane {node.column}</Show></span>
             <span class="swimlanes__title">{node.label}</span>
             <Show when={node.summary}>{(summary) => <span class="swimlanes__summary">{summary()}</span>}</Show>
             <span class="sheet-status" data-status={node.state}><span class="sheet-status__dot" aria-hidden="true" /><span>{laneWord[node.state]}</span></span>

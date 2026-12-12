@@ -58,8 +58,16 @@ pub(super) fn start_frame() {
 pub(crate) fn record(name: &str, bounds: Bounds<gpui::Pixels>) {
     GEOMETRY.with(|geometry| {
         if let Some(bounds_by_name) = geometry.borrow_mut().as_mut() {
+            let mut selector = name.to_owned();
+            if name.starts_with("decision-actions:") {
+                let mut occurrence = 1;
+                while bounds_by_name.contains_key(&selector) {
+                    occurrence += 1;
+                    selector = format!("{name}#{occurrence}");
+                }
+            }
             bounds_by_name.insert(
-                name.to_owned(),
+                selector,
                 [
                     f32::from(bounds.origin.x),
                     f32::from(bounds.origin.y),
@@ -114,6 +122,7 @@ enum Scene {
     AtelierCompanionWindow,
     AtelierTimeline,
     AtelierTimelineV2,
+    AtelierTimelineGates,
     AtelierRecovery,
     AtelierHome,
     AtelierTools,
@@ -127,6 +136,7 @@ enum Scene {
     AtelierSessions,
     AtelierDots,
     AtelierGates,
+    AtelierFloating,
     AtelierPalette,
     AtelierPaletteCalm,
     AtelierPaletteEmpty,
@@ -176,6 +186,7 @@ impl Scene {
             | Self::AtelierDaylight
             | Self::AtelierProcessingBoard
             | Self::AtelierSwitcher
+            | Self::AtelierFloating
             | Self::AtelierGates => Some(Some(crate::atelier::View::Canvas)),
             Self::AtelierFocus
             | Self::AtelierFocusDetails
@@ -188,6 +199,7 @@ impl Scene {
             Self::AtelierTimeline
             | Self::AtelierSlashTimeline
             | Self::AtelierTimelineV2
+            | Self::AtelierTimelineGates
             | Self::AtelierRecovery => Some(Some(crate::atelier::View::Timeline)),
             _ => None,
         }
@@ -212,6 +224,7 @@ impl Scene {
             "atelier-companion-window" => Ok(Self::AtelierCompanionWindow),
             "atelier-timeline" => Ok(Self::AtelierTimeline),
             "atelier-timeline-v2" => Ok(Self::AtelierTimelineV2),
+            "atelier-timeline-gates" => Ok(Self::AtelierTimelineGates),
             "atelier-recovery" => Ok(Self::AtelierRecovery),
             "atelier-home" => Ok(Self::AtelierHome),
             "atelier-tools" => Ok(Self::AtelierTools),
@@ -225,6 +238,7 @@ impl Scene {
             "atelier-sessions" => Ok(Self::AtelierSessions),
             "atelier-dots" => Ok(Self::AtelierDots),
             "atelier-gates" => Ok(Self::AtelierGates),
+            "atelier-floating" => Ok(Self::AtelierFloating),
             "atelier-palette" => Ok(Self::AtelierPalette),
             "atelier-palette-calm" => Ok(Self::AtelierPaletteCalm),
             "atelier-palette-empty" => Ok(Self::AtelierPaletteEmpty),
@@ -295,7 +309,10 @@ impl Scene {
         if self == Self::AtelierFocusDetails {
             return focus_details_state();
         }
-        if self == Self::AtelierGates {
+        if matches!(
+            self,
+            Self::AtelierGates | Self::AtelierFloating | Self::AtelierTimelineGates
+        ) {
             return gates_state();
         }
         if matches!(
@@ -1203,6 +1220,15 @@ pub fn capture_frames(
             } else {
                 None
             };
+            if scene == Scene::AtelierFloating {
+                let placed = window.update(cx, |root, window, _| position_floating_sheet(root.0.as_mut()?, window));
+                if !matches!(placed, Ok(Some(()))) {
+                    *result.borrow_mut() = Err("No shell sheet could scroll beneath the floating composer".into());
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+            }
             if scene == Scene::AtelierFocusDetails {
                 let _ = window.update(cx, |root, window, _| {
                     if let Some(desktop) = root.0.as_ref() {
@@ -2116,6 +2142,37 @@ pub fn needs_you_journey(viewport: Option<&str>) -> Result<(), String> {
     outcome.replace(Ok(()))
 }
 
+fn position_floating_sheet(desktop: &mut Desktop, window: &mut Window) -> Option<()> {
+    let composer = probe("composer-dock")?;
+    let scroll = &desktop.atelier_scroll;
+    let offset = scroll.offset();
+    let maximum = scroll.max_offset().y;
+    let target = GEOMETRY.with(|geometry| {
+        geometry
+            .borrow()
+            .as_ref()?
+            .iter()
+            .rev()
+            .find_map(|(id, rect)| {
+                if !id.starts_with("atelier-sheet-shell:")
+                    || rect[0] >= composer[0] + composer[2]
+                    || rect[0] + rect[2] <= composer[0]
+                    || rect[3] <= 32.
+                {
+                    return None;
+                }
+                let y = (offset.y + px(composer[1] - rect[1] - (rect[3] - 24.) / 2.))
+                    .clamp(-maximum, px(0.));
+                let top = rect[1] + f32::from(y - offset.y);
+                (top < composer[1] - 6. && top + rect[3] > composer[1] + 24.).then_some(y)
+            })
+    })?;
+    desktop.atelier_board_anchor.borrow_mut().take();
+    scroll.set_offset(gpui::point(offset.x, target));
+    window.refresh();
+    Some(())
+}
+
 /// Opt-in AppKit journey: a sheet that scrolls under the floating composer stays hit-testable
 /// above it and is blocked by the composer where they overlap.
 pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
@@ -2208,6 +2265,7 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
         cx.spawn(async move |cx| {
             let mut phase = 0;
             let mut settled = 0;
+            let mut positioned = false;
             for _ in 0..80 {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
@@ -2217,6 +2275,11 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
                     let Some(desktop) = root.0.as_mut() else {
                         return Some(Err("floating fixture desktop did not initialize".into()));
                     };
+                    if !positioned {
+                        position_floating_sheet(desktop, window)?;
+                        positioned = true;
+                        return None;
+                    }
                     match phase {
                         1 => {
                             settled += 1;
@@ -2684,6 +2747,7 @@ fn probe(name: &str) -> Option<[f32; 4]> {
 /// Opt-in AppKit journey: clicking an event on the Timeline opens its unit in the Focus Sheet
 /// and records the event as the way back.
 pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
+    let mut collapsed = false;
     let mut reviewed = false;
     let mut clicked = false;
     run_click_journey(
@@ -2693,17 +2757,41 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
         |desktop| desktop.atelier_view = crate::atelier::View::Timeline,
         move |desktop, window, cx| {
             use crate::atelier::View;
-            if !reviewed {
-                let [x, y, width, height] = probe("atelier-event-gate:req_bundle")?;
+            if !collapsed {
+                let [x, y, width, height] = probe("close-request")?;
                 click_at(window, cx, x + width / 2., y + height / 2.);
+                collapsed = true;
+                return None;
+            }
+            if !reviewed {
+                let [left, top, width, height] = probe("atelier-event-gate:req_bundle")?;
+                let [x, y, w, h] = probe("reopen-decision-dock")?;
+                if probe("decision-dock").is_some()
+                    || probe("timeline-gate-actions").is_some()
+                    || x < left
+                    || y < top
+                    || x + w > left + width
+                    || y + h > top + height
+                    || !desktop.collapsed_decision.as_ref().is_some_and(|key| {
+                        key.id == "req_bundle"
+                            && key.owner_session_id == "ses_child_build"
+                            && key.revision == 1
+                    })
+                {
+                    return Some(Err("The collapsed gate must replace its editor without leaving any decision actions".into()));
+                }
+                click_at(window, cx, x + w / 2., y + h / 2.);
                 reviewed = true;
                 return None;
             }
             if !clicked
                 && (desktop.atelier_view != View::Timeline
                     || probe("decision-dock").is_none()
+                    || probe("timeline-gate-actions").is_none()
+                    || probe("decision-dock-collapsed").is_some()
                     || !desktop.request.as_ref().is_some_and(|editor| {
-                        editor.key.id == "req_bundle"
+                        editor.key.revision == 1
+                            && editor.key.id == "req_bundle"
                             && editor.key.owner_session_id == "ses_child_build"
                     }))
             {
@@ -2713,7 +2801,18 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
             }
             if !clicked {
                 let [x, y, width, height] = probe("atelier-event-shell:msg_atelier_prompt_2:0")?;
-                click_at(window, cx, x + width / 2., y + height / 2.);
+                let [_, top, _, _] = probe("atelier-timeline-stack")?;
+                let [_, bottom, _, _] = probe("composer-dock")?;
+                let center = y + height / 2.;
+                if center <= top || center >= bottom {
+                    let scroll = &desktop.atelier_timeline_scroll;
+                    let mut offset = scroll.offset();
+                    offset.y += px((top + bottom) / 2. - center);
+                    scroll.set_offset(offset);
+                    window.refresh();
+                    return None;
+                }
+                click_at(window, cx, x + width / 2., center);
                 clicked = true;
                 return None;
             }

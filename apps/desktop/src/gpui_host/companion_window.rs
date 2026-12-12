@@ -102,8 +102,8 @@ pub(super) fn card(
         .size_full()
         .flex()
         .flex_col()
-        .gap_5()
-        .p(px(36.))
+        .gap_4()
+        .p(px(24.))
         .bg(rgb(palette.sheet))
         .text_color(rgb(palette.ink))
         .child(
@@ -121,7 +121,7 @@ pub(super) fn card(
                         .child(
                             mono()
                                 .text_size(px(11.))
-                                .text_color(rgb(palette.secondary_ink))
+                                .text_color(rgb(palette.current_ink))
                                 .child(kicker),
                         )
                         .child(
@@ -181,7 +181,7 @@ pub(super) fn card(
                 .gap_2()
                 .p(px(18.))
                 .rounded(px(8.))
-                .bg(rgb(palette.canvas))
+                .bg(rgb(palette.chrome))
                 .border_1()
                 .border_color(rgb(palette.divider))
                 .child(
@@ -364,6 +364,10 @@ impl Render for CompanionWindow {
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
         let palette = crate::presentation::shell_palette(desktop.appearance.theme, dark);
+        crate::gpui_view::begin_frame(
+            palette,
+            desktop.appearance.animations && !cx.reduce_motion() && window.is_window_active(),
+        );
         let brief = brief(&desktop.state, shell::now_ms());
         let execution = brief
             .as_ref()

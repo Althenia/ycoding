@@ -8,6 +8,7 @@ import { themePreferenceLabel } from "../theme/theme"
 import { shouldShowOfflineNotice, useOnlineStatus } from "./online"
 import { Modal } from "./modal"
 import { Icon } from "./icon"
+import { ExampleBoard } from "./example-board"
 import { CodeBlock, DocsSearch } from "./docs"
 
 export function BrandMark(props: { readonly compact?: boolean }): JSX.Element {
@@ -89,7 +90,8 @@ export function MarketingLayout(props: { readonly children: JSX.Element }): JSX.
     root.classList.remove("public-page-entry")
     requestAnimationFrame(() => root.classList.add("public-page-entry"))
   })
-  const inDocs = () => pathname().startsWith("/docs")
+  const installing = () => pathname() === "/docs/installation"
+  const inDocs = () => pathname().startsWith("/docs") && !installing()
   const inChangelog = () => pathname().startsWith("/changelog")
   return (
     <div class="marketing">
@@ -107,14 +109,17 @@ export function MarketingLayout(props: { readonly children: JSX.Element }): JSX.
               Home
             </Link>
             <Link to="/docs" class={`nav__link${inDocs() ? " nav__link--active" : ""}`} ariaCurrent={inDocs() ? "page" : undefined}>
-              Documentation
+              Docs
+            </Link>
+            <Link to="/docs/installation" class={`nav__link${installing() ? " nav__link--active" : ""}`} ariaCurrent={installing() ? "page" : undefined}>
+              Install
             </Link>
             <Link to="/changelog" class={`nav__link${inChangelog() ? " nav__link--active" : ""}`} ariaCurrent={inChangelog() ? "page" : undefined}>
               Changelog
             </Link>
           </nav>
           <div class="app-header__end">
-            <Show when={inDocs() || inChangelog()}><span class="app-header__docs-search"><DocsSearch /></span></Show>
+            <span class="app-header__docs-search"><DocsSearch /></span>
             <span class="app-header__theme">
               <ThemeToggle />
             </span>
@@ -157,7 +162,10 @@ export function MarketingLayout(props: { readonly children: JSX.Element }): JSX.
                 Home
               </Link>
               <Link to="/docs" class={`docs-nav__link${inDocs() ? " docs-nav__link--active" : ""}`} ariaCurrent={inDocs() ? "page" : undefined} onClick={() => setOpen(false)}>
-                Documentation
+                Docs
+              </Link>
+              <Link to="/docs/installation" class={`docs-nav__link${installing() ? " docs-nav__link--active" : ""}`} ariaCurrent={installing() ? "page" : undefined} onClick={() => setOpen(false)}>
+                Install
               </Link>
               <Link to="/changelog" class={`docs-nav__link${inChangelog() ? " docs-nav__link--active" : ""}`} ariaCurrent={inChangelog() ? "page" : undefined} onClick={() => setOpen(false)}>
                 Changelog
@@ -246,11 +254,12 @@ export function LandingPage(): JSX.Element {
                 {(action) => <a href={action.href} class="button button--secondary button--large">{action.label}</a>}
               </For>
             </div>
+            <div class="hero__install">
+              <CodeBlock code={SITE.installing.command} language="shell" label="Install command" class="enter enter-3" />
+              <p class="hero__platforms">{SITE.installing.platforms.join(" · ")}</p>
+            </div>
           </div>
-          <div class="hero__install">
-            <CodeBlock code={SITE.installing.command} language="shell" label="Install command" class="enter enter-3" />
-            <p class="hero__platforms">{SITE.installing.platforms.join(" · ")}</p>
-          </div>
+          <ExampleBoard />
         </div>
       </section>
 
@@ -258,9 +267,12 @@ export function LandingPage(): JSX.Element {
         <div class="container">
           <div class="features__grid">
             <For each={SITE.features}>
-              {(feature) => (
+              {(feature, index) => (
                 <article class="feature motion-reveal">
-                  <Icon name={feature.icon} size={24} />
+                  <div class="feature__heading">
+                    <span class="feature__icon"><Icon name={feature.icon} size={20} /></span>
+                    <span aria-hidden="true">{String(index() + 1).padStart(2, "0")} / {feature.label}</span>
+                  </div>
                   <h2 class="feature__title">{feature.title}</h2>
                   <p class="feature__text">{feature.text}</p>
                 </article>

@@ -175,7 +175,7 @@ describe("responsive contract", () => {
     const foundation = await readStylesheet("base.css")
     const topBar = await readStylesheet("../remote/ui/top-bar.css")
     expect(base(topBar, ".app")["background-color"]).toBe("var(--yc-plane-canvas)")
-    expect(base(topBar, ".top-bar")).toMatchObject({ background: "color-mix(in srgb, var(--yc-plane-canvas) 92%, transparent)", "min-block-size": "var(--yc-control-h)", "border-block-end": "var(--yc-border-width) solid var(--yc-line-divider)", "padding-inline": "var(--yc-gutter)" })
+    expect(base(topBar, ".top-bar")).toMatchObject({ background: "var(--yc-plane-chrome)", "min-block-size": "var(--yc-control-h)", "border-block-end": "var(--yc-border-width) solid var(--yc-line-divider)", "padding-inline": "var(--yc-gutter)" })
     expect(remote.rules.some((rule) => /workspace__(rail|topbar)/.test(rule.header))).toBe(false)
     expect(declarationsWhere(foundation, rule => rule.header.startsWith(":root :is(button,") && rule.conditions.includes("@media (pointer: coarse)"))).toMatchObject({ "min-inline-size": "var(--yc-hit-min)", "min-block-size": "var(--yc-hit-min)" })
   })

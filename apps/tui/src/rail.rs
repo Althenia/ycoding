@@ -10,12 +10,8 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::Rgb { r, g, b }
-}
-
-const BORDER: Color = rgb(44, 58, 84);
-const PANEL: Color = rgb(24, 32, 50);
+const BORDER: Color = crate::chrome::BORDER;
+const PANEL: Color = crate::dialog::PANEL;
 pub(crate) const OVERLAY_ALPHA: u16 = 70;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,12 +205,24 @@ impl Builder {
         expanded: bool,
         attention: bool,
     ) {
-        let color = if attention {
+        let edge = if attention {
             WARNING
         } else if expanded {
-            SUCCESS
+            crate::chrome::ACTIVE
         } else {
-            INFO
+            BORDER
+        };
+        let heading = if attention {
+            WARNING
+        } else if expanded {
+            TEXT
+        } else {
+            SUBDUED
+        };
+        let band = || {
+            let mut canvas = Canvas::band(self.cols);
+            canvas.put(0, "│", edge, false);
+            canvas
         };
         let title = truncate_graphemes(title.trim(), 80);
         let title = if title.is_empty() {
@@ -222,9 +230,14 @@ impl Builder {
         } else {
             title
         };
-        let mut middle = Canvas::band(self.cols);
-        middle.put(3, if expanded { "\u{2212}" } else { "+" }, color, false);
-        middle.put(5 + self.label_pad, &title, color, true);
+        let mut middle = band();
+        middle.put(
+            3,
+            if expanded { "\u{2212}" } else { "+" },
+            if attention { WARNING } else { INFO },
+            true,
+        );
+        middle.put(5 + self.label_pad, &title, heading, true);
         let available = self.rail - 1.0 - 6.0 - self.label_pad as f64 - title.width() as f64 - 3.0;
         let summary = fit_summary(summary.unwrap_or_default().trim(), available);
         if !summary.is_empty() {
@@ -237,9 +250,9 @@ impl Builder {
             );
         }
         let start = self.rows.len();
-        self.rows.push(Canvas::band(self.cols));
+        self.rows.push(band());
         self.rows.push(middle);
-        self.rows.push(Canvas::band(self.cols));
+        self.rows.push(band());
         self.targets
             .extend((start..start + 3).map(|row| (row, Target::Section(section))));
     }
@@ -770,6 +783,22 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         truncate_width(text, row_width.saturating_sub(opposite + 1).max(1))
     };
     builder.blank();
+    if !app.changes.is_empty() {
+        builder.row("CHANGED FILES", &app.changes.len().to_string(), INFO);
+        for change in app.changes.iter().rev().take(3) {
+            let Some(path) = field(change, "path") else {
+                continue;
+            };
+            let name = terminal::safe(path.rsplit('/').next().unwrap_or(path));
+            let counts = change["additions"]
+                .as_u64()
+                .zip(change["deletions"].as_u64())
+                .map(|(plus, minus)| format!("+{plus} −{minus}"))
+                .unwrap_or_default();
+            builder.row(&fit(&name, counts.width()), &counts, TEXT);
+        }
+        builder.blank();
+    }
     if let Some(value) = diagnostics {
         let model = selected.as_ref().unwrap_or(&value["model"]);
         builder.row(
@@ -1573,6 +1602,36 @@ pub(crate) fn cover(base: &Line, width: usize, rail: Line, cols: usize) -> Line 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn signal_disclosures_keep_their_target_and_show_expansion() {
+        let mut app = crate::browse::sample();
+        for expanded in [true, false] {
+            let rail = render(&app, 42, 42.0, 24);
+            let edge = if expanded {
+                Color::Rgb {
+                    r: 77,
+                    g: 142,
+                    b: 255,
+                }
+            } else {
+                BORDER
+            };
+            for row in 0..3 {
+                assert_eq!(rail.targets[row], (row, Target::Section(Section::Session)));
+                assert_eq!(
+                    terminal::cells(&rail.lines[row], 42)[0].0.foreground_color,
+                    Some(edge)
+                );
+            }
+            assert!(rail.lines[1].text.contains(if expanded {
+                "− SESSION"
+            } else {
+                "+ SESSION"
+            }));
+            app.rail.toggle_section(Section::Session);
+        }
+    }
 
     #[test]
     fn subagents_rail_and_footer_count_only_own_tasks() {

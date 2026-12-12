@@ -99,7 +99,7 @@ import { RunningExecution, TeamView } from "./team-view"
 import { createSwarmExecution } from "./team-children"
 import { interactionControlVisible } from "../interaction-control"
 import { InteractionControl, InteractionPreview } from "./interaction-control"
-import { SharedCompanionSurface, SharedContextBreakdownPanel, SharedDestinations, SharedWorkspaceFrame, WORKSPACE_DESTINATIONS, type SharedDestination } from "./shared-workspace"
+import { ManagementIndex, SharedCompanionSurface, SharedContextBreakdownPanel, SharedDestinations, SharedWorkspaceFrame, WORKSPACE_DESTINATIONS, type SharedDestination } from "./shared-workspace"
 import { McpApp } from "./mcp-app"
 import "./top-bar.css"
 import "./management-pages.css"
@@ -805,7 +805,10 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             setNavOpen(false)
           }}>
             <div ref={(element) => { queueMicrotask(() => { element.scrollTop = drawerTop }) }} class="sessions-drawer__list" onScroll={(event) => { drawerTop = event.currentTarget.scrollTop }}><SessionPanel project={sessionProject} onSelectSession={openSession} onNavigate={closeNav} /></div>
-            <SharedDestinations label="Workspace" items={destinations()} onNavigate={(item) => { closeNav(); void navigate({ href: item.href }) }} />
+            <aside class="sessions-drawer__rail" aria-label="Remote navigation">
+              <SharedDestinations label="Workspace" items={destinations()} onNavigate={(item) => { closeNav(); void navigate({ href: item.href }) }} />
+              <div class="sessions-drawer__host"><Icon name="server" size={16} /><span>Remote host</span><strong>{activeDeviceName()}</strong></div>
+            </aside>
           </Modal>}
         </Show>
 
@@ -884,6 +887,7 @@ function SignInScreen(): JSX.Element {
         </Link>
         <ThemeToggle />
       </header>
+      <div class="sign-in__workspace">
       <div class="sign-in__panel">
         <div class="sign-in__head">
           <p class="sign-in__kicker">Remote access</p>
@@ -922,9 +926,13 @@ function SignInScreen(): JSX.Element {
           <Show when={keyError()}><p class="sign-in__error" role="alert"><Icon name="alert" size={16} /><span>{keyError()}</span></p></Show>
           <button type="submit" class="button button--secondary sign-in__provider" disabled={keyBusy()}>{keyBusy() ? "Signing in…" : "Sign in"}</button>
         </form>
-        <p class="sign-in__note">
-          <Link to="/docs/usage/remote" class="text-link">How remote access works</Link>
-        </p>
+      </div>
+      <aside class="sign-in__trust" aria-label="Remote access details">
+        <h2><Icon name="shield" size={16} />Remote access</h2>
+        <div><strong>Enrolled machines</strong><p>Sign in with the account that owns the machine you want to reach.</p></div>
+        <div><strong>Where work runs</strong><p>The connected machine runs tools and keeps your Sessions. This browser displays their progress.</p></div>
+        <Link to="/docs/usage/remote" class="text-link">How remote access works</Link>
+      </aside>
       </div>
     </main>
   )
@@ -946,6 +954,7 @@ function AtelierTopBar(props: {
       <Link to="/" class="top-bar__brand" ariaLabel="YCoding home" data-tooltip="YCoding home"><img class="top-bar__mark" src="/brand/ycoding-mark.svg" alt="" width="20" height="20" /><span class="top-bar__wordmark">YCoding</span></Link>
       <span class="top-bar__slash" aria-hidden="true">/</span>
       <button ref={props.switcher.ref} type="button" class="top-bar__switcher" aria-haspopup="dialog" aria-expanded={props.switcher.expanded} aria-label={`${props.switcher.repository ? `${props.switcher.repository} / ` : ""}${props.switcher.title}. Open Sessions and workspace menu${props.switcher.attention ? ", a Session is waiting for your decision" : ""}`} onClick={(event) => props.switcher.onOpen(event.currentTarget)}>
+        <Icon class="top-bar__menu" name="menu" size={20} />
         <span class="top-bar__title">{props.switcher.title}</span><Show when={props.switcher.repository}>{(repository) => <><span class="top-bar__separator" aria-hidden="true">/</span><span class="top-bar__repository">{repository()}</span></>}</Show><Show when={props.switcher.attention}><span class="attention-dot" aria-hidden="true" /></Show><span class="top-bar__caret" aria-hidden="true">▾</span>
       </button>
     </div>
@@ -1128,7 +1137,7 @@ function SessionRailList(props: {
   const remote = useRemote()
   const groups = createMemo(() => groupRailSessions(props.sessions, remote.state().view, props.project, remote.state().activeDeviceID))
   const keys = createMemo(() => groups().flatMap((group) => [`section:${group.key}`, ...group.sessions.map((session) => session.id)]), [], { equals: sameKeys })
-  const headings = createMemo(() => new Map(groups().map((group) => [`section:${group.key}`, group.label])))
+  const headings = createMemo(() => new Map(groups().map((group) => [`section:${group.key}`, group])))
   const byID = createMemo(() => new Map(props.sessions.map((session) => [session.id, session])))
   const rows = createRowVirtualizer({
     list: () => list,
@@ -1145,7 +1154,7 @@ function SessionRailList(props: {
         {(id) => {
           const row = rows.row(id)
           return (
-            <Show when={!id.startsWith("section:")} fallback={<div class="session-list__row session-list__group" role="presentation" data-index={row.index()} style={{ "inset-block-start": `${row.top()}px` }} ref={row.measure}>{headings().get(id)}</div>}>
+            <Show when={!id.startsWith("section:")} fallback={<div class="session-list__row session-list__group" role="presentation" data-count={headings().get(id)?.sessions.length} data-index={row.index()} style={{ "inset-block-start": `${row.top()}px` }} ref={row.measure}>{headings().get(id)?.label}</div>}>
               <div class="session-list__row" role="listitem" aria-posinset={keys().slice(0, row.index() + 1).filter((key) => !key.startsWith("section:")).length} aria-setsize={props.sessions.length} data-index={row.index()} style={{ "inset-block-start": `${row.top()}px` }} ref={row.measure}>
                 <SessionRow session={byID().get(id)!} readOnly={props.readOnly} onSelectSession={props.onSelectSession} onNavigate={props.onNavigate} />
               </div>
@@ -1234,7 +1243,7 @@ function SessionRow(props: {
         <Show when={signalGlyph()} fallback={<span class="session-row__signal-mark" aria-hidden="true" />}>{(name) => <Icon name={name()} size={16} class="session-row__signal-mark" />}</Show>
         <Show when={signal().label}>{(label) => <span class="visually-hidden">{label()}</span>}</Show>
       </span>
-      <span class="session-row__name">{props.session.title}</span>
+      <span class="session-row__identity"><span class="session-row__name">{props.session.title}</span><Show when={props.session.directory}><span class="session-row__workspace">{sessionProjectLabel(props.session)}</span></Show></span>
       <Show when={signal().kind === "waiting"}><span class="session-row__state" aria-hidden="true">Waiting</span></Show>
       <For each={sessionChips(props.session, remote.state().view).filter((chip) => chip.label.startsWith("review ") || chip.origin === "dots-executor")}>{(chip) => chip.origin === undefined ? <Chip label={chip.label} tone={chip.tone} /> : <span class="chip" data-origin={chip.origin}>{chip.label}</span>}</For>
     </button>
@@ -1929,7 +1938,16 @@ function SettingsPage(props: { readonly office: OfficeSettingsStore; readonly ph
       <div class="page-head">
         <h1 class="page-head__title">Settings</h1>
       </div>
-      <div class="pane">
+      <div class="management-layout">
+        <ManagementIndex label="Settings" sections={[
+          ["machine-settings", "Machine", "monitor"], ["appearance-settings", "Appearance", "sparkles"],
+          ["notification-settings", "Notifications", "bell"], ["permission-settings", "Permissions", "shield"],
+          ["app-settings", "App", "package"], ["latency-settings", "Web latency", "zap"],
+          ["account-settings", "Account", "user"], ["device-settings", "Devices", "devices"],
+          ...props.phoneLayout ? [] : [["office-settings", "Office", "office"] as const],
+          ["external-notification-settings", "External notifications", "bell"],
+        ]} />
+        <div class="pane">
         <div class="settings st-ledger-settings">
           <MachineSettings phoneLayout={props.phoneLayout} />
           <AppearanceSettings />
@@ -1941,6 +1959,7 @@ function SettingsPage(props: { readonly office: OfficeSettingsStore; readonly ph
           <DeviceSettings />
           <Show when={!props.phoneLayout}><OfficeSettings office={props.office} /></Show>
           <ExternalNotificationSettings />
+        </div>
         </div>
       </div>
     </>

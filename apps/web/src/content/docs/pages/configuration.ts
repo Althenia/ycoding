@@ -1900,6 +1900,7 @@ Confirm the account, cluster, namespace, and change plan.`,
           {
             kind: "list",
             items: [
+              "The terminal controls its own font. To match the desktop and web interface, choose Geist Pixel Square in your terminal profile if your emulator supports it. Keep a monospace fallback for line drawing and braille symbols.",
               "Built-in themes include `ycoding`, `tokyonight`, `catppuccin`, `dracula`, `gruvbox`, `nord`, `one-dark`, `one-dark-pro`, `high-contrast`, `rosepine`, and `solarized`. `one-dark` and `one-dark-pro` use the official One Dark and One Dark Pro palettes; `high-contrast` keeps every text color at 7:1 or better in both modes. Press `<leader>t` to list every available theme.",
               "Custom themes are JSON files directly under `themes/` in the global config directory or an ancestor `.ycoding/themes/`; the file name without `.json` is the theme ID. Later files with the same ID replace earlier ones, nearer project directories last. An unreadable theme file is skipped and the other themes stay available; a standalone theme that omits `text.separator`, `text.hint`, or `text.label` uses its `text.subdued` color for them.",
               "The default leader key is `ctrl+x`. Examples of bindings: `session_new` `<leader>n`, `session_list` `<leader>l`, `sidebar_toggle` `<leader>b`, `theme_list` `<leader>t`, `session_compact` `<leader>c`.",

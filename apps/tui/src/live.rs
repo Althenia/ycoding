@@ -7,7 +7,6 @@ use crate::{
 };
 
 pub(crate) const STALL_MS: u64 = 20_000;
-const BREATHE_MS: u64 = 2_400;
 
 /// Whether the live row draws: only while the newest unit runs.
 pub(crate) fn shown(app: &App) -> bool {
@@ -35,7 +34,7 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
         .transcript
         .clock
         .unwrap_or_else(|| app.presentation_time());
-    let motion = moving(app).then_some(now);
+    let motion = moving(app).then(|| ink::sample(now));
     let stalled = live
         .latest
         .is_some_and(|latest| now.saturating_sub(latest) >= STALL_MS);
@@ -46,9 +45,9 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
     };
     let dot = match motion {
         Some(time) => {
-            let phase = (time % BREATHE_MS) as f64 / BREATHE_MS as f64;
+            let phase = (time % ink::BREATHE_MS) as f64 / ink::BREATHE_MS as f64;
             let weight = (1.0 - (phase * std::f64::consts::TAU).cos()) / 2.0;
-            ink::mix(tone, ink::token(app, BACKGROUND), 0.6 * weight)
+            ink::mix(tone, ink::token(app, BACKGROUND), 0.36 * weight)
         }
         None => tone,
     };

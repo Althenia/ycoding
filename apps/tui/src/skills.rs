@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use ycoding_client::{Client, Location, Scope};
 
-const SUCCESS: Color = rgb(110, 224, 168);
-const WARNING: Color = rgb(246, 195, 107);
-const ERROR: Color = rgb(255, 135, 107);
+const SUCCESS: Color = crate::chrome::SUCCESS;
+const WARNING: Color = crate::chrome::WARNING;
+const ERROR: Color = crate::chrome::ERROR;
 const HINT: Color = rgb(143, 155, 180);
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {

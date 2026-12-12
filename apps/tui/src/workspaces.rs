@@ -419,7 +419,14 @@ impl Workspaces {
         current: &str,
         home: Option<&str>,
     ) -> Frame {
-        self.render_with_keys(size, now, current, home, &Keymap::default())
+        self.render_with_keys(
+            size,
+            now,
+            current,
+            home,
+            &Keymap::default(),
+            crate::ink::step(now),
+        )
     }
 
     pub fn render_with_keys(
@@ -429,6 +436,7 @@ impl Workspaces {
         current: &str,
         home: Option<&str>,
         keymap: &Keymap,
+        tick: usize,
     ) -> Frame {
         let (width, height) = size;
         let mut canvas = Canvas::new(size);
@@ -451,7 +459,6 @@ impl Workspaces {
         } else {
             format!("Press {refresh} to retry")
         };
-        let tick = (now / 80) as usize;
         let right = width - 3;
         let mut at = canvas.text(3, 0, right, "Workspaces", TEXT, true);
         let mut summary = format!(" · {} loaded", self.entries.len());
@@ -472,7 +479,7 @@ impl Workspaces {
             false,
         );
         canvas.band(1, 1, width - 3, crate::chrome::BAND);
-        canvas.text(1, 1, right, "▌", INFO, false);
+        canvas.text(1, 1, right, "▌", crate::chrome::ACTIVE, false);
         let caret = if self.search.is_empty() {
             canvas.text(3, 1, right, "Search workspaces", QUIET, false);
             3
@@ -570,7 +577,11 @@ impl Workspaces {
                             row,
                             clip,
                             "▌",
-                            if destructive { ERROR } else { INFO },
+                            if destructive {
+                                ERROR
+                            } else {
+                                crate::chrome::ACTIVE
+                            },
                             false,
                         );
                     }
@@ -603,7 +614,14 @@ impl Workspaces {
                         QUIET
                     };
                     let limit = (3 + row_width).saturating_sub(1).min(clip);
-                    canvas.text(4, row, limit, &truncate(&label, limit - 4), fg, false);
+                    canvas.text(
+                        4,
+                        row,
+                        limit,
+                        &truncate(&label, limit - 4),
+                        fg,
+                        active || destructive,
+                    );
                     row += 1;
                 }
                 if self.loading_more {

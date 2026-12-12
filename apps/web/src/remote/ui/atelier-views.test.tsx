@@ -105,3 +105,18 @@ test("the model control shows provider and catalog base name alongside effort an
   expect(html).toContain('data-tier="fast"')
   expect(html).toContain("High")
 })
+
+test("Signal Board exposes the actual resident thread, role headings and a labelled minimap", () => {
+  const html = board("board")
+  expect(html).toContain('class="canvas__thread"')
+  expect(html).toContain("2 prompts")
+  expect(html).toMatch(/canvas__lane-head[\s\S]*Prompt[\s\S]*Review chart/)
+  expect(html).toContain('class="minimap__caption"')
+  expect(html).not.toContain("4 lanes")
+})
+
+test("Signal Timeline identifies prompt and reply cards without changing their navigation targets", () => {
+  const html = board("timeline")
+  expect(html).toMatch(/event:prompt:u1[\s\S]*swimlanes__kind[\s\S]*Prompt[\s\S]*Review chart/)
+  expect(html).toMatch(/event:reply:a1:0[\s\S]*swimlanes__kind[\s\S]*Reply[\s\S]*Reviewed/)
+})

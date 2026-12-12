@@ -173,6 +173,7 @@ pub(crate) struct Row {
     pub took: Option<u64>,
     pub message: Option<String>,
     pub child: Option<usize>,
+    gate: Option<usize>,
 }
 
 fn finished(child: &Child) -> Option<u64> {
@@ -210,6 +211,7 @@ pub(crate) fn rows(unit: &Unit, gates: &[(&str, &str)]) -> Vec<Row> {
         took: None,
         message: None,
         child: None,
+        gate: None,
     };
     let mut out = vec![Row {
         label: "prompt".into(),
@@ -255,12 +257,13 @@ pub(crate) fn rows(unit: &Unit, gates: &[(&str, &str)]) -> Vec<Row> {
     for lane in due(&open, None) {
         close(&mut out, &mut open, lane);
     }
-    for (title, session) in gates {
+    for (index, (title, session)) in gates.iter().enumerate() {
         let lane = (1..LANES)
             .find(|lane| open[*lane].is_some_and(|at| unit.children[at].session == *session))
             .unwrap_or(0);
         out.push(Row {
             label: format!("needs you · {title}"),
+            gate: Some(index),
             status: Some("waiting".into()),
             message: Some(
                 unit.events
@@ -598,7 +601,14 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
             };
             canvas.text(left + cell, 2, left + cell + 1, text, ink, bold);
             if here {
-                canvas.text(left + cell, 3, left + cell + 1, "▔", INFO, false);
+                canvas.text(
+                    left + cell,
+                    3,
+                    left + cell + 1,
+                    "▔",
+                    crate::chrome::ACTIVE,
+                    false,
+                );
             }
         }
         if item.compacted && segment.start + segment.width < room {
@@ -612,6 +622,22 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
             });
         }
     }
+    let split = if width >= crate::sheet::BOARD_MIN_WIDTH && height >= 12 {
+        width * 7 / 12
+    } else {
+        width
+    };
+    if split < width {
+        inspector(
+            canvas,
+            spots,
+            board,
+            &chronology,
+            cursor.unwrap_or(chronology.items.len() - 1),
+            (split, width, height),
+        );
+    }
+    let room = split.saturating_sub(4);
     let used = chronology.items[top..end]
         .iter()
         .map(|(unit, row)| &chronology.rows[*unit][*row])
@@ -666,9 +692,11 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
                 canvas.text(graph + LANE * lane, node - 1, width, text, ink, false);
             }
         }
-        if cursor == Some(item) {
+        if cursor == Some(item)
+            || (split < width && cursor.is_none() && item + 1 == chronology.items.len())
+        {
             canvas.band(x, node, room, RAISED);
-            canvas.text(x - 1, node, width, "▌", INFO, false);
+            canvas.text(x - 1, node, width, "▌", crate::chrome::ACTIVE, false);
         }
         draw_row(
             canvas,
@@ -688,6 +716,174 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
         }
     }
     live_on_screen
+}
+
+fn inspector(
+    canvas: &mut Canvas,
+    spots: &mut Vec<Hotspot>,
+    board: &Board,
+    chronology: &Chronology,
+    index: usize,
+    (split, width, height): (usize, usize, usize),
+) {
+    let units = &board.units;
+    let (at, step) = chronology.items[index];
+    let unit = &units[at];
+    let event = &chronology.rows[at][step];
+    let left = split + 2;
+    let right = width - 2;
+    let inner = right - left - 4;
+    let heading = TOP_ROWS - 1;
+    for row in heading..height {
+        canvas.band(split, row, width - split, crate::chrome::BAND);
+    }
+    canvas.band(0, heading, width, crate::chrome::CHROME);
+    canvas.text(2, heading, split, "▌ EVENT STREAM", TEXT, true);
+    let position = format!("{} / {}", index + 1, chronology.items.len());
+    canvas.text(
+        split - position.len() - 2,
+        heading,
+        split,
+        &position,
+        LABEL,
+        false,
+    );
+    canvas.text(
+        left,
+        heading,
+        right,
+        &format!("INSPECTOR   ·   [{:02}]", index + 1),
+        TEXT,
+        true,
+    );
+    let kind = match event.mark {
+        Mark::Prompt => "PROMPT",
+        Mark::Tool => "TOOL",
+        Mark::Artifact => "ARTIFACT",
+        Mark::Gate => "DECISION",
+        Mark::Reply => "REPLY",
+        Mark::Now => "LIVE",
+        Mark::Fork | Mark::Merge | Mark::Cap => "SUBAGENT",
+    };
+    let status = event
+        .status
+        .as_deref()
+        .unwrap_or_else(|| unit.outcome.word());
+    let ink = if event.mark == Mark::Gate {
+        ERROR
+    } else {
+        INFO
+    };
+    let label = if event.mark == Mark::Prompt {
+        unit.title
+            .as_deref()
+            .unwrap_or("Earlier prompt (history not loaded)")
+    } else {
+        &event.label
+    };
+    let mut y = heading + 2;
+    let body = terminal::wrap(label, inner);
+    let rows = body.len().min(5).min(height.saturating_sub(y + 2));
+    for row in y..y + rows + 2 {
+        canvas.band(left, row, right - left, dialog::PANEL);
+    }
+    canvas.text(
+        left + 2,
+        y,
+        right,
+        &format!("{kind}   ·   {status}"),
+        ink,
+        true,
+    );
+    y += 1;
+    for line in body.iter().take(rows) {
+        canvas.text(left + 2, y, right, line, TEXT, false);
+        y += 1;
+    }
+    if let Some(ms) = event.took {
+        canvas.text(
+            left + 2,
+            y,
+            right,
+            &crate::message::duration(ms),
+            LABEL,
+            false,
+        );
+    }
+    if let Some(message) = &event.message {
+        for row in heading + 2..=y {
+            spots.push(Hotspot {
+                row,
+                cols: left..right,
+                intent: Intent::Event(message.clone()),
+            });
+        }
+    }
+    y += 2;
+    if let Some(gate) = event.gate.and_then(|at| board.gates.get(at)) {
+        for (label, value) in &gate.input.detail {
+            if y >= height {
+                break;
+            }
+            canvas.band(left, y, right - left, dialog::PANEL);
+            canvas.text(
+                left + 2,
+                y,
+                right,
+                &terminal::trim_cells(label, inner),
+                LABEL,
+                true,
+            );
+            y += 1;
+            for line in terminal::wrap(value, inner)
+                .into_iter()
+                .take(height.saturating_sub(y))
+            {
+                canvas.band(left, y, right - left, dialog::PANEL);
+                canvas.text(left + 2, y, right, &line, TEXT, false);
+                y += 1;
+            }
+        }
+    }
+    if event.mark == Mark::Artifact
+        && y + 1 < height
+        && let Some(change) = unit
+            .changes
+            .iter()
+            .find(|change| change.path == event.label)
+    {
+        canvas.band(left, y, right - left, dialog::PANEL);
+        let counts = format!("+{} −{}", change.additions, change.deletions);
+        let col = right
+            .saturating_sub(terminal::cell_width(&counts) + 1)
+            .max(left + 2);
+        canvas.text(
+            left + 2,
+            y,
+            col,
+            &terminal::trim_cells(&change.path, col.saturating_sub(left + 3)),
+            TEXT,
+            true,
+        );
+        canvas.text(col, y, right, &counts, SUCCESS, false);
+        for line in change.hunk.iter().take(height.saturating_sub(y + 1)) {
+            y += 1;
+            let (ink, bg) = match line.as_bytes().first() {
+                Some(b'+') => (SUCCESS, crate::message::ADDED_GUTTER),
+                Some(b'-') => (ERROR, crate::message::REMOVED_GUTTER),
+                _ => (SUBDUED, dialog::PANEL),
+            };
+            canvas.band(left, y, right - left, bg);
+            canvas.text(
+                left + 1,
+                y,
+                right,
+                &terminal::trim_cells(line, inner + 2),
+                ink,
+                false,
+            );
+        }
+    }
 }
 
 fn draw_row(

@@ -73,16 +73,17 @@ test("the attachment disclosure stays available to assistive technology without 
   expect(source).toContain('class="composer__attachment-disclosure visually-hidden"')
   expect(composer.rules.some((rule) => rule.header.includes("composer__attachment-disclosure"))).toBe(false)
   expect(source).toContain('aria-description="Attaches files chosen in this browser')
-  expect(source).toContain(">attach</button>")
+  expect(source).toContain('<Icon name="paperclip" size={16} />')
   expect(source).not.toMatch(/\stitle=/)
 })
 
-test("attach, steer or queue and send or interrupt are plain mono text actions inside the card, before the footer pickers", () => {
+test("Signal preserves attach and delivery actions before the footer pickers, with distinct primary and interrupt controls", () => {
   expect(base(".composer .composer__actions > button")).toMatchObject({ padding: "0", border: "0", "border-radius": "0", background: "transparent", font: "var(--yc-weight-regular) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono)" })
-  expect(base(".composer .composer__actions > .mini-composer__interrupt").color).toBe("var(--yc-danger-ink)")
-  expect(base('.composer .composer__actions > :is(button[aria-pressed="true"], .mini-composer__send:not(:disabled)), .composer .composer__actions > .mini-composer__send:not(:disabled) kbd').color).toBe("var(--yc-accent-ink)")
-  expect(composer.rules.some((rule) => rule.header.includes(".mini-composer__send") && rule.declarations.background === "var(--yc-accent-solid)")).toBe(false)
-  expect(source).toContain("<kbd>esc</kbd> interrupt")
+  expect(base(".composer .composer__actions > .mini-composer__interrupt")).toMatchObject({ background: "var(--yc-danger-solid)", color: "var(--yc-on-danger)" })
+  expect(base('.composer .composer__actions > button[aria-pressed="true"]').color).toBe("var(--yc-accent-ink)")
+  expect(base(".composer .composer__actions > .mini-composer__send")).toMatchObject({ background: "var(--yc-accent-solid)", color: "var(--yc-on-accent)" })
+  expect(source).toContain('<Icon name="stop" size={14} />Stop')
+  expect(source).toContain('interruptAction() ? "Interrupt the running step"')
   const controls = source.slice(source.indexOf('class="composer__attach"'))
   const order = ['label="Agent"', "<ModelControl", 'class="composer__context"'].map((marker) => controls.indexOf(marker))
   expect(order.every((index) => index >= 0)).toBe(true)

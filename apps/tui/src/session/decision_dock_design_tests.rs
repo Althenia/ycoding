@@ -344,18 +344,18 @@ fn selected_reply_uses_readable_ink_in_the_default_light_theme() {
     assert_eq!(
         frame[(x, y)].fg,
         Color::Rgb {
-            r: 0x1e,
-            g: 0x4f,
-            b: 0xd6
+            r: 0,
+            g: 74,
+            b: 198
         },
         "the selected reply reads in the light theme's cobalt"
     );
     assert_eq!(
         frame[(x, y)].bg,
         Color::Rgb {
-            r: 0xfd,
-            g: 0xfb,
-            b: 0xf7
+            r: 255,
+            g: 255,
+            b: 255
         },
         "on the light panel, never a filled button"
     );
@@ -1260,14 +1260,14 @@ fn decision_gallery_capture() {
                 let cell = &buffer[(x as u16, y as u16)];
                 let sym = cell.symbol();
                 let fg = if monochrome {
-                    "#F2EFE9".to_owned()
+                    "#E0E2ED".to_owned()
                 } else {
-                    rgb_hex(cell.fg, "#F2EFE9")
+                    rgb_hex(cell.fg, "#E0E2ED")
                 };
                 let bg = if monochrome {
-                    "#111622".to_owned()
+                    "#10131B".to_owned()
                 } else {
-                    rgb_hex(cell.bg, "#111622")
+                    rgb_hex(cell.bg, "#10131B")
                 };
                 let bold = cell.bold;
                 let style_key = (fg, bg, bold);

@@ -5,6 +5,9 @@ use gpui::{
     ease_out_quint, pulsating_between,
 };
 
+pub(crate) const QUICK: Duration = Duration::from_millis(140);
+pub(crate) const TRAVEL: f32 = 4.;
+
 thread_local! {
     #[cfg(feature = "visual-fixture")]
     static CLOCK: Cell<Option<Duration>> = const { Cell::new(None) };
@@ -96,17 +99,34 @@ pub(crate) fn breathe(dot: Div, id: ElementId) -> AnyElement {
     .into_any_element()
 }
 
+pub(crate) fn enter(
+    element: impl IntoElement + gpui::Styled + 'static,
+    id: impl Into<ElementId>,
+) -> AnyElement {
+    if crate::gpui_view::frame_motion() {
+        rise(element, id.into())
+    } else {
+        element.into_any_element()
+    }
+}
+
 pub(super) fn rise(
     element: impl IntoElement + gpui::Styled + 'static,
     id: ElementId,
-    distance: f32,
 ) -> AnyElement {
-    count();
     element
         .with_animation(
             id,
-            Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-            move |element, delta| element.mt(gpui::px(distance * (1. - delta))).opacity(delta),
+            Animation::new(QUICK).with_easing(ease_out_quint()),
+            move |element, delta| {
+                if delta < 1. {
+                    count();
+                }
+                element
+                    .relative()
+                    .top(gpui::px(TRAVEL * (1. - delta)))
+                    .opacity(delta)
+            },
         )
         .into_any_element()
 }

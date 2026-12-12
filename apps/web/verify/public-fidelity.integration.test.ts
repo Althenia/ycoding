@@ -34,11 +34,11 @@ describe("public routes and design-system behavior", () => {
     try {
       await page.setViewport(1440, 900)
       await page.setReducedMotion(true)
-      for (const path of ["/", "/docs", "/changelog"]) {
+      for (const path of ["/", "/docs", "/docs/installation", "/changelog"]) {
         await page.navigate(url(path))
         await waitFor(page, ".nav__link--active")
         const links = await page.evaluate(`(()=>{const links=[...document.querySelectorAll('.app-header .nav__link')];return{routes:links.map(e=>e.getAttribute('href')),current:links.filter(e=>e.getAttribute('aria-current')==='page').map(e=>e.getAttribute('href')),open:links.every(e=>{const s=getComputedStyle(e);return s.backgroundColor==='rgba(0, 0, 0, 0)'&&s.borderRadius==='0px'}),targets:links.every(e=>{const b=e.getBoundingClientRect();return b.width>=44&&b.height>=44})}})()`)
-        expect(links).toEqual({ routes: ["/", "/docs", "/changelog"], current: [path], open: true, targets: true })
+        expect(links).toEqual({ routes: ["/", "/docs", "/docs/installation", "/changelog"], current: [path], open: true, targets: true })
         const box = await page.evaluate(`(()=>{const b=document.querySelector('.nav__link--active').getBoundingClientRect();return{x:b.x+b.width/2,y:b.y+b.height/2}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]) } })
         await page.mouse("mouseMoved", box.x, box.y)
         expect(await page.evaluate(`getComputedStyle(document.querySelector('.nav__link--active')).backgroundColor`)).toBe("rgba(0, 0, 0, 0)")
@@ -56,6 +56,12 @@ describe("public routes and design-system behavior", () => {
       expect(await page.evaluate(`document.querySelectorAll('.app-header .docs-search-trigger').length`)).toBe(1)
       expect(await page.evaluate(`document.querySelectorAll('.docs-bar').length`)).toBe(0)
       expect(await page.evaluate(`document.querySelectorAll('.docs-search-trigger').length`)).toBe(1)
+      await page.setViewport(360, 800)
+      await page.evaluate(`document.fonts.ready`)
+      expect(await page.evaluate(`(() => {
+        const boxes = ['.brand', '.docs-search-trigger', '.app-header__cta a', '.app-header__menu'].map(selector => document.querySelector('.app-header ' + selector).getBoundingClientRect())
+        return boxes.every((box, i) => box.height >= 44 && box.width >= 44 && box.right <= innerWidth && (!i || box.left >= boxes[i-1].right) && Math.abs(box.top + box.height/2 - boxes[0].top - boxes[0].height/2) < 1)
+      })()`)).toBe(true)
     } finally { await page.close() }
   })
 
@@ -372,11 +378,11 @@ describe("public routes and design-system behavior", () => {
     await page.close()
   })
 
-  test("places the real install command beside the landing copy only at the wide layout boundary", async () => {
+  test("keeps the install command under the actions and reflows the example Board below 1024px", async () => {
     const page = await requireBrowser().openPage()
     try {
       await page.setReducedMotion(true)
-      for (const width of [1023, 1024]) {
+      for (const width of [320, 390, 1023, 1024, 1440]) {
         await page.setViewport(width, 800)
         await page.navigate(url("/"))
         await waitFor(page, ".hero .code-block__copy")
@@ -384,14 +390,17 @@ describe("public routes and design-system behavior", () => {
           const box = selector => document.querySelector(selector).getBoundingClientRect()
           const title = box('.hero__headline'), actions = box('.hero__actions'), plate = box('.hero .code-block'), platforms = box('.hero__platforms')
           return {
-            columns: plate.left >= title.right && plate.top < actions.bottom,
+            board: document.querySelector('.signal-board')?.getAttribute('aria-label'),
+            columns: document.querySelector('.signal-board')?.getBoundingClientRect().left >= title.right,
+            stacked: document.querySelector('.signal-board')?.getBoundingClientRect().top >= platforms.bottom,
+            static: !document.querySelector('.signal-board')?.getAnimations({ subtree: true }).length,
             sameStart: Math.abs(plate.left - title.left) < 1,
             belowActions: plate.top >= actions.bottom,
             noteFollowsPlate: platforms.top >= plate.bottom,
             command: document.querySelector('.hero .code-block pre').textContent.trim(),
             fits: document.documentElement.scrollWidth === document.documentElement.clientWidth,
           }
-        })()`)).toEqual({ columns: width >= 1024, sameStart: width < 1024, belowActions: width < 1024, noteFollowsPlate: true, command: SITE.installing.command, fits: true })
+        })()`)).toEqual({ board: "Example session", columns: width >= 1024, stacked: width < 1024, static: true, sameStart: true, belowActions: true, noteFollowsPlate: true, command: SITE.installing.command, fits: true })
         await page.evaluate(`document.querySelector('.hero__actions .button:last-child').focus()`)
         await page.pressKey("Tab", "Tab", 9)
         expect(await page.evaluate(`document.activeElement.matches('.hero .code-block__copy:focus-visible')`)).toBe(true)
@@ -535,7 +544,7 @@ describe("public routes and design-system behavior", () => {
     await page.close()
   })
 
-  test("keeps documentation index tablet and desktop topic links compact without decorative rows", async () => {
+  test("keeps documentation index tablet and desktop topic links paired with icons", async () => {
     const page = await requireBrowser().openPage()
     for (const width of [768, 1440]) {
       await page.setViewport(width, 900)
@@ -554,7 +563,7 @@ describe("public routes and design-system behavior", () => {
       expect(layout.links).toBe(22)
       expect(layout.visibleTitles).toBe(layout.links)
       expect(layout.visibleDescriptions).toBe(layout.links)
-      expect(layout.decorativeIcons).toBe(0)
+      expect(layout.decorativeIcons).toBe(layout.links)
       expect(layout.minLinkHeight).toBeGreaterThanOrEqual(44)
       expect(layout.overflowing).toBe(false)
     }
@@ -586,12 +595,13 @@ describe("public routes and design-system behavior", () => {
           overflowing: document.documentElement.scrollWidth > innerWidth,
         }
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, header: ((value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]) } })(record["header"]), rail: ((value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]) } })(record["rail"]), content: ((value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]) } })(record["content"]), columns: (decodeNumber)(record["columns"]), links: (decodeNumber)(record["links"]), minLinkHeight: (decodeNumber)(record["minLinkHeight"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
-      expect(layout.rail.right - layout.rail.left).toBe(0)
+      expect(layout.rail.right - layout.rail.left).toBe(248)
+      expect(layout.rail.right).toBeLessThanOrEqual(layout.content.left)
       expect(layout.content.left).toBeGreaterThanOrEqual(layout.header.left - 1)
       expect(layout.content.right).toBeGreaterThanOrEqual(layout.header.left - 1)
       expect(layout.content.right).toBeLessThanOrEqual(layout.header.right + 1)
-      expect(layout.columns).toBe(1)
-      expect(await page.evaluate(`getComputedStyle(document.querySelector('.docs-topic-index')).gridTemplateColumns.split(' ').length`)).toBe(3)
+      expect(layout.columns).toBe(2)
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('.docs-topic-index .card-grid')).gridTemplateColumns.split(' ').length`)).toBe(2)
       expect(layout.links).toBe(22)
       expect(layout.minLinkHeight).toBeGreaterThanOrEqual(44)
       expect(layout.overflowing).toBe(false)
@@ -976,7 +986,7 @@ describe("public routes and design-system behavior", () => {
     await page.close()
   })
 
-  test("uses documentation group widths, open releases and unframed recovery content", async () => {
+  test("uses documentation group widths, split release notes and unframed recovery content", async () => {
     const page = await requireBrowser().openPage()
     await page.navigate(url("/docs"))
     const documentGroups = await page.evaluate(`(() => {
@@ -994,7 +1004,7 @@ describe("public routes and design-system behavior", () => {
     expect(documentGroups.cards.every((width) => width >= 240 && width <= documentGroups.contentWidth + 1)).toBe(true)
     expect(documentGroups.overflow).toBe(false)
     await page.navigate(url("/changelog"))
-    expect(await page.evaluate(`(() => { const release = document.querySelector(".releases--timeline .release"); if (!(release instanceof HTMLElement)) throw new Error("release missing"); return { columns: getComputedStyle(release).gridTemplateColumns.split(" ").length, before: getComputedStyle(release, "::before").content } })()`)).toEqual({ columns: 1, before: "none" })
+    expect(await page.evaluate(`(() => { const release = document.querySelector(".releases--timeline .release"); if (!(release instanceof HTMLElement)) throw new Error("release missing"); return { columns: getComputedStyle(release).gridTemplateColumns.split(" ").length, before: getComputedStyle(release, "::before").content } })()`)).toEqual({ columns: 2, before: "none" })
     await page.navigate(url("/not-a-route"))
     expect(await page.evaluate(`(() => { const card = document.querySelector(".not-found__card"); if (!(card instanceof HTMLElement)) throw new Error("not-found card missing"); const actions = card.querySelector(".not-found__actions"); return { border: Number.parseFloat(getComputedStyle(card).borderTopWidth), justifyItems: getComputedStyle(card).justifyItems, actions: actions instanceof HTMLElement ? getComputedStyle(actions).justifyContent : "" } })()`)).toEqual({ border: 0, justifyItems: "center", actions: "center" })
     await page.close()
@@ -1062,8 +1072,8 @@ describe("public routes and design-system behavior", () => {
         const gettingStarted = group("get-started")
         const navTitles = [...document.querySelectorAll(".docs-shell__nav .docs-nav__title")]
         const navUsage = navTitles.find(element => element.textContent?.trim() === "Usage")
-        return { navGettingStarted: navTitles.find(element => element.textContent?.trim() === "Getting started")?.textContent?.trim(), navUsage: navUsage?.textContent?.trim(), navUsageVisible: navUsage instanceof HTMLElement && navUsage.getClientRects().length>0, indexGettingStarted: [...document.querySelectorAll(".docs-topic-index__label")].map(element => element.textContent?.trim()).find(text => text === "Getting started"), indexUsage: [...document.querySelectorAll(".docs-topic-index__label")].map(element => element.textContent?.trim()).find(text => text === "Usage"), configuration: measure(group("configuration")), gettingStarted: { tonalCards: gettingStarted instanceof HTMLElement ? [...gettingStarted.querySelectorAll(".card")].filter(card => getComputedStyle(card).borderTopWidth === "0px" && getComputedStyle(card).backgroundColor === "rgba(0, 0, 0, 0)").length : 0, targetHeights: gettingStarted instanceof HTMLElement ? [...gettingStarted.querySelectorAll(".card__link")].map(link => link.getBoundingClientRect().height) : [], hrefs: gettingStarted instanceof HTMLElement ? [...gettingStarted.querySelectorAll(".card__link")].map(link => link.getAttribute("href") ?? "") : [] } }
-      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, navGettingStarted: (decodeOptional(decodeString))(record["navGettingStarted"]), navUsage: (decodeOptional(decodeString))(record["navUsage"]), navUsageVisible: (decodeBoolean)(record["navUsageVisible"]), indexGettingStarted: (decodeOptional(decodeString))(record["indexGettingStarted"]), indexUsage: (decodeOptional(decodeString))(record["indexUsage"]), configuration: ((value: unknown) => { const record = decodeRecord(value); return { ...record, tracks: (decodeNumber)(record["tracks"]), summaries: (decodeNumber)(record["summaries"]), targetHeights: (decodeArray(decodeNumber))(record["targetHeights"]), hrefs: (decodeArray(decodeString))(record["hrefs"]) } })(record["configuration"]), gettingStarted: ((value: unknown) => { const record = decodeRecord(value); return { ...record, tonalCards: (decodeNumber)(record["tonalCards"]), targetHeights: (decodeArray(decodeNumber))(record["targetHeights"]), hrefs: (decodeArray(decodeString))(record["hrefs"]) } })(record["gettingStarted"]) } })
+        return { navGettingStarted: navTitles.find(element => element.textContent?.trim() === "Getting started")?.textContent?.trim(), navUsage: navUsage?.textContent?.trim(), navUsageVisible: navUsage instanceof HTMLElement && navUsage.getClientRects().length>0, indexGettingStarted: [...document.querySelectorAll(".docs-topic-index__label")].map(element => element.textContent?.trim()).find(text => text === "Getting started"), indexUsage: [...document.querySelectorAll(".docs-topic-index__label")].map(element => element.textContent?.trim()).find(text => text === "Usage"), configuration: measure(group("configuration")), gettingStarted: { paperCards: gettingStarted instanceof HTMLElement ? [...gettingStarted.querySelectorAll(".card")].filter(card => getComputedStyle(card).borderTopWidth === "1px" && getComputedStyle(card).backgroundColor !== "rgba(0, 0, 0, 0)").length : 0, targetHeights: gettingStarted instanceof HTMLElement ? [...gettingStarted.querySelectorAll(".card__link")].map(link => link.getBoundingClientRect().height) : [], hrefs: gettingStarted instanceof HTMLElement ? [...gettingStarted.querySelectorAll(".card__link")].map(link => link.getAttribute("href") ?? "") : [] } }
+      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, navGettingStarted: (decodeOptional(decodeString))(record["navGettingStarted"]), navUsage: (decodeOptional(decodeString))(record["navUsage"]), navUsageVisible: (decodeBoolean)(record["navUsageVisible"]), indexGettingStarted: (decodeOptional(decodeString))(record["indexGettingStarted"]), indexUsage: (decodeOptional(decodeString))(record["indexUsage"]), configuration: ((value: unknown) => { const record = decodeRecord(value); return { ...record, tracks: (decodeNumber)(record["tracks"]), summaries: (decodeNumber)(record["summaries"]), targetHeights: (decodeArray(decodeNumber))(record["targetHeights"]), hrefs: (decodeArray(decodeString))(record["hrefs"]) } })(record["configuration"]), gettingStarted: ((value: unknown) => { const record = decodeRecord(value); return { ...record, paperCards: (decodeNumber)(record["paperCards"]), targetHeights: (decodeArray(decodeNumber))(record["targetHeights"]), hrefs: (decodeArray(decodeString))(record["hrefs"]) } })(record["gettingStarted"]) } })
     }
     const mobile = await index(390)
     expect(mobile.navUsage).toBe("Usage")
@@ -1073,18 +1083,18 @@ describe("public routes and design-system behavior", () => {
     expect(mobile.configuration.hrefs).toContain("/docs/configuration")
     expect(mobile.configuration.targetHeights.length).toBeGreaterThan(0)
     expect(mobile.configuration.targetHeights.every((height) => height >= 44)).toBe(true)
-    expect(mobile.gettingStarted.tonalCards).toBe(mobile.gettingStarted.hrefs.length)
+    expect(mobile.gettingStarted.paperCards).toBe(mobile.gettingStarted.hrefs.length)
     expect(mobile.gettingStarted.hrefs).toContain("/docs/quickstart")
     expect(mobile.gettingStarted.targetHeights.length).toBeGreaterThan(0)
     expect(mobile.gettingStarted.targetHeights.every((height) => height >= 44)).toBe(true)
-    expect((await index(768)).configuration.tracks).toBe(1)
+    expect((await index(768)).configuration.tracks).toBe(2)
     const desktop = await index(1440)
     expect(desktop.navGettingStarted).toBe("Getting started")
     expect(desktop.navUsage).toBe("Usage")
-    expect(desktop.navUsageVisible).toBe(false)
+    expect(desktop.navUsageVisible).toBe(true)
     expect(desktop.indexGettingStarted).toBe("Getting started")
     expect(desktop.configuration.tracks).toBe(2)
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.docs-topic-index')).gridTemplateColumns.split(' ').length`)).toBe(3)
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.docs-topic-index .card-grid')).gridTemplateColumns.split(' ').length`)).toBe(2)
     await page.close()
   })
 
@@ -1160,8 +1170,8 @@ describe("public routes and design-system behavior", () => {
     expect(primary.height).toBeGreaterThan(44 * primary.routeBoxes)
     expect(await page.evaluate(`(() => { const surface = document.querySelector('.overlay--primary-nav .overlay__surface'); const box = surface.getBoundingClientRect(); return Math.abs(box.bottom - innerHeight) <= 1 && [...surface.querySelectorAll('a,button')].every(target => { const rect = target.getBoundingClientRect(); return rect.top >= box.top && rect.bottom <= box.bottom && rect.left >= box.left && rect.right <= box.right }) })()`)).toBe(true)
     expect(primary.brand).toBe(true)
-    expect(primary.routeBoxes).toBe(3)
-    expect(primary.activeRoute).toBe("Documentation")
+    expect(primary.routeBoxes).toBe(4)
+    expect(primary.activeRoute).toBe("Docs")
     expect(primary.actionOrder).toEqual(["Open workspace", "Search docs/"])
     expect(primary.targets.every((height) => height >= 44)).toBe(true)
     expect(await heading("/", 390, ".hero__headline")).toEqual({ size: 24, line: 33 })
@@ -1221,19 +1231,44 @@ describe("public routes and design-system behavior", () => {
     } finally { await page.close() }
   }, 10_000)
 
-  test("the documentation index has one header search and open topic links on their group edge", async () => {
+  test("the documentation index has one header search and paper topic links on their group edge", async () => {
     const page = await requireBrowser().openPage()
     try {
       await page.setViewport(1440, 900)
       await page.navigate(url("/docs"))
       expect(await page.evaluate(`document.querySelectorAll('.docs-search-trigger').length`)).toBe(1)
-      expect(await page.evaluate(`document.querySelector('.docs--index .docs-article').getBoundingClientRect().width`)).toBe(1280)
+      expect(await page.evaluate(`document.querySelector('.docs--index .docs-article').getBoundingClientRect().width`)).toBe(856)
       expect(await page.evaluate(`!!document.querySelector('.app-header .docs-search-trigger')`)).toBe(true)
       expect(await page.evaluate(`!!document.querySelector('.docs--index .docs-bar')`)).toBe(false)
       expect(await page.evaluate(`getComputedStyle(document.querySelector('.docs-topic-index [data-doc-group="configuration"] .card-grid')).gridTemplateColumns.split(' ').length`)).toBe(2)
-      expect(await page.evaluate(`[...document.querySelectorAll('.docs-topic-index .doc-section')].every(section=>Math.abs(section.querySelector('.card__title').getBoundingClientRect().left-section.querySelector('h2').getBoundingClientRect().left)<=1)`)).toBe(true)
+      expect(await page.evaluate(`[...document.querySelectorAll('.docs-topic-index .doc-section')].every(section=>Math.abs(section.querySelector('.card').getBoundingClientRect().left-section.querySelector('h2').getBoundingClientRect().left)<=1)`)).toBe(true)
     } finally { await page.close() }
   }, 10_000)
+
+  test("the installation guide and empty search state lead to real topics", async () => {
+    const page = await requireBrowser().openPage()
+    try {
+      await page.setReducedMotion(true)
+      for (const width of [320, 768, 1440]) {
+        await page.setViewport(width, 900)
+        await page.navigate(url("/docs/installation"))
+        await waitFor(page, ".docs-install__links")
+        expect(await page.evaluate(`(() => {
+          const links = [...document.querySelectorAll('.docs-install__links a')]
+          return {
+            sections: links.filter(link => document.getElementById(link.hash.slice(1))).length,
+            steps: getComputedStyle(document.querySelector('.docs-install .steps')).gridTemplateColumns.split(' ').length,
+            adjacent: [...document.querySelectorAll('.topic-pagination a')].map(link => link.pathname),
+            fits: document.documentElement.scrollWidth <= innerWidth,
+          }
+        })()`)).toEqual({ sections: 4, steps: width >= 768 ? 3 : 1, adjacent: ["/docs/getting-started", "/docs/quickstart"], fits: true })
+        await page.evaluate(`document.querySelector('.app-header .docs-search-trigger').click()`)
+        await page.evaluate(`(() => { const input = document.querySelector('#docs-search-field'); input.value = 'no-such-guide-42'; input.dispatchEvent(new InputEvent('input', { bubbles:true })) })()`)
+        expect(await page.evaluate(`document.querySelectorAll('.search__suggestions a').length`)).toBe(4)
+        await page.pressEscape()
+      }
+    } finally { await page.close() }
+  })
 
   test("documentation search caps its result list while keeping every result and keyboard controls reachable", async () => {
     const page = await requireBrowser().openPage()
@@ -1244,6 +1279,7 @@ describe("public routes and design-system behavior", () => {
       await page.evaluate(`document.querySelector('.docs-search-trigger').click()`)
       await page.evaluate(`(()=>{const input=document.querySelector('#docs-search-field');input.value='autonom';input.dispatchEvent(new InputEvent('input',{bubbles:true}));})()`)
       const layout = await page.evaluate(`(()=>{const list=document.querySelector('.search__results'),surface=document.querySelector('.overlay--docs-search .overlay__surface').getBoundingClientRect(),footer=document.querySelector('.docs-search__footer').getBoundingClientRect();return{height:list.getBoundingClientRect().height,max:getComputedStyle(list).maxBlockSize,scrolls:list.scrollHeight>list.clientHeight,count:list.children.length,footer:footer.bottom<=surface.bottom,close:!!document.querySelector('.overlay--docs-search .overlay__close').getClientRects().length}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), max: (decodeString)(record["max"]), scrolls: (decodeBoolean)(record["scrolls"]), count: (decodeNumber)(record["count"]), footer: (decodeBoolean)(record["footer"]), close: (decodeBoolean)(record["close"]) } })
+      expect(await page.evaluate(`document.querySelector(".search__result mark")?.textContent.toLowerCase()`)).toBe("autonom")
       expect(layout.max).toBe("380px")
       expect(layout.height).toBeLessThanOrEqual(380)
       expect(layout.scrolls).toBe(true)

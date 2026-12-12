@@ -67,6 +67,7 @@
   min-block-size: var(--yc-hit-min);
   padding: var(--yc-space-2) var(--yc-space-4);
   border-block-end: var(--yc-border-width) solid var(--yc-line-divider);
+  background: var(--yc-plane-chrome);
 }
 
 .yc-notification-panel__head h2 {
@@ -166,6 +167,7 @@
   gap: var(--yc-space-2);
   min-block-size: 76px;
   padding: var(--yc-space-2) var(--yc-space-4);
+  transition: background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease);
 }
 .yc-notification + .yc-notification { border-block-start: var(--yc-border-width) solid var(--yc-line-divider); }
 
@@ -181,6 +183,7 @@
   block-size: 7px;
   border-radius: var(--yc-radius-pill);
   background: var(--yc-notification-tone);
+  box-shadow: 0 0 var(--yc-space-2) color-mix(in srgb, var(--yc-notification-tone) 36%, transparent);
 }
 .yc-notification__icon,
 .yc-toast__icon {
@@ -317,7 +320,7 @@
   block-size: 2px;
   background: var(--yc-notification-tone);
   transform-origin: left;
-  animation: yc-toast-progress 6s linear both;
+  animation: yc-toast-progress var(--yc-dur-toast) linear both;
 }
 .yc-toast--paused .yc-toast__progress { animation-play-state: paused; }
 .yc-toast--leaving .yc-toast__progress { display: none; }

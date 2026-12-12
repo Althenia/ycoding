@@ -8,14 +8,9 @@ use crate::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::Rgb { r, g, b }
-}
-
-const BORDER: Color = rgb(44, 58, 84);
-const OFFSET: Color = rgb(24, 32, 50);
-const SELECTED: Color = rgb(130, 180, 255);
-const SELECTED_TEXT: Color = rgb(13, 19, 32);
+const BORDER: Color = crate::chrome::BORDER;
+const OFFSET: Color = crate::dialog::PANEL;
+const SELECTED: Color = crate::chrome::RAISED;
 const FOOTER: &str = "↑↓ move Enter accept Tab complete Esc close";
 
 #[derive(Clone, Debug)]
@@ -160,14 +155,13 @@ pub(crate) fn completion_popup(
     for (index, entry) in entries.iter().enumerate().skip(start).take(height) {
         let active = index == selected;
         let mut row = Row::new(width, if active { SELECTED } else { OFFSET });
-        let fg = if active { SELECTED_TEXT } else { TEXT };
         let display = crate::terminal::safe(&entry.display);
-        row.put(2, &display, fg, false, width.saturating_sub(1));
+        row.put(2, &display, TEXT, active, width.saturating_sub(1));
         let at = 3 + display.width();
         row.put(
             at,
             &crate::terminal::safe(&entry.description),
-            if active { SELECTED_TEXT } else { SUBDUED },
+            SUBDUED,
             false,
             width.saturating_sub(1),
         );
@@ -188,7 +182,19 @@ impl Row {
         }
         for index in [0, width.saturating_sub(1)] {
             if let Some(cell) = cells.get_mut(index) {
-                *cell = (style(BORDER, OFFSET, false), "┃".into());
+                let selected = index == 0 && fill == SELECTED;
+                *cell = (
+                    style(
+                        if selected {
+                            crate::chrome::ACTIVE
+                        } else {
+                            BORDER
+                        },
+                        OFFSET,
+                        selected,
+                    ),
+                    "┃".into(),
+                );
             }
         }
         Self { cells }
@@ -283,16 +289,14 @@ pub(crate) fn popup(
         } else {
             0
         };
-        let base = if active { SELECTED_TEXT } else { TEXT };
-        let accent = if active { SELECTED_TEXT } else { SUCCESS };
+        let accent = if active { crate::chrome::INFO } else { SUCCESS };
         let limit = (4 + column).min(end);
         let head = display.chars().take(matched).collect::<String>();
         let tail = display.chars().skip(matched).collect::<String>();
         row.put(4, &head, accent, true, limit);
-        row.put(4 + head.width(), &tail, base, false, limit);
+        row.put(4 + head.width(), &tail, TEXT, active, limit);
         let description = format!(" {}", entry.description.trim_start());
-        let fg = if active { SELECTED_TEXT } else { SUBDUED };
-        row.put(4 + column, &description, fg, false, end);
+        row.put(4 + column, &description, SUBDUED, false, end);
         lines.push(row.line());
     }
     lines.push(separator(width));

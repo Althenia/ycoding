@@ -707,16 +707,8 @@ fn scrollbar(lines: &mut [Line], width: usize, column: usize, total: usize, star
         (start.min(range) as f64 / range as f64 * (track - size) as f64).round() as usize
     };
     let end = begin + size;
-    let background = Color::Rgb {
-        r: 20,
-        g: 27,
-        b: 43,
-    };
-    let thumb = Color::Rgb {
-        r: 44,
-        g: 58,
-        b: 84,
-    };
+    let background = crate::chrome::BAND;
+    let thumb = crate::chrome::BORDER;
     for (row, line) in lines.iter_mut().enumerate() {
         let cell = (row * 2, row * 2 + 2);
         let covered = end.min(cell.1).saturating_sub(begin.max(cell.0));
@@ -1826,7 +1818,7 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
     let page = page_name(app).filter(|_| compact.is_none() && !docked && size.1 >= 8);
     let mut frame = match page {
         Some(name) => {
-            let tick = (app.presentation_time() / 160) as usize;
+            let tick = crate::ink::step(app.presentation_time());
             crate::atelier::page(app, size, name, tick)
         }
         None => frame_for(
@@ -1912,7 +1904,7 @@ pub(crate) fn picker_panel(app: &App, size: (usize, usize)) -> Option<crate::dia
 fn reconnecting_frame((width, height): (usize, usize), elapsed_ms: u128, animated: bool) -> Frame {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let symbol = if animated {
-        SPINNER[(elapsed_ms / 80 % SPINNER.len() as u128) as usize]
+        SPINNER[(elapsed_ms / u128::from(crate::ink::STEP_MS) % SPINNER.len() as u128) as usize]
     } else {
         "⋯"
     };
@@ -1931,7 +1923,7 @@ fn reconnecting_frame((width, height): (usize, usize), elapsed_ms: u128, animate
 
 #[test]
 fn reconnecting_frame_centers_the_bun_label_and_obeys_motion() {
-    let static_frame = reconnecting_frame((62, 9), 160, false);
+    let static_frame = reconnecting_frame((62, 9), 500, false);
     assert_eq!(
         static_frame.lines[4].text,
         "             ⋯ Waiting for background service..."
@@ -1946,7 +1938,7 @@ fn reconnecting_frame_centers_the_bun_label_and_obeys_motion() {
         1
     );
     assert_eq!(static_frame.cursor, None);
-    let moving_frame = reconnecting_frame((62, 9), 160, true);
+    let moving_frame = reconnecting_frame((62, 9), 500, true);
     assert!(moving_frame.lines[4].text.trim_start().starts_with("⠹ "));
     assert!(reconnecting_frame((0, 0), 0, true).lines.is_empty());
 }
@@ -2035,13 +2027,17 @@ fn frontend_route_preserves_the_close_hint_when_the_body_is_clipped() {
 
 fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     let now = app.presentation_time();
-    let tick = (now / 160) as usize;
+    let tick = if app.settings.animations() {
+        crate::ink::step(now)
+    } else {
+        0
+    };
     match modal {
         Modal::Projects(state) => {
             let home = std::env::var("HOME").unwrap_or_default();
             let skip = crate::projects::PAGE_SKIP;
             let body = crate::atelier::page_body(size, skip);
-            let body = state.render(body, now, &home, (now / 80) as usize);
+            let body = state.render(body, now, &home, tick);
             return crate::atelier::page_frame(app, size, "Projects", tick, body, skip);
         }
         Modal::Swarm(page) => {
@@ -2056,6 +2052,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 &app.location.directory,
                 home.as_deref(),
                 &app.keymap,
+                tick,
             );
             return crate::atelier::page_frame(app, size, "Workspaces", tick, body, 0);
         }
@@ -2107,7 +2104,6 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         return crate::home::frame(app, (size.0, height), &entries).0;
     }
     if matches!(modal, Modal::None) && height >= 14 {
-        let tick = (now / 160) as usize;
         let home = std::env::var("HOME").ok();
         return session_frame(app, size, VERSION, home.as_deref(), tick);
     }
@@ -2820,22 +2816,7 @@ pub(crate) fn chosen(app: &App) -> crate::atelier::Chosen {
 }
 
 pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
-    use crate::style::Color;
-    const SUBDUED: Color = Color::Rgb {
-        r: 182,
-        g: 192,
-        b: 212,
-    };
-    const WARNING: Color = Color::Rgb {
-        r: 246,
-        g: 195,
-        b: 107,
-    };
-    const SUCCESS: Color = Color::Rgb {
-        r: 110,
-        g: 224,
-        b: 168,
-    };
+    use crate::chrome::{SUBDUED, SUCCESS, WARNING};
     if !app.online {
         let label = if app.notice == "Connecting" {
             "Connecting…"
@@ -2885,15 +2866,7 @@ pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
         .and_then(|message| field(&message["error"], "type"))
         .is_some_and(|kind| kind.starts_with("provider."))
     {
-        (
-            "provider error",
-            Color::Rgb {
-                r: 255,
-                g: 135,
-                b: 107,
-            },
-            None,
-        )
+        ("provider error", crate::chrome::ERROR, None)
     } else if app.id.is_some() && !app.fresh {
         ("Synchronizing session…", SUBDUED, None)
     } else {

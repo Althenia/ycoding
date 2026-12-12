@@ -3,13 +3,13 @@ use gpui::{ElementId, FontWeight};
 use super::*;
 use crate::timeline::{self as model, Event, State as Phase, Timeline};
 
-const ROW: f32 = 52.;
+const ROW_GAP: f32 = 20.;
 const PAD: f32 = 14.;
-const GUTTER: f32 = 60.;
-const LEFT: f32 = 78.;
+const GUTTER: f32 = 88.;
+const LEFT: f32 = 112.;
 const LANE_GAP: f32 = 26.;
-const NODE_DY: f32 = 21.;
-const CARD_HEIGHT: f32 = 42.;
+const NODE_DY: f32 = 30.;
+const CARD_HEIGHT: f32 = 60.;
 const CURVE: f32 = 30.;
 const TAIL: f32 = 40.;
 
@@ -17,16 +17,8 @@ fn lane_x(lane: usize) -> f32 {
     LEFT + lane as f32 * LANE_GAP
 }
 
-fn row_y(row: usize) -> f32 {
-    PAD + row as f32 * ROW + NODE_DY
-}
-
 fn card_x(lanes: usize) -> f32 {
     lane_x(lanes - 1) + 30.
-}
-
-fn graph_height(rows: usize) -> f32 {
-    PAD * 2. + rows as f32 * ROW + TAIL
 }
 
 fn color_of(state: Phase, palette: ShellPalette) -> u32 {
@@ -68,7 +60,7 @@ fn thread(window: &mut Window, points: &[(f32, f32)], color: u32, glow: bool) {
     if glow {
         stroke_line(window, points, 7., shell::alpha(color, 0.08));
     }
-    stroke_line(window, points, 2., shell::alpha(color, 0.9));
+    stroke_line(window, points, 1.25, rgb(color).into());
 }
 
 fn tip(window: &mut Window, from: (f32, f32), to: (f32, f32), color: u32, motion: Motion) {
@@ -113,15 +105,18 @@ fn fork_curve(from: (f32, f32), to: (f32, f32)) -> Vec<(f32, f32)> {
 
 fn paint_graph(
     window: &mut Window,
-    origin: (f32, f32),
+    bounds: Bounds<Pixels>,
     line: &Timeline,
+    tops: &[f32],
     palette: ShellPalette,
     motion: Motion,
 ) {
     #[cfg(feature = "visual-fixture")]
     super::super::visual_fixture::record_paint("timeline");
+    let origin = (f32::from(bounds.left()), f32::from(bounds.top()));
     let at = |x: f32, y: f32| (origin.0 + x, origin.1 + y);
-    let bottom = graph_height(line.rows.len()) - 8.;
+    let row_y = |index: usize| tops[index] - origin.1 + NODE_DY;
+    let bottom = f32::from(bounds.size.height) - 8.;
     let root = lane_x(0);
     let last_on = |lane: usize| {
         line.rows
@@ -270,11 +265,12 @@ fn paint_graph(
 
 fn kicker_color(event: Event, state: Option<Phase>, palette: ShellPalette) -> u32 {
     match event {
-        Event::Prompt => palette.accent_graphic,
+        Event::Prompt => palette.current_ink,
         Event::Gate => palette.danger_ink,
         Event::Artifact => palette.note_graphic,
         Event::Tool => palette.tool_graphic,
         Event::Cap => palette.danger_ink,
+        _ if state == Some(Phase::Running) => palette.current_ink,
         _ => state.map_or(palette.tertiary_ink, |state| color_of(state, palette)),
     }
 }
@@ -284,6 +280,7 @@ impl Desktop {
         &self,
         line: &Timeline,
         gates: &[RequestKey],
+        decision: &mut Option<Stateful<Div>>,
         palette: ShellPalette,
         animate: bool,
     ) -> AnyElement {
@@ -296,19 +293,22 @@ impl Desktop {
             || line.rows.iter().any(|row| row.event == Event::Gate)
             || line.lanes.iter().any(|lane| lane.state == Phase::Running);
         let animate = animate && live;
+        let active = self
+            .request
+            .as_ref()
+            .filter(|editor| editor.docked)
+            .map(|editor| &editor.key)
+            .or(self.collapsed_decision.as_ref());
+        let tops = Rc::new(RefCell::new(vec![0.; line.rows.len()]));
+        let positions = tops.clone();
         let graph = Rc::new(line.clone());
         let painter = move |motion: Motion| {
             let graph = graph.clone();
+            let positions = positions.clone();
             drawing(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    paint_graph(
-                        window,
-                        (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
-                        &graph,
-                        palette,
-                        motion,
-                    );
+                    paint_graph(window, bounds, &graph, &positions.borrow(), palette, motion);
                 },
             )
             .absolute()
@@ -336,7 +336,11 @@ impl Desktop {
             .scene_probe("atelier-timeline-graph")
             .relative()
             .w_full()
-            .h(px(graph_height(line.rows.len())))
+            .flex()
+            .flex_col()
+            .gap(px(ROW_GAP))
+            .pt(px(PAD))
+            .pb(px(PAD + TAIL))
             .child(threads);
         for (index, row) in line.rows.iter().enumerate() {
             let tx = self.sender.clone();
@@ -352,12 +356,17 @@ impl Desktop {
             } else {
                 Some(Action::AtelierSheet(row.unit.clone(), row.key.clone()))
             };
+            let editor = match &action {
+                Some(Action::AtelierGate(key)) if Some(key) == active => decision.take(),
+                _ => None,
+            };
+            let embedded = editor.is_some();
             let label = [
                 Some(row.kicker.as_str()),
                 Some(&row.title),
                 row.summary.as_deref(),
                 row.state.map(model::pill_label),
-                Some(if row.event == Event::Gate {
+                (!embedded).then_some(if row.event == Event::Gate {
                     "Open decision"
                 } else {
                     "Open in Focus Sheet"
@@ -376,18 +385,24 @@ impl Desktop {
                 .gap(px(2.))
                 .flex_1()
                 .min_w_0()
-                .h(px(CARD_HEIGHT))
-                .px_3()
-                .rounded(px(9.))
-                .bg(rgb(palette.sheet))
+                .when(!embedded, |card| card.h(px(CARD_HEIGHT)).px_3())
+                .rounded(px(8.))
+                .bg(rgb(if row.state == Some(Phase::Running) {
+                    palette.current
+                } else {
+                    palette.sheet
+                }))
                 .border_1()
                 .border_color(rgb(if row.event == Event::Gate {
                     palette.danger_graphic
                 } else {
                     palette.divider
                 }))
-                .shadow(shell::soft(palette))
-                .child(
+                .shadow(shell::paper_shadow(palette));
+            let card = if let Some(editor) = editor {
+                card.child(editor.w_full())
+            } else {
+                card.child(
                     div()
                         .flex()
                         .items_center()
@@ -422,7 +437,7 @@ impl Desktop {
                 .child(
                     shell::mono()
                         .truncate()
-                        .text_size(px(10.5))
+                        .text_size(px(11.))
                         .text_color(rgb(palette.tertiary_ink))
                         .child(
                             div()
@@ -438,10 +453,11 @@ impl Desktop {
                                     div().truncate().child(view::safe_text(summary))
                                 })),
                         ),
-                );
+                )
+            };
             let card = if row.event == Event::Gate {
                 let edge = palette;
-                let wrap = div().flex().flex_1().min_w_0().rounded(px(9.)).child(card);
+                let wrap = div().flex().flex_1().min_w_0().rounded(px(8.)).child(card);
                 if animate {
                     motion::pulse_sheet(
                         wrap,
@@ -460,31 +476,54 @@ impl Desktop {
             } else {
                 card.into_any_element()
             };
+            let record = tops.clone();
+            let keyboard = action.clone();
+            let sender = tx.clone();
             graph = graph.child(
                 div()
                     .id(format!("atelier-tl-{}-{}-{index}", row.unit, row.key))
                     .scene_probe(&format!("atelier-event-{}", row.key))
                     .scene_probe(&format!("atelier-tl-row-{index}"))
-                    .role(Role::Button)
                     .aria_label(view::safe_text(&label))
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(PAD + index as f32 * ROW))
-                    .h(px(ROW - 4.))
+                    .relative()
+                    .w_full()
+                    .flex_none()
                     .flex()
                     .items_start()
                     .rounded(px(10.))
-                    .hover(move |style| style.bg(shell::alpha(palette.hover, 0.4)))
-                    .focus_visible(move |style| style.shadow(shell::glow(palette)))
-                    .on_click(move |_, _, cx| {
-                        if let Some(action) = &action {
-                            let _ = tx.try_send(action.clone());
-                        }
-                        cx.stop_propagation();
+                    .child(
+                        drawing(
+                            move |bounds, _, _| {
+                                record.borrow_mut()[index] = f32::from(bounds.top());
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .when(embedded, |row| row.role(Role::Group))
+                    .when(!embedded, |row| {
+                        row.role(Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(shell::alpha(palette.hover, 0.4)))
+                            .focus_visible(move |style| style.shadow(shell::glow(palette)))
+                            .on_key_down(move |event, _, cx| {
+                                if event.keystroke.modifiers == Default::default()
+                                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                    && let Some(action) = &keyboard
+                                {
+                                    let _ = sender.try_send(action.clone());
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .on_click(move |_, _, cx| {
+                                if let Some(action) = &action {
+                                    let _ = tx.try_send(action.clone());
+                                }
+                                cx.stop_propagation();
+                            })
                     })
                     .child(
                         shell::mono()

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { createComponent } from "solid-js"
 import { renderToString } from "solid-js/web"
-import { SharedCompactionDivider, SharedCompanionTabs, SharedComposerCapsule, SharedContextBreakdownPanel, SharedTurnHead, SharedWorkspaceFrame, SharedCompanionSurface, SharedDestinations, SharedMessageTurn, SharedComposerSurface, WORKSPACE_DESTINATIONS } from "./shared-workspace"
+import { ManagementIndex, SharedCompactionDivider, SharedCompanionTabs, SharedComposerCapsule, SharedContextBreakdownPanel, SharedTurnHead, SharedWorkspaceFrame, SharedCompanionSurface, SharedDestinations, SharedMessageTurn, SharedComposerSurface, WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import { SharedActivitySurface, SharedChangesSurface, SharedEditedFilesCard, SharedReasoningDisclosure, SharedToolDisclosure } from "./shared-workspace"
 import { SharedPageSurface, SharedProjectsSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface } from "./shared-workspace"
 import { createSharedProjectForm, type SharedProjectDirectoryInput, type SharedProjectCreateInput } from "./shared-workspace"
@@ -867,4 +867,24 @@ test("Session groups render the caller's grouping with counts and omit empty gro
   expect(html).toContain('<span class="session-group__label">Recent</span><span class="session-group__count" aria-label="2 Sessions">2</span>')
   expect(html).not.toContain("Running")
   expect(html.indexOf("Review migration")).toBeLessThan(html.indexOf("Docs"))
+})
+
+
+test("Signal management navigation has real targets in source order and keyboard operable actions", () => {
+  const html = renderToString(() => createComponent(ManagementIndex, {
+    label: "Usage",
+    sections: [["usage-spend-title", "Spend", "usage"], ["usage-allowances", "Quotas", "list"]],
+  }))
+  expect(html).toContain('aria-label="Usage sections"')
+  expect(html).toMatch(/<button[^>]+aria-controls="usage-spend-title"[^>]*>.*Spend.*<button[^>]+aria-controls="usage-allowances"[^>]*>.*Quotas/)
+})
+
+
+test("Signal puts controls beside draft actions only on the landing and keeps the Session footer outside the draft", () => {
+  const render = (landing: boolean) => renderToString(() => createComponent(SharedComposerSurface, {
+    ariaLabel: "Message", field: "Draft", controls: "Model", actions: "Send", landing,
+  }))
+  expect(render(true)).toMatch(/class="mini-composer__input-wrap"[^>]*>.*Draft.*class="composer__draft-toolbar".*class="composer__controls".*Model.*Send/)
+  expect(render(false)).toMatch(/class="mini-composer__input-wrap"[^>]*>.*Draft.*Send.*class="composer__controls".*Model/)
+  expect(render(false)).not.toContain("composer__draft-toolbar")
 })

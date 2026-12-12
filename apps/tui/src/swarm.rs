@@ -10,7 +10,6 @@ use crate::{
 };
 use unicode_width::UnicodeWidthStr;
 
-const STEP_MS: u64 = 160;
 /// The first width at which the selected Session's detail pane sits beside the list.
 const SPLIT: usize = 110;
 const OPEN: &str = "Open Session";
@@ -183,10 +182,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
         canvas.text(at, 0, right, &summary(&nodes, right - at), QUIET, false);
     }
     let selected = page.index(app, &nodes);
-    let tick = app
-        .settings
-        .animations()
-        .then_some((now / STEP_MS) as usize);
+    let tick = app.settings.animations().then_some(crate::ink::step(now));
     list(&mut canvas, app, &nodes, selected, &panes, tick);
     let node = &nodes[selected];
     let current = app.id.as_deref() == Some(node.row.id);

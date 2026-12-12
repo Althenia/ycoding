@@ -98,7 +98,7 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
   if (sheet.kind === "prompt") {
     const unit = sheet.unit
     return <>
-      <header class="board-sheet__head"><p class="board-sheet__kicker">Prompt sheet</p><StatusMark status={unit.status} label={statusWord[unit.status]} /></header>
+      <header class="board-sheet__head"><p class="board-sheet__kicker">Prompt</p><StatusMark status={unit.status} label={statusWord[unit.status]} /></header>
       <h3 class="board-sheet__title sheet__title">{unit.prompt ?? "Continued work"}</h3>
       <PromptAttachments attachments={unit.attachments} />
       <p class="board-sheet__meta"><span>{unit.tools === 1 ? "1 tool" : `${unit.tools} tools`}</span><Show when={duration(unit)}>{(value) => <span>{value()}</span>}</Show></p>
@@ -134,7 +134,7 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
     const preview = sheet.files.find((file) => file.diff && !file.unavailable)
     const diff = preview?.diff ? parseUnifiedPatch(preview.diff)?.unified : undefined
     return <>
-    <header class="board-sheet__head"><p class="board-sheet__kicker">Diff sheet<span class="board-sheet__more"> · {sheet.files.length === 1 ? leaf(sheet.files[0]!.path) : `${sheet.files.length} files`}</span></p><span class="board-sheet__delta"><span class="board-sheet__added">+{sheet.additions}</span> <span class="board-sheet__removed">−{sheet.deletions}</span></span></header>
+    <header class="board-sheet__head"><p class="board-sheet__kicker">Diff<span class="board-sheet__more"> · {sheet.files.length === 1 ? leaf(sheet.files[0]!.path) : `${sheet.files.length} files`}</span></p><span class="board-sheet__delta"><span class="board-sheet__added">+{sheet.additions}</span> <span class="board-sheet__removed">−{sheet.deletions}</span></span></header>
     <Show when={diff?.length}><div class="board-sheet__patch recess" role="region" aria-label={`Diff preview: ${preview?.path ?? "file"}`}>
       <For each={diff?.slice(0, 7)}>{(line) => <code data-line={line.kind}>{line.kind === "added" ? "+ " : line.kind === "removed" ? "− " : ""}{line.text}</code>}</For>
     </div></Show>
@@ -287,6 +287,7 @@ const ZOOM_MAX = ZOOM_STEPS.at(-1)!
 const MINIMAP_WIDTH = 136
 const MINIMAP_HEIGHT = 200
 
+const laneLabels = { prompt: "01 · Prompt", agents: "02 · Agents", artifacts: "03 · Artifacts", gate: "04 · Gate" } as const
 const groupLabel = (group: BoardGroup) => `Prompt: ${group.unit.prompt ?? "Continued work"}`
 const panTarget = (target: EventTarget | null) => target instanceof Element && target.closest(".board-sheet, button, a, input, textarea, select, .minimap, .board-zoom") === null
 
@@ -500,6 +501,7 @@ export function CanvasView(props: {
     if (next) revealPending(next)
     reach.schedule()
   })
+  const laneCount = createMemo(() => new Set(board.value.groups.flatMap((group) => group.lanes.map((lane) => lane.id))).size)
   const scale = () => MINIMAP_WIDTH / Math.max(1, size().width)
   const mapHeight = () => Math.min(MINIMAP_HEIGHT, size().height * scale())
   /** The minimap shows a window of the desk that keeps the viewport in sight. */
@@ -523,6 +525,14 @@ export function CanvasView(props: {
       <Show when={!view().newest && board.value.groups.length > 1}><button type="button" class="button button--ghost button--small canvas__newest" onClick={() => { pinned = true; revealGroup(newestID()); track() }}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
       <Show when={pending() !== undefined && !reach.clear() ? pending() : undefined}>{(sheet) => <NeedsYou gate={sheet().gate} count={gateCount()} onJump={revealGate} />}</Show>
     </div>
+    <Show when={latest()}>{(last) => <header class="canvas__thread">
+      <span>Thread</span>
+      <span>{board.value.groups.length === 1 ? "1 prompt" : `${board.value.groups.length} prompts`}</span>
+      <Icon name="arrow-right" size={14} />
+      <Show when={gateCount() > 0} fallback={<StatusMark status={last().unit.status} label={statusWord[last().unit.status]} />}>
+        <span class="canvas__pending">{gateCount() === 1 ? "1 request" : `${gateCount()} requests`}</span>
+      </Show>
+    </header>}</Show>
     <div ref={stage} class="canvas__stage" data-cursor={panning() ? "panning" : "pan"} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
       <div class="canvas__sizer" style={zoom() === 1 ? undefined : { "inline-size": `${size().stage * zoom()}px`, "block-size": `${size().height * zoom()}px` }}>
         <div ref={plane} class="canvas__plane" role="region" aria-label="Board" style={zoom() === 1 ? undefined : { transform: `scale(${zoom()})`, position: "absolute", "inline-size": `${size().stage}px` }}>
@@ -537,6 +547,7 @@ export function CanvasView(props: {
           <For each={board.value.groups}>{(group) =>
             <section class="canvas__group" data-group-id={group.id} data-latest={group.latest ? "" : undefined} aria-label={groupLabel(group)}>
               <For each={group.lanes}>{(lane) => <div class="canvas__lane" data-lane={lane.id}>
+                <header class="canvas__lane-head"><span>{laneLabels[lane.id]}</span><Show when={lane.id === "gate"} fallback={<Show when={lane.sheets.length > 1}><span>{lane.sheets.length}</span></Show>}><span>Action required</span></Show></header>
                 <For each={lane.sheets}>{(sheet) => <SheetView sheet={sheet} handlers={props.handlers} onKey={onKey} />}</For>
               </div>}</For>
             </section>
@@ -546,7 +557,9 @@ export function CanvasView(props: {
     </div>
     <Show when={board.value.groups.length > 0}>
       <div class="canvas__dock">
-        <nav class="minimap" data-cursor="action" aria-label="Board minimap" style={{ "inline-size": `${MINIMAP_WIDTH}px`, "block-size": `${mapHeight()}px` }} onClick={jumpMap}>
+        <div class="canvas__map">
+          <div class="minimap__caption"><span>Minimap</span><span>{laneCount() === 1 ? "1 lane" : `${laneCount()} lanes`}</span></div>
+          <nav class="minimap" data-cursor="action" aria-label="Board minimap" style={{ "inline-size": `${MINIMAP_WIDTH}px`, "block-size": `${mapHeight()}px` }} onClick={jumpMap}>
           <svg class="minimap__plan" width={MINIMAP_WIDTH} height={mapHeight()} viewBox={`0 ${mapOffset() / scale()} ${Math.max(1, size().width)} ${Math.max(1, mapHeight() / scale())}`} aria-hidden="true">
             <Index each={[...rects()]}>{(entry) => <rect class="minimap__sheet" data-kind={entry()[0].slice(0, entry()[0].indexOf(":"))} x={entry()[1].x} y={entry()[1].y} width={entry()[1].width} height={entry()[1].height} rx="12" />}</Index>
             <rect class="minimap__view" x="0" y={view().top} width={Math.max(1, size().width)} height={view().height} rx="16" />
@@ -556,7 +569,8 @@ export function CanvasView(props: {
               style={{ "inset-block-start": `${entry.y * scale() - mapOffset()}px`, "block-size": `${entry.height * scale()}px` }}
               onClick={() => { revealGroup(entry.group.id); track(); locate(`prompt:${entry.group.id}`)?.focus({ preventScroll: true }) }} /></li>}</For>
           </ol>
-        </nav>
+          </nav>
+        </div>
         <div class="board-zoom" role="group" aria-label="Zoom">
           <button type="button" class="board-zoom__step" aria-label="Zoom out" disabled={zoom() <= ZOOM_MIN} onClick={() => step(-1)}><Icon name="minus" size={16} /></button>
           <button type="button" class="board-zoom__value" aria-label={`Zoom ${Math.round(zoom() * 100)}%. Reset to 100%`} onClick={() => zoomTo(1)}>{Math.round(zoom() * 100)}%</button>

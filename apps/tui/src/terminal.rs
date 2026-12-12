@@ -73,6 +73,10 @@ pub(crate) enum Ink {
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Hit {
+    SubagentTask {
+        id: String,
+        right: usize,
+    },
     Change {
         message: String,
         path: Option<String>,
@@ -1516,22 +1520,17 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 }
 
 fn colors(ink: Ink) -> (crate::style::Color, crate::style::Color) {
-    use crate::style::Color;
-    let rgb = |r, g, b| Color::Rgb { r, g, b };
-    let text = rgb(242, 239, 233);
-    let background = rgb(17, 22, 34);
-    let chrome = rgb(13, 19, 32);
-    let primary = rgb(130, 180, 255);
+    use crate::{chrome, dialog};
     match ink {
-        Ink::Normal => (text, background),
-        Ink::Chrome => (text, chrome),
-        Ink::Mint => (rgb(110, 224, 168), background),
-        Ink::Primary => (primary, background),
-        Ink::Subdued => (rgb(182, 192, 212), background),
-        Ink::ElevatedSubdued => (rgb(182, 192, 212), rgb(24, 32, 50)),
-        Ink::Warning => (rgb(246, 195, 107), background),
-        Ink::Composer => (text, rgb(24, 32, 50)),
-        Ink::Selected => (chrome, primary),
+        Ink::Normal => (chrome::TEXT, chrome::BACKGROUND),
+        Ink::Chrome => (chrome::TEXT, chrome::CHROME),
+        Ink::Mint => (chrome::SUCCESS, chrome::BACKGROUND),
+        Ink::Primary => (chrome::INFO, chrome::BACKGROUND),
+        Ink::Subdued => (chrome::SUBDUED, chrome::BACKGROUND),
+        Ink::ElevatedSubdued => (chrome::SUBDUED, dialog::PANEL),
+        Ink::Warning => (chrome::WARNING, chrome::BACKGROUND),
+        Ink::Composer => (chrome::TEXT, dialog::PANEL),
+        Ink::Selected => (dialog::FOCUSED_TEXT, dialog::FOCUSED),
     }
 }
 

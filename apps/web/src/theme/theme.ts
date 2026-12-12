@@ -55,7 +55,7 @@ export function writeSchemePreference(storage: StorageLike | null | undefined, s
   return writeStored(storage, SCHEME_STORAGE_KEY, scheme)
 }
 
-export const DEFAULT_CANVAS = { light: "#f6f3ec", dark: "#111622" } as const
+export const DEFAULT_CANVAS = { light: "#fbf9f4", dark: "#0b0e15" } as const
 
 export function themeColor(scheme: SchemeID, resolved: ResolvedTheme): string {
   return schemeBackground(scheme, resolved) ?? DEFAULT_CANVAS[resolved]

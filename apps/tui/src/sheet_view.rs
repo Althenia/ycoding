@@ -372,10 +372,11 @@ fn body(
                     TEXT,
                 ));
                 if folio.compacted {
-                    rows.push(Row::text(
-                        format!("┄ compacted {}", "┄".repeat(width.saturating_sub(12))),
-                        SEPARATOR,
-                    ));
+                    let mut fold = Row::text("┄ ", SEPARATOR);
+                    fold.spans.push(("compacted ".into(), SUBDUED, false));
+                    fold.spans
+                        .push(("┄".repeat(width.saturating_sub(12)), SEPARATOR, false));
+                    rows.push(fold);
                 }
             }
             if rows.is_empty() {
@@ -831,11 +832,6 @@ struct Look {
     pulse: Pulse,
 }
 
-/// `motion.duration.step`: one cell of march per step.
-pub(crate) const STEP_MS: u64 = 160;
-/// `motion.duration.breathe`: one bright and one dim half per breath.
-pub(crate) const BREATHE_MS: u64 = 2_400;
-
 #[derive(Clone, Copy)]
 pub(crate) struct Pulse {
     step: usize,
@@ -853,9 +849,9 @@ impl Pulse {
     };
 
     pub(crate) fn of(app: &App) -> Self {
-        let time = app.presentation_time();
+        let time = crate::ink::sample(app.presentation_time());
         Self {
-            step: (time / STEP_MS) as usize,
+            step: crate::ink::step(time),
             time,
             motion: app.settings.animations() && !app.transcript.still,
             braille: app.settings.braille_wires(),
@@ -871,7 +867,7 @@ impl Pulse {
     }
 
     fn dim(self) -> bool {
-        self.motion && self.time % BREATHE_MS >= BREATHE_MS / 2
+        self.motion && self.time % crate::ink::BREATHE_MS >= crate::ink::BREATHE_MS / 2
     }
 
     fn fade(self, color: Color, alpha: u16) -> Color {
@@ -935,7 +931,7 @@ fn draw_body(
             .as_ref()
             .map(|(_, ink)| *ink)
             .filter(|ink| [INFO, SUCCESS, ERROR, WARNING].contains(ink))
-            .or(focused.then_some(INFO))
+            .or(focused.then_some(chrome::ACTIVE))
     };
     #[cfg(test)]
     painted::with(|record| record.sheets.push((x, y, width, body.height())));
@@ -1390,7 +1386,7 @@ fn lane_wires(
             let (start, edge) = ((gutter, from), lane_x(to_lane));
             let end = (edge - 2, to);
             let seed = wires::seed(&format!("{:?}", wire.to));
-            curves.push((wires::sweep(start, end, seed), seed));
+            curves.push((wires::sweep(start, end, seed, clip.start), seed));
             ends.push(((gutter - 1, from), false, wire.tone));
             ends.push(((edge, to), matches!(wire.to, Key::Gate(..)), wire.tone));
             ends.push(((edge - 1, to), false, wire.tone));
@@ -1732,7 +1728,7 @@ pub(crate) fn region(
     } else {
         focus.as_ref()
     };
-    let top = if geometry.stack { 2 } else { 1 };
+    let top = if height >= 4 { 2 } else { 1 };
     let rows = height.saturating_sub(top);
     let clip = top..top + rows;
     if geometry.stack {
@@ -1742,6 +1738,35 @@ pub(crate) fn region(
             (1, 0, width),
             &ribbon(&board, unit, width),
         );
+    }
+    if geometry.stack
+        && height >= 4
+        && let Some(item) = board.units.get(unit)
+    {
+        canvas.band(1, 1, width.saturating_sub(2), PANEL);
+        let state = item.outcome.word().to_ascii_uppercase();
+        let right = width.saturating_sub(state.len() + 3);
+        canvas.text(2, 1, width, "▌", chrome::ACTIVE, true);
+        let title = item
+            .title
+            .as_deref()
+            .unwrap_or("Earlier prompt (history not loaded)");
+        canvas.text(
+            4,
+            1,
+            right,
+            &terminal::trim_cells(title, right.saturating_sub(5)),
+            TEXT,
+            true,
+        );
+        if right > 5 {
+            canvas.text(right, 1, width, &state, outcome_ink(item.outcome), true);
+        }
+        spots.push(Hotspot {
+            row: 1,
+            cols: 1..width.saturating_sub(1),
+            intent: Intent::Sheet(Key::Prompt(item.id.clone())),
+        });
     }
     if board.units.is_empty() && !board.older {
         let hint = key_label(app, "view_focus")
@@ -1793,8 +1818,8 @@ pub(crate) fn region(
     let span = sheet::LANES * lane_width + (sheet::LANES - 1) * sheet::GUTTER;
     let x0 = width.saturating_sub(span) / 2;
     let inner = lane_width.saturating_sub(4);
-    let stacks = board
-        .lanes(unit)
+    let lanes = board.lanes(unit);
+    let stacks = lanes
         .iter()
         .enumerate()
         .map(|(lane, keys)| {
@@ -1819,16 +1844,64 @@ pub(crate) fn region(
         .iter()
         .find_map(|stack| stack.bottom_of(focus.as_ref()))
         .unwrap_or(0);
-    let y = if cluster <= rows {
-        (top + (rows - cluster) / 2) as isize
-    } else {
-        top as isize - focused.saturating_sub(rows) as isize
+    let y = top as isize - focused.saturating_sub(rows) as isize;
+    let item = board.units.get(unit);
+    let (artifact_label, artifact_count) = match item {
+        Some(item) if !item.changes.is_empty() => ("03 DIFF", plural(item.changes.len(), "file")),
+        _ => (
+            "03 ARTIFACTS",
+            plural(item.map_or(0, |item| item.shells.len()), "run"),
+        ),
     };
+    let summaries = [
+        item.map_or_else(String::new, |item| {
+            format!("{} / {}", item.number, board.units.len())
+        }),
+        plural(lanes[1].len(), "agent"),
+        artifact_count,
+        format!("{} pending", lanes[3].len()),
+    ];
     for (lane, stack) in stacks.iter().enumerate() {
+        let x = x0 + lane * (lane_width + sheet::GUTTER);
+        let caption = ["01 PROMPT", "02 AGENTS", artifact_label, "04 GATE"][lane];
+        let ink = if lane == 3 && !lanes[lane].is_empty() {
+            ERROR
+        } else if shown.is_some_and(|key| sheet::lane(key) == lane) {
+            INFO
+        } else {
+            TEXT
+        };
+        canvas.text(
+            x,
+            top - 1,
+            x + lane_width,
+            &" ".repeat(lane_width),
+            TEXT,
+            false,
+        );
+        let end = canvas.text(x, top - 1, x + lane_width, caption, ink, true);
+        let summary =
+            terminal::trim_cells(&summaries[lane], (x + lane_width).saturating_sub(end + 1));
+        canvas.text(
+            x + lane_width - terminal::cell_width(&summary),
+            top - 1,
+            x + lane_width,
+            &summary,
+            if lane == 3 && !lanes[lane].is_empty() {
+                ERROR
+            } else {
+                SUBDUED
+            },
+            false,
+        );
+        for row in top..top + cluster.min(rows) {
+            canvas.band(x, row, lane_width, CHROME);
+            canvas.text(x, row, x + lane_width, &" ".repeat(lane_width), TEXT, false);
+        }
         stack.draw(
             &mut canvas,
             &mut spots,
-            (x0 + lane * (lane_width + sheet::GUTTER), y, lane_width),
+            (x, y, lane_width),
             &clip,
             (shown, phase, motion),
         );

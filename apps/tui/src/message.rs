@@ -15,15 +15,15 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-const BACKGROUND: Color = rgb(17, 22, 34);
-const SURFACE: Color = rgb(24, 32, 50);
+const BACKGROUND: Color = crate::chrome::BACKGROUND;
+const SURFACE: Color = crate::dialog::PANEL;
 const TEXT: Color = chrome::BACKGROUND_TEXT;
-const SUBDUED: Color = rgb(182, 192, 212);
-const INFO: Color = rgb(130, 180, 255);
-const SUCCESS: Color = rgb(110, 224, 168);
-const ERROR: Color = rgb(255, 135, 107);
-const WARNING: Color = rgb(246, 195, 107);
-const BORDER: Color = rgb(44, 58, 84);
+const SUBDUED: Color = crate::chrome::SUBDUED;
+const INFO: Color = crate::chrome::INFO;
+const SUCCESS: Color = crate::chrome::SUCCESS;
+const ERROR: Color = crate::chrome::ERROR;
+const WARNING: Color = crate::chrome::WARNING;
+const BORDER: Color = crate::chrome::BORDER;
 const HEADING: Color = crate::theme::semantic(9);
 const STRONG: Color = crate::theme::semantic(10);
 const CODE: Color = crate::theme::semantic(14);
@@ -128,9 +128,9 @@ impl MarkdownCache {
 const ORIGIN: usize = 3;
 const SPINNER: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
 const WHITE: Color = rgb(255, 255, 255);
-const ADDED: Color = rgb(110, 224, 168);
+const ADDED: Color = crate::chrome::SUCCESS;
 const HINT: Color = rgb(143, 155, 180);
-const GUTTER: Color = rgb(13, 19, 32);
+const GUTTER: Color = crate::chrome::CHROME;
 const ADDED_ROW: Color = rgb(29, 43, 43);
 pub(crate) const ADDED_GUTTER: Color = rgb(23, 51, 39);
 const REMOVED_ROW: Color = rgb(43, 34, 40);
@@ -2012,7 +2012,7 @@ impl Frame<'_> {
             let frame = if self.still {
                 "⋯"
             } else {
-                SPINNER[(self.now / 80 % SPINNER.len() as u64) as usize]
+                SPINNER[crate::ink::step(self.now) % SPINNER.len()]
             };
             row.put(2, frame, marker.1, false);
         }
@@ -2072,7 +2072,7 @@ pub(crate) fn sending_spinner(now: u64, still: bool) -> &'static str {
     if still {
         "⋯"
     } else {
-        DOT_SPINNER[((now / 160) % DOT_SPINNER.len() as u64) as usize]
+        DOT_SPINNER[crate::ink::step(now) % DOT_SPINNER.len()]
     }
 }
 
@@ -2236,7 +2236,16 @@ pub(crate) fn user_as(
     if text.trim().is_empty() && files.is_empty() {
         return frame.lines;
     }
-    frame.blank();
+    if quote {
+        let mut header = frame.canvas();
+        header.fill(0, frame.span(), crate::dialog::PANEL);
+        header.put(2, "USER", INFO, true);
+        let mut heading = header.line();
+        heading.selectable = terminal::SelectionArea::None;
+        frame.lines.push(heading);
+    } else {
+        frame.blank();
+    }
     let cap = if quote {
         frame.span().saturating_sub(2).max(1)
     } else {
@@ -2386,6 +2395,7 @@ pub(crate) fn user_as(
     };
     let edge = |canvas: &mut Canvas, open: &str, close: &str| {
         if quote {
+            canvas.fill(0, right + 1, crate::dialog::PANEL);
             canvas.put(0, "▌", INFO, true);
             return;
         }
@@ -5502,7 +5512,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                     if frame.still {
                         "⋯"
                     } else {
-                        SPINNER[(frame.now / 80 % SPINNER.len() as u64) as usize]
+                        SPINNER[crate::ink::step(frame.now) % SPINNER.len()]
                     }
                 );
             }
@@ -7548,7 +7558,7 @@ width boundary|t14
     fn running_activity_spinner_keeps_steady_ink_across_rendered_frames() {
         let mut app = app(running());
         let mut symbols = Vec::new();
-        for now in (0..800).step_by(80) {
+        for now in (0..2500).step_by(250) {
             app.transcript.clock = Some(now);
             let frame = view::session_frame(&app, (110, 50), "local", None, 0);
             let row = frame
@@ -7573,7 +7583,7 @@ width boundary|t14
         app.settings
             .update(&["animations"], serde_json::json!(false))
             .unwrap();
-        app.transcript.clock = Some(160);
+        app.transcript.clock = Some(250);
         let frame = view::session_frame(&app, (110, 50), "local", None, 1);
         let row = frame
             .lines
@@ -7599,7 +7609,7 @@ width boundary|t14
             line.chars().nth(5).unwrap()
         };
         let first = spinner(&app);
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(crate::ink::STEP_MS));
         let second = spinner(&app);
         assert!(super::SPINNER.contains(&first.to_string().as_str()));
         assert_ne!(first, second);
@@ -7644,14 +7654,14 @@ width boundary|t14
     #[test]
     fn running_rows_animate_with_the_injected_clock() {
         let mut app = app(running());
-        app.transcript.clock = Some(CLOCK + 160);
+        app.transcript.clock = Some(CLOCK + 250);
         let frame = view::session_frame(&app, (110, 50), "local", None, 0);
         let row = frame
             .lines
             .iter()
             .find(|line| line.text.contains("project_audit"))
             .unwrap();
-        assert!(row.text.starts_with(" ◦ ..⠦ project_audit"));
+        assert!(row.text.starts_with(" ◦ ..⠇ project_audit"));
         assert!(row.text.trim_end().ends_with("running · 2h 30m"));
     }
 

@@ -7,25 +7,25 @@
     <style>
       :root {
         color-scheme: light dark;
-        --bg: #f6f3ec;
-        --surface: #fdfbf7;
-        --text: #181613;
-        --muted: #524d45;
-        --border: #857d70;
-        --accent: #1e4fd6;
-        --action-bg: #1e4fd6;
-        --action-ink: #fdfbf7;
+        --bg: #fbf9f4;
+        --surface: #ffffff;
+        --text: #1b1c19;
+        --muted: #434655;
+        --border: #737686;
+        --accent: #004ac6;
+        --action-bg: #004ac6;
+        --action-ink: #ffffff;
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --bg: #111622;
-          --surface: #182032;
-          --text: #f2efe9;
-          --muted: #b6c0d4;
-          --border: #63769b;
-          --accent: #9ec5ff;
-          --action-bg: #82b4ff;
-          --action-ink: #0d1320;
+          --bg: #0b0e15;
+          --surface: #1d2027;
+          --text: #e0e2ed;
+          --muted: #c2c6d6;
+          --border: #757c90;
+          --accent: #adc6ff;
+          --action-bg: #4d8eff;
+          --action-ink: #0b0e15;
         }
       }
       * {
@@ -36,7 +36,7 @@
         min-height: 100vh;
         background: var(--bg);
         color: var(--text);
-        font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+        font: 14px/1.5 "Geist Pixel Square", system-ui, -apple-system, "Segoe UI", sans-serif;
       }
       header {
         display: flex;
@@ -78,6 +78,7 @@
         max-width: 672px;
         min-height: 400px;
         margin: 48px auto;
+        box-shadow: 0 16px 40px -16px color-mix(in srgb, var(--text) 16%, transparent);
         padding: 32px;
         border: 1px solid var(--border);
         border-radius: 10px;

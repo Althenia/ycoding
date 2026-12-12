@@ -1,66 +1,17 @@
 use std::{rc::Rc, sync::Arc};
 
 use gpui::{
-    BoxShadow, Div, FontFeatures, FontWeight, Hsla, IntoElement, ParentElement, Stateful, Styled,
-    canvas, div, hsla, point, prelude::*, px, rgb, rgba,
+    Div, FontFeatures, FontWeight, IntoElement, ParentElement, Stateful, Styled, canvas, div,
+    point, prelude::*, px, rgb,
 };
 
 use crate::presentation::ShellPalette;
 
 pub(super) const MONO: &str = "Menlo";
 pub(super) const SERIF: &str = "Geist Pixel";
-const FOCUS_COBALT: u32 = 0x4f86f7;
+use crate::gpui_host::shell;
 
-pub(super) fn is_dark(palette: ShellPalette) -> bool {
-    let [r, g, b] = [16, 8, 0].map(|shift| (palette.canvas >> shift) & 0xff);
-    (r * 299 + g * 587 + b * 114) / 1000 < 128
-}
-
-fn shadow(alpha: f32, y: f32, blur: f32, spread: f32) -> BoxShadow {
-    BoxShadow {
-        color: hsla(0., 0., 0., alpha),
-        offset: point(px(0.), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-        inset: false,
-    }
-}
-
-pub(super) fn raised(palette: ShellPalette) -> Vec<BoxShadow> {
-    if is_dark(palette) {
-        vec![shadow(0.42, 1., 2., 0.), shadow(0.36, 8., 24., 0.)]
-    } else {
-        vec![shadow(0.10, 1., 2., 0.), shadow(0.08, 8., 24., 0.)]
-    }
-}
-
-pub(super) fn lifted(palette: ShellPalette) -> Vec<BoxShadow> {
-    if is_dark(palette) {
-        vec![shadow(0.5, 2., 3., 0.), shadow(0.5, 14., 32., 0.)]
-    } else {
-        vec![shadow(0.14, 2., 3., 0.), shadow(0.14, 14., 32., 0.)]
-    }
-}
-
-pub(super) fn focus_ring() -> Vec<BoxShadow> {
-    let cobalt = |alpha: f32| -> Hsla { rgba((FOCUS_COBALT << 8) | (alpha * 255.) as u32).into() };
-    vec![
-        BoxShadow {
-            color: cobalt(1.),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(1.5),
-            inset: false,
-        },
-        BoxShadow {
-            color: cobalt(0.4),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(10.),
-            spread_radius: px(1.5),
-            inset: false,
-        },
-    ]
-}
+pub(super) use shell::{lifted, paper_shadow as raised};
 
 pub(super) fn tabular<T: Styled>(element: T) -> T {
     element.font_features(FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])))
@@ -127,6 +78,9 @@ pub(super) fn page_title(kicker: &str, title: &str, palette: ShellPalette) -> Di
         .flex_col()
         .min_w_0()
         .gap_1()
+        .border_l_2()
+        .border_color(rgb(palette.accent_graphic))
+        .pl_3()
         .child(
             div()
                 .font_family(MONO)
@@ -138,8 +92,8 @@ pub(super) fn page_title(kicker: &str, title: &str, palette: ShellPalette) -> Di
         .child(
             div()
                 .font_family(SERIF)
-                .text_size(px(34.))
-                .line_height(px(42.))
+                .text_size(px(28.))
+                .line_height(px(36.))
                 .text_color(rgb(palette.ink))
                 .child(title.to_owned()),
         )
@@ -181,7 +135,7 @@ pub(super) fn pill_with_context(
     activate: Rc<dyn Fn(&mut gpui::App)>,
 ) -> Stateful<Div> {
     let ink = match tone {
-        Tone::Quiet => palette.accent_graphic,
+        Tone::Quiet => palette.current_ink,
         Tone::Primary => palette.ink,
         Tone::Danger => palette.danger_ink,
     };
@@ -245,7 +199,7 @@ pub(crate) fn segmented(
                 gpui::transparent_black()
             })
             .text_color(rgb(if selected {
-                palette.accent_graphic
+                palette.current_ink
             } else {
                 palette.secondary_ink
             }))
@@ -274,31 +228,7 @@ pub(super) fn chip(text: &str, tone: Tone, palette: ShellPalette) -> Div {
 }
 
 pub(super) fn sheet_card(palette: ShellPalette) -> Div {
-    let highlight = if is_dark(palette) {
-        hsla(0., 0., 1., 0.07)
-    } else {
-        hsla(0., 0., 1., 0.9)
-    };
-    div()
-        .relative()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .bg(rgb(palette.sheet))
-        .shadow(raised(palette))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(10.))
-                .right(px(10.))
-                .h(px(1.))
-                .rounded_full()
-                .bg(highlight),
-        )
+    shell::paper(div().relative().flex().flex_col().min_w_0(), palette)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -354,7 +284,7 @@ pub(super) fn agent_name(author: &str, palette: ShellPalette) -> Div {
         .text_size(px(13.))
         .line_height(px(20.))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(palette.accent_graphic))
+        .text_color(rgb(palette.current_ink))
         .child(div().text_size(px(10.)).child("◆"))
         .child(crate::view::safe_text(author))
 }

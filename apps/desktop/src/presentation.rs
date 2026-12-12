@@ -276,6 +276,7 @@ pub fn resolve_theme(id: &str, system_dark: bool) -> (Appearance, Option<&'stati
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShellPalette {
     pub canvas: u32,
+    pub chrome: u32,
     pub sheet: u32,
     pub recess: u32,
     pub dot: u32,
@@ -291,6 +292,7 @@ pub struct ShellPalette {
     pub warning_solid: u32,
     pub on_warning: u32,
     pub hover: u32,
+    pub selected: u32,
     pub current: u32,
     pub current_ink: u32,
     pub focus: u32,
@@ -521,6 +523,57 @@ mod tests {
     }
 
     #[test]
+    fn signal_text_and_action_contrast_hold_across_the_paper_stack() {
+        fn luminance(rgb: u32) -> f64 {
+            let [r, g, b] = [16, 8, 0].map(|shift| {
+                let channel = f64::from((rgb >> shift) & 255u32) / 255.;
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let contrast = |foreground, background| {
+            let (a, b) = (luminance(foreground), luminance(background));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for palette in [DARK, LIGHT] {
+            for plane in [
+                palette.canvas,
+                palette.chrome,
+                palette.sheet,
+                palette.recess,
+                palette.hover,
+                palette.selected,
+                palette.current,
+            ] {
+                for text in [
+                    palette.ink,
+                    palette.secondary_ink,
+                    palette.tertiary_ink,
+                    palette.current_ink,
+                    palette.success_ink,
+                    palette.warning_ink,
+                    palette.danger_ink,
+                ] {
+                    assert!(contrast(text, plane) >= 4.5, "{text:06x} on {plane:06x}");
+                }
+                for mark in [
+                    palette.accent_graphic,
+                    palette.success_graphic,
+                    palette.danger_graphic,
+                    palette.focus,
+                ] {
+                    assert!(contrast(mark, plane) >= 3., "{mark:06x} on {plane:06x}");
+                }
+            }
+            assert!(contrast(palette.on_accent, palette.accent_solid) >= 4.5);
+        }
+    }
+
+    #[test]
     fn shell_palette_matches_all_desktop_design_roles() {
         let design = include_str!("../DESIGN.md");
         let themes = [
@@ -548,6 +601,8 @@ mod tests {
             assert_eq!(palette, shell_palette(theme, true));
             for (role, value) in [
                 ("plane-canvas", palette.canvas),
+                ("plane-chrome", palette.chrome),
+                ("line-field", palette.field_edge),
                 ("plane-sheet", palette.sheet),
                 ("plane-recess", palette.recess),
                 ("line-dot", palette.dot),
@@ -561,6 +616,7 @@ mod tests {
                 ("warning-solid", palette.warning_solid),
                 ("on-warning", palette.on_warning),
                 ("plane-hover", palette.hover),
+                ("plane-selected", palette.selected),
                 ("accent-tonal", palette.current),
                 ("accent-ink", palette.current_ink),
                 ("focus", palette.focus),

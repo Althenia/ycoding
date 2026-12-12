@@ -19,20 +19,24 @@ test("the app face and variable normal and italic faces reuse same-origin font b
   }
 })
 
-test("public prose selects Geist, sheet titles select Newsreader and compact code metadata selects JetBrains Mono with owned platform fallbacks", async () => {
+test("Geist fallback, editorial display and compact code metadata use owned platform stacks", async () => {
   const root = declarationsWhere(await readStylesheet("tokens.css"), (rule) => rule.header === ":root")
   expect(root["--yc-font-sans"]).toBe('"Geist", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif')
   expect(root["--yc-font-mono"]).toBe('"JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace')
   expect(root["--yc-font-serif"]).toBe('"Newsreader", "Iowan Old Style", Charter, Georgia, serif')
 })
 
-test("Geist Pixel Square scopes the app and its portals without replacing public or mono fallbacks", async () => {
+test("Geist Pixel Square covers the public site, app and portals, retaining the editorial hero", async () => {
   const tokens = await readStylesheet("tokens.css")
   const root = declarationsWhere(tokens, rule => rule.header === ":root" && rule.conditions.length === 0)
   expect(root["--yc-font-app"]).toBe('"Geist Pixel Square", var(--yc-font-sans)')
   expect(root["--yc-font-app-heading"]).toBe('"Geist Pixel Square", var(--yc-font-serif)')
   const app = declarationsWhere(tokens, rule => rule.header === "body:has(.app, .sign-in)")
-  expect(app).toEqual({ "--yc-font-sans": "var(--yc-font-app)", "--yc-font-serif": "var(--yc-font-app-heading)" })
+  expect(declarationsWhere(tokens, rule => rule.header === "body")["--yc-font-sans"]).toBe("var(--yc-font-app)")
+  expect(app["--yc-font-serif"]).toBe("var(--yc-font-app-heading)")
+  const site = await readStylesheet("site.css")
+  expect(declarationsWhere(site, rule => rule.header === ".marketing .brand__name").font).toContain("var(--yc-font-app)")
+  expect(declarationsWhere(site, rule => rule.header === ".hero__headline")["font-family"]).toBe("var(--yc-font-serif)")
   expect(declarationsWhere(await readStylesheet("base.css"), rule => rule.header === "body")["font-family"]).toBe("var(--yc-font-sans)")
 })
 
@@ -56,7 +60,7 @@ test("Newsreader ships its SIL OFL license beside the self-hosted face", async (
   expect(license).toContain("SIL Open Font License, Version 1.1")
 })
 
-test("only sheet titles, display and section headings, the question legend and the public wordmark select the heading role", async () => {
+test("only sheet titles, display and section headings, and the question legend select the heading role", async () => {
   const glob = new Bun.Glob("src/**/*.css")
   const root = new URL("../..", import.meta.url).pathname
   const users: string[] = []
@@ -72,17 +76,17 @@ test("only sheet titles, display and section headings, the question legend and t
     ".command-palette__model-head strong", ".model-control__surface > .mini-picker__heading strong",
     ".overlay--model-control .overlay__head strong", ".model-control__switch strong",
     ".project-section-heading .project-tab", ".subagent-bar__agent", ".companion__header > .rl-pane-kicker",
-    ".question legend", ".marketing .brand__name",
+    ".question legend",
     ".transcript-md__heading", ".todo-panel__heading",
   ])
   expect(users.filter((selector) => !sheetHeadings.has(selector) && !/(title|headline|\bh[1-4]\b|folio|wordmark|data-spine="prompt")/.test(selector))).toEqual([])
 })
 
-test("the public HTML discovers the five variable faces without preloading an app-only font", async () => {
+test("the public HTML preloads the shared pixel face alongside its editorial, code and fallback fonts", async () => {
   const html = await Bun.file(new URL("../../index.html", import.meta.url)).text()
   const links = [...html.matchAll(/<link\b[^>]*\bas="font"[^>]*>/g)].map((match) => match[0])
-  expect(links).toHaveLength(5)
-  for (const name of ["Geist", "JetBrainsMono", "Newsreader"]) expect(links.some((link) => link.includes('rel="preload"') && link.includes(`/${name}.woff2`))).toBe(true)
+  expect(links).toHaveLength(6)
+  for (const name of ["GeistPixel-Square", "Geist", "JetBrainsMono", "Newsreader"]) expect(links.some((link) => link.includes('rel="preload"') && link.includes(`/${name}.woff2`))).toBe(true)
   for (const name of ["Geist-Italic", "JetBrainsMono-Italic"]) expect(links.some((link) => link.includes('rel="prefetch"') && link.includes(`/${name}.woff2`))).toBe(true)
   expect(links.every((link) => link.includes('type="font/woff2"') && link.includes("crossorigin") && (link.includes('href="../../assets/brand/fonts/') || link.includes('href="/src/assets/fonts/')))).toBe(true)
 })

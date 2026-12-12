@@ -20,19 +20,10 @@ use ycoding_client::{Client, Error, Location, Scope};
 
 const TITLE: &str = "Switch session";
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
-const SLOT: Color = Color::Rgb {
-    r: 110,
-    g: 224,
-    b: 168,
-};
-const PLAIN: Color = Color::Rgb {
-    r: 255,
-    g: 255,
-    b: 255,
-};
+const SLOT: Color = crate::chrome::SUCCESS;
 const HINTS: [(&str, &str); 4] = [
-    ("session_archive", "archive/unarchive"),
     ("session_pin_toggle", "pin/unpin"),
+    ("session_archive", "archive/unarchive"),
     ("session_delete", "delete"),
     ("session_rename", "rename"),
 ];
@@ -1043,6 +1034,28 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
         .lines
         .extend([hints(app, width, !options.is_empty()), blank(), blank()]);
     panel.lines.truncate(room);
+    if size.0 >= 136
+        && let Some(&chosen) = view.order.get(select.selected)
+        && let Some((session, category)) = sessions(app, &select.filter.text()).get(chosen)
+        && let Some(id) = field(session, "id")
+    {
+        let directory = field(&session["location"], "directory").unwrap_or_default();
+        let updated = session["time"]["updated"]
+            .as_u64()
+            .map(|time| relative(time, now))
+            .unwrap_or_default();
+        panel.inspect(
+            size,
+            "SESSION PREVIEW",
+            title(session),
+            &[
+                ("STATE", state(app, id)),
+                ("WORKSPACE", directory),
+                ("UPDATED", &updated),
+                ("GROUP", category),
+            ],
+        );
+    }
     panel.centered(size)
 }
 
@@ -1068,12 +1081,6 @@ fn hints(app: &App, width: usize, enabled: bool) -> Line {
     let key = if enabled { TEXT } else { SUBDUED };
     let mut cells = Vec::new();
     let mut at = 6;
-    let pin = app.keymap.display("session_pin_toggle");
-    if !pin.is_empty() {
-        let compact = format!("{pin} pin");
-        at += crate::terminal::cell_width(&compact) + 2;
-        cells.push((6, compact, style(PLAIN, PANEL, false)));
-    }
     for (binding, title) in HINTS {
         let label = shortcut(app, binding);
         if label.is_empty() {
@@ -1151,7 +1158,7 @@ fn decorate(
         } else if running(app, session) {
             let frames = &crate::projects::SPINNER;
             let glyph = if app.settings.animations() {
-                frames[(now / 80 % frames.len() as u64) as usize]
+                frames[crate::ink::step(now) % frames.len()]
             } else {
                 frames[0]
             };
@@ -1256,7 +1263,7 @@ pub(crate) fn hit(
     let options = options(app, &select.filter.text(), crate::session::epoch_millis());
     let view = view(&options);
     let panel = panel(app, select, size);
-    let (x, y, width) = (panel.x, panel.y, panel.width);
+    let (x, y, width) = (panel.x, panel.y, panel.width.min(dialog::PANEL_WIDTH));
     if !(x..x + width).contains(&col) || !(y..y + panel.lines.len()).contains(&row) {
         return None;
     }
@@ -1599,7 +1606,8 @@ mod tests {
             })
         };
         let first = render(&mut app, 0);
-        let next = render(&mut app, 80);
+        assert_eq!(first, render(&mut app, 249));
+        let next = render(&mut app, 250);
         assert_ne!(first[0].1, next[0].1);
         assert_ne!(first[1].1, next[1].1);
         assert_eq!(
@@ -1610,7 +1618,7 @@ mod tests {
         assert_eq!(first[1].0.foreground_color, Some(SUBDUED));
         app.apply_settings(crate::settings::Settings::with(json!({"animations":false})));
         let still = render(&mut app, 0);
-        assert_eq!(still, render(&mut app, 80));
+        assert_eq!(still, render(&mut app, 250));
         assert!(!still[0].1.trim().is_empty());
         assert!(!still[1].1.trim().is_empty());
         assert_eq!(still[0].0.foreground_color, Some(SUBDUED));

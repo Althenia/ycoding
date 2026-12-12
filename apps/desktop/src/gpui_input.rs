@@ -43,19 +43,14 @@ pub enum InputCommand {
 type Handler = Rc<dyn Fn(InputEvent) -> bool>;
 thread_local! {
     static HANDLERS: RefCell<HashMap<usize, Handler>> = RefCell::new(HashMap::new());
-    static INK: Cell<Option<Ink>> = const { Cell::new(None) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Ink {
-    pub(crate) text: u32,
-    pub(crate) placeholder: u32,
-    pub(crate) field: u32,
-    pub(crate) composer: u32,
-}
-
-pub(crate) fn set_ink(ink: Ink) {
-    INK.set(Some(ink));
+struct Ink {
+    text: u32,
+    placeholder: u32,
+    field: u32,
+    composer: u32,
 }
 
 #[repr(C)]
@@ -687,8 +682,12 @@ impl Input {
     }
 
     fn apply_ink(&self) {
-        let Some(ink) = INK.get() else {
-            return;
+        let palette = crate::gpui_view::frame_palette();
+        let ink = Ink {
+            text: palette.ink,
+            placeholder: palette.tertiary_ink,
+            field: palette.recess,
+            composer: palette.sheet,
         };
         if self.inked.replace(Some(ink)) == Some(ink) {
             return;

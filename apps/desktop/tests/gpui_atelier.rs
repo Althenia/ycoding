@@ -267,21 +267,38 @@ fn wide_canvas_staggers_the_real_sheets_and_docks_map_and_zoom() {
     }
     let [prompt_lane, agents_lane, artifacts_lane, gate_lane] = lanes;
     assert!(
-        top(artifacts_lane) + 8. <= top(agents_lane)
-            && top(agents_lane) + 8. <= top(prompt_lane)
-            && top(prompt_lane) + 8. <= top(gate_lane),
-        "lanes step down from Artifacts through Agents and Prompt to Gate: {lanes:?}"
+        top(artifacts_lane) + 8. <= top(prompt_lane)
+            && top(prompt_lane) + 8. <= top(agents_lane)
+            && top(agents_lane) + 8. <= top(gate_lane),
+        "Signal lanes step down from Artifacts through Prompt and Agents to Gate: {lanes:?}"
     );
-    for (sheet, lane) in [
-        (prompt, prompt_lane),
-        (agent, agents_lane),
-        (gate, gate_lane),
-    ] {
+    for (kind, lane) in ["Prompt", "Agents", "Artifacts", "Gate"]
+        .into_iter()
+        .zip(lanes)
+    {
+        let header = scene.rect(&format!("lane-title-{kind}"));
+        assert_inside(header, lane, kind);
+        assert!(header[3] >= 14. && (top(header) - top(lane)).abs() <= 1.);
         assert!(
-            (top(sheet) - top(lane)).abs() <= 1. && (left(sheet) - left(lane)).abs() <= 1.,
-            "a lane starts with its first sheet (inside a gate's 1pt keyline): {sheet:?} in {lane:?}"
+            (lane[2] - prompt_lane[2]).abs() <= 1.,
+            "equal Signal lanes: {lanes:?}"
         );
     }
+    for (sheet, kind, lane) in [
+        (prompt, "Prompt", prompt_lane),
+        (agent, "Agents", agents_lane),
+        (gate, "Gate", gate_lane),
+    ] {
+        let header = scene.rect(&format!("lane-title-{kind}"));
+        assert!(
+            (top(sheet) - bottom(header) - 16.).abs() <= 1.
+                && (left(sheet) - left(lane)).abs() <= 1.,
+            "the first sheet follows the exterior lane header by one gap: {sheet:?} after {header:?}"
+        );
+    }
+    let composer = scene.rect("composer-dock");
+    assert!((composer[2] - 640.).abs() <= 2.);
+    assert!((left(composer) + right(composer) - scene.viewport.0).abs() <= 1.);
     for sheet in lanes.iter().chain([&prompt, &agent, &gate]) {
         assert!(
             top(*sheet) >= bottom(header) && right(*sheet) <= scene.viewport.0,
@@ -447,7 +464,17 @@ fn focus_and_timeline_replace_the_canvas_controls_with_their_own_surfaces() {
     assert_top_bar(&timeline);
     assert_view_tabs(&timeline);
     let graph = timeline.rect("atelier-timeline-graph");
-    assert!(graph[2] <= 840.);
+    assert!((graph[2] - 848.).abs() <= 1.);
+    assert!((timeline.rect("composer-dock")[2] - 768.).abs() <= 2.);
+    assert!(timeline.has("timeline-gate-actions"));
+    assert!(timeline.has("timeline-latest"));
+    assert!(focus.has("focus-seam"));
+    assert!(focus.has("focus-author"));
+    assert!(
+        focus.has("focus-patch"),
+        "incomplete captured hunks still have an inline excerpt"
+    );
+    assert!(bottom(focus.rect("composer-input")) <= top(focus.rect("composer-tools")));
     assert!(!timeline.has("atelier-timeline-units"));
     assert!(
         top(timeline.rect("atelier-event-prompt:msg_atelier_prompt_1"))
@@ -516,6 +543,8 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
     }
 
     let switcher = capture("atelier-switcher", (1440, 900));
+    let rail = switcher.rect("session-switcher");
+    assert!(left(rail) <= 1. && (rail[2] - 380.).abs() <= 1.);
     for present in [
         "session-switcher",
         "session-list",
@@ -783,7 +812,7 @@ fn pending_wires_paint_before_every_sheet_so_cards_cover_them() {
 
 #[test]
 fn the_desk_extends_behind_the_floating_composer_to_the_window_bottom() {
-    let gates = capture("atelier-gates", (1280, 775));
+    let gates = capture("atelier-floating", (1280, 775));
     let desk = gates.rect("atelier-desk");
     let composer = gates.rect("composer-dock");
     assert!(
@@ -798,8 +827,13 @@ fn the_desk_extends_behind_the_floating_composer_to_the_window_bottom() {
     let (id, under) = gates
         .geometry
         .iter()
-        .filter(|(name, _)| name.starts_with("atelier-sheet-"))
-        .find(|(_, rect)| top(**rect) < top(composer) - 6. && bottom(**rect) > top(composer) + 24.)
+        .filter(|(name, _)| name.starts_with("atelier-sheet-shell:"))
+        .find(|(_, rect)| {
+            top(**rect) < top(composer) - 6.
+                && bottom(**rect) > top(composer) + 24.
+                && left(**rect) < right(composer)
+                && right(**rect) > left(composer)
+        })
         .map(|(name, rect)| (name.trim_start_matches("atelier-sheet-").to_owned(), *rect))
         .expect("a sheet runs under the composer");
     assert!(
@@ -830,6 +864,59 @@ fn the_desk_extends_behind_the_floating_composer_to_the_window_bottom() {
         bottom(focus.rect("transcript-scroll")) > top(focus.rect("composer-dock")),
         "Focus Sheet scrolls under the composer"
     );
+}
+
+#[test]
+fn timeline_renders_one_shared_decision_row_inside_the_matching_gate() {
+    let scene = capture("atelier-timeline-v2", (1440, 900));
+    let event = scene.rect("atelier-event-gate:req_bundle");
+    let editor = scene.rect("decision-dock");
+    let actions = scene.rect("timeline-gate-actions");
+    assert_inside(actions, editor, "shared Timeline action row");
+    assert_inside(editor, event, "the decision editor belongs to its own gate");
+    assert_inside(scene.rect("close-request"), editor, "collapse control");
+    assert!(!scene.has("decision-dock-collapsed"));
+    let key = "decision-actions:1:ses_child_build:req_bundle";
+    assert_eq!(scene.rect(key), actions);
+    assert_eq!(
+        scene
+            .geometry
+            .keys()
+            .filter(|name| name.starts_with(key))
+            .count(),
+        1,
+        "a request key must not own two sets of controls"
+    );
+    for label in ["Deny", "Allow once", "Allow for this Session"] {
+        assert_inside(scene.rect(label), actions, label);
+    }
+}
+
+#[test]
+fn timeline_keeps_later_decisions_in_order_without_parallel_editors() {
+    let scene = capture("atelier-timeline-gates", (1280, 840));
+    let oldest = scene.rect("atelier-event-gate:req_bundle");
+    let guardrail = scene.rect("atelier-event-gate:req_secret");
+    let question = scene.rect("atelier-event-gate:req_scope");
+    assert!(bottom(oldest) < top(guardrail) && bottom(guardrail) < top(question));
+    assert_inside(
+        scene.rect("decision-dock"),
+        oldest,
+        "oldest pending decision",
+    );
+    let keys: Vec<_> = scene
+        .geometry
+        .keys()
+        .filter(|name| name.starts_with("decision-actions:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["decision-actions:1:ses_child_build:req_bundle"]);
+    assert_inside(
+        scene.rect("timeline-gate-actions"),
+        oldest,
+        "oldest gate actions",
+    );
+    assert!(!scene.has("send-child-answer"));
 }
 
 #[test]
@@ -942,12 +1029,15 @@ fn the_timeline_and_the_landing_request_frames_only_while_animated_and_visible()
 }
 
 #[test]
-fn the_living_canvas_sits_beside_the_hero_on_wide_windows_and_behind_it_on_narrow_ones() {
+fn the_living_canvas_sits_behind_the_centered_signal_landing_at_both_widths() {
     let wide = capture("atelier-home-v2", (1440, 900));
     let (living, composer) = (wide.rect("living-canvas"), wide.rect("composer-dock"));
     assert!(
-        left(living) >= right(composer),
-        "{living:?} clears the composer {composer:?}"
+        left(living) <= left(composer)
+            && right(living) >= right(composer)
+            && (left(composer) + right(composer) - wide.viewport.0).abs() <= 1.
+            && (composer[2] - 768.).abs() <= 2.,
+        "{living:?} backs the centered composer {composer:?}"
     );
     assert!(right(living) <= wide.viewport.0 + 1. && bottom(living) <= wide.viewport.1 + 1.);
     let narrow = capture("atelier-home-v2", (1000, 700));
@@ -1031,8 +1121,8 @@ fn the_command_palette_is_a_centered_sheet_over_the_focus_view_with_grouped_rows
     );
     let sheet = scene.rect("palette-sheet");
     assert!(
-        (616.0..=622.0).contains(&sheet[2]),
-        "about 620pt wide: {sheet:?}"
+        (670.0..=672.0).contains(&sheet[2]),
+        "672pt Signal command width: {sheet:?}"
     );
     assert!(
         (left(sheet) + right(sheet) - scene.viewport.0).abs() <= 2.,
@@ -1151,17 +1241,21 @@ fn the_daylight_command_palette_keeps_the_dark_geometry() {
 }
 
 #[test]
-fn settings_aligns_machine_and_updates_in_one_paper_card_and_stacks_at_the_width_floor() {
+fn signal_settings_stacks_anchored_sections_and_collapses_the_rail_at_the_width_floor() {
     let wide = capture("atelier-settings", (1360, 900));
     let machine = wide.rect("settings-machine");
     let updates = wide.rect("settings-updates");
-    assert_eq!(top(machine), top(updates));
-    assert!(right(machine) <= left(updates));
+    let rail = wide.rect("settings-index");
+    assert!(right(rail) <= left(machine));
+    assert_inside(wide.rect("jump-settings-updates"), rail, "Updates link");
+    assert_eq!(left(machine), left(updates));
+    assert!(bottom(machine) < top(updates));
     for (name, section) in [("Machine", machine), ("Updates", updates)] {
         assert_inside(section, wide.rect("settings-card"), name);
     }
 
     let narrow = capture("atelier-settings-daylight", (1000, 900));
+    assert!(!narrow.has("settings-index"));
     let machine = narrow.rect("settings-machine");
     let updates = narrow.rect("settings-updates");
     let appearance = narrow.rect("settings-appearance");
@@ -1505,8 +1599,11 @@ fn focus_is_one_continuous_chat_without_prompt_pages() {
             "{name}: tool rows run to the manuscript's edge, nothing is reserved for the map: {chip:?} {manuscript:?}"
         );
         assert!(
-            right(manuscript) >= right(page) - 120.,
-            "{name}: the manuscript spans the wide page: {manuscript:?} {page:?}"
+            page[2] <= 896.
+                && page[2] >= 880.
+                && (left(page) + right(page) - scene.viewport.0).abs() <= 1.
+                && right(manuscript) >= right(page) - 64.,
+            "{name}: the manuscript spans the centered Signal track: {manuscript:?} {page:?}"
         );
     }
 }

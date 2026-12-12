@@ -3,6 +3,7 @@ import { catalogKey } from "../catalog"
 import { effortLabel, footerModelName, modelSpeeds } from "./composer-logic"
 import { useRemote } from "../context"
 import { footerIdentity, footerStatus, type FooterItem } from "./status-footer-model"
+import { Icon } from "../../ui/icon"
 import { teamActivityLabel } from "./team-model"
 import "./status-footer.css"
 
@@ -37,13 +38,14 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
       <button type="button" class="status-footer__item status-footer__action app-header__team" data-key="team" aria-label="Open Team"
         aria-description={remote.state().team === undefined ? "Activity unreported" : teamActivityLabel(remote.state().team!)}
         aria-controls="session-companion-panel" aria-expanded={props.teamExpanded === true} onClick={() => open()()}>
+        <Icon name="team" size={16} class="status-footer__icon" />
         <Show when={running().length > 0} fallback="Team"><For each={running()}>{(item) => <span data-key={item.key}>{item.text}</span>}</For></Show>
       </button>}</Show>
     <span class="status-footer__spacer" aria-hidden="true" />
     <For each={status().meters.filter((item) => props.context || item.key !== "context")}>{(item) => <Item item={item} />}</For>
-    <button type="button" class="status-footer__item status-footer__action" data-key="usage" onClick={() => props.onUsage()}>Usage</button>
+    <button type="button" class="status-footer__item status-footer__action" data-key="usage" onClick={() => props.onUsage()}><Icon name="usage" size={16} class="status-footer__icon" />Usage</button>
     <button type="button" class="status-footer__item status-footer__action app-header__palette" data-key="commands" aria-label="Open command palette"
-      aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}>Commands</button>
+      aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}><Icon name="terminal" size={16} class="status-footer__icon" />Commands</button>
   </>
 }
 

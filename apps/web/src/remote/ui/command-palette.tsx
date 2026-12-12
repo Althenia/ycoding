@@ -346,6 +346,7 @@ function PaletteBody(props: {
 
   return (
     <div class="command-palette">
+      <div class="command-palette__head">
       <label class="command-palette__search" for="command-palette-input">
         <span class="visually-hidden">Search actions</span>
         <Icon name="search" size={16} />
@@ -371,6 +372,15 @@ function PaletteBody(props: {
           onKeyDown={keydown}
         />
       </label>
+      <Show when={!ranked() && sections().length > 1}>
+        <nav class="command-palette__categories" aria-label="Action groups">
+          <For each={sections()}>{(section) => <button type="button" aria-pressed={activeAction()?.group === section.group} onClick={() => {
+            move(flat().findIndex((item) => item.id === section.actions[0]?.id))
+            input?.focus({ preventScroll: true })
+          }}>{section.group}</button>}</For>
+        </nav>
+      </Show>
+      </div>
       <p class="visually-hidden" role="status">{flat().length === 0 ? "No matching action" : `${flat().length} ${flat().length === 1 ? "action" : "actions"}`}</p>
       <div ref={list} id="command-palette-list" class="command-palette__list" role="listbox" aria-label="Actions" tabindex="-1" onScroll={rememberScrollAnchor}>
         <Show when={flat().length > 0} fallback={<p class="command-palette__empty">{props.actions.length === 0 ? "No actions are available." : "No matching action."}</p>}>

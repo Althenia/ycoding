@@ -57,7 +57,7 @@ test("the Canvas shows real prompt media and previews recorded patch lines", asy
   try {
     await until(page, `Boolean(document.querySelector('.canvas [data-kind="prompt"] img')?.naturalWidth)`, "the managed image")
     await until(page, `document.querySelectorAll('.canvas__group[data-latest] .canvas__lane').length === 4`, "all four lanes")
-    await until(page, `(() => { const dock = document.querySelector('.board-zoom')?.getBoundingClientRect(); const composer = document.querySelector('.composer__body')?.getBoundingClientRect(); return dock && composer && dock.bottom <= composer.top && composer.top - dock.bottom < 48 && dock.right >= innerWidth * .9 })()`, "the bottom-right dock resting clear above the composer")
+    await until(page, `(() => { const dock = document.querySelector('.board-zoom')?.getBoundingClientRect(); const composer = document.querySelector('.composer__body')?.getBoundingClientRect(); return dock && composer && dock.bottom <= composer.top && composer.top - dock.bottom < 48 && dock.left >= 0 && dock.left <= innerWidth * .1 && document.querySelector('.minimap')?.getBoundingClientRect().right >= innerWidth * .9 })()`, "the bottom-left zoom control resting clear above the composer opposite the minimap")
     const patch = await page.evaluate(`document.querySelector('.canvas [data-kind="diff"] .board-sheet__patch')?.textContent ?? ''`)
     expect(patch).toContain("@@")
     expect(patch).toContain("self.backoff.next()")

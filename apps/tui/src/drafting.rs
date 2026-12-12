@@ -20,11 +20,7 @@ const DESCRIPTION: Color = Color::Rgb {
     g: 255,
     b: 255,
 };
-const FORMFIELD: Color = Color::Rgb {
-    r: 154,
-    g: 166,
-    b: 190,
-};
+const FORMFIELD: Color = crate::chrome::LABEL;
 const MEMORY: [(&str, &str); 2] = [
     ("repository", "Project memory (this repository)"),
     ("knowledge", "Global memory (shared knowledge)"),

@@ -617,13 +617,17 @@ impl Desktop {
         if let Some(input) = self.inputs.get("request-field-child") {
             input.set_editable(!sent && (!blocked || refreshing));
         }
-        let mut panel = column()
+        let palette = self.window_palette(window);
+        let mut panel = shell::paper(column(), palette)
             .flex_none()
+            .p_3()
+            .gap_2()
+            .border_color(rgb(palette.danger_graphic))
             .child(gpui_view::ChildQuestion {
                 row: question,
                 editing: true,
             })
-            .child(field)
+            .child(answer_box(field, palette))
             .child(self.button("cancel-child-answer", "Cancel", None, Action::CloseRequest));
         if let Some(failure) = failure {
             panel = panel.child(failure);
@@ -989,7 +993,14 @@ impl Desktop {
             .border_color(rgb(palette.divider));
         let mut panel = column().gap_3().child(header);
         if let Some(facts) = decision_fact_rows(&item, palette.secondary_ink) {
-            panel = panel.child(facts);
+            panel = panel.child(
+                facts
+                    .p_3()
+                    .rounded(px(6.))
+                    .bg(rgb(palette.recess))
+                    .border_1()
+                    .border_color(rgb(palette.divider)),
+            );
         }
         if let Some(status) = &editor.review_status {
             panel = panel.child(view::safe_text(status));
@@ -1247,7 +1258,13 @@ impl Desktop {
                 ("Stop", Decision::Review(ReviewDecision::StopRecovery)),
             ]),
         }
-        let decisions = decision_action_buttons(&key, decisions, palette, self.sender.clone());
+        let decisions = decision_action_buttons(&key, decisions, palette, self.sender.clone())
+            .when(
+                docked
+                    && self.atelier_view == crate::atelier::View::Timeline
+                    && item.kind.is_gate(),
+                |actions| actions.scene_probe("timeline-gate-actions"),
+            );
         panel.child(
             div()
                 .flex()
@@ -1309,7 +1326,7 @@ fn choice_row(
                         .flex_none()
                         .font_family("Menlo")
                         .text_size(px(12.))
-                        .text_color(rgb(palette.accent_graphic))
+                        .text_color(rgb(palette.current_ink))
                         .child("selected"),
                 )
             }),
@@ -1420,9 +1437,16 @@ fn decision_action_buttons(
         .collect::<Vec<_>>();
     let keyboard = sender.clone();
     let mut actions = div()
+        .scene_probe(&format!(
+            "decision-actions:{}:{}:{}",
+            key.revision, key.owner_session_id, key.id
+        ))
         .flex()
         .flex_wrap()
-        .gap_2()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(rgb(palette.divider))
         .on_key_down(move |event, _, cx| {
             let stroke = &event.keystroke;
             if stroke.modifiers != Default::default() {
@@ -1465,8 +1489,9 @@ fn collapsed_dock_card(
         .py_2()
         .bg(rgb(palette.sheet))
         .border_1()
-        .border_color(rgb(palette.subtle))
+        .border_color(rgb(palette.danger_graphic))
         .rounded(px(8.))
+        .shadow(shell::paper_shadow(palette))
         .child(shell::text_action(
             gpui_view::action_button(
                 "reopen-decision-dock".into(),

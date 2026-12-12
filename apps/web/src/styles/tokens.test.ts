@@ -27,10 +27,10 @@ const REMOVED = [
 ] as const
 
 const TERMINAL = {
-  "--yc-terminal-bg": "#182032",
-  "--yc-terminal-fg": "#f2efe9",
-  "--yc-terminal-dim": "#a9b4ca",
-  "--yc-terminal-accent": "#82b4ff",
+  "--yc-terminal-bg": "#0b0e15",
+  "--yc-terminal-fg": "#e0e2ed",
+  "--yc-terminal-dim": "#c2c6d6",
+  "--yc-terminal-accent": "#adc6ff",
 } as const
 
 /** Type size and the line height that pairs with it. */
@@ -210,23 +210,23 @@ describe("approved token contract", () => {
     const sheet = await readStylesheet("tokens.css")
     const light = rootDeclarations(sheet)
     const dark = blockDeclarations(sheet, '[data-theme="dark"]')
-    expect(light["--yc-elevation-float"]).toBe("0 1px 2px rgba(24, 22, 19, 0.08), 0 12px 32px -8px rgba(24, 22, 19, 0.16)")
-    expect(dark["--yc-elevation-float"]).toBe("0 1px 2px rgba(5, 8, 16, 0.38), 0 12px 32px -8px rgba(5, 8, 16, 0.56)")
-    expect(light["--yc-elevation-sheet"]).toBe("0 1px 2px rgba(24, 22, 19, 0.08), 0 8px 24px rgba(24, 22, 19, 0.08)")
-    expect(dark["--yc-elevation-sheet"]).toBe("0 1px 2px rgba(5, 8, 16, 0.38), 0 8px 24px rgba(5, 8, 16, 0.38)")
+    expect(light["--yc-elevation-float"]).toBe("0 1px 3px rgba(27, 28, 25, 0.12), 0 20px 48px -12px rgba(27, 28, 25, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.9)")
+    expect(dark["--yc-elevation-float"]).toBe("0 2px 4px rgba(4, 6, 11, 0.5), 0 24px 56px -10px rgba(4, 6, 11, 0.8), inset 0 1px 0 rgba(224, 226, 237, 0.12)")
+    expect(light["--yc-elevation-sheet"]).toBe("0 1px 2px rgba(27, 28, 25, 0.08), 0 8px 20px -6px rgba(27, 28, 25, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.8)")
+    expect(dark["--yc-elevation-sheet"]).toBe("0 1px 2px rgba(4, 6, 11, 0.42), 0 10px 24px -6px rgba(4, 6, 11, 0.56), inset 0 1px 0 rgba(224, 226, 237, 0.08)")
   })
 
-  test("paints the Atelier desk, sheet and role grammar in both modes", async () => {
+  test("paints the Signal desk, sheet and role grammar in both modes", async () => {
     const sheet = await readStylesheet("tokens.css")
     const light = rootDeclarations(sheet)
     const dark = blockDeclarations(sheet, '[data-theme="dark"]')
     expect(pick(light, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-danger-solid", "--yc-success-solid", "--yc-warning-solid"])).toEqual({
-      "--yc-plane-canvas": "#f6f3ec", "--yc-line-dot": "#cfc8bc", "--yc-plane-sheet": "#fdfbf7", "--yc-plane-recess": "#efeae0", "--yc-line-divider": "#d8d1c4",
-      "--yc-ink": "#181613", "--yc-ink-secondary": "#524d45", "--yc-accent-solid": "#1e4fd6", "--yc-danger-solid": "#b83816", "--yc-success-solid": "#245c3e", "--yc-warning-solid": "#92400e",
+      "--yc-plane-canvas": "#fbf9f4", "--yc-line-dot": "#d0d2da", "--yc-plane-sheet": "#ffffff", "--yc-plane-recess": "#eae8e3", "--yc-line-divider": "#c3c6d7",
+      "--yc-ink": "#1b1c19", "--yc-ink-secondary": "#434655", "--yc-accent-solid": "#004ac6", "--yc-danger-solid": "#943700", "--yc-success-solid": "#245c3e", "--yc-warning-solid": "#92400e",
     })
     expect(pick(dark, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-danger-solid", "--yc-success-solid", "--yc-warning-solid"])).toEqual({
-      "--yc-plane-canvas": "#111622", "--yc-line-dot": "#26334d", "--yc-plane-sheet": "#182032", "--yc-plane-recess": "#141b2b", "--yc-line-divider": "#2c3a54",
-      "--yc-ink": "#f2efe9", "--yc-ink-secondary": "#b6c0d4", "--yc-accent-solid": "#82b4ff", "--yc-danger-solid": "#ff876b", "--yc-success-solid": "#6ee0a8", "--yc-warning-solid": "#f6c36b",
+      "--yc-plane-canvas": "#0b0e15", "--yc-line-dot": "#2e3749", "--yc-plane-sheet": "#1d2027", "--yc-plane-recess": "#10131b", "--yc-line-divider": "#424754",
+      "--yc-ink": "#e0e2ed", "--yc-ink-secondary": "#c2c6d6", "--yc-accent-solid": "#4d8eff", "--yc-danger-solid": "#ffb4a1", "--yc-success-solid": "#62dcad", "--yc-warning-solid": "#f6c36b",
     })
     for (const tokens of [light, dark]) expect(tokens["--yc-focus"]).toBe(tokens["--yc-accent-graphic"])
   })

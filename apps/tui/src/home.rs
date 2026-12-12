@@ -1,6 +1,6 @@
 use crate::{
     atelier::{self, Hotspot, Intent},
-    chrome::{self, BACKGROUND, ERROR, INFO, LABEL, RAISED, SUBDUED, TEXT, WARNING},
+    chrome::{self, BACKGROUND, INFO, LABEL, RAISED, SUBDUED, TEXT, WARNING},
     dialog::{self, PANEL},
     palette::Command,
     projects::Canvas,
@@ -13,52 +13,28 @@ use crate::{
 const SHEET_MAX: usize = 96;
 const SHEET_MIN: usize = 60;
 const CARD_ROWS: usize = 4;
-const RECENT_ROWS: usize = 5;
-const CARD_MIN: usize = 20;
+const RECENT_ROWS: usize = 3;
+const CARD_MIN: usize = 17;
 /// The living canvas beside the block: its narrowest width and its gap from the block.
 const ART_MIN: usize = 34;
 const ART_MAX: usize = 44;
 const ART_GAP: usize = 4;
 const ART_ROWS: usize = 16;
-const SUGGESTIONS: [(&str, &str, &str); 4] = [
-    ("◇", "Explain this repo", "map the layout"),
-    ("◎", "Fix failing tests", "run, read, patch"),
-    ("±", "Review my diff", "findings, fixes"),
-    ("⌕", "Find a regression", "bisect with tests"),
+const SUGGESTIONS: [(&str, &str); 4] = [
+    ("TREE", "Explain this repo"),
+    ("TESTS", "Fix failing tests"),
+    ("DIFF", "Review my diff"),
+    ("DEBUG", "Find a regression"),
 ];
-const WORDMARK: [&str; 10] = [
-    "##..##  .#####  ......  ....##  ##  ......  ......",
-    "##..##  ##....  ......  ....##  ..  ......  ......",
-    ".####.  ##....  .####.  .#####  ##  #####.  .#####",
-    "..##..  ##....  ##..##  ##..##  ##  ##..##  ##..##",
-    "..##..  ##....  ##..##  ##..##  ##  ##..##  ##..##",
-    "..##..  ##....  ##..##  ##..##  ##  ##..##  ##..##",
-    "..##..  ##....  ##..##  ##..##  ##  ##..##  .#####",
-    "..##..  .#####  .####.  .#####  ##  ##..##  ....##",
-    "......  ......  ......  ......  ..  ......  ....##",
-    "......  ......  ......  ......  ..  ......  #####.",
+const WORDMARK: [&str; 6] = [
+    "██╗   ██╗ ██████╗ ██████╗ ██████╗ ██╗███╗   ██╗ ██████╗ ",
+    "╚██╗ ██╔╝██╔════╝██╔═══██╗██╔══██╗██║████╗  ██║██╔════╝ ",
+    " ╚████╔╝ ██║     ██║   ██║██║  ██║██║██╔██╗ ██║██║  ███╗",
+    "  ╚██╔╝  ██║     ██║   ██║██║  ██║██║██║╚██╗██║██║   ██║",
+    "   ██║   ╚██████╗╚██████╔╝██████╔╝██║██║ ╚████║╚██████╔╝",
+    "   ╚═╝    ╚═════╝ ╚═════╝ ╚═════╝ ╚═╝╚═╝  ╚═══╝ ╚═════╝ ",
 ];
-const WORDMARK_ROWS: usize = 5;
-
-/// The wordmark's half-block rows: each cell joins an upper and a lower pixel into `▀`, `▄`,
-/// `█` or a space.
-pub(crate) fn wordmark() -> Vec<String> {
-    WORDMARK
-        .chunks(2)
-        .map(|pair| {
-            pair[0]
-                .chars()
-                .zip(pair[1].chars())
-                .map(|cell| match cell {
-                    ('#', '#') => '█',
-                    ('#', _) => '▀',
-                    (_, '#') => '▄',
-                    _ => ' ',
-                })
-                .collect()
-        })
-        .collect()
-}
+const WORDMARK_ROWS: usize = WORDMARK.len();
 
 pub(crate) struct Geometry {
     pub left: usize,
@@ -131,7 +107,14 @@ impl Card {
                 false,
             );
             if self.on {
-                canvas.text(self.x, self.row + offset, end, "▌", INFO, false);
+                canvas.text(
+                    self.x,
+                    self.row + offset,
+                    end,
+                    "▌",
+                    crate::chrome::ACTIVE,
+                    false,
+                );
             }
         }
         canvas.text(
@@ -196,37 +179,10 @@ pub(crate) fn cards(app: &App) -> Vec<Recent> {
         .collect()
 }
 
-/// A Session title set over at most two rows of `room` cells, broken between words, with `…` when
-/// it runs longer.
-fn title_rows(title: &str, room: usize) -> Vec<String> {
-    let mut first = String::new();
-    let mut words = title.split_whitespace().peekable();
-    while let Some(word) = words.peek() {
-        let next = if first.is_empty() {
-            (*word).to_owned()
-        } else {
-            format!("{first} {word}")
-        };
-        if terminal::cell_width(&next) > room {
-            break;
-        }
-        first = next;
-        words.next();
-    }
-    if first.is_empty() {
-        return vec![terminal::trim_cells(title, room)];
-    }
-    let rest = words.collect::<Vec<_>>().join(" ");
-    if rest.is_empty() {
-        return vec![first];
-    }
-    vec![first, terminal::trim_cells(&rest, room)]
-}
-
 pub(crate) fn items(app: &App) -> Vec<Item> {
     SUGGESTIONS
         .iter()
-        .map(|(_, text, _)| Item {
+        .map(|(_, text)| Item {
             intent: Intent::Prefill((*text).into()),
         })
         .chain(cards(app).into_iter().map(|card| Item {
@@ -241,9 +197,8 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
     } else {
         width.saturating_sub(4).min(SHEET_MAX)
     };
-    let beside = crate::intro::eligible(app, (width, height))
-        && width >= sheet + ART_GAP + ART_MIN + 4
-        && height >= ART_ROWS + 8;
+    let intro = app.home_intro.started.is_some() && crate::intro::eligible(app, (width, height));
+    let beside = intro && width >= sheet + ART_GAP + ART_MIN + 4 && height >= ART_ROWS + 8;
     let centred = width.saturating_sub(sheet) / 2;
     let left = if beside {
         centred.min(width - sheet - ART_GAP - ART_MIN - 2).max(2)
@@ -266,7 +221,7 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
         true,
         true,
         has_cards,
-        sheet >= terminal::cell_width(&wordmark()[0]) + 2,
+        sheet >= terminal::cell_width(WORDMARK[0]) + 2,
     ];
     let fixed = |show: &[bool; 4]| {
         tray.len()
@@ -285,7 +240,7 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
     let room = |show: &[bool; 4]| {
         fixed(show) + atelier::CARD_ROWS + atelier::MIN_TEXT_ROWS + crate::intro::ZONE_MIN <= avail
     };
-    if !beside && show[3] && crate::intro::eligible(app, (width, height)) && !room(&show) {
+    if !beside && show[3] && intro && !room(&show) {
         let plain = [show[0], show[1], show[2], false];
         show[3] = !room(&plain);
     }
@@ -295,7 +250,7 @@ pub(crate) fn geometry(app: &App, (width, height): (usize, usize)) -> Geometry {
     let (draft, caret) = app.draft.view(atelier::text_width(sheet), viewport);
     let text_rows = draft.len().max(atelier::MIN_TEXT_ROWS.min(viewport));
     let rows = fixed(&show) + atelier::CARD_ROWS + text_rows;
-    let zone = (!beside)
+    let zone = (!beside && intro)
         .then(|| crate::intro::zone(app, (width, height), avail.saturating_sub(rows)))
         .flatten();
     let lift = zone.unwrap_or(0);
@@ -472,30 +427,19 @@ pub(crate) fn frame(
     }
     if let Some(row) = geometry.mark {
         let row = sheet_row(row);
-        let rows = wordmark();
-        let cells = terminal::cell_width(&rows[0]);
-        let from = crate::ink::token(app, ERROR);
-        let to = crate::ink::token(
-            app,
-            if crate::ink::light(app) {
-                INFO
-            } else {
-                WARNING
-            },
-        );
-        let inks = crate::ink::gradient(from, to, cells);
-        for (offset, text) in rows.iter().enumerate() {
-            for (column, glyph) in text.chars().enumerate().filter(|(_, glyph)| *glyph != ' ') {
-                canvas.text(
-                    left + column,
-                    row + offset,
-                    width,
-                    &glyph.to_string(),
-                    inks[column],
-                    false,
-                );
-            }
+        let x = left + inner.saturating_sub(terminal::cell_width(WORDMARK[0])) / 2;
+        for (offset, text) in WORDMARK.iter().enumerate() {
+            canvas.text(x, row + offset, width, text, INFO, true);
         }
+        let signature = format!("SIGNAL TUI   ·   {width}×{height} CELL GRID");
+        canvas.text(
+            left + inner.saturating_sub(terminal::cell_width(&signature)) / 2,
+            row + WORDMARK_ROWS,
+            width,
+            &signature,
+            LABEL,
+            false,
+        );
     }
     if let Some(row) = geometry.title {
         let row = sheet_row(row);
@@ -528,8 +472,20 @@ pub(crate) fn frame(
     };
     if let Some(row) = geometry.chips {
         let row = sheet_row(row);
+        canvas.text(left, row - 1, left + inner, "STARTER ACTIONS", TEXT, true);
+        if inner >= 42 && app.draft.text().is_empty() {
+            let keys = "← → select   enter open";
+            canvas.text(
+                left + inner - terminal::cell_width(keys),
+                row - 1,
+                left + inner,
+                keys,
+                LABEL,
+                false,
+            );
+        }
         let (count, step) = shelf(SUGGESTIONS.len());
-        for (index, ((icon, title, hint), item)) in
+        for (index, ((category, title), item)) in
             SUGGESTIONS.iter().zip(&all).take(count).enumerate()
         {
             let x = left + index * step;
@@ -546,89 +502,74 @@ pub(crate) fn frame(
                 break;
             }
             card.paint(&mut canvas);
-            let room = card.width.saturating_sub(5);
-            canvas.text(x + 2, row + 1, x + card.width, icon, INFO, true);
+            let room = card.width.saturating_sub(3);
             canvas.text(
-                x + 4,
+                x + 2,
                 row + 1,
+                x + card.width,
+                &format!("[{}]", index + 1),
+                INFO,
+                true,
+            );
+            canvas.text(
+                x + card.width - category.len() - 1,
+                row + 1,
+                x + card.width,
+                category,
+                LABEL,
+                false,
+            );
+            canvas.text(
+                x + 2,
+                row + 2,
                 x + card.width,
                 &terminal::trim_cells(title, room),
                 TEXT,
                 true,
-            );
-            canvas.text(
-                x + 4,
-                row + 2,
-                x + card.width,
-                &terminal::trim_cells(hint, room),
-                LABEL,
-                false,
             );
             card.spots(&mut spots, item.intent.clone());
         }
     }
     if let Some(row) = geometry.cards {
         let row = sheet_row(row);
-        canvas.text(
-            left,
-            row - 1,
-            width,
-            &chrome::small_caps("Recent"),
-            LABEL,
-            false,
-        );
-        let list = cards(app);
-        let (count, step) = shelf(list.len().max(3));
-        for (index, session) in list.iter().take(count).enumerate() {
-            let x = left + index * step;
-            let card = Card {
-                x,
-                row,
-                rows: RECENT_ROWS,
-                width: step - 2,
-                fill: PANEL,
-                on: focused == Some(SUGGESTIONS.len() + index),
+        canvas.text(left, row - 1, left + inner, "RECENT SESSIONS", TEXT, true);
+        for (index, session) in cards(app).into_iter().enumerate() {
+            let y = row + index;
+            let on = focused == Some(SUGGESTIONS.len() + index);
+            let end = left + inner;
+            let state = session.state.to_ascii_uppercase();
+            let ink = match session.state {
+                "running" => chrome::SUCCESS,
+                "waiting" => WARNING,
+                _ => LABEL,
             };
-            if !card.fits(left + inner + 1) {
-                break;
-            }
-            card.paint(&mut canvas);
-            let (dot, ink) = match session.state {
-                "running" => ("●", INFO),
-                "waiting" => ("◆", WARNING),
-                _ => ("○", LABEL),
-            };
-            canvas.text(x + 2, row + 1, x + card.width, dot, ink, true);
-            let room = card.width.saturating_sub(6);
-            for (offset, text) in title_rows(&session.title, room).iter().enumerate() {
-                canvas.text(
-                    x + 4,
-                    row + 1 + offset,
-                    x + card.width - 1,
-                    text,
-                    TEXT,
-                    true,
-                );
-            }
-            let state = if session.state == "idle" {
-                ""
+            let age = terminal::trim_cells(&session.when, inner / 4);
+            let age_x = end.saturating_sub(terminal::cell_width(&age) + 1);
+            let state_x = age_x.saturating_sub(state.len() + 3).max(left + 2);
+            let title = if session.place.is_empty() {
+                session.title
             } else {
-                session.state
+                format!("{} / {}", session.title, session.place)
             };
-            let meta = [session.place.as_str(), state, session.when.as_str()]
-                .into_iter()
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
+            canvas.band(left, y, inner, if on { RAISED } else { PANEL });
+            if on {
+                canvas.text(left, y, end, "▌", chrome::ACTIVE, true);
+            }
             canvas.text(
-                x + 4,
-                row + 3,
-                x + card.width - 1,
-                &terminal::trim_cells(&meta, card.width.saturating_sub(6)),
-                LABEL,
-                false,
+                left + 2,
+                y,
+                state_x,
+                &terminal::trim_cells(&title, state_x.saturating_sub(left + 3)),
+                TEXT,
+                on,
             );
-            card.spots(&mut spots, Intent::Switch(session.id.clone()));
+            canvas.text(state_x, y, age_x, &state, ink, on);
+            canvas.text(age_x, y, end, &age, LABEL, false);
+            spots.push(Hotspot {
+                row: y + 1,
+                cols: left..end,
+                intent: Intent::Switch(session.id),
+            });
         }
     }
     if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {

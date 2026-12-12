@@ -97,20 +97,13 @@ impl RenderOnce for Page {
             .pb_4()
             .border_b_1()
             .border_color(rgb(palette.divider))
-            .child(div().flex_1().min_w_0().child(desk::page_title(
-                "Team · Session family",
-                "Team",
-                palette,
-            )))
-            .child(
-                div()
-                    .font_family(MONO)
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .pb_2()
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(team::summary(data)),
-            );
+            .child(desk::page_title("Team · Session family", "Team", palette).flex_none());
+        let summary = div()
+            .font_family(MONO)
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(rgb(palette.secondary_ink))
+            .child(team::summary(data));
         let mut controls = controls;
         if selection.is_some() {
             if self.state.connection.revision().is_some() {
@@ -134,7 +127,19 @@ impl RenderOnce for Page {
                 );
             }
         }
-        root = root.child(heading.child(controls.flex_none()));
+        root = root.child(
+            heading.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .justify_between()
+                    .when(!wide, |line| line.w_full())
+                    .child(summary)
+                    .child(controls.flex_none()),
+            ),
+        );
         let (Some(_), Some(selection), Some(data)) = (display_source, selection, data) else {
             let (label, role) = match (&self.state.team, display_source) {
                 (_, None) => ("Open a Session to see its Team.".into(), Role::Status),
@@ -168,7 +173,7 @@ impl RenderOnce for Page {
             roster = roster.child(
                 desk::sheet_card(palette)
                     .gap_1()
-                    .p_4()
+                    .p_3()
                     .child(
                         div()
                             .font_family(MONO)
@@ -309,7 +314,7 @@ impl RenderOnce for Page {
                         .border_t_1()
                         .border_color(rgb(palette.divider))
                         .when(current, |row| {
-                            row.bg(rgb(palette.hover))
+                            row.bg(rgb(palette.current))
                                 .border_l(px(3.))
                                 .border_color(rgb(palette.accent_graphic))
                         })
@@ -346,7 +351,7 @@ impl RenderOnce for Page {
                         .gap_2()
                         .p_4()
                         .when(current, |card| {
-                            card.bg(rgb(palette.hover))
+                            card.bg(rgb(palette.current))
                                 .border_l(px(3.))
                                 .border_color(rgb(palette.accent_graphic))
                         })
@@ -475,7 +480,8 @@ impl RenderOnce for Page {
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(palette.divider))
-            .bg(rgb(palette.sheet))
+            .bg(rgb(palette.chrome))
+            .shadow(desk::raised(palette))
             .when(wide, |pane| {
                 pane.w(px(320.))
                     .flex_none()
@@ -552,13 +558,34 @@ impl RenderOnce for Page {
             .min_w_0()
             .gap_4();
         let body = if wide {
-            body.child(roster.flex_1().min_h_0().overflow_y_scroll())
+            body.child(
+                roster
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .when(state.view.layout == team::Layout::Grid, |rail| {
+                        rail.flex_none().w(px(292.)).p_2().bg(rgb(palette.chrome))
+                    })
+                    .when(state.view.layout == team::Layout::Table, |rail| {
+                        rail.flex_1()
+                    }),
+            )
         } else {
             body.flex_col()
                 .overflow_y_scroll()
                 .child(roster.flex_none())
         };
-        root.child(body.child(inspector))
+        root.child(if wide && state.view.layout == team::Layout::Grid {
+            body.child(
+                inspector
+                    .flex_1()
+                    .min_w_0()
+                    .w_auto()
+                    .self_stretch()
+                    .bg(rgb(palette.sheet)),
+            )
+        } else {
+            body.child(inspector)
+        })
     }
 }
 
@@ -684,6 +711,6 @@ fn button(
     .rounded(px(6.))
     .text_size(px(13.))
     .font_weight(FontWeight::SEMIBOLD)
-    .text_color(rgb(palette.accent_graphic))
+    .text_color(rgb(palette.current_ink))
     .hover(move |style| style.bg(rgb(palette.hover)))
 }

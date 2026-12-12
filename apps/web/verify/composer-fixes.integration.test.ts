@@ -921,7 +921,7 @@ describe("markdown", () => {
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(scheme)}`)
         await page.evaluate(`window.composerSetMessages([${JSON.stringify(assistant)}])`)
         await wait(page, `document.querySelectorAll('.transcript-md__code').length === 3`)
-        expect(decodeString(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim()`))).toBe(scheme === "dark" ? "#111622" : "#f6f3ec")
+        expect(decodeString(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim()`))).toBe(scheme === "dark" ? "#0b0e15" : "#fbf9f4")
         const colors = decodeRecord(await page.evaluate(`(() => {
           const card = document.querySelector('.transcript-md__code'), head = card.querySelector('.transcript-md__code-head')
           const spans = {}

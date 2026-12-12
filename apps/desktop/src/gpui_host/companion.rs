@@ -721,12 +721,15 @@ impl Desktop {
             }),
         )
         .when(!self.companion.docked && !full, |pane| {
-            pane.shadow(shell::raised(palette))
+            pane.shadow(shell::lifted(palette))
         })
     }
 
     fn companion_review(&mut self, window: &mut Window, cx: &mut App) -> Div {
-        let mut body = column().gap_2().child(title("Review"));
+        let palette = self.window_palette(window);
+        let mut body = column()
+            .gap_2()
+            .child(panels::caps("Decision queue", palette));
         let requests = match &self.state.chat.requests {
             Read::Unavailable => return body.child("Reviews unavailable."),
             Read::Loading => return body.child("Loading reviews…"),
@@ -794,8 +797,15 @@ impl Desktop {
             .pt(px(if running { 16. } else { 12. }))
             .pb(px(4.))
             .child(
-                panels::page_title(if running { "Running work" } else { "Activity" }, palette)
-                    .min_w_0(),
+                panels::caps(
+                    if running {
+                        "Running work"
+                    } else {
+                        "Activity timeline"
+                    },
+                    palette,
+                )
+                .min_w_0(),
             )
             .child(
                 shell::text_action(
@@ -878,9 +888,15 @@ impl Desktop {
                             };
                             let row = column()
                                 .gap_1()
+                                .px_3()
                                 .py_2()
-                                .border_t_1()
+                                .rounded(px(6.))
+                                .bg(rgb(palette.sheet))
+                                .border_1()
                                 .border_color(rgb(palette.divider))
+                                .when(group == "Active", |row| {
+                                    row.border_color(rgb(palette.accent_graphic))
+                                })
                                 .child(
                                     shell::text_action(
                                         self.companion_button(
@@ -904,7 +920,7 @@ impl Desktop {
                                     body.child(
                                         shell::mono()
                                             .text_size(px(11.))
-                                            .text_color(rgb(palette.accent_graphic))
+                                            .text_color(rgb(palette.current_ink))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .child(format!("◆ {}", view::safe_text(agent))),
                                     )
@@ -1002,11 +1018,19 @@ impl Desktop {
                         .when_some(shell.exit, |body, value| {
                             body.child(format!("Exit code: {value}"))
                         })
-                        .child(if shell.output.is_empty() {
-                            "No shell output recorded.".into()
-                        } else {
-                            view::safe_text(&shell.output)
-                        });
+                        .child(
+                            shell::mono()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .p_3()
+                                .rounded(px(6.))
+                                .bg(rgb(palette.recess))
+                                .child(if shell.output.is_empty() {
+                                    "No shell output recorded.".to_owned()
+                                } else {
+                                    view::safe_text(&shell.output)
+                                }),
+                        );
                     if shell.truncated {
                         body = body.child(status("The backend truncated shell output.", false));
                     }
@@ -2074,6 +2098,7 @@ fn surface(
         .items_end()
         .flex_none()
         .h(px(40.))
+        .bg(rgb(surface.palette.chrome))
         .min_w_0()
         .px(px(10.))
         .text_size(px(12.))
@@ -2115,7 +2140,7 @@ fn surface(
                 gpui::transparent_black()
             })
             .text_color(rgb(if selected {
-                palette.accent_graphic
+                palette.current_ink
             } else {
                 palette.secondary_ink
             }))
@@ -2152,14 +2177,17 @@ fn surface(
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(content)
+            .child(motion::enter(content, "full-changes-in"))
             .into_any_element()
     } else {
         scroll_panel(
             "companion-tab-content",
-            content.min_w_0().when(
-                !matches!(surface.selected, Tab::Activity | Tab::Running),
-                |body| body.p_3(),
+            motion::enter(
+                content.min_w_0().when(
+                    !matches!(surface.selected, Tab::Activity | Tab::Running),
+                    |body| body.p_3(),
+                ),
+                format!("companion-in-{}", surface.selected.label()),
             ),
         )
         .into_any_element()
@@ -2172,9 +2200,9 @@ fn surface(
         .track_focus(focus)
         .occlude()
         .min_h_0()
-        .bg(rgb(surface.palette.sheet))
+        .bg(rgb(surface.palette.chrome))
         .border_l_1()
-        .border_color(rgb(surface.palette.divider))
+        .border_color(rgb(surface.palette.subtle))
         .child(tabs)
         .child(body)
 }
@@ -2298,7 +2326,7 @@ fn display_patch(path: &str, input: &str, display: PatchDisplay) -> gpui::Statef
     let rows = if split { patch.split } else { patch.unified };
     let mut body = column()
         .gap_0()
-        .font_family("JetBrains Mono")
+        .font_family("Menlo")
         .text_size(px(12.))
         .scene_probe(if split {
             "captured-split"
@@ -2329,6 +2357,8 @@ fn display_patch(path: &str, input: &str, display: PatchDisplay) -> gpui::Statef
     };
     body = body.child(
         heading
+            .bg(rgb(display.palette.chrome))
+            .text_color(rgb(display.palette.secondary_ink))
             .border_b_1()
             .border_color(rgb(display.palette.divider)),
     );
@@ -2347,7 +2377,8 @@ fn display_patch(path: &str, input: &str, display: PatchDisplay) -> gpui::Statef
     for row in rows {
         body = body.child(match row {
             Row::Hunk(text) => div()
-                .text_color(rgb(display.palette.secondary_ink))
+                .bg(rgb(display.palette.current))
+                .text_color(rgb(display.palette.current_ink))
                 .child(view::safe_text(text)),
             Row::Line { old, new } if split => div()
                 .flex()
@@ -2364,6 +2395,7 @@ fn display_patch(path: &str, input: &str, display: PatchDisplay) -> gpui::Statef
                 div()
                     .flex()
                     .w_full()
+                    .bg(rgb(diff_well(cell.kind, display.palette)))
                     .child(diff_line_number(old))
                     .child(diff_line_number(new))
                     .child(
@@ -2404,22 +2436,33 @@ fn diff_line_number(cell: Option<Cell<'_>>) -> Div {
 fn diff_cell(cell: Option<Cell<'_>>, palette: presentation::ShellPalette) -> Div {
     let mut body = div().flex().w_full().min_w_0();
     if let Some(cell) = cell {
-        body = body.child(diff_line_number(Some(cell))).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_color(rgb(diff_color(cell.kind, palette)))
-                .child(view::safe_text(cell.text)),
-        );
+        body = body
+            .bg(rgb(diff_well(cell.kind, palette)))
+            .child(diff_line_number(Some(cell)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(diff_color(cell.kind, palette)))
+                    .child(view::safe_text(cell.text)),
+            );
     }
     body
+}
+
+fn diff_well(kind: Kind, palette: presentation::ShellPalette) -> u32 {
+    match kind {
+        Kind::Context => palette.recess,
+        Kind::Added => palette.success_tonal,
+        Kind::Removed => palette.danger_tonal,
+    }
 }
 
 fn diff_color(kind: Kind, palette: presentation::ShellPalette) -> u32 {
     match kind {
         Kind::Context => palette.ink,
-        Kind::Added => palette.accent_graphic,
-        Kind::Removed => palette.danger_graphic,
+        Kind::Added => palette.success_ink,
+        Kind::Removed => palette.danger_ink,
     }
 }
 
@@ -2430,7 +2473,7 @@ fn captured_patch(path: &str, patch: &str, wrap: bool) -> gpui::Stateful<Div> {
         .id(format!("captured-patch-{path}"))
         .w_full()
         .min_w_0()
-        .font_family("JetBrains Mono")
+        .font_family("Menlo")
         .when(!wrap, |region| region.flex().overflow_x_scroll())
         .child(
             div()

@@ -24,7 +24,7 @@ use ycoding_client::{Client, Location, Scope};
 const TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(500);
 const LINK: Color = rgb(250, 178, 131);
-const FORMFIELD: Color = rgb(154, 166, 190);
+const FORMFIELD: Color = crate::chrome::LABEL;
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }

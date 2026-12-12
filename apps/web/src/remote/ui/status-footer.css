@@ -68,6 +68,16 @@
   .status-footer__item:is([data-key="approval"], [data-key="execution"], [data-key="cache"], [data-key="usage"]) { display: none; }
 }
 
+.status-footer--standalone .status-footer__spacer { order:1; }
+.status-footer--standalone :is([data-key="goal"], [data-key="defer"], [data-key="team"], [data-key="subagents"], [data-key="shells"], [data-key="usage"], [data-key="commands"]) { order:2; }
+.status-footer__icon { display:none; }
+@media (max-width: 767px) {
+  .status-footer__icon { display:block; }
+  :is(.status-footer, .composer) .status-footer__action { flex-direction:column; justify-content:center; min-inline-size:var(--yc-hit-min); min-block-size:var(--yc-hit-min); gap:2px; }
+  .status-footer--standalone:not(:has([data-key="team"])) .status-footer__action[data-key="usage"] { display:inline-flex; }
+  .status-footer--standalone .status-footer__spacer { display:none; }
+  .status-footer--standalone { justify-content:space-evenly; }
+}
 @media (pointer: coarse) {
   .status-footer__action { justify-content: center; min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
 }

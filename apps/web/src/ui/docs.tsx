@@ -208,6 +208,15 @@ function Breadcrumbs(props: { readonly page: DocPage; readonly label: string; re
   )
 }
 
+function Match(props: { readonly text: string; readonly query: string }): JSX.Element {
+  const term = () => props.query.trim()
+  const start = () => props.text.toLowerCase().indexOf(term().toLowerCase())
+  const end = () => start() + term().length
+  return <Show when={term() && start() >= 0} fallback={props.text}>
+    {props.text.slice(0, start())}<mark>{props.text.slice(start(), end())}</mark>{props.text.slice(end())}
+  </Show>
+}
+
 export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Element {
   const [open, setOpen] = createSignal(false)
   const [closing, setClosing] = createSignal(false)
@@ -252,7 +261,7 @@ export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Ele
       openSearch()
       return
     }
-    if (!open()) return
+    if (!open() || event.target !== document.getElementById("docs-search-field")) return
     if (event.key === "ArrowDown") {
       event.preventDefault()
       setActive((current) => Math.min(current + 1, Math.max(hits().length - 1, 0)))
@@ -309,7 +318,7 @@ export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Ele
                 id="docs-search-field"
                 type="search"
                 placeholder="Search documentation"
-                aria-controls="docs-search-results"
+                aria-controls={hits().length ? "docs-search-results" : undefined}
                 aria-activedescendant={hits()[active()] ? optionId(active()) : undefined}
                 autofocus
                 value={query()}
@@ -325,9 +334,16 @@ export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Ele
             <Show
               when={hits().length > 0}
               fallback={
-                <p class="search__empty">
-                  {query().length === 0 ? "Type to search the documentation." : "No matching page."}
-                </p>
+                <div class="search__suggestions">
+                  <Icon name="search" size={24} />
+                  <p role="status">{query().trim() ? `No results for “${query().trim()}”` : "Type to search the documentation."}</p>
+                  <p>Explore these topics</p>
+                  <div>
+                    <For each={DOC_PAGES.slice(0, 4)}>
+                      {(page) => <Link class="button button--secondary" to={`/docs/${page.slug}`} onClick={() => { setOpen(false); props.onNavigate?.() }}>{page.title}</Link>}
+                    </For>
+                  </div>
+                </div>
               }
             >
               <ul class="search__results" id="docs-search-results" role="listbox" aria-label="Search results">
@@ -342,15 +358,15 @@ export function DocsSearch(props: { readonly onNavigate?: () => void }): JSX.Ele
                         class={`search__result${index() === active() ? " search__result--active" : ""}`}
                         onClick={() => navigateTo(hit)}
                       >
-                        <span class="search__result-heading"><span class="search__result-title">{hit.page.title}</span><span class="search__result-group">{docGroupLabel(hit.page.group)}</span></span>
-                        <span class="search__result-text">{hit.matchedHeading ?? hit.page.description}</span>
+                        <span class="search__result-heading"><Icon name="file" size={16} /><span class="search__result-title"><Match text={hit.page.title} query={query()} /></span><span class="search__result-group">{docGroupLabel(hit.page.group)}</span></span>
+                        <span class="search__result-text"><Match text={hit.matchedHeading ?? hit.page.description} query={query()} /></span>
                       </button>
                     </li>
                   )}
                 </For>
               </ul>
             </Show>
-            <footer class="docs-search__footer">↑↓ navigate · ↵ open · Esc close</footer>
+            <footer class="docs-search__footer">↑↓ navigate · ↵ open · Esc close<span role="status">{hits().length} shown</span></footer>
           </div>
         </Modal>}</Show>
       </Show>
@@ -460,6 +476,8 @@ export function DocsShell(props: {
   )
 }
 
+const topicIcons = { "Get started": "terminal", Use: "sessions", Configuration: "settings", Help: "chat" } as const
+
 export function DocsIndexPage(): JSX.Element {
   return (
     <DocsShell page={DOC_INDEX} crumbLabel="Docs" navLabel="Docs menu" class="docs--index">
@@ -473,6 +491,7 @@ export function DocsIndexPage(): JSX.Element {
                   {(page) => (
                     <li class="card motion-reveal">
                       <Link to={`/docs/${page.slug}`} class="card__link">
+                        <span class="topic-heading"><Icon name={topicIcons[page.group]} size={20} /><span>{page.slug}</span></span>
                         <span class="card__title">{page.title}</span>
                         <span class="card__text"><Inline text={page.description} /></span>
                       </Link>
@@ -499,12 +518,26 @@ function docGroupLabel(group: string): string {
 
 export function DocsPage(props: { readonly slug: string }): JSX.Element {
   const page = () => findDocPage(props.slug)
+  const position = () => DOC_PAGES.findIndex(item => item.slug === props.slug)
   return (
     <Show when={page()} fallback={<DocsNotFound />}>
       <DocsShell page={page()!} crumbLabel="Docs" navLabel="Docs menu" class="docs--article">
-        <For each={page()!.sections}>
-          {(section, index) => <Section page={page()!} section={section} index={index()} />}
-        </For>
+        <div classList={{ "docs-install": props.slug === "installation" }}>
+          <Show when={props.slug === "installation"}>
+            <nav aria-label="Installation steps" class="docs-install__links">
+              <For each={page()!.sections}>
+                {(section, index) => <a href={`#${sectionId(page()!, index())}`}>{section.heading}</a>}
+              </For>
+            </nav>
+          </Show>
+          <For each={page()!.sections}>
+            {(section, index) => <Section page={page()!} section={section} index={index()} />}
+          </For>
+        </div>
+        <nav class="topic-pagination" aria-label="Adjacent topics">
+          <Show when={DOC_PAGES[position() - 1]}>{previous => <Link to={`/docs/${previous().slug}`}><span>← Previous</span>{previous().title}</Link>}</Show>
+          <Show when={DOC_PAGES[position() + 1]}>{next => <Link to={`/docs/${next().slug}`}><span>Next →</span>{next().title}</Link>}</Show>
+        </nav>
       </DocsShell>
     </Show>
   )

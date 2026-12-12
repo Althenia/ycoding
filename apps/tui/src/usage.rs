@@ -2024,7 +2024,12 @@ impl Usage {
             let limit = (x + NAV_CELL).min(canvas.width.saturating_sub(3));
             if view == self.view {
                 canvas.draw(x, 4, limit, &[bold(&label, INFO)]);
-                canvas.draw(x, 5, limit, &[span(&"▔".repeat(cell_width(&label)), INFO)]);
+                canvas.draw(
+                    x,
+                    5,
+                    limit,
+                    &[span(&"▔".repeat(cell_width(&label)), crate::chrome::ACTIVE)],
+                );
             } else {
                 canvas.draw(x, 4, limit, &[span(&label, SUBDUED)]);
             }

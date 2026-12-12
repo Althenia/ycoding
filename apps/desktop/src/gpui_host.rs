@@ -119,6 +119,7 @@ enum Action {
     AtelierBack,
     AtelierGate(RequestKey),
     AtelierDetails,
+    TimelineLatest,
     ToggleLatencyLog,
     ToggleMonitoring,
     AtelierZoom(u8),
@@ -1684,6 +1685,7 @@ impl Desktop {
             Action::ToggleMonitoring => self.monitoring_open = !self.monitoring_open,
             Action::ToggleLatencyLog => self.latency_log_open = !self.latency_log_open,
             Action::AtelierDetails => self.atelier_details = !self.atelier_details,
+            Action::TimelineLatest => self.atelier_timeline_scroll.scroll_to_bottom(),
             Action::AtelierCycle(forward) => {
                 let views = crate::atelier::View::ALL;
                 let index = views
@@ -3393,12 +3395,9 @@ impl Desktop {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let palette = presentation::shell_palette(self.appearance.theme, dark);
-        gpui_input::set_ink(gpui_input::Ink {
-            text: palette.ink,
-            placeholder: palette.tertiary_ink,
-            field: palette.recess,
-            composer: palette.sheet,
-        });
+        let animate =
+            self.appearance.animations && !cx.reduce_motion() && window.is_window_active();
+        gpui_view::begin_frame(palette, animate);
         let presentation::ShellPalette {
             canvas: background,
             ink: foreground,
@@ -3412,6 +3411,8 @@ impl Desktop {
                 .flex_col()
                 .size_full()
                 .bg(rgb(background))
+                .relative()
+                .child(atelier::dotted_desk(palette))
                 .text_color(rgb(foreground))
                 .child(div().flex_1().min_h_0().child(self.tools_panel(window, cx)))
                 .child(self.status_footer(palette, width))
@@ -3420,9 +3421,14 @@ impl Desktop {
         let state = self.state.clone();
         let atelier = self.atelier_workspace();
         let margin = shell::margin(width);
-        let animate = self.appearance.animations && !cx.reduce_motion();
         let glow = glow::mode(
-            composer_on_page(&state) && state.chat.session.as_ref().is_some_and(|row| row.running),
+            composer_on_page(&state)
+                && state.connection.revision().is_some()
+                && state
+                    .chat
+                    .session
+                    .as_ref()
+                    .is_some_and(|row| row.status_known && row.running),
             state.chat.session.as_ref().is_some_and(|row| row.waiting)
                 || !view::dockable_requests(&state).is_empty(),
             animate,
@@ -3431,7 +3437,7 @@ impl Desktop {
             self.glow_generation += 1;
             self.glow_ease = Some((self.glow_generation, std::time::Instant::now()));
         }
-        if glow != glow::Glow::Off || self.glow_ease().is_none() {
+        if !animate || glow != glow::Glow::Off || self.glow_ease().is_none() {
             self.glow_ease = None;
         }
         self.glow = glow;
@@ -3439,24 +3445,36 @@ impl Desktop {
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| {
             let _ = tx.try_send(Action::Intent(intent));
         });
-        let top_bar = self.top_bar(&state, palette, width, animate);
+        let show_companion = state.page == Page::Chat
+            && self.companion.state.open
+            && self.chrome_proposal.is_none()
+            && self.system.is_none();
+        let bar_width = if show_companion && self.companion.docked {
+            width - 320.
+        } else {
+            width
+        };
+        let top_bar = self.top_bar(&state, palette, bar_width, animate);
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)
         } else if let Some(tab) = self.system {
-            scroll_panel("system-panel", self.system_panel(tab, window, cx)).into_any_element()
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .when(width >= 1100., |body| {
+                    body.child(self.system_index(tab, palette))
+                })
+                .child(scroll_panel(
+                    "system-panel",
+                    self.system_panel(tab, window, cx),
+                ))
+                .into_any_element()
         } else {
             match state.page {
                 Page::Chat => self.chat(window, cx, submit.clone(), palette),
-                Page::Settings => div()
-                    .id("settings-body")
-                    .scene_probe("settings-body")
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.settings_scroll)
-                    .child(self.settings_panel(window, cx, palette))
-                    .into_any_element(),
+                Page::Settings => self.settings_panel(window, cx, palette).into_any_element(),
                 Page::Sessions => scroll_panel(
                     "sessions-overview",
                     self.sessions_panel(&state, window, cx, palette),
@@ -3498,7 +3516,7 @@ impl Desktop {
                         composer,
                         Some(open_request),
                         palette,
-                        self.appearance.animations && !cx.reduce_motion(),
+                        animate,
                     )
                 }
             }
@@ -3525,12 +3543,21 @@ impl Desktop {
                         .bg(rgb(palette.sheet))
                         .border_1()
                         .border_color(rgb(palette.divider))
-                        .shadow(shell::raised(palette))
+                        .shadow(shell::paper_shadow(palette))
                         .text_size(px(13.))
                         .child(crate::view::safe_text(notice)),
                 )
             })
             .child(body);
+        let page = if self.chrome_proposal.is_some() {
+            motion::enter(page, "interaction-in")
+        } else if let Some(tab) = self.system {
+            motion::enter(page, format!("system-in-{}", tab.page()))
+        } else if state.page != Page::Chat {
+            motion::enter(page, format!("page-in-{:?}", state.page))
+        } else {
+            page.into_any_element()
+        };
         let content = div()
             .flex()
             .flex_col()
@@ -3544,10 +3571,6 @@ impl Desktop {
                 submit.clone(),
             )))
             .child(page);
-        let show_companion = state.page == Page::Chat
-            && self.companion.state.open
-            && self.chrome_proposal.is_none()
-            && self.system.is_none();
         let content = if show_companion {
             let full = self.companion_full_changes();
             let available = width;
@@ -3703,7 +3726,7 @@ impl Desktop {
             return self.dot_thread_chat(&dot, window, cx, palette);
         }
         let mut body = column().flex_1().min_h_0();
-        let animate = self.appearance.animations && !cx.reduce_motion();
+        let animate = gpui_view::frame_motion();
         let focused = self.composer_focused(window, cx);
         // The model picker floats over the page it was opened from.
         let base = match self.pane {
@@ -3953,7 +3976,7 @@ impl Desktop {
                 ),
             );
         }
-        let animate = self.appearance.animations && !cx.reduce_motion();
+        let animate = gpui_view::frame_motion();
         body = body.child(gpui_view::dot_thread_turns(
             dot,
             self.appearance.theme,
@@ -4286,15 +4309,15 @@ impl Desktop {
             .shadow(if focused {
                 shell::glow(palette)
             } else {
-                shell::soft(palette)
+                shell::paper_shadow(palette)
             })
             .when(edge, |card| {
                 card.child(
                     div()
                         .absolute()
-                        .left(px(-1.))
-                        .top(px(radius / 2.))
-                        .bottom(px(radius / 2.))
+                        .left(px(8.))
+                        .top(px(radius))
+                        .bottom(px(radius))
                         .w(px(3.))
                         .rounded_full()
                         .bg(rgb(palette.accent_graphic)),
@@ -4387,9 +4410,10 @@ impl Desktop {
                 .text_color(rgb(if stop {
                     palette.danger_ink
                 } else {
-                    palette.secondary_ink
+                    palette.on_accent
                 }))
-                .hover(move |style| style.text_color(rgb(palette.ink)))
+                .when(!stop, |button| button.bg(rgb(palette.accent_solid)))
+                .hover(move |style| style.shadow(shell::glow(palette)))
         } else {
             gpui_view::disabled_button("compose".into(), hint, label.into())
                 .text_color(rgb(palette.tertiary_ink))
@@ -4405,28 +4429,48 @@ impl Desktop {
         .text_size(px(12.))
         .when(stop, |button| button.font_weight(gpui::FontWeight::BOLD))
         .focus_visible(move |style| style.shadow(shell::glow(palette)));
-        composer.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .scene_probe("composer-input")
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(gpui_input::COMPOSER_HEIGHT))
-                        .child(input),
-                )
-                .child(self.icon_chip(
-                    "composer-attach",
-                    "Attach a file or agent mention",
-                    icons::Icon::Clip,
-                    palette,
-                    Action::Mention,
-                ))
-                .child(send),
-        )
+        let send = if gpui_view::frame_motion() {
+            send.with_animation(
+                if stop { "compose-stop" } else { "compose-send" },
+                gpui::Animation::new(motion::QUICK).with_easing(gpui::ease_out_quint()),
+                |button, delta| button.opacity(0.65 + 0.35 * delta),
+            )
+            .into_any_element()
+        } else {
+            send.into_any_element()
+        };
+        let stacked =
+            self.state.chat.session.is_none() || self.atelier_view == crate::atelier::View::Focus;
+        let editor = div()
+            .scene_probe("composer-input")
+            .min_w_0()
+            .h(px(gpui_input::COMPOSER_HEIGHT))
+            .child(input);
+        let attach = self.icon_chip(
+            "composer-attach",
+            "Attach a file or agent mention",
+            icons::Icon::Clip,
+            palette,
+            Action::Mention,
+        );
+        let tools = div()
+            .scene_probe("composer-tools")
+            .flex()
+            .items_center()
+            .gap_2();
+        if stacked {
+            return composer.child(editor.w_full()).child(
+                tools
+                    .w_full()
+                    .justify_between()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(rgb(palette.divider))
+                    .child(attach)
+                    .child(send),
+            );
+        }
+        composer.child(tools.child(attach).child(editor.flex_1()).child(send))
     }
 
     /// The suggestion popover floats above the composer card: a raised sheet with a group
@@ -4553,7 +4597,7 @@ impl Desktop {
             .bg(rgb(palette.sheet))
             .border_1()
             .border_color(rgb(palette.divider))
-            .shadow(shell::raised(palette))
+            .shadow(shell::paper_shadow(palette))
             .occlude()
             .child(
                 div()
@@ -4561,8 +4605,9 @@ impl Desktop {
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .pt_1()
-                    .pb_1()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
                     .child(caps(group.into()))
                     .when(suggestions.len() > VISIBLE, |header| {
                         header.child(caps(format!("{} of {}", active + 1, suggestions.len())))

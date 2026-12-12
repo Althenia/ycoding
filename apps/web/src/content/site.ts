@@ -34,7 +34,7 @@ export const SITE = {
     scriptPath: "/install.sh",
     schemaPath: "/ycoding.schema.json",
     examplePath: "/examples/ycoding.jsonc",
-    platforms: ["macOS", "Linux", "Windows"],
+    platforms: ["macOS · Apple Silicon"],
   },
   hero: {
     headline: "Your coding agent. Your machine.",
@@ -44,24 +44,41 @@ export const SITE = {
       { label: "Open workspace", href: REMOTE_ROOT },
     ],
   },
+  example: {
+    label: "Example session",
+    prompt: "Fix reverse sorting in the session list",
+    agents: [
+      { name: "Explore", task: "Find the sort key" },
+      { name: "Build", task: "Patch the cursor" },
+      { name: "Test", task: "Check both orders" },
+    ],
+    file: "src/page.ts",
+    additions: 7,
+    removals: 2,
+    gate: "Run bundle check?",
+  },
   features: [
     {
       icon: "sessions",
+      label: "Sessions",
       title: "Durable Sessions",
       text: "Long-running agent workflows persist across connection drops, device switches, and system restarts.",
     },
     {
       icon: "shield",
+      label: "Policy",
       title: "Explicit autonomy",
       text: "Set precise guardrails and permission tiers so your agent takes only actions you explicitly authorize.",
     },
     {
       icon: "terminal",
+      label: "Tools",
       title: "Tools and approvals",
       text: "Review and approve tool calls, code modifications, and terminal executions with clear interactive inspection.",
     },
     {
       icon: "monitor",
+      label: "Remote",
       title: "Remote access",
       text: "Monitor and control Sessions from your browser while YCoding runs on your machine.",
     },

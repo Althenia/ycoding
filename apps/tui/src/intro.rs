@@ -391,7 +391,7 @@ pub(crate) fn draw(
 ) {
     let time = match (app.home_intro.stopped, elapsed(app)) {
         (true, _) => END,
-        (false, Some(time)) => time,
+        (false, Some(time)) => crate::ink::sample(time).min(END),
         (false, None) => 0,
     };
     let pulse = if breathing && time >= PARTS[6].appears {

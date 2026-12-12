@@ -72,14 +72,14 @@ const HELP: [(&str, &str, &str); 12] = [
 ];
 
 const TREE: usize = 32;
-const BACKGROUND: Color = rgb(17, 22, 34);
-const TEXT: Color = rgb(242, 239, 233);
-const SUBDUED: Color = rgb(182, 192, 212);
-const BORDER: Color = rgb(44, 58, 84);
+const BACKGROUND: Color = crate::chrome::BACKGROUND;
+const TEXT: Color = crate::chrome::TEXT;
+const SUBDUED: Color = crate::chrome::SUBDUED;
+const BORDER: Color = crate::chrome::BORDER;
 const GUIDE: Color = rgb(76, 79, 84);
 const NUMBER: Color = rgb(143, 155, 180);
-const ADDED: Color = rgb(110, 224, 168);
-const REMOVED: Color = rgb(255, 135, 107);
+const ADDED: Color = crate::chrome::SUCCESS;
+const REMOVED: Color = crate::chrome::ERROR;
 const ADDED_SIGN: Color = rgb(184, 219, 135);
 const REMOVED_SIGN: Color = rgb(226, 106, 117);
 const ADDED_ROW: Color = rgb(29, 43, 43);

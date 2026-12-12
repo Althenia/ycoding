@@ -123,8 +123,12 @@ pub(crate) fn cost(app: &App) -> (String, Color) {
     };
     let models = summary["models"].as_array().map_or(&[][..], Vec::as_slice);
     let unpriced = models.iter().any(|entry| entry["cost"].as_f64().is_none());
-    let now = app.presentation_time();
+    let now = crate::ink::sample(app.presentation_time());
     let shown = summary["cost"].as_f64().map(|target| {
+        if !app.transcript.running || app.transcript.still || !app.settings.animations() {
+            app.cost_ease.set(None);
+            return target;
+        }
         let (from, to, at) = app.cost_ease.get().unwrap_or((target, target, now));
         let current = crate::ink::eased(from, to, now.saturating_sub(at));
         if to != target {
@@ -210,6 +214,7 @@ pub(crate) fn top_bar(
     let switcher = Some(Intent::Run(Command::Sessions));
     let session = app.id.is_some();
     let tabbed = session && page.is_none();
+    let strip = tabbed && bar_rows(height) == 3;
     let mut tabs: Vec<Seg> = Vec::new();
     let mut active: Option<Range<usize>> = None;
     if tabbed {
@@ -245,12 +250,12 @@ pub(crate) fn top_bar(
     };
     let place = format!("{} ▾", repo(app));
     let mut show_word = true;
-    let mut show_place = page.is_none();
+    let mut show_place = page.is_none() && !strip;
     let mut show_cost = true;
     let mut show_mode_label = true;
     let mut show_status_label = true;
     let mut status_room = terminal::cell_width(&status.label);
-    let mut show_title = title.is_some();
+    let mut show_title = title.is_some() && !strip;
     let mut title_room = title
         .as_ref()
         .map_or(0, |title| terminal::cell_width(title));
@@ -368,10 +373,9 @@ pub(crate) fn top_bar(
         );
     }
     let (left_width, right_width, tabs_width) = (measure(&left), measure(&right), measure(&tabs));
-    let start = (width.saturating_sub(tabs_width) / 2)
-        .max(left_width + GAP.len())
-        .min(width.saturating_sub(tabs_width + right_width + GAP.len()));
-    let start = start.max(left_width);
+    let start = (left_width + GAP.len())
+        .min(width.saturating_sub(tabs_width + right_width))
+        .max(left_width);
     let mut spans = left;
     spans.push(seg(
         " ".repeat(start.saturating_sub(left_width)),
@@ -387,7 +391,7 @@ pub(crate) fn top_bar(
     ));
     spans.extend(right);
     let mut spots = Vec::new();
-    let pad = bar_rows(height) - 2;
+    let pad = if strip { 0 } else { bar_rows(height) - 2 };
     let cells = lay(spans, 0, pad, &mut spots);
     let background = inner_padding(height);
     let mut rule = Vec::new();
@@ -396,7 +400,10 @@ pub(crate) fn top_bar(
             style(TEXT, background, false),
             " ".repeat(start + cols.start),
         ));
-        rule.push((style(INFO, background, false), "▔".repeat(cols.len())));
+        rule.push((
+            style(chrome::ACTIVE, background, false),
+            "▔".repeat(cols.len()),
+        ));
     }
     let mut lines = Vec::with_capacity(bar_rows(height));
     if pad > 0 {
@@ -408,6 +415,32 @@ pub(crate) fn top_bar(
     }
     lines.push(header);
     lines.push(chrome::line(rule, width, background));
+    if strip {
+        let bg = chrome::BAND;
+        let dimensions = format!("{width}×{height}  ");
+        let room = width.saturating_sub(2 + terminal::cell_width(&dimensions));
+        let label = terminal::trim_cells("  Session: ", room);
+        let rest = room.saturating_sub(terminal::cell_width(&label));
+        let name = terminal::trim_cells(title.as_deref().unwrap_or_default(), rest * 2 / 3);
+        let location = terminal::trim_cells(
+            &format!("   {place}"),
+            rest.saturating_sub(terminal::cell_width(&name)),
+        );
+        let mut context = vec![
+            seg(label, style(LABEL, bg, false), None),
+            seg(name, style(TEXT, bg, true), switcher.clone()),
+            seg(location, style(INFO, bg, false), switcher),
+        ];
+        if width >= measure(&context) + terminal::cell_width(&dimensions) {
+            context.push(seg(
+                " ".repeat(width - measure(&context) - terminal::cell_width(&dimensions)),
+                style(TEXT, bg, false),
+                None,
+            ));
+            context.push(seg(dimensions, style(LABEL, bg, false), None));
+        }
+        lines.push(chrome::line(lay(context, 0, 2, &mut spots), width, bg));
+    }
     (lines, spots)
 }
 
@@ -705,6 +738,29 @@ pub(crate) fn footer(
             break;
         }
     }
+    if width >= 120 && !menu {
+        let controls = left
+            .iter()
+            .position(|item| {
+                matches!(
+                    item[0].intent,
+                    Some(Intent::Run(
+                        Command::GoalToggle | Command::Defer | Command::Subagents | Command::Shells
+                    ))
+                )
+            })
+            .unwrap_or(left.len());
+        let telemetry = right
+            .iter()
+            .take_while(|item| {
+                item[0].text.starts_with("ctx ") || item[0].text.starts_with("cache ")
+            })
+            .count();
+        let mut work = left.split_off(controls);
+        left.extend(right.drain(..telemetry));
+        work.extend(right);
+        right = work;
+    }
     let join = |items: Vec<Vec<Seg>>| {
         let mut segs = Vec::new();
         for (index, item) in items.into_iter().enumerate() {
@@ -743,7 +799,7 @@ fn send_label(app: &App) -> Vec<Seg> {
     };
     vec![seg(
         format!("{key} {label}"),
-        style(if empty { LABEL } else { INFO }, RAISED, false),
+        style(if empty { LABEL } else { INFO }, RAISED, !empty),
         Some(Intent::Send),
     )]
 }
@@ -843,7 +899,7 @@ pub(crate) fn composer(
     focused: bool,
     send: bool,
 ) -> (Vec<Line>, Vec<Hotspot>) {
-    let accent = if focused { INFO } else { SEPARATOR };
+    let accent = if focused { chrome::ACTIVE } else { SEPARATOR };
     let landing = app.id.is_none();
     let notice = if landing && let Some((label, error)) = &app.clipboard_notice {
         Some((terminal::safe(label), if *error { ERROR } else { LABEL }))

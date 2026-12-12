@@ -127,15 +127,10 @@ struct Capture {
 type Span = (usize, usize, Style);
 
 fn tone(tone: Tone) -> Color {
-    let rgb = |value: u32| Color::Rgb {
-        r: (value >> 16) as u8,
-        g: (value >> 8) as u8,
-        b: value as u8,
-    };
     match tone {
-        Tone::Text => rgb(0xf2efe9),
-        Tone::Warning => rgb(0xf6c36b),
-        Tone::Error => rgb(0xff876b),
+        Tone::Text => crate::chrome::TEXT,
+        Tone::Warning => crate::chrome::WARNING,
+        Tone::Error => crate::chrome::ERROR,
         Tone::Syntax(index) => crate::theme::semantic(index as u8),
     }
 }
@@ -497,14 +492,14 @@ fn ink(stack: &ScopeStack, text: &str) -> Ink {
             }) {
             Color::Rgb {
                 r: 255,
-                g: 135,
-                b: 107,
+                g: 180,
+                b: 161,
             }
         } else {
             index.map(crate::theme::semantic).unwrap_or(Color::Rgb {
-                r: 242,
-                g: 239,
-                b: 233,
+                r: 224,
+                g: 226,
+                b: 237,
             })
         },
         bg: None,
@@ -578,9 +573,9 @@ mod tests {
         assert_eq!(
             ink(1, "(").fg,
             Color::Rgb {
-                r: 242,
-                g: 239,
-                b: 233
+                r: 224,
+                g: 226,
+                b: 237
             }
         );
         assert_eq!(ink(2, "Read it.").fg, crate::theme::semantic(4));
@@ -625,8 +620,8 @@ mod tests {
             vec![
                 Color::Rgb {
                     r: 255,
-                    g: 135,
-                    b: 107
+                    g: 180,
+                    b: 161
                 };
                 4
             ]

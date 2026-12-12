@@ -44,6 +44,7 @@ export function OfficeWorkspace(props: {
           </button>
         </Show>
         <div class="office-workspace__canvas">
+          <div class="office-workspace__station"><span>Office</span><span>Remote studio</span></div>
           <For each={[props.renderKey]}>
             {() => (
               <OfficeCanvas

@@ -1,6 +1,4 @@
-use std::time::Duration;
-
-use gpui::{Animation, FontWeight, HighlightStyle, Stateful, StyledText, ease_out_quint, px};
+use gpui::{FontWeight, HighlightStyle, Stateful, StyledText, px};
 
 use super::{
     shell::{alpha, glow, mono, paper},
@@ -8,11 +6,9 @@ use super::{
 };
 use crate::presentation::ShellPalette;
 
-const WIDTH: f32 = 620.;
+const WIDTH: f32 = 672.;
 const ROW_HEIGHT: f32 = 34.;
 const INSET: f32 = 18.;
-const RISE: f32 = 10.;
-const RISE_MS: u64 = 120;
 
 fn title(label: &str, query: &str, palette: ShellPalette) -> StyledText {
     let mut start = 0;
@@ -25,7 +21,7 @@ fn title(label: &str, query: &str, palette: ShellPalette) -> StyledText {
                 (
                     range,
                     HighlightStyle {
-                        color: Some(alpha(palette.accent_graphic, 1.)),
+                        color: Some(alpha(palette.current_ink, 1.)),
                         font_weight: Some(FontWeight::SEMIBOLD),
                         ..Default::default()
                     },
@@ -99,7 +95,7 @@ impl Desktop {
         .rounded_none()
         .font_weight(FontWeight::NORMAL)
         .when(active, |row| {
-            row.bg(rgb(palette.sheet))
+            row.bg(rgb(palette.selected))
                 .border_l(px(3.))
                 .border_color(rgb(palette.accent_graphic))
         })
@@ -117,7 +113,7 @@ impl Desktop {
         cx: &mut App,
     ) -> AnyElement {
         let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) - 48.).min(WIDTH);
+        let width = (f32::from(viewport.width) - 48.).min(896.);
         let height = (f32::from(viewport.height) - 120.).clamp(320., 560.);
         let body = self.models_panel(palette, window, cx);
         let sheet = paper(div(), palette)
@@ -144,18 +140,10 @@ impl Desktop {
         palette: ShellPalette,
     ) -> AnyElement {
         let sheet = if animate {
-            sheet
-                .with_animation(
-                    format!("{id}-sheet-in"),
-                    Animation::new(Duration::from_millis(RISE_MS)).with_easing(ease_out_quint()),
-                    move |element, delta| {
-                        element
-                            .relative()
-                            .top(px(RISE * (1. - delta)))
-                            .opacity(delta)
-                    },
-                )
-                .into_any_element()
+            motion::rise(
+                sheet,
+                gpui::ElementId::Name(format!("{id}-sheet-in").into()),
+            )
         } else {
             sheet.into_any_element()
         };
@@ -227,13 +215,14 @@ impl Desktop {
             .gap(px(10.))
             .px(px(INSET))
             .py(px(14.))
+            .bg(rgb(palette.chrome))
             .border_b_1()
             .border_color(rgb(palette.divider))
             .child(
                 mono()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.accent_graphic))
+                    .text_color(rgb(palette.current_ink))
                     .child("›"),
             )
             .child(div().flex_1().min_w_0().child(field))

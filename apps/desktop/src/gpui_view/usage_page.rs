@@ -1,8 +1,8 @@
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Role, SharedString, Stateful,
-    Window, WindowAppearance, div, prelude::*, px, rgb,
+    Window, div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -59,7 +59,7 @@ fn view_button(
         gpui::FontWeight::NORMAL
     })
     .text_color(rgb(if selected {
-        colors.accent_graphic
+        colors.current_ink
     } else {
         colors.secondary_ink
     }))
@@ -334,13 +334,12 @@ fn clear_incident_button(
     )
 }
 
-fn activity_grid(days: &[ActivityDay], window: &Window) -> impl IntoElement {
-    let colors = match window.appearance() {
-        WindowAppearance::Dark | WindowAppearance::VibrantDark => {
-            [0x303b2e, 0x226f49, 0x55a67a, 0x9ac8ac, 0x23d08c]
-        }
-        _ => [0xded4c1, 0xd6e7dc, 0x85bd9c, 0x088955, 0x045e39],
-    };
+fn activity_grid(
+    days: &[ActivityDay],
+    palette: crate::presentation::ShellPalette,
+) -> impl IntoElement {
+    let colors = [0., 0.25, 0.5, 0.75, 1.]
+        .map(|level| crate::gpui_host::shell::alpha(palette.success_graphic, level));
     div()
         .id("usage-activity")
         .role(Role::Group)
@@ -363,7 +362,8 @@ fn activity_grid(days: &[ActivityDay], window: &Window) -> impl IntoElement {
                             || format!("{} UTC", day.date),
                             |tokens| format!("{} UTC, {tokens}", day.date),
                         ))
-                        .bg(rgb(colors[day.level as usize]))
+                        .bg(rgb(palette.hover))
+                        .child(div().size_full().bg(colors[day.level as usize]))
                 }))
         })))
         .child("Less to more · shade represents tokens per UTC day")
@@ -440,15 +440,15 @@ fn quota_windows(
                                 .aria_max_numeric_value(100.)
                                 .aria_numeric_value(percent)
                                 .w_full()
-                                .h(px(7.))
-                                .rounded_full()
+                                .h(px(6.))
+                                .rounded(px(2.))
                                 .overflow_hidden()
                                 .bg(rgb(colors.hover))
                                 .child({
                                     let bar = div()
                                         .debug_selector(|| format!("usage-quota-fill-{index}"))
                                         .h_full()
-                                        .rounded_full()
+                                        .rounded(px(2.))
                                         .bg(rgb(fill));
                                     let fraction = percent as f32 / 100.;
                                     if animate {
@@ -458,7 +458,7 @@ fn quota_windows(
                                                     format!("usage-quota-fill-motion-{index}")
                                                         .into(),
                                                 ),
-                                                Animation::new(Duration::from_millis(280)),
+                                                Animation::new(crate::gpui_host::motion::QUICK),
                                                 move |bar, delta| {
                                                     bar.w(gpui::relative(
                                                         fraction * desk::reveal(delta),
@@ -477,8 +477,8 @@ fn quota_windows(
                             div()
                                 .debug_selector(|| format!("usage-quota-empty-track-{index}"))
                                 .w_full()
-                                .h(px(7.))
-                                .rounded_full()
+                                .h(px(6.))
+                                .rounded(px(2.))
                                 .bg(rgb(colors.subtle))
                                 .opacity(0.5),
                         )
@@ -533,7 +533,7 @@ fn quota_cards(
                 |account| format!("{} · {}", safe_text(&row.label), safe_text(account)),
             );
             let status_graphic = match quota.status.as_deref() {
-                Some("available") => colors.accent_graphic,
+                Some("available") => colors.success_ink,
                 Some("stale") => colors.warning_graphic,
                 Some("unauthorized" | "error") => colors.danger_graphic,
                 _ => colors.secondary_ink,
@@ -1054,13 +1054,26 @@ fn render(
         .position(|view| *view == query.view)
         .unwrap_or(0);
     let keyboard = submit.clone();
+    let rail = width >= px(1080.);
+    let width = if rail { width - px(208.) } else { width };
     let navigation = div()
         .id("usage-navigation")
         .role(Role::Group)
         .aria_label("Usage views")
         .flex()
-        .flex_wrap()
-        .self_start()
+        .when(!rail, |items| items.flex_wrap().self_start())
+        .when(rail, |items| {
+            items
+                .flex_col()
+                .w(px(192.))
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex_none()
+                .p_3()
+                .bg(rgb(colors.chrome))
+                .border_r_1()
+                .border_color(rgb(colors.divider))
+        })
         .gap_x(px(20.))
         .gap_y_1()
         .children(View::ALL.map(|view| {
@@ -1071,11 +1084,21 @@ fn render(
                 Control::Select(view),
                 &submit,
             )
+            .when(rail, |item| {
+                item.flex_none()
+                    .px_2()
+                    .border_b_0()
+                    .when(query.view == view, |item| {
+                        item.border_l_2().bg(rgb(colors.selected))
+                    })
+            })
         }))
         .on_key_down(move |event, _, cx| {
             let target = match event.keystroke.key.as_str() {
                 "left" => (selected + View::ALL.len() - 1) % View::ALL.len(),
+                "up" if rail => (selected + View::ALL.len() - 1) % View::ALL.len(),
                 "right" => (selected + 1) % View::ALL.len(),
+                "down" if rail => (selected + 1) % View::ALL.len(),
                 _ => return,
             };
             keyboard(Intent::Usage(Control::Select(View::ALL[target])));
@@ -1188,7 +1211,7 @@ fn render(
             .rounded(px(6.))
             .border_b_0()
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(colors.accent_graphic))
+            .text_color(rgb(colors.current_ink))
     };
     let controls = div()
         .flex()
@@ -1309,7 +1332,7 @@ fn render(
             );
         }
         if !report.activity.is_empty() {
-            body = body.child(activity_grid(&report.activity, window));
+            body = body.child(activity_grid(&report.activity, colors));
         }
         if let Some(status) = &report.status {
             body = body.child(
@@ -1661,7 +1684,8 @@ fn render(
                 .child(desk::chip("UTC", Tone::Quiet, colors))
                 .child(refresh),
         );
-    div()
+    let mut navigation = Some(navigation);
+    let page = div()
         .id("usage-page")
         .role(Role::Group)
         .aria_label("Usage")
@@ -1672,7 +1696,7 @@ fn render(
         .gap_3()
         .pt_6()
         .child(head)
-        .child(navigation)
+        .when(!rail, |page| page.children(navigation.take()))
         .child(controls)
         .child(filters)
         .when_some(state.usage_error.as_deref(), |panel, error| {
@@ -1695,7 +1719,15 @@ fn render(
                 }
             })
         })
-        .child(body)
+        .child(body);
+    div()
+        .flex()
+        .min_h_0()
+        .min_w_0()
+        .flex_1()
+        .gap_4()
+        .children(navigation)
+        .child(page.min_w_0())
         .into_any_element()
 }
 

@@ -11,6 +11,8 @@ import { Link } from "../../ui/link"
 import { LoadingPlaceholder } from "./loading"
 import type { PaletteModelBinding } from "./command-palette-model"
 
+const starterIcons = { Orient: "list", Fix: "code", Review: "shield", Test: "terminal" } as const
+
 export function NewSessionButton(props: { readonly disabled: boolean; readonly onClick: () => void; readonly labeled?: boolean; readonly newChat?: boolean; readonly workspace?: string; readonly secondary?: boolean }): JSX.Element {
   const label = () => props.workspace ? `New chat in ${props.workspace}` : "New chat"
   return <button type="button" class={`button ${props.secondary ? "button--secondary" : "button--primary"} button--small new-session__trigger${props.labeled ? " new-session__trigger--labeled" : ""}`} aria-label={label()} data-tooltip={props.labeled ? undefined : label()} disabled={props.disabled} onClick={() => props.onClick()}><Icon name="plus" size={20} /><Show when={props.labeled}><span>{label()}</span><Show when={props.newChat}><kbd>⌘ N</kbd></Show></Show></button>
@@ -36,6 +38,7 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
   onCleanup(() => mounted = false)
   const state = () => remote.state()
   const creation = () => state().sessionCreation
+  const device = () => state().devices.find((entry) => entry.id === state().activeDeviceID)
   const connected = () => state().transport.kind === "open" && state().connection.kind === "connected"
   const listed = createRemoteQuery(remote.store.queryClient, () => remote.queries.workspaces(remote.scope(), connected()))
   const workspaces = () => listed().data ?? []
@@ -122,6 +125,7 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
   return <section class="new-session-composer landing" aria-label="New chat">
     <LivingCanvas />
     <div class="new-session-composer__header">
+      <div class="landing__identity"><Icon name="terminal" size={14} /><strong><Show when={device()} fallback="Remote workspace">{(host) => remote.deviceName(host())}</Show></strong><Show when={connected()}><span>Connected</span></Show></div>
       <h2 class="new-session-composer__headline"><span class="landing__greeting">{greeting}</span> <span class="landing__ask">What shall we build?</span></h2>
       <Show when={workspaceStatus() === "ready"}>
         <span class="new-session-composer__repository-count">{workspaces().length} {workspaces().length === 1 ? "repository" : "repositories"}</span>
@@ -139,16 +143,30 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
     <p id={helperId} class="field__hint new-session-composer__helper" classList={{ "new-session-composer__helper--blocked": display().repositoryHighlight || display().refreshHighlight }} role={display().messageTone}>
       {display().message}<Show when={originUnavailable()}> <Link to="/remote" class="text-link">Choose another repository</Link>.</Show>
     </p>
-    <ul class="landing-starters" aria-label="Suggestions" onKeyDown={moveBetween}>
-      <For each={LANDING_SUGGESTIONS}>{(suggestion, index) => <li><button type="button" class="landing-starter" data-tone={suggestion.tone} disabled={!!creation()} onClick={() => suggest(suggestion.title)}>
-        <span class="landing-starter__kind" aria-hidden="true">{String(index() + 1).padStart(2, "0")} · {suggestion.kind}</span>
+    <Show when={workspaces().length > 0 && props.workspaceID === undefined}>
+      <section class="landing-workspaces" aria-labelledby={`${helperId}-workspaces`}>
+        <h3 id={`${helperId}-workspaces`}>Choose workspace</h3>
+        <ul onKeyDown={moveBetween}><For each={workspaces()}>{(item) => <li>
+          <button type="button" aria-pressed={workspaceID() === item.id} disabled={!connected() || !!creation()} onClick={() => setWorkspaceID(item.id)}>
+            <Icon name={workspaceID() === item.id ? "check" : "folder"} size={16} />
+            <span>{labels().get(item.id) ?? item.name ?? "Repository"}</span>
+          </button>
+        </li>}</For></ul>
+      </section>
+    </Show>
+    <section class="landing-prompts" aria-labelledby={`${helperId}-starters`}>
+      <header><h3 id={`${helperId}-starters`}>Starter prompts</h3><span>Fill draft</span></header>
+      <ul class="landing-starters" aria-label="Suggestions" onKeyDown={moveBetween}>
+      <For each={LANDING_SUGGESTIONS}>{(suggestion) => <li><button type="button" class="landing-starter" data-tone={suggestion.tone} disabled={!!creation()} onClick={() => suggest(suggestion.title)}>
+        <span class="landing-starter__kind" aria-hidden="true"><Icon name={starterIcons[suggestion.kind]} size={16} /><span>{suggestion.kind}</span></span>
         <span class="landing-starter__title">{suggestion.title}</span>
         <span class="landing-starter__hint">{suggestion.hint}</span>
       </button></li>}</For>
-    </ul>
+      </ul>
+    </section>
     <Show when={props.onOpenSession !== undefined}>
       <section class="landing-recent" aria-labelledby={`${helperId}-recent`}>
-        <header class="landing-recent__head"><h3 id={`${helperId}-recent`} class="landing-recent__heading">Recent</h3><Show when={recent().length > 0}><span class="landing-recent__count">{recent().length === 1 ? "1 session" : `${recent().length} sessions`}</span></Show></header>
+        <header class="landing-recent__head"><h3 id={`${helperId}-recent`} class="landing-recent__heading">Recent</h3><Show when={recent().length > 0}><span class="landing-recent__count">{recent().length === 1 ? "1 session" : `${recent().length} sessions`}</span></Show><Link class="landing-recent__all" to="/remote/sessions">View all<Icon name="arrow-right" size={14} /></Link></header>
         <Show when={recent().length > 0} fallback={<p class="landing-recent__empty">Your recent Sessions will gather here.</p>}><ul class="landing-recent__list" onKeyDown={moveBetween}>
           <For each={recent()}>{(card) => <li><button type="button" class="landing-card" data-status={card.status} onClick={() => props.onOpenSession?.(card.id)}>
             <span class="landing-card__title">{card.title}</span>

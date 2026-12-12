@@ -10,24 +10,25 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-pub(crate) const CHROME: Color = rgb(13, 19, 32);
-pub(crate) const BACKGROUND: Color = rgb(17, 22, 34);
-pub(crate) const TEXT: Color = rgb(242, 239, 233);
+pub(crate) const CHROME: Color = rgb(24, 27, 35);
+pub(crate) const BACKGROUND: Color = rgb(16, 19, 27);
+pub(crate) const TEXT: Color = rgb(224, 226, 237);
 pub(crate) const BACKGROUND_TEXT: Color = TEXT;
-pub(crate) const SUBDUED: Color = rgb(182, 192, 212);
-pub(crate) const LABEL: Color = rgb(154, 166, 190);
-pub(crate) const BAND: Color = rgb(20, 27, 43);
-pub(crate) const RAISED: Color = rgb(32, 41, 63);
-pub(crate) const BORDER: Color = rgb(44, 58, 84);
+pub(crate) const SUBDUED: Color = rgb(194, 198, 214);
+pub(crate) const LABEL: Color = rgb(140, 144, 159);
+pub(crate) const BAND: Color = rgb(11, 14, 21);
+pub(crate) const RAISED: Color = rgb(39, 42, 50);
+pub(crate) const BORDER: Color = rgb(66, 71, 84);
 pub(crate) const SHADOW: Color = rgb(8, 12, 20);
-pub(crate) const SEPARATOR: Color = rgb(89, 107, 140);
-pub(crate) const SUCCESS: Color = rgb(110, 224, 168);
+pub(crate) const SEPARATOR: Color = rgb(116, 122, 141);
+pub(crate) const SUCCESS: Color = rgb(98, 220, 173);
 pub(crate) const WARNING: Color = rgb(246, 195, 107);
-pub(crate) const ERROR: Color = rgb(255, 135, 107);
-pub(crate) const INFO: Color = rgb(130, 180, 255);
+pub(crate) const ERROR: Color = rgb(255, 180, 161);
+pub(crate) const ACTIVE: Color = rgb(77, 142, 255);
+pub(crate) const INFO: Color = rgb(173, 198, 255);
 pub(crate) const FAST: Color = rgb(128, 188, 255);
 pub(crate) const ULTRAFAST: Color = rgb(184, 153, 245);
-pub(crate) const DESTRUCTIVE_TEXT: Color = rgb(10, 10, 10);
+pub(crate) const DESTRUCTIVE_TEXT: Color = rgb(93, 24, 5);
 const AGENT_COLORS: [Color; 5] = [
     rgb(92, 156, 245),
     rgb(157, 124, 216),

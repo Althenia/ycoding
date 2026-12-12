@@ -504,7 +504,7 @@ pub(crate) fn list_panel(app: &App, select: &Select, size: (usize, usize)) -> Pa
             let gutter = if thread.status.as_deref() == Some("active") {
                 let frames = &crate::projects::SPINNER;
                 let glyph = if app.settings.animations() {
-                    frames[(now / 80 % frames.len() as u64) as usize]
+                    frames[crate::ink::step(now) % frames.len()]
                 } else {
                     frames[0]
                 };
@@ -1774,7 +1774,7 @@ fn dot_status(app: &App, state: &State, now: u64) -> (String, Color, Option<&'st
     } else if state.active_turn_id().is_some() {
         let frames = &crate::projects::SPINNER;
         let glyph = if app.settings.animations() {
-            frames[(now / 80 % frames.len() as u64) as usize]
+            frames[crate::ink::step(now) % frames.len()]
         } else {
             frames[0]
         };
@@ -2869,7 +2869,7 @@ mod tests {
         assert!(app.dot_thread.as_ref().unwrap().composer.text().is_empty());
 
         app.transcript.still = false;
-        app.transcript.clock = Some(160);
+        app.transcript.clock = Some(250);
         let sending_view = text(&frame(&app, (100, 30)));
         assert!(sending_view.contains("Check logs"), "{sending_view}");
         assert!(sending_view.contains(".●."), "{sending_view}");

@@ -176,23 +176,29 @@ fn catalog(
         .track_focus(&list.focus[index])
         .w_full()
         .px(px(24.))
-        .py(px(16.))
+        .py(px(12.))
         .rounded_none()
         .border_t_1()
         .border_color(rgb(palette.divider))
         .hover(move |style| style.bg(rgb(palette.hover)))
         .when(selected, |row| {
-            row.bg(rgb(palette.current))
+            row.bg(rgb(palette.selected))
                 .pl(px(21.))
                 .border_l(px(3.))
                 .border_color(rgb(palette.accent_graphic))
         })
     });
-    let list_column = desk::sheet_card(palette)
+    let list_column = div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .bg(rgb(palette.chrome))
+        .border_r_1()
+        .border_color(rgb(palette.divider))
         .id("workspace-register")
         .role(Role::List)
         .aria_label("Registered workspaces")
-        .w(px(360.))
+        .w(px(292.))
         .flex_none()
         .overflow_hidden()
         .on_key_down(list.on_key())
@@ -202,11 +208,12 @@ fn catalog(
                 .items_center()
                 .justify_between()
                 .px(px(24.))
-                .py(px(14.))
+                .py(px(12.))
+                .bg(rgb(palette.chrome))
                 .font_family(MONO)
                 .text_size(px(11.))
                 .text_color(rgb(palette.tertiary_ink))
-                .child(format!("REGISTERED WORKSPACES ({})", rows.len()))
+                .child(format!("WORKSPACES ({})", rows.len()))
                 .child(match roots {
                     1 => "1 root".to_owned(),
                     count => format!("{count} roots"),
@@ -305,7 +312,7 @@ fn detail(
                     })
                 }),
             )
-            .text_color(rgb(palette.accent_graphic))
+            .text_color(rgb(palette.current_ink))
             .font_weight(FontWeight::SEMIBOLD)
         });
     let id = format!("workspace-detail-{index}");
@@ -424,7 +431,7 @@ pub(super) fn page(
                         .font_family(MONO)
                         .text_size(px(11.))
                         .text_color(rgb(palette.tertiary_ink))
-                        .child(format!("REGISTERED WORKSPACES ({})", rows.len()))
+                        .child(format!("WORKSPACES ({})", rows.len()))
                         .child(match rows.len() {
                             1 => "1 root".to_owned(),
                             count => format!("{count} roots"),
@@ -520,7 +527,7 @@ fn entry(
                     .flex_none()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.accent_graphic))
+                    .text_color(rgb(palette.current_ink))
                     .child("Open Session →"),
             )
         });

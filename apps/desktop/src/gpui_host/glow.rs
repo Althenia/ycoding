@@ -328,9 +328,19 @@ pub(crate) fn around(
         .into_any_element()
 }
 
+fn working_ink(palette: ShellPalette, phase: f32) -> u32 {
+    let color = hue(phase);
+    if !daylight(palette) {
+        return color;
+    }
+    let channel =
+        |shift: u32| (((color >> shift) & 255) * 2 + ((palette.ink >> shift) & 255) * 3) / 5;
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
 /// `Working` with each letter lit by the sweep; still when the glow is static.
 pub(crate) fn working(glow: Glow, palette: ShellPalette) -> AnyElement {
-    let letters = |phase: f32| {
+    let letters = move |phase: f32| {
         div()
             .flex()
             .flex_none()
@@ -339,7 +349,7 @@ pub(crate) fn working(glow: Glow, palette: ShellPalette) -> AnyElement {
             .text_size(px(12.))
             .children("Working".chars().enumerate().map(move |(index, letter)| {
                 div()
-                    .text_color(rgb(hue(index as f32 / 14. - phase)))
+                    .text_color(rgb(working_ink(palette, index as f32 / 14. - phase)))
                     .child(letter.to_string())
             }))
     };

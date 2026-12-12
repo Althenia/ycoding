@@ -237,7 +237,7 @@ impl Desktop {
                                         &item.id,
                                         item.status,
                                         palette,
-                                        self.appearance.animations && !cx.reduce_motion(),
+                                        gpui_view::frame_motion(),
                                     ))
                             })),
                     )
@@ -247,7 +247,7 @@ impl Desktop {
             };
         let use_canvas = self.atelier_view == View::Canvas && has_history;
         let mut desk = column().relative().flex_1().min_h_0().min_w_0().gap_2();
-        let animate = self.appearance.animations && !cx.reduce_motion();
+        let animate = gpui_view::frame_motion();
         let transition = self.tab_slide.2;
         let reveal = |surface: Stateful<Div>| {
             if !animate || units.is_empty() {
@@ -260,8 +260,7 @@ impl Desktop {
                         format!("reading-{session}").into(),
                         transition as u64,
                     ),
-                    gpui::Animation::new(Duration::from_millis(220))
-                        .with_easing(gpui::ease_out_quint()),
+                    gpui::Animation::new(motion::QUICK).with_easing(gpui::ease_out_quint()),
                     |surface, delta| surface.opacity(0.65 + 0.35 * delta),
                 )
                 .into_any_element()
@@ -274,9 +273,9 @@ impl Desktop {
                     0.
                 };
             let columns = atelier::columns(width);
-            let width = (width - 32.).max(1.);
+            let width = width.max(1.);
             let wide = columns.wired();
-            let gutter = if wide { 64. } else { 16. };
+            let gutter = if wide { 32. } else { 16. };
             let scale = if wide {
                 f32::from(self.atelier_zoom) / 100.
             } else {
@@ -345,7 +344,11 @@ impl Desktop {
                         .flex_none()
                         .w(px(stage_width))
                         .mx_auto()
-                        .child(rows),
+                        .pt(px(if wide { 32. } else { 8. }))
+                        .when(newest_group, |group| {
+                            group.min_h_full().pb(px(floating + 24.))
+                        })
+                        .child(rows.flex_none()),
                 );
             }
             let groups_offset = usize::from(old_button.is_some());
@@ -417,7 +420,7 @@ impl Desktop {
                         .map(|link| Wire::new(link, &working))
                         .collect(),
                     palette,
-                    self.appearance.animations && !cx.reduce_motion(),
+                    gpui_view::frame_motion(),
                 )
             });
             return desk
@@ -444,11 +447,6 @@ impl Desktop {
                                 .flex()
                                 .flex_col()
                                 .gap(px(56. * scale))
-                                .pt(px(if wide {
-                                    (height * 0.05).clamp(24., 48.)
-                                } else {
-                                    8.
-                                }))
                                 .overflow_scroll()
                                 .track_scroll(&self.atelier_scroll)
                                 .on_scroll({
@@ -467,11 +465,12 @@ impl Desktop {
                                         .child(button)
                                 }))
                                 .children(groups)
-                                .children(dock)
-                                .child(div().flex_none().h(px(floating + 24.))),
+                                .children(dock.map(|dock| {
+                                    div().flex_none().pb(px(floating + 24.)).child(dock)
+                                })),
                         ),
                 ))
-                .child(footer(composer, spool, live, (width - 2. * gutter).max(620.)).children(map))
+                .child(footer(composer, spool, live, 640.).children(map))
                 .into_any_element();
         }
         if let Some((from, _)) = &self.atelier_return {
@@ -491,10 +490,30 @@ impl Desktop {
         }
         if self.atelier_view == View::Timeline && has_history {
             let line = crate::timeline::history(&atelier::board(&input).groups);
-            if let Some(jump) = self.atelier_gate_jump(&gate_keys, palette) {
-                desk = desk.child(div().flex().justify_end().px_4().child(jump));
-            }
-            let decision = self.decision_dock(palette, window, cx);
+            desk = desk.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .px_4()
+                    .children(self.atelier_gate_jump(&gate_keys, palette))
+                    .child(
+                        self.button(
+                            "timeline-latest",
+                            "Follow latest",
+                            None,
+                            Action::TimelineLatest,
+                        )
+                        .font_family("Menlo")
+                        .text_size(px(11.))
+                        .bg(rgb(palette.sheet))
+                        .border_1()
+                        .border_color(rgb(palette.divider))
+                        .hover(move |style| style.bg(rgb(palette.hover))),
+                    ),
+            );
+            let mut decision = self.decision_dock(palette, window, cx);
             let scroll = &self.atelier_timeline_scroll;
             if scroll.max_offset().y + scroll.offset().y <= px(24.) {
                 scroll.scroll_to_bottom();
@@ -517,20 +536,24 @@ impl Desktop {
                                 .child(
                                     div()
                                         .w_full()
-                                        .max_w(px(840.))
+                                        .max_w(px(896.))
                                         .mx_auto()
-                                        .px_4()
+                                        .px_6()
                                         .pt_2()
                                         .pb(px(floating + 16.))
                                         .children(old_button)
                                         .child(self.atelier_chronology(
-                                            &line, &gate_keys, palette, animate,
+                                            &line,
+                                            &gate_keys,
+                                            &mut decision,
+                                            palette,
+                                            animate,
                                         ))
                                         .children(decision),
                                 ),
                         ),
                 ))
-                .child(footer(composer, spool, live, f32::MAX))
+                .child(footer(composer, spool, live, 768.))
                 .into_any_element();
         }
         let dock = self.decision_dock(palette, window, cx);
@@ -563,13 +586,12 @@ impl Desktop {
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .px(px(super::shell::margin(f32::from(
-                    window.viewport_size().width,
-                ))))
+                .max_w(px(896.))
+                .mx_auto()
                 .pt_2()
                 .when(!units.is_empty(), |reading| {
                     reading.child(
-                        div().flex().justify_end().child(
+                        div().flex().px_6().child(
                             self.button(
                                 "atelier-details",
                                 if self.atelier_details {
@@ -595,14 +617,14 @@ impl Desktop {
                         dock.map(IntoElement::into_any_element),
                         self.appearance,
                         palette,
-                        self.appearance.animations && !cx.reduce_motion(),
+                        gpui_view::frame_motion(),
                         submit,
                         save,
                         &self.transcript_ui,
                     )
                 }),
         ))
-        .child(footer(composer, spool, live, f32::MAX))
+        .child(footer(composer, spool, live, 896.))
         .into_any_element()
     }
 
@@ -760,7 +782,7 @@ impl Desktop {
             },
         )
         .w_full()
-        .h(px(112.));
+        .h(px(76.));
         column()
             .absolute()
             .right(px(24.))
@@ -782,6 +804,7 @@ impl Desktop {
                     .border_1()
                     .border_color(rgb(palette.divider))
                     .shadow(super::shell::glass(palette))
+                    .child(kicker("MINIMAP", palette).text_size(px(10.)))
                     .child(map)
                     .on_click(move |event, _, cx| {
                         let location = event.position();
@@ -933,27 +956,72 @@ impl Desktop {
                 .items_start()
                 .w_full()
                 .min_w_0()
-                .gap(px(if wide { 42. * scale } else { 20. }));
+                .gap(px(16. * scale));
             for lane in line {
-                let (weight, offset) = match lane {
-                    Lane::Prompt => (1.0, 80.),
-                    Lane::Agents => (1.0, 16.),
-                    Lane::Artifacts => (1.0, 0.),
-                    Lane::Gate => (1.9, 96.),
+                let (title, offset) = match lane {
+                    Lane::Prompt => ("01 · PROMPT", 64.),
+                    Lane::Agents => ("02 · AGENTS", 112.),
+                    Lane::Artifacts => ("03 · ARTIFACTS", 48.),
+                    Lane::Gate => ("04 · GATE", 128.),
                 };
-                let mut track = column().min_w_0().flex_1().gap(px(16. * scale));
+                let mut track = column()
+                    .min_w_0()
+                    .flex_1()
+                    .flex_basis(px(0.))
+                    .gap(px(16. * scale));
                 if wide {
-                    track = track.flex_grow(weight).mt(px(offset * scale));
+                    track = track.mt(px((offset - 32.) * scale));
                 }
                 let Some((_, entries)) = model.lanes.iter().find(|(kind, _)| *kind == lane) else {
                     row = row.child(track);
                     continue;
                 };
-                track = track
-                    .scene_probe(lane.label())
-                    .when(!wide && self.atelier_view == View::Canvas, |track| {
-                        track.child(kicker(lane.label(), palette))
-                    });
+                let note = match lane {
+                    Lane::Prompt => shell::relative_time(shell::now_ms(), unit.started),
+                    Lane::Agents => {
+                        let count = entries
+                            .iter()
+                            .filter(|entry| working.contains(entry.id.as_str()))
+                            .count();
+                        (count > 0).then(|| format!("{count} active"))
+                    }
+                    Lane::Artifacts => Some(format!(
+                        "{} {}",
+                        entries.len(),
+                        if entries.len() == 1 {
+                            "result"
+                        } else {
+                            "results"
+                        }
+                    )),
+                    Lane::Gate => Some("action required".to_owned()),
+                };
+                let tint = match lane {
+                    Lane::Gate => palette.danger_ink,
+                    Lane::Agents => palette.current_ink,
+                    _ => palette.secondary_ink,
+                };
+                track = track.scene_probe(lane.label()).child(
+                    shell::mono()
+                        .scene_probe(&format!("lane-title-{}", lane.label()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .px_1()
+                        .h(px(16. * scale))
+                        .text_size(px(10.5 * scale))
+                        .line_height(px(16. * scale))
+                        .text_color(rgb(if lane == Lane::Gate {
+                            tint
+                        } else {
+                            palette.tertiary_ink
+                        }))
+                        .child(div().flex_none().child(title))
+                        .children(note.map(|text| {
+                            div().min_w_0().truncate().text_color(rgb(tint)).child(text)
+                        })),
+                );
                 for placed in entries {
                     let focus = &self.atelier_sheets[&placed.id];
                     let card = sheet_body(&placed.sheet, unit, child_count, palette, scale);
@@ -988,20 +1056,6 @@ impl Desktop {
                             if key.is_some_and(|key| key.id == raised.key && key.owner_session_id == raised.owner));
                     let gate_sheet = matches!(placed.sheet, Sheet::Gate(_));
                     let is_working = working.contains(placed.id.as_str());
-                    let hue = match &placed.sheet {
-                        Sheet::Prompt => Some(palette.accent_graphic),
-                        Sheet::Agent => Some(status_color(unit.status, palette)),
-                        Sheet::Subagent(child) => Some(match child.status.as_str() {
-                            "running" | "starting" => palette.accent_graphic,
-                            "completed" => palette.success_graphic,
-                            "failed" | "lost" => palette.danger_graphic,
-                            _ => palette.subtle,
-                        }),
-                        Sheet::Diff { .. } => Some(palette.info_graphic),
-                        Sheet::Shells { .. } => Some(palette.tool_graphic),
-                        Sheet::More(_) => Some(palette.subtle),
-                        Sheet::Gate(_) => None,
-                    };
                     let mut paper = column()
                         .id(selector.clone())
                         .scene_probe(&selector)
@@ -1022,15 +1076,27 @@ impl Desktop {
                             };
                             paper
                                 .rounded(px(8.))
-                                .bg(rgb(palette.sheet))
-                                .shadow(shadows(super::shell::soft(palette)))
+                                .border_1()
+                                .border_color(rgb(if is_working {
+                                    palette.accent_graphic
+                                } else {
+                                    palette.divider
+                                }))
+                                .bg(rgb(if is_working {
+                                    palette.current
+                                } else if matches!(placed.sheet, Sheet::Subagent(_)) {
+                                    palette.chrome
+                                } else {
+                                    palette.sheet
+                                }))
+                                .shadow(shadows(super::shell::paper_shadow(palette)))
                                 .hover(move |style| {
-                                    style.shadow(shadows(super::shell::raised(palette)))
+                                    style.shadow(shadows(super::shell::lifted(palette)))
                                 })
                         })
                         .when(gate_sheet, |paper| {
                             paper
-                                .rounded(px(10.))
+                                .rounded(px(8.))
                                 .bg(rgb(palette.sheet))
                                 .border_1()
                                 .border_color(rgb(super::shell::gate_edge(
@@ -1041,18 +1107,6 @@ impl Desktop {
                                     palette.danger_graphic,
                                     super::shell::GATE_REST_BREATH,
                                 ))
-                        })
-                        .when_some(hue, |paper, hue| {
-                            paper.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(3.))
-                                    .rounded_l(px(8.))
-                                    .bg(rgb(hue)),
-                            )
                         });
                     {
                         paper = paper.child(
@@ -1095,7 +1149,14 @@ impl Desktop {
                         let tx = self.sender.clone();
                         let answer = request.clone();
                         let targets = self.atelier_sheets.clone();
-                        let mut row = div().flex().flex_wrap().gap_x_3().gap_y_1().min_w_0();
+                        let mut row = div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .min_w_0()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(rgb(palette.divider));
                         for (label, decision) in decisions {
                             let hint = super::requests::decision_key(label).unwrap_or_default();
                             let (tx, answer) = (self.sender.clone(), request.clone());
@@ -1134,21 +1195,16 @@ impl Desktop {
                             .child(gate_header(raised, palette))
                             .child(
                                 column()
-                                    .gap_3()
-                                    .px_4()
-                                    .py_3()
+                                    .gap_2()
+                                    .px_3()
+                                    .pb_3()
                                     .child(
                                         div()
                                             .min_w_0()
                                             .line_clamp(3)
                                             .text_ellipsis()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded(px(6.))
-                                            .bg(rgb(palette.recess))
-                                            .font_family("Menlo")
-                                            .text_size(px(12.))
-                                            .line_height(px(18.))
+                                            .text_size(px(15.))
+                                            .line_height(px(21.))
                                             .text_color(rgb(palette.ink))
                                             .child(view::safe_text(&raised.title)),
                                     )
@@ -1169,7 +1225,11 @@ impl Desktop {
                         .track_focus(focus)
                         .w_full()
                         .min_w_0()
-                        .p(px(16. * scale))
+                        .p(px(if matches!(placed.sheet, Sheet::Diff { .. }) {
+                            0.
+                        } else {
+                            16. * scale
+                        }))
                         .hover(|style| style.bg(rgb(palette.hover)));
                         let targets = self.atelier_sheets.clone();
                         button = button.on_key_down(move |event, window, cx| {
@@ -1209,24 +1269,40 @@ impl Desktop {
                                     format!("+{} attachments", unit.attachments.len() - 3),
                                     palette,
                                 ))
-                            })
-                            .when(unit.tools > 0, |meta| {
-                                meta.child(kicker(
-                                    format!(
-                                        "{} {}",
-                                        unit.tools,
-                                        if unit.tools == 1 { "tool" } else { "tools" }
-                                    ),
-                                    palette,
-                                ))
                             });
+                        let workspace = self
+                            .state
+                            .chat
+                            .session
+                            .as_ref()
+                            .and_then(|session| session.directory.as_deref())
+                            .map(shell::basename);
                         paper = paper.child(
                             column()
                                 .gap_2()
                                 .px(px(16. * scale))
                                 .pb(px(12. * scale))
                                 .children(preview.take())
-                                .child(attachments),
+                                .child(attachments)
+                                .child(
+                                    div()
+                                        .border_t_1()
+                                        .border_color(rgb(palette.divider))
+                                        .pt_2()
+                                        .flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .children(workspace.map(|name| kicker(name, palette)))
+                                        .child(kicker(
+                                            format!(
+                                                "{} {}",
+                                                unit.tools,
+                                                if unit.tools == 1 { "tool" } else { "tools" }
+                                            ),
+                                            palette,
+                                        )),
+                                ),
                         );
                     }
                     if is_working {
@@ -1252,15 +1328,7 @@ impl Desktop {
                             .inset_0(),
                         );
                     }
-                    let sheet = if self.appearance.animations {
-                        super::motion::rise(
-                            paper,
-                            gpui::ElementId::Name(format!("atelier-rise-{}", placed.id).into()),
-                            6.,
-                        )
-                    } else {
-                        paper.into_any_element()
-                    };
+                    let sheet = motion::enter(paper, format!("atelier-rise-{}", placed.id));
                     track = track.child(sheet);
                 }
                 row = row.child(track);
@@ -1307,15 +1375,6 @@ fn working_agents<'a>(
         .collect()
 }
 
-fn status_color(status: Status, palette: ShellPalette) -> u32 {
-    match status {
-        Status::Running => palette.accent_graphic,
-        Status::Done => palette.success_ink,
-        Status::Failed => palette.danger_graphic,
-        Status::Interrupted => palette.secondary_ink,
-    }
-}
-
 fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
     match &placed.sheet {
         Sheet::Prompt => "Open prompt in Focus Sheet".into(),
@@ -1331,47 +1390,10 @@ fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
     }
 }
 
-/// The inset header of a Board gate card: the danger dot, the request kind and its summary,
-/// over a hairline divider.
 fn gate_header(gate: &Gate, palette: ShellPalette) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .min_w_0()
-        .px_4()
-        .py_2p5()
-        .border_b_1()
-        .border_color(rgb(palette.divider))
-        .font_family("Menlo")
-        .text_size(px(12.))
-        .child(
-            div()
-                .flex_none()
-                .size(px(7.))
-                .rounded_full()
-                .bg(rgb(palette.danger_graphic)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(rgb(palette.danger_ink))
-                .child(gate.kind.to_lowercase()),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_color(rgb(palette.tertiary_ink))
-                .child("·"),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(rgb(palette.secondary_ink))
-                .child(view::safe_text(&gate.title)),
-        )
+    shell::state_mark(gate.kind, palette.danger_ink, palette.danger_graphic)
+        .px_3()
+        .py_2()
 }
 
 fn kicker(label: impl Into<SharedString>, palette: ShellPalette) -> Div {
@@ -1427,24 +1449,22 @@ fn sheet_body(
         Status::Interrupted => status("Interrupted", palette.warning_ink, palette.warning_graphic),
         Status::Failed => status("Failed", palette.danger_ink, palette.danger_graphic),
     };
-    let heading = |label: &str, suffix: Option<String>, detail: Div| {
-        column()
-            .gap(px(2. * scale))
+    let heading = |name: &str, detail: Div| {
+        div()
+            .flex()
+            .items_center()
             .min_w_0()
+            .gap_2()
+            .justify_between()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        kicker(label.to_owned(), palette)
-                            .flex_none()
-                            .text_size(px(11. * scale)),
-                    )
-                    .child(detail),
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(15. * scale))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(view::safe_text(name)),
             )
-            .children(suffix.map(|suffix| kicker(suffix, palette).text_size(px(11. * scale))))
+            .child(detail)
     };
     let delta = |added, removed| {
         div()
@@ -1467,13 +1487,17 @@ fn sheet_body(
     let card = column().gap(px(8. * scale)).min_w_0().w_full();
     match sheet {
         Sheet::Prompt => card
-            .child(heading("PROMPT SHEET", None, pill(unit.status)))
+            .child(status(
+                "USER INTENT",
+                palette.current_ink,
+                palette.accent_graphic,
+            ))
             .when_some(unit.prompt.as_deref(), |card, prompt| {
                 card.child(
                     div()
-                        .text_size(px(19. * scale))
-                        .line_height(px(26. * scale))
-                        .line_clamp(2)
+                        .text_size(px(15. * scale))
+                        .line_height(px(22. * scale))
+                        .line_clamp(3)
                         .text_ellipsis()
                         .child(view::safe_text(prompt)),
                 )
@@ -1482,43 +1506,41 @@ fn sheet_body(
                 unit.prompt.is_none() && unit.attachments.is_empty(),
                 |card| card.child(text("Earlier prompt is outside this window")),
             ),
-        Sheet::Agent => {
-            let provider = unit
-                .agent
-                .as_deref()
-                .map(|name| view::safe_text(name).to_uppercase());
-            card.child(heading("YCODING AGENT", provider, pill(unit.status)))
-                .when_some(unit.answer.as_deref(), |card, answer| {
-                    card.child(text(answer))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .text_color(rgb(if unit.status == Status::Running {
-                            palette.current_ink
-                        } else {
-                            palette.secondary_ink
-                        }))
-                        .child(code(&format!(
+        Sheet::Agent => card
+            .child(heading(
+                unit.agent.as_deref().unwrap_or("Agent"),
+                pill(unit.status),
+            ))
+            .when_some(unit.answer.as_deref(), |card, answer| {
+                card.child(text(answer))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .text_color(rgb(if unit.status == Status::Running {
+                        palette.current_ink
+                    } else {
+                        palette.secondary_ink
+                    }))
+                    .child(code(&format!(
+                        "{} {}",
+                        unit.steps,
+                        if unit.steps == 1 { "step" } else { "steps" }
+                    )))
+                    .when(child_count > 0, |meta| {
+                        meta.child(code(&format!(
                             "{} {}",
-                            unit.steps,
-                            if unit.steps == 1 { "step" } else { "steps" }
+                            child_count,
+                            if child_count == 1 {
+                                "subagent"
+                            } else {
+                                "subagents"
+                            }
                         )))
-                        .when(child_count > 0, |meta| {
-                            meta.child(code(&format!(
-                                "{} {}",
-                                child_count,
-                                if child_count == 1 {
-                                    "subagent"
-                                } else {
-                                    "subagents"
-                                }
-                            )))
-                        }),
-                )
-        }
+                    }),
+            ),
         Sheet::Subagent(child) => {
             let state = match child.status.as_str() {
                 "running" | "starting" => status(
@@ -1536,18 +1558,11 @@ fn sheet_body(
                 }
                 _ => status(&child.status, palette.secondary_ink, palette.subtle),
             };
-            card.child(heading(
-                "SUBAGENT",
-                child
-                    .agent
-                    .as_ref()
-                    .map(|name| view::safe_text(name).to_uppercase()),
-                state,
-            ))
-            .child(text(&child.title))
-            .when_some(child.progress.as_deref(), |card, progress| {
-                card.child(code(progress).text_color(rgb(palette.secondary_ink)))
-            })
+            card.child(heading(child.agent.as_deref().unwrap_or("Subagent"), state))
+                .child(text(&child.title))
+                .when_some(child.progress.as_deref(), |card, progress| {
+                    card.child(code(progress).text_color(rgb(palette.secondary_ink)))
+                })
         }
         Sheet::More(count) => card.child(text(&format!("+{count} more in Team"))),
         Sheet::Diff {
@@ -1557,65 +1572,81 @@ fn sheet_body(
             deletions,
             excerpt,
         } => {
-            let count = files.len() + hidden;
-            card.child(heading(
-                "DIFF SHEET",
-                Some(format!(
-                    "{count} {}",
-                    if count == 1 { "FILE" } else { "FILES" }
-                )),
-                delta(*additions, *deletions),
-            ))
-            .when(!excerpt.is_empty(), |card| {
-                card.child(
-                    column()
-                        .gap(px(2.))
-                        .bg(rgb(palette.recess))
-                        .rounded(px(6.))
-                        .p_2()
-                        .children(excerpt.iter().map(|change| {
-                            let (ink, well) = match change.kind {
-                                DiffKind::Added => (palette.success_ink, palette.success_tonal),
-                                DiffKind::Removed => (palette.danger_ink, palette.danger_tonal),
-                                _ => (palette.secondary_ink, palette.recess),
-                            };
-                            div()
-                                .min_w_0()
-                                .px_2()
-                                .py(px(1.))
-                                .line_clamp(4)
-                                .text_ellipsis()
-                                .line_height(px(18. * scale))
-                                .font_family("Menlo")
-                                .text_size(px(11. * scale))
-                                .bg(rgb(well))
-                                .text_color(rgb(ink))
-                                .child(view::safe_text(&change.text))
-                        })),
+            let count = files.len() + *hidden;
+            card.gap_0()
+                .rounded(px(8.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .min_w_0()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(palette.hover))
+                        .border_b_1()
+                        .border_color(rgb(palette.divider))
+                        .child(code(if count == 1 {
+                            &files[0].path
+                        } else {
+                            "Changed files"
+                        }))
+                        .child(delta(*additions, *deletions)),
                 )
-            })
-            .child(
-                column()
-                    .gap(px(2.))
-                    .bg(rgb(palette.recess))
-                    .rounded(px(6.))
-                    .px_2()
-                    .py_1()
-                    .children(files.iter().map(|file| {
-                        div()
-                            .flex()
-                            .justify_between()
-                            .gap_2()
-                            .min_w_0()
-                            .child(code(&file.path))
-                            .child(delta(file.additions, file.deletions))
-                    }))
-                    .when(*hidden > 0, |files| {
-                        files.child(code(&format!("+{hidden} files")))
-                    }),
-            )
+                .when(!excerpt.is_empty(), |card| {
+                    card.child(
+                        column()
+                            .gap(px(2.))
+                            .bg(rgb(palette.recess))
+                            .rounded(px(6.))
+                            .p_2()
+                            .children(excerpt.iter().map(|change| {
+                                let (ink, well) = match change.kind {
+                                    DiffKind::Added => (palette.success_ink, palette.success_tonal),
+                                    DiffKind::Removed => (palette.danger_ink, palette.danger_tonal),
+                                    _ => (palette.secondary_ink, palette.recess),
+                                };
+                                div()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py(px(1.))
+                                    .line_clamp(4)
+                                    .text_ellipsis()
+                                    .line_height(px(18. * scale))
+                                    .font_family("Menlo")
+                                    .text_size(px(11. * scale))
+                                    .bg(rgb(well))
+                                    .text_color(rgb(ink))
+                                    .child(view::safe_text(&change.text))
+                            })),
+                    )
+                })
+                .when(count > 1, |card| {
+                    card.child(
+                        column()
+                            .gap(px(2.))
+                            .border_t_1()
+                            .border_color(rgb(palette.divider))
+                            .px_3()
+                            .py_2()
+                            .children(files.iter().map(|file| {
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(code(&file.path))
+                                    .child(delta(file.additions, file.deletions))
+                            }))
+                            .when(*hidden > 0, |files| {
+                                files.child(code(&format!("+{hidden} files")))
+                            }),
+                    )
+                })
         }
-        Sheet::Shells { shells, hidden } => card.child(kicker("TERMINAL", palette)).child(
+        Sheet::Shells { shells, hidden } => card.child(kicker("SHELL", palette)).child(
             column()
                 .gap_2()
                 .bg(rgb(palette.recess))
@@ -1630,11 +1661,14 @@ fn sheet_body(
                         .min_w_0()
                         .gap_2()
                         .child(code(&shell.title))
-                        .child(
-                            code(&shell.status)
-                                .flex_none()
-                                .text_color(rgb(palette.secondary_ink)),
-                        )
+                        .child(code(&shell.status).flex_none().text_color(rgb(
+                            match shell.status.as_str() {
+                                "completed" => palette.success_ink,
+                                "failed" => palette.danger_ink,
+                                "running" => palette.current_ink,
+                                _ => palette.secondary_ink,
+                            },
+                        )))
                 }))
                 .when(*hidden > 0, |shells| {
                     shells.child(code(&format!("+{hidden} calls")))
@@ -1650,7 +1684,7 @@ fn sheet_body(
             .child(
                 kicker("Open to review", palette)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.accent_graphic)),
+                    .text_color(rgb(palette.current_ink)),
             ),
     }
 }
@@ -1663,12 +1697,15 @@ pub(super) fn dotted_desk(palette: ShellPalette) -> impl IntoElement {
             let height = f32::from(bounds.size.height).max(0.) as usize;
             for x in (12..width).step_by(24) {
                 for y in (12..height).step_by(24) {
+                    let u = x as f32 / width as f32 - 0.5;
+                    let v = y as f32 / height as f32 - 0.4;
+                    let opacity = (1. - 1.3 * (u * u + v * v)).clamp(0.3, 1.);
                     window.paint_quad(gpui::fill(
                         Bounds::new(
                             bounds.origin + point(px(x as f32), px(y as f32)),
                             size(px(1.), px(1.)),
                         ),
-                        rgb(palette.dot),
+                        shell::alpha(palette.dot, opacity),
                     ));
                 }
             }
@@ -2064,12 +2101,12 @@ fn wires(
                 } else {
                     &curve
                 };
-                stroke_line(window, shown, 1.8, rgb(color).into());
+                stroke_line(window, shown, 1.25, rgb(color).into());
                 if *working && let Some(cycle) = motion.cycle {
                     let phase = (cycle + unit(key_hash(&link.to), 24)).fract();
                     let highlight = working_trace(&curve, phase);
                     stroke_line(window, &highlight, 6., super::shell::alpha(color, 0.28));
-                    stroke_line(window, &highlight, 3., rgb(color).into());
+                    stroke_line(window, &highlight, 2., rgb(palette.current_ink).into());
                     #[cfg(feature = "visual-fixture")]
                     super::visual_fixture::record_wire(
                         &format!("working:{}>{}", link.from, link.to),

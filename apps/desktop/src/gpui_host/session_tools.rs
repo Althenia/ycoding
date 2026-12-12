@@ -1379,7 +1379,7 @@ impl Desktop {
             editor.tab,
             !busy,
             has_session,
-            content.into_any_element(),
+            motion::enter(content, format!("tool-in-{}", editor.tab.label())),
             buttons,
         )
         .into_any_element()
@@ -1774,7 +1774,11 @@ fn tool_panel(
         .role(Role::Group)
         .aria_label("Session action")
         .flex()
-        .flex_wrap()
+        .flex_col()
+        .w(px(184.))
+        .flex_none()
+        .min_h_0()
+        .overflow_y_scroll()
         .gap_1();
     for &tab in tabs {
         navigation = navigation.child(buttons.choice(
@@ -1830,26 +1834,45 @@ fn tool_panel(
                     .px_6()
                     .pr(px(104.))
                     .pt_4()
-                    .child(panels::page_head("Session · Tools", name, palette)),
+                    .min_h(px(52.))
+                    .child(
+                        div()
+                            .pl_3()
+                            .border_l_2()
+                            .border_color(rgb(palette.accent_graphic))
+                            .text_size(px(18.))
+                            .text_color(rgb(palette.ink))
+                            .child(name.to_owned()),
+                    ),
             )
-            .when(!tabs.is_empty(), |panel| {
-                panel.child(
-                    navigation
-                        .px_6()
-                        .pb_2()
-                        .border_b_1()
-                        .border_color(rgb(palette.divider)),
-                )
-            })
             .child(
                 div()
-                    .id("session-tool-content")
-                    .debug_selector(|| "session-tool-body".into())
+                    .flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .px_6()
-                    .child(content),
+                    .min_w_0()
+                    .border_t_1()
+                    .border_color(rgb(palette.divider))
+                    .when(!tabs.is_empty(), |row| {
+                        row.child(
+                            navigation
+                                .p_3()
+                                .bg(rgb(palette.chrome))
+                                .border_r_1()
+                                .border_color(rgb(palette.divider)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("session-tool-content")
+                            .debug_selector(|| "session-tool-body".into())
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .p_4()
+                            .child(content),
+                    ),
             )
             .when(refresh, |panel| {
                 panel.child(
@@ -1859,6 +1882,7 @@ fn tool_panel(
                         .justify_end()
                         .px_6()
                         .py_2()
+                        .bg(rgb(palette.chrome))
                         .border_t_1()
                         .border_color(rgb(palette.divider))
                         .child(buttons.action("Refresh Session state", enabled, Event::Refresh)),

@@ -222,8 +222,16 @@ function CreateProject(props: { readonly data: ProjectsData }) {
     else if (data.notice()?.tone === "attention") setUnconfirmed(true)
   }
   return <form class="project-create" onSubmit={(event) => void save(event)}><header class="project-pagehead"><div><h1>New project</h1><p>Name it, then choose the master. Add other Sessions afterwards.</p></div></header><Feedback data={data} />
+    <div class="project-create__layout"><div class="project-create__fields">
     <section class="project-step"><h2><span>1</span>Name</h2><label class="field"><span class="field__label">Project name</span><input autofocus class="input" maxLength={120} value={name()} onInput={(event) => setName(event.currentTarget.value)} /></label></section>
     <section class="project-step"><h2><span>2</span>Master</h2><p>The master is an ordinary chat Session. You talk to it; it directs the members.</p><Segmented label="Master source" value={source()} options={[{ id: "existing", label: "Use an existing Session" }, { id: "new", label: "Create a new Session" }]} onChange={setSource} /><Show when={source() === "existing"} fallback={<><DirectoryPicker data={data} path={path()} workspace={workspace()} onChange={(next, id) => { setPath(next); setWorkspace(id) }} /><TitleField value={title()} onChange={setTitle} placeholder="Defaults to the Project name" hint="Optional. The Project name titles the new Master when this is blank." /></>}><SessionPicker data={data} selected={master()} onChoose={setMaster} label="Use as master" /></Show></section>
+    </div><aside class="project-create__summary" aria-label="Project draft">
+      <h2>Project draft</h2>
+      <dl><dt>Name</dt><dd>{name().trim() || "Not set"}</dd>
+        <dt>Master</dt><dd>{source() === "existing" ? master() ? "Existing Session selected" : "Choose a Session" : "New Session"}</dd>
+        <Show when={source() === "new"}><dt>Directory</dt><dd>{workspace() ? "Known directory selected" : path().trim() || "Not set"}</dd></Show>
+      </dl>
+    </aside></div>
     <Show when={error()}><p class="projects__notice" data-tone="danger" role="alert">{error()}</p></Show><div class="project-actions project-actions--end"><button type="button" class="button button--ghost" onClick={() => data.setCreating(false)}>{unconfirmed() ? "Back to Projects" : "Cancel"}</button><button type="submit" class="button button--primary" disabled={data.pending() || unconfirmed()}>{data.pending() ? "Creating…" : "Create project"}</button></div>
   </form>
 }

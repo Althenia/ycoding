@@ -14,21 +14,9 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use ycoding_client::{Client, Location, Scope};
 
-const SUCCESS: Color = Color::Rgb {
-    r: 110,
-    g: 224,
-    b: 168,
-};
-const QUIET: Color = Color::Rgb {
-    r: 154,
-    g: 166,
-    b: 190,
-};
-const OVERLAY: Color = Color::Rgb {
-    r: 20,
-    g: 27,
-    b: 43,
-};
+const SUCCESS: Color = crate::chrome::SUCCESS;
+const QUIET: Color = crate::chrome::LABEL;
+const OVERLAY: Color = crate::chrome::BAND;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -1641,9 +1629,9 @@ mod tests {
         assert_eq!(reopened.theme_name(), "one-dark-pro");
         let frame = view::frame(&app, size);
         let ycoding = Some(Color::Rgb {
-            r: 17,
-            g: 22,
-            b: 34,
+            r: 16,
+            g: 19,
+            b: 27,
         });
         assert!(frame.lines.iter().all(|line| {
             line.spans

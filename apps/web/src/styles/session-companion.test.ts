@@ -3,9 +3,9 @@ import { declarationsWhere, readStylesheet, type Stylesheet } from "./css-rules"
 
 const rule = (sheet: Stylesheet, selector: string) => declarationsWhere(sheet, (entry) => entry.header === selector && !entry.conditions.length)
 
-test("the companion header is paper, its title is serif, and absent status does not reserve a row", async () => {
+test("the companion header uses chrome, its title uses the heading face, and absent status does not reserve a row", async () => {
   const css = await readStylesheet("remote.css")
-  expect(rule(css, ".companion__header")).toMatchObject({ background: "var(--yc-plane-sheet)", "min-block-size": "var(--yc-control-h-dense)" })
+  expect(rule(css, ".companion__header")).toMatchObject({ background: "var(--yc-plane-chrome)", "min-block-size": "var(--yc-control-h-dense)" })
   expect(rule(css, ".companion__header > .rl-pane-kicker").font).toContain("var(--yc-font-serif)")
   expect(rule(css, ".companion > .session-status--metadata:not(:has(> *))").display).toBe("none")
   expect(rule(css, ".companion .companion__tabs.rl-pane-tabs")["flex-wrap"]).toBe("wrap")

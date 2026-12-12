@@ -1,7 +1,7 @@
 /**
  * YCoding design tokens.
  *
- * The executable Atelier design-system tokens. `src/theme/schemes.ts` owns the
+ * The executable Signal design-system tokens. `src/theme/schemes.ts` owns the
  * alternate scheme palettes for the same color roles.
  *
  * Two layers, deliberately kept apart:
@@ -69,32 +69,32 @@
 :root {
   color-scheme: light;
 
-  --yc-plane-chrome: #f1ece2;
-  --yc-plane-canvas: #f6f3ec;
-  --yc-plane-sheet: #fdfbf7;
-  --yc-plane-recess: #efeae0;
-  --yc-plane-hover: #e9e3d7;
-  --yc-plane-selected: #e1d9ca;
-  --yc-plane-inverse: #181613;
-  --yc-line-dot: #cfc8bc;
-  --yc-line-divider: #d8d1c4;
-  --yc-line-subtle: #857d70;
-  --yc-line-field: #7a7265;
-  --yc-ink: #181613;
-  --yc-ink-secondary: #524d45;
-  --yc-ink-tertiary: #645e55;
-  --yc-ink-inverse: #fdfbf7;
-  --yc-focus: #1e4fd6;
-  --yc-scrim: rgba(24, 22, 19, 0.48);
-  --yc-selection: rgba(30, 79, 214, 0.24);
-  --yc-accent-tonal: #e5ecfb;
-  --yc-accent-tonal-hover: #d7e2f8;
-  --yc-accent-line: #8da6ea;
-  --yc-accent-graphic: #1e4fd6;
-  --yc-accent-solid: #1e4fd6;
-  --yc-accent-solid-hover: #1a43b5;
-  --yc-accent-ink: #1e4fd6;
-  --yc-on-accent: #fdfbf7;
+  --yc-plane-chrome: #f5f3ee;
+  --yc-plane-canvas: #fbf9f4;
+  --yc-plane-sheet: #ffffff;
+  --yc-plane-recess: #eae8e3;
+  --yc-plane-hover: #efeee9;
+  --yc-plane-selected: #e4e2dd;
+  --yc-plane-inverse: #1b1c19;
+  --yc-line-dot: #d0d2da;
+  --yc-line-divider: #c3c6d7;
+  --yc-line-subtle: #737686;
+  --yc-line-field: #696d7d;
+  --yc-ink: #1b1c19;
+  --yc-ink-secondary: #434655;
+  --yc-ink-tertiary: #595d6c;
+  --yc-ink-inverse: #ffffff;
+  --yc-focus: #004ac6;
+  --yc-scrim: rgba(27, 28, 25, 0.42);
+  --yc-selection: rgba(0, 74, 198, 0.22);
+  --yc-accent-tonal: #e7edff;
+  --yc-accent-tonal-hover: #dbe1ff;
+  --yc-accent-line: #91a8e7;
+  --yc-accent-graphic: #004ac6;
+  --yc-accent-solid: #004ac6;
+  --yc-accent-solid-hover: #003ea8;
+  --yc-accent-ink: #004ac6;
+  --yc-on-accent: #ffffff;
   --yc-success-tonal: #e4f2ea;
   --yc-success-tonal-hover: #d4e9dc;
   --yc-success-line: #86b79a;
@@ -102,7 +102,7 @@
   --yc-success-solid: #245c3e;
   --yc-success-solid-hover: #1c4a31;
   --yc-success-ink: #245c3e;
-  --yc-on-success: #fdfbf7;
+  --yc-on-success: #ffffff;
   --yc-note-tonal: #eee8f5;
   --yc-note-tonal-hover: #e3daef;
   --yc-note-line: #b39cd0;
@@ -110,7 +110,7 @@
   --yc-note-solid: #5d4384;
   --yc-note-solid-hover: #4d376e;
   --yc-note-ink: #5d4384;
-  --yc-on-note: #fdfbf7;
+  --yc-on-note: #ffffff;
   --yc-tool-tonal: #e1efec;
   --yc-tool-tonal-hover: #d1e6e2;
   --yc-tool-line: #7fb5ad;
@@ -118,7 +118,7 @@
   --yc-tool-solid: #1f6059;
   --yc-tool-solid-hover: #194f49;
   --yc-tool-ink: #1f6059;
-  --yc-on-tool: #fdfbf7;
+  --yc-on-tool: #ffffff;
   --yc-info-tonal: #e5edf4;
   --yc-info-tonal-hover: #d6e3ee;
   --yc-info-line: #8eafcb;
@@ -126,7 +126,7 @@
   --yc-info-solid: #2b5a84;
   --yc-info-solid-hover: #234b6e;
   --yc-info-ink: #2b5a84;
-  --yc-on-info: #fdfbf7;
+  --yc-on-info: #ffffff;
   --yc-warning-tonal: #fbf1db;
   --yc-warning-tonal-hover: #f5e5c1;
   --yc-warning-line: #d7a65a;
@@ -134,21 +134,21 @@
   --yc-warning-solid: #92400e;
   --yc-warning-solid-hover: #7a350b;
   --yc-warning-ink: #92400e;
-  --yc-on-warning: #fdfbf7;
+  --yc-on-warning: #ffffff;
   --yc-danger-tonal: #fceae4;
   --yc-danger-tonal-hover: #f8dcd2;
   --yc-danger-line: #e0957f;
-  --yc-danger-graphic: #b83816;
-  --yc-danger-solid: #b83816;
-  --yc-danger-solid-hover: #9c2e11;
-  --yc-danger-ink: #a1300f;
-  --yc-on-danger: #fdfbf7;
+  --yc-danger-graphic: #bc4800;
+  --yc-danger-solid: #943700;
+  --yc-danger-solid-hover: #7d2d00;
+  --yc-danger-ink: #943700;
+  --yc-on-danger: #ffffff;
 
   /* the ink used on the terminal plates, identical in both themes */
-  --yc-terminal-bg: #182032;
-  --yc-terminal-fg: #f2efe9;
-  --yc-terminal-dim: #a9b4ca;
-  --yc-terminal-accent: #82b4ff;
+  --yc-terminal-bg: #0b0e15;
+  --yc-terminal-fg: #e0e2ed;
+  --yc-terminal-dim: #c2c6d6;
+  --yc-terminal-accent: #adc6ff;
 
   /* the processing glow hues (root DESIGN.md glow set), identical in both themes */
   --yc-glow-pink: #ff5fa2;
@@ -159,15 +159,15 @@
   --yc-glow-violet: #a98bff;
 
   /* syntax colors for fenced code on the raised and hover planes */
-  --yc-code-ink: #181613;
+  --yc-code-ink: #1b1c19;
   --yc-code-keyword: #5d4384;
   --yc-code-string: #245c3e;
-  --yc-code-number: #a1300f;
-  --yc-code-comment: #645e55;
-  --yc-code-function: #2b5a84;
+  --yc-code-number: #943700;
+  --yc-code-comment: #595d6c;
+  --yc-code-function: #004ac6;
   --yc-code-type: #92400e;
   --yc-code-property: #1f6059;
-  --yc-code-meta: #524d45;
+  --yc-code-meta: #434655;
 
   /* type scale — fixed sizes, fixed line heights */
   --yc-font-sans: "Geist", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
@@ -242,8 +242,8 @@
   --yc-radius-sheet: 8px;
   --yc-radius-pill: 999px;
 
-  --yc-elevation-float: 0 1px 2px rgba(24, 22, 19, 0.08), 0 12px 32px -8px rgba(24, 22, 19, 0.16);
-  --yc-elevation-sheet: 0 1px 2px rgba(24, 22, 19, 0.08), 0 8px 24px rgba(24, 22, 19, 0.08);
+  --yc-elevation-float: 0 1px 3px rgba(27, 28, 25, 0.12), 0 20px 48px -12px rgba(27, 28, 25, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --yc-elevation-sheet: 0 1px 2px rgba(27, 28, 25, 0.08), 0 8px 20px -6px rgba(27, 28, 25, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --yc-elevation-raised: 0 1px 1px rgba(24, 22, 19, 0.06), 0 2px 6px rgba(24, 22, 19, 0.08), 0 14px 30px -14px rgba(24, 22, 19, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.72);
   --yc-elevation-lifted: 0 1px 1px rgba(24, 22, 19, 0.08), 0 4px 10px rgba(24, 22, 19, 0.1), 0 22px 40px -16px rgba(24, 22, 19, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.85);
   --yc-elevation-glass: 0 1px 1px rgba(24, 22, 19, 0.05), 0 10px 28px -8px rgba(24, 22, 19, 0.18), 0 28px 56px -24px rgba(24, 22, 19, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.7);
@@ -290,6 +290,7 @@
   --yc-dur-flow: 1600ms;
   --yc-dur-spatial-slow: 420ms;
   --yc-dur-stagger: 30ms;
+  --yc-dur-toast: 6000ms;
   --yc-dur-cycle: 12000ms;
   --yc-dur-drift: 26000ms;
   --yc-ease-standard: cubic-bezier(0.2, 0, 0, 1);
@@ -315,48 +316,51 @@
   --yc-z-toast: 110;
 }
 
-body:has(.app, .sign-in) {
+body {
   --yc-font-sans: var(--yc-font-app);
+}
+
+body:has(.app, .sign-in) {
   --yc-font-serif: var(--yc-font-app-heading);
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --yc-plane-chrome: #0d121c;
-  --yc-plane-canvas: #111622;
-  --yc-plane-sheet: #182032;
-  --yc-plane-recess: #141b2b;
-  --yc-plane-hover: #1f2940;
-  --yc-plane-selected: #26324c;
-  --yc-plane-inverse: #f2efe9;
-  --yc-line-dot: #26334d;
-  --yc-line-divider: #2c3a54;
-  --yc-line-subtle: #63769b;
-  --yc-line-field: #6f84ad;
-  --yc-ink: #f2efe9;
-  --yc-ink-secondary: #b6c0d4;
-  --yc-ink-tertiary: #9aa6be;
-  --yc-ink-inverse: #111622;
-  --yc-focus: #82b4ff;
-  --yc-scrim: rgba(5, 8, 16, 0.68);
-  --yc-selection: rgba(130, 180, 255, 0.32);
-  --yc-accent-tonal: #1e2e4d;
-  --yc-accent-tonal-hover: #243760;
-  --yc-accent-line: #3f5f9e;
-  --yc-accent-graphic: #82b4ff;
-  --yc-accent-solid: #82b4ff;
-  --yc-accent-solid-hover: #a3c7ff;
-  --yc-accent-ink: #9ec5ff;
-  --yc-on-accent: #0d1320;
-  --yc-success-tonal: #173327;
-  --yc-success-tonal-hover: #1d3e30;
+  --yc-plane-chrome: #181b23;
+  --yc-plane-canvas: #0b0e15;
+  --yc-plane-sheet: #1d2027;
+  --yc-plane-recess: #10131b;
+  --yc-plane-hover: #272a32;
+  --yc-plane-selected: #32353d;
+  --yc-plane-inverse: #e0e2ed;
+  --yc-line-dot: #2e3749;
+  --yc-line-divider: #424754;
+  --yc-line-subtle: #757c90;
+  --yc-line-field: #8c909f;
+  --yc-ink: #e0e2ed;
+  --yc-ink-secondary: #c2c6d6;
+  --yc-ink-tertiary: #a9afc1;
+  --yc-ink-inverse: #0b0e15;
+  --yc-focus: #4d8eff;
+  --yc-scrim: rgba(4, 6, 11, 0.72);
+  --yc-selection: rgba(77, 142, 255, 0.28);
+  --yc-accent-tonal: #192b4d;
+  --yc-accent-tonal-hover: #203963;
+  --yc-accent-line: #416aa9;
+  --yc-accent-graphic: #4d8eff;
+  --yc-accent-solid: #4d8eff;
+  --yc-accent-solid-hover: #78a9ff;
+  --yc-accent-ink: #adc6ff;
+  --yc-on-accent: #0b0e15;
+  --yc-success-tonal: #10302a;
+  --yc-success-tonal-hover: #153d32;
   --yc-success-line: #2f6b4f;
-  --yc-success-graphic: #6ee0a8;
-  --yc-success-solid: #6ee0a8;
-  --yc-success-solid-hover: #8de8bb;
-  --yc-success-ink: #7fe5b3;
-  --yc-on-success: #0d1320;
+  --yc-success-graphic: #62dcad;
+  --yc-success-solid: #62dcad;
+  --yc-success-solid-hover: #80f9c8;
+  --yc-success-ink: #62dcad;
+  --yc-on-success: #0b0e15;
   --yc-note-tonal: #2a2140;
   --yc-note-tonal-hover: #34294f;
   --yc-note-line: #614e89;
@@ -364,7 +368,7 @@ body:has(.app, .sign-in) {
   --yc-note-solid: #c4a8f2;
   --yc-note-solid-hover: #d3bef6;
   --yc-note-ink: #cdb5f4;
-  --yc-on-note: #0d1320;
+  --yc-on-note: #0b0e15;
   --yc-tool-tonal: #15302f;
   --yc-tool-tonal-hover: #1b3b39;
   --yc-tool-line: #2f6b65;
@@ -372,7 +376,7 @@ body:has(.app, .sign-in) {
   --yc-tool-solid: #7fd3c8;
   --yc-tool-solid-hover: #9addd4;
   --yc-tool-ink: #8adad0;
-  --yc-on-tool: #0d1320;
+  --yc-on-tool: #0b0e15;
   --yc-info-tonal: #1a2b3f;
   --yc-info-tonal-hover: #21354c;
   --yc-info-line: #3d6185;
@@ -380,7 +384,7 @@ body:has(.app, .sign-in) {
   --yc-info-solid: #8dbbe3;
   --yc-info-solid-hover: #a8cbeb;
   --yc-info-ink: #9cc5e8;
-  --yc-on-info: #0d1320;
+  --yc-on-info: #0b0e15;
   --yc-warning-tonal: #382b14;
   --yc-warning-tonal-hover: #45351a;
   --yc-warning-line: #7f6228;
@@ -388,28 +392,28 @@ body:has(.app, .sign-in) {
   --yc-warning-solid: #f6c36b;
   --yc-warning-solid-hover: #f8d28f;
   --yc-warning-ink: #f6c36b;
-  --yc-on-warning: #0d1320;
-  --yc-danger-tonal: #3d201a;
-  --yc-danger-tonal-hover: #4a2820;
+  --yc-on-warning: #0b0e15;
+  --yc-danger-tonal: #381e1b;
+  --yc-danger-tonal-hover: #4a2722;
   --yc-danger-line: #8f4836;
-  --yc-danger-graphic: #ff876b;
-  --yc-danger-solid: #ff876b;
-  --yc-danger-solid-hover: #ffa28c;
-  --yc-danger-ink: #ff9a82;
-  --yc-on-danger: #0d1320;
+  --yc-danger-graphic: #ffb4a1;
+  --yc-danger-solid: #ffb4a1;
+  --yc-danger-solid-hover: #ffdbd2;
+  --yc-danger-ink: #ffb4a1;
+  --yc-on-danger: #0b0e15;
 
-  --yc-code-ink: #f2efe9;
+  --yc-code-ink: #e0e2ed;
   --yc-code-keyword: #cdb5f4;
-  --yc-code-string: #7fe5b3;
-  --yc-code-number: #ff9a82;
-  --yc-code-comment: #9aa6be;
-  --yc-code-function: #9ec5ff;
+  --yc-code-string: #62dcad;
+  --yc-code-number: #ffb4a1;
+  --yc-code-comment: #a9afc1;
+  --yc-code-function: #adc6ff;
   --yc-code-type: #f6c36b;
   --yc-code-property: #8adad0;
-  --yc-code-meta: #b6c0d4;
+  --yc-code-meta: #c2c6d6;
 
-  --yc-elevation-float: 0 1px 2px rgba(5, 8, 16, 0.38), 0 12px 32px -8px rgba(5, 8, 16, 0.56);
-  --yc-elevation-sheet: 0 1px 2px rgba(5, 8, 16, 0.38), 0 8px 24px rgba(5, 8, 16, 0.38);
+  --yc-elevation-float: 0 2px 4px rgba(4, 6, 11, 0.5), 0 24px 56px -10px rgba(4, 6, 11, 0.8), inset 0 1px 0 rgba(224, 226, 237, 0.12);
+  --yc-elevation-sheet: 0 1px 2px rgba(4, 6, 11, 0.42), 0 10px 24px -6px rgba(4, 6, 11, 0.56), inset 0 1px 0 rgba(224, 226, 237, 0.08);
   --yc-elevation-raised: 0 1px 1px rgba(5, 8, 16, 0.5), 0 2px 6px rgba(5, 8, 16, 0.42), 0 14px 30px -12px rgba(5, 8, 16, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   --yc-elevation-lifted: 0 1px 1px rgba(5, 8, 16, 0.55), 0 4px 10px rgba(5, 8, 16, 0.5), 0 22px 40px -14px rgba(5, 8, 16, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.1);
   --yc-elevation-glass: 0 1px 1px rgba(5, 8, 16, 0.5), 0 12px 32px -8px rgba(5, 8, 16, 0.6), 0 32px 64px -24px rgba(5, 8, 16, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.08);

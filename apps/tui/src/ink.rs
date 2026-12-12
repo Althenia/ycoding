@@ -85,7 +85,7 @@ pub(crate) fn ansi16(r: u8, g: u8, b: u8) -> u8 {
     }
     let hue = bb.atan2(a).to_degrees().rem_euclid(360.0);
     let family = match hue {
-        h if !(40.0..345.0).contains(&h) => 1,
+        h if !(45.0..345.0).contains(&h) => 1,
         h if h < 120.0 => 3,
         h if h < 180.0 => 2,
         h if h < 230.0 => 6,
@@ -212,8 +212,20 @@ pub(crate) fn light(app: &App) -> bool {
     crate::system::mode(app) == "light"
 }
 
-pub(crate) const SHIMMER_FRAME_MS: u64 = 32;
-pub(crate) const SHIMMER_SWEEP_MS: u64 = 1600;
+/// `motion.duration.step`: one cell of march per step.
+pub(crate) const STEP_MS: u64 = 250;
+/// `motion.duration.breathe`: one bright and one dim half per breath.
+pub(crate) const BREATHE_MS: u64 = 15 * STEP_MS;
+pub(crate) const SHIMMER_SWEEP_MS: u64 = 8 * STEP_MS;
+
+pub(crate) fn step(time: u64) -> usize {
+    (time / STEP_MS) as usize
+}
+
+pub(crate) fn sample(time: u64) -> u64 {
+    time - time % STEP_MS
+}
+
 const SHIMMER_BAND: f64 = 6.0;
 
 /// The working label's sweeping band over a theme-resolved colour: each cell's colour at `time`,
@@ -224,9 +236,9 @@ pub(crate) fn shimmer(app: &App, base: Color, cells: usize, time: Option<u64>) -
         return vec![base; cells];
     };
     let lit = shade(base, if light(app) { -0.35 } else { 0.25 });
-    let span = cells as f64 + 2.0 * SHIMMER_BAND;
-    let frame = time / SHIMMER_FRAME_MS * SHIMMER_FRAME_MS;
-    let centre = (frame % SHIMMER_SWEEP_MS) as f64 / SHIMMER_SWEEP_MS as f64 * span - SHIMMER_BAND;
+    let span = cells as f64 + SHIMMER_BAND;
+    let phase = (sample(time) % SHIMMER_SWEEP_MS) as f64 / SHIMMER_SWEEP_MS as f64;
+    let centre = span * phase - SHIMMER_BAND / 2.0;
     (0..cells)
         .map(|cell| {
             let distance = (cell as f64 - centre).abs() / (SHIMMER_BAND / 2.0);
@@ -271,7 +283,7 @@ pub(crate) fn eased(from: f64, to: f64, elapsed: u64) -> f64 {
     from + (to - from) * (1.0 - (1.0 - t).powi(3))
 }
 
-pub(crate) const EASE_MS: u64 = 300;
+pub(crate) const EASE_MS: u64 = 2 * STEP_MS;
 
 #[cfg(test)]
 mod tests {
@@ -302,8 +314,9 @@ mod tests {
             (crate::chrome::WARNING, 11),
             (crate::chrome::TEXT, 15),
             (crate::chrome::BACKGROUND, 0),
-            (rgb(0x1e, 0x4f, 0xd6), 4),
-            (rgb(0xb8, 0x38, 0x16), 1),
+            (rgb(0x00, 0x4a, 0xc6), 4),
+            (rgb(0x94, 0x37, 0x00), 1),
+            (rgb(0x92, 0x40, 0x0e), 3),
         ];
         for (color, index) in roles {
             let Color::Rgb { r, g, b } = color else {

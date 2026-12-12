@@ -22,6 +22,25 @@ use transcript_selection::{
     Scope, Scoper, TranscriptText, bubble_click, feedback_view, message_overlay, tracker,
 };
 
+thread_local! {
+    static FRAME: std::cell::Cell<Option<(crate::presentation::ShellPalette, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn begin_frame(palette: crate::presentation::ShellPalette, animate: bool) {
+    FRAME.set(Some((palette, animate)));
+}
+
+pub(crate) fn frame_palette() -> crate::presentation::ShellPalette {
+    FRAME.get().map_or_else(
+        || crate::presentation::shell_palette("dark", true),
+        |frame| frame.0,
+    )
+}
+
+pub(crate) fn frame_motion() -> bool {
+    FRAME.get().is_some_and(|frame| frame.1)
+}
+
 pub(crate) trait SceneProbe: ParentElement + Sized {
     fn scene_probe(self, _name: &str) -> Self {
         #[cfg(feature = "visual-fixture")]
@@ -61,7 +80,7 @@ pub(crate) fn disabled_button(id: String, text: &str, label: String) -> Stateful
         .aria_label(format!("{label}, unavailable"))
         .px_2()
         .py_1()
-        .rounded_sm()
+        .rounded(px(6.))
         .opacity(0.6)
         .child(text.to_owned())
 }
@@ -84,6 +103,7 @@ fn action_button_with_context(
     activate: Rc<dyn Fn(&mut App)>,
 ) -> Stateful<Div> {
     let keyboard = activate.clone();
+    let palette = frame_palette();
     div()
         .scene_probe(&id)
         .debug_selector(|| id.clone())
@@ -104,9 +124,10 @@ fn action_button_with_context(
         .tab_stop(true)
         .px_2()
         .py_1()
-        .rounded_sm()
+        .rounded(px(6.))
         .cursor_pointer()
-        .focus_visible(|style| style.shadow(desk::focus_ring()))
+        .active(move |style| style.bg(rgb(palette.selected)))
+        .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
         .child(body)
         .on_key_down(move |event, _, cx| {
             if event.keystroke.key == "enter" || event.keystroke.key == "space" {
@@ -216,7 +237,7 @@ pub fn connection_banner(
             .text_color(rgb(palette.current_ink))
             .when(primary, |button| button.font_weight(gpui::FontWeight::BOLD))
             .hover(move |style| style.bg(rgb(palette.hover)))
-            .focus_visible(|style| style.shadow(desk::focus_ring()))
+            .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
         });
     panel
         .mt_3()
@@ -449,11 +470,8 @@ pub(crate) struct ChildQuestion {
 }
 
 impl RenderOnce for ChildQuestion {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let amber = match window.appearance() {
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => 0xfed7a3,
-            _ => 0x543600,
-        };
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let amber = frame_palette().warning_ink;
         div()
             .id(format!("child-question-{}-{}", self.row.id, self.editing))
             .flex()
@@ -595,7 +613,7 @@ pub(crate) fn dot_status_badge(
     let (dot, ink) = match status {
         "Active" => (palette.success_graphic, palette.success_ink),
         "Waiting on approval" | "Waiting on input" => {
-            (palette.accent_graphic, palette.accent_graphic)
+            (palette.warning_graphic, palette.warning_ink)
         }
         "Error" => (palette.danger_graphic, palette.danger_ink),
         _ => (palette.subtle, palette.secondary_ink),
@@ -1594,7 +1612,7 @@ fn attachment_chip(
         .font_family(desk::MONO)
         .text_size(px(12.))
         .text_color(rgb(palette.secondary_ink))
-        .hover(move |style| style.text_color(rgb(palette.accent_graphic)))
+        .hover(move |style| style.text_color(rgb(palette.current_ink)))
 }
 
 fn agent_header(author: &str, palette: crate::presentation::ShellPalette) -> Div {
@@ -1757,7 +1775,9 @@ impl RenderOnce for ToolWell {
                         .text_size(px(13.))
                         .text_color(rgb(palette.secondary_ink))
                         .hover(move |style| style.text_color(rgb(palette.ink)))
-                        .focus_visible(|style| style.shadow(desk::focus_ring()))
+                        .focus_visible(move |style| {
+                            style.shadow(crate::gpui_host::shell::glow(palette))
+                        })
                         .child(label)
                         .on_key_down(move |event, _, cx| {
                             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -1852,7 +1872,9 @@ impl RenderOnce for TranscriptDisclosure {
                     .line_height(px(20.))
                     .text_color(rgb(palette.secondary_ink))
                     .hover(move |style| style.text_color(rgb(palette.ink)))
-                    .focus_visible(|style| style.shadow(desk::focus_ring()))
+                    .focus_visible(move |style| {
+                        style.shadow(crate::gpui_host::shell::glow(palette))
+                    })
                     .child(desk::glyph(
                         if open {
                             desk::Glyph::ChevronDown
@@ -2000,9 +2022,10 @@ fn scoped_markdown(
                         .child(content),
                 )
             }
-            Block::Rule { quote_depth } => {
-                quoted_reasoning_block(quote_depth, div().h(px(1.)).w_full().bg(rgb(0x888888)))
-            }
+            Block::Rule { quote_depth } => quoted_reasoning_block(
+                quote_depth,
+                div().h(px(1.)).w_full().bg(rgb(frame_palette().divider)),
+            ),
             Block::Table {
                 quote_depth,
                 alignment,
@@ -2060,7 +2083,7 @@ fn quoted_reasoning_block(depth: usize, content: impl IntoElement) -> AnyElement
             .min_w_0()
             .pl_2()
             .border_l_2()
-            .border_color(rgb(0x888888))
+            .border_color(rgb(frame_palette().divider))
             .child(block);
     }
     block.into_any_element()
@@ -2116,7 +2139,11 @@ fn reasoning_table(
                     .px_2()
                     .py_1()
                     .border_b_1()
-                    .border_color(rgb(0x888888))
+                    .when(row == 0, |cell| {
+                        cell.bg(rgb(frame_palette().chrome))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .border_color(rgb(frame_palette().divider))
                     .when(alignment.get(column) == Some(&Alignment::Center), |cell| {
                         cell.justify_center()
                     })

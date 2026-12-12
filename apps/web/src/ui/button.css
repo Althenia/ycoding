@@ -18,15 +18,17 @@
   /* A wrapped label would squeeze a two-control row instead of growing it. */
   white-space: nowrap;
   text-decoration: none;
-  transition: background-color var(--yc-dur-quick) var(--yc-ease-standard),
-    border-color var(--yc-dur-quick) var(--yc-ease-standard),
-    translate var(--yc-dur-quick) var(--yc-ease-standard);
+  transition: background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease),
+    border-color var(--yc-motion-feedback-dur) var(--yc-motion-ease),
+    color var(--yc-motion-feedback-dur) var(--yc-motion-ease),
+    box-shadow var(--yc-motion-effect-dur) var(--yc-motion-ease),
+    translate var(--yc-motion-feedback-dur) var(--yc-motion-ease);
 }
 
 @media (hover: hover) { .button:hover { background: color-mix(in srgb, var(--button-bg) 92%, var(--yc-ink) 8%); } }
 
 .button:active {
-  translate: 0 1px;
+  translate: 0 calc(1px * var(--yc-motion-travel));
 }
 
 .button[disabled] {
@@ -42,6 +44,7 @@
      contrast checks read the resolved pair from this rule. */
   background: var(--yc-accent-solid);
   color: var(--yc-on-accent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--yc-on-accent) 16%, transparent), 0 3px 10px -4px color-mix(in srgb, var(--yc-accent-solid) 56%, transparent);
 }
 
 @media (hover: hover) { .button--primary:hover:not(:disabled) { background: var(--yc-accent-solid-hover); color: var(--yc-on-accent); } }
