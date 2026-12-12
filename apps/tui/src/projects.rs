@@ -1,9 +1,9 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     dialog::style,
     terminal::{Frame, Line},
     wire,
 };
-use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;

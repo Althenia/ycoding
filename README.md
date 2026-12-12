@@ -81,7 +81,7 @@ On macOS you can also use the Desktop app from [GitHub Releases](https://github.
                 event feed -> every client
 ```
 
-- The runtime is Rust on `compio` (thread-per-core `CorePool` with `io_uring`/epoll fusion on Linux, `kqueue` on macOS, and IOCP on Windows) with incrementally maintained projections (`SessionIndex`, staged usage/analytics views) backed by `core.redb`. The terminal client uses Ratatui and Crossterm, the macOS app uses GPUI, and the browser workspace is SolidJS built with Vite. All of them speak the same v5 protocol through `ycoding-client` or the browser bindings in `apps/shared`.
+- The runtime is Rust on `compio` (thread-per-core `CorePool` with `io_uring`/epoll fusion on Linux, `kqueue` on macOS, and IOCP on Windows) with incrementally maintained projections (`SessionIndex`, staged usage/analytics views) backed by `core.redb`. The terminal client renders through iocraft on its own terminal backend (Kitty graphics for images, native clipboard through arboard), the macOS app uses GPUI, and the browser workspace is SolidJS built with Vite. All of them speak the same v5 protocol through `ycoding-client` or the browser bindings in `apps/shared`.
 - Local clients reach the runtime over MoQ on WebTransport. The browser reaches it through the relay, over MoQ on a WebSocket in both legs. The relay forwards requests and events and holds no repository, tool or model authority.
 - Bun builds, tests and bundles the TypeScript parts (web, relay Worker, extensions, release scripts). It runs no Session, tool or model request.
 - A ChatGPT Dot reaches the same runtime through the native Dots connector, a path separate from the local client connection and the relay.

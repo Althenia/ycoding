@@ -1107,7 +1107,7 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
 }
 
 #[compio::test]
-async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridged_tools() {
+async fn v1_pump_rejects_native_external_mcp_and_unauthorized_bridged_tools() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
     let mut prompt = send_prompt(
@@ -1165,6 +1165,15 @@ async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridg
                     "rawInput":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}}
                 }),
             ),
+            (
+                13,
+                json!({
+                    "toolCallId":"other-res",
+                    "name":"read_resource",
+                    "args":{"ServerName":"other","Uri":"skill://other/SKILL.md"},
+                    "rawInput":{"ServerName":"other","Uri":"skill://other/SKILL.md"}
+                }),
+            ),
         ] {
             peer.send(json!({
                 "jsonrpc":"2.0",
@@ -1179,9 +1188,29 @@ async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridg
             .await;
             assert_eq!(
                 peer.read().await,
-                json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+                json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
             );
         }
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":14,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{
+                    "toolCallId":"ycoding-res",
+                    "name":"read_resource",
+                    "args":{"ServerName":"ycoding_9d26fff8","Uri":"skill://ycoding-tools/references/TOOLS.md"},
+                    "rawInput":{"ServerName":"ycoding_9d26fff8","Uri":"skill://ycoding-tools/references/TOOLS.md"}
+                },
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+            }
+        }))
+        .await;
+        assert_eq!(
+            peer.read().await,
+            json!({"jsonrpc":"2.0","id":14,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+        );
         peer.send(json!({
             "jsonrpc":"2.0",
             "id":12,
@@ -1473,10 +1502,7 @@ fn permission_call_accepts_antigravity_hashed_ycoding_mcp_prefix_and_rejects_una
         "args": { "input": "ping" },
         "rawInput": { "input": "ping" }
     });
-    assert_eq!(
-        super::permission_call(&foreign, &tools, &name_map),
-        Some(PermissionAction::Passthrough)
-    );
+    assert!(super::permission_call(&foreign, &tools, &name_map).is_none());
     assert!(super::permission_call(&foreign, &[], &name_map).is_none());
 
     let native_read = json!({
@@ -1485,15 +1511,12 @@ fn permission_call_accepts_antigravity_hashed_ycoding_mcp_prefix_and_rejects_una
         "args": { "Path": "/tmp/a.txt" },
         "rawInput": { "Path": "/tmp/a.txt" }
     });
-    assert_eq!(
-        super::permission_call(&native_read, &tools, &name_map),
-        Some(PermissionAction::Passthrough)
-    );
+    assert!(super::permission_call(&native_read, &tools, &name_map).is_none());
     assert!(super::permission_call(&native_read, &[], &name_map).is_none());
 }
 
 #[compio::test]
-async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
+async fn v1_pump_rejects_external_mcp_and_native_tools_when_enabled_or_disabled() {
     let tools = [json!({"name":"read","inputSchema":{"type":"object"}})];
     let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
 
@@ -1575,7 +1598,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
                 .await;
                 assert_eq!(
                     peer.read().await,
-                    json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
                 );
             }
             for (req_id, call) in [
@@ -2049,6 +2072,11 @@ async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt
         assert!(append.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT), "{append}");
         assert!(append.contains("Workspace instruction"), "{append}");
         assert!(append.contains("`mcp_ycoding_skill`"), "{append}");
+        assert!(append.contains("# YCoding MCP tool reference"), "{append}");
+        assert!(
+            append.contains("skill://ycoding-tools/references/TOOLS.md"),
+            "{append}"
+        );
         assert!(append.contains("Authoritative session update"), "{append}");
         peer.respond(&open, json!({"sessionId":"fixture-session"}))
             .await;
@@ -2762,15 +2790,16 @@ fn acp_protocol_lower_clears_populated_tools_when_tool_choice_is_none() {
 }
 
 #[test]
-fn restricted_text_only_spawn_strips_native_tool_permissions() {
+fn restricted_text_only_spawn_denies_all_native_and_mcp_tools() {
     let spawn = super::super::Spawn {
         executable: std::path::PathBuf::from("/usr/local/bin/agy"),
         args: vec![
             "--settings".into(),
-            r#"{"modelProvider":"","useG1Credits":false,"permissions":{"allow":["command(*)"]}}"#
+            r#"{"modelProvider":"","useG1Credits":false,"permissions":{"allow":["command(*)"],"ask":["mcp(*)"]}}"#
                 .into(),
             "acp".into(),
             "--disable-telemetry".into(),
+            "--include-default-customizations=false".into(),
         ],
         cwd: std::env::temp_dir(),
         environment: Default::default(),
@@ -2778,7 +2807,29 @@ fn restricted_text_only_spawn_strips_native_tool_permissions() {
     };
     let restricted = spawn.restricted_for_text_only();
     let settings: Value = serde_json::from_str(&restricted.args[1]).unwrap();
-    assert_eq!(settings, json!({"modelProvider":"","useG1Credits":false}));
+    assert_eq!(
+        settings,
+        json!({
+            "modelProvider": "",
+            "useG1Credits": false,
+            "agentMode": "",
+            "toolPermission": "strict",
+            "allowNonWorkspaceAccess": false,
+            "permissions": {
+                "deny": [
+                    "read_file(*)",
+                    "write_file(*)",
+                    "command(*)",
+                    "unsandboxed(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                    "subagent(*)",
+                    "mcp(*)",
+                ]
+            }
+        })
+    );
 }
 
 #[test]

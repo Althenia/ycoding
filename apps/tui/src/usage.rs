@@ -1,10 +1,10 @@
+use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
     dialog::{FOCUSED, FOCUSED_TEXT, PANEL, Panel, Select, SelectOption},
     keymap::{DIALOG_PROMPT_SUBMIT, Keymap, SelectAction},
     terminal::{Editor, Frame, Ink, Key, Line, cell_width},
     wire,
 };
-use crossterm::style::{Attribute, Color, ContentStyle};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},

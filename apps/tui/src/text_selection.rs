@@ -1,5 +1,5 @@
+use crate::style::Color;
 use crate::terminal::{self, Frame};
-use crossterm::style::Color;
 use std::ops::Range;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -175,7 +175,7 @@ fn row_bounds(
     dialog: bool,
     row: usize,
     line: &terminal::Line,
-    cells: &[(crossterm::style::ContentStyle, String)],
+    cells: &[(crate::style::ContentStyle, String)],
 ) -> Range<usize> {
     let allowed = match (&line.selectable, unrestricted) {
         (terminal::SelectionArea::Text(range), false) => range.clone(),
@@ -197,7 +197,7 @@ fn row_bounds(
         columns.end
     }
     .min(ceiling);
-    let blank = |cell: &(crossterm::style::ContentStyle, String)| {
+    let blank = |cell: &(crate::style::ContentStyle, String)| {
         cell.1.chars().all(char::is_whitespace) && !cell.1.is_empty()
     };
     if !dialog {
@@ -220,7 +220,7 @@ fn row_bounds(
 }
 
 fn row_text(
-    cells: &[(crossterm::style::ContentStyle, String)],
+    cells: &[(crate::style::ContentStyle, String)],
     range: Range<usize>,
     skill_dollars: &[usize],
 ) -> String {
@@ -318,7 +318,7 @@ pub(crate) fn extract_lines(
 
 type Selected<'a> = (
     &'a terminal::Line,
-    Vec<(crossterm::style::ContentStyle, String)>,
+    Vec<(crate::style::ContentStyle, String)>,
     Range<usize>,
 );
 

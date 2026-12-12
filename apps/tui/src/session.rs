@@ -4,8 +4,9 @@ use crate::{
     decision::{self, Call},
     launch::{Selection, Target, random_hex},
     shell,
-    terminal::{self, Editor, Key, Terminal},
+    terminal::{self, Editor, Key},
     transcript::{Event, PAGE, Transcript},
+    ui::Terminal,
     view, wire,
 };
 use compio::time::{Interval, interval, sleep, timeout};
@@ -205,6 +206,7 @@ pub(crate) struct App {
     clipboard_serial: u64,
     clipboard_pending: bool,
     pub(crate) clipboard_notice: Option<(String, bool)>,
+    pub(crate) pictures: crate::pictures::Pictures,
     scroll_remainder: f64,
     terminal_focused: bool,
     attention_player: crate::attention::Player,
@@ -316,6 +318,7 @@ pub(crate) enum Modal {
     SessionMemory(crate::session_memory::Memory),
     Attachments(usize),
     AttachmentLoading(u64),
+    Image(crate::pictures::Preview),
     Chrome(usize),
     Projects(Box<crate::projects::Projects>),
     Swarm(crate::swarm::Page),
@@ -944,12 +947,14 @@ enum Reply {
     DotThread(crate::dot_thread::Outcome),
     Integrations(u64, io::Result<Value>),
     Attachment(String, String, u64, io::Result<Vec<u8>>),
+    Picture(String, String, io::Result<Vec<u8>>),
     Clipboard(
         u64,
         String,
         Option<String>,
         io::Result<crate::clipboard::Content>,
     ),
+    ClipboardText(io::Result<Option<String>>),
     Uploaded(u64, io::Result<Vec<Value>>),
 }
 
@@ -1228,6 +1233,7 @@ enum Action {
     OpenUrl(String),
     Attachment(String, u64),
     Clipboard,
+    ClipboardText,
     Service(Vec<crate::services::Request>),
     AntigravityLogin,
     History(crate::history::Op),
@@ -2323,6 +2329,7 @@ impl App {
             clipboard_serial: 0,
             clipboard_pending: false,
             clipboard_notice: None,
+            pictures: crate::pictures::Pictures::default(),
             scroll_remainder: 0.0,
             terminal_focused: false,
             attention_player: crate::attention::Player::default(),
@@ -3399,6 +3406,14 @@ impl App {
     }
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
+        match key {
+            Key::PasteEvent if self.draft_focused() => return self.read_clipboard(),
+            Key::PasteEvent => return Action::ClipboardText,
+            Key::Paste(ref text) if !text.is_empty() && self.clipboard_pending => {
+                return Action::None;
+            }
+            _ => {}
+        }
         let had_draft = !self.draft.text().is_empty();
         let action = self.edit_at(key, dimensions, Instant::now());
         if self.completion.is_some() {
@@ -3629,37 +3644,96 @@ impl App {
         size: (usize, usize),
         row: usize,
         col: usize,
+        context: crate::message_menu::Context,
     ) -> Option<crate::message_menu::Menu> {
         let point = view::transcript_point(self, size, (row, col), false)?;
-        let available = !crate::message_menu::items(self, &point.id).is_empty();
+        let available = !crate::message_menu::items(self, &point.id, &context).is_empty();
         available.then_some(crate::message_menu::Menu {
             id: point.id,
             at: (row, col),
             selected: 0,
+            context,
         })
+    }
+
+    fn focused_message_menu(&self, size: (usize, usize)) -> Option<crate::message_menu::Menu> {
+        let column = view::transcript_viewport(self, size)?.columns.start + 2;
+        let visible = view::visible_messages(self, size);
+        let menu = |(id, row): &(String, usize)| {
+            let context =
+                crate::message_menu::Context::message(&view::rendered_message(self, size, id));
+            (!crate::message_menu::items(self, id, &context).is_empty()).then(|| {
+                crate::message_menu::Menu {
+                    id: id.clone(),
+                    at: (*row, column),
+                    selected: 0,
+                    context,
+                }
+            })
+        };
+        self.navigation
+            .aligned
+            .as_ref()
+            .and_then(|aligned| visible.iter().find(|(id, _)| id == aligned))
+            .and_then(menu)
+            .or_else(|| visible.iter().rev().find_map(menu))
+    }
+
+    fn open_message_menu(&mut self, menu: Option<crate::message_menu::Menu>, size: (usize, usize)) {
+        self.close_message_menu();
+        if menu.is_none() {
+            return;
+        }
+        self.message_menu = menu;
+        self.announce_message_menu(size);
+    }
+
+    fn close_message_menu(&mut self) {
+        self.message_menu = None;
+        if self.notice.starts_with(crate::message_menu::NOTICE) {
+            self.status("", false);
+        }
+    }
+
+    fn announce_message_menu(&mut self, size: (usize, usize)) {
+        let (Some(placed), Some(menu)) = (
+            crate::message_menu::place(self, size),
+            self.message_menu.as_ref(),
+        ) else {
+            return;
+        };
+        let text = format!(
+            "{}{} ({} of {}) · ↑↓ choose · Enter run · Esc close",
+            crate::message_menu::NOTICE,
+            placed.items[placed.selected].describe(&menu.context),
+            placed.selected + 1,
+            placed.items.len()
+        );
+        self.status(text, false);
     }
 
     fn message_menu_key(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
         let Some(placed) = crate::message_menu::place(self, size) else {
-            self.message_menu = None;
+            self.close_message_menu();
             return None;
         };
         let last = placed.items.len() - 1;
+        let select = |app: &mut Self, index: usize| {
+            if let Some(menu) = &mut app.message_menu {
+                menu.selected = index;
+            }
+            app.announce_message_menu(size);
+            Some(Action::None)
+        };
         match key {
             Key::Escape => {
-                self.message_menu = None;
+                self.close_message_menu();
                 Some(Action::None)
             }
-            Key::Up | Key::Down => {
-                if let Some(menu) = &mut self.message_menu {
-                    menu.selected = if *key == Key::Up {
-                        placed.selected.saturating_sub(1)
-                    } else {
-                        (placed.selected + 1).min(last)
-                    };
-                }
-                Some(Action::None)
-            }
+            Key::Up => select(self, placed.selected.saturating_sub(1)),
+            Key::Down => select(self, (placed.selected + 1).min(last)),
+            Key::Home => select(self, 0),
+            Key::End => select(self, last),
             Key::Enter => Some(self.message_menu_run(placed.items[placed.selected])),
             Key::MouseDown { row, col } if placed.item_at(*row, *col).is_some() => {
                 self.pointer = None;
@@ -3672,7 +3746,7 @@ impl App {
             }
             Key::MouseMove { .. } | Key::Focus(_) | Key::ThemeMode(_) => None,
             _ => {
-                self.message_menu = None;
+                self.close_message_menu();
                 None
             }
         }
@@ -3680,11 +3754,55 @@ impl App {
 
     fn message_menu_run(&mut self, item: crate::message_menu::Item) -> Action {
         use crate::message_menu::Item;
-        let Some(menu) = self.message_menu.take() else {
+        let Some(menu) = self.message_menu.clone() else {
             return Action::None;
         };
-        if item == Item::Copy {
-            return crate::message_menu::content(self, &menu.id).map_or(Action::None, Action::Copy);
+        self.close_message_menu();
+        let context = &menu.context;
+        match item {
+            Item::Copy => {
+                return crate::message_menu::content(self, &menu.id)
+                    .map_or(Action::None, Action::Copy);
+            }
+            Item::OpenLink(index) => {
+                return context
+                    .links
+                    .get(index)
+                    .map_or(Action::None, |url| Action::OpenUrl(url.clone()));
+            }
+            Item::CopyLink(index) => {
+                return context
+                    .links
+                    .get(index)
+                    .map_or(Action::None, |url| Action::Copy(url.clone()));
+            }
+            Item::CopyTable(index) => {
+                return context
+                    .tables
+                    .get(index)
+                    .and_then(|table| {
+                        crate::message::transcript_table(
+                            &self.transcript.messages,
+                            &table.message,
+                            &table.part,
+                            table.index,
+                        )
+                    })
+                    .map_or(Action::None, |(_, markdown)| {
+                        Action::Clip(crate::history::Clip {
+                            text: markdown,
+                            success: Some("Table copied as Markdown"),
+                            failure: "Could not copy the table",
+                        })
+                    });
+            }
+            Item::Preview(index) => {
+                if let Some((picture, name)) = context.pictures.get(index) {
+                    crate::image_view::open_picture(self, picture.clone(), name);
+                }
+                return Action::None;
+            }
+            Item::Undo | Item::Edit => {}
         }
         let Some(session) = self.id.clone() else {
             return Action::None;
@@ -3836,6 +3954,7 @@ impl App {
                 Key::Wheel { .. }
                     | Key::Click { .. }
                     | Key::MouseDown { .. }
+                    | Key::MenuClick { .. }
                     | Key::MouseDrag { .. }
                     | Key::MouseMove { .. }
             )
@@ -3857,9 +3976,22 @@ impl App {
             if let Some((index, _)) = crate::message_menu::place(self, dimensions)
                 .and_then(|placed| placed.item_at(row, col))
                 && let Some(menu) = &mut self.message_menu
+                && menu.selected != index
             {
                 menu.selected = index;
+                self.announce_message_menu(dimensions);
             }
+            return Action::None;
+        }
+        if let Key::MenuClick { row, col } = key {
+            self.pointer = None;
+            self.text_selection = None;
+            let menu = view::frame(self, dimensions)
+                .lines
+                .get(row)
+                .map(|line| crate::message_menu::Context::row(line, col))
+                .and_then(|context| self.message_menu_at(dimensions, row, col, context));
+            self.open_message_menu(menu, dimensions);
             return Action::None;
         }
         let dock = matches!(key, Key::MouseDown { .. } | Key::Click { .. })
@@ -4217,6 +4349,10 @@ impl App {
                             Action::Switch,
                         );
                     }
+                    if let Some(index) = view::attachment_tray_hit(self, dimensions, row, col) {
+                        crate::image_view::open_draft(self, index);
+                        return Action::None;
+                    }
                     if view::btw_back_hit(self, dimensions, row, col)
                         && let Some(parent) = wire::field(&self.transcript.info, "parentID")
                     {
@@ -4256,6 +4392,14 @@ impl App {
                         self.open_decision(request);
                         return Action::None;
                     }
+                    if let Some((picture, name)) = frame
+                        .lines
+                        .get(row)
+                        .and_then(|line| crate::image_view::picture_at(line, col))
+                    {
+                        crate::image_view::open_picture(self, picture, &name);
+                        return Action::None;
+                    }
                     if let Some(url) = frame.lines.get(row).and_then(|line| line.link_at(col)) {
                         return Action::OpenUrl(url.to_owned());
                     }
@@ -4270,6 +4414,42 @@ impl App {
                                     && let Some(next) = crate::composer::key(self, &key)
                                 {
                                     return self.compose(next);
+                                }
+                                return Action::None;
+                            }
+                            Hit::Toggle {
+                                message,
+                                part,
+                                target,
+                            } if target.starts_with("table:") => {
+                                let copied = target
+                                    .strip_prefix("table:")
+                                    .and_then(|table| table.parse().ok())
+                                    .and_then(|table| {
+                                        crate::message::transcript_table(
+                                            &self.transcript.messages,
+                                            &message,
+                                            &part,
+                                            table,
+                                        )
+                                    });
+                                let border = frame.lines[row].text.contains('┌');
+                                if let Some((tsv, markdown)) = copied {
+                                    return Action::Clip(if border {
+                                        crate::history::Clip {
+                                            text: markdown,
+                                            success: Some("Table copied as Markdown"),
+                                            failure: "Could not copy the table",
+                                        }
+                                    } else {
+                                        crate::history::Clip {
+                                            text: tsv,
+                                            success: Some(
+                                                "Table copied as TSV · click its top border for Markdown",
+                                            ),
+                                            failure: "Could not copy the table",
+                                        }
+                                    });
                                 }
                                 return Action::None;
                             }
@@ -4321,8 +4501,13 @@ impl App {
                                 }
                             }
                         }
-                    } else if let Some(menu) = self.message_menu_at(dimensions, row, col) {
-                        self.message_menu = Some(menu);
+                    } else if let Some(menu) = self.message_menu_at(
+                        dimensions,
+                        row,
+                        col,
+                        crate::message_menu::Context::default(),
+                    ) {
+                        self.open_message_menu(Some(menu), dimensions);
                     } else if self.id.is_none()
                         && let Some(text) = frame.lines.get(row).map(|line| line.text.as_str())
                     {
@@ -4493,6 +4678,12 @@ impl App {
             }
             if self.clipboard_binding(&commands) {
                 return self.read_clipboard();
+            }
+            if commands.contains(&"input_attachment_preview")
+                && self.draft_focused()
+                && crate::image_view::open_draft(self, 0)
+            {
+                return Action::None;
             }
             if self.edit_prompt_history(&commands, dimensions)
                 || self.edit_prompt_binding(&commands, dimensions)
@@ -5031,7 +5222,23 @@ impl App {
                 return Action::None;
             }
             Modal::Attachments(selected) => {
+                let preview = self
+                    .keymap
+                    .commands(false, &key)
+                    .contains(&"dialog.attachment.preview");
                 match key {
+                    _ if preview => {
+                        if let Some((name, digest)) =
+                            crate::attachment::list(&self.transcript.messages).get(*selected)
+                        {
+                            let (name, digest) = (name.clone(), digest.clone());
+                            crate::image_view::open_picture(
+                                self,
+                                crate::graphics::Picture::Attachment(digest),
+                                &name,
+                            );
+                        }
+                    }
                     Key::Escape => self.modal = Modal::None,
                     Key::Up => *selected = selected.saturating_sub(1),
                     Key::Down => {
@@ -5053,6 +5260,10 @@ impl App {
                     }
                     _ => {}
                 }
+                return Action::None;
+            }
+            Modal::Image(_) => {
+                crate::image_view::key(self, &key);
                 return Action::None;
             }
             Modal::AttachmentLoading(_) => {
@@ -5382,7 +5593,12 @@ impl App {
                 let before = self.draft.text().clone();
                 match key {
                     Key::Paste(text) if text.is_empty() => return self.read_clipboard(),
-                    Key::Paste(text) => self.paste_content(crate::clipboard::from_text(text)),
+                    Key::Paste(text) => match crate::clipboard::from_text(text) {
+                        Ok(content) => self.paste_content(content),
+                        Err(error) => {
+                            self.clipboard_notice = Some((format!("Paste refused: {error}"), true))
+                        }
+                    },
                     key => self.draft.edit(key),
                 }
                 self.sync_slash(before != self.draft.text());
@@ -5464,6 +5680,14 @@ impl App {
                         Some(command) => self.run(command, dimensions.0),
                         None => continue,
                     }
+                }
+                "messages_menu" if session && idle => {
+                    let menu = self.focused_message_menu(dimensions);
+                    if menu.is_none() {
+                        self.status("No message with actions is visible", false);
+                    }
+                    self.open_message_menu(menu, dimensions);
+                    Action::None
                 }
                 "messages_line_up"
                 | "messages_line_down"
@@ -6267,7 +6491,8 @@ impl App {
                 crate::system::Next::Op(op) => Action::System(op),
                 crate::system::Next::Suspend => Action::Suspend,
             },
-            Command::NextMessage
+            Command::MessageMenu
+            | Command::NextMessage
             | Command::PreviousMessage
             | Command::NextUser
             | Command::PreviousUser
@@ -7586,7 +7811,24 @@ fn refresh_switcher(
     }
 }
 
+fn fetch_pictures(app: &mut App, jobs: &mut JoinSet<Reply>, client: &Client) {
+    app.pictures.scope(app.id.as_deref());
+    let Some(session) = app.id.clone() else {
+        return;
+    };
+    for digest in app.pictures.take_wanted() {
+        let client = client.clone();
+        let session = session.clone();
+        jobs.spawn(async move {
+            let result = crate::attachment::read(&client, &session, &digest).await;
+            Reply::Picture(session, digest, result)
+        });
+    }
+}
+
 fn present(terminal: &mut Terminal, app: &mut App, size: (usize, usize)) -> io::Result<()> {
+    let geometry = terminal.geometry();
+    app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
     terminal.mouse(app.settings.mouse())?;
     terminal.title(crate::system::terminal_title(app).as_deref())?;
     if terminal.paint_due() {
@@ -9289,6 +9531,7 @@ async fn connected(
             && !matches!(app.busy, Some(Mutation::Woken))
         {
             present(terminal, app, dimensions)?;
+            fetch_pictures(app, &mut jobs, client);
         }
         let mut transition: Option<Transition> = None;
         let mut paint_after: Option<(usize, usize)> = None;
@@ -9601,8 +9844,21 @@ async fn connected(
                             write(&mut jobs,client,state.session_gen,Mutation::Admitted,call);
                         }
                     }
+                    Reply::ClipboardText(result)=>{
+                        match result {
+                            Ok(Some(text)) if !text.is_empty() => {
+                                let dimensions=terminal.size()?;
+                                if let Action::Copy(text)=app.edit(Key::Paste(text),dimensions) {copy_selection(terminal,app,&text);}
+                            }
+                            Ok(_) => {}
+                            Err(error) => app.status(format!("Clipboard read failed: {error}"),true),
+                        }
+                    }
                     Reply::Clipboard(serial,epoch,id,result)=>{
                         if app.clipboard_pending && app.clipboard_serial == serial {app.clipboard_settled(&epoch,&id,result);}
+                    }
+                    Reply::Picture(session,digest,result)=>{
+                        app.pictures.loaded_for(&session,digest,result);
                     }
                     Reply::Attachment(id,epoch,serial,result)=>{
                         if app.id.as_deref()==Some(&id) && app.epoch==epoch && matches!(app.modal,Modal::AttachmentLoading(current) if current==serial) {
@@ -10252,6 +10508,13 @@ async fn connected(
                             crate::history::copied(app,&clip,result);
                         }
                         Action::Copy(text)=>copy_selection(terminal,app,&text),
+                        Action::ClipboardText=>{
+                            jobs.spawn(async move {
+                                let result = compio::runtime::spawn_blocking(crate::clipboard::read_text)
+                                    .await.map_err(io::Error::from).and_then(|result|result);
+                                Reply::ClipboardText(result)
+                            });
+                        }
                         Action::Clipboard=>{
                             let serial=app.clipboard_serial;let epoch=app.epoch.clone();let id=app.id.clone();
                             jobs.spawn(async move {
@@ -10404,6 +10667,7 @@ async fn connected(
         }
         if let Some(dimensions) = paint_after {
             present(terminal, app, dimensions)?;
+            fetch_pictures(app, &mut jobs, client);
         }
     }
 }
@@ -10846,19 +11110,8 @@ mod tests {
     }
 
     fn image_frame(app: &App) -> String {
-        let size = (110, 30);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
-        terminal
-            .draw(|target| crate::terminal::render_screen(target, &view::frame(app, size), false))
-            .unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content()
-            .chunks(size.0)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
+        crate::testing::grid(&view::frame(app, (110, 30)))
+            .rows()
             .join("\n")
     }
 
@@ -11440,8 +11693,12 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn image_ratatui_crossterm_draw_reaches_a_pty() {
-        use std::{fs::File, io::Read, os::fd::FromRawFd};
+    fn image_iocraft_draw_reaches_a_pty() {
+        use std::{
+            fs::File,
+            io::{Read, Write},
+            os::fd::FromRawFd,
+        };
         let (mut master, mut slave) = (-1, -1);
         assert_eq!(
             unsafe {
@@ -11455,7 +11712,8 @@ mod tests {
             },
             0
         );
-        let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let (mut master, mut slave) =
+            unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
         let reading = std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Err(error) = master.read_to_end(&mut bytes) {
@@ -11464,20 +11722,10 @@ mod tests {
             bytes
         });
         let app = image_app("Review ");
-        let backend = ratatui_crossterm::CrosstermBackend::new(slave);
-        let mut terminal = ratatui::Terminal::with_options(
-            backend,
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 110, 30)),
-            },
-        )
-        .unwrap();
-        terminal
-            .draw(|frame| {
-                crate::terminal::render_screen(frame, &view::frame(&app, (110, 30)), false)
-            })
+        slave
+            .write_all(&crate::ui::ansi(&view::frame(&app, (110, 30))))
             .unwrap();
-        drop(terminal);
+        drop(slave);
         let output = reading.join().unwrap();
         let mut emulator = vt100::Parser::new(30, 110, 0);
         emulator.process(&output);
@@ -11973,6 +12221,281 @@ mod tests {
     }
 
     #[test]
+    fn transcript_tables_copy_and_inline_images_open_the_preview() {
+        use crate::graphics::decode::tests::{png_bytes, solid};
+        let size = (110, 50);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let png = crate::terminal::base64(&png_bytes(&solid(64, 32, [9, 120, 200, 255])));
+        let text = format!(
+            "Results\n\n| Name | Score |\n| --- | ---: |\n| a\\|b | 1 |\n\n![chart](data:image/png;base64,{png})"
+        );
+        app.transcript.messages = vec![
+            json!({"id":"msg_user","type":"user","text":"go","time":{"created":1}}),
+            json!({"id":"msg_answer","type":"assistant","time":{"created":2,"completed":3},"content":[
+                {"type":"tool","id":"call_shot","name":"browser","state":{"status":"completed","input":{"action":"capture"},"structured":{},"content":[
+                    {"type":"text","text":"Read image"},
+                    {"type":"file","uri":format!("data:image/png;base64,{png}"),"mime":"image/png","name":"shot.png"},
+                    {"type":"file","uri":"data:image/png;base64,bm90IHBuZw==","mime":"image/svg+xml","name":"skip.svg"}
+                ]}},
+                {"type":"text","text":text}
+            ]}),
+        ];
+        let frame = view::frame(&app, size);
+        let row_of = |needle: &str| {
+            frame
+                .lines
+                .iter()
+                .position(|line| line.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let clip = |app: &mut App, row: usize| match app.edit(Key::Click { row, col: 6 }, size) {
+            Action::Clip(clip) => (clip.text, clip.success.unwrap_or_default()),
+            _ => panic!("table click did not copy"),
+        };
+        let (tsv, toast) = clip(&mut app, row_of("a|b"));
+        assert_eq!(tsv, "Name\tScore\na|b\t1");
+        assert!(toast.starts_with("Table copied as TSV"));
+        let (markdown, toast) = clip(&mut app, row_of("┌"));
+        assert_eq!(markdown, "| Name | Score |\n| --- | ---: |\n| a\\|b | 1 |");
+        assert_eq!(toast, "Table copied as Markdown");
+        let labels = frame
+            .lines
+            .iter()
+            .flat_map(|line| &line.images)
+            .filter(|slice| slice.row == 0)
+            .map(|slice| slice.label.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["shot.png", "skip.svg", "chart"]);
+        let (image_row, slice) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(row, line)| line.images.first().map(|slice| (row, slice.clone())))
+            .find(|(_, slice)| &*slice.label == "chart")
+            .unwrap();
+        assert!(matches!(slice.picture, crate::graphics::Picture::Ready(_)));
+        assert!(
+            frame.lines[image_row + usize::from(slice.rows)]
+                .text
+                .contains("▣ chart")
+        );
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: image_row,
+                    col: usize::from(slice.col)
+                },
+                size
+            ),
+            Action::None
+        ));
+        assert!(matches!(
+            &app.modal,
+            Modal::Image(preview) if preview.source == crate::pictures::Source::Picture(slice.picture.clone(), "chart".into())
+        ));
+    }
+
+    #[test]
+    fn message_menu_opens_from_keyboard_and_right_click_with_context_actions() {
+        use crate::graphics::decode::tests::{png_bytes, solid};
+        let size = (110, 50);
+        let png = crate::terminal::base64(&png_bytes(&solid(64, 32, [9, 120, 200, 255])));
+        let text = format!(
+            "See [the docs](https://example.test/docs).\n\n| Name | Score |\n| --- | ---: |\n| a | 1 |\n\n![chart](data:image/png;base64,{png})"
+        );
+        let mut app = transcript_app(
+            "ses_menu",
+            vec![
+                json!({"id":"msg_user","type":"user","text":"go","time":{"created":1}}),
+                json!({"id":"msg_answer","type":"assistant","time":{"created":2,"completed":3},"content":[{"type":"text","text":text}]}),
+            ],
+        );
+        let labels = |app: &App| {
+            let placed = crate::message_menu::place(app, size).expect("menu is open");
+            let context = &app.message_menu.as_ref().unwrap().context;
+            placed
+                .items
+                .iter()
+                .map(|item| item.label(context))
+                .collect::<Vec<_>>()
+        };
+        let choose = |app: &mut App, label: &str| {
+            let index = labels(app).iter().position(|item| item == label).unwrap();
+            app.edit(Key::Home, size);
+            for _ in 0..index {
+                app.edit(Key::Down, size);
+            }
+            app.edit(Key::Enter, size)
+        };
+
+        assert!(matches!(
+            app.edit(Key::Function(10, true), size),
+            Action::None
+        ));
+        assert_eq!(
+            app.message_menu.as_ref().map(|menu| menu.id.as_str()),
+            Some("msg_answer")
+        );
+        assert_eq!(
+            labels(&app),
+            [
+                "Copy",
+                "Open link",
+                "Copy link",
+                "Copy table",
+                "Preview image"
+            ]
+        );
+        assert_eq!(
+            app.notice,
+            "Message actions: Copy (1 of 5) · ↑↓ choose · Enter run · Esc close"
+        );
+        let header = |app: &App| {
+            view::frame(app, size).lines[..3]
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<String>()
+        };
+        assert!(header(&app).contains("Message actions: Copy (1 of 5)"));
+        app.edit(Key::Down, size);
+        assert!(
+            app.notice
+                .starts_with("Message actions: Open link https://example.test/docs (2 of 5)")
+        );
+        let frame = view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains(" Open link "))
+        );
+        assert!(header(&app).contains("Message actions: Open link https://example.test/docs"));
+        app.edit(Key::Escape, size);
+        assert!(app.message_menu.is_none());
+        assert!(app.notice.is_empty());
+        assert!(!header(&app).contains("Message actions"));
+
+        app.edit(Key::Function(10, true), size);
+        assert!(matches!(choose(&mut app, "Copy"), Action::Copy(copied) if copied == text));
+        app.edit(Key::Function(10, true), size);
+        assert!(matches!(
+            choose(&mut app, "Open link"),
+            Action::OpenUrl(url) if url == "https://example.test/docs"
+        ));
+        app.edit(Key::Function(10, true), size);
+        assert!(matches!(
+            choose(&mut app, "Copy link"),
+            Action::Copy(url) if url == "https://example.test/docs"
+        ));
+        app.edit(Key::Function(10, true), size);
+        assert!(matches!(
+            choose(&mut app, "Copy table"),
+            Action::Clip(clip) if clip.text == "| Name | Score |\n| --- | ---: |\n| a | 1 |"
+        ));
+
+        let link = locate(&app, size, "the docs");
+        app.edit(
+            Key::MenuClick {
+                row: link.0,
+                col: link.1 + 1,
+            },
+            size,
+        );
+        assert_eq!(labels(&app), ["Copy", "Open link", "Copy link"]);
+        app.edit(Key::Click { row: 0, col: 0 }, size);
+        assert!(app.message_menu.is_none());
+
+        let table = locate(&app, size, "│ a");
+        app.edit(
+            Key::MenuClick {
+                row: table.0,
+                col: table.1 + 2,
+            },
+            size,
+        );
+        assert_eq!(labels(&app), ["Copy", "Copy table"]);
+        app.edit(Key::Escape, size);
+
+        let frame = view::frame(&app, size);
+        let (image_row, slice) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| line.images.first().map(|slice| (row, slice.clone())))
+            .unwrap();
+        app.edit(
+            Key::MenuClick {
+                row: image_row,
+                col: usize::from(slice.col) + 1,
+            },
+            size,
+        );
+        assert_eq!(labels(&app), ["Copy", "Preview image"]);
+        let placed = crate::message_menu::place(&app, size).unwrap();
+        let rows = placed.y..placed.y + placed.items.len();
+        let covered = |frame: &terminal::Frame| {
+            frame.lines[rows.clone()].iter().any(|line| {
+                line.images.iter().any(|image| {
+                    let start = usize::from(image.col);
+                    start + usize::from(image.cols) > placed.x && start < placed.x + placed.width
+                })
+            })
+        };
+        let menu = app.message_menu.take();
+        assert!(
+            covered(&view::frame(&app, size)),
+            "the menu must open over image cells"
+        );
+        app.message_menu = menu;
+        let frame = view::frame(&app, size);
+        assert!(!covered(&frame));
+        assert!(frame.lines[placed.y].text.contains(" Copy"));
+        assert!(matches!(choose(&mut app, "Preview image"), Action::None));
+        assert!(matches!(
+            &app.modal,
+            Modal::Image(preview) if preview.source == crate::pictures::Source::Picture(slice.picture.clone(), "chart".into())
+        ));
+    }
+
+    #[test]
+    fn switching_sessions_keeps_each_draft_with_its_image_attachments() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_a".into()),
+        );
+        app.id = Some("ses_a".into());
+        app.draft.insert("look ");
+        app.draft.attach(vec![crate::clipboard::File {
+            name: "a.png".into(),
+            mime: "image/png",
+            bytes: vec![1, 2, 3],
+        }]);
+        app.switch("ses_b".into());
+        assert_eq!(app.draft.text(), "");
+        assert!(app.draft.images().is_empty());
+        app.draft.attach(vec![crate::clipboard::File {
+            name: "b.png".into(),
+            mime: "image/png",
+            bytes: vec![4],
+        }]);
+        app.switch("ses_a".into());
+        assert_eq!(app.draft.text(), "look [Image 1] ");
+        assert_eq!(app.draft.images()[0].name, "a.png");
+        app.switch("ses_b".into());
+        assert_eq!(app.draft.images()[0].name, "b.png");
+        assert_eq!(app.draft.attachments().len(), 1);
+    }
+
+    #[test]
     fn delivered_image_attachments_render_file_chips() {
         let mut app = App::new(
             Location {
@@ -11985,13 +12508,32 @@ mod tests {
             json!({"id":"msg_one","type":"user","text":"[Image 1] ","files":[{"name":"clipboard.png","mime":"image/png","content":{"digest":"abc"}}],"time":{"created":1}}),
             json!({"id":"msg_two","type":"user","text":"","files":[{"name":"first.jpg","mime":"image/jpeg","content":{"digest":"def"}},{"name":"second.png","mime":"image/png","content":{"digest":"ghi"}},{"mime":"image/png","content":{"digest":"jkl"}}],"time":{"created":2}}),
         ];
-        let frame = view::frame(&app, (110, 30));
+        let frame = view::frame(&app, (110, 60));
         let text = frame
             .lines
             .iter()
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        let thumbnails = frame
+            .lines
+            .iter()
+            .flat_map(|line| &line.images)
+            .filter(|slice| slice.row == 0)
+            .map(|slice| (slice.picture.clone(), slice.label.to_string()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            thumbnails,
+            ["abc", "def", "ghi", "jkl"]
+                .into_iter()
+                .zip(["clipboard.png", "first.jpg", "second.png", "jkl"])
+                .map(|(digest, name)| (
+                    crate::graphics::Picture::Attachment(digest.into()),
+                    name.to_owned()
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(app.pictures.take_wanted().len(), 4);
         for expected in [
             "[Image 1]",
             "file  clipboard.png",
@@ -12792,7 +13334,11 @@ mod tests {
             "time": {"created": 5}
         }));
         assert_eq!(
-            crate::message_menu::items(&app, "msg_pending_1"),
+            crate::message_menu::items(
+                &app,
+                "msg_pending_1",
+                &crate::message_menu::Context::default()
+            ),
             vec![crate::message_menu::Item::Copy]
         );
     }
@@ -12833,7 +13379,7 @@ mod tests {
             terminal::cells(&view::frame(&app, size).lines[moved.0], size.0)[moved.1]
                 .0
                 .background_color,
-            Some(crossterm::style::Color::DarkGrey)
+            Some(crate::style::Color::DarkGrey)
         );
 
         let anchor = locate(&app, size, &target);
@@ -15768,18 +16314,25 @@ mod tests {
         app.agents = vec![json!({"id":"build","mode":"primary"})];
         app.models = vec![json!({"providerID":"test","id":"model","enabled":true})];
         app.catalog.settle(true, None);
-        for (raw, output) in [
-            (b"\x1b[118;9u".as_slice(), json!({"text":uri})),
+        for (raw, mut source) in [
+            (
+                b"\x1b[118;9u".as_slice(),
+                crate::clipboard::Memory {
+                    text: Some(uri),
+                    ..Default::default()
+                },
+            ),
             (
                 b"\x16".as_slice(),
-                json!({"image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="}),
+                crate::clipboard::Memory {
+                    image: Some(crate::clipboard::rgba(4, 4, vec![200; 64])),
+                    ..Default::default()
+                },
             ),
         ] {
             let key = crate::terminal::decode_input(raw).pop().unwrap();
             assert!(matches!(app.edit(key, (100, 30)), Action::Clipboard));
-            let data = output.to_string();
-            let result =
-                crate::clipboard::read_with(|| crate::clipboard::parse_macos(data.as_bytes()));
+            let result = crate::clipboard::read_with(|| crate::clipboard::read_from(&mut source));
             let epoch = app.epoch.clone();
             let id = app.id.clone();
             app.clipboard_settled(&epoch, &id, result);
@@ -16177,13 +16730,13 @@ mod tests {
         std::fs::write(&unescaped, b"other").unwrap();
         std::fs::write(&other, b"wrong").unwrap();
         let uri = url::Url::from_file_path(&literal).unwrap().to_string();
-        let results =
-            [literal.to_string_lossy().into_owned(), uri].map(crate::clipboard::from_text);
+        let results = [literal.to_string_lossy().into_owned(), uri]
+            .map(|text| crate::clipboard::from_text(text).unwrap());
         let unknown = directory
             .join("unknown\\x.pdf")
             .to_string_lossy()
             .into_owned();
-        let unknown_result = crate::clipboard::from_text(unknown.clone());
+        let unknown_result = crate::clipboard::from_text(unknown.clone()).unwrap();
         std::fs::remove_file(literal).unwrap();
         std::fs::remove_file(unescaped).unwrap();
         std::fs::remove_file(other).unwrap();
@@ -16208,7 +16761,7 @@ mod tests {
             .create_new(true)
             .open(&path)
             .unwrap()
-            .write_all(b"synthetic image")
+            .write_all(b"\x89PNG\r\n\x1a\nsynthetic image")
             .unwrap();
         let mut app = App::new(
             Location {
@@ -16224,7 +16777,10 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
-        assert_eq!(app.draft.attachments()[0].bytes, b"synthetic image");
+        assert_eq!(
+            app.draft.attachments()[0].bytes,
+            b"\x89PNG\r\n\x1a\nsynthetic image"
+        );
         for key in crate::terminal::decode_input(b"\x1b[200~hello normal text\x1b[201~") {
             assert!(matches!(app.edit(key, (100, 30)), Action::None));
         }
@@ -16252,27 +16808,33 @@ mod tests {
                 app.edit(keys.into_iter().next().unwrap(), (100, 30)),
                 Action::Clipboard
             ));
-            let content = crate::clipboard::read_with(|| {
-                crate::clipboard::parse_macos(br#"{"image":"iVBORw=="}"#)
-            });
+            let mut image = crate::clipboard::Memory {
+                image: Some(crate::clipboard::rgba(1, 1, vec![1, 2, 3, 4])),
+                ..Default::default()
+            };
+            let content = crate::clipboard::read_with(|| crate::clipboard::read_from(&mut image));
             let epoch = app.epoch.clone();
             let id = app.id.clone();
             app.clipboard_settled(&epoch, &id, content);
-            assert_eq!(app.draft.attachments()[0].bytes, [137, 80, 78, 71]);
-            let before = app.draft.text().clone();
-            app.clipboard_settled(
-                &epoch,
-                &id,
-                crate::clipboard::parse_macos(br#"{"text":""}"#),
+            assert!(
+                app.draft.attachments()[0]
+                    .bytes
+                    .starts_with(b"\x89PNG\r\n\x1a\n")
             );
+            let before = app.draft.text().clone();
+            let mut empty = crate::clipboard::Memory {
+                text: Some(String::new()),
+                ..Default::default()
+            };
+            app.clipboard_settled(&epoch, &id, crate::clipboard::read_from(&mut empty));
             assert_eq!(app.draft.text(), before);
         }
     }
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn terminal_copy_and_paste_use_named_macos_pasteboard() {
-        let name = new_id("ycoding-clipboard-test").unwrap();
+    fn terminal_copy_and_paste_use_injected_clipboard_source() {
+        let mut clipboard = crate::clipboard::Memory::default();
         let mut app = App::new(
             Location {
                 directory: "/repo".into(),
@@ -16308,75 +16870,92 @@ mod tests {
         let cells = crate::terminal::cells(&frame.lines[row], size.0);
         assert_eq!(
             cells[col].0.background_color,
-            Some(crossterm::style::Color::DarkGrey)
+            Some(crate::style::Color::DarkGrey)
         );
         assert_eq!(
             cells[col + 1].0.background_color,
-            Some(crossterm::style::Color::DarkGrey)
+            Some(crate::style::Color::DarkGrey)
         );
         let mut copied = None;
         for key in crate::terminal::decode_input(b"\x03") {
             if let Action::Copy(text) = app.edit(key, size) {
-                crate::clipboard::write_macos(&text, Some(&name)).unwrap();
+                crate::clipboard::write_with(
+                    &text,
+                    |_| Ok(()),
+                    |text| {
+                        clipboard.text = Some(text.to_owned());
+                        Ok(())
+                    },
+                )
+                .unwrap();
                 copied = Some(text);
             }
         }
         assert_eq!(copied.as_deref(), Some("世界"));
         assert_eq!(
-            crate::clipboard::read_macos(Some(&name)).unwrap(),
+            crate::clipboard::read_from(&mut clipboard).unwrap(),
             crate::clipboard::Content::Text("世界".into())
         );
-        let script = r#"ObjC.import('AppKit'); function run(argv) { const b=$.NSPasteboard.pasteboardWithName(argv[0]); b.clearContents; const d=$.NSData.alloc.initWithBase64EncodedStringOptions('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',0); b.setDataForType(d,$.NSPasteboardTypePNG); }"#;
-        assert!(
-            std::process::Command::new("/usr/bin/osascript")
-                .args(["-l", "JavaScript", "-e", script, &name])
-                .status()
-                .unwrap()
-                .success()
-        );
+        clipboard.image = Some(crate::clipboard::rgba(1, 1, vec![9, 8, 7, 255]));
         for key in crate::terminal::decode_input(b"\x16") {
             assert!(matches!(app.edit(key, size), Action::Clipboard));
             let epoch = app.epoch.clone();
             let id = app.id.clone();
-            app.clipboard_settled(&epoch, &id, crate::clipboard::read_macos(Some(&name)));
+            app.clipboard_settled(&epoch, &id, crate::clipboard::read_from(&mut clipboard));
         }
-        let directory = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/share/ycoding/tasks")
-            .join(&name);
+        let directory = std::env::temp_dir().join(new_id("ycoding-clipboard-test").unwrap());
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("synthetic file.pdf");
         std::fs::write(&path, b"file data").unwrap();
-        let files = r#"ObjC.import('AppKit'); function run(argv) { const b=$.NSPasteboard.pasteboardWithName(argv[0]); b.clearContents; b.writeObjects($.NSArray.arrayWithObject($.NSURL.fileURLWithPath(argv[1]))); }"#;
-        assert!(
-            std::process::Command::new("/usr/bin/osascript")
-                .args(["-l", "JavaScript", "-e", files, &name])
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
+        clipboard.files = Some(vec![path.clone()]);
         for key in crate::terminal::decode_input(b"\x16") {
             assert!(matches!(app.edit(key, size), Action::Clipboard));
             let epoch = app.epoch.clone();
             let id = app.id.clone();
-            app.clipboard_settled(&epoch, &id, crate::clipboard::read_macos(Some(&name)));
+            app.clipboard_settled(&epoch, &id, crate::clipboard::read_from(&mut clipboard));
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
-        let cleanup = r#"ObjC.import('AppKit'); function run(argv) { $.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }"#;
-        assert!(
-            std::process::Command::new("/usr/bin/osascript")
-                .args(["-l", "JavaScript", "-e", cleanup, &name])
-                .status()
-                .unwrap()
-                .success()
-        );
         assert!(
             app.draft.attachments()[0]
                 .bytes
                 .starts_with(b"\x89PNG\r\n\x1a\n")
         );
         assert_eq!(app.draft.attachments()[1].bytes, b"file data");
+    }
+
+    #[test]
+    fn paste_event_then_bracketed_paste_attaches_the_clipboard_image_once() {
+        let mut clipboard = crate::clipboard::Memory::default();
+        clipboard.image = Some(crate::clipboard::rgba(1, 1, vec![9, 8, 7, 255]));
+        clipboard.text = Some("ignored text".into());
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let size = (100, 30);
+        let mut reads = 0;
+        for key in crate::terminal::decode_input(
+            b"\x1b]5522;type=read:status=DONE\x1b\\\x1b[200~ignored text\x1b[201~",
+        ) {
+            if matches!(app.edit(key, size), Action::Clipboard) {
+                reads += 1;
+            }
+        }
+        assert_eq!(reads, 1);
+        let epoch = app.epoch.clone();
+        let id = app.id.clone();
+        app.clipboard_settled(&epoch, &id, crate::clipboard::read_from(&mut clipboard));
+        assert_eq!(app.draft.attachments().len(), 1);
+        assert!(!app.draft.text().contains("ignored text"));
+        for key in crate::terminal::decode_input(b"\x1b[200~typed\x1b[201~") {
+            app.edit(key, size);
+        }
+        assert!(app.draft.text().ends_with("typed"));
+        assert_eq!(app.draft.attachments().len(), 1);
     }
 
     #[test]
@@ -16548,7 +17127,12 @@ mod tests {
         for key in crate::terminal::decode_input(drag.as_bytes()) {
             assert!(!matches!(app.edit(key, (100, 30)), Action::Copy(_)));
         }
-        assert!(view::frame(&app, (100, 30)).lines[row].spans.iter().any(|(style, _)| style.background_color == Some(crossterm::style::Color::DarkGrey)));
+        assert!(
+            view::frame(&app, (100, 30)).lines[row]
+                .spans
+                .iter()
+                .any(|(style, _)| style.background_color == Some(crate::style::Color::DarkGrey))
+        );
         app.draft.insert("draft selection");
         app.draft.select_all();
         assert!(
@@ -16629,7 +17213,7 @@ mod tests {
         let (style, _) = &crate::terminal::cells(line, frame.width)[0];
         assert_eq!(
             style.foreground_color,
-            Some(crossterm::style::Color::Rgb {
+            Some(crate::style::Color::Rgb {
                 r: 36,
                 g: 41,
                 b: 47
@@ -16658,7 +17242,7 @@ mod tests {
         let (style, _) = &crate::terminal::cells(line, frame.width)[0];
         assert_eq!(
             style.background_color,
-            Some(crossterm::style::Color::Rgb {
+            Some(crate::style::Color::Rgb {
                 r: 255,
                 g: 255,
                 b: 255
@@ -16666,7 +17250,7 @@ mod tests {
         );
         assert_eq!(
             style.foreground_color,
-            Some(crossterm::style::Color::Rgb {
+            Some(crate::style::Color::Rgb {
                 r: 26,
                 g: 26,
                 b: 26
@@ -20195,7 +20779,7 @@ mod tests {
         assert_eq!(consumed.label, "✓✓");
         assert_eq!(
             consumed.color,
-            crossterm::style::Color::Rgb {
+            crate::style::Color::Rgb {
                 r: 121,
                 g: 184,
                 b: 255

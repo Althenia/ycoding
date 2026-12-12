@@ -1,4 +1,3 @@
-use std::io;
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -148,10 +147,11 @@ pub(crate) struct Line {
     pub ink: Ink,
     pub hit: Option<Hit>,
     pub links: Vec<LinkSpan>,
-    pub spans: Vec<(crossterm::style::ContentStyle, String)>,
+    pub spans: Vec<(crate::style::ContentStyle, String)>,
     pub skill_dollars: Vec<usize>,
     pub selectable: SelectionArea,
     pub copy: CopyMeta,
+    pub images: Vec<crate::graphics::Slice>,
 }
 
 impl Line {
@@ -165,10 +165,31 @@ impl Line {
             skill_dollars: Vec::new(),
             selectable: SelectionArea::All,
             copy: CopyMeta::Normal,
+            images: Vec::new(),
         }
     }
     pub fn action(mut self, hit: Hit) -> Self {
         self.hit = Some(hit);
+        self
+    }
+
+    pub fn with_images(mut self, width: usize, images: Vec<crate::graphics::Slice>) -> Self {
+        self.images = images;
+        let mut spans: Vec<(crate::style::ContentStyle, String)> = Vec::new();
+        for (col, (mut style, text)) in cells(&self, width).into_iter().enumerate() {
+            if self.images.iter().any(|slice| {
+                (usize::from(slice.col)..usize::from(slice.col) + usize::from(slice.cols))
+                    .contains(&col)
+            }) {
+                style.attributes.set(crate::style::Attribute::Hidden);
+            }
+            match spans.last_mut() {
+                Some((last, value)) if *last == style => value.push_str(&text),
+                _ => spans.push((style, text)),
+            }
+        }
+        self.text = spans.iter().map(|(_, text)| text.as_str()).collect();
+        self.spans = spans;
         self
     }
 
@@ -464,8 +485,8 @@ pub(crate) fn highlight_skills(
     line.spans = cells;
 }
 
-pub(crate) fn cells(line: &Line, width: usize) -> Vec<(crossterm::style::ContentStyle, String)> {
-    use crossterm::style::{Attribute, ContentStyle};
+pub(crate) fn cells(line: &Line, width: usize) -> Vec<(crate::style::ContentStyle, String)> {
+    use crate::style::{Attribute, ContentStyle};
     let (fg, bg) = colors(line.ink);
     let mut base = ContentStyle {
         foreground_color: Some(fg),
@@ -512,7 +533,7 @@ pub(crate) fn cells(line: &Line, width: usize) -> Vec<(crossterm::style::Content
     result
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Frame {
     pub width: usize,
     pub lines: Vec<Line>,
@@ -588,6 +609,7 @@ pub(crate) enum Key {
     Wheel { up: bool, row: usize, col: usize },
     Click { col: usize, row: usize },
     MouseDown { col: usize, row: usize },
+    MenuClick { col: usize, row: usize },
     MouseDrag { col: usize, row: usize },
     MouseMove { col: usize, row: usize },
     ThemeMode(bool),
@@ -597,6 +619,15 @@ pub(crate) enum Key {
     Function(u8, bool),
     Chord(String, Mods),
     Repeat(Box<Key>),
+    PasteEvent,
+    Reply(Reply),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Reply {
+    Graphics { id: u32, ok: bool },
+    DeviceAttributes,
+    CellSize { width: u16, height: u16 },
 }
 
 impl Key {
@@ -659,10 +690,13 @@ impl Key {
             | Key::Wheel { .. }
             | Key::Click { .. }
             | Key::MouseDown { .. }
+            | Key::MenuClick { .. }
             | Key::MouseDrag { .. }
             | Key::MouseMove { .. }
             | Key::ThemeMode(_)
-            | Key::Focus(_) => None,
+            | Key::Focus(_)
+            | Key::PasteEvent
+            | Key::Reply(_) => None,
         }
     }
 }
@@ -882,6 +916,7 @@ fn mouse(sequence: &[u8]) -> Option<Key> {
     let button = button & !28;
     match (button, *end) {
         (0, b'M') => Some(Key::MouseDown { col, row }),
+        (2, b'M') => Some(Key::MenuClick { col, row }),
         (32, b'M') => Some(Key::MouseDrag { col, row }),
         (35, b'M') => Some(Key::MouseMove { col, row }),
         (64 | 65, b'M') => Some(Key::Wheel {
@@ -921,6 +956,7 @@ fn escape(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
         )
     };
     match next {
+        b'_' | b']' | b'P' => string_sequence(raw, expired),
         b'[' | b'O' => sequence(raw, expired, key_events),
         0x1b => match raw.get(2) {
             Some(b'[' | b'O') => {
@@ -962,6 +998,64 @@ fn escape(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
     }
 }
 
+const STRING_LIMIT: usize = 65_536;
+
+fn string_sequence(raw: &[u8], expired: bool) -> Scan {
+    let terminator = raw[2..]
+        .iter()
+        .enumerate()
+        .find_map(|(at, byte)| match byte {
+            0x07 => Some((2 + at, 2 + at + 1)),
+            0x1b if raw.get(2 + at + 1) == Some(&b'\\') => Some((2 + at, 2 + at + 2)),
+            _ => None,
+        });
+    let Some((body_end, end)) = terminator else {
+        return if expired && raw.len() == 2 {
+            Scan::Read(2, character(char::from(raw[1]), Mods::ALT))
+        } else if expired || raw.len() > STRING_LIMIT {
+            Scan::Drop
+        } else {
+            Scan::Wait
+        };
+    };
+    let body = &raw[2..body_end];
+    let key = match raw[1] {
+        b'_' => graphics_reply(body),
+        b']' => clipboard_event(body),
+        _ => None,
+    };
+    Scan::Read(end, key)
+}
+
+fn graphics_reply(body: &[u8]) -> Option<Key> {
+    let body = std::str::from_utf8(body.strip_prefix(b"G")?).ok()?;
+    if body.len() > 512 {
+        return None;
+    }
+    let (control, message) = body.split_once(';')?;
+    let id = control
+        .split(',')
+        .find_map(|field| field.strip_prefix("i="))?
+        .parse::<u32>()
+        .ok()?;
+    Some(Key::Reply(Reply::Graphics {
+        id,
+        ok: message == "OK",
+    }))
+}
+
+fn clipboard_event(body: &[u8]) -> Option<Key> {
+    let body = std::str::from_utf8(body.strip_prefix(b"5522;")?).ok()?;
+    let metadata = body.split(';').next().unwrap_or_default();
+    let option = |key: &str| {
+        metadata
+            .split(':')
+            .find_map(|field| field.trim().strip_prefix(key)?.trim().strip_prefix('='))
+            .map(str::trim)
+    };
+    (option("type") == Some("read") && option("status") == Some("DONE")).then_some(Key::PasteEvent)
+}
+
 fn sequence(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
     let csi = raw[1] == b'[';
     let start = if csi && raw.get(2) == Some(&b'[') {
@@ -969,9 +1063,10 @@ fn sequence(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
     } else {
         2
     };
+    let private = csi && raw.get(2) == Some(&b'?');
     let Some(end) = raw[start..]
         .iter()
-        .position(|byte| (0x40..=0x7e).contains(byte) || csi && *byte == b'$')
+        .position(|byte| (0x40..=0x7e).contains(byte) || csi && !private && *byte == b'$')
         .map(|at| start + at + 1)
     else {
         return if expired || raw.len() > 64 {
@@ -1000,6 +1095,20 @@ fn sequence(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
             *key_events = flags & 2 != 0;
         }
         None
+    } else if private && last == b'c' {
+        Some(Key::Reply(Reply::DeviceAttributes))
+    } else if private && last == b'y' && raw[..end - 1].ends_with(b"$") {
+        None
+    } else if csi && last == b't' && raw[2..end - 1].starts_with(b"6;") {
+        std::str::from_utf8(&raw[4..end - 1])
+            .ok()
+            .and_then(|params| params.split_once(';'))
+            .and_then(|(height, width)| {
+                Some(Key::Reply(Reply::CellSize {
+                    width: width.parse().ok()?,
+                    height: height.parse().ok()?,
+                }))
+            })
     } else if csi && last == b'n' && &raw[2..end - 1] == b"?997;1" {
         Some(Key::ThemeMode(false))
     } else if csi && last == b'n' && &raw[2..end - 1] == b"?997;2" {
@@ -1254,7 +1363,7 @@ const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 #[derive(Default)]
-struct Decoder {
+pub(crate) struct Decoder {
     raw: Vec<u8>,
     paste: Option<Vec<u8>>,
     overflow: bool,
@@ -1267,7 +1376,11 @@ pub(crate) fn decode_input(bytes: &[u8]) -> Vec<Key> {
 }
 
 impl Decoder {
-    fn feed(&mut self, bytes: &[u8], expired: bool) -> Vec<Key> {
+    pub(crate) fn waiting_escape(&self) -> bool {
+        self.paste.is_none() && self.raw.first() == Some(&0x1b)
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8], expired: bool) -> Vec<Key> {
         self.raw.extend_from_slice(bytes);
         let mut keys = Vec::new();
         while !self.raw.is_empty() {
@@ -1357,581 +1470,8 @@ impl Decoder {
     }
 }
 
-#[cfg(unix)]
-const MODES_ON: &[u8] = b"\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?2031h\x1b[?996n\x1b[>7u\x1b[?u\x1b[>4;1m";
-#[cfg(unix)]
-const MODES_OFF: &[u8] =
-    b"\x1b[>4;0m\x1b[<u\x1b[?2031l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l";
-
-#[cfg(unix)]
 pub(crate) const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(35);
-#[cfg(unix)]
-const INPUT_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
-#[cfg(unix)]
-pub(crate) struct Event {
-    pub tick: bool,
-    pub keys: Vec<Key>,
-}
-
-#[cfg(unix)]
-async fn wait_until(deadline: Option<std::time::Instant>) {
-    match deadline {
-        Some(deadline) => compio::time::sleep_until(deadline).await,
-        None => std::future::pending().await,
-    }
-}
-
-#[cfg(unix)]
-#[derive(Default)]
-struct PaintClock {
-    last: Option<std::time::Instant>,
-    requested: Option<std::time::Instant>,
-    pending: bool,
-    interactive: bool,
-}
-
-#[cfg(unix)]
-impl PaintClock {
-    fn request(&mut self, now: std::time::Instant) -> bool {
-        self.pending = self.next().is_some_and(|next| now < next);
-        if self.pending {
-            return false;
-        }
-        self.requested = Some(now);
-        self.interactive = false;
-        true
-    }
-
-    fn presented(&mut self, changed: bool) {
-        if let Some(requested) = self.requested.take()
-            && changed
-        {
-            self.last = Some(requested);
-        }
-    }
-
-    fn input(&mut self, keys: &[Key]) {
-        self.interactive |= keys
-            .iter()
-            .any(|key| !matches!(key, Key::Wheel { .. } | Key::Focus(_) | Key::ThemeMode(_)));
-    }
-
-    fn next(&self) -> Option<std::time::Instant> {
-        self.last.map(|last| {
-            last + if self.interactive {
-                INPUT_FRAME_INTERVAL
-            } else {
-                FRAME_INTERVAL
-            }
-        })
-    }
-
-    fn deadline(&self) -> Option<std::time::Instant> {
-        self.next().filter(|_| self.pending)
-    }
-}
-
-#[cfg(unix)]
-struct Input {
-    tty: compio::runtime::fd::PollFd<std::fs::File>,
-    decoder: Decoder,
-    last_byte: std::time::Instant,
-}
-
-#[cfg(unix)]
-impl Input {
-    fn open(inherited: std::os::fd::BorrowedFd<'_>) -> io::Result<Self> {
-        use std::os::{
-            fd::AsRawFd as _,
-            unix::{
-                ffi::OsStrExt as _,
-                fs::{MetadataExt as _, OpenOptionsExt as _},
-            },
-        };
-        let mut name = [0; libc::PATH_MAX as usize];
-        let error =
-            unsafe { libc::ttyname_r(inherited.as_raw_fd(), name.as_mut_ptr(), name.len()) };
-        if error != 0 {
-            return Err(io::Error::from_raw_os_error(error));
-        }
-        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
-        let tty = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
-            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))?;
-        let actual = tty.metadata()?;
-        let expected = std::fs::File::from(inherited.try_clone_to_owned()?).metadata()?;
-        if (actual.dev(), actual.ino(), actual.rdev())
-            != (expected.dev(), expected.ino(), expected.rdev())
-        {
-            return Err(io::Error::other(
-                "the reopened input is not the inherited terminal",
-            ));
-        }
-        Ok(Self {
-            tty: compio::runtime::fd::PollFd::new(tty)?,
-            decoder: Decoder::default(),
-            last_byte: std::time::Instant::now(),
-        })
-    }
-
-    async fn next(&mut self) -> io::Result<Vec<Key>> {
-        use futures_util::{FutureExt as _, select_biased};
-        let mut bytes = [0; 8192];
-        loop {
-            let deadline = (self.decoder.paste.is_none()
-                && self.decoder.raw.first() == Some(&0x1b))
-            .then(|| self.last_byte + std::time::Duration::from_millis(55));
-            let keys = select_biased! {
-                length = self.read(&mut bytes).fuse() => {
-                    self.last_byte = std::time::Instant::now();
-                    self.decoder.feed(&bytes[..length?], false)
-                }
-                _ = wait_until(deadline).fuse() => self.decoder.feed(&[], true),
-            };
-            if !keys.is_empty() {
-                return Ok(keys);
-            }
-        }
-    }
-
-    async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
-        use std::io::Read as _;
-        loop {
-            match (&*self.tty).read(bytes) {
-                Ok(0) => break,
-                Ok(n) => return Ok(n),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.tty.read_ready().await?;
-                }
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "terminal input closed",
-        ))
-    }
-}
-
-pub(crate) fn render_screen(target: &mut ratatui::Frame<'_>, source: &Frame, monochrome: bool) {
-    use ratatui::{
-        layout::{Constraint, Layout},
-        style::{Modifier, Style},
-        text::{Line as TextLine, Span},
-        widgets::Paragraph,
-    };
-    use ratatui_crossterm::FromCrossterm as _;
-    let area = target.area();
-    let rows = Layout::vertical(vec![Constraint::Length(1); source.lines.len()]).split(area);
-    for (line, row) in source.lines.iter().zip(rows.iter()) {
-        let (fg, bg) = colors(line.ink);
-        let mut base = Style::default();
-        if !monochrome {
-            base = base
-                .fg(ratatui::style::Color::from_crossterm(fg))
-                .bg(ratatui::style::Color::from_crossterm(bg));
-        }
-        let spans = if line.spans.is_empty() {
-            let style = if matches!(line.ink, Ink::Primary | Ink::Chrome | Ink::Selected) {
-                base.add_modifier(Modifier::BOLD)
-            } else {
-                base
-            };
-            vec![Span::styled(safe(&line.text), style)]
-        } else {
-            line.spans
-                .iter()
-                .map(|(style, text)| {
-                    let mut style = *style;
-                    if monochrome {
-                        style.foreground_color = None;
-                        style.background_color = None;
-                        style.underline_color = None;
-                    }
-                    Span::styled(safe(text), base.patch(Style::from_crossterm(style)))
-                })
-                .collect()
-        };
-        target.render_widget(Paragraph::new(TextLine::from(spans)).style(base), *row);
-    }
-    if let Some((column, row)) = source.cursor
-        && column < area.width
-        && row < area.height
-    {
-        target.set_cursor_position((area.x + column, area.y + row));
-    }
-}
-
-#[cfg(unix)]
-const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
-#[cfg(unix)]
-const SYNC_END: &[u8] = b"\x1b[?2026l";
-
-#[cfg(unix)]
-trait FrameBackend: ratatui::backend::Backend {
-    fn begin_frame(&mut self) {}
-    fn finish_frame(&mut self) -> Result<(), Self::Error> {
-        self.flush()
-    }
-    fn abort_frame(&mut self) {}
-}
-
-#[cfg(all(unix, test))]
-impl FrameBackend for ratatui::backend::TestBackend {}
-
-#[cfg(unix)]
-struct SyncBackend<W: io::Write> {
-    output: W,
-    buffer: Vec<u8>,
-    syncing: bool,
-}
-
-#[cfg(unix)]
-impl<W: io::Write> SyncBackend<W> {
-    fn new(output: W) -> Self {
-        Self {
-            output,
-            buffer: Vec::new(),
-            syncing: false,
-        }
-    }
-
-    fn drain_output(&mut self) -> io::Result<()> {
-        if !self.buffer.is_empty() {
-            let result = self.output.write_all(&self.buffer);
-            self.buffer.clear();
-            result?;
-        }
-        self.output.flush()
-    }
-
-    fn flush_if_unbuffered(&mut self) -> io::Result<()> {
-        if self.syncing {
-            Ok(())
-        } else {
-            self.drain_output()
-        }
-    }
-}
-
-#[cfg(unix)]
-impl<W: io::Write> FrameBackend for SyncBackend<W> {
-    fn begin_frame(&mut self) {
-        self.buffer.clear();
-        self.buffer.extend_from_slice(SYNC_BEGIN);
-        self.syncing = true;
-    }
-
-    fn finish_frame(&mut self) -> io::Result<()> {
-        self.syncing = false;
-        self.buffer.extend_from_slice(SYNC_END);
-        let result = self
-            .output
-            .write_all(&self.buffer)
-            .and_then(|()| self.output.flush());
-        self.buffer.clear();
-        result
-    }
-
-    fn abort_frame(&mut self) {
-        self.syncing = false;
-        self.buffer.clear();
-    }
-}
-
-#[cfg(unix)]
-impl<W: io::Write> ratatui::backend::Backend for SyncBackend<W> {
-    type Error = io::Error;
-
-    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
-    where
-        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
-    {
-        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).draw(content)
-    }
-
-    fn append_lines(&mut self, n: u16) -> io::Result<()> {
-        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).append_lines(n)?;
-        self.flush_if_unbuffered()
-    }
-
-    fn hide_cursor(&mut self) -> io::Result<()> {
-        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).hide_cursor()?;
-        self.flush_if_unbuffered()
-    }
-
-    fn show_cursor(&mut self) -> io::Result<()> {
-        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).show_cursor()?;
-        self.flush_if_unbuffered()
-    }
-
-    fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
-        self.drain_output()?;
-        ratatui_crossterm::CrosstermBackend::new(&mut self.output).get_cursor_position()
-    }
-
-    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
-        &mut self,
-        position: P,
-    ) -> io::Result<()> {
-        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).set_cursor_position(position)?;
-        self.flush_if_unbuffered()
-    }
-
-    fn clear(&mut self) -> io::Result<()> {
-        self.clear_region(ratatui::backend::ClearType::All)
-    }
-
-    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
-        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).clear_region(clear_type)?;
-        self.flush_if_unbuffered()
-    }
-
-    fn size(&self) -> io::Result<ratatui::layout::Size> {
-        ratatui_crossterm::CrosstermBackend::new(io::sink()).size()
-    }
-
-    fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
-        ratatui_crossterm::CrosstermBackend::new(&mut self.output).window_size()
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flush_if_unbuffered()
-    }
-}
-
-#[cfg(unix)]
-struct Screen<B: FrameBackend> {
-    terminal: ratatui::Terminal<B>,
-    frame: Option<Frame>,
-    monochrome: bool,
-}
-
-#[cfg(unix)]
-impl<B: FrameBackend> Screen<B> {
-    fn draw(&mut self, frame: Frame) -> Result<bool, B::Error> {
-        if self.frame.as_ref() == Some(&frame) {
-            return Ok(false);
-        }
-        self.terminal.backend_mut().begin_frame();
-        match self.paint(&frame) {
-            Ok(()) => {
-                self.terminal.backend_mut().finish_frame()?;
-                self.frame = Some(frame);
-                Ok(true)
-            }
-            Err(error) => {
-                self.terminal.backend_mut().abort_frame();
-                Err(error)
-            }
-        }
-    }
-
-    fn paint(&mut self, frame: &Frame) -> Result<(), B::Error> {
-        self.terminal.hide_cursor()?;
-        self.terminal.autoresize()?;
-        let cursor = {
-            let mut target = self.terminal.get_frame();
-            let area = target.area();
-            render_screen(&mut target, frame, self.monochrome);
-            frame
-                .cursor
-                .filter(|&(column, row)| column < area.width && row < area.height)
-                .map(|(column, row)| ratatui::layout::Position::new(area.x + column, area.y + row))
-        };
-        self.terminal.flush()?;
-        if let Some(position) = cursor {
-            self.terminal.set_cursor_position(position)?;
-            self.terminal.show_cursor()?;
-        }
-        self.terminal.swap_buffers();
-        Ok(())
-    }
-
-    fn clear(&mut self) -> Result<(), B::Error> {
-        self.terminal.clear()?;
-        self.frame = None;
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-pub(crate) struct Terminal {
-    stdout: io::Stdout,
-    screen: Screen<SyncBackend<io::Stdout>>,
-    input: Input,
-    paint_clock: PaintClock,
-    title: Option<String>,
-    mouse: bool,
-}
-
-#[cfg(unix)]
-impl Terminal {
-    pub fn require_tty() -> io::Result<()> {
-        use std::io::IsTerminal as _;
-        if !io::stdin().is_terminal()
-            || !io::stdout().is_terminal()
-            || std::env::var("TERM").as_deref() == Ok("dumb")
-        {
-            Err(io::Error::other(
-                "interactive mode needs a usable terminal on stdin and stdout",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn open() -> io::Result<Self> {
-        use crossterm::{cursor, execute, terminal};
-        use std::{io::Write as _, os::fd::AsFd as _};
-        let input = Input::open(io::stdin().as_fd())?;
-        let screen = Screen {
-            terminal: ratatui::Terminal::new(SyncBackend::new(io::stdout()))?,
-            frame: None,
-            monochrome: std::env::var_os("NO_COLOR").is_some(),
-        };
-        terminal::enable_raw_mode()?;
-        let mut owner = Self {
-            stdout: io::stdout(),
-            screen,
-            input,
-            paint_clock: PaintClock::default(),
-            title: None,
-            mouse: true,
-        };
-        execute!(
-            owner.stdout,
-            terminal::EnterAlternateScreen,
-            terminal::DisableLineWrap,
-            cursor::Hide
-        )?;
-        owner.stdout.write_all(MODES_ON)?;
-        owner.stdout.flush()?;
-        Ok(owner)
-    }
-
-    pub fn size(&self) -> io::Result<(usize, usize)> {
-        crossterm::terminal::size().map(|(cols, rows)| (usize::from(cols), usize::from(rows)))
-    }
-
-    pub async fn event(&mut self, ticks: &mut compio::time::Interval) -> io::Result<Event> {
-        use futures_util::{FutureExt as _, select_biased};
-        let paint_deadline = self.paint_clock.deadline();
-        select_biased! {
-            keys = self.input.next().fuse() => {
-                let mut keys = keys?;
-                for _ in 0..32 {
-                    let Some(next) = self.input.next().now_or_never() else { break };
-                    keys.extend(next?);
-                }
-                self.paint_clock.input(&keys);
-                Ok(Event { keys, tick: ticks.tick().now_or_never().is_some() })
-            },
-            _ = ticks.tick().fuse() => Ok(Event { tick: true, keys: Vec::new() }),
-            _ = wait_until(paint_deadline).fuse() => {
-                self.paint_clock.pending = false;
-                Ok(Event { tick: false, keys: Vec::new() })
-            }
-        }
-    }
-
-    pub fn paint_due(&mut self) -> bool {
-        self.paint_clock.request(std::time::Instant::now())
-    }
-
-    pub fn draw(&mut self, frame: Frame) -> io::Result<()> {
-        let changed = self.screen.draw(frame)?;
-        self.paint_clock.presented(changed);
-        Ok(())
-    }
-
-    pub fn title(&mut self, title: Option<&str>) -> io::Result<()> {
-        use std::io::Write as _;
-        let next = title.unwrap_or_default();
-        if self.title.as_deref() == Some(next) || (self.title.is_none() && next.is_empty()) {
-            return Ok(());
-        }
-        write!(self.stdout, "\x1b]0;{}\x07", safe(next))?;
-        self.title = Some(next.to_owned());
-        self.stdout.flush()
-    }
-
-    pub fn background(&mut self) -> io::Result<()> {
-        self.suspend(|| unsafe { libc::kill(0, libc::SIGTSTP) })
-            .map(drop)
-    }
-
-    pub fn copy(&mut self, text: &str) -> io::Result<()> {
-        use std::io::Write as _;
-        crate::clipboard::write_with(
-            text,
-            |text| {
-                let sequence = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
-                if std::env::var_os("TMUX").is_some() {
-                    write!(self.stdout, "\x1bPtmux;\x1b{sequence}\x1b\\")?;
-                } else if std::env::var_os("STY").is_some() {
-                    write!(self.stdout, "\x1bP{sequence}\x1b\\")?;
-                } else {
-                    self.stdout.write_all(sequence.as_bytes())?;
-                }
-                self.stdout.flush()
-            },
-            crate::clipboard::write_platform,
-        )
-    }
-
-    pub fn mouse(&mut self, enabled: bool) -> io::Result<()> {
-        use std::io::Write as _;
-        if self.mouse != enabled {
-            self.stdout.write_all(if enabled {
-                b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
-            } else {
-                b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
-            })?;
-            self.stdout.flush()?;
-            self.mouse = enabled;
-        }
-        Ok(())
-    }
-
-    pub fn suspend<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
-        use crossterm::{cursor, execute, style, terminal};
-        use std::io::Write as _;
-        self.stdout.write_all(MODES_OFF)?;
-        execute!(
-            self.stdout,
-            style::ResetColor,
-            style::SetAttribute(style::Attribute::Reset),
-            terminal::EnableLineWrap,
-            cursor::Show,
-            terminal::LeaveAlternateScreen
-        )?;
-        terminal::disable_raw_mode()?;
-        let result = run();
-        terminal::enable_raw_mode()?;
-        execute!(
-            self.stdout,
-            terminal::EnterAlternateScreen,
-            terminal::DisableLineWrap,
-            cursor::Hide
-        )?;
-        self.input.decoder.key_events = false;
-        self.stdout.write_all(MODES_ON)?;
-        let mouse = self.mouse;
-        self.mouse = true;
-        self.mouse(mouse)?;
-        self.stdout.flush()?;
-        self.screen.clear()?;
-        self.paint_clock = PaintClock::default();
-        Ok(result)
-    }
-}
-
-#[cfg(unix)]
 pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     bytes
@@ -1951,8 +1491,8 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn colors(ink: Ink) -> (crossterm::style::Color, crossterm::style::Color) {
-    use crossterm::style::Color;
+fn colors(ink: Ink) -> (crate::style::Color, crate::style::Color) {
+    use crate::style::Color;
     let rgb = |r, g, b| Color::Rgb { r, g, b };
     let text = rgb(242, 244, 247);
     let background = rgb(21, 24, 29);
@@ -1968,25 +1508,6 @@ fn colors(ink: Ink) -> (crossterm::style::Color, crossterm::style::Color) {
         Ink::Warning => (rgb(240, 190, 98), background),
         Ink::Composer => (text, rgb(29, 33, 40)),
         Ink::Selected => (chrome, primary),
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        use crossterm::{cursor, execute, style, terminal};
-        use std::io::Write as _;
-        let _ = self.stdout.write_all(MODES_OFF);
-        let _ = execute!(
-            self.stdout,
-            style::ResetColor,
-            style::SetAttribute(style::Attribute::Reset),
-            terminal::EnableLineWrap,
-            cursor::Show,
-            terminal::LeaveAlternateScreen
-        );
-        let _ = self.stdout.flush();
-        let _ = terminal::disable_raw_mode();
     }
 }
 
@@ -2022,409 +1543,6 @@ mod tests {
         assert_eq!(allowed_uri("src/lib.rs:3").as_deref(), Some("src/lib.rs:3"));
         assert_eq!(allowed_uri("javascript:alert(1)"), None);
         assert_eq!(allowed_uri("rm -rf /"), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ratatui_screen_preserves_cells_cursor_and_resize() {
-        let backend = ratatui::backend::TestBackend::new(8, 2);
-        let mut screen = Screen {
-            terminal: ratatui::Terminal::new(backend).unwrap(),
-            frame: None,
-            monochrome: false,
-        };
-        let frame = Frame {
-            width: 8,
-            lines: vec![
-                Line::new("A界B", Ink::Normal),
-                Line::new("next", Ink::Chrome),
-            ],
-            cursor: Some((3, 1)),
-        };
-        assert!(screen.draw(frame.clone()).unwrap());
-        let backend = screen.terminal.backend();
-        assert_eq!(backend.buffer()[(0, 0)].symbol(), "A");
-        assert_eq!(backend.buffer()[(1, 0)].symbol(), "界");
-        assert_eq!(backend.buffer()[(3, 0)].symbol(), "B");
-        assert!(backend.cursor_visible());
-        assert_eq!(
-            backend.cursor_position(),
-            ratatui::layout::Position::new(3, 1)
-        );
-        assert!(!screen.draw(frame).unwrap());
-        screen.terminal.backend_mut().resize(5, 3);
-        let resized = Frame {
-            width: 5,
-            lines: vec![Line::new("short", Ink::Normal)],
-            cursor: None,
-        };
-        assert!(screen.draw(resized.clone()).unwrap());
-        assert_eq!(screen.terminal.backend().buffer()[(4, 0)].symbol(), "t");
-        assert!(!screen.terminal.backend().cursor_visible());
-        screen.clear().unwrap();
-        assert!(screen.draw(resized).unwrap());
-        assert_eq!(screen.terminal.backend().buffer()[(4, 0)].symbol(), "t");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ratatui_crossterm_screen_emits_no_output_for_unchanged_frame() {
-        let mut output = Vec::new();
-        {
-            let backend = SyncBackend::new(&mut output);
-            let terminal = ratatui::Terminal::with_options(
-                backend,
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 8, 2)),
-                },
-            )
-            .unwrap();
-            let mut screen = Screen {
-                terminal,
-                frame: None,
-                monochrome: false,
-            };
-            let frame = Frame {
-                width: 8,
-                lines: vec![Line::new("A界B", Ink::Normal)],
-                cursor: None,
-            };
-            assert!(screen.draw(frame.clone()).unwrap());
-            let after_first = screen.terminal.backend().output.len();
-            assert!(!screen.draw(frame).unwrap());
-            assert_eq!(screen.terminal.backend().output.len(), after_first);
-        }
-        let mut parser = vt100::Parser::new(2, 8, 0);
-        parser.process(&output);
-        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "A");
-        assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "界");
-        assert_eq!(parser.screen().cell(0, 3).unwrap().contents(), "B");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn spinner_redraw_hides_cursor_and_flushes_synchronized_frame() {
-        use std::{cell::RefCell, rc::Rc};
-
-        #[derive(Default)]
-        struct FlushState {
-            pending: Vec<u8>,
-            flushes: Vec<Vec<u8>>,
-        }
-
-        #[derive(Clone, Default)]
-        struct FlushLog(Rc<RefCell<FlushState>>);
-
-        impl FlushLog {
-            fn take(&self) -> Vec<Vec<u8>> {
-                std::mem::take(&mut self.0.borrow_mut().flushes)
-            }
-        }
-
-        impl io::Write for FlushLog {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.borrow_mut().pending.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                let mut state = self.0.borrow_mut();
-                if !state.pending.is_empty() {
-                    let chunk = std::mem::take(&mut state.pending);
-                    state.flushes.push(chunk);
-                }
-                Ok(())
-            }
-        }
-
-        let log = FlushLog::default();
-        let frame_with = |glyph: &str, cursor: Option<(u16, u16)>| Frame {
-            width: 16,
-            lines: vec![
-                Line::new(format!("   ..{glyph}    shell"), Ink::Normal),
-                Line::new("   draft", Ink::Composer),
-            ],
-            cursor,
-        };
-        let first_flushes;
-        let second_flushes;
-        let hidden_flushes;
-        {
-            let backend = SyncBackend::new(log.clone());
-            let terminal = ratatui::Terminal::with_options(
-                backend,
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 16, 2)),
-                },
-            )
-            .unwrap();
-            let mut screen = Screen {
-                terminal,
-                frame: None,
-                monochrome: false,
-            };
-            assert!(screen.draw(frame_with("⠋", Some((8, 1)))).unwrap());
-            first_flushes = log.take();
-            assert!(screen.draw(frame_with("⠙", Some((8, 1)))).unwrap());
-            second_flushes = log.take();
-            assert!(screen.draw(frame_with("⠸", None)).unwrap());
-            hidden_flushes = log.take();
-        }
-
-        let mut parser = vt100::Parser::new(2, 16, 0);
-        for chunk in &first_flushes {
-            parser.process(chunk);
-        }
-        assert_eq!(parser.screen().cell(0, 5).unwrap().contents(), "⠋");
-        assert!(!parser.screen().hide_cursor());
-        assert_eq!(parser.screen().cursor_position(), (1, 8));
-
-        assert_eq!(
-            second_flushes.len(),
-            1,
-            "spinner redraw must flush atomically in one write, got {} flushes",
-            second_flushes.len()
-        );
-        let chunk = &second_flushes[0];
-        assert!(chunk.starts_with(b"\x1b[?2026h"));
-        assert!(chunk.ends_with(b"\x1b[?2026l"));
-        let hide_at = chunk
-            .windows(6)
-            .position(|window| window == b"\x1b[?25l")
-            .expect("spinner redraw must hide hardware cursor before writing cells");
-        let glyph_bytes = "⠙".as_bytes();
-        let glyph_at = chunk
-            .windows(glyph_bytes.len())
-            .position(|window| window == glyph_bytes)
-            .expect("spinner redraw must write updated glyph");
-        let show_at = chunk
-            .windows(6)
-            .position(|window| window == b"\x1b[?25h")
-            .expect("spinner redraw must restore visible composer cursor");
-        assert!(
-            hide_at < glyph_at,
-            "cursor must be hidden before drawing spinner cell"
-        );
-        assert!(
-            glyph_at < show_at,
-            "cursor must remain hidden while drawing spinner cell"
-        );
-        for byte in chunk {
-            parser.process(&[*byte]);
-            if !parser.screen().hide_cursor() {
-                assert_eq!(
-                    parser.screen().cursor_position(),
-                    (1, 8),
-                    "visible hardware cursor strayed away from composer during spinner redraw"
-                );
-            }
-        }
-        assert_eq!(parser.screen().cell(0, 5).unwrap().contents(), "⠙");
-        assert!(!parser.screen().hide_cursor());
-        assert_eq!(parser.screen().cursor_position(), (1, 8));
-
-        assert_eq!(hidden_flushes.len(), 1);
-        assert!(hidden_flushes[0].starts_with(b"\x1b[?2026h"));
-        assert!(hidden_flushes[0].ends_with(b"\x1b[?2026l"));
-        assert!(
-            !hidden_flushes[0]
-                .windows(6)
-                .any(|window| window == b"\x1b[?25h"),
-            "hidden-cursor frame must not show the cursor"
-        );
-        for byte in &hidden_flushes[0] {
-            parser.process(&[*byte]);
-            if !parser.screen().hide_cursor() {
-                assert_eq!(
-                    parser.screen().cursor_position(),
-                    (1, 8),
-                    "visible hardware cursor strayed while hiding cursor"
-                );
-            }
-        }
-        assert!(parser.screen().hide_cursor());
-        assert_eq!(parser.screen().cell(0, 5).unwrap().contents(), "⠸");
-    }
-
-    #[cfg(unix)]
-    #[compio::test]
-    async fn terminal_input_wakes_without_a_frame_tick_and_keeps_packet_order() -> io::Result<()> {
-        use std::{
-            io::Write as _,
-            os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _},
-        };
-        let (mut master, mut slave) = (-1, -1);
-        if unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
-        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
-        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
-        if unsafe { libc::tcgetattr(slave.as_raw_fd(), settings.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut settings = unsafe { settings.assume_init() };
-        unsafe { libc::cfmakeraw(&mut settings) };
-        if unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let bound = std::time::Duration::from_secs(1);
-        let mut input = Input::open(slave.as_fd())?;
-        let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
-        assert!(flags >= 0 && flags & libc::O_NONBLOCK == 0);
-
-        let timed_out = |_| io::Error::from(io::ErrorKind::TimedOut);
-        master.write_all(b"a\x1b[<64;4;8M\x1b[20")?;
-        let keys = compio::time::timeout(bound, input.next())
-            .await
-            .map_err(timed_out)??;
-        assert!(matches!(
-            keys.as_slice(),
-            [
-                Key::Char('a'),
-                Key::Wheel {
-                    up: true,
-                    col: 3,
-                    row: 7
-                }
-            ]
-        ));
-        master.write_all(b"0~\x03paste\x1b[201~b\x1b")?;
-        let keys = compio::time::timeout(bound, input.next())
-            .await
-            .map_err(timed_out)??;
-        assert!(
-            matches!(keys.as_slice(), [Key::Paste(text), Key::Char('b')] if text == "\x03paste")
-        );
-        assert!(matches!(
-            compio::time::timeout(bound, input.next())
-                .await
-                .map_err(timed_out)??
-                .as_slice(),
-            [Key::Escape]
-        ));
-
-        // Real raw PTY packets keep legacy ETX and XTerm streams unverified.
-        master.write_all(b"\x03\x03\x1b[27;5;99~")?;
-        assert_eq!(
-            compio::time::timeout(bound, input.next())
-                .await
-                .map_err(timed_out)??,
-            [Key::Ctrl('c'), Key::Ctrl('c'), Key::Ctrl('c')]
-        );
-        // A Kitty query reply establishes that omitted event types mean Press.
-        master.write_all(b"\x1b[?7u\x1b[99;5u\x1b[99;5:2u\x1b[99;5:2u")?;
-        assert_eq!(
-            compio::time::timeout(bound, input.next())
-                .await
-                .map_err(timed_out)??,
-            [Key::CtrlCPress]
-        );
-        master.write_all(b"\x1b[99;5:3u\x1b[99;5u")?;
-        assert_eq!(
-            compio::time::timeout(bound, input.next())
-                .await
-                .map_err(timed_out)??,
-            [Key::CtrlCPress]
-        );
-
-        master.write_all(b"\x1b[O\x1b[I")?;
-        assert_eq!(
-            compio::time::timeout(bound, input.next())
-                .await
-                .map_err(timed_out)??,
-            [Key::Focus(false), Key::Focus(true)]
-        );
-
-        drop(master);
-        assert_eq!(
-            compio::time::timeout(bound, input.next())
-                .await
-                .map_err(timed_out)?
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unchanged_frame_does_not_delay_next_wheel_paint() {
-        let mut clock = PaintClock::default();
-        let mut screen = Screen {
-            terminal: ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 2)).unwrap(),
-            frame: None,
-            monochrome: false,
-        };
-        let frame = Frame {
-            width: 8,
-            lines: vec![Line::new("first", Ink::Normal)],
-            cursor: None,
-        };
-        let start = std::time::Instant::now();
-        assert!(clock.request(start));
-        let changed = screen.draw(frame.clone()).unwrap();
-        assert!(changed);
-        clock.presented(changed);
-        assert!(clock.request(start + FRAME_INTERVAL));
-        let changed = screen.draw(frame).unwrap();
-        assert!(!changed);
-        clock.presented(changed);
-        clock.input(&[Key::Wheel {
-            up: false,
-            row: 0,
-            col: 0,
-        }]);
-        let wheel_time = start + FRAME_INTERVAL + std::time::Duration::from_millis(1);
-        assert!(clock.request(wheel_time));
-        let changed = screen
-            .draw(Frame {
-                width: 8,
-                lines: vec![Line::new("second", Ink::Normal)],
-                cursor: None,
-            })
-            .unwrap();
-        assert!(changed);
-        clock.presented(changed);
-        assert!(!clock.request(wheel_time + std::time::Duration::from_millis(1)));
-        assert_eq!(clock.deadline(), Some(wheel_time + FRAME_INTERVAL));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn paint_clock_coalesces_input_without_delaying_the_first_frame() {
-        let mut clock = PaintClock::default();
-        let start = std::time::Instant::now();
-        assert!(clock.request(start));
-        clock.presented(true);
-        assert!(clock.deadline().is_none());
-        let deadline = start + FRAME_INTERVAL;
-        assert!(!clock.request(start));
-        assert!(!clock.request(deadline - std::time::Duration::from_millis(1)));
-        assert_eq!(clock.deadline(), Some(deadline));
-        clock.input(&[Key::Wheel {
-            up: true,
-            row: 0,
-            col: 0,
-        }]);
-        assert_eq!(clock.deadline(), Some(deadline));
-        clock.input(&[Key::Char('a')]);
-        let interactive = start + INPUT_FRAME_INTERVAL;
-        assert_eq!(clock.deadline(), Some(interactive));
-        assert!(!clock.request(interactive - std::time::Duration::from_millis(1)));
-        assert!(clock.request(interactive));
-        clock.presented(true);
-        assert!(clock.deadline().is_none());
     }
 
     #[test]
@@ -2481,6 +1599,18 @@ mod tests {
         assert_eq!(base64(b"Ma"), "TWE=");
         assert_eq!(base64(b"Man"), "TWFu");
         assert_eq!(base64("✗ spawn".as_bytes()), "4pyXIHNwYXdu");
+    }
+
+    #[test]
+    fn right_button_press_opens_the_menu_and_its_release_is_ignored() {
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            decoder.feed(b"\x1b[<2;5;3M\x1b[<2;5;3m\x1b[<6;7;2M", false),
+            [
+                Key::MenuClick { col: 4, row: 2 },
+                Key::MenuClick { col: 6, row: 1 }
+            ]
+        );
     }
 
     #[test]
@@ -2826,30 +1956,6 @@ mod tests {
             decode(b"\x1b[200~\x1b[1;3F\x1b[201~\x1bOM"),
             [Key::Paste("\x1b[1;3F".into()), Key::Enter]
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn terminal_modes_negotiate_key_events_and_restore_in_reverse() {
-        let modes = [
-            ("\x1b[?2004h", "\x1b[?2004l"),
-            ("\x1b[?1004h", "\x1b[?1004l"),
-            ("\x1b[?1000h", "\x1b[?1000l"),
-            ("\x1b[?1002h", "\x1b[?1002l"),
-            ("\x1b[?1003h", "\x1b[?1003l"),
-            ("\x1b[?1006h", "\x1b[?1006l"),
-            ("\x1b[?2031h", "\x1b[?2031l"),
-            ("\x1b[>7u\x1b[?u", "\x1b[<u"),
-            ("\x1b[>4;1m", "\x1b[>4;0m"),
-        ];
-        let on = modes
-            .iter()
-            .map(|(on, _)| *on)
-            .collect::<String>()
-            .replace("\x1b[?2031h", "\x1b[?2031h\x1b[?996n");
-        let off = modes.iter().rev().map(|(_, off)| *off).collect::<String>();
-        assert_eq!(MODES_ON, on.as_bytes());
-        assert_eq!(MODES_OFF, off.as_bytes());
     }
 
     fn session() -> crate::session::App {

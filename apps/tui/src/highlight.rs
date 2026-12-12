@@ -1,4 +1,4 @@
-use crossterm::style::Color;
+use crate::style::Color;
 use std::sync::OnceLock;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator as _, Tree};

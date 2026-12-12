@@ -259,22 +259,49 @@
   ],
   "supplements": [
     {
-      "source": "https://github.com/joshka/tui-markdown",
-      "revision": "9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f",
-      "path": "LICENSE-APACHE",
-      "url": "https://raw.githubusercontent.com/joshka/tui-markdown/9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f/LICENSE-APACHE",
-      "file": "texts/tui-markdown-LICENSE-APACHE.txt",
-      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-      "crates": ["tui-markdown 0.3.13"]
+      "source": "https://github.com/DioxusLabs/taffy",
+      "revision": "770e10403ee96a2f484617c79faa7dc0bfe83994",
+      "path": "LICENSE.md",
+      "url": "https://raw.githubusercontent.com/DioxusLabs/taffy/770e10403ee96a2f484617c79faa7dc0bfe83994/LICENSE.md",
+      "file": "texts/taffy-license-a7083ef3dd.txt",
+      "sha256": "a7083ef3dd41a65eeb2162c2c091b0082e2724fb4c6ed029b363c7840d244ecd",
+      "crates": ["taffy 0.5.2"]
     },
     {
-      "source": "https://github.com/joshka/tui-markdown",
-      "revision": "9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f",
+      "source": "https://github.com/ccbrown/iocraft",
+      "revision": "64a3304bf3e7ac8164520fb13af933025221c16c",
+      "path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/ccbrown/iocraft/64a3304bf3e7ac8164520fb13af933025221c16c/LICENSE-APACHE",
+      "file": "texts/iocraft-LICENSE-APACHE.txt",
+      "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
+      "crates": ["iocraft 0.9.7"]
+    },
+    {
+      "source": "https://github.com/ccbrown/iocraft",
+      "revision": "64a3304bf3e7ac8164520fb13af933025221c16c",
       "path": "LICENSE-MIT",
-      "url": "https://raw.githubusercontent.com/joshka/tui-markdown/9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f/LICENSE-MIT",
-      "file": "texts/tui-markdown-LICENSE-MIT.txt",
-      "sha256": "520a93f9b172b4c8d2a7ab6f0da1f5f987eba7270ab64a02972095cd87df7fc4",
-      "crates": ["tui-markdown 0.3.13"]
+      "url": "https://raw.githubusercontent.com/ccbrown/iocraft/64a3304bf3e7ac8164520fb13af933025221c16c/LICENSE-MIT",
+      "file": "texts/iocraft-LICENSE-MIT.txt",
+      "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+      "crates": ["iocraft 0.9.7"]
+    },
+    {
+      "source": "https://github.com/DioxusLabs/dioxus",
+      "revision": "4c998d58c29f4aa28a8d0fb80507ac3fa6b3ef0c",
+      "path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/DioxusLabs/dioxus/4c998d58c29f4aa28a8d0fb80507ac3fa6b3ef0c/LICENSE-APACHE",
+      "file": "texts/generational-box-LICENSE-APACHE.txt",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "crates": ["generational-box 0.5.6"]
+    },
+    {
+      "source": "https://github.com/DioxusLabs/dioxus",
+      "revision": "4c998d58c29f4aa28a8d0fb80507ac3fa6b3ef0c",
+      "path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/DioxusLabs/dioxus/4c998d58c29f4aa28a8d0fb80507ac3fa6b3ef0c/LICENSE-MIT",
+      "file": "texts/generational-box-LICENSE-MIT.txt",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "crates": ["generational-box 0.5.6"]
     },
     {
       "source": "https://github.com/agentclientprotocol/rust-sdk",

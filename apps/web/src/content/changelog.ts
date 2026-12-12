@@ -22,6 +22,21 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.16.0",
+    date: "2026-12-09",
+    title: "TUI images, Windows remote access, and Antigravity isolation",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "The TUI can paste images and supported files from the clipboard, preview and remove draft images, and show user attachments and tool-result images in the transcript. Image display uses Kitty graphics in compatible terminals; PNG, JPEG, WebP and GIF are supported." },
+      { tag: "Added", text: "The interactive TUI runs on Windows 10 and later against a remote runtime supplied with `--server`; local runtime and service commands remain unavailable on Windows." },
+      { tag: "Added", text: "Open TUI message actions with Shift+F10, the Menu key or a right click. The menu offers link, Markdown table and image actions when applicable and announces its focused item in the Session header." },
+      { tag: "Changed", text: "The TUI renders through an iocraft-based terminal backend and copies fully selected Markdown tables as GFM, while partial table selections copy as tab-separated cells." },
+      { tag: "Changed", text: "Antigravity ACP runs in an isolated workspace with its native file, command, URL, download and subagent actions denied. Only advertised YCoding tools through the private MCP bridge are approved, and they remain subject to YCoding permissions and guardrails. Sandboxed Sessions still require approval to run the Antigravity CLI outside the sandbox." },
+      { tag: "Changed", text: "The Web workspace adapts phone and touch layouts for the companion panel, notifications, composer controls, navigation and narrow dialogs." },
+      { tag: "Fixed", text: "Antigravity ACP sends image attachments when the agent advertises image prompt support instead of always replacing them with notices." },
+    ],
+  },
+  {
     version: "0.15.6",
     date: "2026-12-09",
     title: "Antigravity quota, relay transfer abort without replay, scoped usage totals, offline store compaction, and runtime liveness recovery",

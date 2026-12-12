@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use compio::{
     BufResult,
     io::{AsyncRead, AsyncWriteExt},

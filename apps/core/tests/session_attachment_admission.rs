@@ -6,7 +6,9 @@ use std::{
 };
 use ycoding_core::resources::{attachment_store::Store, image::Limits};
 use ycoding_core::session::{
-    attachment_admission::{Input, MAX_ATTACHMENT_BYTES, MaterializeError, detect},
+    attachment_admission::{
+        Input, MAX_ATTACHMENT_BYTES, MaterializeError, detect, materialize_upload,
+    },
     pending::Request,
     store::Service,
 };
@@ -15,6 +17,9 @@ use ycoding_schema::{
     session_message, session_pending, stringify_json,
 };
 
+#[path = "attachment_support/mod.rs"]
+#[allow(dead_code)]
+mod attachments;
 #[path = "session_support/mod.rs"]
 mod support;
 
@@ -279,6 +284,136 @@ fn image_attachments_are_normalized_to_the_location_limits() {
         error_with(&sessions, &store, refused, &temp.uri("portrait.png"))
             .contains("exceeding configured limits")
     );
+}
+
+fn stored_blobs(root: &Path) -> usize {
+    fs::read_dir(root.join("attachments/sha256")).map_or(0, |shards| {
+        shards
+            .map(|shard| shard.unwrap().path())
+            .filter(|shard| shard.is_dir())
+            .flat_map(|shard| fs::read_dir(shard).unwrap())
+            .filter(|entry| {
+                let entry = entry.as_ref().unwrap();
+                entry.file_type().unwrap().is_file()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.len() == 64)
+            })
+            .count()
+    })
+}
+
+fn upload_input(name: &str) -> Input {
+    Input {
+        uri: "ycoding-upload://1b4e28ba-2fa1-4d3b-9b5a-3f2b8f6c9d10".into(),
+        name: Some(name.into()),
+        description: None,
+        mention: None,
+    }
+}
+
+#[test]
+fn inline_and_uploaded_images_keep_exact_bytes_and_share_one_stored_copy() {
+    let temp = Temp::new();
+    let store = Store::new(temp.0.join("data")).unwrap();
+    let sessions = Service::new(support::store().client());
+    let images = attachments::images();
+    for (name, mime, bytes) in &images {
+        let uri = format!("data:{mime};base64,{}", attachments::base64(bytes));
+        let (inline, stored) = materialize(&sessions, &store, &uri).unwrap();
+        assert_eq!(inline.mime, (*mime).into(), "{name}");
+        assert_eq!(&stored, bytes, "{name}: inline bytes are stored unchanged");
+        let uploaded =
+            materialize_upload(&store, Limits::default(), bytes.clone(), upload_input(name))
+                .unwrap();
+        assert_eq!(uploaded.content, inline.content, "{name}: one digest");
+        assert_eq!(uploaded.mime, (*mime).into(), "{name}");
+        assert_eq!(uploaded.name, Some((*name).into()));
+        assert_eq!(&store.read(&uploaded.content).unwrap(), bytes, "{name}");
+        let again =
+            materialize_upload(&store, Limits::default(), bytes.clone(), upload_input(name))
+                .unwrap();
+        assert_eq!(again, uploaded, "{name}: re-admission is stable");
+    }
+    let gif = &images
+        .iter()
+        .find(|image| image.1 == "image/gif")
+        .unwrap()
+        .2;
+    assert_eq!(
+        gif.windows(2)
+            .filter(|window| window == &[0x2c, 0x00])
+            .count(),
+        2,
+        "the animated fixture keeps both frames"
+    );
+    assert_eq!(stored_blobs(&temp.0.join("data")), images.len());
+}
+
+#[test]
+fn uploaded_images_follow_the_same_normalization_and_byte_limit_as_inline_input() {
+    let temp = Temp::new();
+    let store = Store::new(temp.0.join("data")).unwrap();
+    let sessions = Service::new(support::store().client());
+    let portrait = include_bytes!("../src/resources/image/portrait.png").to_vec();
+    let limits = Limits {
+        max_width: 8,
+        max_height: 8,
+        ..Limits::default()
+    };
+    let inline = sessions
+        .materialize_attachment(
+            &store,
+            limits,
+            input(&format!(
+                "data:image/png;base64,{}",
+                attachments::base64(&portrait)
+            )),
+        )
+        .unwrap();
+    let uploaded =
+        materialize_upload(&store, limits, portrait.clone(), upload_input("p.png")).unwrap();
+    assert_eq!(uploaded.content, inline.content);
+    assert_eq!(uploaded.mime, inline.mime);
+    assert_ne!(store.read(&uploaded.content).unwrap(), portrait);
+    let refused = Limits {
+        auto_resize: false,
+        ..limits
+    };
+    assert!(matches!(
+        materialize_upload(&store, refused, portrait, upload_input("p.png")),
+        Err(MaterializeError::Attachment(message)) if message.contains("exceeding configured limits")
+    ));
+    let before = stored_blobs(&temp.0.join("data"));
+    let uri = "ycoding-upload://1b4e28ba-2fa1-4d3b-9b5a-3f2b8f6c9d10";
+    assert_eq!(
+        materialize_upload(
+            &store,
+            Limits::default(),
+            vec![b'x'; MAX_ATTACHMENT_BYTES + 1],
+            upload_input("big.txt")
+        ),
+        Err(MaterializeError::Attachment(format!(
+            "Attachment exceeds the {MAX_ATTACHMENT_BYTES} byte limit: {uri}"
+        )))
+    );
+    let oversized = format!(
+        "data:text/plain;base64,{}",
+        attachments::base64(&vec![b'x'; MAX_ATTACHMENT_BYTES + 1])
+    );
+    assert!(error(&sessions, &store, &oversized).starts_with(&format!(
+        "Attachment exceeds the {MAX_ATTACHMENT_BYTES} byte limit"
+    )));
+    assert_eq!(stored_blobs(&temp.0.join("data")), before);
+    let limit = materialize_upload(
+        &store,
+        Limits::default(),
+        vec![b'x'; MAX_ATTACHMENT_BYTES],
+        upload_input("limit.txt"),
+    )
+    .unwrap();
+    assert_eq!(limit.content.bytes.get(), MAX_ATTACHMENT_BYTES as i64);
 }
 
 fn error_with(sessions: &Service, store: &Store, limits: Limits, uri: &str) -> String {

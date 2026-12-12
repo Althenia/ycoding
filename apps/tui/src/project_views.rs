@@ -893,7 +893,7 @@ impl Projects {
         tick: usize,
     ) -> Option<(u16, u16)> {
         let (width, height) = size;
-        let mut tail: Vec<Vec<(String, crossterm::style::Color)>> = Vec::new();
+        let mut tail: Vec<Vec<(String, crate::style::Color)>> = Vec::new();
         if self.view == View::Settings
             && let Some(project) = self.project_ref()
         {

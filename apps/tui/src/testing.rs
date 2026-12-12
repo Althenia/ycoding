@@ -1,5 +1,5 @@
+use crate::style::Color;
 use crate::terminal::{self, Frame};
-use crossterm::style::{Attribute, Color};
 
 pub(crate) fn hex(color: Option<Color>) -> String {
     match color {
@@ -8,24 +8,127 @@ pub(crate) fn hex(color: Option<Color>) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct GridCell {
+    text: Option<String>,
+    pub fg: iocraft::Color,
+    pub bg: iocraft::Color,
+    pub bold: bool,
+}
+
+impl GridCell {
+    pub(crate) fn symbol(&self) -> &str {
+        self.text.as_deref().unwrap_or(" ")
+    }
+}
+
+pub(crate) struct Grid {
+    pub width: usize,
+    pub height: usize,
+    cells: Vec<GridCell>,
+}
+
+impl std::ops::Index<(u16, u16)> for Grid {
+    type Output = GridCell;
+
+    fn index(&self, (x, y): (u16, u16)) -> &GridCell {
+        &self.cells[usize::from(y) * self.width + usize::from(x)]
+    }
+}
+
+impl Grid {
+    pub(crate) fn from_canvas(canvas: &iocraft::Canvas) -> Self {
+        let mut cells = Vec::with_capacity(canvas.width() * canvas.height());
+        for y in 0..canvas.height() {
+            for x in 0..canvas.width() {
+                let cell = canvas.cell(x, y).expect("cell inside the canvas");
+                let style = cell.text_style();
+                cells.push(GridCell {
+                    text: cell.text().map(str::to_owned),
+                    fg: style
+                        .and_then(|style| style.color)
+                        .unwrap_or(iocraft::Color::Reset),
+                    bg: cell.background_color.unwrap_or(iocraft::Color::Reset),
+                    bold: style.is_some_and(|style| style.weight == iocraft::Weight::Bold),
+                });
+            }
+        }
+        Self {
+            width: canvas.width(),
+            height: canvas.height(),
+            cells,
+        }
+    }
+
+    pub(crate) fn cell(&self, (x, y): (u16, u16)) -> Option<&GridCell> {
+        (usize::from(x) < self.width && usize::from(y) < self.height).then(|| &self[(x, y)])
+    }
+
+    pub(crate) fn row(&self, y: usize) -> &[GridCell] {
+        &self.cells[y * self.width..(y + 1) * self.width]
+    }
+
+    pub(crate) fn rows(&self) -> Vec<String> {
+        (0..self.height)
+            .map(|y| self.row(y).iter().map(GridCell::symbol).collect())
+            .collect()
+    }
+}
+
+pub(crate) fn grid(frame: &Frame) -> Grid {
+    Grid::from_canvas(&crate::ui::render(frame))
+}
+
+pub(crate) fn draw(frame: &Frame, monochrome: bool) -> Grid {
+    if monochrome {
+        self::monochrome(frame)
+    } else {
+        grid(frame)
+    }
+}
+
+pub(crate) fn monochrome(frame: &Frame) -> Grid {
+    let mut grid = grid(frame);
+    for cell in &mut grid.cells {
+        cell.fg = iocraft::Color::Reset;
+        cell.bg = iocraft::Color::Reset;
+    }
+    grid
+}
+
+pub(crate) fn rgb(color: Color) -> iocraft::Color {
+    crate::ui::color(color)
+}
+
+fn canvas_hex(color: iocraft::Color) -> String {
+    match color {
+        iocraft::Color::Rgb { r, g, b } => format!("{r:02x}{g:02x}{b:02x}"),
+        _ => "??????".into(),
+    }
+}
+
 pub(crate) fn encode(frame: &Frame, (x, y, w, h): (usize, usize, usize, usize)) -> String {
+    let grid = grid(frame);
     let mut out = vec![format!("panel {x} {y} {w} {h}")];
-    for line in &frame.lines[y..y + h] {
-        let cells = terminal::cells(line, frame.width)[x..x + w].to_vec();
-        let text = cells.iter().map(|(_, t)| t.as_str()).collect::<String>();
+    for row in y..y + h {
+        let cells = &grid.row(row)[x..x + w];
+        let text = cells
+            .iter()
+            .filter_map(|cell| cell.text.as_deref())
+            .collect::<String>();
         out.push(format!("|{}", text.trim_end()));
         let mut runs: Vec<(String, usize)> = Vec::new();
-        for (style, text) in cells.iter().filter(|(_, t)| !t.is_empty()) {
-            let blank = text == " ";
-            let bold = !blank && style.attributes.has(Attribute::Bold);
+        for cell in cells.iter().filter(|cell| cell.text.is_some()) {
+            let blank = cell.symbol() == " ";
+            let bold = !blank && cell.bold;
             let key = format!(
                 "{}/{}{}",
                 if blank {
                     "-".into()
                 } else {
-                    hex(style.foreground_color)
+                    canvas_hex(cell.fg)
                 },
-                hex(style.background_color),
+                canvas_hex(cell.bg),
                 if bold { "b" } else { "" }
             );
             match runs.last_mut() {

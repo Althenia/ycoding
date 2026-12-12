@@ -13,7 +13,7 @@ use std::{
 use ycoding_ai::llm;
 use ycoding_schema::model;
 
-const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"permissions":{"allow":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)","mcp(*)"],"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]}}"#;
+const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","unsandboxed(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)"],"ask":["mcp(*)"]}}"#;
 const DISCOVERY_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false}"#;
 
 #[derive(Clone)]
@@ -29,7 +29,6 @@ struct Bound {
     agent: ycoding_schema::agent::Id,
     selection: model::Ref,
     slug: String,
-    cwd: Option<PathBuf>,
     spawn: acp::Spawn,
     conversation: acp::Conversation,
 }
@@ -58,11 +57,10 @@ impl Host {
         &self,
         selection: &model::Ref,
         slug: &str,
-        cwd: Option<&Path>,
         context: &Context,
     ) -> Result<i64, Error> {
         let selection = selected_options(selection, slug)?;
-        let host = self.host(cwd).await?;
+        let host = self.host().await?;
         // Capacity probes also run from Session ingress (`session.compact`,
         // `session.switchModel`) on the thread serving the client connection. The probe owns
         // an `agy acp` process whose I/O tasks stay on the spawning thread, so it runs on the
@@ -81,10 +79,9 @@ impl Host {
         selection: &model::Ref,
         slug: &str,
         link: &Arc<()>,
-        cwd: Option<&Path>,
         context: &Context,
         run: &mut Run,
-    ) -> Result<(llm::Model, i64), Error> {
+    ) -> Result<(llm::Model, i64, bool), Error> {
         let options = selected_options(selection, slug)?;
         if !run.0.as_ref().is_some_and(|bound| {
             bound.executable == self.executable
@@ -92,9 +89,8 @@ impl Host {
                 && bound.agent == context.agent
                 && &bound.selection == selection
                 && bound.slug == slug
-                && bound.cwd.as_deref() == cwd
         }) {
-            let spawn = spawn(&self.executable, cwd).await?;
+            let spawn = spawn(&self.executable).await?;
             run.cancel().await;
             run.0 = Some(Bound {
                 executable: self.executable.clone(),
@@ -102,7 +98,6 @@ impl Host {
                 agent: context.agent.clone(),
                 selection: selection.clone(),
                 slug: slug.to_owned(),
-                cwd: cwd.map(Path::to_path_buf),
                 spawn,
                 conversation: acp::Conversation::default(),
             });
@@ -118,9 +113,9 @@ impl Host {
         .map_err(acp_error)
     }
 
-    async fn host(&self, cwd: Option<&Path>) -> Result<acp::Host, Error> {
+    async fn host(&self) -> Result<acp::Host, Error> {
         Ok(acp::Host::new(
-            spawn(&self.executable, cwd).await?,
+            spawn(&self.executable).await?,
             self.runtime.clone(),
             self.policy.clone(),
         ))
@@ -175,30 +170,22 @@ async fn inspect(
     Ok((tier, inspection.capacity))
 }
 
-async fn spawn(executable: &Path, cwd: Option<&Path>) -> Result<acp::Spawn, Error> {
-    spawn_with_settings(executable, cwd, SESSION_SETTINGS).await
+async fn spawn(executable: &Path) -> Result<acp::Spawn, Error> {
+    spawn_with_settings(executable, SESSION_SETTINGS).await
 }
 
 async fn spawn_discovery(executable: &Path) -> Result<acp::Spawn, Error> {
-    spawn_with_settings(executable, None, DISCOVERY_SETTINGS).await
+    spawn_with_settings(executable, DISCOVERY_SETTINGS).await
 }
 
-async fn spawn_with_settings(
-    executable: &Path,
-    cwd: Option<&Path>,
-    settings: &str,
-) -> Result<acp::Spawn, Error> {
-    let requested = cwd.filter(|dir| dir.is_absolute()).map(Path::to_path_buf);
+async fn spawn_with_settings(executable: &Path, settings: &str) -> Result<acp::Spawn, Error> {
     let (cwd, lifetime): (PathBuf, Option<Arc<dyn Send + Sync>>) =
-        crate::exec::spawn_blocking(move || match requested.filter(|dir| dir.is_dir()) {
-            Some(dir) => Ok((dir, None)),
-            None => {
-                let scratch = Arc::new(crate::resources::downstream::IsolatedWorkspace::new(
-                    "ycoding-antigravity-",
-                )?);
-                let dir = scratch.path().to_owned();
-                Ok::<_, std::io::Error>((dir, Some(scratch as Arc<dyn Send + Sync>)))
-            }
+        crate::exec::spawn_blocking(move || {
+            let scratch = Arc::new(crate::resources::downstream::IsolatedWorkspace::new(
+                "ycoding-antigravity-",
+            )?);
+            let dir = scratch.path().to_owned();
+            Ok::<_, std::io::Error>((dir, Some(scratch as Arc<dyn Send + Sync>)))
         })
         .await
         .ok()
@@ -206,9 +193,15 @@ async fn spawn_with_settings(
         .ok_or(Error::ConfinementUnavailable)?;
     Ok(acp::Spawn {
         executable: executable.to_owned(),
-        args: ["--settings", settings, "acp", "--disable-telemetry"]
-            .map(str::to_owned)
-            .into(),
+        args: [
+            "--settings",
+            settings,
+            "acp",
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+        ]
+        .map(str::to_owned)
+        .into(),
         cwd,
         environment: environment().collect(),
         lifetime,
@@ -297,7 +290,7 @@ mod real_metadata_test {
     async fn real_neon_low_metadata_capacity() {
         let executable = super::super::executable(&std::env::var_os("PATH").unwrap())
             .expect("official CLI unavailable");
-        let spawn = spawn(&executable, None).await.expect("sandbox unavailable");
+        let spawn = spawn(&executable).await.expect("sandbox unavailable");
         let mut command = compio::process::Command::new(&spawn.executable);
         command
             .args(&spawn.args)
@@ -377,37 +370,46 @@ mod tests {
     use super::*;
 
     #[compio::test]
-    async fn spawn_uses_session_directory_and_enables_all_tools() {
-        let workspace =
-            crate::resources::downstream::IsolatedWorkspace::new("ycoding-antigravity-test-")
-                .unwrap();
+    async fn spawn_uses_isolated_workspace_and_denies_native_tools() {
         let executable = Path::new("/usr/local/bin/agy");
-        let launched = spawn(executable, Some(workspace.path())).await.unwrap();
-        assert_eq!(launched.cwd, workspace.path());
-        assert!(launched.lifetime.is_none());
-        assert_eq!(
-            launched.args,
-            vec!["--settings", SESSION_SETTINGS, "acp", "--disable-telemetry"]
-        );
-        assert!(!launched.args.iter().any(|arg| arg == "--sandbox"));
-        assert!(
-            !launched
-                .args
-                .iter()
-                .any(|arg| arg == "--include-default-customizations=false")
-        );
-    }
-
-    #[compio::test]
-    async fn spawn_falls_back_to_isolated_workspace_when_cwd_is_none() {
-        let executable = Path::new("/usr/local/bin/agy");
-        let launched = spawn(executable, None).await.unwrap();
+        let launched = spawn(executable).await.unwrap();
         assert!(launched.cwd.is_absolute());
         assert!(launched.cwd.is_dir());
         assert!(launched.lifetime.is_some());
         assert_eq!(
             launched.args,
-            vec!["--settings", SESSION_SETTINGS, "acp", "--disable-telemetry"]
+            vec![
+                "--settings",
+                SESSION_SETTINGS,
+                "acp",
+                "--disable-telemetry",
+                "--include-default-customizations=false",
+            ]
+        );
+        assert!(!launched.args.iter().any(|arg| arg == "--sandbox"));
+        let settings: serde_json::Value = serde_json::from_str(&launched.args[1]).unwrap();
+        assert_eq!(settings["modelProvider"], "");
+        assert_eq!(settings["useG1Credits"], false);
+        assert_eq!(settings["agentMode"], "");
+        assert_eq!(settings["toolPermission"], "strict");
+        assert_eq!(settings["allowNonWorkspaceAccess"], false);
+        assert!(settings["permissions"].get("allow").is_none());
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!([
+                "read_file(*)",
+                "write_file(*)",
+                "command(*)",
+                "unsandboxed(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "subagent(*)",
+            ])
+        );
+        assert_eq!(
+            settings["permissions"]["ask"],
+            serde_json::json!(["mcp(*)"])
         );
     }
 
@@ -424,7 +426,8 @@ mod tests {
                 "--settings",
                 DISCOVERY_SETTINGS,
                 "acp",
-                "--disable-telemetry"
+                "--disable-telemetry",
+                "--include-default-customizations=false",
             ]
         );
         assert!(!launched.args[1].contains("permissions"));

@@ -1,6 +1,6 @@
 use crate::keymap::{Keymap, SelectAction};
+use crate::style::{Attribute, Color, ContentStyle};
 use crate::terminal::{self, Editor, Frame, Key, Line};
-use crossterm::style::{Attribute, Color, ContentStyle};
 
 pub(crate) const PANEL_WIDTH: usize = 98;
 pub(crate) const INSET_RIGHT: usize = 3;
@@ -858,6 +858,7 @@ pub(crate) fn overlay(frame: &mut Frame, panel: Panel) {
         line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
         line.spans = spans;
         line.hit = None;
+        line.images.clear();
     }
     frame.cursor = panel
         .cursor
@@ -924,15 +925,7 @@ mod tests {
             };
             let position = (panel.panel.x, panel.panel.y);
             overlay(&mut frame, panel.panel);
-            let mut display = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
-                size.0 as u16,
-                size.1 as u16,
-            ))
-            .unwrap();
-            display
-                .draw(|target| terminal::render_screen(target, &frame, true))
-                .unwrap();
-            let buffer = display.backend().buffer();
+            let buffer = &crate::testing::draw(&frame, true);
             assert_eq!(
                 buffer
                     .cell(((position.0 + 6) as u16, (position.1 + option) as u16))
@@ -963,24 +956,13 @@ mod tests {
             lines: panel.lines,
             cursor: None,
         };
-        let mut display =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 24)).unwrap();
-        display
-            .draw(|target| terminal::render_screen(target, &frame, true))
-            .unwrap();
-        let buffer = display.backend().buffer();
+        let buffer = &crate::testing::draw(&frame, true);
         let row = (0..32)
             .map(|x| buffer.cell((x, 10)).unwrap().symbol())
             .collect::<String>();
         assert!(row.contains("Open the selec…"), "{row}");
         assert!(row.ends_with("⌃x c      "), "{row}");
-        assert!(
-            buffer
-                .cell((6, 10))
-                .unwrap()
-                .modifier
-                .contains(ratatui::style::Modifier::BOLD)
-        );
+        assert!(buffer.cell((6, 10)).unwrap().bold);
         assert_eq!(select.hit(&view, 10, palette_viewport(size.1)), Some(0));
         let mut select = select;
         assert!(matches!(

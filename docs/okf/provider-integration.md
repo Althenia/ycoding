@@ -53,17 +53,13 @@ A managed Claude Code account whose model carries the package `@ycoding-ai/ai/pr
 
 YCoding starts `claude-agent-acp` and `claude` from `PATH` on macOS and Linux only, and its ACP client answers a Claude Code permission request with `allow_once` only for a call on the `ycoding` server that is on the YCoding Session's authorized tool list and with `reject_once` for any other call.[^acp-contract]
 
-Antigravity over ACP is the default Antigravity route, and `agy` runs its inner loop and its own native tools in the working directory of the YCoding Session, or in an isolated temporary directory when no working directory exists.[^arch-doc][^acp-contract]
+Antigravity over ACP is the default Antigravity route: `agy` runs its inner loop in a fresh empty mode-`0700` isolated temporary workspace with `--include-default-customizations=false` and native tools denied in session settings, the provider is suspended on each YCoding MCP tool call, and YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc][^acp-contract]
 
-On that route, calls through the `ycoding` MCP bridge run in YCoding, while the file, command, URL, subagent, and other-MCP tools of `agy` run in the `agy` process.[^arch-doc]
+The settings that YCoding passes to `agy` set `agentMode` to `""`, `toolPermission` to `"strict"`, and `allowNonWorkspaceAccess` to `false`, deny `read_file(*)`, `write_file(*)`, `command(*)`, `unsandboxed(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, and `subagent(*)`, and ask on `mcp(*)` (text-only steps also deny `mcp(*)`).[^acp-contract]
 
-The settings that YCoding passes to `agy` allow its native tools without asking and ask only for `mcp(ycoding/*)` and `mcp(ycoding*/*)`, and each ask reaches YCoding as an ACP `session/request_permission`.[^acp-contract]
+YCoding's ACP client answers `session/request_permission` with `allow_once` only for a well-formed call on the bridged `ycoding` MCP server matching one tool on the step's advertised YCoding list (or `list_resources` / `read_resource` on that bridged `ycoding` server while tools are advertised), and with `reject_once` / `reject_always` for every native tool, non-bridged MCP server, unmatched call, or request when no YCoding tools are advertised.[^acp-contract][^acp-lang]
 
-YCoding's ACP client answers that request with `allow_once` for a call to a tool on the step's advertised YCoding list or to an MCP server other than the bridged `ycoding` server, and with `reject_once` when the step advertises no YCoding tools or a bridged call does not match the list.[^acp-contract][^acp-lang]
-
-YCoding approves and records only the bridged Antigravity calls, so the native file, shell, URL, download and subagent actions of `agy` and its calls to MCP servers other than the bridged `ycoding` server bypass YCoding permissions and guardrails, open no YCoding review, and leave no YCoding tool record.[^arch-doc][^acp-contract]
-
-The YCoding transcript shows the text and reasoning that `agy` reports and records each native or non-bridged MCP tool call that `agy` reports through ACP `tool_call` and `tool_call_update` as a provider-executed tool part with its input, ACP title, kind and locations, and its reported result or failure, without inferring an outcome the provider never reported.[^acp-contract]
+Every authorized tool call executes through YCoding's permissions, guardrails, Location, and durable transcript; if `agy` still emits any non-bridged `tool_call` or `tool_call_update` notification (such as a rejected native attempt), YCoding records it truthfully as a provider-executed tool part without inferring an unreported outcome.[^acp-contract][^acp-lang]
 
 YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sandbox_escalation` permission once per turn for the resolved `agy` executable while the Session family's execution mode is `sandboxed`, and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
 

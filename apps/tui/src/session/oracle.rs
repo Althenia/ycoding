@@ -393,7 +393,7 @@ fn assert_centered_heading(frame: &crate::terminal::Frame, size: (usize, usize),
         .expect("dialog heading is visible");
     assert!((1..size.1 - 1).contains(&row));
     let cells = crate::terminal::cells(heading, size.0);
-    let is_panel = |cell: &(crossterm::style::ContentStyle, String)| {
+    let is_panel = |cell: &(crate::style::ContentStyle, String)| {
         cell.0.background_color == Some(crate::dialog::PANEL)
     };
     let left = cells.iter().position(is_panel).unwrap();

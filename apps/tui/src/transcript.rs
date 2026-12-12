@@ -1076,30 +1076,16 @@ mod tests {
         app.transcript.event("ses_a", "epoch_a", &event);
     }
 
-    fn stream_screen(
-        app: &mut crate::session::App,
-        screen: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
-    ) -> String {
+    fn stream_screen(app: &mut crate::session::App) -> String {
         *app.transcript.clock.get_or_insert(0) += 80;
-        let frame = crate::view::frame(app, (90, 28));
-        screen
-            .draw(|target| crate::terminal::render_screen(target, &frame, false))
-            .unwrap();
-        screen
-            .backend()
-            .buffer()
-            .content()
-            .chunks(90)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
+        crate::testing::grid(&crate::view::frame(app, (90, 28)))
+            .rows()
             .join("\n")
     }
 
     #[test]
     fn streamed_reply_stays_visible_across_partial_snapshots_and_final_replay() {
         let mut app = stream_app();
-        let mut screen =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 28)).unwrap();
         let partial = |seq| stream_page(seq, json!([{"type":"text","text":""}]), false);
         app.transcript
             .latest("ses_a", "epoch_a", partial(10))
@@ -1110,7 +1096,7 @@ mod tests {
             None,
             json!({"ordinal":0,"delta":"Stable assistant reply"}),
         );
-        assert!(stream_screen(&mut app, &mut screen).contains("Stable assistant reply"));
+        assert!(stream_screen(&mut app).contains("Stable assistant reply"));
         assert!(
             app.transcript
                 .latest("ses_a", "epoch_a", partial(9))
@@ -1121,7 +1107,7 @@ mod tests {
                 .latest("ses_a", "epoch_a", partial(seq))
                 .unwrap();
             assert!(
-                stream_screen(&mut app, &mut screen).contains("Stable assistant reply"),
+                stream_screen(&mut app).contains("Stable assistant reply"),
                 "after snapshot {seq}"
             );
         }
@@ -1132,7 +1118,7 @@ mod tests {
             json!({"ordinal":0,"delta":" grows"}),
         );
         let final_text = "Stable assistant reply grows";
-        assert!(stream_screen(&mut app, &mut screen).contains(final_text));
+        assert!(stream_screen(&mut app).contains(final_text));
         let finished = stream_page(13, json!([{"type":"text","text":final_text}]), false);
         app.transcript.latest("ses_a", "epoch_a", finished).unwrap();
         stream_event(
@@ -1148,7 +1134,7 @@ mod tests {
             json!({"ordinal":0,"text":final_text}),
         );
         for _ in 0..2 {
-            let painted = stream_screen(&mut app, &mut screen);
+            let painted = stream_screen(&mut app);
             assert_eq!(painted.matches(final_text).count(), 1);
             assert!(!painted.contains("grows grows"));
         }
@@ -1157,8 +1143,6 @@ mod tests {
     #[test]
     fn reload_keeps_events_received_after_its_cursor_without_duplicates() {
         let mut app = stream_app();
-        let mut screen =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 28)).unwrap();
         app.transcript
             .latest(
                 "ses_a",
@@ -1193,7 +1177,7 @@ mod tests {
         );
         assert_eq!(app.transcript.through, Some(12));
         assert_eq!(
-            stream_screen(&mut app, &mut screen)
+            stream_screen(&mut app)
                 .matches("Before during reload")
                 .count(),
             1
@@ -1215,7 +1199,7 @@ mod tests {
         );
         assert_eq!(app.transcript.through, Some(12));
         assert_eq!(
-            stream_screen(&mut app, &mut screen)
+            stream_screen(&mut app)
                 .matches("Before during reload")
                 .count(),
             1
@@ -1225,8 +1209,6 @@ mod tests {
     #[test]
     fn early_deltas_join_their_started_part_and_discarded_output_stays_removed() {
         let mut app = stream_app();
-        let mut screen =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 28)).unwrap();
         app.transcript
             .latest(
                 "ses_a",
@@ -1240,7 +1222,7 @@ mod tests {
             None,
             json!({"ordinal":1,"delta":"Second block in flight"}),
         );
-        let painted = stream_screen(&mut app, &mut screen);
+        let painted = stream_screen(&mut app);
         assert!(!painted.contains("Previous blockSecond"));
         stream_event(
             &mut app,
@@ -1248,7 +1230,7 @@ mod tests {
             Some(11),
             json!({"ordinal":1}),
         );
-        assert!(stream_screen(&mut app, &mut screen).contains("Second block in flight"));
+        assert!(stream_screen(&mut app).contains("Second block in flight"));
         stream_event(&mut app, "session.step.failed", Some(12), json!({}));
         stream_event(
             &mut app,
@@ -1263,7 +1245,7 @@ mod tests {
                 stream_page(13, json!([{"type":"text","text":"Previous block"}]), true),
             )
             .unwrap();
-        let painted = stream_screen(&mut app, &mut screen);
+        let painted = stream_screen(&mut app);
         assert!(!painted.contains("Second block in flight"));
         assert!(painted.contains("Previous block"));
         app.transcript
@@ -1273,7 +1255,7 @@ mod tests {
                 snapshot("epoch_a", 14, None, &["msg_question"]),
             )
             .unwrap();
-        assert!(!stream_screen(&mut app, &mut screen).contains("Previous block"));
+        assert!(!stream_screen(&mut app).contains("Previous block"));
     }
 
     fn dots_write(epoch: &str, seq: u64, id: &str) -> Value {

@@ -226,7 +226,7 @@ describe("responsive contract", () => {
     expect(columnSteps(remote, ".workspace")).toEqual([])
     expect(columnSteps(remote, ".app")).toEqual([{ min: 768, tracks: 3 }])
     const landscape = declarationsWhere(remote, (rule) => rule.header === ".app" && rule.conditions.includes(COARSE_LANDSCAPE_QUERY))
-    expect(landscape["grid-template-columns"]).toBe("var(--yc-bottom-nav-h) minmax(0, 1fr)")
+    expect(landscape["grid-template-columns"]).toBe("var(--yc-activity-w) minmax(0, 1fr)")
     expect(shownFrom(remote, ".workspace__rail", 768)).toBe(true)
     expect(base(remote, ".workspace__rail-body")).toMatchObject({ "overflow-y": "auto", "overflow-anchor": "none", "min-block-size": "0" })
     for (const screen of ["sessions", "settings", "empty"]) {

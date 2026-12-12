@@ -269,6 +269,7 @@ fn lines(value: Option<&Value>) -> Result<Vec<String>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::{fs, path::PathBuf};
 
     const FIXTURE: &[u8] = br#"{
@@ -282,12 +283,14 @@ mod tests {
       ]
     }"#;
 
+    #[cfg(unix)]
     struct Fixture {
         directory: PathBuf,
         cache: PathBuf,
         root: PathBuf,
     }
 
+    #[cfg(unix)]
     impl Fixture {
         fn create() -> Self {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -311,6 +314,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.directory);

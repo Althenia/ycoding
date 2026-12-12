@@ -143,24 +143,6 @@ impl Local {
         .map_err(host_error)
     }
 
-    fn session_cwd(&self, context: &Context) -> Option<PathBuf> {
-        self.0
-            .services
-            .store
-            .get(&context.session_id)
-            .ok()
-            .flatten()
-            .and_then(|session| {
-                session
-                    .location
-                    .directory
-                    .as_lossless()
-                    .as_str()
-                    .map(PathBuf::from)
-            })
-            .filter(|dir| dir.is_absolute() && dir.is_dir())
-    }
-
     pub(super) async fn resolve_antigravity(
         &self,
         selection: &schema::Ref,
@@ -206,20 +188,12 @@ impl Local {
             run.cancel().await;
             return Err(Unresolved::other(host_error(error)));
         }
-        let cwd = self.session_cwd(context);
-        let (mut model, reported_context_window) = match route {
+        let (mut model, reported_context_window, images) = match route {
             antigravity::Route::Acp => {
                 let acp_run = run.acp().await;
                 match host
                     .agent(&linked)
-                    .model(
-                        selection,
-                        choice.slug,
-                        &linked.link,
-                        cwd.as_deref(),
-                        context,
-                        acp_run,
-                    )
+                    .model(selection, choice.slug, &linked.link, context, acp_run)
                     .await
                 {
                     Ok(model) => model,
@@ -250,6 +224,9 @@ impl Local {
             .ok_or_else(|| resolve_error(antigravity::Error::InvalidResponse))?;
         info.capabilities.tools = true;
         info.capabilities.input.push("text".into());
+        if images {
+            info.capabilities.input.push("image".into());
+        }
         info.capabilities.output.push("text".into());
         Ok(Resolution {
             resolved: model::Resolved {
@@ -363,7 +340,7 @@ impl AntigravityHost {
                 .await?;
         }
         self.agent(catalog)
-            .capacity(selection, slug, None, context)
+            .capacity(selection, slug, context)
             .await
             .inspect_err(|error| self.catalog.invalidate(catalog, error))
             .map_err(HostError::Antigravity)

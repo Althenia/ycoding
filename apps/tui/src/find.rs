@@ -1,10 +1,10 @@
+use crate::style::Color;
 use crate::{
     dialog::style,
     session::App,
     terminal::{self, Editor, Key, Line},
     wire::field,
 };
-use crossterm::style::Color;
 use serde_json::Value;
 use std::cell::RefCell;
 use unicode_segmentation::UnicodeSegmentation;
@@ -289,7 +289,7 @@ pub(crate) fn bar(app: &App, width: usize) -> Option<(Vec<Line>, usize)> {
     Some((lines, cursor))
 }
 
-fn painted(width: usize, cells: Vec<(usize, String, crossterm::style::ContentStyle)>) -> Line {
+fn painted(width: usize, cells: Vec<(usize, String, crate::style::ContentStyle)>) -> Line {
     let mut row = vec![(style(SUBDUED, BACKGROUND, false), " ".to_owned()); width];
     for (column, text, cell) in cells {
         let mut at = column;
@@ -305,7 +305,7 @@ fn painted(width: usize, cells: Vec<(usize, String, crossterm::style::ContentSty
             at += size;
         }
     }
-    let mut spans: Vec<(crossterm::style::ContentStyle, String)> = Vec::new();
+    let mut spans: Vec<(crate::style::ContentStyle, String)> = Vec::new();
     for (cell, text) in row {
         match spans.last_mut() {
             Some((last, value)) if *last == cell => value.push_str(&text),

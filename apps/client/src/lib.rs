@@ -1,8 +1,6 @@
 pub mod draft_editor;
 mod driver;
-#[cfg(unix)]
 pub mod editor;
-#[cfg(unix)]
 pub mod editor_socket;
 mod endpoint;
 pub mod executor;

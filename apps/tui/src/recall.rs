@@ -178,7 +178,7 @@ pub(crate) async fn load(client: &Client, id: &str) -> std::io::Result<Recall> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    use iocraft::Color;
     use serde_json::json;
     use unicode_width::UnicodeWidthStr;
 
@@ -244,25 +244,26 @@ mod tests {
             {"kind":"skill","id":"hidden-skill","stage":"rejected","method":"cue","source":{"id":"skills","revision":"r2"}}
         ]}});
         let width = 40;
-        let mut display = Terminal::new(TestBackend::new(width as u16, 16)).unwrap();
-        let mut render = |expanded, withheld, monochrome| {
+        let render = |expanded, withheld, monochrome| {
             let frame = terminal::Frame {
                 width,
                 lines: lines(&event, expanded, withheld, width),
                 cursor: None,
             };
-            display
-                .draw(|target| terminal::render_screen(target, &frame, monochrome))
-                .unwrap();
-            (frame, display.backend().buffer().clone())
+            let buffer = if monochrome {
+                crate::testing::monochrome(&frame)
+            } else {
+                crate::testing::grid(&frame)
+            };
+            (frame, buffer)
         };
         let (collapsed, buffer) = render(false, false, false);
         let glyph = buffer.cell((1, 0)).unwrap();
-        let Color::Rgb(r, g, b) = glyph.fg else {
+        let Color::Rgb { r, g, b } = glyph.fg else {
             panic!("recall marker has no RGB ink")
         };
         assert_eq!(glyph.symbol(), "↺");
-        assert_eq!(chrome::INFO, crossterm::style::Color::Rgb { r, g, b });
+        assert_eq!(chrome::INFO, crate::style::Color::Rgb { r, g, b });
         assert_eq!(buffer.cell((4, 0)).unwrap().symbol(), "+");
         assert_eq!(collapsed.lines.len(), 1);
         let (expanded, buffer) = render(true, false, true);
@@ -304,11 +305,7 @@ mod tests {
             lines: lines(&event, false, false, width),
             cursor: None,
         };
-        let mut display = Terminal::new(TestBackend::new(width as u16, 3)).unwrap();
-        display
-            .draw(|target| terminal::render_screen(target, &frame, true))
-            .unwrap();
-        let buffer = display.backend().buffer();
+        let buffer = crate::testing::monochrome(&frame);
         let row = (0..width as u16)
             .map(|x| buffer.cell((x, 0)).unwrap().symbol())
             .collect::<String>();

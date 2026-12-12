@@ -1,3 +1,4 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     chrome::{ERROR, INFO, SUCCESS},
     dialog::{
@@ -5,7 +6,6 @@ use crate::{
     },
     terminal::{self, Editor, Key, Line},
 };
-use crossterm::style::{Color, ContentStyle};
 
 const FORMFIELD: Color = Color::Rgb {
     r: 111,

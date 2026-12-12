@@ -128,10 +128,227 @@ impl Arguments {
     }
 }
 
-#[cfg(unix)]
-pub(crate) use unix::Target;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use unix::{service, update};
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+pub(crate) enum Target {
+    Explicit(ycoding_client::Endpoint, bool),
+    #[cfg(unix)]
+    Managed(unix::Managed),
+    #[cfg(unix)]
+    Private(Box<unix::Private>),
+}
+
+impl Arguments {
+    /// Resolves the starting Location; a positional that is neither a subcommand nor an
+    /// existing directory is named in the error instead of surfacing a bare OS error.
+    pub(crate) fn location(&self) -> io::Result<ycoding_client::Location> {
+        use std::path::Path;
+        let directory = match &self.directory {
+            Some(argument) => {
+                let path = Path::new(argument);
+                let directory = path.canonicalize().map_err(|error| {
+                    let message = if error.kind() == io::ErrorKind::NotFound {
+                        format!(
+                            "\"{}\" is not a ycoding command or an existing directory",
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "cannot open the starting directory \"{}\": {error}",
+                            path.display()
+                        )
+                    };
+                    io::Error::new(error.kind(), message)
+                })?;
+                if !directory.is_dir() {
+                    return Err(io::Error::other(format!(
+                        "\"{}\" is not a directory",
+                        path.display()
+                    )));
+                }
+                directory
+            }
+            None => std::env::current_dir()?.canonicalize()?,
+        };
+        #[cfg(windows)]
+        let directory = directory
+            .to_str()
+            .and_then(|path| path.strip_prefix(r"\\?\"))
+            .filter(|path| !path.starts_with(r"UNC\"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or(directory);
+        Ok(ycoding_client::Location {
+            directory: directory
+                .into_os_string()
+                .into_string()
+                .map_err(|_| io::Error::other("the starting directory is not valid UTF-8"))?,
+            workspace_id: self.workspace.clone(),
+        })
+    }
+}
+
+impl Target {
+    pub(crate) fn is_remote(&self) -> bool {
+        matches!(self, Self::Explicit(_, true))
+    }
+
+    pub(crate) fn frontend_package_cache(&self) -> Option<std::path::PathBuf> {
+        use std::path::PathBuf;
+        if matches!(self, Self::Explicit(_, _)) {
+            return None;
+        }
+        let base = PathBuf::from(
+            std::env::var_os("XDG_CACHE_HOME")
+                .filter(|path| !path.is_empty())
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|home| PathBuf::from(home).join(".cache").into_os_string())
+                })?,
+        );
+        base.is_absolute().then(|| base.join("ycoding/packages"))
+    }
+
+    pub(crate) async fn prepare(
+        options: Arguments,
+        location: ycoding_client::Location,
+        mut shutdown: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> io::Result<Option<(Self, ycoding_client::Location, Selection)>> {
+        use futures_util::{FutureExt as _, select_biased};
+        select_biased! {
+            _ = shutdown.as_mut().fuse() => return Ok(None),
+            () = std::future::ready(()).fuse() => {},
+        }
+        let target = match options.mode {
+            Mode::Explicit(url) => {
+                let remote = url::Url::parse(&url).ok().is_some_and(|parsed| {
+                    !matches!(
+                        parsed.host(),
+                        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
+                    ) && !matches!(
+                        parsed.host(),
+                        Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+                    ) && !matches!(
+                        parsed.host(),
+                        Some(url::Host::Ipv6(ip)) if ip.is_loopback()
+                    )
+                });
+                Self::Explicit(
+                    ycoding_client::Endpoint::explicit(&url, explicit_password()).map_err(
+                        |_| {
+                            io::Error::other(
+                                "--server requires an HTTP(S) origin without credentials",
+                            )
+                        },
+                    )?,
+                    remote,
+                )
+            }
+            #[cfg(unix)]
+            Mode::Managed => {
+                select_biased! {
+                    _ = shutdown.as_mut().fuse() => return Ok(None),
+                    managed = unix::Managed::resolve().fuse() => Self::Managed(managed?),
+                }
+            }
+            #[cfg(unix)]
+            Mode::Private => {
+                let Some(private) =
+                    unix::Private::start(&unix::Bundle::resolve()?, shutdown).await?
+                else {
+                    return Ok(None);
+                };
+                Self::Private(Box::new(private))
+            }
+            #[cfg(not(unix))]
+            Mode::Managed | Mode::Private => {
+                return Err(io::Error::other(
+                    "a local runtime needs macOS or Linux; connect to a remote runtime with --server <url>",
+                ));
+            }
+        };
+        Ok(Some((target, location, options.selection)))
+    }
+
+    pub(crate) async fn connect(&mut self) -> io::Result<ycoding_client::Client> {
+        match self {
+            Self::Explicit(endpoint, _) => connect(endpoint.clone()).await.map_err(client_error),
+            #[cfg(unix)]
+            Self::Managed(managed) => managed.connect().await,
+            #[cfg(unix)]
+            Self::Private(private) => private.connect().await,
+        }
+    }
+
+    pub(crate) fn retry_initial_connect(&self, error: &io::Error) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Managed(_) | Self::Private(_) => false,
+            Self::Explicit(_, _) => {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) || error.to_string() == ycoding_client::Error::EndpointStatus(503).to_string()
+            }
+        }
+    }
+
+    pub(crate) async fn close(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Self::Private(private) = self {
+            private.close().await?;
+        }
+        Ok(())
+    }
+}
+
+fn explicit_password() -> Option<String> {
+    ["YCODING_PASSWORD", "YCODING_SERVER_PASSWORD"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+}
+
+async fn connect(
+    endpoint: ycoding_client::Endpoint,
+) -> Result<ycoding_client::Client, ycoding_client::Error> {
+    compio::time::timeout(CONNECT_TIMEOUT, ycoding_client::Client::connect(endpoint))
+        .await
+        .map_err(|_| ycoding_client::Error::Transport("connection timed out"))?
+}
+
+fn client_error(error: ycoding_client::Error) -> io::Error {
+    use ycoding_client::Error;
+    let kind = match error {
+        Error::Transport("health connection refused") => io::ErrorKind::ConnectionRefused,
+        Error::Transport(
+            "connection timed out"
+            | "MoQ handshake timeout"
+            | "health request timed out"
+            | "service response timed out",
+        ) => io::ErrorKind::TimedOut,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error.to_string())
+}
+
+pub(crate) fn random_hex() -> io::Result<String> {
+    use ring::rand::SecureRandom as _;
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| io::Error::other("system randomness is unavailable"))?;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    Ok(output)
+}
 
 #[cfg(unix)]
 mod unix {
@@ -139,7 +356,7 @@ mod unix {
     pub(crate) mod service;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) mod update;
-    use super::{Arguments, Mode, Selection, VERSION};
+    use super::{CONNECT_TIMEOUT, Target, VERSION, client_error, connect, random_hex};
     use crate::wire;
     use compio::{
         runtime::fd::PollFd,
@@ -148,7 +365,6 @@ mod unix {
     use futures_util::{FutureExt as _, select_biased};
     use serde_json::{Value, json};
     use std::{
-        fmt::Write as _,
         fs::File,
         future::Future,
         io::{self, Read},
@@ -163,23 +379,16 @@ mod unix {
         time::Duration,
     };
     use url::{Host, Url};
-    use ycoding_client::{Client, Endpoint, Error, Location, Scope};
+    use ycoding_client::{Client, Endpoint, Error, Scope};
 
     const CHANNEL: &str = match option_env!("YCODING_CHANNEL") {
         Some(channel) if !channel.is_empty() => channel,
         _ => "latest",
     };
-    const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
     const START_TIMEOUT: Duration = Duration::from_secs(40);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
     const MANAGED_STARTUP_FAILED: &str =
         "managed runtime startup failed; inspect the runtime log or use service stop";
-
-    pub(crate) enum Target {
-        Explicit(Endpoint, bool),
-        Managed(Managed),
-        Private(Box<Private>),
-    }
 
     pub(crate) struct Managed {
         registration: PathBuf,
@@ -201,13 +410,13 @@ mod unix {
         }
     }
 
-    struct Bundle {
+    pub(super) struct Bundle {
         runtime: PathBuf,
         frontend: PathBuf,
     }
 
     impl Bundle {
-        fn resolve() -> io::Result<Self> {
+        pub(super) fn resolve() -> io::Result<Self> {
             Self::beside(std::env::current_exe()?.canonicalize()?)
         }
 
@@ -242,142 +451,7 @@ mod unix {
         }
     }
 
-    impl Arguments {
-        /// Resolves the starting Location; a positional that is neither a subcommand nor an
-        /// existing directory is named in the error instead of surfacing a bare OS error.
-        pub(crate) fn location(&self) -> io::Result<Location> {
-            let directory = match &self.directory {
-                Some(argument) => {
-                    let path = Path::new(argument);
-                    let directory = path.canonicalize().map_err(|error| {
-                        let message = if error.kind() == io::ErrorKind::NotFound {
-                            format!(
-                                "\"{}\" is not a ycoding command or an existing directory",
-                                path.display()
-                            )
-                        } else {
-                            format!(
-                                "cannot open the starting directory \"{}\": {error}",
-                                path.display()
-                            )
-                        };
-                        io::Error::new(error.kind(), message)
-                    })?;
-                    if !directory.is_dir() {
-                        return Err(io::Error::other(format!(
-                            "\"{}\" is not a directory",
-                            path.display()
-                        )));
-                    }
-                    directory
-                }
-                None => std::env::current_dir()?.canonicalize()?,
-            };
-            Ok(Location {
-                directory: directory
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| io::Error::other("the starting directory is not valid UTF-8"))?,
-                workspace_id: self.workspace.clone(),
-            })
-        }
-    }
-
     impl Target {
-        pub(crate) fn is_remote(&self) -> bool {
-            matches!(self, Self::Explicit(_, true))
-        }
-
-        pub(crate) fn frontend_package_cache(&self) -> Option<PathBuf> {
-            if matches!(self, Self::Explicit(_, _)) {
-                return None;
-            }
-            let base = PathBuf::from(
-                std::env::var_os("XDG_CACHE_HOME")
-                    .filter(|path| !path.is_empty())
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|home| PathBuf::from(home).join(".cache").into_os_string())
-                    })?,
-            );
-            base.is_absolute().then(|| base.join("ycoding/packages"))
-        }
-
-        pub(crate) async fn prepare(
-            options: Arguments,
-            location: Location,
-            mut shutdown: Pin<&mut impl Future<Output = ()>>,
-        ) -> io::Result<Option<(Self, Location, Selection)>> {
-            select_biased! {
-                _ = shutdown.as_mut().fuse() => return Ok(None),
-                () = std::future::ready(()).fuse() => {},
-            }
-            let target = match options.mode {
-                Mode::Explicit(url) => {
-                    let remote = url::Url::parse(&url).ok().is_some_and(|parsed| {
-                        !matches!(
-                            parsed.host(),
-                            Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
-                        ) && !matches!(
-                            parsed.host(),
-                            Some(url::Host::Ipv4(ip)) if ip.is_loopback()
-                        ) && !matches!(
-                            parsed.host(),
-                            Some(url::Host::Ipv6(ip)) if ip.is_loopback()
-                        )
-                    });
-                    Self::Explicit(
-                        Endpoint::explicit(&url, explicit_password()).map_err(|_| {
-                            io::Error::other(
-                                "--server requires an HTTP(S) origin without credentials",
-                            )
-                        })?,
-                        remote,
-                    )
-                }
-                Mode::Managed => {
-                    select_biased! {
-                        _ = shutdown.as_mut().fuse() => return Ok(None),
-                        managed = Managed::resolve().fuse() => Self::Managed(managed?),
-                    }
-                }
-                Mode::Private => {
-                    let Some(private) = Private::start(&Bundle::resolve()?, shutdown).await? else {
-                        return Ok(None);
-                    };
-                    Self::Private(Box::new(private))
-                }
-            };
-            Ok(Some((target, location, options.selection)))
-        }
-
-        pub(crate) async fn connect(&mut self) -> io::Result<Client> {
-            match self {
-                Self::Explicit(endpoint, _) => {
-                    connect(endpoint.clone()).await.map_err(client_error)
-                }
-                Self::Managed(managed) => managed.connect().await,
-                Self::Private(private) => {
-                    if private.child.try_wait()?.is_some() {
-                        return Err(io::Error::other("the owned private runtime exited"));
-                    }
-                    let client = connect(private.endpoint.clone())
-                        .await
-                        .map_err(client_error)?;
-                    if client.pid() != private.pid
-                        || client.version() != VERSION
-                        || private.child.try_wait()?.is_some()
-                    {
-                        let _ = client.shutdown().await;
-                        return Err(io::Error::other(
-                            "private runtime health did not identify the owned child",
-                        ));
-                    }
-                    Ok(client)
-                }
-            }
-        }
-
         pub(crate) async fn connect_operator(&mut self) -> io::Result<Client> {
             match self {
                 Self::Managed(managed) => match registration(&managed.registration).await? {
@@ -392,31 +466,10 @@ mod unix {
                 _ => Box::pin(self.connect()).await,
             }
         }
-
-        pub(crate) fn retry_initial_connect(&self, error: &io::Error) -> bool {
-            match self {
-                Self::Managed(_) | Self::Private(_) => false,
-                Self::Explicit(_, _) => {
-                    matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionRefused
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::WouldBlock
-                    ) || error.to_string() == Error::EndpointStatus(503).to_string()
-                }
-            }
-        }
-
-        pub(crate) async fn close(&mut self) -> io::Result<()> {
-            if let Self::Private(private) = self {
-                private.close().await?;
-            }
-            Ok(())
-        }
     }
 
     impl Managed {
-        async fn resolve() -> io::Result<Self> {
+        pub(super) async fn resolve() -> io::Result<Self> {
             Self::locate(Bundle::resolve()?).await
         }
 
@@ -458,7 +511,7 @@ mod unix {
             })
         }
 
-        async fn connect(&mut self) -> io::Result<Client> {
+        pub(super) async fn connect(&mut self) -> io::Result<Client> {
             let client = timeout(START_TIMEOUT, async {
                 loop {
                     match self.connect_once().await {
@@ -678,7 +731,24 @@ mod unix {
     }
 
     impl Private {
-        async fn start(
+        pub(super) async fn connect(&mut self) -> io::Result<Client> {
+            if self.child.try_wait()?.is_some() {
+                return Err(io::Error::other("the owned private runtime exited"));
+            }
+            let client = connect(self.endpoint.clone()).await.map_err(client_error)?;
+            if client.pid() != self.pid
+                || client.version() != VERSION
+                || self.child.try_wait()?.is_some()
+            {
+                let _ = client.shutdown().await;
+                return Err(io::Error::other(
+                    "private runtime health did not identify the owned child",
+                ));
+            }
+            Ok(client)
+        }
+
+        pub(super) async fn start(
             bundle: &Bundle,
             shutdown: Pin<&mut impl Future<Output = ()>>,
         ) -> io::Result<Option<Self>> {
@@ -798,7 +868,7 @@ mod unix {
             }
         }
 
-        async fn close(&mut self) -> io::Result<()> {
+        pub(super) async fn close(&mut self) -> io::Result<()> {
             close_child(&mut self.child, &mut self.stdin).await
         }
     }
@@ -838,19 +908,6 @@ mod unix {
             }
             sleep(Duration::from_millis(10)).await;
         }
-    }
-
-    fn explicit_password() -> Option<String> {
-        ["YCODING_PASSWORD", "YCODING_SERVER_PASSWORD"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .find(|value| !value.is_empty())
-    }
-
-    async fn connect(endpoint: Endpoint) -> Result<Client, Error> {
-        timeout(CONNECT_TIMEOUT, Client::connect(endpoint))
-            .await
-            .map_err(|_| Error::Transport("connection timed out"))?
     }
 
     fn managed_readiness_timeout(_: compio::time::Elapsed) -> io::Error {
@@ -923,20 +980,6 @@ mod unix {
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
             Err(std::fs::TryLockError::Error(error)) => Err(error),
         }
-    }
-
-    fn client_error(error: Error) -> io::Error {
-        let kind = match error {
-            Error::Transport("health connection refused") => io::ErrorKind::ConnectionRefused,
-            Error::Transport(
-                "connection timed out"
-                | "MoQ handshake timeout"
-                | "health request timed out"
-                | "service response timed out",
-            ) => io::ErrorKind::TimedOut,
-            _ => io::ErrorKind::Other,
-        };
-        io::Error::new(kind, error.to_string())
     }
 
     fn still_starting(error: &Error) -> bool {
@@ -1055,16 +1098,6 @@ mod unix {
             return Err(invalid());
         }
         Ok(url.into())
-    }
-
-    pub(crate) fn random_hex() -> io::Result<String> {
-        let mut bytes = [0u8; 32];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        let mut output = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            let _ = write!(output, "{byte:02x}");
-        }
-        Ok(output)
     }
 
     #[cfg(test)]
@@ -1667,9 +1700,6 @@ mod unix {
         }
     }
 }
-
-#[cfg(unix)]
-pub(crate) use unix::random_hex;
 
 #[cfg(test)]
 mod tests {

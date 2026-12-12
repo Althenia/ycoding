@@ -1,3 +1,4 @@
+use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
     actions::{self, Form, Variant, failure, toast},
     chrome::{DESTRUCTIVE_TEXT, ERROR, WARNING},
@@ -10,7 +11,6 @@ use crate::{
     wire::{self, field},
 };
 use compio::time::timeout;
-use crossterm::style::{Attribute, Color, ContentStyle};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 use ycoding_client::{Client, Error, Location, Scope};

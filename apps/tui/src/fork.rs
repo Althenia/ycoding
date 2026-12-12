@@ -31,6 +31,7 @@ pub(crate) fn clock(ms: i64, offset: i64) -> String {
     format!("{hour}:{minute:02} {half}")
 }
 
+#[cfg(unix)]
 pub(crate) fn local_offset(ms: i64) -> i64 {
     let time = ms.div_euclid(1000) as libc::time_t;
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
@@ -38,6 +39,42 @@ pub(crate) fn local_offset(ms: i64) -> i64 {
         return 0;
     }
     tm.tm_gmtoff
+}
+
+#[cfg(windows)]
+pub(crate) fn local_offset(ms: i64) -> i64 {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{
+            FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+        },
+    };
+    const TICKS: i64 = 10_000_000;
+    const UNIX_EPOCH: i64 = 11_644_473_600;
+    let Some(ticks) = ms
+        .div_euclid(1000)
+        .checked_add(UNIX_EPOCH)
+        .and_then(|seconds| seconds.checked_mul(TICKS))
+        .and_then(|ticks| u64::try_from(ticks).ok())
+    else {
+        return 0;
+    };
+    let file = |ticks: u64| FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
+    let mut local = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
+    let mut local_file = file(0);
+    if unsafe { FileTimeToSystemTime(&file(ticks), &mut utc) } == 0
+        || unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0
+        || unsafe { SystemTimeToFileTime(&local, &mut local_file) } == 0
+    {
+        return 0;
+    }
+    let local_ticks =
+        u64::from(local_file.dwHighDateTime) << 32 | u64::from(local_file.dwLowDateTime);
+    (local_ticks as i64 - ticks as i64) / TICKS
 }
 
 fn option(title: String, footer: String, description: Option<&str>, current: bool) -> SelectOption {

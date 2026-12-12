@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-const SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;"#;
+const SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"agentMode":""'*'"toolPermission":"strict"'*'"allowNonWorkspaceAccess":false'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"unsandboxed(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(*)"]'*) ;;"#;
 
 mod runner {
     use super::SETTINGS_PATTERN;

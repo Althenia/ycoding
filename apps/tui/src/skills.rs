@@ -1,3 +1,4 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     dialog::{
         self, FOCUSED, FOCUSED_TEXT, INSET_RIGHT, LIST_TOP, Layout, Panel, SUBDUED, Select,
@@ -7,7 +8,6 @@ use crate::{
     terminal::{self, Frame, Key},
     wire::{self, field},
 };
-use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use ycoding_client::{Client, Location, Scope};

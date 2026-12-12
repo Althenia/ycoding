@@ -1,0 +1,239 @@
+use crate::graphics::{
+    Picture, Slice,
+    decode::{self, CACHE_BYTES, Limits},
+    kitty::{self, Passthrough},
+    store::{Capability, Job, Request, Store, Want},
+};
+use iocraft::{CanvasTextStyle, Color, prelude::*};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+const FIRST_ID: u32 = 1;
+const WORKERS: usize = 2;
+
+pub(crate) struct Images {
+    store: Mutex<Store>,
+    state: Mutex<State>,
+    jobs: async_channel::Sender<Job>,
+    wake: async_channel::Sender<()>,
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    cell: (u16, u16),
+    monochrome: bool,
+    pass: Passthrough,
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+impl Images {
+    pub(crate) fn new(
+        pass: Passthrough,
+        monochrome: bool,
+    ) -> (
+        Arc<Self>,
+        async_channel::Receiver<Job>,
+        async_channel::Receiver<()>,
+    ) {
+        let (jobs, queue) = async_channel::unbounded();
+        let (wake, woken) = async_channel::bounded(1);
+        let images = Arc::new(Self {
+            store: Mutex::new(Store::new(Limits::DEFAULT, CACHE_BYTES, FIRST_ID)),
+            state: Mutex::new(State {
+                cell: decode::DEFAULT_CELL,
+                monochrome,
+                pass,
+            }),
+            jobs,
+            wake,
+        });
+        (images, queue, woken)
+    }
+
+    pub(crate) fn spawn_workers(images: &Arc<Self>, queue: async_channel::Receiver<Job>) {
+        for index in 0..WORKERS {
+            let queue = queue.clone();
+            let images = Arc::downgrade(images);
+            let _ = std::thread::Builder::new()
+                .name(format!("ycoding-images-{index}"))
+                .spawn(move || work(&images, &queue));
+        }
+    }
+
+    pub(crate) fn set_capability(&self, capability: Capability) {
+        lock(&self.store).set_capability(capability);
+        let _ = self.wake.try_send(());
+    }
+
+    pub(crate) fn set_cell(&self, cell: (u16, u16)) {
+        if cell.0 == 0 || cell.1 == 0 {
+            return;
+        }
+        let mut state = lock(&self.state);
+        if state.cell != cell {
+            state.cell = cell;
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    pub(crate) fn complete(&self, job: Job) {
+        let done = job.run();
+        if lock(&self.store).complete(done) {
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    pub(crate) fn begin_frame(&self) {
+        lock(&self.store).begin_frame();
+    }
+
+    pub(crate) fn dispatch(&self) {
+        for job in lock(&self.store).take_jobs() {
+            let _ = self.jobs.try_send(job);
+        }
+    }
+
+    pub(crate) fn flush(&self, out: &mut Vec<u8>) -> bool {
+        let pass = lock(&self.state).pass;
+        lock(&self.store).end_frame(out, pass)
+    }
+
+    pub(crate) fn reset(&self) {
+        lock(&self.store).reset();
+    }
+
+    pub(crate) fn clear(&self, out: &mut Vec<u8>) -> bool {
+        let pass = lock(&self.state).pass;
+        lock(&self.store).clear_owned(out, pass)
+    }
+
+    pub(crate) fn draw(
+        &self,
+        canvas: &mut CanvasSubviewMut<'_>,
+        x: isize,
+        y: isize,
+        slice: &Slice,
+        visible: &[bool],
+    ) {
+        let state = *lock(&self.state);
+        let whole = visible.iter().all(|&shown| shown);
+        let shown = |col: usize| visible.get(col).copied().unwrap_or(false);
+        if state.monochrome {
+            if slice.row == 0 && whole {
+                label(canvas, x, y, slice, &slice.label);
+            }
+            return;
+        }
+        let want = Want {
+            crop: slice.crop,
+            cols: slice.cols,
+            rows: slice.rows,
+            cell_px: state.cell,
+            background: slice.background,
+        };
+        let request = match &slice.picture {
+            Picture::Ready(image) => lock(&self.store).request(image, want),
+            Picture::Attachment(_) => Request::Pending,
+            Picture::Missing(reason) => {
+                if slice.row == 0 && whole {
+                    label(canvas, x, y, slice, &format!("{} · {reason}", slice.label));
+                }
+                return;
+            }
+        };
+        let background = |[r, g, b]: [u8; 3]| Color::Rgb { r, g, b };
+        match request {
+            Request::Placeholder(id) => {
+                let (r, g, b) = kitty::id_color(id);
+                let style = ink(Color::Rgb { r, g, b });
+                for col in (0..slice.cols).filter(|&col| shown(usize::from(col))) {
+                    if let Some(cell) = kitty::placeholder(slice.row, col) {
+                        canvas.set_text(x + col as isize, y, &cell, style);
+                    }
+                }
+            }
+            Request::Fallback(cells) => {
+                let Some(row) = cells.get(usize::from(slice.row)) else {
+                    return;
+                };
+                for (col, &(top, bottom)) in row
+                    .iter()
+                    .enumerate()
+                    .take(usize::from(slice.cols))
+                    .filter(|&(col, _)| shown(col))
+                {
+                    let at = x + col as isize;
+                    canvas.set_background_color(at, y, 1, 1, background(bottom));
+                    canvas.set_text(at, y, "▀", ink(background(top)));
+                }
+            }
+            Request::Pending if whole => {
+                canvas.set_background_color(
+                    x,
+                    y,
+                    usize::from(slice.cols),
+                    1,
+                    background(slice.background),
+                );
+                if slice.row == slice.rows / 2 {
+                    label(canvas, x, y, slice, "Loading image…");
+                }
+            }
+            Request::Pending => {}
+            Request::Failed(refusal) => {
+                if slice.row == 0 && whole {
+                    label(canvas, x, y, slice, &format!("{} · {refusal}", slice.label));
+                }
+            }
+        }
+    }
+}
+
+fn label(canvas: &mut CanvasSubviewMut<'_>, x: isize, y: isize, slice: &Slice, text: &str) {
+    let text = crate::terminal::safe(&format!("▣ {text}"));
+    let fitted = fit(&text, usize::from(slice.cols));
+    canvas.set_text(
+        x,
+        y,
+        &fitted,
+        ink(crate::ui::screen::color(crate::chrome::SUBDUED)),
+    );
+}
+
+fn ink(color: Color) -> CanvasTextStyle {
+    let mut style = CanvasTextStyle::default();
+    style.color = Some(color);
+    style
+}
+
+fn fit(text: &str, room: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    if crate::terminal::cell_width(text) <= room {
+        return text.to_owned();
+    }
+    let mut used = 1;
+    let mut kept = String::new();
+    for part in text.graphemes(true) {
+        let cells = crate::terminal::cell_width(part);
+        if used + cells > room {
+            break;
+        }
+        used += cells;
+        kept.push_str(part);
+    }
+    if room > 0 {
+        kept.push('…');
+    }
+    kept
+}
+
+fn work(images: &Weak<Images>, queue: &async_channel::Receiver<Job>) {
+    while let Ok(job) = queue.recv_blocking() {
+        let Some(images) = images.upgrade() else {
+            return;
+        };
+        images.complete(job);
+    }
+}

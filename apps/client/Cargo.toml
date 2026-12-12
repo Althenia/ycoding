@@ -25,6 +25,4 @@ url.workspace = true
 ycoding-moq = { path = "../moq" }
 ycoding-protocol = { path = "../protocol" }
 ycoding-schema = { path = "../schema" }
-
-[target.'cfg(unix)'.dependencies]
 rusqlite.workspace = true

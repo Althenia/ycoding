@@ -1,3 +1,4 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     chrome::{BAND, ERROR, INFO, LABEL, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::style,
@@ -5,7 +6,6 @@ use crate::{
     terminal::{self, Ink, Line},
     wire::field,
 };
-use crossterm::style::{Color, ContentStyle};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;

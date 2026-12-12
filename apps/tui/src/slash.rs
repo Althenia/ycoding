@@ -1,10 +1,10 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     chrome::{LABEL, SUBDUED, SUCCESS, TEXT},
     dialog::style,
     palette::Command,
     terminal::{Ink, Line},
 };
-use crossterm::style::{Color, ContentStyle};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 

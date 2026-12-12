@@ -1,3 +1,4 @@
+use crate::style::Color;
 use crate::{
     board::{RailRow, SWARM_BUCKETS, rail_rows},
     projects::{
@@ -7,7 +8,6 @@ use crate::{
     session::App,
     terminal::{Frame, Key},
 };
-use crossterm::style::Color;
 use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 

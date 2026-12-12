@@ -1,9 +1,9 @@
+use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
     dialog::{self, FOCUSED, FOCUSED_TEXT, PANEL, Panel, style},
     highlight::Run,
     terminal::{self, Frame, Ink, Key, Line},
 };
-use crossterm::style::{Attribute, Color, ContentStyle};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use unicode_segmentation::UnicodeSegmentation as _;

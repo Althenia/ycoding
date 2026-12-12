@@ -20,20 +20,37 @@ pub(crate) struct Spawn {
 #[cfg(unix)]
 impl Spawn {
     pub(super) fn restricted_for_text_only(&self) -> Self {
+        const TEXT_ONLY_PERMISSIONS: &str = r#"{"deny":["read_file(*)","write_file(*)","command(*)","unsandboxed(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)","mcp(*)"]}"#;
         let mut restricted = self.clone();
         let mut index = 0;
         while index + 1 < restricted.args.len() {
             if restricted.args[index] == "--settings" {
-                if let Ok(mut parsed) =
+                let permissions: serde_json::Value =
+                    serde_json::from_str(TEXT_ONLY_PERMISSIONS).expect("valid text-only settings");
+                let mut map =
                     serde_json::from_str::<serde_json::Value>(&restricted.args[index + 1])
-                    && let Some(map) = parsed.as_object_mut()
-                {
-                    map.remove("permissions");
-                    restricted.args[index + 1] = parsed.to_string();
-                } else {
-                    restricted.args[index + 1] =
-                        r#"{"modelProvider":"","useG1Credits":false}"#.to_owned();
-                }
+                        .ok()
+                        .and_then(|value| value.as_object().cloned())
+                        .unwrap_or_else(|| {
+                            let mut base = serde_json::Map::new();
+                            base.insert(
+                                "modelProvider".into(),
+                                serde_json::Value::String(String::new()),
+                            );
+                            base.insert("useG1Credits".into(), serde_json::Value::Bool(false));
+                            base
+                        });
+                map.insert("agentMode".into(), serde_json::Value::String(String::new()));
+                map.insert(
+                    "toolPermission".into(),
+                    serde_json::Value::String("strict".into()),
+                );
+                map.insert(
+                    "allowNonWorkspaceAccess".into(),
+                    serde_json::Value::Bool(false),
+                );
+                map.insert("permissions".into(), permissions);
+                restricted.args[index + 1] = serde_json::Value::Object(map).to_string();
                 index += 2;
             } else {
                 index += 1;

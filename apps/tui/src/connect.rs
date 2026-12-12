@@ -502,7 +502,7 @@ fn catalog_request(app: &App) -> (catalog::State, crate::services::Request) {
 }
 
 pub(crate) fn login(
-    terminal: &mut crate::terminal::Terminal,
+    terminal: &mut crate::ui::Terminal,
     app: &mut App,
 ) -> std::io::Result<Vec<crate::services::Request>> {
     if !current(app).is_some_and(|connect| {

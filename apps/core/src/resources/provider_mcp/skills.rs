@@ -256,7 +256,7 @@ fn render_skill_md(tools: &[&ToolEntry], style: ProviderStyle) -> String {
             out.push_str(crate::resources::downstream::ANTIGRAVITY_DOWNSTREAM_CONTRACT);
             out.push_str("\n\n");
             out.push_str(
-                "Both the tools exposed on the `ycoding` MCP server and Antigravity CLI's built-in tools and configured MCP servers are available. Every `ycoding` MCP call executes inside YCoding's active Session, Location, permissions, guardrails, and durable transcript.\n\n",
+                "Use only the tools exposed on the `ycoding` MCP server rather than Antigravity native tools or non-bridged MCP servers. Every call executes inside YCoding's active Session, Location, permissions, guardrails, and durable transcript.\n\n",
             );
             out.push_str(
                 "- Call a YCoding tool directly as `mcp_ycoding_<name>` (or `mcp_ycoding_<hash>_<name>`), or through `call_mcp_tool` with `ServerName: \"ycoding\"` (or `ycoding_<hash>`), `ToolName: \"<name>\"`, and `Arguments: { ... }`.\n",

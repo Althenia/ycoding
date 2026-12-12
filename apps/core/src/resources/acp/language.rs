@@ -121,12 +121,52 @@ impl Protocol for AcpProtocol {
             .iter()
             .filter_map(|tool| tool.name.as_str())
             .collect();
-        let composed = downstream::compose_system_prompt(
+        let sanitized_inputs = request
+            .tools
+            .iter()
+            .map(|definition| {
+                downstream::sanitize_input_schema(
+                    &definition.input_schema,
+                    downstream::ProviderKind::Antigravity,
+                )
+                .map_err(ycoding_ai::Error::invalid)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut composed = downstream::compose_system_prompt(
             downstream::ProviderKind::Antigravity,
             &base_sections,
             &tool_names,
             tool_choice_none,
         );
+        if !tool_choice_none
+            && !request.tools.is_empty()
+            && let Ok(name_map) = downstream::NameMap::from_logical_names(
+                downstream::ProviderKind::Antigravity,
+                &tool_names,
+            )
+        {
+            let catalog_entries: Vec<(String, String, String, Value)> = request
+                .tools
+                .iter()
+                .zip(sanitized_inputs.iter())
+                .filter_map(|(definition, schema)| {
+                    let logical = definition.name.as_str()?;
+                    let mcp = name_map.mcp_name(logical)?;
+                    let description = definition.description.as_str().unwrap_or_default();
+                    Some((
+                        logical.to_owned(),
+                        mcp.to_owned(),
+                        description.to_owned(),
+                        schema.clone(),
+                    ))
+                })
+                .collect();
+            let catalog = downstream::render_compact_tool_catalog(&catalog_entries);
+            if !catalog.is_empty() {
+                composed.push_str("\n\n");
+                composed.push_str(&catalog);
+            }
+        }
         request.system = vec![llm::TextPart::from(LosslessString::from(composed))];
         let mut system_updates = Vec::new();
         let mut tool_payloads = JsonObject::new();
@@ -157,15 +197,15 @@ impl Protocol for AcpProtocol {
             return Err(ycoding_ai::Error::invalid("Invalid ACP request body"));
         };
         if let Some(JsonValue::Array(lowered_tools)) = fields.get_mut(&"tools".into()) {
-            for (definition, lowered) in request.tools.iter().zip(lowered_tools.iter_mut()) {
+            for ((definition, sanitized_input), lowered) in request
+                .tools
+                .iter()
+                .zip(sanitized_inputs.iter())
+                .zip(lowered_tools.iter_mut())
+            {
                 let JsonValue::Object(entry) = lowered else {
                     continue;
                 };
-                let sanitized_input = downstream::sanitize_input_schema(
-                    &definition.input_schema,
-                    downstream::ProviderKind::Antigravity,
-                )
-                .map_err(ycoding_ai::Error::invalid)?;
                 let sanitized_input = ycoding_schema::parse_json(&sanitized_input.to_string())
                     .map_err(|_| {
                         ycoding_ai::Error::invalid("Invalid sanitized tool input schema")
@@ -226,6 +266,15 @@ struct Prepared {
     capacity: i64,
 }
 
+impl Prepared {
+    fn accepts_images(&self) -> bool {
+        self.initialized
+            .agent_capabilities
+            .prompt_capabilities
+            .image
+    }
+}
+
 #[cfg(unix)]
 #[allow(clippy::large_enum_variant)]
 enum SessionSlot {
@@ -235,11 +284,12 @@ enum SessionSlot {
 
 #[cfg(unix)]
 impl SessionSlot {
-    fn capacity(&self) -> i64 {
-        match self {
-            Self::Live(live) => live.provider.capacity,
-            Self::Idle(provider) => provider.capacity,
-        }
+    fn negotiated(&self) -> (i64, bool) {
+        let provider = match self {
+            Self::Live(live) => &live.provider,
+            Self::Idle(provider) => provider,
+        };
+        (provider.capacity, provider.accepts_images())
     }
 
     async fn cancel(self) {
@@ -320,7 +370,7 @@ impl Host {
         selection: Selection,
         context: &crate::tools::context::Context,
         conversation: &Conversation,
-    ) -> Result<(llm::Model, i64), Error> {
+    ) -> Result<(llm::Model, i64, bool), Error> {
         let id = selection
             .options
             .iter()
@@ -333,22 +383,20 @@ impl Host {
             .lock()
             .await
             .as_ref()
-            .map(SessionSlot::capacity);
+            .map(SessionSlot::negotiated);
         #[cfg(not(unix))]
-        let existing: Option<i64> = None;
-        let (capacity, prepared) = match existing {
-            Some(capacity) => (capacity, None),
+        let existing: Option<(i64, bool)> = None;
+        let (capacity, images, prepared) = match existing {
+            Some((capacity, images)) => (capacity, images, None),
             None => {
                 let (connection, capacity, initialized) =
                     self.prepare(selection.clone(), context).await?;
-                (
+                let prepared = Prepared {
+                    connection,
+                    initialized,
                     capacity,
-                    Some(Prepared {
-                        connection,
-                        initialized,
-                        capacity,
-                    }),
-                )
+                };
+                (capacity, prepared.accepts_images(), Some(prepared))
             }
         };
         let mut route = Route::openai_chat();
@@ -366,7 +414,7 @@ impl Host {
         let mut model = route.model(id);
         model.defaults.context_limit = Some(capacity as f64);
         model.supports_temperature = false;
-        Ok((model, capacity))
+        Ok((model, capacity, images))
     }
 }
 
@@ -1674,7 +1722,7 @@ enum PermissionAction {
         mcp_name: String,
         args: Value,
     },
-    Passthrough,
+    BridgedResource,
 }
 
 #[cfg(unix)]
@@ -1700,6 +1748,38 @@ fn permission_call(
         return None;
     }
     let dispatch = call["name"].as_str().filter(|name| !name.is_empty())?;
+    if matches!(dispatch, "list_resources" | "read_resource") {
+        let allowed_keys: &[&str] = if dispatch == "list_resources" {
+            &["ServerName", "toolSummary"]
+        } else {
+            &["ServerName", "Uri", "toolSummary"]
+        };
+        if reported
+            .as_object()?
+            .keys()
+            .any(|key| !allowed_keys.contains(&key.as_str()))
+            || reported
+                .get("toolSummary")
+                .is_some_and(|summary| !summary.is_string())
+        {
+            return None;
+        }
+        let server_name = reported["ServerName"]
+            .as_str()
+            .filter(|name| !name.is_empty())?;
+        if !is_bridged_ycoding_server(server_name) {
+            return None;
+        }
+        if dispatch == "read_resource"
+            && reported["Uri"]
+                .as_str()
+                .filter(|uri| !uri.is_empty())
+                .is_none()
+        {
+            return None;
+        }
+        return Some(PermissionAction::BridgedResource);
+    }
     let (mcp_name, mut args) = if dispatch == "call_mcp_tool" {
         if reported.as_object()?.keys().any(|key| {
             !matches!(
@@ -1723,10 +1803,11 @@ fn permission_call(
             .filter(|value| value.is_object())?
             .clone();
         if !is_bridged_ycoding_server(server_name) {
-            return Some(PermissionAction::Passthrough);
+            return None;
         }
         (tool_name, arguments)
-    } else if let Some(rest) = dispatch.strip_prefix("mcp_ycoding_") {
+    } else {
+        let rest = dispatch.strip_prefix("mcp_ycoding_")?;
         let mcp_name = if name_map.logical_from_mcp(rest).is_some() {
             rest
         } else if let Some((hash, suffix)) = rest.split_once('_')
@@ -1735,19 +1816,10 @@ fn permission_call(
             && name_map.logical_from_mcp(suffix).is_some()
         {
             suffix
-        } else if rest.strip_prefix("app_").is_some_and(|tool| {
-            !tool.is_empty()
-                && tool
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        }) {
-            return Some(PermissionAction::Passthrough);
         } else {
             return None;
         };
         (mcp_name, reported.clone())
-    } else {
-        return Some(PermissionAction::Passthrough);
     };
     let logical_name = name_map.logical_from_mcp(mcp_name)?;
     let matching = tools
@@ -2379,7 +2451,7 @@ async fn handle_incoming(
                     permissions.insert_pending(id, mcp_name, args);
                     true
                 }
-                PermissionAction::Passthrough => false,
+                PermissionAction::BridgedResource => false,
             };
             (*responder)
                 .respond(json!({"outcome":{"outcome":"selected","optionId":option}}))
@@ -2810,10 +2882,7 @@ mod tests {
         assert!(permission_call(&mismatched, &tools, &map).is_none());
         let mut other_server = call.clone();
         other_server["name"] = json!("mcp_other_ping");
-        assert_eq!(
-            permission_call(&other_server, &tools, &map),
-            Some(PermissionAction::Passthrough)
-        );
+        assert!(permission_call(&other_server, &tools, &map).is_none());
         assert!(permission_call(&other_server, &[], &map).is_none());
         let mut unauthorized_bridged = call.clone();
         unauthorized_bridged["name"] = json!("mcp_ycoding_write");
@@ -2912,50 +2981,32 @@ mod tests {
         assert!(permission_call(&call(&hashed_unlisted, &hashed_unlisted), &tools, &map).is_none());
         let external_app =
             json!({"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}});
-        assert_eq!(
-            permission_call(&call(&external_app, &external_app), &tools, &map),
-            Some(PermissionAction::Passthrough)
-        );
+        assert!(permission_call(&call(&external_app, &external_app), &tools, &map).is_none());
         assert!(permission_call(&call(&external_app, &external_app), &[], &map).is_none());
         let external_dash = json!({"ServerName":"ycoding-ops","ToolName":"status","Arguments":{}});
-        assert_eq!(
-            permission_call(&call(&external_dash, &external_dash), &tools, &map),
-            Some(PermissionAction::Passthrough)
-        );
+        assert!(permission_call(&call(&external_dash, &external_dash), &tools, &map).is_none());
         let external_other = json!({"ServerName":"other","ToolName":"read","Arguments":{}});
-        assert_eq!(
-            permission_call(&call(&external_other, &external_other), &tools, &map),
-            Some(PermissionAction::Passthrough)
-        );
+        assert!(permission_call(&call(&external_other, &external_other), &tools, &map).is_none());
         assert!(permission_call(&call(&external_other, &external_other), &[], &map).is_none());
         let external_playwright =
             json!({"ServerName":"playwright","ToolName":"browser_navigate","Arguments":{}});
-        assert_eq!(
+        assert!(
             permission_call(
                 &call(&external_playwright, &external_playwright),
                 &tools,
                 &map
-            ),
-            Some(PermissionAction::Passthrough)
+            )
+            .is_none()
         );
         let direct_app = json!({"toolCallId":"app-1","name":"mcp_ycoding_app_health_get","args":{},"rawInput":{}});
-        assert_eq!(
-            permission_call(&direct_app, &tools, &map),
-            Some(PermissionAction::Passthrough)
-        );
+        assert!(permission_call(&direct_app, &tools, &map).is_none());
         assert!(permission_call(&direct_app, &[], &map).is_none());
         let direct_dash =
             json!({"toolCallId":"dash-1","name":"mcp_ycoding-ops_status","args":{},"rawInput":{}});
-        assert_eq!(
-            permission_call(&direct_dash, &tools, &map),
-            Some(PermissionAction::Passthrough)
-        );
+        assert!(permission_call(&direct_dash, &tools, &map).is_none());
         let direct_playwright =
             json!({"toolCallId":"pw-1","name":"mcp_playwright_click","args":{},"rawInput":{}});
-        assert_eq!(
-            permission_call(&direct_playwright, &tools, &map),
-            Some(PermissionAction::Passthrough)
-        );
+        assert!(permission_call(&direct_playwright, &tools, &map).is_none());
         for native_name in [
             "read_file",
             "write_file",
@@ -2963,6 +3014,7 @@ mod tests {
             "run_command",
             "search_web",
             "invoke_subagent",
+            "update_steps",
         ] {
             let native_call = json!({
                 "toolCallId": format!("native-{native_name}"),
@@ -2970,10 +3022,7 @@ mod tests {
                 "args": {"value":"ok"},
                 "rawInput": {"value":"ok"}
             });
-            assert_eq!(
-                permission_call(&native_call, &tools, &map),
-                Some(PermissionAction::Passthrough)
-            );
+            assert!(permission_call(&native_call, &tools, &map).is_none());
             assert!(permission_call(&native_call, &[], &map).is_none());
         }
         let unauth_write =
@@ -2998,6 +3047,54 @@ mod tests {
             assert!(permission_call(&call(&envelope, &changed), &tools, &map).is_none());
         }
         assert!(permission_call(&call(&envelope, &external_other), &tools, &map).is_none());
+
+        for (name, payload) in [
+            ("list_resources", json!({"ServerName": "ycoding"})),
+            ("list_resources", json!({"ServerName": "ycoding_9d26fff8"})),
+            (
+                "read_resource",
+                json!({"ServerName": "ycoding", "Uri": "skill://ycoding-tools/SKILL.md"}),
+            ),
+            (
+                "read_resource",
+                json!({"ServerName": "ycoding_9d26fff8", "Uri": "skill://ycoding-tools/references/TOOLS.md"}),
+            ),
+        ] {
+            let resource_call = json!({
+                "toolCallId": format!("res-{name}"),
+                "name": name,
+                "args": payload,
+                "rawInput": payload
+            });
+            assert_eq!(
+                permission_call(&resource_call, &tools, &map),
+                Some(PermissionAction::BridgedResource)
+            );
+            assert!(permission_call(&resource_call, &[], &map).is_none());
+        }
+        for (name, payload) in [
+            ("list_resources", json!({"ServerName": "other"})),
+            ("list_resources", json!({"ServerName": "ycoding_app"})),
+            ("list_resources", json!({"ServerName": "ycoding-ops"})),
+            (
+                "list_resources",
+                json!({"ServerName": "ycoding", "extra": true}),
+            ),
+            (
+                "read_resource",
+                json!({"ServerName": "other", "Uri": "skill://x"}),
+            ),
+            ("read_resource", json!({"ServerName": "ycoding", "Uri": ""})),
+            ("read_resource", json!({"ServerName": "ycoding"})),
+        ] {
+            let resource_call = json!({
+                "toolCallId": format!("bad-res-{name}"),
+                "name": name,
+                "args": payload,
+                "rawInput": payload
+            });
+            assert!(permission_call(&resource_call, &tools, &map).is_none());
+        }
     }
 
     #[test]

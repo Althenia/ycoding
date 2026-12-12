@@ -1,3 +1,4 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     chrome::{BAND, ERROR, INFO, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::{
@@ -8,7 +9,6 @@ use crate::{
     wire,
 };
 use compio::time::timeout;
-use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::time::Duration;
 use ycoding_client::{Client, Location, Scope};

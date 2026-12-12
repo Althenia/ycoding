@@ -1,141 +1,84 @@
-#[cfg(unix)]
 mod actions;
 #[cfg(unix)]
 mod api;
-#[cfg(unix)]
 mod attachment;
-#[cfg(unix)]
 mod attention;
 #[cfg(any(target_os = "linux", all(unix, test)))]
 mod audio_linux;
-#[cfg(unix)]
 mod authorize;
-#[cfg(unix)]
 mod board;
-#[cfg(unix)]
 mod browse;
-#[cfg(unix)]
 mod chrome;
 mod clipboard;
-#[cfg(unix)]
 mod completion;
-#[cfg(unix)]
 mod composer;
-#[cfg(unix)]
 mod composer_editor;
-#[cfg(unix)]
 mod confirm;
-#[cfg(unix)]
 mod connect;
-#[cfg(unix)]
 mod cycle;
-#[cfg(unix)]
 mod decision;
 #[cfg(unix)]
 mod decision_cli;
-#[cfg(unix)]
 mod dialog;
-#[cfg(unix)]
 mod diff;
-#[cfg(unix)]
 mod dock;
-#[cfg(unix)]
 mod dot_thread;
-#[cfg(unix)]
 mod drafting;
-#[cfg(unix)]
 mod editor_buffer;
-#[cfg(unix)]
 mod export;
-#[cfg(unix)]
 mod feed;
-#[cfg(unix)]
 mod find;
-#[cfg(unix)]
 mod fork;
 mod frontend_extensions;
 mod fuzzy;
-#[cfg(unix)]
+mod graphics;
 mod highlight;
-#[cfg(unix)]
 mod history;
-#[cfg(unix)]
+mod image_view;
 mod inspector;
-#[cfg(unix)]
 mod keymap;
 mod launch;
-#[cfg(unix)]
 mod listing;
-#[cfg(unix)]
 mod mcp;
 #[cfg(unix)]
 mod mcp_stdio;
-#[cfg(unix)]
 mod message;
-#[cfg(unix)]
 mod message_menu;
-#[cfg(unix)]
 mod model;
-#[cfg(unix)]
 mod navigate;
-#[cfg(unix)]
 mod palette;
-#[cfg(unix)]
+mod pictures;
 mod prediction;
-#[cfg(unix)]
 mod project_form;
-#[cfg(unix)]
 mod project_members;
-#[cfg(unix)]
 mod project_views;
-#[cfg(unix)]
 mod projects;
-#[cfg(unix)]
 mod rail;
-#[cfg(unix)]
 mod recall;
-#[cfg(unix)]
 mod review_dialog;
-#[cfg(unix)]
 mod services;
-#[cfg(unix)]
 mod session;
-#[cfg(unix)]
 mod session_memory;
-#[cfg(unix)]
 mod settings;
-#[cfg(unix)]
 mod shell;
-#[cfg(unix)]
 mod skills;
-#[cfg(unix)]
 mod slash;
-#[cfg(unix)]
+mod style;
 mod swarm;
-#[cfg(unix)]
 mod switcher;
-#[cfg(unix)]
 mod system;
-#[cfg(unix)]
 mod target;
-#[cfg(unix)]
 mod terminal;
 mod terminal_text;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod testing;
-#[cfg(unix)]
 mod text_selection;
-#[cfg(unix)]
 mod theme;
-#[cfg(unix)]
 mod transcript;
-#[cfg(unix)]
+mod ui;
 mod usage;
-#[cfg(unix)]
 mod view;
-#[cfg(unix)]
 mod wire;
-#[cfg(unix)]
 mod workspaces;
 
 use std::{io, process::ExitCode};
@@ -150,7 +93,7 @@ fn main() -> ExitCode {
             _ => "latest",
         },
     );
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "update") {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         return launch::update::run(&args[1..]);
@@ -169,72 +112,77 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    #[cfg(unix)]
+    let is_cli_subcommand =
+        |arg: &std::ffi::OsString| arg == "api" || arg == "decision" || arg == "mcp";
+    let position = if args.first().is_some_and(is_cli_subcommand) {
+        Some(0)
+    } else if args.first().is_some_and(|arg| arg == "--standalone")
+        && args.get(1).is_some_and(is_cli_subcommand)
     {
-        let is_cli_subcommand =
-            |arg: &std::ffi::OsString| arg == "api" || arg == "decision" || arg == "mcp";
-        let position = if args.first().is_some_and(is_cli_subcommand) {
-            Some(0)
-        } else if args.first().is_some_and(|arg| arg == "--standalone")
-            && args
-                .get(1)
-                .is_some_and(|arg| arg == "decision" || arg == "mcp" || arg == "api")
-        {
-            Some(1)
-        } else if args.first().is_some_and(|arg| arg == "--server")
-            && args.get(2).is_some_and(is_cli_subcommand)
-        {
-            Some(2)
-        } else if args
-            .first()
-            .and_then(|arg| arg.to_str())
-            .is_some_and(|arg| arg.starts_with("--server="))
-            && args.get(1).is_some_and(is_cli_subcommand)
-        {
-            Some(1)
-        } else {
-            None
-        };
-        if let Some(position) = position {
-            let command = args.remove(position);
-            if command == "decision" {
-                return decision_cli::run(args);
-            }
-            if command == "mcp" {
-                return match mcp_stdio::parse(args) {
-                    Ok(mcp_stdio::Invocation::Help) => {
-                        print!("{}", mcp_stdio::HELP);
-                        ExitCode::SUCCESS
-                    }
-                    Ok(mcp_stdio::Invocation::Run(options)) => {
-                        if let Err(error) = mcp_stdio::run(options) {
-                            eprintln!("ycoding: MCP bridge failed: {error}");
-                            return ExitCode::FAILURE;
-                        }
-                        ExitCode::SUCCESS
-                    }
-                    Err(error) => {
-                        eprintln!("ycoding: MCP bridge failed: {error}");
-                        ExitCode::FAILURE
-                    }
-                };
-            }
-            match api::parse(args) {
-                Ok(api::Invocation::Help) => {
-                    print!("{}", api::HELP);
-                    return ExitCode::SUCCESS;
+        Some(1)
+    } else if args.first().is_some_and(|arg| arg == "--server")
+        && args.get(2).is_some_and(is_cli_subcommand)
+    {
+        Some(2)
+    } else if args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| arg.starts_with("--server="))
+        && args.get(1).is_some_and(is_cli_subcommand)
+    {
+        Some(1)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if let Some(position) = position {
+        eprintln!(
+            "ycoding: the {} command requires macOS or Linux",
+            args[position].to_string_lossy()
+        );
+        return ExitCode::FAILURE;
+    }
+    #[cfg(unix)]
+    if let Some(position) = position {
+        let mut args = args;
+        let command = args.remove(position);
+        if command == "decision" {
+            return decision_cli::run(args);
+        }
+        if command == "mcp" {
+            return match mcp_stdio::parse(args) {
+                Ok(mcp_stdio::Invocation::Help) => {
+                    print!("{}", mcp_stdio::HELP);
+                    ExitCode::SUCCESS
                 }
-                Ok(api::Invocation::Request(request)) => {
-                    if let Err(error) = api::run(*request) {
-                        eprintln!("ycoding: API request failed: {error}");
+                Ok(mcp_stdio::Invocation::Run(options)) => {
+                    if let Err(error) = mcp_stdio::run(options) {
+                        eprintln!("ycoding: MCP bridge failed: {error}");
                         return ExitCode::FAILURE;
                     }
-                    return ExitCode::SUCCESS;
+                    ExitCode::SUCCESS
                 }
                 Err(error) => {
+                    eprintln!("ycoding: MCP bridge failed: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        match api::parse(args) {
+            Ok(api::Invocation::Help) => {
+                print!("{}", api::HELP);
+                return ExitCode::SUCCESS;
+            }
+            Ok(api::Invocation::Request(request)) => {
+                if let Err(error) = api::run(*request) {
                     eprintln!("ycoding: API request failed: {error}");
                     return ExitCode::FAILURE;
                 }
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("ycoding: API request failed: {error}");
+                return ExitCode::FAILURE;
             }
         }
     }
@@ -272,17 +220,21 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(unix)]
 fn run(options: launch::Arguments) -> io::Result<()> {
     use futures_util::{FutureExt as _, select_biased};
 
     let location = options.location()?;
-    terminal::Terminal::require_tty()?;
+    ui::Terminal::require_tty()?;
     let (notify, triggered) = async_channel::bounded::<()>(1);
+    #[cfg(unix)]
     let _handlers =
         ycoding_crash::signals::install(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP], move || {
             let _ = notify.try_send(());
         })?;
+    #[cfg(windows)]
+    let _handlers = ui::Shutdown::install(move || {
+        let _ = notify.try_send(());
+    })?;
     compio::runtime::Runtime::new()?.block_on(async {
         let shutdown = async move {
             let _ = triggered.recv().await;
@@ -301,11 +253,4 @@ fn run(options: launch::Arguments) -> io::Result<()> {
         let closed = target.close().await;
         result.and(closed)
     })
-}
-
-#[cfg(not(unix))]
-fn run(_: launch::Arguments) -> io::Result<()> {
-    Err(io::Error::other(
-        "interactive mode requires a Unix terminal",
-    ))
 }

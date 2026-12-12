@@ -1,3 +1,4 @@
+use crate::style::Color;
 use crate::{
     actions::{Variant, toast},
     chrome::{BAND, ERROR},
@@ -9,7 +10,6 @@ use crate::{
     terminal::{self, Editor, Key},
     wire,
 };
-use crossterm::style::Color;
 use serde_json::{Map, Value, json};
 use std::{
     sync::{

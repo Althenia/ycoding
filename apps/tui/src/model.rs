@@ -1064,15 +1064,8 @@ mod tests {
         app
     }
 
-    fn picker_buffer(app: &App, size: (usize, usize)) -> ratatui::buffer::Buffer {
-        let frame = crate::view::frame(app, size);
-        let (width, height) = (size.0 as u16, size.1 as u16);
-        let mut display =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        display
-            .draw(|target| crate::terminal::render_screen(target, &frame, false))
-            .unwrap();
-        display.backend().buffer().clone()
+    fn picker_buffer(app: &App, size: (usize, usize)) -> crate::testing::Grid {
+        crate::testing::grid(&crate::view::frame(app, size))
     }
 
     #[test]
@@ -1530,7 +1523,11 @@ mod tests {
         let check_col = rows[low_row].find('✓').expect("checked variant visible");
         assert_eq!(
             buffer.cell((check_col as u16, low_row as u16)).unwrap().fg,
-            ratatui::style::Color::Rgb(103, 215, 164)
+            iocraft::Color::Rgb {
+                r: 103,
+                g: 215,
+                b: 164
+            }
         );
         assert!(!rows[medium_row].contains('✓'));
         assert_eq!(

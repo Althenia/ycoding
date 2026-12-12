@@ -547,6 +547,47 @@ impl Editor {
         self.after_edit(before);
     }
 
+    pub(crate) fn images(&self) -> Vec<Arc<clipboard::File>> {
+        self.buffer
+            .tokens
+            .iter()
+            .filter_map(|token| token.file.clone())
+            .filter(|file| file.mime.starts_with("image/"))
+            .collect()
+    }
+
+    pub(crate) fn remove_image(&mut self, index: usize) -> bool {
+        let Some((start, end)) = self
+            .buffer
+            .tokens
+            .iter()
+            .filter(|token| {
+                token
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| file.mime.starts_with("image/"))
+            })
+            .nth(index)
+            .map(|token| (token.start, token.end))
+        else {
+            return false;
+        };
+        let before = self.before_edit();
+        self.clear_selection();
+        let text = self.buffer.visible();
+        let end = if text[end..].starts_with(' ') {
+            end + 1
+        } else {
+            end
+        };
+        self.buffer.replace(start, end, "");
+        if self.buffer.visible().is_empty() {
+            self.pasted = false;
+        }
+        self.after_edit(before);
+        true
+    }
+
     pub(crate) fn attachments(&self) -> Vec<clipboard::File> {
         self.buffer
             .tokens
@@ -1133,6 +1174,32 @@ fn finish_visual_row(rows: &mut Vec<VisualRow>, row: &mut VisualRow, next: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_an_image_attachment_drops_its_marker_and_keeps_the_rest() {
+        let mut editor = Editor::tracked();
+        editor.insert("look ");
+        editor.attach(vec![
+            clipboard::File {
+                name: "one.png".into(),
+                mime: "image/png",
+                bytes: vec![1],
+            },
+            clipboard::File {
+                name: "two.png".into(),
+                mime: "image/png",
+                bytes: vec![2],
+            },
+        ]);
+        editor.insert("now");
+        assert_eq!(editor.images().len(), 2);
+        assert!(editor.remove_image(0));
+        assert_eq!(editor.text(), "look [Image 2] now");
+        assert_eq!(editor.images()[0].name, "two.png");
+        assert!(!editor.remove_image(1));
+        editor.edit_bound(DraftEdit::Undo);
+        assert_eq!(editor.images().len(), 2);
+    }
 
     #[test]
     fn large_paste_and_multiple_attachments_remain_in_draft() {

@@ -14,7 +14,7 @@ use ycoding_schema::{DomainEncode, JsonValue, llm::ToolContent};
 /// subscription-backed downstream inference provider.
 pub const DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Discover and use its available MCP tools for all external actions. Do not substitute provider-native execution, skills or subagents for YCoding capabilities. Delegate execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration.";
 
-pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the active session harness. YCoding mediates only bridged `ycoding` MCP tools (`mcp_ycoding_<name>`, `mcp_ycoding_<hash>_<name>`, or `call_mcp_tool`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers), applying YCoding permissions, guardrails, and transcript recording to those bridged calls. Antigravity CLI's own built-in tools and non-bridged MCP servers (such as `ycoding_app`) run inside Antigravity outside YCoding's per-call permission and guardrail enforcement. Consume tool results and continue reasoning toward the assigned objective while respecting YCoding's session scope and model-routing configuration. Always parallelize independent work: issue independent tool calls and launch independent subagents concurrently instead of serially.";
+pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Discover and use only YCoding tools exposed on the `ycoding` MCP server (`mcp_ycoding_<name>`, `mcp_ycoding_<hash>_<name>`, or `call_mcp_tool` with `ServerName: \"ycoding\"` or the session's `ycoding_<hash>` server listed under `<mcp_servers>`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers) for all external actions. Do not invoke Antigravity built-in tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `ask_question`, `update_steps`, `invoke_subagent`, `define_subagent`, `manage_subagents`, `swarm`, `schedule`, `run_workflow`, `manage_task`, `send_message`), native skills, native subagents, or non-bridged MCP servers; they are disabled and rejected by YCoding. Delegate all execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration. Always parallelize independent work: issue independent tool calls and launch independent subagents concurrently instead of serially.";
 
 pub const CLAUDE_MCP_PREFIX: &str = "mcp__ycoding__";
 pub const ANTIGRAVITY_MCP_PREFIX: &str = "mcp_ycoding_";
@@ -88,13 +88,13 @@ impl ProviderKind {
                 transport: "acp-v1 (agy acp) + private MCP 2026-07-28 stdio relay",
                 mcp_protocol_version: "2026-07-28",
                 system_prompt_mode: "append (_meta.antigravity.systemPrompt.append)",
-                native_tools_disabled: false,
-                isolated_workspace: false,
+                native_tools_disabled: true,
+                isolated_workspace: true,
                 parallel_tool_calls: true,
                 structured_output_schema: true,
                 multimodal_tool_results: true,
                 dynamic_tool_list_changed: false,
-                inner_loop_owner: "split-ownership (YCoding mediates only bridged `ycoding` MCP calls with permissions, guardrails, skills, subagents, and transcript recording; `agy` owns its native tools and non-bridged MCP calls outside YCoding permissions, guardrails, and transcript)",
+                inner_loop_owner: "provider-suspended-on-mcp-call (YCoding owns tool execution, permissions, guardrails, skills, subagents, and session continuation; Antigravity native tools and non-bridged MCP servers are denied in session settings and rejected on ACP permission checks)",
                 context_compaction_boundary: "YCoding owns selective compaction and reopens a fresh ACP session when compacted history diverges; provider retains live ACP session state between compatible turns",
                 prompt_cache_boundary: "Provider-controlled; YCoding preserves live ACP session affinity and reports only provider-reported cachedReadTokens and cachedWriteTokens",
                 usage_reporting_boundary: "Provider-reported PromptResponse.usage and session/update usage_update; missing fields stay unreported",
@@ -681,7 +681,7 @@ pub(crate) fn compose_system_prompt(
                 "All YCoding tools are exposed on the `ycoding` MCP server as `mcp__ycoding__<name>`. Never attempt to invoke Claude Code native tools, native skills, or native subagents."
             }
             ProviderKind::Antigravity => {
-                "YCoding tools are exposed on the `ycoding` MCP server as `mcp_ycoding_<name>` / `mcp_ycoding_<hash>_<name>` or via `call_mcp_tool` (use `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers). Antigravity CLI's own built-in tools and configured MCP servers (including `ycoding*` servers such as `ycoding_app`) are also available and permitted."
+                "All YCoding tools are exposed on the `ycoding` MCP server as `mcp_ycoding_<name>` / `mcp_ycoding_<hash>_<name>` or via `call_mcp_tool` with `ServerName: \"ycoding\"` (or the session's `ycoding_<hash>` server listed under `<mcp_servers>`, using `execute` / `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers). Never attempt to invoke Antigravity native tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `ask_question`, `update_steps`, `invoke_subagent`, `swarm`, `schedule`, `run_workflow`), native skills, native subagents, or non-bridged MCP servers."
             }
         };
         sections.push(invocation.to_owned());
@@ -689,13 +689,16 @@ pub(crate) fn compose_system_prompt(
         match kind {
             ProviderKind::Antigravity => {
                 if has("subagent") {
-                    sections.push("To create a YCoding child Session, call `mcp_ycoding_subagent` on the ycoding MCP server with an exact, case-sensitive agent ID from its tool description. Antigravity's invoke_subagent creates a different kind of child.".to_owned());
+                    sections.push("To create a YCoding child Session, call `mcp_ycoding_subagent` on the ycoding MCP server with an exact, case-sensitive agent ID from its tool description. Never call Antigravity's `invoke_subagent`.".to_owned());
                 }
                 if has("subagent_control") {
                     sections.push("Use `mcp_ycoding_subagent_control` on the ycoding MCP server to list or control your YCoding children.".to_owned());
                 }
                 if has("subagent_report") {
                     sections.push("Use `mcp_ycoding_subagent_report` on the ycoding MCP server to report to your YCoding parent.".to_owned());
+                }
+                if has("project") {
+                    sections.push("Use `mcp_ycoding_project` on the ycoding MCP server to coordinate YCoding Project members, tasks, and boards.".to_owned());
                 }
                 if has("skill") {
                     sections.push("Use `mcp_ycoding_skill` on the ycoding MCP server to load and execute YCoding skills.".to_owned());
@@ -712,6 +715,126 @@ pub(crate) fn compose_system_prompt(
         }
     }
     sections.join("\n\n")
+}
+
+pub(crate) fn render_compact_tool_catalog(tools: &[(String, String, String, Value)]) -> String {
+    if tools.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(tools.len() + 3);
+    lines.push("# YCoding MCP tool reference".to_owned());
+    lines.push(
+        "Invoke these tools on the `ycoding` (or `ycoding_<hash>`) MCP server via `mcp_ycoding_<name>` / `mcp_ycoding_<hash>_<name>` or `call_mcp_tool` (`ServerName`, `ToolName`, `Arguments`). For full JSON schemas, call `read_resource` on that `ycoding` server with `Uri: \"skill://ycoding-tools/references/TOOLS.md\"` instead of `read_file`."
+            .to_owned(),
+    );
+    for (logical_name, mcp_name, description, schema) in tools {
+        let params = format_compact_params(schema);
+        let summary = compact_summary(description);
+        let header = if mcp_name == logical_name {
+            format!("`{mcp_name}`")
+        } else {
+            format!("`{mcp_name}` (YCoding `{logical_name}`)")
+        };
+        if summary.is_empty() {
+            lines.push(format!("- {header}({params})"));
+        } else {
+            lines.push(format!("- {header}({params}) — {summary}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_compact_params(schema: &Value) -> String {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return String::new();
+    };
+    if properties.is_empty() {
+        return String::new();
+    }
+    let required: BTreeSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut ordered: Vec<(&str, &Value, bool)> = properties
+        .iter()
+        .map(|(name, prop)| (name.as_str(), prop, required.contains(name.as_str())))
+        .collect();
+    ordered.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(right.0)));
+    ordered
+        .into_iter()
+        .map(|(name, prop, is_required)| {
+            let suffix = if is_required { "" } else { "?" };
+            let ty = compact_schema_type(prop);
+            format!("{name}{suffix}: {ty}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn compact_schema_type(schema: &Value) -> String {
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        let labels: Vec<String> = values
+            .iter()
+            .filter_map(|value| match value {
+                Value::String(text) if text.len() <= 24 => Some(format!("\"{text}\"")),
+                Value::Number(num) => Some(num.to_string()),
+                Value::Bool(flag) => Some(flag.to_string()),
+                _ => None,
+            })
+            .collect();
+        if !labels.is_empty() && labels.len() == values.len() && labels.len() <= 6 {
+            return labels.join("|");
+        }
+    }
+    if let Some(kind) = schema.get("type").and_then(Value::as_str) {
+        if kind == "array"
+            && let Some(items) = schema.get("items")
+        {
+            let inner = compact_schema_type(items);
+            return format!("{inner}[]");
+        }
+        return kind.to_owned();
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema.get(key).and_then(Value::as_array) {
+            let mut parts = Vec::new();
+            for variant in variants {
+                if variant.get("type").and_then(Value::as_str) == Some("null") {
+                    continue;
+                }
+                let formatted = compact_schema_type(variant);
+                if !parts.contains(&formatted) {
+                    parts.push(formatted);
+                }
+            }
+            if !parts.is_empty() {
+                return parts.join("|");
+            }
+        }
+    }
+    "any".to_owned()
+}
+
+fn compact_summary(description: &str) -> String {
+    let first_line = description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let sentence = first_line
+        .split_once(". ")
+        .map(|(head, _)| format!("{head}."))
+        .unwrap_or_else(|| first_line.to_owned());
+    let cleaned = sentence.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_CHARS: usize = 140;
+    if cleaned.chars().count() <= MAX_CHARS {
+        return cleaned;
+    }
+    let truncated: String = cleaned.chars().take(MAX_CHARS - 1).collect();
+    format!("{truncated}…")
 }
 
 /// Derive accurate MCP `ToolAnnotations` from YCoding's tool semantics instead
@@ -1315,14 +1438,18 @@ mod tests {
         assert!(claude.dynamic_tool_list_changed);
 
         let antigravity = ProviderKind::Antigravity.capability_boundary();
-        assert!(!antigravity.native_tools_disabled);
-        assert!(!antigravity.isolated_workspace);
+        assert!(antigravity.native_tools_disabled);
+        assert!(antigravity.isolated_workspace);
         assert!(!antigravity.dynamic_tool_list_changed);
-        assert!(antigravity.inner_loop_owner.contains("split-ownership"));
         assert!(
             antigravity
                 .inner_loop_owner
-                .contains("outside YCoding permissions, guardrails, and transcript")
+                .contains("provider-suspended-on-mcp-call")
+        );
+        assert!(
+            antigravity
+                .inner_loop_owner
+                .contains("denied in session settings and rejected on ACP permission checks")
         );
     }
 
@@ -1355,6 +1482,7 @@ mod tests {
                 "subagent",
                 "subagent_control",
                 "subagent_report",
+                "project",
                 "skill",
             ],
             false,
@@ -1367,18 +1495,20 @@ mod tests {
         assert!(antigravity.contains(
             "Always parallelize independent work: issue independent tool calls and launch independent subagents concurrently instead of serially."
         ));
-        assert!(!antigravity.contains("Never attempt to invoke Antigravity native tools"));
-        assert!(!antigravity.contains("Do not substitute provider-native"));
+        assert!(antigravity.contains("Never attempt to invoke Antigravity native tools"));
+        assert!(antigravity.contains("Do not invoke Antigravity built-in tools"));
         assert!(antigravity.contains("ycoding_app_*"));
-        assert!(antigravity.contains("ycoding*"));
         assert!(antigravity.contains("mcp_ycoding_<name>"));
         assert!(antigravity.contains("mcp_ycoding_<hash>_<name>"));
         assert!(antigravity.contains("mcp_ycoding_execute"));
         assert!(antigravity.contains("call_mcp_tool"));
         assert!(antigravity.contains("mcp_ycoding_subagent"));
+        assert!(antigravity.contains("Never call Antigravity's `invoke_subagent`"));
         assert!(antigravity.contains("mcp_ycoding_subagent_control"));
         assert!(antigravity.contains("mcp_ycoding_subagent_report"));
+        assert!(antigravity.contains("mcp_ycoding_project"));
         assert!(antigravity.contains("mcp_ycoding_skill"));
+        assert!(antigravity.contains("ycoding_<hash>"));
 
         let antigravity_twice = compose_system_prompt(
             ProviderKind::Antigravity,
@@ -1401,6 +1531,44 @@ mod tests {
         );
         assert!(disabled.contains("Tools are disabled for this response"));
         assert!(!disabled.contains("mcp_ycoding_subagent"));
+
+        let catalog = render_compact_tool_catalog(&[
+            (
+                "read".into(),
+                "read".into(),
+                "Read a file from disk. Extra details follow.".into(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "filePath": {"type": "string"},
+                        "limit": {"type": "integer"},
+                        "offset": {"type": "integer"}
+                    },
+                    "required": ["filePath"]
+                }),
+            ),
+            (
+                "subagent_control".into(),
+                "subagent_control".into(),
+                "Control children.".into(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"enum": ["list", "send", "cancel"]}
+                    },
+                    "required": ["action"]
+                }),
+            ),
+        ]);
+        assert!(catalog.contains("# YCoding MCP tool reference"));
+        assert!(catalog.contains("skill://ycoding-tools/references/TOOLS.md"));
+        assert!(catalog.contains(
+            "- `read`(filePath: string, limit?: integer, offset?: integer) — Read a file from disk."
+        ));
+        assert!(catalog.contains(
+            "- `subagent_control`(action: \"list\"|\"send\"|\"cancel\") — Control children."
+        ));
+        assert!(render_compact_tool_catalog(&[]).is_empty());
     }
 
     #[test]

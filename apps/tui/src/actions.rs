@@ -1,3 +1,4 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     dialog::{self, PANEL, Panel, SUBDUED, TEXT, style},
     keymap::DIALOG_PROMPT_SUBMIT,
@@ -7,7 +8,6 @@ use crate::{
     wire,
 };
 use compio::time::timeout;
-use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use ycoding_client::{Client, Error, Scope};

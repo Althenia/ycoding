@@ -1563,6 +1563,40 @@ async fn managed_child_admission_rejects_input_but_preserves_btw_and_owning_scop
     assert_eq!(blocked.type_name, v5::InvalidRequestError::full_name());
     let error: v5::InvalidRequestError = decode_strict(&blocked.payload).unwrap();
     assert_eq!(units(&error.kind.unwrap()), "subagent_read_only");
+    let staged = failure(
+        dispatcher
+            .invoke_remote(
+                environment.clone(),
+                "remote-test".into(),
+                &peer,
+                request(
+                    "session.attachment.upload",
+                    session_scope("ses_connector_managed"),
+                    v5::SessionAttachmentUploadRequest {
+                        payload: v5::SessionAttachmentUploadRequestPayload {
+                            upload_id: text("1b4e28ba-2fa1-4d3b-9b5a-3f2b8f6c9d10"),
+                            index: 0,
+                            offset: 0,
+                            last: true,
+                            data: b"\x89PNG".to_vec(),
+                        },
+                    }
+                    .encode_to_vec(),
+                ),
+            )
+            .await,
+    );
+    assert_eq!(staged.type_name, v5::ConnectorError::full_name());
+    let error: v5::ConnectorError = decode_strict(&staged.payload).unwrap();
+    assert_eq!(
+        (error.code, units(&error.message).as_str()),
+        (6, "Managed subagents are read-only")
+    );
+    assert_eq!(
+        environment.uploads.retained(),
+        (0, 0),
+        "a read-only managed subagent stages no upload"
+    );
 
     use ycoding_core::{
         session::pending::Request,

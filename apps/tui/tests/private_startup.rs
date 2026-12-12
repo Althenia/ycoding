@@ -308,3 +308,123 @@ fn deliberate_ctrl_c_exits_the_binary_only_after_second_kitty_press() {
     assert_eq!(restored.c_iflag, initial.c_iflag);
     assert_eq!(restored.c_oflag, initial.c_oflag);
 }
+
+#[test]
+fn sigterm_restores_the_terminal_modes_screen_and_cooked_input() {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut size,
+            )
+        },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let termios = || {
+        let mut terminal = std::mem::MaybeUninit::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), terminal.as_mut_ptr()) },
+            0
+        );
+        unsafe { terminal.assume_init() }
+    };
+    let initial = termios();
+    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            -1
+        );
+    }
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        -1
+    );
+    struct RunningTui(Child);
+    impl Drop for RunningTui {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut running = RunningTui(
+        Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
+            .args(["--server", &origin])
+            .env_clear()
+            .env("TERM", "xterm-ghostty")
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut collect = |master: &mut File, sequence: &[u8]| {
+        loop {
+            match master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(length) => output.extend_from_slice(&buffer[..length]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("reading TUI terminal output: {error}"),
+            }
+        }
+        output
+            .windows(sequence.len())
+            .position(|bytes| bytes == sequence)
+    };
+    let entered = until(
+        "TUI did not enter the alternate screen with paste events",
+        || {
+            collect(&mut master, b"\x1b[?1049h")?;
+            collect(&mut master, b"\x1b[?5522h")
+        },
+    );
+    assert_eq!(termios().c_lflag & libc::ICANON, 0);
+    assert_eq!(
+        unsafe { libc::kill(running.0.id().try_into().unwrap(), libc::SIGTERM) },
+        0
+    );
+    let status = until("TUI did not exit after SIGTERM", || {
+        collect(&mut master, b"\x1b");
+        running.0.try_wait().unwrap()
+    });
+    assert!(status.success(), "TUI exited with {status}");
+    let left = until("TUI did not leave the alternate screen", || {
+        collect(&mut master, b"\x1b[?25h\x1b[?1049l")
+    });
+    assert!(left > entered);
+    for restored in [
+        &b"\x1b[?5522l"[..],
+        b"\x1b[>4;0m\x1b[<u",
+        b"\x1b[?2031l\x1b[?1004l\x1b[?2004l",
+        b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l",
+    ] {
+        let at = collect(&mut master, restored)
+            .unwrap_or_else(|| panic!("missing restore {:?}", String::from_utf8_lossy(restored)));
+        assert!(at > entered && at < left);
+    }
+    let restored = termios();
+    assert_eq!(restored.c_lflag, initial.c_lflag);
+    assert_eq!(restored.c_iflag, initial.c_iflag);
+    assert_eq!(restored.c_oflag, initial.c_oflag);
+}

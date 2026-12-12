@@ -1,0 +1,49 @@
+#![cfg_attr(not(test), allow(dead_code))]
+
+pub(crate) mod decode;
+pub(crate) mod kitty;
+pub(crate) mod store;
+
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Picture {
+    Ready(store::Image),
+    Attachment(String),
+    Missing(Arc<str>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Slice {
+    pub picture: Picture,
+    pub label: Arc<str>,
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub crop: Option<decode::PixelRect>,
+    pub background: [u8; 3],
+}
+
+impl Slice {
+    pub(crate) fn rows(
+        picture: Picture,
+        label: &str,
+        col: u16,
+        cols: u16,
+        rows: u16,
+        background: [u8; 3],
+    ) -> impl Iterator<Item = Self> {
+        let label: Arc<str> = Arc::from(crate::terminal::safe(label).as_ref());
+        (0..rows).map(move |row| Self {
+            picture: picture.clone(),
+            label: label.clone(),
+            col,
+            row,
+            cols,
+            rows,
+            crop: None,
+            background,
+        })
+    }
+}

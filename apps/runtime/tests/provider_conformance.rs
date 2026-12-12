@@ -1083,20 +1083,18 @@ async fn run_live_antigravity_subscription_conformance() {
 case "$3" in
 models) ;;
 acp)
-  [ "$4" = --disable-telemetry ] && [ "$#" -eq 4 ] || exit 1
+  [ "$4" = --disable-telemetry ] && [ "$5" = --include-default-customizations=false ] && [ "$#" -eq 5 ] || exit 1
   case "$2" in
-  *'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
+  *'"modelProvider":""'*'"useG1Credits":false'*'"agentMode":""'*'"toolPermission":"strict"'*'"allowNonWorkspaceAccess":false'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"unsandboxed(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(*)"]'*) ;;
   '{{"modelProvider":"","useG1Credits":false}}') ;;
   *) exit 1 ;;
   esac
-  case "$PWD" in */ycoding-antigravity-*|{}|{}) ;; *) exit 1 ;; esac
+  case "$PWD" in */ycoding-antigravity-*) ;; *) exit 1 ;; esac
   ;;
 *) exit 1 ;;
 esac
 HOME={} exec {} "$@"
 "#,
-            shell_quote(&fixture.root.join("project")),
-            shell_quote(&fixture.root.join("project-sibling")),
             shell_quote(&real_home),
             shell_quote(&executable),
         ),

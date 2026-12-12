@@ -33,6 +33,9 @@ use ycoding_schema::{
     DomainDecode, JsonObject, model::Ref, parse_json, permission, project_id::ProjectId, session,
 };
 
+#[path = "attachment_support/mod.rs"]
+#[allow(dead_code)]
+mod attachments;
 #[path = "session_support/checkpoint.rs"]
 mod checkpoint;
 #[path = "filesystem_fixture.rs"]
@@ -398,6 +401,174 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
         }
         coordinator.shutdown().await.unwrap();
     }).await.unwrap();
+}
+
+#[test]
+fn acp_image_attachments_reach_the_agent_as_image_blocks_or_in_order_notices_without_the_capability()
+ {
+    for negotiated in [true, false] {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(exercise_acp_image_prompt(negotiated));
+    }
+}
+
+async fn exercise_acp_image_prompt(negotiated: bool) {
+    ycoding_core::exec::timeout(Duration::from_secs(15), async {
+        let fixture = filesystem_fixture::Fixture::new();
+        let record = fixture.0.join("prompts");
+        let executable = fixture.write("agent", format!("#!/bin/sh\nif [ \"$3\" = models ]; then\n  printf '%s\\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'\n  exit 0\nfi\nexec 3>&1\nACP_FIXTURE_IMAGES={} ACP_FIXTURE_RECORD='{}' exec '{}' --ignored --exact acp_image_agent --nocapture 1>&2\n", negotiated, record.display(), std::env::current_exe().unwrap().display()));
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut row = support::record("ses_image");
+        row.directory = directory.into();
+        row.agent = Some("build".into());
+        store.submit(move |tx| { ycoding_store::session::SessionTable::put(tx, &row)?; Ok(()) }).unwrap().await.unwrap();
+        let rules = permission::Ruleset::decode(&parse_json(r#"[{"action":"*","resource":"*","effect":"allow"}]"#).unwrap()).unwrap();
+        let authority = Authority { store: store.client(), agents: Arc::new(move |_| Some(("build".into(), rules.clone()))) };
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(|_| Ok(()));
+        let permissions = Permissions::new(authority.clone(), ProjectId::new("prj_one").unwrap(), publish.clone());
+        let guardrails = Guardrails::new(authority, Settings { workdir: directory.into(), custom: Arc::new(Vec::new), enabled: false, limits: Limits::default() }, publish);
+        let tools = Arc::new(Registry::new(Arc::new(tool_output_store::Store::new(&ycoding_core::resources::config::Roots::development(&fixture.0).unwrap())), None, Default::default(), Arc::new(|left, right| left.cmp(right))));
+        let attachments = attachment_store::Store::new(fixture.0.join("attachments")).unwrap();
+        let images = [("shot.png", "image/png", attachments::PNG.to_vec()), ("animated.gif", "image/gif", attachments::ANIMATED_GIF.to_vec())];
+        let stored = images.iter().map(|(_, _, bytes)| attachments.import(bytes).unwrap()).collect::<Vec<_>>();
+        let clock = Arc::new(WallClock);
+        let service = Service::new(store.client());
+        let services = Services {
+            generation: ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos()),
+            store: service.clone(), events: ycoding_core::event_feed::Feed::attach(&store.client()),
+            location: ycoding_schema::location::Ref::decode(&parse_json(&json!({"directory":directory}).to_string()).unwrap()).unwrap(),
+            models: Arc::new(model::Resolver::new(Catalog::new(Vec::new()))),
+            agents: DomainState::new(agent::Service::new(vec![agent::empty("build".into())])),
+            credentials: credential::Service::new(store.client()), tools,
+            attachments: Arc::new(attachments), instructions: vec![], analysis: None, clock,
+            executor: Arc::new(ycoding_ai::route::Executor::new(ycoding_ai::route::Executor::http_client().unwrap())),
+            compaction: Default::default(), guardrails: guardrails.clone(), helpers: Default::default(), skill_resolver: None, snapshots: None,
+            configuration: None, image_analyzer: None, extensions: vec![], session_tools: None, claude: None, auth: None,
+        };
+        let autonomy = AutonomyService::new(store.client());
+        let host = AntigravityHost::new(CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())), Some(executable), LeafPolicy { permissions, guardrails }, autonomy.clone());
+        let runner = Arc::new(Local::new(services).with_antigravity(host));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_image").unwrap();
+        autonomy.set_execution(&id, ExecutionMode::FullAccess).await.unwrap();
+        let model = Ref::decode(&parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#).unwrap()).unwrap();
+        runner.switch_model(&coordinator, &id, &model, None).await.unwrap();
+        let files = images.iter().zip(&stored).map(|((name, mime, _), content)| json!({
+            "content": serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(content))).unwrap(),
+            "mime": mime,
+            "name": name,
+        })).collect::<Vec<_>>();
+        service.admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_image").unwrap(),
+            session_id: id.clone(),
+            input: ycoding_schema::session_pending::Message::decode(&parse_json(&json!({"type":"user","data":{"text":"Describe the attachments","files":files},"delivery":"steer"}).to_string()).unwrap()).unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_msg_image").unwrap(),
+            created: 4,
+        }).await.unwrap();
+        let outcome = coordinator.run(&id).await;
+        let snapshot = store.client().snapshot().unwrap();
+        let user = ycoding_core::session::history::latest(&snapshot, &id, "user").unwrap().unwrap_or_else(|| panic!("negotiated={negotiated}: {outcome:?}"));
+        let ycoding_schema::session_message::Info::User(user) = user else { panic!("expected the admitted user message") };
+        assert_eq!(
+            user.files.unwrap_or_default().into_iter().map(|file| (file.content, file.mime)).collect::<Vec<_>>(),
+            stored.iter().zip(&images).map(|(content, (_, mime, _))| (content.clone(), (*mime).into())).collect::<Vec<_>>(),
+            "the attachments stay in durable history"
+        );
+        let assistant = ycoding_core::session::history::latest(&snapshot, &id, "assistant").unwrap().map(|message| ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(&message)));
+        drop(snapshot);
+        let prompts = fs::read_to_string(&record).unwrap_or_default().lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+        outcome.unwrap_or_else(|error| panic!("negotiated={negotiated}: {error:?}"));
+        assert!(assistant.unwrap().contains("Image reply complete"));
+        assert_eq!(prompts.len(), 1);
+        let blocks = prompts[0].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        let text = blocks[0]["text"].as_str().unwrap();
+        assert!(text.contains("Describe the attachments"));
+        if negotiated {
+            assert_eq!(blocks.len(), 3, "{blocks:?}");
+            for (block, (_, mime, bytes)) in blocks[1..].iter().zip(&images) {
+                assert_eq!(block, &json!({"type":"image","data":attachments::base64(bytes),"mimeType":mime}));
+            }
+            assert!(!text.contains("Image Analysis"), "{text}");
+        } else {
+            assert_eq!(blocks.len(), 1, "no image block reaches an agent without the image capability: {blocks:?}");
+            let mut previous = 0;
+            for ((name, mime, _), content) in images.iter().zip(&stored) {
+                let notice = format!(
+                    "[Image Analysis: {name} ({mime}) — FAILED]\nAutomated vision analysis failed: image analyzer not configured\nFallback: image could not be analyzed, but metadata is preserved below.\nSHA-256: {}",
+                    content.digest.0.as_str().unwrap()
+                );
+                let at = text.find(&notice).unwrap_or_else(|| panic!("missing notice for {name}: {text}"));
+                assert!(at >= previous, "notices keep attachment order");
+                previous = at;
+            }
+        }
+        coordinator.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[test]
+#[ignore = "stdio peer launched by the ACP image attachment case"]
+fn acp_image_agent() {
+    let images = std::env::var("ACP_FIXTURE_IMAGES").unwrap() == "true";
+    let record = std::env::var("ACP_FIXTURE_RECORD").unwrap();
+    let mut out = File::options().write(true).open("/dev/fd/3").unwrap();
+    for line in std::io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let params = &request["params"];
+        let result = match request["method"].as_str() {
+            Some("initialize") => {
+                json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":images},"sessionCapabilities":{"close":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true}}}}})
+            }
+            Some("session/new") => {
+                let bridged = params["mcpServers"]
+                    .as_array()
+                    .is_some_and(|servers| !servers.is_empty());
+                json!({"sessionId":if bridged {"active"} else {"capacity"},"_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}})
+            }
+            Some("session/set_config_option") => {
+                let selected = if params["configId"] == "thought_level" {
+                    "low"
+                } else {
+                    "high"
+                };
+                let options = [("model", "gemini-4-neon"), ("thought_level", selected)].map(|(id, value)| json!({"id":id,"name":id,"type":"select","currentValue":value,"options":[{"value":value,"name":value}]}));
+                for update in [
+                    json!({"sessionUpdate":"config_option_update","configOptions":options}),
+                    json!({"sessionUpdate":"usage_update","used":0,"size":100000}),
+                ] {
+                    write_json(
+                        &mut out,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":params["sessionId"],"update":update}}),
+                    );
+                }
+                json!({"configOptions":options})
+            }
+            Some("session/prompt") => {
+                let mut file = File::options()
+                    .create(true)
+                    .append(true)
+                    .open(&record)
+                    .unwrap();
+                writeln!(file, "{}", params["prompt"]).unwrap();
+                write_json(
+                    &mut out,
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":params["sessionId"],"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Image reply complete"}}}}),
+                );
+                json!({"stopReason":"end_turn"})
+            }
+            Some("session/cancel") => continue,
+            Some(_) => json!({}),
+            None => continue,
+        };
+        write_json(
+            &mut out,
+            json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+        );
+    }
 }
 
 #[test]

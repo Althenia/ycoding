@@ -1,3 +1,4 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     chrome::{CHROME, ERROR, INFO, SUCCESS, TEXT, WARNING},
     dialog::{PANEL, SUBDUED, style},
@@ -8,7 +9,6 @@ use crate::{
     wire::{self, field},
 };
 use compio::time::timeout;
-use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use ycoding_client::{Client, Scope};
@@ -2467,12 +2467,7 @@ mod tests {
         assert_eq!(row_index, 4);
         assert!(rendered.lines[row_index - 1].text.trim().is_empty());
         assert!(rendered.lines[row_index + 1].text.trim().is_empty());
-        let mut display =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-        display
-            .draw(|target| terminal::render_screen(target, &rendered, true))
-            .unwrap();
-        let buffer = display.backend().buffer();
+        let buffer = &crate::testing::draw(&rendered, true);
         for y in [row_index - 1, row_index + 1] {
             assert!((0..120).all(|x| buffer.cell((x, y as u16)).unwrap().symbol() == " "));
         }
@@ -2576,12 +2571,7 @@ mod tests {
         );
         let size = (32, 24);
         let frame = view::frame(&app, size);
-        let mut display =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 24)).unwrap();
-        display
-            .draw(|target| terminal::render_screen(target, &frame, true))
-            .unwrap();
-        let buffer = display.backend().buffer();
+        let buffer = &crate::testing::draw(&frame, true);
         let switcher = (0..24)
             .map(|y| {
                 (0..32)

@@ -2512,10 +2512,20 @@ form .request__actions .button--secondary {
     grid-template-areas: "header" "connection" "workspace" "navigation";
   }
 
-  .app--team-open { grid-template-rows: auto minmax(0, 1fr) minmax(0, 35%) auto; grid-template-areas: "header" "workspace" "companion" "navigation"; }
-  .app--team-open:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 35%) auto; grid-template-areas: "header" "connection" "workspace" "companion" "navigation"; }
+  .app--team-open { grid-template-rows: auto minmax(0, 1fr) minmax(0, 62%) auto; grid-template-areas: "header" "workspace" "companion" "navigation"; }
+  .app--team-open:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 62%) auto; grid-template-areas: "header" "connection" "workspace" "companion" "navigation"; }
 
-  .workspace__rail, .app > .activity-bar { display: none; }
+  .workspace__rail, .app > .activity-bar, .session-list-toggle { display: none; }
+  .new-session__trigger kbd { display: none; }
+  .app--team-open .workspace, .app--team-open .workspace__main { overflow: hidden; }
+  .team-control__panel { position: relative; z-index: 3; border-inline-start: 0; border-block-start: 1px solid var(--yc-line-subtle); padding: 0 var(--yc-space-4) var(--yc-space-4); }
+  .companion { gap: var(--yc-space-3); }
+  .companion__header { margin-inline: calc(-1 * var(--yc-space-4)); padding-inline: var(--yc-space-3); gap: var(--yc-space-2); }
+  .companion__header .rl-pane-policy { flex: 1 1 auto; min-inline-size: 0; margin-inline-start: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .companion__header .rl-pane-policy::-webkit-scrollbar { display: none; }
+  .companion__back { flex: none; min-block-size: var(--yc-hit-min); padding-inline: var(--yc-space-2); gap: var(--yc-space-1); white-space: nowrap; }
+  .companion .rl-pane-tabs-row { margin-inline: calc(-1 * var(--yc-space-4)); padding-inline: var(--yc-space-4); }
+  .companion .companion__tabs.rl-pane-tabs { gap: var(--yc-space-4); }
   .companion__header > .rl-pane-kicker { display:none; }
   .app .app-header__menu,
   .app .app-header__inner > .brand { display: inline-flex; }
@@ -2523,17 +2533,19 @@ form .request__actions .button--secondary {
   .conversation-header__actions .new-session__trigger { display: inline-flex; }
   .workspace__topbar .conversation-back { display: inline-flex; }
   .app > .app-header { min-block-size:calc(56px + env(safe-area-inset-top)); padding-block-start: env(safe-area-inset-top); }
+  .app > :is(.workspace__topbar, .app-header):has(.yc-notification-panel) { z-index: var(--yc-z-overlay); }
   .app > .app-header .app-header__inner { min-block-size:56px; }
-  .workspace__topbar:not(.project-topbar) { min-block-size:calc(56px + env(safe-area-inset-top)); flex-wrap: wrap; gap: 0; padding-block: env(safe-area-inset-top) 0; }
+  .workspace__topbar:not(.project-topbar) { min-block-size:calc(56px + env(safe-area-inset-top)); flex-wrap: wrap; gap: 0; padding: env(safe-area-inset-top) var(--yc-space-1) 0; }
   .workspace__topbar:not(.project-topbar) > .workspace__heading { display: contents; }
   .workspace__topbar:not(.project-topbar) > .workspace__heading > :not(.conversation-breadcrumb, .trace) { order: 1; }
+  .workspace__topbar .remote-connection { margin-inline: var(--yc-space-1); }
   .workspace__heading .conversation-breadcrumb__identity { min-inline-size: 0; }
   .conversation-header__actions { inline-size: auto; justify-content: flex-end; gap: 0; }
   .conversation-header__actions .new-session__trigger { display: none; }
   .conversation-breadcrumb { gap: var(--yc-space-1); }
   .conversation-breadcrumb__identity h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .conversation-breadcrumb__project { display: none; }
-  .app > .workspace__topbar.project-topbar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 0; min-block-size: calc(56px + env(safe-area-inset-top)); padding-block: env(safe-area-inset-top) 0; }
+  .app > .workspace__topbar.project-topbar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 0; min-block-size: calc(56px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) var(--yc-space-1) 0; }
   .project-topbar > .project-heading { display: contents; }
   .project-topbar .project-heading__identity { grid-area: 1 / 2; overflow: hidden; }
   .project-topbar .project-heading__identity h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--yc-size-sm); line-height: var(--yc-leading-sm); }
@@ -2542,10 +2554,16 @@ form .request__actions .button--secondary {
   .project-topbar .project-header-details[data-stale="true"] { color: var(--yc-amber-ink); }
   .project-topbar > .conversation-header__actions { grid-area: 1 / 4; }
   .project-topbar :is(.project-heading__actions, .project-identity-details) { display: none; }
-  .project-sheet__phone-details { display: grid; gap: var(--yc-space-3); padding: var(--yc-space-4); }
+  .project-sheet__phone-details { display: grid; gap: var(--yc-space-3); padding: var(--yc-space-4); border-block-end: 1px solid var(--yc-line-subtle); }
   .project-sheet__phone-details ~ .project-panel .project-phone { display: none; }
-  .project-sheet__actions { display: flex; flex-wrap: wrap; gap: var(--yc-space-2); }
-  .project-sheet__actions > * { min-block-size: var(--yc-hit-min); }
+  .project-sheet__actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: var(--yc-space-2); }
+  .project-sheet__actions > * { min-block-size: var(--yc-hit-min); justify-content: center; }
+  .overlay--workspace-details .pane { display: grid; gap: var(--yc-space-4); padding: var(--yc-space-4); }
+  .sessions-page { gap: var(--yc-space-3); }
+  .sessions-page .page-head { gap: var(--yc-space-2); }
+  .sessions-page__layout { gap: var(--yc-space-3); }
+  .sessions-page__content { gap: var(--yc-space-2); }
+  .sessions-page__find { gap: var(--yc-space-2); }
   .companion-context-trigger { block-size: var(--yc-hit-min); min-block-size: 0; gap: 0; padding-inline: 0; }
   .bottom-nav { display: grid; }
   .sessions-page__workspace-select { display: block; }
@@ -2554,6 +2572,11 @@ form .request__actions .button--secondary {
   .app[data-keyboard-open]:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) 0px; }
   .app--team-open[data-keyboard-open] { grid-template-rows: auto minmax(0, 1fr) minmax(0, 25%) 0px; }
   .app--team-open[data-keyboard-open]:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 25%) 0px; }
+}
+
+@media (max-width: 359px) {
+  .companion-context-trigger { justify-content: center; }
+  .companion-context-trigger > span { display: none; }
 }
 
 @media (pointer: coarse) {
@@ -2574,7 +2597,7 @@ form .request__actions .button--secondary {
 
 @media (max-height: 599px) and (pointer: coarse) and (orientation: landscape) {
   .app {
-    grid-template-columns: var(--yc-bottom-nav-h) minmax(0, 1fr);
+    grid-template-columns: var(--yc-activity-w) minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
     grid-template-areas: "navigation header" "navigation workspace";
   }
@@ -2584,8 +2607,8 @@ form .request__actions .button--secondary {
     grid-template-areas: "navigation header" "navigation connection" "navigation workspace";
   }
 
-  .app--team-open { grid-template-rows: auto minmax(0, 1fr) minmax(0, 35%); grid-template-areas: "navigation header" "navigation workspace" "navigation companion"; }
-  .app--team-open:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 35%); grid-template-areas: "navigation header" "navigation connection" "navigation workspace" "navigation companion"; }
+  .app--team-open { grid-template-rows: auto minmax(0, 1fr) minmax(0, 45%); grid-template-areas: "navigation header" "navigation workspace" "navigation companion"; }
+  .app--team-open:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 45%); grid-template-areas: "navigation header" "navigation connection" "navigation workspace" "navigation companion"; }
 
   .app > .app-header { min-block-size: var(--yc-header-session-h); }
   .app .app-header__inner { min-block-size: var(--yc-header-session-h); }
@@ -2596,7 +2619,7 @@ form .request__actions .button--secondary {
     grid-auto-rows: max-content;
     align-content: start;
     gap: var(--yc-space-1);
-    inline-size: var(--yc-bottom-nav-h);
+    inline-size: var(--yc-activity-w);
     block-size: 100%;
     padding-block: var(--yc-space-2) env(safe-area-inset-bottom);
     box-shadow: inset calc(var(--yc-border-width) * -1) 0 0 var(--yc-line-subtle);

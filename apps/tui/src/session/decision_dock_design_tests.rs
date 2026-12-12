@@ -1,6 +1,6 @@
 use super::*;
-use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
-use ratatui_crossterm::FromCrossterm as _;
+use crate::testing::Grid as Buffer;
+use iocraft::Color;
 
 const LONG: &str = "The bug folder belongs to macOS user `owner` (files 0600, dirs 0700). This session runs as `runner`, so I can read file sizes but not core.redb, log/ or analytics/. What I can already see: core.redb is exactly 60 GiB + 4 KiB, the store's family budget is 64 GiB, and core.redb.storage-recovery.lock was created at 07:10, which means startup took the crash-recovery path. That path asks the budget for a second full-size copy of the database (60 + 60 GiB > 64 GiB), so it refuses every boot. To find out what filled 60 GiB, I need a readable copy. On APFS this command clones the folder without using extra disk space:\n\n    sudo cp -Rc /srv/sample/store /tmp/bug-copy && sudo chown -R runner /tmp/bug-copy\n\nAfter that I only read the copy; nothing in the original folder changes. Which access should I use?";
 
@@ -27,19 +27,11 @@ fn render_decision(
     );
     app.open_decision(app.decisions[0].clone());
     app.edit(Key::Tab, size);
-    let mut terminal = Terminal::new(TestBackend::new(size.0 as u16, size.1 as u16)).unwrap();
-    terminal
-        .draw(|frame| terminal::render_screen(frame, &view::frame(&app, size), false))
-        .unwrap();
-    terminal.backend().buffer().clone()
+    crate::testing::grid(&view::frame(&app, size))
 }
 
 fn rows(buffer: &Buffer) -> Vec<String> {
-    buffer
-        .content
-        .chunks(buffer.area.width.into())
-        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
-        .collect()
+    buffer.rows()
 }
 
 fn session() -> App {
@@ -76,11 +68,7 @@ fn open(kind: decision::Kind, mut item: Value, size: (usize, usize)) -> App {
 }
 
 fn draw(app: &App, size: (usize, usize)) -> Buffer {
-    let mut terminal = Terminal::new(TestBackend::new(size.0 as u16, size.1 as u16)).unwrap();
-    terminal
-        .draw(|frame| terminal::render_screen(frame, &view::frame(app, size), false))
-        .unwrap();
-    terminal.backend().buffer().clone()
+    crate::testing::grid(&view::frame(app, size))
 }
 
 fn long_form() -> Value {
@@ -251,7 +239,7 @@ fn live_permission_dock_separates_context_actions_and_shortcuts() {
     let deny_x = rows[deny_y].find("Deny").unwrap();
     assert_eq!(
         buffer[(deny_x as u16, deny_y as u16)].bg,
-        Color::from_crossterm(crate::chrome::ERROR)
+        crate::testing::rgb(crate::chrome::ERROR)
     );
 }
 
@@ -269,7 +257,7 @@ fn compact_question_keeps_explicit_confirmation_visible() {
         let x = rows(&frame)[reply].find("Reply").unwrap();
         assert_eq!(
             frame[(x as u16, reply as u16)].bg,
-            Color::from_crossterm(crate::dialog::FOCUSED),
+            crate::testing::rgb(crate::dialog::FOCUSED),
             "{rendered}"
         );
         assert!(rendered.contains("Enter confirm"), "{rendered}");
@@ -332,8 +320,15 @@ fn selected_reply_uses_readable_ink_in_the_default_light_theme() {
                 .map(|x| (y as u16, row[..x].chars().count() as u16))
         })
         .unwrap();
-    assert_eq!(frame[(x, y)].bg, Color::Rgb(0x3b, 0x7d, 0xd8));
-    assert_eq!(frame[(x, y)].fg, Color::Rgb(0, 0, 0));
+    assert_eq!(
+        frame[(x, y)].bg,
+        Color::Rgb {
+            r: 0x3b,
+            g: 0x7d,
+            b: 0xd8
+        }
+    );
+    assert_eq!(frame[(x, y)].fg, Color::Rgb { r: 0, g: 0, b: 0 });
 }
 
 #[test]
@@ -588,7 +583,7 @@ fn clicking_a_choice_row_selects_it_without_confirming() {
     let buffer = draw(&app, size);
     assert_eq!(
         buffer[(col as u16, row as u16)].bg,
-        Color::from_crossterm(crate::dialog::FOCUSED)
+        crate::testing::rgb(crate::dialog::FOCUSED)
     );
     assert!(app.decision_draft.as_ref().unwrap().selected.is_none());
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
@@ -620,7 +615,7 @@ fn moving_between_choices_keeps_the_description_position() {
     let second_x = after_rows[second_y].find("Use file sizes only").unwrap();
     assert_eq!(
         after[(second_x as u16, second_y as u16)].bg,
-        Color::from_crossterm(crate::chrome::BAND)
+        crate::testing::rgb(crate::chrome::BAND)
     );
     assert!(!after_rows.join("\n").contains("▸ [ ]"));
 }
@@ -687,7 +682,7 @@ fn decision_panel_tokens_match_tui_design_md() {
         let r = u8::from_str_radix(&hex[0..2], 16).unwrap();
         let g = u8::from_str_radix(&hex[2..4], 16).unwrap();
         let b = u8::from_str_radix(&hex[4..6], 16).unwrap();
-        crossterm::style::Color::Rgb { r, g, b }
+        crate::style::Color::Rgb { r, g, b }
     };
     for (token, actual) in [
         ("primary", crate::dialog::FOCUSED),
@@ -785,7 +780,7 @@ fn short_guardrail_uses_compact_height_aligned_layout_and_deduplicates_shell_det
     assert_eq!(buffer[(3, top_rule_y as u16)].symbol(), "─", "{text}");
     assert_eq!(
         buffer[(3, top_rule_y as u16)].fg,
-        Color::from_crossterm(crate::chrome::WARNING),
+        crate::testing::rgb(crate::chrome::WARNING),
         "a stored hard-review flag renders with the ordinary guardrail accent"
     );
     assert!(!text.contains("Hard guardrail"), "{text}");
@@ -828,12 +823,12 @@ fn short_guardrail_uses_compact_height_aligned_layout_and_deduplicates_shell_det
     );
     assert_eq!(
         buffer[(reason_label_x as u16, reason_y as u16)].fg,
-        Color::from_crossterm(crate::dialog::SUBDUED),
+        crate::testing::rgb(crate::dialog::SUBDUED),
         "detail label must use subdued ink"
     );
     assert_eq!(
         buffer[(command_val_x as u16, command_y as u16)].bg,
-        Color::from_crossterm(crate::chrome::BAND),
+        crate::testing::rgb(crate::chrome::BAND),
         "shell command should sit on the surface-overlay well"
     );
     assert!(!text.contains("Guardrail · allow or deny"), "{text}");
@@ -943,13 +938,13 @@ fn recovery_editor_uses_warning_uncertainty_and_subdued_tools() {
     let uncertain_x = rendered[uncertain_y].find("The backend").unwrap();
     assert_eq!(
         buffer[(uncertain_x as u16, uncertain_y as u16)].fg,
-        Color::from_crossterm(crate::chrome::WARNING)
+        crate::testing::rgb(crate::chrome::WARNING)
     );
     let tool_y = find(&rendered, "shell");
     let tool_x = rendered[tool_y].find("shell").unwrap();
     assert_eq!(
         buffer[(tool_x as u16, tool_y as u16)].fg,
-        Color::from_crossterm(crate::dialog::SUBDUED)
+        crate::testing::rgb(crate::dialog::SUBDUED)
     );
 }
 
@@ -1095,7 +1090,7 @@ fn decision_block_visual_matrix_captures_standard_narrow_and_restored_states() {
     let allow_x = rows(&focused_buf)[allow_y].find("Allow once").unwrap();
     assert_eq!(
         focused_buf[(allow_x as u16, allow_y as u16)].bg,
-        Color::from_crossterm(crate::dialog::FOCUSED)
+        crate::testing::rgb(crate::dialog::FOCUSED)
     );
     guard.decisions.clear();
     let settled = capture(&guard, (120, 36));
@@ -1182,17 +1177,12 @@ fn decision_block_parity_hints_placeholders_and_monochrome() {
         screen[hint_y]
     );
 
-    let mut mono = Terminal::new(TestBackend::new(size.0 as u16, size.1 as u16)).unwrap();
-    mono.draw(|frame| terminal::render_screen(frame, &view::frame(&guard, size), true))
-        .unwrap();
-    let mono_buf = mono.backend().buffer();
+    let mono_buf = &crate::testing::monochrome(&view::frame(&guard, size));
     let mono_rows = rows(mono_buf);
     let deny_y = find(&mono_rows, "Deny   Allow once");
     let deny_x = mono_rows[deny_y].find("Deny").unwrap();
     assert!(
-        mono_buf[(deny_x as u16, deny_y as u16)]
-            .modifier
-            .contains(ratatui::style::Modifier::BOLD),
+        mono_buf[(deny_x as u16, deny_y as u16)].bold,
         "focused button must stay bold in monochrome mode"
     );
 
@@ -1261,11 +1251,9 @@ fn decision_block_parity_hints_placeholders_and_monochrome() {
 
 #[test]
 fn decision_gallery_capture() {
-    use ratatui::style::Modifier;
-
     fn rgb_hex(color: Color, default: &str) -> String {
         match color {
-            Color::Rgb(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
+            Color::Rgb { r, g, b } => format!("#{r:02X}{g:02X}{b:02X}"),
             _ => default.to_owned(),
         }
     }
@@ -1277,11 +1265,12 @@ fn decision_gallery_capture() {
     ) -> (Buffer, Option<(u16, u16)>) {
         let frame = view::frame(app, size);
         let cursor = frame.cursor;
-        let mut terminal = Terminal::new(TestBackend::new(size.0 as u16, size.1 as u16)).unwrap();
-        terminal
-            .draw(|target| terminal::render_screen(target, &frame, monochrome))
-            .unwrap();
-        (terminal.backend().buffer().clone(), cursor)
+        let buffer = if monochrome {
+            crate::testing::monochrome(&frame)
+        } else {
+            crate::testing::grid(&frame)
+        };
+        (buffer, cursor)
     }
 
     fn serialize_buf(
@@ -1292,11 +1281,11 @@ fn decision_gallery_capture() {
     ) -> Value {
         let (cx, cy, cw, ch) = crop;
         let mut lines = Vec::new();
-        for y in cy..(cy + ch).min(usize::from(buffer.area.height)) {
+        for y in cy..(cy + ch).min(buffer.height) {
             let mut spans: Vec<Value> = Vec::new();
             let mut cur_text = String::new();
             let mut cur_style: Option<(String, String, bool)> = None;
-            for x in cx..(cx + cw).min(usize::from(buffer.area.width)) {
+            for x in cx..(cx + cw).min(buffer.width) {
                 let cell = &buffer[(x as u16, y as u16)];
                 let sym = cell.symbol();
                 let fg = if monochrome {
@@ -1309,7 +1298,7 @@ fn decision_gallery_capture() {
                 } else {
                     rgb_hex(cell.bg, "#15181D")
                 };
-                let bold = cell.modifier.contains(Modifier::BOLD);
+                let bold = cell.bold;
                 let style_key = (fg, bg, bold);
                 if cur_style.as_ref() == Some(&style_key) {
                     cur_text.push_str(sym);

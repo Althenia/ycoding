@@ -1,3 +1,4 @@
+use crate::style::Color;
 use crate::{
     chrome,
     launch::VERSION,
@@ -7,7 +8,6 @@ use crate::{
     transcript::{Anchor, HISTORY_STATUS},
     wire::field,
 };
-use crossterm::style::Color;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -526,7 +526,7 @@ fn message_lines(
                 if !line.spans.is_empty() {
                     line.text.insert_str(0, "   ");
                     line.spans
-                        .insert(0, (crossterm::style::ContentStyle::default(), "   ".into()));
+                        .insert(0, (crate::style::ContentStyle::default(), "   ".into()));
                 }
             }
             if !lines.is_empty() {
@@ -651,14 +651,14 @@ pub(crate) fn paint(
     width: usize,
     column: usize,
     glyph: &str,
-    style: crossterm::style::ContentStyle,
+    style: crate::style::ContentStyle,
 ) {
     let mut cells = terminal::cells(line, width);
     let Some(cell) = cells.get_mut(column) else {
         return;
     };
     *cell = (style, glyph.into());
-    let mut spans: Vec<(crossterm::style::ContentStyle, String)> = Vec::new();
+    let mut spans: Vec<(crate::style::ContentStyle, String)> = Vec::new();
     for (style, text) in cells.into_iter().filter(|(_, text)| !text.is_empty()) {
         match spans.last_mut() {
             Some((last, value)) if *last == style => value.push_str(&text),
@@ -964,6 +964,34 @@ pub(crate) fn transcript_point(
     point_at(&layout, index, col)
 }
 
+pub(crate) fn visible_messages(app: &App, size: (usize, usize)) -> Vec<(String, usize)> {
+    let Some(viewport) = transcript_viewport(app, size) else {
+        return Vec::new();
+    };
+    let layout = transcript(app, viewport.width);
+    let mut seen = BTreeSet::new();
+    (0..viewport.rows)
+        .filter_map(|row| {
+            let anchor = layout.anchor_at(viewport.start + row)?;
+            seen.insert(anchor.id.clone())
+                .then_some((anchor.id, viewport.top + row))
+        })
+        .collect()
+}
+
+pub(crate) fn rendered_message(app: &App, size: (usize, usize), id: &str) -> Vec<Line> {
+    let Some(viewport) = transcript_viewport(app, size) else {
+        return Vec::new();
+    };
+    let layout = transcript(app, viewport.width);
+    layout
+        .blocks
+        .iter()
+        .filter(|block| block.id == id)
+        .flat_map(|block| block.lines.iter().chain(&block.changes).cloned())
+        .collect()
+}
+
 pub(crate) fn transcript_line(app: &App, size: (usize, usize), point: &Point) -> Option<Line> {
     let viewport = transcript_viewport(app, size)?;
     let layout = transcript(app, viewport.width);
@@ -1095,9 +1123,7 @@ fn underline_hover(app: &App, frame: &mut Frame) {
     };
     let mut cells = terminal::cells(line, width);
     for (style, _) in cells.iter_mut().take(cols.end).skip(cols.start) {
-        style
-            .attributes
-            .set(crossterm::style::Attribute::Underlined);
+        style.attributes.set(crate::style::Attribute::Underlined);
     }
     line.text = cells.iter().map(|(_, text)| text.as_str()).collect();
     line.spans = cells;
@@ -1214,7 +1240,19 @@ pub(crate) fn landing_frame(
     };
     let mut lines = chrome::header(&identity, &status, width);
     let rule = first - 2;
-    let room = rule.saturating_sub(lines.len());
+    let mut tray = if height >= 20
+        && app.slash.is_none()
+        && matches!(app.modal, Modal::None)
+        && !crate::actions::engaged(app)
+    {
+        crate::image_view::tray(app, width)
+    } else {
+        Vec::new()
+    };
+    if lines.len() + tray.len() > rule {
+        tray.clear();
+    }
+    let room = rule.saturating_sub(lines.len() + tray.len());
     if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
         landing(&mut lines, width, room);
     }
@@ -1225,7 +1263,8 @@ pub(crate) fn landing_frame(
                 .map(|text| chrome::body(text, chrome::TEXT, inset, width)),
         );
     }
-    lines.resize_with(rule, || Line::new("", Ink::Normal));
+    lines.resize_with(rule - tray.len(), || Line::new("", Ink::Normal));
+    lines.extend(tray);
     lines.push(Line::new("─".repeat(width), Ink::Mint));
     if app.clipboard_notice.is_none()
         && let Some(name) = crate::drafting::home_copy_name(app)
@@ -1407,9 +1446,12 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     let scrap = matches!(app.modal, Modal::Scrap);
     let mut frame = if scrap {
         scrap_frame(size)
+    } else if let Modal::Image(preview) = &app.modal {
+        crate::image_view::preview_frame(app, preview, size)
     } else {
         workspace_frame(app, size)
     };
+    crate::image_view::resolve(app, &mut frame);
     let reconnect = app.reconnect_overlay_age(now);
     if let Some(age) = reconnect {
         frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
@@ -1453,7 +1495,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     frame
 }
 
-fn approval_mode(value: Option<&str>) -> Option<(&'static str, crossterm::style::Color)> {
+fn approval_mode(value: Option<&str>) -> Option<(&'static str, crate::style::Color)> {
     let mode = match value? {
         "manual" => ("Manual", chrome::SUCCESS),
         "approve_for_me" => ("Approve for me", chrome::INFO),
@@ -1679,7 +1721,7 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
                 .collect(),
             selected,
             "No Session attachments",
-            "↑↓ select · Enter export · Esc back",
+            "↑↓ select · Space preview · Enter export · Esc back",
         ),
         Modal::AttachmentLoading(_) => (
             "Export attachment",
@@ -2520,6 +2562,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         Modal::Approval(_)
         | Modal::Attachments(_)
         | Modal::AttachmentLoading(_)
+        | Modal::Image(_)
         | Modal::Terminals(_)
         | Modal::Shells(_)
         | Modal::Decisions(_)
@@ -2604,6 +2647,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Terminals(_)
             | Modal::Attachments(_)
             | Modal::AttachmentLoading(_)
+            | Modal::Image(_)
             | Modal::Shells(_)
             | Modal::Changes { .. }
             | Modal::Decisions(_)
@@ -2785,7 +2829,7 @@ pub(crate) fn review_cue_at(
 }
 
 pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
-    use crossterm::style::Color;
+    use crate::style::Color;
     const SUBDUED: Color = Color::Rgb {
         r: 152,
         g: 162,
@@ -2909,6 +2953,7 @@ struct SessionGeometry {
     picker_caret: Option<(u16, u16)>,
     economics: Vec<Line>,
     find: Option<(Vec<Line>, usize)>,
+    tray: usize,
     rule: usize,
     footer_start: usize,
 }
@@ -3007,6 +3052,18 @@ impl SessionGeometry {
         {
             picker.push(collapsed_decision_bar(request, main));
         }
+        let tray = if dock.is_none()
+            && height >= 20
+            && matches!(app.modal, Modal::None)
+            && crate::composer::visible(app).is_none()
+            && !answering
+        {
+            crate::image_view::tray(app, main)
+        } else {
+            Vec::new()
+        };
+        let tray_rows = tray.len();
+        picker.extend(tray);
         let bottom_pad = (height / 16).clamp(1, 4) - 1;
         let rule = dock.map_or_else(
             || {
@@ -3042,6 +3099,7 @@ impl SessionGeometry {
             picker_caret,
             economics,
             find,
+            tray: tray_rows,
             rule,
             footer_start,
         }
@@ -3062,10 +3120,10 @@ impl SessionGeometry {
 }
 
 fn collapsed_decision_bar(request: &crate::decision::Pending, width: usize) -> Line {
-    let style = |fg| crossterm::style::ContentStyle {
+    let style = |fg| crate::style::ContentStyle {
         foreground_color: Some(fg),
         background_color: Some(chrome::BACKGROUND),
-        ..crossterm::style::ContentStyle::default()
+        ..crate::style::ContentStyle::default()
     };
     chrome::line(
         vec![
@@ -3352,6 +3410,23 @@ pub(crate) fn composer_area(app: &App, size: (usize, usize)) -> Option<ComposerA
     })
 }
 
+pub(crate) fn attachment_tray_hit(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<usize> {
+    if size.1 < 14 || (app.id.is_none() && !app.has_local_submissions()) {
+        return None;
+    }
+    let layout = SessionGeometry::new(app, size);
+    let top = layout.rule.checked_sub(layout.tray)?;
+    if layout.tray == 0 || !(top..layout.rule).contains(&row) {
+        return None;
+    }
+    crate::pictures::thumbnail_at(crate::image_view::TRAY_LEFT, app.draft.images().len(), col)
+}
+
 pub(crate) fn composer_hit(
     app: &App,
     size: (usize, usize),
@@ -3475,14 +3550,28 @@ pub(crate) fn session_frame(
 ) -> Frame {
     let (width, height) = size;
     let identity = session_identity(app, version, home);
-    let status = session_status(app, tick);
+    let status = if app.danger && app.online {
+        chrome::Status {
+            label: terminal::safe(&app.notice),
+            color: chrome::ERROR,
+            spinner: None,
+        }
+    } else if app.message_menu.is_some() && app.notice.starts_with(crate::message_menu::NOTICE) {
+        chrome::Status {
+            label: terminal::trim_cells(&terminal::safe(&app.notice), width / 2),
+            color: chrome::INFO,
+            spinner: None,
+        }
+    } else {
+        session_status(app, tick)
+    };
     let mut lines = chrome::header(&identity, &status, width);
     if (app.live_decisions().next().is_some() || review_count_label(app).is_some())
         && lines[1].text.rfind(&status.label).is_some_and(|start| {
             terminal::cell_width(&lines[1].text[..start + status.label.len()]) > width
         })
     {
-        let ink = crossterm::style::ContentStyle {
+        let ink = crate::style::ContentStyle {
             foreground_color: Some(status.color),
             background_color: Some(chrome::CHROME),
             ..Default::default()
@@ -3514,6 +3603,7 @@ pub(crate) fn session_frame(
         picker_caret,
         economics,
         find,
+        tray: _,
         rule,
         footer_start,
     } = layout;
@@ -3562,7 +3652,7 @@ pub(crate) fn session_frame(
         width.saturating_sub(back_width),
     );
     if let Some(label) = back {
-        use crossterm::style::ContentStyle;
+        use crate::style::ContentStyle;
         let muted = ContentStyle {
             foreground_color: Some(chrome::TEXT),
             background_color: Some(chrome::CHROME),
@@ -4150,12 +4240,7 @@ mod tests {
         assert_eq!(copy.lines().collect::<Vec<_>>().join(" "), source);
         let mut painted = frame.clone();
         selection.highlight(&mut painted);
-        let mut display =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 30)).unwrap();
-        display
-            .draw(|target| terminal::render_screen(target, &painted, false))
-            .unwrap();
-        let buffer = display.backend().buffer();
+        let buffer = &crate::testing::draw(&painted, false);
         let top_cells = terminal::cells(&frame.lines[top], 70);
         let left = top_cells
             .iter()
@@ -4169,13 +4254,10 @@ mod tests {
             let cells = terminal::cells(line, 70);
             for (index, (style, _)) in cells.iter().enumerate() {
                 if row == top || row == bottom || index <= left + 1 || index >= right - 1 {
-                    assert_ne!(
-                        style.background_color,
-                        Some(crossterm::style::Color::DarkGrey)
-                    );
+                    assert_ne!(style.background_color, Some(crate::style::Color::DarkGrey));
                     assert_ne!(
                         buffer.cell((index as u16, row as u16)).unwrap().bg,
-                        ratatui::style::Color::DarkGray
+                        iocraft::Color::DarkGrey
                     );
                 }
             }
@@ -4205,15 +4287,7 @@ mod tests {
             lines,
             cursor: None,
         };
-        let mut display = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
-            96,
-            screen.lines.len() as u16,
-        ))
-        .unwrap();
-        display
-            .draw(|target| terminal::render_screen(target, &screen, true))
-            .unwrap();
-        let buffer = display.backend().buffer();
+        let buffer = &crate::testing::draw(&screen, true);
         let rule = |y: usize| {
             (0..96)
                 .filter(|&x| buffer.cell((x, y as u16)).unwrap().symbol() == "─")
@@ -4314,17 +4388,11 @@ mod tests {
 
     #[test]
     fn skill_mentions_use_reference_ink_and_copy_literal_text() {
-        use ratatui_crossterm::FromCrossterm as _;
         let painted = |frame: &Frame, row: usize, col: usize| {
-            let backend =
-                ratatui::backend::TestBackend::new(frame.width as u16, frame.lines.len() as u16);
-            let mut terminal = ratatui::Terminal::new(backend).unwrap();
-            terminal
-                .draw(|target| crate::terminal::render_screen(target, frame, false))
-                .unwrap();
-            let cell = &terminal.backend().buffer()[(col as u16, row as u16)];
+            let buffer = crate::testing::grid(frame);
+            let cell = &buffer[(col as u16, row as u16)];
             assert_eq!(cell.symbol(), "★");
-            assert_eq!(cell.fg, ratatui::style::Color::from_crossterm(chrome::INFO));
+            assert_eq!(cell.fg, crate::testing::rgb(chrome::INFO));
         };
         let mut app = crate::browse::sample();
         app.skill_catalog = vec![json!({"id":"ycoding","name":"YCoding"})];
@@ -4762,24 +4830,7 @@ mod tests {
             size.1 - HEADER_ROWS - FOOTER_ROWS,
         );
         let mut output = Vec::new();
-        {
-            let backend = ratatui_crossterm::CrosstermBackend::new(&mut output);
-            let mut terminal = ratatui::Terminal::with_options(
-                backend,
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
-                        0,
-                        0,
-                        size.0 as u16,
-                        size.1 as u16,
-                    )),
-                },
-            )
-            .unwrap();
-            terminal
-                .draw(|target| terminal::render_screen(target, &frame, false))
-                .unwrap();
-        }
+        output.extend(crate::ui::ansi(&frame));
         let mut screen = vt100::Parser::new(size.1 as u16, size.0 as u16, 0);
         screen.process(&output);
         for (row, _) in
@@ -4801,24 +4852,7 @@ mod tests {
             cursor: None,
         };
         output.clear();
-        {
-            let backend = ratatui_crossterm::CrosstermBackend::new(&mut output);
-            let mut terminal = ratatui::Terminal::with_options(
-                backend,
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
-                        0,
-                        0,
-                        cols as u16,
-                        size.1 as u16,
-                    )),
-                },
-            )
-            .unwrap();
-            terminal
-                .draw(|target| terminal::render_screen(target, &right, false))
-                .unwrap();
-        }
+        output.extend(crate::ui::ansi(&right));
         let mut expected = vt100::Parser::new(size.1 as u16, cols as u16, 0);
         expected.process(&output);
         for row in 0..right.lines.len() {

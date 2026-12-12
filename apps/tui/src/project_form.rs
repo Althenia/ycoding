@@ -1,8 +1,8 @@
+use crate::style::Color;
 use crate::{
     projects::{BORDER, Canvas, FOCUSED, FOCUSED_TEXT, QUIET, TEXT, truncate},
     terminal::{Editor, Key},
 };
-use crossterm::style::Color;
 use std::cell::Cell;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;

@@ -1,3 +1,4 @@
+use crate::style::Color;
 use crate::{
     actions::{self, Variant, toast},
     dialog::{
@@ -9,7 +10,6 @@ use crate::{
     terminal::{self, Frame, Key},
     wire,
 };
-use crossterm::style::Color;
 use serde_json::{Value, json};
 use std::time::Duration;
 use ycoding_client::{Client, Location, Scope};
@@ -890,7 +890,6 @@ pub(crate) fn settle(app: &mut App, done: Done) -> Option<Clip> {
 
 fn write(content: &str, extension: &str) -> std::io::Result<String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let random = crate::launch::random_hex()?;
     let path = std::env::temp_dir().join(format!(
         "session-{}-{}-{}-{}-{}.{extension}",
@@ -900,11 +899,14 @@ fn write(content: &str, extension: &str) -> std::io::Result<String> {
         &random[16..20],
         &random[20..32]
     ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
     file.write_all(content.as_bytes())?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -1188,8 +1190,8 @@ fn hint_row(width: usize, hints: &[(&str, &str)]) -> terminal::Line {
     dialog::row(width, cells)
 }
 
-fn rebuild(cells: Vec<(crossterm::style::ContentStyle, String)>) -> terminal::Line {
-    let mut spans: Vec<(crossterm::style::ContentStyle, String)> = Vec::new();
+fn rebuild(cells: Vec<(crate::style::ContentStyle, String)>) -> terminal::Line {
+    let mut spans: Vec<(crate::style::ContentStyle, String)> = Vec::new();
     for (style, text) in cells {
         match spans.last_mut() {
             Some((last, value)) if *last == style => value.push_str(&text),

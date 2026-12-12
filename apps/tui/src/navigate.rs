@@ -1,3 +1,4 @@
+use crate::style::Color;
 use crate::{
     actions::{Variant, toast},
     dialog::{self, Layout, Panel, Select, SelectOption, View},
@@ -7,7 +8,6 @@ use crate::{
     transcript::Anchor,
     wire::{self, field},
 };
-use crossterm::style::Color;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use ycoding_client::{Client, Scope};

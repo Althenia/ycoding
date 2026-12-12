@@ -1,3 +1,4 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     actions::{Variant, toast},
     chrome::{
@@ -16,7 +17,6 @@ use crate::{
     wire::{self, field},
 };
 use compio::time::timeout;
-use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},

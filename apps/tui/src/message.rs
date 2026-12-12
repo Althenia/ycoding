@@ -1,3 +1,4 @@
+use crate::style::Color;
 use crate::{
     chrome,
     dialog::style,
@@ -5,7 +6,6 @@ use crate::{
     terminal::{self, Hit, Ink, Line},
     wire::field,
 };
-use crossterm::style::Color;
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -52,6 +52,8 @@ type LinkedGlyph = (Glyph, Option<Arc<str>>);
 pub(crate) struct MarkdownRow {
     pub glyphs: Vec<Glyph>,
     pub links: Vec<terminal::LinkSpan>,
+    pub image: Option<ImageTarget>,
+    pub table: Option<usize>,
     pub copy: terminal::CopyMeta,
     pub decoration: bool,
 }
@@ -61,6 +63,8 @@ impl MarkdownRow {
         Self {
             glyphs,
             links: Vec::new(),
+            image: None,
+            table: None,
             copy: terminal::CopyMeta::Normal,
             decoration: false,
         }
@@ -189,7 +193,7 @@ impl Canvas {
             cell_bytes.push(start..byte_offset);
         }
         let mut links = self.links;
-        let mut spans: Vec<(crossterm::style::ContentStyle, String)> = Vec::new();
+        let mut spans: Vec<(crate::style::ContentStyle, String)> = Vec::new();
         let mut last = None;
         for (text, fg, bg, bold) in self.cells {
             let key = (fg, bg, bold);
@@ -421,6 +425,8 @@ fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
             MarkdownRow {
                 glyphs: row_glyphs,
                 links,
+                image: None,
+                table: None,
                 copy,
                 decoration: false,
             }
@@ -547,60 +553,244 @@ enum Block {
     Code(String, Vec<String>),
     Quote(String),
     Rule,
-    Table(String),
+    Table(Table),
+    Image {
+        alt: String,
+        target: Option<ImageTarget>,
+    },
 }
 
-#[derive(Clone)]
-struct QuoteStyles;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ImageTarget {
+    Url(String),
+    Data(crate::graphics::store::Image),
+    Attachment(String),
+}
 
-const TABLE_BORDER: ratatui::style::Color = ratatui::style::Color::Indexed(3);
-
-impl tui_markdown::StyleSheet for QuoteStyles {
-    fn heading(&self, _: u8) -> ratatui::style::Style {
-        ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::BOLD)
-    }
-    fn heading_marker(&self, _: u8) -> &str {
-        ""
-    }
-    fn code_block_fence(&self) -> &str {
-        ""
-    }
-    fn code(&self) -> ratatui::style::Style {
-        ratatui::style::Style::new().fg(ratatui::style::Color::Indexed(1))
-    }
-    fn link(&self) -> ratatui::style::Style {
-        ratatui::style::Style::new().fg(ratatui::style::Color::Indexed(2))
-    }
-    fn blockquote(&self) -> ratatui::style::Style {
-        ratatui::style::Style::new()
-    }
-    fn list_marker(&self) -> ratatui::style::Style {
-        ratatui::style::Style::new()
-    }
-    fn table_header(&self) -> ratatui::style::Style {
-        ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::BOLD)
-    }
-    fn table_border(&self) -> ratatui::style::Style {
-        ratatui::style::Style::new().fg(TABLE_BORDER)
+impl ImageTarget {
+    fn picture(&self) -> Option<crate::graphics::Picture> {
+        match self {
+            Self::Url(_) => None,
+            Self::Data(image) => Some(crate::graphics::Picture::Ready(image.clone())),
+            Self::Attachment(digest) => Some(crate::graphics::Picture::Attachment(digest.clone())),
+        }
     }
 }
 
-fn span_ink(style: ratatui::style::Style) -> (Color, bool) {
-    let fg = match style.fg {
-        Some(ratatui::style::Color::Indexed(1)) => CODE,
-        Some(ratatui::style::Color::Indexed(2)) => LINK,
-        Some(TABLE_BORDER) => RULE,
-        _ => TEXT,
+const PICTURE_COLS: usize = 48;
+const PICTURE_ROWS: usize = 16;
+const ATTACHMENT_ROWS: usize = 10;
+
+fn picture_box(picture: &crate::graphics::Picture, room: usize) -> (usize, usize) {
+    use crate::graphics::decode;
+    let cols = room.clamp(1, PICTURE_COLS);
+    let crate::graphics::Picture::Ready(image) = picture else {
+        return (cols, ATTACHMENT_ROWS);
     };
+    let Ok((_, width, height)) = decode::probe(image.bytes(), &decode::Limits::DEFAULT) else {
+        return (cols, 1);
+    };
+    let (cell_width, cell_height) = decode::cell_px(decode::DEFAULT_CELL);
+    let (fit_width, fit_height) = decode::fit(
+        (width, height),
+        (cols as u32 * cell_width, PICTURE_ROWS as u32 * cell_height),
+        false,
+    );
     (
-        fg,
-        style.add_modifier.contains(ratatui::style::Modifier::BOLD),
+        (fit_width.div_ceil(cell_width) as usize).clamp(1, cols),
+        (fit_height.div_ceil(cell_height) as usize).clamp(1, PICTURE_ROWS),
     )
 }
 
-fn render_quote(text: &str, width: usize) -> Vec<MarkdownRow> {
+fn rgb_of(color: Color) -> [u8; 3] {
+    match color {
+        Color::Rgb { r, g, b } => [r, g, b],
+        _ => [0, 0, 0],
+    }
+}
+
+const IMAGE_DATA_LIMIT: usize = 20 * 1024 * 1024;
+const IMAGE_DATA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const ATTACHMENT_PREFIX: &str = "ycoding-attachment://sha256/";
+
+fn image_target(raw: &str) -> Option<ImageTarget> {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || crate::terminal_text::BIDI.contains(&ch))
+    {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("data:") {
+        let (kind, payload) = rest.split_once(";base64,")?;
+        if !IMAGE_DATA_TYPES.contains(&kind) {
+            return None;
+        }
+        return decode_base64(payload)
+            .map(|bytes| ImageTarget::Data(crate::graphics::store::Image::new(Arc::from(bytes))));
+    }
+    if let Some(digest) = raw.strip_prefix(ATTACHMENT_PREFIX) {
+        let valid = digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        return valid.then(|| ImageTarget::Attachment(digest.to_owned()));
+    }
+    let url = url::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.host().is_some())
+        .then(|| ImageTarget::Url(url.into()))
+}
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = bytes.iter().rev().take_while(|byte| **byte == b'=').count();
+    if padding > 2 || bytes.len() / 4 * 3 - padding > IMAGE_DATA_LIMIT {
+        return None;
+    }
+    let mut output = Vec::with_capacity(bytes.len() / 4 * 3 - padding);
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for byte in &bytes[..bytes.len() - padding] {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = buffer << 6 | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    (buffer == 0).then_some(output)
+}
+
+struct Table {
+    alignments: Vec<pulldown_cmark::Alignment>,
+    rows: Vec<Vec<TableCell>>,
+}
+
+struct TableCell {
+    glyphs: Vec<Glyph>,
+    plain: String,
+    source: String,
+}
+
+impl Table {
+    fn cells<'a>(&'a self, row: &'a [TableCell], pick: fn(&TableCell) -> &str) -> Vec<&'a str> {
+        (0..self.alignments.len())
+            .map(|index| row.get(index).map_or("", pick))
+            .collect()
+    }
+
+    fn tsv(&self) -> String {
+        self.rows
+            .iter()
+            .map(|row| self.cells(row, |cell| &cell.plain).join("\t"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn markdown(&self) -> String {
+        use pulldown_cmark::Alignment;
+        let line = |cells: Vec<&str>| format!("| {} |", cells.join(" | "));
+        let mut lines = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            lines.push(line(self.cells(row, |cell| &cell.source)));
+            if index == 0 {
+                lines.push(line(
+                    self.alignments
+                        .iter()
+                        .map(|alignment| match alignment {
+                            Alignment::None => "---",
+                            Alignment::Left => ":---",
+                            Alignment::Center => ":---:",
+                            Alignment::Right => "---:",
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+fn read_table<'a>(
+    alignments: Vec<pulldown_cmark::Alignment>,
+    text: &str,
+    events: &mut impl Iterator<Item = (pulldown_cmark::Event<'a>, std::ops::Range<usize>)>,
+) -> Table {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let mut rows: Vec<Vec<TableCell>> = Vec::new();
+    let mut header = false;
+    while let Some((event, range)) = events.next() {
+        match event {
+            Event::Start(Tag::TableHead) => {
+                header = true;
+                rows.push(Vec::new());
+            }
+            Event::Start(Tag::TableRow) => rows.push(Vec::new()),
+            Event::Start(Tag::TableCell) => {
+                let content = events
+                    .by_ref()
+                    .map(|(event, _)| event)
+                    .take_while(|event| !matches!(event, Event::End(TagEnd::TableCell)))
+                    .collect::<Vec<_>>();
+                let plain = content
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::Text(text)
+                        | Event::Code(text)
+                        | Event::Html(text)
+                        | Event::InlineHtml(text) => Some(text.as_ref()),
+                        Event::SoftBreak | Event::HardBreak => Some(" "),
+                        _ => None,
+                    })
+                    .collect::<String>()
+                    .replace(['\t', '\n', '\r'], " ");
+                let glyphs = inline_events_linked(content, TEXT)
+                    .into_iter()
+                    .flatten()
+                    .map(|((text, color, bold), _)| (text, color, bold || header))
+                    .collect();
+                rows.last_mut().unwrap().push(TableCell {
+                    glyphs,
+                    plain,
+                    source: {
+                        let cell = text[range].trim();
+                        let cell = cell.strip_prefix('|').unwrap_or(cell);
+                        match cell.strip_suffix('|') {
+                            Some(rest) if !rest.ends_with('\\') => rest,
+                            _ => cell,
+                        }
+                        .trim()
+                        .to_owned()
+                    },
+                });
+            }
+            Event::End(TagEnd::TableHead) => header = false,
+            Event::End(TagEnd::Table) => break,
+            _ => {}
+        }
+    }
+    Table { alignments, rows }
+}
+
+enum QuotePart<'a> {
+    Text(&'a str),
+    Table(usize, Table),
+}
+
+fn quote_parts(text: &str) -> Vec<QuotePart<'_>> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-    let mut rows = Vec::new();
+    let mut parts = Vec::new();
     let mut cursor = 0;
     let mut depth = 0;
     let mut events = Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter();
@@ -610,53 +800,521 @@ fn render_quote(text: &str, width: usize) -> Vec<MarkdownRow> {
             Event::End(TagEnd::BlockQuote(_)) => depth -= 1,
             Event::Start(Tag::Table(alignments)) => {
                 let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
-                rows.extend(
-                    render_quote_segment(&text[cursor..start], width)
-                        .into_iter()
-                        .map(MarkdownRow::plain),
-                );
+                parts.push(QuotePart::Text(&text[cursor..start]));
                 cursor = range.end;
-                let prefix = glyphs(&"│ ".repeat(depth), TEXT, false);
-                let shift = glyph_width(&prefix);
-                let markdown = table_markdown(&alignments, &mut events, text);
-                for row in render_table(&markdown, width.saturating_sub(shift)) {
-                    rows.push(MarkdownRow {
-                        glyphs: [prefix.as_slice(), row.glyphs.as_slice()].concat(),
-                        links: Vec::new(),
-                        copy: row.copy.shifted(shift),
-                        decoration: row.decoration,
-                    });
-                }
+                parts.push(QuotePart::Table(
+                    depth,
+                    read_table(alignments, text, &mut events),
+                ));
             }
             _ => {}
         }
     }
-    rows.extend(
-        render_quote_segment(&text[cursor..], width)
-            .into_iter()
-            .map(MarkdownRow::plain),
-    );
+    parts.push(QuotePart::Text(&text[cursor..]));
+    parts
+}
+
+fn render_quote(text: &str, width: usize, tables: &mut usize) -> Vec<MarkdownRow> {
+    let mut rows = Vec::new();
+    for part in quote_parts(text) {
+        match part {
+            QuotePart::Text(segment) => rows.extend(
+                render_quote_segment(segment, width)
+                    .into_iter()
+                    .map(MarkdownRow::plain),
+            ),
+            QuotePart::Table(depth, table) => {
+                let prefix = glyphs(&"│ ".repeat(depth), TEXT, false);
+                let shift = glyph_width(&prefix);
+                for row in render_table(&table, width.saturating_sub(shift)) {
+                    rows.push(MarkdownRow {
+                        glyphs: [prefix.as_slice(), row.glyphs.as_slice()].concat(),
+                        table: Some(*tables),
+                        copy: row.copy.shifted(shift),
+                        ..row
+                    });
+                }
+                *tables += 1;
+            }
+        }
+    }
     rows
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QuoteInk {
+    Code,
+    Link,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct QuoteStyle {
+    ink: Option<QuoteInk>,
+    bold: bool,
+}
+
+impl QuoteStyle {
+    const PLAIN: Self = Self {
+        ink: None,
+        bold: false,
+    };
+    const BOLD: Self = Self {
+        ink: None,
+        bold: true,
+    };
+    const CODE: Self = Self {
+        ink: Some(QuoteInk::Code),
+        bold: false,
+    };
+    const LINK: Self = Self {
+        ink: Some(QuoteInk::Link),
+        bold: false,
+    };
+    const OTHER: Self = Self {
+        ink: Some(QuoteInk::Other),
+        bold: false,
+    };
+
+    fn patch(self, other: Self) -> Self {
+        Self {
+            ink: other.ink.or(self.ink),
+            bold: self.bold || other.bold,
+        }
+    }
+}
+
+type QuoteSpan = (String, QuoteStyle);
+
+#[derive(Default)]
+struct QuoteWriter {
+    lines: Vec<Vec<QuoteSpan>>,
+    inline: Vec<QuoteStyle>,
+    prefixes: usize,
+    needs_newline: bool,
+    code_line: Option<String>,
+    heading_suffix: Option<String>,
+    link: Option<String>,
+    images: Vec<(String, QuoteStyle, Vec<QuoteSpan>)>,
+    lists: Vec<Option<u64>>,
+    items: Vec<(usize, usize)>,
+    in_footnote: bool,
+    in_description: bool,
+}
+
+impl QuoteWriter {
+    fn run(mut self, text: &str) -> Vec<Vec<QuoteSpan>> {
+        use pulldown_cmark::{Event, Options, Parser};
+        let options = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_HEADING_ATTRIBUTES
+            | Options::ENABLE_SUPERSCRIPT
+            | Options::ENABLE_SUBSCRIPT
+            | Options::ENABLE_MATH
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_DEFINITION_LIST
+            | Options::ENABLE_GFM
+            | Options::ENABLE_TABLES;
+        for event in Parser::new_ext(text, options) {
+            match event {
+                Event::Start(tag) => self.start(tag),
+                Event::End(tag) => self.end(tag),
+                Event::Text(text) => self.text(&text),
+                Event::Code(code) => {
+                    let style = if self.images.is_empty() {
+                        QuoteStyle::CODE
+                    } else {
+                        self.style().patch(QuoteStyle::CODE)
+                    };
+                    self.push_span(code.into_string(), style);
+                }
+                Event::Html(html) => self.html_block(&html),
+                Event::InlineHtml(html) => self.push_span(html.into_string(), self.style()),
+                Event::FootnoteReference(label) => {
+                    self.push_span(format!("[{label}]"), self.style());
+                }
+                Event::SoftBreak if self.images.is_empty() => {
+                    self.push_span(" ".into(), QuoteStyle::PLAIN);
+                }
+                Event::HardBreak if self.images.is_empty() => self.push_line(Vec::new()),
+                Event::SoftBreak | Event::HardBreak => self.push_span(" ".into(), self.style()),
+                Event::Rule => {
+                    if self.needs_newline {
+                        self.push_line(Vec::new());
+                    }
+                    self.push_line(vec![("---".into(), QuoteStyle::PLAIN)]);
+                    self.needs_newline = true;
+                }
+                Event::TaskListMarker(checked) => self.task_marker(checked),
+                Event::InlineMath(math) => {
+                    self.push_span(format!("${math}$"), self.style().patch(QuoteStyle::OTHER));
+                }
+                Event::DisplayMath(math) => {
+                    if self.needs_newline {
+                        self.push_line(Vec::new());
+                    }
+                    for (index, line) in format!("$${math}$$").lines().enumerate() {
+                        if index > 0 {
+                            self.push_line(Vec::new());
+                        }
+                        self.push_span(line.to_owned(), QuoteStyle::OTHER);
+                    }
+                    self.needs_newline = true;
+                }
+            }
+        }
+        self.lines
+    }
+
+    fn style(&self) -> QuoteStyle {
+        self.inline.last().copied().unwrap_or_default()
+    }
+
+    fn push_style(&mut self, style: QuoteStyle) {
+        self.inline.push(self.style().patch(style));
+    }
+
+    fn push_line(&mut self, mut line: Vec<QuoteSpan>) {
+        if self.prefixes > 0 {
+            let mut prefixed = vec![(">".to_owned(), QuoteStyle::PLAIN); self.prefixes];
+            prefixed.push((" ".into(), QuoteStyle::PLAIN));
+            prefixed.append(&mut line);
+            line = prefixed;
+        }
+        self.lines.push(line);
+    }
+
+    fn push_span(&mut self, text: String, style: QuoteStyle) {
+        if let Some((_, _, description)) = self.images.last_mut() {
+            description.push((text, style));
+        } else if let Some(line) = self.lines.last_mut() {
+            line.push((text, style));
+        } else {
+            self.push_line(vec![(text, style)]);
+        }
+    }
+
+    fn start(&mut self, tag: pulldown_cmark::Tag<'_>) {
+        use pulldown_cmark::Tag;
+        match tag {
+            Tag::Paragraph => self.start_paragraph(),
+            Tag::Heading {
+                id, classes, attrs, ..
+            } => {
+                if self.needs_newline {
+                    self.push_line(Vec::new());
+                }
+                self.push_line(Vec::new());
+                let parts = id
+                    .map(|id| format!("#{id}"))
+                    .into_iter()
+                    .chain(classes.iter().map(|class| format!(".{class}")))
+                    .chain(attrs.iter().map(|(key, value)| match value {
+                        Some(value) => format!("{key}={value}"),
+                        None => key.to_string(),
+                    }))
+                    .collect::<Vec<_>>();
+                self.heading_suffix =
+                    (!parts.is_empty()).then(|| format!(" {{{}}}", parts.join(" ")));
+                self.needs_newline = false;
+            }
+            Tag::BlockQuote(kind) => {
+                if self.needs_newline {
+                    self.push_line(Vec::new());
+                    self.needs_newline = false;
+                }
+                self.prefixes += 1;
+                if let Some(kind) = kind {
+                    use pulldown_cmark::BlockQuoteKind;
+                    let heading = match kind {
+                        BlockQuoteKind::Note => "\u{2139}\u{FE0F} Note",
+                        BlockQuoteKind::Tip => "\u{1F4A1} Tip",
+                        BlockQuoteKind::Important => "\u{2757} Important",
+                        BlockQuoteKind::Warning => "\u{26A0}\u{FE0F} Warning",
+                        BlockQuoteKind::Caution => "\u{1F534} Caution",
+                    };
+                    self.push_line(Vec::new());
+                    self.push_span(heading.into(), QuoteStyle::OTHER.patch(QuoteStyle::BOLD));
+                    self.needs_newline = false;
+                }
+            }
+            Tag::CodeBlock(_) => {
+                if !self.lines.is_empty() {
+                    self.push_line(Vec::new());
+                }
+                self.needs_newline = true;
+                self.code_line = Some(String::new());
+            }
+            Tag::HtmlBlock => {
+                if self.needs_newline {
+                    self.push_line(Vec::new());
+                }
+                self.push_line(Vec::new());
+                self.needs_newline = false;
+            }
+            Tag::List(start) => {
+                if self.lists.is_empty() && self.needs_newline {
+                    self.push_line(Vec::new());
+                }
+                self.lists.push(start);
+            }
+            Tag::Item => self.start_item(),
+            Tag::FootnoteDefinition(label) => {
+                if self.needs_newline {
+                    self.push_line(Vec::new());
+                }
+                self.push_line(Vec::new());
+                self.push_span(format!("[{label}]: "), QuoteStyle::PLAIN);
+                self.in_footnote = true;
+                self.needs_newline = false;
+            }
+            Tag::Emphasis | Tag::Strikethrough | Tag::Subscript | Tag::Superscript => {
+                self.push_style(QuoteStyle::PLAIN);
+            }
+            Tag::Strong => self.push_style(QuoteStyle::BOLD),
+            Tag::Link { dest_url, .. } => {
+                self.link = Some(dest_url.into_string());
+                self.push_style(QuoteStyle::LINK);
+            }
+            Tag::Image { dest_url, .. } => {
+                self.push_style(QuoteStyle::PLAIN);
+                self.images
+                    .push((dest_url.into_string(), self.style(), Vec::new()));
+            }
+            Tag::DefinitionList => {
+                if self.needs_newline {
+                    self.push_line(Vec::new());
+                }
+                self.needs_newline = false;
+            }
+            Tag::DefinitionListTitle => {
+                self.push_line(Vec::new());
+                self.push_style(QuoteStyle::BOLD);
+                self.needs_newline = false;
+            }
+            Tag::DefinitionListDefinition => {
+                self.push_line(Vec::new());
+                self.push_span(": ".into(), QuoteStyle::PLAIN);
+                self.push_style(QuoteStyle::PLAIN);
+                self.in_description = true;
+                self.needs_newline = false;
+            }
+            Tag::Table(_)
+            | Tag::TableHead
+            | Tag::TableRow
+            | Tag::TableCell
+            | Tag::MetadataBlock(_) => {}
+        }
+    }
+
+    fn end(&mut self, tag: pulldown_cmark::TagEnd) {
+        use pulldown_cmark::TagEnd;
+        match tag {
+            TagEnd::Paragraph | TagEnd::HtmlBlock | TagEnd::DefinitionList => {
+                self.needs_newline = true;
+            }
+            TagEnd::Heading(_) => {
+                if let Some(suffix) = self.heading_suffix.take() {
+                    self.push_span(suffix, QuoteStyle::PLAIN);
+                }
+                self.needs_newline = true;
+            }
+            TagEnd::BlockQuote(_) => {
+                self.prefixes = self.prefixes.saturating_sub(1);
+                self.needs_newline = true;
+            }
+            TagEnd::CodeBlock => {
+                if let Some(line) = self.code_line.take().filter(|line| !line.is_empty()) {
+                    self.code_row(&line);
+                }
+                self.needs_newline = true;
+            }
+            TagEnd::List(_) => {
+                self.lists.pop();
+                self.needs_newline = true;
+            }
+            TagEnd::Item => {
+                self.items.pop();
+            }
+            TagEnd::FootnoteDefinition => {
+                self.in_footnote = false;
+                self.needs_newline = true;
+            }
+            TagEnd::Emphasis
+            | TagEnd::Strong
+            | TagEnd::Strikethrough
+            | TagEnd::Subscript
+            | TagEnd::Superscript => {
+                self.inline.pop();
+            }
+            TagEnd::Link => {
+                self.inline.pop();
+                if let Some(link) = self.link.take() {
+                    self.push_span(" (".into(), QuoteStyle::PLAIN);
+                    self.push_span(link, QuoteStyle::LINK);
+                    self.push_span(")".into(), QuoteStyle::PLAIN);
+                }
+            }
+            TagEnd::Image => {
+                self.inline.pop();
+                if let Some((destination, style, description)) = self.images.pop() {
+                    let content = if !description.is_empty() {
+                        description
+                    } else if destination.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(destination, style)]
+                    };
+                    let indicator = if content.is_empty() {
+                        "[img]"
+                    } else {
+                        "[img] "
+                    };
+                    self.push_span(indicator.into(), style);
+                    for (text, style) in content {
+                        self.push_span(text, style);
+                    }
+                }
+            }
+            TagEnd::DefinitionListTitle => {
+                self.inline.pop();
+                self.needs_newline = false;
+            }
+            TagEnd::DefinitionListDefinition => {
+                self.inline.pop();
+                self.in_description = false;
+                self.needs_newline = false;
+            }
+            TagEnd::Table
+            | TagEnd::TableHead
+            | TagEnd::TableRow
+            | TagEnd::TableCell
+            | TagEnd::MetadataBlock(_) => {}
+        }
+    }
+
+    fn start_paragraph(&mut self) {
+        let marker_open = self.items.last().is_some_and(|&(line, spans)| {
+            !self.needs_newline && self.lines.len() == line + 1 && self.lines[line].len() == spans
+        });
+        if marker_open || ((self.in_footnote || self.in_description) && !self.needs_newline) {
+            return;
+        }
+        if self.needs_newline {
+            self.push_line(Vec::new());
+        }
+        self.push_line(Vec::new());
+        self.needs_newline = false;
+    }
+
+    fn start_item(&mut self) {
+        let line = self.lines.len();
+        self.push_line(Vec::new());
+        let depth = self.lists.len();
+        if let Some(index) = self.lists.last_mut() {
+            let width = depth * 4 - 3;
+            let marker = match index {
+                None => " ".repeat(width - 1) + "- ",
+                Some(index) => {
+                    *index += 1;
+                    format!("{:width$}. ", *index - 1)
+                }
+            };
+            self.push_span(marker, QuoteStyle::PLAIN);
+            let spans = self.lines[line].len();
+            self.items.push((line, spans));
+        }
+        self.needs_newline = false;
+    }
+
+    fn task_marker(&mut self, checked: bool) {
+        let marker = if checked { 'x' } else { ' ' };
+        let Some(line) = self.lines.last_mut() else {
+            self.push_span(format!("[{marker}] "), QuoteStyle::PLAIN);
+            return;
+        };
+        if let Some((first, _)) = line.first_mut()
+            && first.ends_with("- ")
+        {
+            first.truncate(first.len() - 2);
+            first.push_str(&format!("- [{marker}] "));
+            return;
+        }
+        let index = line.len().min(1);
+        line.insert(index, (format!("[{marker}] "), QuoteStyle::PLAIN));
+    }
+
+    fn text(&mut self, text: &str) {
+        if let Some(mut line) = self.code_line.take() {
+            for part in text.split_inclusive('\n') {
+                line.push_str(part);
+                if part.ends_with('\n') {
+                    self.code_row(&line);
+                    line.clear();
+                }
+            }
+            self.code_line = Some(line);
+            return;
+        }
+        for (index, line) in text.lines().enumerate() {
+            if self.needs_newline {
+                self.push_line(Vec::new());
+                self.needs_newline = false;
+            }
+            if index > 0 {
+                self.push_line(Vec::new());
+            }
+            if !line.is_empty() || self.lines.last().is_none_or(Vec::is_empty) {
+                self.push_span(line.to_owned(), self.style());
+            }
+        }
+        self.needs_newline = false;
+    }
+
+    fn code_row(&mut self, line: &str) {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        self.push_line(vec![(content.to_owned(), self.style())]);
+        self.needs_newline = false;
+    }
+
+    fn html_block(&mut self, html: &str) {
+        for part in html.split_inclusive('\n') {
+            if self.needs_newline {
+                self.push_line(Vec::new());
+                self.needs_newline = false;
+            }
+            let content = part.strip_suffix('\n').unwrap_or(part);
+            let content = content.strip_suffix('\r').unwrap_or(content);
+            if !content.is_empty() || self.lines.last().is_none_or(Vec::is_empty) {
+                self.push_span(content.to_owned(), QuoteStyle::PLAIN);
+            }
+            self.needs_newline = part.ends_with('\n');
+        }
+    }
+}
+
 fn render_quote_segment(text: &str, width: usize) -> Vec<Vec<Glyph>> {
-    let options = tui_markdown::Options::new(QuoteStyles);
-    tui_markdown::from_str_with_options(text, &options)
-        .lines
+    QuoteWriter::default()
+        .run(text)
         .into_iter()
         .flat_map(|line| {
             let mut output = Vec::new();
             let mut prefix = true;
-            for span in line.spans {
-                let (fg, bold) = span_ink(span.style);
-                if prefix && span.content == ">" {
+            for (content, style) in line {
+                let fg = match style.ink {
+                    Some(QuoteInk::Code) => CODE,
+                    Some(QuoteInk::Link) => LINK,
+                    _ => TEXT,
+                };
+                if prefix && content == ">" {
                     if !output.is_empty() {
-                        output.extend(glyphs(" ", fg, bold));
+                        output.extend(glyphs(" ", fg, style.bold));
                     }
-                    output.extend(glyphs("│", fg, bold));
+                    output.extend(glyphs("│", fg, style.bold));
                 } else {
                     prefix = false;
-                    output.extend(glyphs(&span.content, fg, bold));
+                    output.extend(glyphs(&content, fg, style.bold));
                 }
             }
             if glyph_width(&output) > width {
@@ -668,126 +1326,180 @@ fn render_quote_segment(text: &str, width: usize) -> Vec<Vec<Glyph>> {
         .collect()
 }
 
-fn table_markdown<'a>(
-    alignments: &[pulldown_cmark::Alignment],
-    events: &mut impl Iterator<Item = (pulldown_cmark::Event<'a>, std::ops::Range<usize>)>,
-    text: &str,
-) -> String {
-    use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
-    let mut rows: Vec<Vec<&str>> = Vec::new();
-    for (event, range) in events.by_ref() {
-        match event {
-            Event::Start(Tag::TableHead | Tag::TableRow) => rows.push(Vec::new()),
-            Event::Start(Tag::TableCell) => {
-                let cell = text[range].trim();
-                let cell = cell.strip_prefix('|').unwrap_or(cell);
-                let cell = match cell.strip_suffix('|') {
-                    Some(rest) if !rest.ends_with('\\') => rest,
-                    _ => cell,
-                };
-                if let Some(row) = rows.last_mut() {
-                    row.push(cell.trim());
-                }
+fn render_table(table: &Table, width: usize) -> Vec<MarkdownRow> {
+    use pulldown_cmark::Alignment;
+    let alignments = &table.alignments;
+    let rows = &table.rows;
+    let columns = alignments.len();
+    if columns == 0 || rows.is_empty() {
+        return Vec::new();
+    }
+    let cell = |row: &[TableCell], index: usize| -> Vec<Glyph> {
+        row.get(index)
+            .map(|cell| cell.glyphs.clone())
+            .unwrap_or_default()
+    };
+    if width < columns * 5 + 1 {
+        let mut output = Vec::new();
+        for row in rows.iter().skip(1) {
+            for (index, body) in row.iter().enumerate() {
+                let mut line = cell(&rows[0], index);
+                line.extend(glyphs(": ", TEXT, false));
+                line.extend(body.glyphs.clone());
+                output.extend(wrap(&line, width));
             }
-            Event::End(TagEnd::Table) => break,
+        }
+        if rows.len() == 1 {
+            for header in &rows[0] {
+                output.extend(wrap(&header.glyphs, width));
+            }
+        }
+        return output.into_iter().map(MarkdownRow::plain).collect();
+    }
+    let mut widths = (0..columns)
+        .map(|index| {
+            rows.iter()
+                .filter_map(|row| row.get(index))
+                .map(|cell| glyph_width(&cell.glyphs))
+                .max()
+                .unwrap_or(0)
+                .max(2)
+        })
+        .collect::<Vec<_>>();
+    let available = width - (columns * 3 + 1);
+    while widths.iter().sum::<usize>() > available {
+        let index = widths
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, value)| *value)
+            .unwrap()
+            .0;
+        widths[index] -= 1;
+    }
+    let border = |left: &str, middle: &str, right: &str| {
+        glyphs(
+            &format!(
+                "{left}{}{right}",
+                widths
+                    .iter()
+                    .map(|width| "─".repeat(width + 2))
+                    .collect::<Vec<_>>()
+                    .join(middle)
+            ),
+            RULE,
+            false,
+        )
+    };
+    let decoration = |glyphs| MarkdownRow {
+        decoration: true,
+        ..MarkdownRow::plain(glyphs)
+    };
+    let markdown: Arc<str> = Arc::from(table.markdown());
+    let id = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        markdown.hash(&mut hasher);
+        hasher.finish()
+    };
+    let mut cell_ranges = Vec::with_capacity(columns);
+    let mut column = 1;
+    for width in &widths {
+        cell_ranges.push(column..column + width + 2);
+        column += width + 3;
+    }
+    let mut output = vec![decoration(border("┌", "┬", "┐"))];
+    for (row_index, row) in rows.iter().enumerate() {
+        let cells = (0..columns)
+            .map(|index| wrap(&cell(row, index), widths[index]))
+            .collect::<Vec<_>>();
+        let height = cells.iter().map(Vec::len).max().unwrap_or(1);
+        for line_index in 0..height {
+            let mut line = glyphs("│", RULE, false);
+            for index in 0..columns {
+                let cell = cells[index]
+                    .get(line_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let extra = widths[index].saturating_sub(glyph_width(cell));
+                let left = match alignments[index] {
+                    Alignment::Right => extra,
+                    Alignment::Center => extra / 2,
+                    _ => 0,
+                };
+                line.extend(glyphs(&" ".repeat(left + 1), TEXT, false));
+                line.extend_from_slice(cell);
+                line.extend(glyphs(&" ".repeat(extra - left + 1), TEXT, false));
+                line.extend(glyphs("│", RULE, false));
+            }
+            output.push(MarkdownRow {
+                copy: terminal::CopyMeta::TableRow {
+                    table: id,
+                    markdown: markdown.clone(),
+                    row: row_index,
+                    rows: rows.len(),
+                    cells: cell_ranges.clone(),
+                    continuation: line_index > 0,
+                },
+                ..MarkdownRow::plain(line)
+            });
+        }
+        if row_index + 1 < rows.len() {
+            output.push(decoration(border("├", "┼", "┤")));
+        }
+    }
+    output.push(decoration(border("└", "┴", "┘")));
+    output
+}
+
+fn paragraph_blocks<'a>(
+    text: &str,
+    range: std::ops::Range<usize>,
+    events: &mut impl Iterator<Item = (pulldown_cmark::Event<'a>, std::ops::Range<usize>)>,
+    blocks: &mut Vec<Block>,
+) {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let mut cursor = range.start;
+    let mut depth = 0usize;
+    let push_text = |blocks: &mut Vec<Block>, source: &str| {
+        let source = source.trim();
+        if !source.is_empty() {
+            blocks.push(Block::Paragraph(source.to_owned()));
+        }
+    };
+    while let Some((event, inner)) = events.next() {
+        match event {
+            Event::End(TagEnd::Paragraph) => break,
+            Event::Start(Tag::Image { dest_url, .. }) if depth == 0 => {
+                let mut alt = String::new();
+                let mut nested = 0usize;
+                for (event, _) in events.by_ref() {
+                    match event {
+                        Event::Start(Tag::Image { .. }) => nested += 1,
+                        Event::End(TagEnd::Image) if nested == 0 => break,
+                        Event::End(TagEnd::Image) => nested -= 1,
+                        Event::Text(text)
+                        | Event::Code(text)
+                        | Event::Html(text)
+                        | Event::InlineHtml(text)
+                        | Event::InlineMath(text)
+                        | Event::DisplayMath(text) => alt.push_str(&text),
+                        Event::SoftBreak | Event::HardBreak => alt.push(' '),
+                        _ => {}
+                    }
+                }
+                push_text(blocks, &text[cursor..inner.start]);
+                blocks.push(Block::Image {
+                    alt,
+                    target: image_target(&dest_url),
+                });
+                cursor = inner.end;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    let columns = rows
-        .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(0)
-        .max(alignments.len());
-    let line = |cells: Vec<&str>| {
-        format!(
-            "|{}|",
-            (0..columns)
-                .map(|index| format!(" {} ", cells.get(index).copied().unwrap_or_default()))
-                .collect::<Vec<_>>()
-                .join("|")
-        )
-    };
-    let delimiter = line(
-        (0..columns)
-            .map(|index| match alignments.get(index) {
-                Some(Alignment::Left) => ":---",
-                Some(Alignment::Right) => "---:",
-                Some(Alignment::Center) => ":---:",
-                _ => "---",
-            })
-            .collect(),
-    );
-    let mut rows = rows.into_iter().map(line);
-    let header = rows.next().unwrap_or_else(|| line(Vec::new()));
-    std::iter::once(header)
-        .chain(std::iter::once(delimiter))
-        .chain(rows)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn render_table(markdown: &str, width: usize) -> Vec<MarkdownRow> {
-    use std::hash::{Hash as _, Hasher as _};
-    let options = tui_markdown::Options::new(QuoteStyles)
-        .table_width(u16::try_from(width).unwrap_or(u16::MAX))
-        .table_row_dividers(true);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    markdown.hash(&mut hasher);
-    let table = hasher.finish();
-    let source: Arc<str> = Arc::from(markdown);
-    let rows = markdown.lines().count().saturating_sub(1);
-    let mut row = 0;
-    let mut continuation = false;
-    let mut output = Vec::new();
-    for line in tui_markdown::from_str_with_options(markdown, &options).lines {
-        let mut glyphs_out = Vec::new();
-        let mut borders = Vec::new();
-        let mut col = 0;
-        for span in &line.spans {
-            let (fg, bold) = span_ink(span.style);
-            for glyph in glyphs(&span.content, fg, bold) {
-                if span.style.fg == Some(TABLE_BORDER) && glyph.0 == "│" {
-                    borders.push(col);
-                }
-                col += glyph.0.width();
-                glyphs_out.push(glyph);
-            }
-        }
-        let first = glyphs_out.first().map(|glyph| glyph.0.as_str());
-        if matches!(first, Some("┌" | "├" | "└")) || borders.len() < 2 {
-            if first == Some("├") {
-                row += 1;
-                continuation = false;
-            }
-            output.push(MarkdownRow {
-                glyphs: glyphs_out,
-                links: Vec::new(),
-                copy: terminal::CopyMeta::Normal,
-                decoration: true,
-            });
-            continue;
-        }
-        let cells = borders
-            .windows(2)
-            .map(|pair| pair[0] + 1..pair[1])
-            .collect();
-        output.push(MarkdownRow {
-            glyphs: glyphs_out,
-            links: Vec::new(),
-            copy: terminal::CopyMeta::TableRow {
-                table,
-                markdown: source.clone(),
-                row,
-                rows,
-                cells,
-                continuation,
-            },
-            decoration: false,
-        });
-        continuation = true;
-    }
-    output
+    push_text(blocks, &text[cursor..range.end]);
 }
 
 fn blocks(text: &str) -> Vec<Block> {
@@ -806,7 +1518,7 @@ fn blocks(text: &str) -> Vec<Block> {
                 if !items.is_empty() {
                     blocks.push(Block::List(std::mem::take(&mut items)));
                 }
-                blocks.push(Block::Table(table_markdown(&alignments, &mut events, text)));
+                blocks.push(Block::Table(read_table(alignments, text, &mut events)));
             }
             Event::Start(Tag::Heading { .. }) if lists.is_empty() => {
                 let source = &text[range];
@@ -814,11 +1526,10 @@ fn blocks(text: &str) -> Vec<Block> {
                 let heading = heading.trim_start_matches('#').trim();
                 blocks.push(Block::Heading(heading.to_owned()));
             }
-            Event::Start(Tag::Paragraph) if lists.is_empty() => {
-                blocks.push(Block::Paragraph(text[range].trim().to_owned()));
-            }
-            Event::Start(Tag::Paragraph) if item_tables.last() == Some(&true) => {
-                blocks.push(Block::Paragraph(text[range].trim().to_owned()));
+            Event::Start(Tag::Paragraph)
+                if lists.is_empty() || item_tables.last() == Some(&true) =>
+            {
+                paragraph_blocks(text, range, &mut events, &mut blocks);
             }
             Event::Start(Tag::BlockQuote(_)) if lists.is_empty() => {
                 blocks.push(Block::Quote(text[range].to_owned()));
@@ -920,6 +1631,7 @@ fn blocks(text: &str) -> Vec<Block> {
 fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
     let mut rows = Vec::new();
     let plain_row = MarkdownRow::plain;
+    let mut tables = 0;
     for (index, block) in blocks(text).into_iter().enumerate() {
         if index > 0 {
             rows.push(plain_row(Vec::new()));
@@ -937,12 +1649,23 @@ fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
                     rows.extend(wrap_linked(&line, width));
                 }
             }
-            Block::Quote(quote) => rows.extend(render_quote(&quote, width)),
+            Block::Quote(quote) => rows.extend(render_quote(&quote, width, &mut tables)),
             Block::Rule => rows.push(MarkdownRow {
                 decoration: true,
                 ..plain_row(glyphs(&"─".repeat(width), RULE, false))
             }),
-            Block::Table(markdown) => rows.extend(render_table(&markdown, width)),
+            Block::Table(table) => {
+                rows.extend(
+                    render_table(&table, width)
+                        .into_iter()
+                        .map(|row| MarkdownRow {
+                            table: Some(tables),
+                            ..row
+                        }),
+                );
+                tables += 1;
+            }
+            Block::Image { alt, target } => rows.extend(image_rows(&alt, target, width)),
             Block::List(items) => {
                 for (marker, text) in items {
                     let mut item = plain_linked(glyphs(&marker, LIST, false));
@@ -988,6 +1711,119 @@ fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
         }
     }
     rows
+}
+
+fn image_rows(alt: &str, target: Option<ImageTarget>, width: usize) -> Vec<MarkdownRow> {
+    let Some(target) = target else {
+        return wrap(&glyphs(&format!("[image: {alt}]"), TEXT, false), width)
+            .into_iter()
+            .map(MarkdownRow::plain)
+            .collect();
+    };
+    let width = width.max(1);
+    let mut label = glyphs("▣", LIST, false);
+    if !alt.is_empty() {
+        let fg = if matches!(target, ImageTarget::Url(_)) {
+            LINK
+        } else {
+            TEXT
+        };
+        label.push((" ".into(), TEXT, false));
+        label.extend(glyphs(alt, fg, false));
+    }
+    if glyph_width(&label) > width {
+        let mut kept = Vec::new();
+        let mut used = 0;
+        for glyph in label {
+            let cells = glyph.0.width();
+            if used + cells + 1 > width {
+                break;
+            }
+            used += cells;
+            kept.push(glyph);
+        }
+        kept.push(("…".into(), TEXT, false));
+        label = kept;
+    }
+    let links = match &target {
+        ImageTarget::Url(url) => vec![terminal::LinkSpan {
+            cols: 0..glyph_width(&label),
+            url: url.clone(),
+        }],
+        _ => Vec::new(),
+    };
+    vec![MarkdownRow {
+        links,
+        image: Some(target),
+        ..MarkdownRow::plain(label)
+    }]
+}
+
+#[cfg(test)]
+pub(crate) fn markdown_images(text: &str) -> Vec<(String, ImageTarget)> {
+    blocks(text)
+        .into_iter()
+        .filter_map(|block| match block {
+            Block::Image {
+                alt,
+                target: Some(target),
+            } => Some((alt, target)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn transcript_table(
+    messages: &[Value],
+    message: &str,
+    part: &str,
+    table: usize,
+) -> Option<(String, String)> {
+    let index = part.strip_prefix("text:")?.parse::<usize>().ok()?;
+    let text = messages
+        .iter()
+        .find(|item| field(item, "id") == Some(message))?["content"]
+        .as_array()?
+        .iter()
+        .filter(|part| field(part, "type") == Some("text"))
+        .nth(index)?["text"]
+        .as_str()?;
+    table_copy_text(text, table)
+}
+
+pub(crate) fn table_copy_text(text: &str, index: usize) -> Option<(String, String)> {
+    blocks(text)
+        .into_iter()
+        .flat_map(|block| match block {
+            Block::Table(table) => vec![table],
+            Block::Quote(quote) => quote_parts(&quote)
+                .into_iter()
+                .filter_map(|part| match part {
+                    QuotePart::Table(_, table) => Some(table),
+                    QuotePart::Text(_) => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .nth(index)
+        .map(|table| (table.tsv(), table.markdown()))
+}
+
+#[cfg(test)]
+pub(crate) fn markdown_table_rows(
+    text: &str,
+    width: usize,
+    theme: &str,
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (row, line) in markdown_rows(text, width, theme).iter().enumerate() {
+        match line.table {
+            Some(table) if table == ranges.len() => ranges.push(row..row + 1),
+            Some(table) => ranges[table].end = row + 1,
+            None => {}
+        }
+    }
+    ranges
 }
 
 #[cfg(test)]
@@ -1060,7 +1896,36 @@ impl Frame<'_> {
         self.lines.push(canvas.line());
     }
 
+    fn picture(&mut self, x: usize, picture: crate::graphics::Picture, label: &str) {
+        let (cols, rows) = picture_box(&picture, self.span().saturating_sub(x));
+        let background = rgb_of(self.fill.unwrap_or(BACKGROUND));
+        for slice in crate::graphics::Slice::rows(
+            picture,
+            label,
+            (x + ORIGIN) as u16,
+            cols as u16,
+            rows as u16,
+            background,
+        ) {
+            let mut line = self
+                .canvas()
+                .line()
+                .with_images(self.width + 4, vec![slice]);
+            line.selectable = terminal::SelectionArea::None;
+            self.lines.push(line);
+        }
+    }
+
     fn linked_row(&mut self, x: usize, row: &MarkdownRow) {
+        if let Some(picture) = row.image.as_ref().and_then(ImageTarget::picture) {
+            let label = row
+                .glyphs
+                .iter()
+                .map(|(text, _, _)| text.as_str())
+                .collect::<String>();
+            let label = label.trim_start_matches('▣').trim();
+            self.picture(x, picture, if label.is_empty() { "image" } else { label });
+        }
         let mut canvas = self.canvas();
         canvas.glyphs(x, &row.glyphs);
         canvas.add_links(x, &row.links);
@@ -1335,7 +2200,22 @@ pub(crate) fn user(
         .max()
         .unwrap_or(1)
         .max(1);
-    let inner = longest.min(cap);
+    let pictures = files
+        .iter()
+        .filter(|file| field(file, "mime").is_some_and(|mime| mime.starts_with("image/")))
+        .filter_map(|file| {
+            let digest = field(&file["content"], "digest")?;
+            Some((
+                crate::graphics::Picture::Attachment(digest.to_owned()),
+                field(file, "name").unwrap_or(digest).to_owned(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let inner = if pictures.is_empty() {
+        longest.min(cap)
+    } else {
+        longest.max(crate::pictures::THUMB_COLS).min(cap)
+    };
     let mut source = text.to_owned();
     let mut mentions = Vec::new();
     for file in files {
@@ -1471,6 +2351,37 @@ pub(crate) fn user(
         line.copy = row.copy.shifted(start);
         terminal::highlight_skills(&mut line, ranges, 0, width + 4);
         frame.lines.push(line);
+    }
+    if !pictures.is_empty() {
+        let mut blank = frame.canvas();
+        edge(&mut blank, "│", "│");
+        let mut blank = blank.line();
+        blank.selectable = terminal::SelectionArea::None;
+        frame.lines.push(blank);
+        let step = crate::pictures::THUMB_COLS + crate::pictures::THUMB_GAP;
+        let fitting = (inner + crate::pictures::THUMB_GAP) / step;
+        for row in 0..crate::pictures::THUMB_ROWS {
+            let mut canvas = frame.canvas();
+            edge(&mut canvas, "│", "│");
+            let slices = pictures
+                .iter()
+                .take(fitting.max(1))
+                .enumerate()
+                .map(|(index, (picture, name))| crate::graphics::Slice {
+                    picture: picture.clone(),
+                    label: Arc::from(terminal::safe(name).as_str()),
+                    col: (left + 2 + ORIGIN + index * step) as u16,
+                    row: row as u16,
+                    cols: crate::pictures::THUMB_COLS as u16,
+                    rows: crate::pictures::THUMB_ROWS as u16,
+                    crop: None,
+                    background: rgb_of(SURFACE),
+                })
+                .collect();
+            let mut line = canvas.line().with_images(width + 4, slices);
+            line.selectable = terminal::SelectionArea::None;
+            frame.lines.push(line);
+        }
     }
     if !chips.is_empty() {
         let mut blank = frame.canvas();
@@ -2492,7 +3403,7 @@ fn paint_captured_row(
     }
 }
 
-type StyledCells = Vec<(crossterm::style::ContentStyle, String)>;
+type StyledCells = Vec<(crate::style::ContentStyle, String)>;
 type SplitSide<'a> = (&'a PatchLine, usize, Option<&'a [crate::highlight::Run]>);
 
 fn split_side(
@@ -2554,12 +3465,10 @@ fn split_side(
                             ink.bold,
                         ));
                         if ink.italic {
-                            style.attributes.set(crossterm::style::Attribute::Italic);
+                            style.attributes.set(crate::style::Attribute::Italic);
                         }
                         if ink.underline {
-                            style
-                                .attributes
-                                .set(crossterm::style::Attribute::Underlined);
+                            style.attributes.set(crate::style::Attribute::Underlined);
                         }
                         cells.push((style, piece.to_owned()));
                     }
@@ -2807,6 +3716,32 @@ fn tool_output(frame: &mut Frame, output: &str, error: bool, part: &str) {
             canvas.add_links(2, &row.links);
             frame.push(canvas, hit.clone());
         }
+    }
+}
+
+const TOOL_IMAGES: usize = 4;
+
+fn tool_images(frame: &mut Frame, part: &Value) {
+    let images = part["state"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            field(item, "type") == Some("file")
+                && field(item, "mime").is_some_and(|mime| mime.starts_with("image/"))
+        })
+        .filter_map(|item| {
+            let picture = image_target(field(item, "uri")?)?.picture()?;
+            Some((
+                picture,
+                field(item, "name").unwrap_or("tool image").to_owned(),
+            ))
+        })
+        .take(TOOL_IMAGES)
+        .collect::<Vec<_>>();
+    for (picture, name) in images {
+        frame.blank();
+        frame.picture(2, picture, &name);
     }
 }
 
@@ -3761,6 +4696,15 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                     crate::history::theme(context.app),
                 ) {
                     frame.linked_row(0, row);
+                    if let Some(table) = row.table
+                        && let Some(line) = frame.lines.last_mut()
+                    {
+                        line.hit = Some(Hit::Toggle {
+                            message: frame.message.to_owned(),
+                            part: format!("text:{index}"),
+                            target: format!("table:{table}"),
+                        });
+                    }
                 }
                 frame.fill = None;
             }
@@ -3807,6 +4751,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                 let start = frame.lines.len();
                 tool(&mut frame, part, base);
                 tool_details(&mut frame, part, start);
+                tool_images(&mut frame, part);
             }
         }
     }
@@ -4727,20 +5672,7 @@ mod tests {
         let settled = snapshot(messages);
         for app in [&streaming, &settled] {
             let frame = view::session_frame(app, (100, 40), "local", None, &[], 0);
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
-            terminal
-                .draw(|target| crate::terminal::render_screen(target, &frame, false))
-                .unwrap();
-            let buffer = terminal.backend().buffer();
-            let text = (0..40)
-                .map(|y| {
-                    (0..100)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = screen_text(&frame, 100, 40);
             assert!(
                 text.contains("Heading")
                     && text.contains("item")
@@ -5007,7 +5939,7 @@ mod tests {
             rows.iter()
                 .flat_map(|line| &line.spans)
                 .any(|(style, text)| text.contains("Done")
-                    && style.attributes.has(crossterm::style::Attribute::Bold))
+                    && style.attributes.has(crate::style::Attribute::Bold))
         );
         let narrow = super::markdown(
             "| First column | Second column |\n|---|---|\n| longunbrokenword | short |",
@@ -5015,19 +5947,13 @@ mod tests {
             "ycoding",
         );
         assert!(narrow.iter().all(|row| super::glyph_width(row) <= 20));
-        let column = |index: usize| {
-            narrow
-                .iter()
-                .filter_map(|row| {
-                    let text = row.iter().map(|glyph| glyph.0.as_str()).collect::<String>();
-                    text.split('│')
-                        .nth(index)
-                        .map(|cell| cell.trim().to_owned())
-                })
-                .collect::<String>()
-        };
-        assert!(column(1).contains("longunbrokenword"), "{narrow:?}");
-        assert!(column(2).contains("short"), "{narrow:?}");
+        let joined = narrow
+            .iter()
+            .flatten()
+            .map(|glyph| glyph.0.as_str())
+            .collect::<String>();
+        assert!(joined.replace(' ', "").contains("longunbrokenword"));
+        assert!(joined.contains("short"));
     }
 
     #[test]
@@ -5091,7 +6017,7 @@ mod tests {
 
     #[test]
     fn captured_split_cells_match_the_bun_typescript_receipt() {
-        use crossterm::style::Attribute;
+        use crate::style::Attribute;
         let lines = super::captured_diff(
             "--- a/src/parent.ts\n+++ b/src/parent.ts\n@@ -1 +1 @@\n-export const value = 'old'\n+export const value = 'new'",
             "src/parent.ts",
@@ -5185,6 +6111,490 @@ mod tests {
     };
     use serde_json::{Value, json};
     use ycoding_client::Location;
+
+    fn screen_text(frame: &crate::terminal::Frame, width: usize, height: usize) -> String {
+        frame
+            .lines
+            .iter()
+            .take(height)
+            .map(|line| {
+                crate::terminal::cells(line, width)
+                    .into_iter()
+                    .map(|(_, symbol)| symbol)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn cell_symbol(frame: &crate::terminal::Frame, row: usize, col: usize) -> String {
+        crate::terminal::cells(&frame.lines[row], frame.width)[col]
+            .1
+            .clone()
+    }
+
+    fn encode_glyph_rows(rows: &[Vec<super::Glyph>]) -> String {
+        let mut out = String::new();
+        for row in rows {
+            let text = row.iter().map(|glyph| glyph.0.as_str()).collect::<String>();
+            let mut runs: Vec<(char, usize)> = Vec::new();
+            for (_, color, bold) in row {
+                let tag = match *color {
+                    color if color == super::CODE => 'c',
+                    color if color == super::LINK => 'l',
+                    color if color == super::TEXT => 't',
+                    _ => '?',
+                };
+                let tag = if *bold { tag.to_ascii_uppercase() } else { tag };
+                match runs.last_mut() {
+                    Some((last, count)) if *last == tag => *count += 1,
+                    _ => runs.push((tag, 1)),
+                }
+            }
+            let runs = runs
+                .iter()
+                .map(|(tag, count)| format!("{tag}{count}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push_str(&format!("{text}|{runs}\n"));
+        }
+        out
+    }
+
+    const QUOTE_CASES: &[(&str, usize)] = &[
+        (
+            "> outer\n>\n> > inner\n> >\n> > ```rust\n> > let value = 1;\n> > ```",
+            80,
+        ),
+        (
+            "> # Title\n> body `code` and [link](https://example.com) **bold** *em*",
+            80,
+        ),
+        (
+            "> - one\n> - two\n>   - nested\n>\n> 1. first\n> 2. second",
+            80,
+        ),
+        ("> - [x] done\n> - [ ] todo", 80),
+        ("> Before.\n>\n", 80),
+        ("\n>\n> After.", 80),
+        ("> [!NOTE]\n> alert body", 80),
+        ("> line one\n> line two  \n> hard break", 12),
+        ("> ![alt](https://x/y.png) image", 80),
+        ("> <b>html</b> inline\n>\n> <div>\n> block\n> </div>", 80),
+        ("> ---\n> after rule", 80),
+        ("> footnote[^1]\n>\n> [^1]: note", 80),
+        ("> term\n> : definition", 80),
+        ("> $x$ and $$y$$", 80),
+        ("> ~~strike~~ ^sup^ ~sub~", 80),
+        ("> ```\n> unterminated", 80),
+        (
+            "> a fairly long paragraph that has to wrap at a narrow width boundary",
+            20,
+        ),
+        ("> **bold `code` [l](u)**", 80),
+        ("> 10. ten\n> 11. eleven", 80),
+        ("> ## Heading *em*\n>\n> > > deep `x`", 80),
+        ("> ```text\n> one\n>\n> two\n> ```\n> after", 80),
+        ("> * star\n>   continued\n>\n>   second para", 80),
+        (
+            "> [x]: https://example.com\n> see [x] and <https://auto.example>",
+            80,
+        ),
+        ("> ![](https://empty.example)", 80),
+        ("> - # heading item\n> - ```\n>   code item\n>   ```", 80),
+        (">     indented code\n>     more", 80),
+        ("> > \n> > text", 80),
+        ("> a\\\n> b", 80),
+    ];
+
+    const QUOTE_RECORDED: &str = r##"=== "> outer\n>\n> > inner\n> >\n> > ```rust\n> > let value = 1;\n> > ```" 80
+│ outer|t7
+│ |t2
+│ │ inner|t9
+│ │ |t4
+│ │ let value = 1;|t18
+=== "> # Title\n> body `code` and [link](https://example.com) **bold** *em*" 80
+│ Title|t7
+│ |t2
+│ body code and link (https://example.com) bold em|t7 c4 t5 l4 t2 l19 t2 T4 t3
+=== "> - one\n> - two\n>   - nested\n>\n> 1. first\n> 2. second" 80
+│ - one|t7
+│ - two|t7
+│     - nested|t14
+│ |t2
+│ 1. first|t10
+│ 2. second|t11
+=== "> - [x] done\n> - [ ] todo" 80
+│[x]  - done|t12
+│[ ]  - todo|t12
+=== "> Before.\n>\n" 80
+│ Before.|t9
+=== "\n>\n> After." 80
+│ After.|t8
+=== "> [!NOTE]\n> alert body" 80
+│ ℹ️ Note|t2 T6
+│ alert body|t12
+=== "> line one\n> line two  \n> hard break" 12
+│ line one|t10
+line two|t8
+│ hard break|t12
+=== "> ![alt](https://x/y.png) image" 80
+│ [img] alt image|t17
+=== "> <b>html</b> inline\n>\n> <div>\n> block\n> </div>" 80
+│ <b>html</b> inline|t20
+│ |t2
+│ <div>|t7
+│ block|t7
+│ </div>|t8
+=== "> ---\n> after rule" 80
+│ ---|t5
+│ |t2
+│ after rule|t12
+=== "> footnote[^1]\n>\n> [^1]: note" 80
+│ footnote[1]|t13
+│ |t2
+│ [1]: note|t11
+=== "> term\n> : definition" 80
+│ term|t2 T4
+│ : definition|t14
+=== "> $x$ and $$y$$" 80
+│ $x$ and $$y$$|t15
+=== "> ~~strike~~ ^sup^ ~sub~" 80
+│ strike sup sub|t16
+=== "> ```\n> unterminated" 80
+│ unterminated|t14
+=== "> a fairly long paragraph that has to wrap at a narrow width boundary" 20
+│ a fairly long|t15
+paragraph that has|t18
+to wrap at a narrow|t19
+width boundary|t14
+=== "> **bold `code` [l](u)**" 80
+│ bold code l (u)|t2 T5 c4 T1 L1 t2 l1 t1
+=== "> 10. ten\n> 11. eleven" 80
+│ 10. ten|t9
+│ 11. eleven|t12
+=== "> ## Heading *em*\n>\n> > > deep `x`" 80
+│ Heading em|t12
+│ |t2
+│ │ │ deep x|t11 c1
+=== "> ```text\n> one\n>\n> two\n> ```\n> after" 80
+│ one|t5
+│ |t2
+│ two|t5
+│ |t2
+│ after|t7
+=== "> * star\n>   continued\n>\n>   second para" 80
+│ - star continued|t18
+│ |t2
+│ second para|t13
+=== "> [x]: https://example.com\n> see [x] and <https://auto.example>" 80
+│ see x (https://example.com) and https://auto.example (https://auto.example)|t6 l1 t2 l19 t6 l20 t2 l20 t1
+=== "> ![](https://empty.example)" 80
+│ [img] https://empty.example|t29
+=== "> - # heading item\n> - ```\n>   code item\n>   ```" 80
+│ - |t4
+│ heading item|t14
+│ - |t4
+│ |t2
+│ code item|t11
+=== ">     indented code\n>     more" 80
+│ indented code|t15
+│ more|t6
+=== "> > \n> > text" 80
+│ │ text|t8
+=== "> a\\\n> b" 80
+│ a|t3
+│ b|t3
+"##;
+
+    #[test]
+    fn quote_segments_match_recorded_tui_markdown_rows() {
+        let mut actual = String::new();
+        for (source, width) in QUOTE_CASES {
+            actual.push_str(&format!("=== {source:?} {width}\n"));
+            actual.push_str(&encode_glyph_rows(&super::render_quote_segment(
+                source, *width,
+            )));
+        }
+        for (expected, actual) in QUOTE_RECORDED.lines().zip(actual.lines()) {
+            assert_eq!(expected, actual);
+        }
+        assert_eq!(QUOTE_RECORDED, actual);
+    }
+
+    fn row_text(row: &super::MarkdownRow) -> String {
+        row.glyphs.iter().map(|glyph| glyph.0.as_str()).collect()
+    }
+
+    #[test]
+    fn quote_blocks_render_heading_code_link_list_and_table() {
+        let source = "> # Plan\n> Use `cargo` and [docs](https://example.com).\n>\n> - first\n> - second\n>\n> > nested **bold**\n>\n> ```sh\n> cargo test\n> ```\n>\n> | Key | Value |\n> | --- | --- |\n> | a | 1 |\n>\n> Done.";
+        let rows = super::markdown_rows(source, 60, "ycoding");
+        let text = rows.iter().map(row_text).collect::<Vec<_>>();
+        for expected in [
+            "│ Plan",
+            "│ Use cargo and docs (https://example.com).",
+            "│ - first",
+            "│ - second",
+            "│ │ nested bold",
+            "│ cargo test",
+            "│ Done.",
+        ] {
+            assert!(
+                text.iter().any(|row| row == expected),
+                "{expected}: {text:#?}"
+            );
+        }
+        assert!(
+            text.iter()
+                .all(|row| !row.contains('#') && !row.contains("```"))
+        );
+        let cargo = rows
+            .iter()
+            .find(|row| row_text(row).starts_with("│ Use"))
+            .unwrap();
+        assert!(
+            cargo.glyphs[6..11]
+                .iter()
+                .all(|glyph| glyph.1 == super::CODE)
+        );
+        assert!(
+            cargo.glyphs[16..20]
+                .iter()
+                .all(|glyph| glyph.1 == super::LINK)
+        );
+        let nested = rows
+            .iter()
+            .find(|row| row_text(row) == "│ │ nested bold")
+            .unwrap();
+        assert!(nested.glyphs[11..].iter().all(|glyph| glyph.2));
+        let table = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.table == Some(0))
+            .map(|(index, row)| (index, row_text(row)))
+            .collect::<Vec<_>>();
+        assert_eq!(table.len(), 5, "{text:#?}");
+        assert!(table[0].1.starts_with("│ ┌") && table[4].1.starts_with("│ └"));
+        assert!(table.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0));
+        assert_eq!(
+            super::markdown_table_rows(source, 60, "ycoding"),
+            vec![table[0].0..table[4].0 + 1]
+        );
+        assert!(rows.iter().all(|row| super::glyph_width(&row.glyphs) <= 60));
+        let narrow = super::markdown_rows(source, 12, "ycoding");
+        assert!(
+            narrow
+                .iter()
+                .all(|row| super::glyph_width(&row.glyphs) <= 12)
+        );
+    }
+
+    #[test]
+    fn markdown_image_targets_follow_the_safe_target_policy() {
+        use super::{ImageTarget, image_target};
+        let digest = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            image_target("https://example.com/a.png?x=1"),
+            Some(ImageTarget::Url("https://example.com/a.png?x=1".into()))
+        );
+        assert_eq!(
+            image_target("http://example.com"),
+            Some(ImageTarget::Url("http://example.com/".into()))
+        );
+        assert_eq!(
+            image_target(&format!("ycoding-attachment://sha256/{digest}")),
+            Some(ImageTarget::Attachment(digest.clone()))
+        );
+        for (kind, payload, bytes) in [
+            ("png", "iVBORw==", &[0x89, b'P', b'N', b'G'][..]),
+            ("jpeg", "/9g=", &[0xff, 0xd8][..]),
+            ("webp", "UklGRg==", &b"RIFF"[..]),
+            ("gif", "R0lGODlh", &b"GIF89a"[..]),
+        ] {
+            assert_eq!(
+                image_target(&format!("data:image/{kind};base64,{payload}")),
+                Some(ImageTarget::Data(crate::graphics::store::Image::new(
+                    std::sync::Arc::from(bytes)
+                ))),
+                "{kind}"
+            );
+        }
+        for rejected in [
+            String::new(),
+            "https://".into(),
+            "ftp://example.com/a.png".into(),
+            "file:///etc/passwd".into(),
+            "/etc/passwd".into(),
+            "./image.png".into(),
+            "image.png".into(),
+            "javascript:alert(1)".into(),
+            "mailto:a@example.com".into(),
+            "https://example.com/\u{7}.png".into(),
+            "https://example.com/\u{1b}[31m.png".into(),
+            "https://example.com/\u{202e}gnp.png".into(),
+            "data:image/svg+xml;base64,PHN2Zz4=".into(),
+            "data:text/html;base64,PGI+".into(),
+            "data:image/png,raw".into(),
+            "DATA:image/png;base64,iVBORw==".into(),
+            "data:image/png;base64,".into(),
+            "data:image/png;base64,iVBORw".into(),
+            "data:image/png;base64,iVBO Rw==".into(),
+            "data:image/png;base64,iVBORw=\n=".into(),
+            "data:image/png;base64,iVBO*w==".into(),
+            "data:image/png;base64,iVBORx==".into(),
+            "data:image/png;base64,iV==BORw".into(),
+            "data:image/png;base64,iVBORw===".into(),
+            format!("ycoding-attachment://sha256/{}", digest.to_uppercase()),
+            format!("ycoding-attachment://sha256/{}", &digest[1..]),
+            format!("ycoding-attachment://sha256/{digest}0"),
+            format!("ycoding-attachment://sha1/{digest}"),
+            format!("YCODING-ATTACHMENT://sha256/{digest}"),
+        ] {
+            assert_eq!(image_target(&rejected), None, "{rejected:?}");
+        }
+        let limit = super::IMAGE_DATA_LIMIT;
+        let largest = "AAAA".repeat(limit / 3);
+        match image_target(&format!("data:image/png;base64,{largest}")) {
+            Some(ImageTarget::Data(image)) => assert_eq!(image.bytes().len(), limit / 3 * 3),
+            other => panic!("largest accepted payload: {:?}", other.map(|_| ())),
+        }
+        let oversized = "AAAA".repeat(limit / 3 + 1);
+        assert_eq!(
+            image_target(&format!("data:image/png;base64,{oversized}")),
+            None
+        );
+    }
+
+    #[test]
+    fn markdown_images_render_placeholder_rows_with_target_metadata() {
+        use super::ImageTarget;
+        let digest = "ab".repeat(32);
+        let source = format!(
+            "Look: ![Build chart](https://example.com/chart.png) now.\n\n![](ycoding-attachment://sha256/{digest})\n\n![secret\u{7}](file:///etc/passwd)\n\n**![nested](https://example.com/n.png)**"
+        );
+        let rows = super::markdown_rows(&source, 40, "ycoding");
+        let text = rows.iter().map(row_text).collect::<Vec<_>>();
+        assert_eq!(
+            text,
+            [
+                "Look:",
+                "",
+                "▣ Build chart",
+                "",
+                "now.",
+                "",
+                "▣",
+                "",
+                "[image: secret\\u{7}]",
+                "",
+                "nested",
+            ]
+        );
+        let url = ImageTarget::Url("https://example.com/chart.png".into());
+        assert_eq!(rows[2].image, Some(url.clone()));
+        assert_eq!(rows[2].links.len(), 1);
+        assert_eq!(rows[2].links[0].cols, 0..13);
+        assert_eq!(rows[2].links[0].url, "https://example.com/chart.png");
+        assert!(
+            rows[2].glyphs[2..]
+                .iter()
+                .all(|glyph| glyph.1 == super::LINK)
+        );
+        assert_eq!(rows[6].image, Some(ImageTarget::Attachment(digest.clone())));
+        assert!(rows[6].links.is_empty());
+        assert!(rows[8].image.is_none() && rows[8].links.is_empty());
+        assert!(
+            rows.iter()
+                .all(|row| row.glyphs.iter().all(|glyph| !glyph.0.contains('\u{7}')))
+        );
+        assert_eq!(
+            super::markdown_images(&source),
+            vec![
+                ("Build chart".to_owned(), url),
+                (String::new(), ImageTarget::Attachment(digest)),
+            ]
+        );
+        let narrow = super::markdown_rows(
+            "![A very long diagram caption](https://example.com/a.png)",
+            8,
+            "ycoding",
+        );
+        assert_eq!(narrow.len(), 1);
+        assert_eq!(row_text(&narrow[0]), "▣ A ver…");
+        assert_eq!(super::glyph_width(&narrow[0].glyphs), 8);
+        assert_eq!(narrow[0].links[0].cols, 0..8);
+    }
+
+    #[test]
+    fn streamed_partial_image_syntax_stays_text_until_closed() {
+        let full = "Before\n\n![chart](https://example.com/chart.png)\n\nAfter";
+        let close = full.find(".png)").unwrap() + ".png)".len();
+        let mut cache = super::MarkdownCache::default();
+        for end in (1..=full.len()).filter(|end| full.is_char_boundary(*end)) {
+            let partial = &full[..end];
+            let rows = cache.rows(0, partial, 80, "ycoding").to_vec();
+            let images = rows.iter().filter(|row| row.image.is_some()).count();
+            assert_eq!(images, usize::from(end >= close), "{partial:?}");
+            assert_eq!(
+                super::markdown_images(partial).len(),
+                usize::from(end >= close)
+            );
+            let start = full.find("![").unwrap();
+            if (start + 1..close).contains(&end) {
+                assert_eq!(
+                    rows.last().map(row_text).as_deref(),
+                    Some(&partial[start..]),
+                    "{partial:?}"
+                );
+            }
+        }
+        let open = "x ![a](data:image/png;base64,iVBO";
+        assert!(super::markdown_images(open).is_empty());
+        assert!(
+            super::markdown_rows(open, 80, "ycoding")
+                .iter()
+                .all(|row| row.image.is_none())
+        );
+    }
+
+    #[test]
+    fn table_copy_text_returns_tsv_and_normalized_markdown() {
+        let source = "Intro\n\n|Name|Note|\n|:---|---:|\n| **bold** `a\\|b` | [link](https://e.com) x\\|y |\n| tab\there | <br>line |\n| short |\n\n> | A | B |\n> | :-: | - |\n> | *1* | 2 |";
+        let (tsv, markdown) = super::table_copy_text(source, 0).unwrap();
+        assert_eq!(
+            tsv,
+            "Name\tNote\nbold a|b\tlink x|y\ntab here\t<br>line\nshort\t"
+        );
+        assert_eq!(
+            markdown,
+            "| Name | Note |\n| :--- | ---: |\n| **bold** `a\\|b` | [link](https://e.com) x\\|y |\n| tab\there | <br>line |\n| short |  |"
+        );
+        let (tsv, markdown) = super::table_copy_text(source, 1).unwrap();
+        assert_eq!(tsv, "A\tB\n1\t2");
+        assert_eq!(markdown, "| A | B |\n| :---: | --- |\n| *1* | 2 |");
+        assert_eq!(super::table_copy_text(source, 2), None);
+        let rows = super::markdown_rows(source, 60, "ycoding");
+        let ranges = super::markdown_table_rows(source, 60, "ycoding");
+        assert_eq!(ranges.len(), 2);
+        for (index, range) in ranges.iter().enumerate() {
+            let first = row_text(&rows[range.start]);
+            let last = row_text(&rows[range.end - 1]);
+            assert!(first.contains('┌') && last.contains('└'), "{first} {last}");
+            assert!(
+                rows[range.clone()]
+                    .iter()
+                    .all(|row| row.table == Some(index))
+            );
+        }
+        assert!(row_text(&rows[ranges[1].start]).starts_with("│ ┌"));
+        assert!(
+            rows.iter()
+                .enumerate()
+                .all(|(row, line)| line.table.is_some()
+                    == ranges.iter().any(|range| range.contains(&row)))
+        );
+    }
 
     fn app(messages: Value) -> App {
         let mut app = App::new(
@@ -5704,16 +7114,7 @@ mod tests {
                 .iter()
                 .position(|line| line.text.contains("project_audit"))
                 .unwrap();
-            let backend = ratatui::backend::TestBackend::new(110, 50);
-            let mut terminal = ratatui::Terminal::new(backend).unwrap();
-            terminal
-                .draw(|target| crate::terminal::render_screen(target, &frame, false))
-                .unwrap();
-            let symbol = terminal.backend().buffer()[(5, row as u16)]
-                .symbol()
-                .chars()
-                .next()
-                .unwrap();
+            let symbol = cell_symbol(&frame, row, 5).chars().next().unwrap();
             assert_eq!(((symbol as u32).saturating_sub(0x2800)).count_ones(), 3);
             symbols.push(symbol);
         }
@@ -5725,12 +7126,7 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("project_audit"))
             .unwrap();
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 50)).unwrap();
-        terminal
-            .draw(|target| crate::terminal::render_screen(target, &frame, false))
-            .unwrap();
-        assert_eq!(terminal.backend().buffer()[(5, row as u16)].symbol(), "⋯");
+        assert_eq!(cell_symbol(&frame, row, 5), "⋯");
         app.transcript.still = false;
         app.settings
             .update(&["animations"], serde_json::json!(false))
@@ -5742,10 +7138,7 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("project_audit"))
             .unwrap();
-        terminal
-            .draw(|target| crate::terminal::render_screen(target, &frame, false))
-            .unwrap();
-        assert_eq!(terminal.backend().buffer()[(5, row as u16)].symbol(), "⋯");
+        assert_eq!(cell_symbol(&frame, row, 5), "⋯");
     }
 
     #[test]

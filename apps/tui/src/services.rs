@@ -1,3 +1,4 @@
+use crate::style::ContentStyle;
 use crate::{
     actions::{Variant, toast},
     chrome::{ERROR, WARNING},
@@ -10,7 +11,6 @@ use crate::{
     wire,
 };
 use compio::time::timeout;
-use crossterm::style::ContentStyle;
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
 use serde_json::{Value, json};
 use std::{
@@ -225,6 +225,7 @@ fn describe_os() -> String {
     format!("{name} {} ({arch})", release())
 }
 
+#[cfg(unix)]
 fn release() -> String {
     let mut name = unsafe { std::mem::zeroed::<libc::utsname>() };
     if unsafe { libc::uname(&mut name) } != 0 {
@@ -233,6 +234,23 @@ fn release() -> String {
     unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(windows)]
+fn release() -> String {
+    use windows_sys::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::System::SystemInformation::OSVERSIONINFOW,
+    };
+    let mut info = unsafe { std::mem::zeroed::<OSVERSIONINFOW>() };
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    if unsafe { RtlGetVersion(&mut info) } != 0 {
+        return String::new();
+    }
+    format!(
+        "{}.{}.{}",
+        info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+    )
 }
 
 pub(crate) enum Dialog {
@@ -356,7 +374,7 @@ impl BrowserStatus {
             .any(|marker| reason.contains(marker))
     }
 
-    fn guidance(&self) -> Option<(&'static str, crossterm::style::Color)> {
+    fn guidance(&self) -> Option<(&'static str, crate::style::Color)> {
         match self {
             Self::Reported {
                 state: isolated_browser::State::Paused,

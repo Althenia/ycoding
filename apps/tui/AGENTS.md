@@ -10,7 +10,7 @@
 
 ## Layout
 
-The crate is one binary (`src/main.rs`) with no library target. Almost every module is `#[cfg(unix)]`; a non-Unix build only prints help and the version.
+The crate is one binary (`src/main.rs`) with no library target. The interactive client builds on Unix and Windows; on Windows it runs only against `--server`. The `api`, `decision` and `mcp` subcommands, managed and private runtime launch, `service` and `update` stay `#[cfg(unix)]`.
 
 | Path | Responsibility |
 | --- | --- |
@@ -19,7 +19,10 @@ The crate is one binary (`src/main.rs`) with no library target. Almost every mod
 | `src/feed.rs`, `src/wire.rs`, `src/transcript.rs` | The `index` and per-Session `session/<id>/live` event tracks (with legacy fallback), JSON field access to client results, the resident transcript, watermark and `LiveOverlay` delta state |
 | `src/view.rs`, `src/message.rs`, `src/rail.rs`, `src/chrome.rs` | Frame composition, transcript rows, sidebar and footer |
 | `src/text_selection.rs`, `src/message_menu.rs` | Content-anchored transcript selection and canonical copy, and the message action menu |
-| `src/terminal.rs`, `src/terminal_text.rs`, `src/theme.rs` | The `Frame` cell model, the ratatui draw backend, escaping of untrusted text, theme resolution |
+| `src/terminal.rs`, `src/terminal_text.rs`, `src/style.rs`, `src/theme.rs` | The `Frame` cell model and input decoder, escaping of untrusted text, cell style types, theme resolution |
+| `src/ui/` | The iocraft render loop and the only writer of terminal bytes: raw mode, input, resize, canvas diff (`ansi.rs`), Kitty image flush (`images.rs`), lifecycle and panic restore, and the Windows console backend (`windows.rs`, with the platform-neutral record translation in `console.rs`) ([rendering contract](../../specs/tui-rendering.md)) |
+| `src/graphics/`, `src/pictures.rs`, `src/image_view.rs` | Bounded image decode, Kitty graphics commands and the placement store; the client image cache; the draft attachment tray and image preview |
+| `src/clipboard.rs` | Native clipboard reads and writes through `arboard` |
 | `src/dialog.rs`, `src/dock.rs`, `src/decision.rs`, `src/review_dialog.rs` | Dialog panels, the decision dock and typed decision settlement |
 | `src/composer.rs`, `src/composer_editor.rs`, `src/keymap.rs`, `src/palette.rs`, `src/slash.rs` | Prompt editing, key bindings, command palette and slash commands |
 | `src/api.rs`, `src/decision_cli/`, `src/mcp_stdio.rs`, `assets/cli-surface.json` | Non-interactive subcommands; the JSON file lists the operations `ycoding api` accepts |
@@ -35,7 +38,8 @@ The crate is one binary (`src/main.rs`) with no library target. Almost every mod
 - A pending permission, guardrail or question wait lives in the client process only. Prompt, command, skill and Cloud Dot thread sends enter a per-session outbox with stable idempotent input IDs, reconcile against reloaded state and retry automatically until admitted; non-idempotent mutations never replay automatically when their outcome is unknown.
 - Clean screen switches (`Switch`, `Home`, `Landing`, `Resume`) run in place on the live `Client` and `EventFeed` (`set_sessions` updates only the active/focused `session/<id>/live` tracks while `index` stays subscribed); reconnects preserve last-confirmed execution, project, swarm, branch and usage state while revalidating.
 - Show the observed cause of a failed read (`ycoding_client::Error` text: close code, settlement, or refusal type with its typed server `message`), never only `<operation> was not available`. A transient track end or `PUBLISH_DONE` resubscribes only that track (`index` or `session/<id>/live`) on the same connection with bounded backoff on repeated failures while sibling tracks keep delivering; terminal or rejected session tracks (`TrackEnded`, `Unauthorized`, `Rejected`) and per-session stream/subscription errors isolate to that session without resubscribe storms or connection teardown. Only connection loss or a source epoch change shows `Reconnecting…` ([Connections and streams](../../AGENTS.md#connections-and-streams)).
-- Remove unused code and dependencies in the same change (keep non-macOS platform deps such as `arboard`/`png` intact when used under `#[cfg(not(target_os = "macos"))]`); keep `ycoding-tui` clean under Clippy and `-D dead_code -D unused`.
+- Remove unused code and dependencies in the same change; keep `ycoding-tui` clean under Clippy and `-D dead_code -D unused`.
+- Only `src/ui/` writes escape sequences to the terminal. Images reach the screen as `graphics::Slice` values on a `Line`; never emit Kitty commands elsewhere, and delete only image IDs the process allocated.
 - Decisions go through `decision.rs` with the request's own Session and ID. A prompt, a transcript line or a dialog default never answers a request.
 - Unit tests live in `#[cfg(test)]` modules inside `src/` and run with `--bin ycoding-tui`. Panel fixtures in `tests/fixtures/*.panel` and `*.tsv` are expected output: change one only when the displayed result is meant to change, and review the diff cell by cell.
 - `assets/cli-surface.json` maps `ycoding api` names to operations; `api.rs` resolves each against `OPERATIONS` and accepts only operations whose roles include `LocalClient`.
@@ -47,7 +51,7 @@ The crate is one binary (`src/main.rs`) with no library target. Almost every mod
 ## Changing it
 
 1. Read [`DESIGN.md`](./DESIGN.md) and its `extends` chain before any visual change. Change the rule first, then the code.
-2. Write the failing test beside the module you change. For a displayed result, assert a rendered `Frame` (`testing::encode`, `testing::compare`) at the widths the surrounding tests use, for example 110x50 and 80x24.
+2. Write the failing test beside the module you change. For a displayed result, assert a rendered `Frame` (`testing::encode`, `testing::compare`, or the iocraft canvas through `testing::grid`) at the widths the surrounding tests use, for example 110x50 and 80x24.
 3. For new subcommand behavior add a case to `tests/operator_cli.rs` or `tests/decision_cli.rs`; for process lifecycle use `tests/private_startup.rs`. `tests/operator_peer.rs` covers `api` and `update` against a fake runtime, fake `curl`/`uname` and release archives signed through `script/macos-signing.sh`; the signed cases need the pinned identity and print a skip notice without it.
 4. Update the page that owns the behavior in the same change: `docs/runtime.md` for Session and transcript behavior, `docs/configuration.md` for flags, settings and keybinds, `docs/architecture.md` for the command table.
 5. Adding a crate dependency or a test file means running the workspace check below and `bun run check:rust-notices` when a third-party crate changes.

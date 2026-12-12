@@ -1,3 +1,4 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     actions::{self, Variant},
     chrome::ERROR,
@@ -10,7 +11,6 @@ use crate::{
     wire::{self, field},
 };
 use compio::time::timeout;
-use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use ycoding_client::{Client, Location, Scope};
@@ -2045,7 +2045,7 @@ fn parent_slice(messages: &[Value]) -> String {
         .join("\n\n")
 }
 
-pub(crate) fn edit_draft(app: &mut App, terminal: &mut terminal::Terminal) {
+pub(crate) fn edit_draft(app: &mut App, terminal: &mut crate::ui::Terminal) {
     let directory = std::path::Path::new(&app.location.directory);
     let result = ycoding_client::draft_editor::Draft::from_env(&app.draft.text(), directory)
         .and_then(|draft| {

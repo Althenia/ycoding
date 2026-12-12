@@ -1,4 +1,5 @@
 //! Layout and hit targets for the pending decision editor.
+use crate::style::{Color, ContentStyle};
 use crate::{
     chrome,
     decision::Choice,
@@ -7,7 +8,6 @@ use crate::{
     session::{App, DecisionDraft, DecisionState},
     terminal::{self, Editor, Line},
 };
-use crossterm::style::{Color, ContentStyle};
 use std::ops::Range;
 
 type Cells = Vec<(usize, String, ContentStyle)>;

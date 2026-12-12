@@ -57,6 +57,15 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("input_backspace", "backspace,shift+backspace"),
     ("input_delete", "ctrl+d,delete,shift+delete"),
     ("dialog.mcp.toggle", "space"),
+    ("input_attachment_preview", "alt+v"),
+    ("dialog.attachment.preview", "space"),
+    ("dialog.image.zoom_in", "="),
+    ("dialog.image.zoom_out", "-"),
+    ("dialog.image.fit", "0"),
+    ("dialog.image.original", "1"),
+    ("dialog.image.next", "tab"),
+    ("dialog.image.previous", "shift+tab"),
+    ("dialog.image.remove", "delete"),
     ("dialog.autonomous.mode_previous", "left"),
     ("dialog.autonomous.mode_next", "right"),
     ("dialog.autonomous.all_manual", "1"),
@@ -128,6 +137,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("prompt_stash_list", "none"),
     ("session_find", "ctrl+shift+g"),
     ("messages_copy", "<leader>o"),
+    ("messages_menu", "shift+f10,menu"),
     ("messages_line_up", "ctrl+alt+y"),
     ("messages_line_down", "ctrl+alt+e"),
     ("messages_half_page_up", "ctrl+alt+u"),
@@ -249,6 +259,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("prompt_stash_list", Command::StashList),
     ("session_find", Command::Find),
     ("messages_copy", Command::CopyLast),
+    ("messages_menu", Command::MessageMenu),
     ("messages_line_up", Command::LineUp),
     ("messages_line_down", Command::LineDown),
     ("messages_half_page_up", Command::HalfPageUp),
@@ -795,6 +806,7 @@ mod tests {
             keys.commands(false, &Key::Tab),
             [
                 "prompt.autocomplete.complete",
+                "dialog.image.next",
                 "agent_cycle",
                 "dialog.project_copy.generate",
                 "diff_switch_focus"
@@ -926,6 +938,7 @@ mod tests {
             keys.commands(false, &Key::Tab),
             [
                 "prompt.autocomplete.complete",
+                "dialog.image.next",
                 "dialog.project_copy.generate",
                 "diff_switch_focus"
             ]

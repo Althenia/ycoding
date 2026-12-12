@@ -1,5 +1,5 @@
+use crate::style::{Color, ContentStyle};
 use crate::terminal::{self, Frame};
-use crossterm::style::{Color, ContentStyle};
 
 pub(crate) const DEFAULT: &str = "ycoding";
 

@@ -1,0 +1,1265 @@
+use super::{Scene, ansi, images::Images, screen::Screen};
+use crate::terminal::{Frame, Key, safe};
+use futures_util::{FutureExt as _, StreamExt as _, select_biased, stream::BoxStream};
+use iocraft::{Canvas, ElementExt as _, TerminalBackend, TerminalEvent, element};
+use std::{
+    io::{self, Write as _},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J";
+const LEAVE: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+const MODES_ON: &[u8] = b"\x1b[?2004h\x1b[?1004h\x1b[?2031h\x1b[?996n\x1b[>7u\x1b[?u\x1b[>4;1m";
+const MODES_OFF: &[u8] = b"\x1b[>4;0m\x1b[<u\x1b[?2031l\x1b[?1004l\x1b[?2004l";
+const PASTE_EVENTS_ON: &[u8] = b"\x1b[?5522h";
+const PASTE_EVENTS_OFF: &[u8] = b"\x1b[?5522l";
+const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+const GRAPHICS_PROBE: &[u8] = b"\x1b_Gi=16777215,a=q,s=1,v=1,t=d,f=24;AAAA\x1b\\";
+const TERMINAL_PROBE: &[u8] = b"\x1b[16t\x1b[c";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Geometry {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Capability {
+    #[default]
+    Unknown,
+    Kitty,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Multiplexer {
+    None,
+    Tmux,
+    Screen,
+}
+
+pub(crate) struct Core {
+    out: Box<dyn io::Write + Send>,
+    frame: Vec<u8>,
+    shown: Option<Canvas>,
+    repaint: bool,
+    cursor: Option<(u16, u16)>,
+    placed: Option<Option<(u16, u16)>>,
+    title: Option<String>,
+    mouse: bool,
+    monochrome: bool,
+    multiplexer: Multiplexer,
+    active: bool,
+    raw: Option<Raw>,
+    geometry: Geometry,
+    support: Capability,
+    probe_pending: bool,
+    graphics: Vec<u8>,
+    images: Option<Arc<Images>>,
+    paste_events: bool,
+}
+
+impl Core {
+    fn new(out: Box<dyn io::Write + Send>) -> Self {
+        let multiplexer = if std::env::var_os("TMUX").is_some() {
+            Multiplexer::Tmux
+        } else if std::env::var_os("STY").is_some() {
+            Multiplexer::Screen
+        } else {
+            Multiplexer::None
+        };
+        Self {
+            out,
+            frame: Vec::new(),
+            shown: None,
+            repaint: true,
+            cursor: None,
+            placed: None,
+            title: None,
+            mouse: true,
+            monochrome: std::env::var_os("NO_COLOR").is_some(),
+            multiplexer,
+            active: false,
+            raw: None,
+            geometry: Geometry::default(),
+            support: Capability::Unknown,
+            probe_pending: false,
+            graphics: Vec::new(),
+            images: None,
+            paste_events: ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+                .iter()
+                .all(|name| std::env::var_os(name).is_none()),
+        }
+    }
+
+    fn pass(&self) -> crate::graphics::kitty::Passthrough {
+        match self.multiplexer {
+            Multiplexer::Tmux => crate::graphics::kitty::Passthrough::Tmux,
+            Multiplexer::None | Multiplexer::Screen => crate::graphics::kitty::Passthrough::None,
+        }
+    }
+
+    fn set_geometry(&mut self, geometry: Geometry) {
+        self.geometry = geometry;
+        if let Some(images) = &self.images {
+            images.set_cell((geometry.cell_width, geometry.cell_height));
+        }
+    }
+
+    fn set_graphics(&mut self, capability: Capability) {
+        self.support = capability;
+        if let Some(images) = &self.images {
+            images.set_capability(match capability {
+                Capability::Kitty => crate::graphics::store::Capability::Kitty {
+                    animation: kitty_animation(),
+                },
+                Capability::None => crate::graphics::store::Capability::None,
+                Capability::Unknown => crate::graphics::store::Capability::Unknown,
+            });
+        }
+    }
+
+    fn passthrough(&self, sequence: &[u8], out: &mut Vec<u8>) {
+        match self.multiplexer {
+            Multiplexer::None => out.extend_from_slice(sequence),
+            Multiplexer::Tmux => {
+                out.extend_from_slice(b"\x1bPtmux;");
+                for &byte in sequence {
+                    if byte == 0x1b {
+                        out.push(0x1b);
+                    }
+                    out.push(byte);
+                }
+                out.extend_from_slice(b"\x1b\\");
+            }
+            Multiplexer::Screen => {
+                out.extend_from_slice(b"\x1bP");
+                out.extend_from_slice(sequence);
+                out.extend_from_slice(b"\x1b\\");
+            }
+        }
+    }
+
+    fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.out.write_all(bytes)?;
+        self.out.flush()
+    }
+
+    fn acquire(&mut self) -> io::Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        self.raw = Some(Raw::enable()?);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(ENTER);
+        bytes.extend_from_slice(MODES_ON);
+        if self.paste_events {
+            bytes.extend_from_slice(PASTE_EVENTS_ON);
+        }
+        if self.mouse {
+            bytes.extend_from_slice(MOUSE_ON);
+        }
+        let mut probe = Vec::new();
+        self.passthrough(GRAPHICS_PROBE, &mut probe);
+        bytes.append(&mut probe);
+        bytes.extend_from_slice(TERMINAL_PROBE);
+        self.probe_pending = true;
+        if let Some(images) = &self.images {
+            images.reset();
+        }
+        self.active = true;
+        self.repaint = true;
+        self.placed = None;
+        let written = self.emit(&bytes);
+        if written.is_err() {
+            self.release();
+        }
+        written
+    }
+
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&std::mem::take(&mut self.graphics));
+        if self.mouse {
+            bytes.extend_from_slice(MOUSE_OFF);
+        }
+        if self.paste_events {
+            bytes.extend_from_slice(PASTE_EVENTS_OFF);
+        }
+        bytes.extend_from_slice(MODES_OFF);
+        bytes.extend_from_slice(LEAVE);
+        let _ = self.emit(&bytes);
+        self.raw = None;
+        self.active = false;
+        self.placed = None;
+    }
+
+    fn reply(&mut self, reply: crate::terminal::Reply) {
+        use crate::terminal::Reply;
+        match reply {
+            Reply::Graphics { id: 16_777_215, ok } => {
+                self.set_graphics(if ok {
+                    Capability::Kitty
+                } else {
+                    Capability::None
+                });
+            }
+            Reply::CellSize { width, height } if width > 0 && height > 0 => {
+                self.set_geometry(Geometry {
+                    cell_width: width,
+                    cell_height: height,
+                    ..self.geometry
+                });
+            }
+            Reply::DeviceAttributes if self.probe_pending => {
+                self.probe_pending = false;
+                if self.support == Capability::Unknown {
+                    self.set_graphics(Capability::None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn begin(&mut self) {
+        self.frame.clear();
+    }
+
+    fn write_canvas(&mut self, canvas: &Canvas) {
+        let previous = if self.repaint {
+            None
+        } else {
+            self.shown.as_ref()
+        };
+        ansi::diff(previous, canvas, self.monochrome, &mut self.frame);
+        self.shown = Some(canvas.clone());
+        self.repaint = false;
+        self.placed = None;
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if !self.active {
+            self.frame.clear();
+            return Ok(());
+        }
+        if self.repaint
+            && let Some(canvas) = self.shown.take()
+        {
+            self.write_canvas(&canvas);
+        }
+        let mut images = Vec::new();
+        if let Some(store) = &self.images {
+            store.flush(&mut images);
+        }
+        let graphics = std::mem::take(&mut self.graphics);
+        if !graphics.is_empty() {
+            self.passthrough(&graphics, &mut images);
+        }
+        if !images.is_empty() {
+            images.append(&mut self.frame);
+            self.frame = images;
+            self.placed = None;
+        }
+        if self.placed != Some(self.cursor) {
+            match self.cursor {
+                Some((col, row)) => {
+                    let _ = write!(self.frame, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
+                }
+                None => self.frame.extend_from_slice(b"\x1b[?25l"),
+            }
+            self.placed = Some(self.cursor);
+        }
+        if self.frame.is_empty() {
+            return Ok(());
+        }
+        let mut bytes = Vec::with_capacity(self.frame.len() + SYNC_BEGIN.len() + SYNC_END.len());
+        bytes.extend_from_slice(SYNC_BEGIN);
+        if self.placed.flatten().is_some() {
+            bytes.extend_from_slice(b"\x1b[?25l");
+        }
+        bytes.append(&mut self.frame);
+        bytes.extend_from_slice(SYNC_END);
+        self.emit(&bytes)
+    }
+}
+
+fn kitty_animation() -> bool {
+    std::env::var("TERM").as_deref() == Ok("xterm-kitty")
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+}
+
+fn lock<T>(core: &Mutex<T>) -> MutexGuard<'_, T> {
+    core.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[cfg(unix)]
+type Saved = libc::termios;
+#[cfg(windows)]
+use super::windows::{Saved, geometry};
+
+#[cfg(unix)]
+fn enter_raw() -> io::Result<Saved> {
+    let mut saved = unsafe { std::mem::zeroed::<libc::termios>() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut raw = saved;
+    unsafe { libc::cfmakeraw(&mut raw) };
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(saved)
+}
+
+#[cfg(windows)]
+use super::windows::enable as enter_raw;
+
+#[cfg(unix)]
+fn leave_raw(saved: &Saved) {
+    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved) };
+}
+
+#[cfg(windows)]
+use super::windows::restore as leave_raw;
+
+struct Raw {
+    saved: Saved,
+}
+
+impl Raw {
+    fn enable() -> io::Result<Self> {
+        let saved = enter_raw()?;
+        *lock(&SAVED) = Some(saved);
+        Ok(Self { saved })
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        leave_raw(&self.saved);
+        *lock(&SAVED) = None;
+    }
+}
+
+static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+
+pub(super) fn emergency_restore() {
+    let saved = SAVED.try_lock().ok().and_then(|mut saved| saved.take());
+    if let Some(saved) = saved {
+        let mut out = io::stdout();
+        let _ = out.write_all(MOUSE_OFF);
+        let _ = out.write_all(PASTE_EVENTS_OFF);
+        let _ = out.write_all(MODES_OFF);
+        let _ = out.write_all(LEAVE);
+        let _ = out.flush();
+        leave_raw(&saved);
+    }
+}
+
+fn install_panic_restore() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            emergency_restore();
+            previous(info);
+        }));
+    });
+}
+
+#[cfg(unix)]
+fn geometry() -> Geometry {
+    let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } != 0
+        || size.ws_col == 0
+        || size.ws_row == 0
+    {
+        return Geometry {
+            cols: 80,
+            rows: 24,
+            ..Geometry::default()
+        };
+    }
+    let cell = |pixels: u16, cells: u16| if pixels == 0 { 0 } else { pixels / cells };
+    Geometry {
+        cols: size.ws_col,
+        rows: size.ws_row,
+        cell_width: cell(size.ws_xpixel, size.ws_col),
+        cell_height: cell(size.ws_ypixel, size.ws_row),
+    }
+}
+
+struct Backend {
+    core: Arc<Mutex<Core>>,
+}
+
+impl TerminalBackend for Backend {
+    fn refresh_size(&mut self) {}
+
+    fn size(&self) -> Option<(u16, u16)> {
+        let geometry = lock(&self.core).geometry;
+        Some((geometry.cols, geometry.rows))
+    }
+
+    fn begin_frame(&mut self) -> io::Result<()> {
+        lock(&self.core).begin();
+        Ok(())
+    }
+
+    fn end_frame(&mut self) -> io::Result<()> {
+        lock(&self.core).finish()
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        lock(&self.core).release();
+        Ok(())
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        lock(&self.core).acquire()
+    }
+
+    fn clear_canvas(&mut self) -> io::Result<()> {
+        lock(&self.core).repaint = true;
+        Ok(())
+    }
+
+    fn write_canvas(&mut self, _: Option<&Canvas>, canvas: &Canvas) -> io::Result<()> {
+        lock(&self.core).write_canvas(canvas);
+        Ok(())
+    }
+
+    fn print_above(&mut self, _: &[iocraft::Passthrough<'_>]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn event_stream(&mut self) -> io::Result<BoxStream<'static, io::Result<TerminalEvent>>> {
+        Ok(futures_util::stream::pending().boxed())
+    }
+}
+
+pub(crate) struct Overlay {
+    core: Arc<Mutex<Core>>,
+}
+
+impl Overlay {
+    pub fn place_cursor(&self, cursor: Option<(u16, u16)>) {
+        lock(&self.core).cursor = cursor;
+    }
+}
+
+pub(crate) struct Event {
+    pub tick: bool,
+    pub keys: Vec<Key>,
+}
+
+pub(crate) struct Terminal {
+    core: Arc<Mutex<Core>>,
+    scenes: see::sync::Sender<Arc<Scene>>,
+    input: async_channel::Receiver<io::Result<Vec<Key>>>,
+    _reader: compio::runtime::JoinHandle<()>,
+    renderer: compio::runtime::JoinHandle<io::Result<()>>,
+}
+
+impl Terminal {
+    pub fn require_tty() -> io::Result<()> {
+        use std::io::IsTerminal as _;
+        if !io::stdin().is_terminal()
+            || !io::stdout().is_terminal()
+            || std::env::var("TERM").as_deref() == Ok("dumb")
+        {
+            Err(io::Error::other(
+                "interactive mode needs a usable terminal on stdin and stdout",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn open() -> io::Result<Self> {
+        #[cfg(unix)]
+        let input = {
+            use std::os::fd::AsFd as _;
+            Input::open(io::stdin().as_fd())?
+        };
+        #[cfg(windows)]
+        let input = Input::open()?;
+        install_panic_restore();
+        let mut state = Core::new(Box::new(io::stdout()));
+        let (images, queue, wake) = Images::new(state.pass(), state.monochrome);
+        Images::spawn_workers(&images, queue);
+        state.images = Some(images.clone());
+        state.set_geometry(geometry());
+        let core = Arc::new(Mutex::new(state));
+        lock(&core).acquire()?;
+        let (keys, receiver) = async_channel::unbounded();
+        let reader = compio::runtime::spawn(read(input, keys, core.clone()));
+        let (scenes, feed) = see::sync::channel(Arc::new(Scene::default()));
+        let overlay = Arc::new(Overlay { core: core.clone() });
+        let backend = Backend { core: core.clone() };
+        let renderer = compio::runtime::spawn(async move {
+            let mut root = element!(
+                Screen(
+                    scenes: Some(feed),
+                    overlay: Some(overlay),
+                    images: Some(images),
+                    wake: Some(wake),
+                )
+            );
+            root.render_loop()
+                .backend(backend)
+                .ignore_ctrl_c()
+                .disable_mouse_capture()
+                .await
+        });
+        Ok(Self {
+            core,
+            scenes,
+            input: receiver,
+            _reader: reader,
+            renderer,
+        })
+    }
+
+    pub fn size(&self) -> io::Result<(usize, usize)> {
+        let geometry = lock(&self.core).geometry;
+        Ok((usize::from(geometry.cols), usize::from(geometry.rows)))
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        lock(&self.core).geometry
+    }
+
+    pub async fn event(&mut self, ticks: &mut compio::time::Interval) -> io::Result<Event> {
+        if self.renderer.is_finished() {
+            return Err(io::Error::other("the terminal renderer stopped"));
+        }
+        select_biased! {
+            keys = self.input.recv().fuse() => {
+                let mut keys = keys.map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input closed"))??;
+                while let Ok(next) = self.input.try_recv() {
+                    keys.extend(next?);
+                }
+                Ok(Event { keys, tick: ticks.tick().now_or_never().is_some() })
+            },
+            _ = ticks.tick().fuse() => Ok(Event { tick: true, keys: Vec::new() }),
+        }
+    }
+
+    pub fn paint_due(&mut self) -> bool {
+        true
+    }
+
+    pub fn draw(&mut self, frame: Frame) -> io::Result<()> {
+        let _ = self.scenes.send_if_modified(|scene| {
+            if scene.frame == frame {
+                return false;
+            }
+            *scene = Arc::new(Scene { frame });
+            true
+        });
+        Ok(())
+    }
+
+    pub fn title(&mut self, title: Option<&str>) -> io::Result<()> {
+        let mut core = lock(&self.core);
+        let next = title.unwrap_or_default();
+        if core.title.as_deref() == Some(next) || (core.title.is_none() && next.is_empty()) {
+            return Ok(());
+        }
+        core.title = Some(next.to_owned());
+        let sequence = format!("\x1b]0;{}\x07", safe(next));
+        core.emit(sequence.as_bytes())
+    }
+
+    pub fn copy(&mut self, text: &str) -> io::Result<()> {
+        crate::clipboard::write_with(
+            text,
+            |text| {
+                let mut core = lock(&self.core);
+                let sequence =
+                    format!("\x1b]52;c;{}\x07", crate::terminal::base64(text.as_bytes()));
+                let mut bytes = Vec::new();
+                core.passthrough(sequence.as_bytes(), &mut bytes);
+                core.emit(&bytes)
+            },
+            crate::clipboard::write_platform,
+        )
+    }
+
+    pub fn mouse(&mut self, enabled: bool) -> io::Result<()> {
+        let mut core = lock(&self.core);
+        if core.mouse == enabled {
+            return Ok(());
+        }
+        core.mouse = enabled;
+        if !core.active {
+            return Ok(());
+        }
+        core.emit(if enabled { MOUSE_ON } else { MOUSE_OFF })
+    }
+
+    pub fn suspend<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
+        lock(&self.core).release();
+        let result = run();
+        lock(&self.core).acquire()?;
+        self.scenes.send_modify(|_| {});
+        Ok(result)
+    }
+
+    #[cfg(unix)]
+    pub fn background(&mut self) -> io::Result<()> {
+        self.suspend(|| unsafe { libc::kill(0, libc::SIGTSTP) })
+            .map(drop)
+    }
+
+    /// Windows consoles have no job control, so there is no shell to return to.
+    #[cfg(windows)]
+    pub fn background(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let mut core = lock(&self.core);
+        if core.active
+            && let Some(images) = core.images.clone()
+        {
+            let mut bytes = Vec::new();
+            if images.clear(&mut bytes) {
+                let _ = core.emit(&bytes);
+            }
+        }
+        core.release();
+    }
+}
+
+fn resize(core: &Mutex<Core>) {
+    let mut core = lock(core);
+    let previous = core.geometry;
+    let mut next = geometry();
+    if next.cell_width == 0 {
+        next.cell_width = previous.cell_width;
+        next.cell_height = previous.cell_height;
+    }
+    core.set_geometry(next);
+}
+
+async fn deliver(
+    batch: io::Result<Vec<Key>>,
+    keys: &async_channel::Sender<io::Result<Vec<Key>>>,
+    core: &Mutex<Core>,
+) -> bool {
+    let batch = batch.map(|batch| {
+        let mut core = lock(core);
+        batch
+            .into_iter()
+            .filter(|key| match key {
+                Key::Reply(reply) => {
+                    core.reply(*reply);
+                    false
+                }
+                _ => true,
+            })
+            .collect::<Vec<_>>()
+    });
+    let failed = batch.is_err();
+    keys.send(batch).await.is_ok() && !failed
+}
+
+#[cfg(unix)]
+async fn read(
+    mut input: Input,
+    keys: async_channel::Sender<io::Result<Vec<Key>>>,
+    core: Arc<Mutex<Core>>,
+) {
+    let mut resized = Box::pin(compio::signal::unix::signal(libc::SIGWINCH).fuse());
+    loop {
+        let batch = select_biased! {
+            batch = input.next().fuse() => batch,
+            _ = resized.as_mut() => {
+                resized = Box::pin(compio::signal::unix::signal(libc::SIGWINCH).fuse());
+                resize(&core);
+                Ok(Vec::new())
+            }
+        };
+        if !deliver(batch, &keys, &core).await {
+            return;
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn read(
+    mut input: Input,
+    keys: async_channel::Sender<io::Result<Vec<Key>>>,
+    core: Arc<Mutex<Core>>,
+) {
+    loop {
+        let batch = match input.next().await {
+            Ok(Some(keys)) => Ok(keys),
+            Ok(None) => {
+                resize(&core);
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        };
+        if !deliver(batch, &keys, &core).await {
+            return;
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Input {
+    chunks: async_channel::Receiver<io::Result<super::windows::Chunk>>,
+    decoder: crate::terminal::Decoder,
+    last_byte: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl Input {
+    fn open() -> io::Result<Self> {
+        Ok(Self {
+            chunks: super::windows::reader()?,
+            decoder: crate::terminal::Decoder::default(),
+            last_byte: std::time::Instant::now(),
+        })
+    }
+
+    /// Yields decoded keys, or `None` when the console window changed size.
+    async fn next(&mut self) -> io::Result<Option<Vec<Key>>> {
+        use super::windows::Chunk;
+        loop {
+            let deadline = self
+                .decoder
+                .waiting_escape()
+                .then(|| self.last_byte + std::time::Duration::from_millis(55));
+            let keys = select_biased! {
+                chunk = self.chunks.recv().fuse() => {
+                    let chunk = chunk.map_err(|_| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input closed")
+                    })??;
+                    match chunk {
+                        Chunk::Bytes(bytes) => {
+                            self.last_byte = std::time::Instant::now();
+                            self.decoder.feed(&bytes, false)
+                        }
+                        Chunk::Resized => return Ok(None),
+                    }
+                }
+                _ = wait_until(deadline).fuse() => self.decoder.feed(&[], true),
+            };
+            if !keys.is_empty() {
+                return Ok(Some(keys));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct Input {
+    tty: compio::runtime::fd::PollFd<std::fs::File>,
+    decoder: crate::terminal::Decoder,
+    last_byte: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl Input {
+    fn open(inherited: std::os::fd::BorrowedFd<'_>) -> io::Result<Self> {
+        use std::os::{
+            fd::AsRawFd as _,
+            unix::{
+                ffi::OsStrExt as _,
+                fs::{MetadataExt as _, OpenOptionsExt as _},
+            },
+        };
+        let mut name = [0; libc::PATH_MAX as usize];
+        let error =
+            unsafe { libc::ttyname_r(inherited.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))?;
+        let actual = tty.metadata()?;
+        let expected = std::fs::File::from(inherited.try_clone_to_owned()?).metadata()?;
+        if (actual.dev(), actual.ino(), actual.rdev())
+            != (expected.dev(), expected.ino(), expected.rdev())
+        {
+            return Err(io::Error::other(
+                "the reopened input is not the inherited terminal",
+            ));
+        }
+        Ok(Self {
+            tty: compio::runtime::fd::PollFd::new(tty)?,
+            decoder: crate::terminal::Decoder::default(),
+            last_byte: std::time::Instant::now(),
+        })
+    }
+
+    async fn next(&mut self) -> io::Result<Vec<Key>> {
+        let mut bytes = [0; 8192];
+        loop {
+            let deadline = self
+                .decoder
+                .waiting_escape()
+                .then(|| self.last_byte + std::time::Duration::from_millis(55));
+            let keys = select_biased! {
+                length = self.read(&mut bytes).fuse() => {
+                    self.last_byte = std::time::Instant::now();
+                    self.decoder.feed(&bytes[..length?], false)
+                }
+                _ = wait_until(deadline).fuse() => self.decoder.feed(&[], true),
+            };
+            if !keys.is_empty() {
+                return Ok(keys);
+            }
+        }
+    }
+
+    async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        use std::io::Read as _;
+        loop {
+            match (&*self.tty).read(bytes) {
+                Ok(0) => break,
+                Ok(n) => return Ok(n),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.tty.read_ready().await?;
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "terminal input closed",
+        ))
+    }
+}
+
+async fn wait_until(deadline: Option<std::time::Instant>) {
+    match deadline {
+        Some(deadline) => compio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn render(frame: &Frame) -> Canvas {
+    let scene = Scene {
+        frame: frame.clone(),
+    };
+    let mut element = element!(super::screen::Surface(scene: Some(Arc::new(scene))));
+    element.render(Some(frame.width))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::ansi::hyperlink;
+
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn core() -> (Core, Arc<Mutex<Vec<u8>>>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut core = Core::new(Box::new(Sink(written.clone())));
+        core.active = true;
+        core.multiplexer = Multiplexer::None;
+        core.monochrome = false;
+        (core, written)
+    }
+
+    fn canvas(text: &str) -> Canvas {
+        let mut canvas = Canvas::new(8, 1);
+        canvas.subview_mut(0, 0, 0, 0, 8, 1).set_text(
+            0,
+            0,
+            text,
+            iocraft::CanvasTextStyle::default(),
+        );
+        canvas
+    }
+
+    fn render_with(frame: &Frame, images: &Arc<Images>) -> Canvas {
+        let scene = Arc::new(Scene {
+            frame: frame.clone(),
+        });
+        let mut element = element!(super::super::screen::Surface(
+            scene: Some(scene),
+            images: Some(images.clone()),
+        ));
+        element.render(Some(frame.width))
+    }
+
+    fn graphics_commands(bytes: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(bytes);
+        text.split("\x1b_G")
+            .skip(1)
+            .map(|command| {
+                command
+                    .split(['\x1b', ';'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn kitty_images_transmit_once_hide_under_dialogs_and_delete_only_owned_ids() {
+        use crate::graphics::{
+            Picture, Slice,
+            decode::tests::{png_bytes, solid},
+            store::Image,
+        };
+        use crate::terminal::{Ink, Line};
+        let (mut core, written) = core();
+        let (images, queue, _wake) = Images::new(crate::graphics::kitty::Passthrough::None, false);
+        core.images = Some(images.clone());
+        core.set_graphics(Capability::Kitty);
+        let red = Image::new(Arc::from(png_bytes(&solid(40, 20, [200, 10, 10, 255]))));
+        let broken = Image::new(Arc::from(&b"\x89PNG\r\n\x1a\nnot really"[..]));
+        let frame = |covered: bool| {
+            let mut lines = vec![Line::new("", Ink::Normal); 5];
+            for (row, slice) in
+                Slice::rows(Picture::Ready(red.clone()), "red.png", 1, 6, 3, [0, 0, 0]).enumerate()
+            {
+                lines[row] = Line::new("", Ink::Normal).with_images(40, vec![slice]);
+                if covered && row == 1 {
+                    let mut cells = crate::terminal::cells(&lines[row], 40);
+                    for (offset, glyph) in " dialog ".chars().enumerate() {
+                        cells[3 + offset] = (Default::default(), glyph.to_string());
+                    }
+                    lines[row].text = cells.iter().map(|(_, text)| text.as_str()).collect();
+                    lines[row].spans = cells;
+                }
+            }
+            lines[4] = Line::new("", Ink::Normal).with_images(
+                40,
+                Slice::rows(
+                    Picture::Ready(broken.clone()),
+                    "bad\x1b[2J.png",
+                    0,
+                    40,
+                    1,
+                    [0, 0, 0],
+                )
+                .collect(),
+            );
+            Frame {
+                width: 40,
+                lines,
+                cursor: None,
+            }
+        };
+        let mut draw = |frame: &Frame| {
+            let canvas = render_with(frame, &images);
+            while let Ok(job) = queue.try_recv() {
+                images.complete(job);
+            }
+            written.lock().unwrap().clear();
+            core.begin();
+            core.write_canvas(&canvas);
+            core.finish().unwrap();
+            std::mem::take(&mut *written.lock().unwrap())
+        };
+        let mut history = Vec::new();
+        let pending = draw(&frame(false));
+        history.extend_from_slice(&pending);
+        assert!(graphics_commands(&pending).is_empty());
+        assert!(String::from_utf8_lossy(&pending).contains("Loading image…"));
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            shown = draw(&frame(false));
+            history.extend_from_slice(&shown);
+            if !graphics_commands(&shown).is_empty() {
+                break;
+            }
+        }
+        let commands = graphics_commands(&shown);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.starts_with("a=t,f=100"))
+                .count(),
+            1,
+            "{commands:?}"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.starts_with("a=p,U=1,i=1,p=1,c=6,r=3"))
+        );
+        let placed = draw(&frame(false));
+        assert!(graphics_commands(&placed).is_empty());
+        let text = String::from_utf8_lossy(&placed).into_owned();
+        assert_eq!(text.matches('\u{10EEEE}').count(), 18);
+        assert!(text.contains("\u{10EEEE}\u{30d}\u{305}"));
+        let history = String::from_utf8_lossy(&history);
+        assert!(
+            history.contains("▣ bad\\u{1b}[2J.png · Image data is"),
+            "{history:?}"
+        );
+        assert!(!history.contains("\x1b[2J.png"));
+        assert!(graphics_commands(&draw(&frame(false))).is_empty());
+        let covered = draw(&frame(true));
+        assert!(graphics_commands(&covered).is_empty());
+        let covered = String::from_utf8_lossy(&covered);
+        assert!(covered.contains("dialog"), "{covered:?}");
+        assert!(!covered.contains("\u{10EEEE}\u{30d}\u{30d}"));
+        let restored = draw(&frame(false));
+        assert!(graphics_commands(&restored).is_empty());
+        assert!(String::from_utf8_lossy(&restored).contains('\u{10EEEE}'));
+        let mut cleared = Vec::new();
+        assert!(images.clear(&mut cleared));
+        assert_eq!(graphics_commands(&cleared), ["a=d,d=I,i=1,q=2"]);
+    }
+
+    #[test]
+    fn unchanged_frames_emit_nothing_and_cursor_moves_alone() {
+        let (mut core, written) = core();
+        core.begin();
+        core.write_canvas(&canvas("hello"));
+        core.finish().unwrap();
+        let first = written.lock().unwrap().len();
+        assert!(first > 0);
+        core.begin();
+        core.finish().unwrap();
+        assert_eq!(written.lock().unwrap().len(), first);
+        core.cursor = Some((2, 0));
+        core.begin();
+        core.finish().unwrap();
+        let tail = written.lock().unwrap()[first..].to_vec();
+        assert_eq!(tail, b"\x1b[?2026h\x1b[?25l\x1b[1;3H\x1b[?25h\x1b[?2026l");
+    }
+
+    #[test]
+    fn graphics_bytes_flush_without_a_canvas_change() {
+        let (mut core, written) = core();
+        core.begin();
+        core.write_canvas(&canvas("img"));
+        core.finish().unwrap();
+        let first = written.lock().unwrap().len();
+        core.graphics
+            .extend_from_slice(b"\x1b_Ga=d,d=i,i=7,p=1\x1b\\");
+        core.begin();
+        core.finish().unwrap();
+        let tail = String::from_utf8(written.lock().unwrap()[first..].to_vec()).unwrap();
+        assert!(tail.starts_with("\x1b[?2026h"));
+        assert!(tail.contains("\x1b_Ga=d,d=i,i=7,p=1\x1b\\"));
+        assert!(tail.ends_with("\x1b[?2026l"));
+    }
+
+    #[test]
+    fn released_terminal_repaints_everything_after_resume() {
+        let (mut core, written) = core();
+        core.begin();
+        core.write_canvas(&canvas("screen"));
+        core.finish().unwrap();
+        core.raw = None;
+        core.active = false;
+        core.repaint = true;
+        core.active = true;
+        let first = written.lock().unwrap().len();
+        core.begin();
+        core.finish().unwrap();
+        let tail = String::from_utf8(written.lock().unwrap()[first..].to_vec()).unwrap();
+        assert!(tail.contains("screen"));
+    }
+
+    #[test]
+    fn tmux_passthrough_doubles_escapes() {
+        let (mut core, _) = core();
+        core.multiplexer = Multiplexer::Tmux;
+        let mut out = Vec::new();
+        core.passthrough(b"\x1b_Gi=1\x1b\\", &mut out);
+        assert_eq!(out, b"\x1bPtmux;\x1b\x1b_Gi=1\x1b\x1b\\\x1b\\");
+    }
+
+    #[test]
+    fn probe_replies_settle_capabilities() {
+        use crate::terminal::Reply;
+        let (mut core, _) = core();
+        core.probe_pending = true;
+        core.reply(Reply::CellSize {
+            width: 9,
+            height: 18,
+        });
+        core.reply(Reply::DeviceAttributes);
+        assert_eq!(core.support, Capability::None);
+        assert_eq!(
+            (core.geometry.cell_width, core.geometry.cell_height),
+            (9, 18)
+        );
+        core.reply(Reply::Graphics {
+            id: 16_777_215,
+            ok: true,
+        });
+        assert_eq!(core.support, Capability::Kitty);
+    }
+
+    #[test]
+    fn hyperlink_targets_cannot_inject_sequences() {
+        let mut out = Vec::new();
+        hyperlink(&mut out, Some("https://a.test/\x1b]0;x\x07"));
+        assert_eq!(out, b"\x1b]8;;https://a.test/%1B]0;x%07\x1b\\");
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn terminal_input_wakes_without_a_frame_tick_and_keeps_packet_order() -> io::Result<()> {
+        use std::{
+            io::Write as _,
+            os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _},
+        };
+        let (mut master, mut slave) = (-1, -1);
+        if unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(slave.as_raw_fd(), settings.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut settings = unsafe { settings.assume_init() };
+        unsafe { libc::cfmakeraw(&mut settings) };
+        if unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let bound = std::time::Duration::from_secs(1);
+        let mut input = Input::open(slave.as_fd())?;
+        let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK == 0);
+
+        let timed_out = |_| io::Error::from(io::ErrorKind::TimedOut);
+        master.write_all(b"a\x1b[<64;4;8M\x1b[20")?;
+        let keys = compio::time::timeout(bound, input.next())
+            .await
+            .map_err(timed_out)??;
+        assert!(matches!(
+            keys.as_slice(),
+            [
+                Key::Char('a'),
+                Key::Wheel {
+                    up: true,
+                    col: 3,
+                    row: 7
+                }
+            ]
+        ));
+        master.write_all(b"0~\x03paste\x1b[201~b\x1b")?;
+        let keys = compio::time::timeout(bound, input.next())
+            .await
+            .map_err(timed_out)??;
+        assert!(
+            matches!(keys.as_slice(), [Key::Paste(text), Key::Char('b')] if text == "\x03paste")
+        );
+        assert!(matches!(
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??
+                .as_slice(),
+            [Key::Escape]
+        ));
+
+        // Real raw PTY packets keep legacy ETX and XTerm streams unverified.
+        master.write_all(b"\x03\x03\x1b[27;5;99~")?;
+        assert_eq!(
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??,
+            [Key::Ctrl('c'), Key::Ctrl('c'), Key::Ctrl('c')]
+        );
+        // A Kitty query reply establishes that omitted event types mean Press.
+        master.write_all(b"\x1b[?7u\x1b[99;5u\x1b[99;5:2u\x1b[99;5:2u")?;
+        assert_eq!(
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??,
+            [Key::CtrlCPress]
+        );
+        master.write_all(b"\x1b[99;5:3u\x1b[99;5u")?;
+        assert_eq!(
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??,
+            [Key::CtrlCPress]
+        );
+
+        master.write_all(b"\x1b[O\x1b[I")?;
+        assert_eq!(
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??,
+            [Key::Focus(false), Key::Focus(true)]
+        );
+
+        drop(master);
+        assert_eq!(
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_modes_restore_in_reverse_and_add_paste_events() {
+        let modes = [
+            ("\x1b[?2004h", "\x1b[?2004l"),
+            ("\x1b[?1004h", "\x1b[?1004l"),
+            ("\x1b[?2031h", "\x1b[?2031l"),
+            ("\x1b[>7u\x1b[?u", "\x1b[<u"),
+            ("\x1b[>4;1m", "\x1b[>4;0m"),
+        ];
+        let on = modes
+            .iter()
+            .map(|(on, _)| *on)
+            .collect::<String>()
+            .replace("\x1b[?2031h", "\x1b[?2031h\x1b[?996n");
+        let off = modes.iter().rev().map(|(_, off)| *off).collect::<String>();
+        assert_eq!(MODES_ON, on.as_bytes());
+        assert_eq!(MODES_OFF, off.as_bytes());
+        assert_eq!(PASTE_EVENTS_ON, b"\x1b[?5522h");
+        assert_eq!(PASTE_EVENTS_OFF, b"\x1b[?5522l");
+        assert_eq!(MOUSE_ON, b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+        assert_eq!(MOUSE_OFF, b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
+    }
+}

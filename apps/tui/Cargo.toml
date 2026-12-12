@@ -12,26 +12,22 @@ path = "src/main.rs"
 
 [dependencies]
 async-channel.workspace = true
-crossterm = { version = "=0.28.1", default-features = false, features = ["event-stream", "bracketed-paste"] }
 arboard = { version = "=3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
 clap = { version = "=4.6.7", features = ["derive"] }
 compio.workspace = true
 futures-util.workspace = true
 icu_segmenter.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+iocraft = { version = "=0.9.7", default-features = false }
 nucleo-matcher = "=0.3.1"
 pulldown-cmark = { version = "=0.13.5", default-features = false }
-png = "=0.17.16"
 qrcodegen.workspace = true
-ratatui = { version = "=0.30.2", default-features = false, features = ["std"] }
-ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_28"] }
 ring.workspace = true
 see.workspace = true
 serde_json.workspace = true
 syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
-tui-textarea-2 = { version = "=0.14.0", default-features = false, features = ["crossterm_0_28"] }
-tui-markdown = { version = "=0.3.13", default-features = false }
 two-face = { version = "=0.5.3", default-features = false, features = ["syntect-fancy"] }
 unicode-segmentation = "=1.13.3"
 unicode-width = "=0.2.2"
@@ -45,6 +41,9 @@ ycoding-schema = { path = "../schema" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Wdk_System_SystemServices"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 symphonia.workspace = true

@@ -1,5 +1,4 @@
 use super::*;
-use ratatui::{Terminal, backend::TestBackend};
 
 fn open_request(kind: decision::Kind, item: Value, size: (usize, usize)) -> App {
     let mut app = App::new(
@@ -22,18 +21,8 @@ fn open_request(kind: decision::Kind, item: Value, size: (usize, usize)) -> App 
 }
 
 fn screen(app: &App, size: (usize, usize)) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(size.0 as u16, size.1 as u16)).unwrap();
-    let source = view::frame(app, size);
-    terminal
-        .draw(|frame| terminal::render_screen(frame, &source, false))
-        .unwrap();
-    terminal
-        .backend()
-        .buffer()
-        .content
-        .chunks(size.0)
-        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-        .collect::<Vec<_>>()
+    crate::testing::grid(&view::frame(app, size))
+        .rows()
         .join("\n")
 }
 

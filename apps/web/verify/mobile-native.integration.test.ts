@@ -75,9 +75,62 @@ test("phone header, composer and companion keep every action touch-sized with gr
     await click(page, "Open Session context")
     await until(page, `!!document.querySelector('#session-companion-panel .companion')`)
     await touchTargets(page, '#session-companion-panel .companion button')
+    expect(await page.evaluate(`(() => {
+      const panel = document.querySelector('#session-companion-panel');
+      const header = panel.querySelector('.companion__header');
+      const back = panel.querySelector('.companion__back');
+      const headerBox = header.getBoundingClientRect();
+      const hitHeader = document.elementFromPoint(headerBox.left + headerBox.width / 2, headerBox.top + headerBox.height / 2);
+      const copy = document.querySelector('.transcript-message__copy--assistant');
+      const body = document.querySelector('.transcript-message--assistant .transcript-message__text');
+      const copyBox = copy?.getBoundingClientRect();
+      const bodyBox = body?.getBoundingClientRect();
+      const rowBox = document.querySelector('.composer-resident .composer__row').getBoundingClientRect();
+      const dockBox = document.querySelector('.composer-resident .composer__dock').getBoundingClientRect();
+      return {
+        panelHeight: panel.getBoundingClientRect().height >= 360,
+        backInHeader: header.contains(back),
+        headerTopmost: panel.contains(hitHeader),
+        copyClearOfText: !copyBox || !bodyBox || copyBox.bottom <= bodyBox.top + 1,
+        dockClearOfRow: dockBox.top >= rowBox.bottom + 4,
+      };
+    })()`)).toEqual({ panelHeight: true, backInHeader: true, headerTopmost: true, copyClearOfText: true, dockClearOfRow: true })
     await page.pressEscape()
     await until(page, `!document.querySelector('#session-companion-panel:not([aria-hidden="true"])')`)
     expect(await page.evaluate(`document.activeElement===document.querySelector('.companion-context-trigger')`)).toBe(true)
+    await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
+    await until(page, `!!document.querySelector('.composer-toolbar__secondary[data-open="true"]')`)
+    expect(await page.evaluate(`(() => {
+      const panel = document.querySelector('.composer-toolbar__secondary[data-open="true"]');
+      const trigger = panel.querySelector('.composer__mobile-trigger');
+      const panelBox = panel.getBoundingClientRect();
+      const triggerBox = trigger.getBoundingClientRect();
+      return {
+        noClip: panel.scrollWidth <= panel.clientWidth + 1,
+        readableModel: triggerBox.width >= panelBox.width - 32 && trigger.textContent.trim().length > 4,
+      };
+    })()`)).toEqual({ noClip: true, readableModel: true })
+    await page.pressEscape()
+    await until(page, `!document.querySelector('.composer-toolbar__secondary[data-open="true"]')`)
+    await page.evaluate(`document.querySelector('.yc-notification-center__trigger').click()`)
+    await until(page, `!!document.querySelector('#yc-notification-panel')`)
+    await settled(page)
+    expect(await page.evaluate(`(() => {
+      const sheet = document.querySelector('#yc-notification-panel');
+      const close = sheet.querySelector('.yc-notification-panel__close');
+      const box = sheet.getBoundingClientRect();
+      const closeBox = close.getBoundingClientRect();
+      const hitCenter = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      const hitBottom = document.elementFromPoint(box.left + box.width / 2, box.bottom - 12);
+      return {
+        anchoredBottom: Math.abs(box.bottom - innerHeight) <= 1,
+        fullWidth: Math.abs(box.width - innerWidth) <= 1,
+        closeSized: closeBox.width >= 44 && closeBox.height >= 44,
+        sheetTopmost: sheet.contains(hitCenter) && sheet.contains(hitBottom),
+      };
+    })()`)).toEqual({ anchoredBottom: true, fullWidth: true, closeSized: true, sheetTopmost: true })
+    await click(page, "Close notifications")
+    await until(page, `!document.querySelector('#yc-notification-panel')`)
     await noOverflow(page)
   } finally { await page.close() }
 }, 30_000)
@@ -122,6 +175,7 @@ test("Sessions drawer preserves search and scroll through swipe-left and scrim d
     await click(page, "Open sessions")
     await until(page, `!!document.querySelector('dialog[open] .sessions-drawer__list .session-row')`)
     await settled(page)
+    expect(await page.evaluate(`({ tooltip: document.querySelector('.owned-tooltip') !== null, kbd: [...document.querySelectorAll('dialog[open] .new-session__trigger kbd')].some(node => node.getClientRects().length > 0) })`)).toEqual({ tooltip: false, kbd: false })
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.sessions-drawer__list')).overscrollBehaviorY`)).toBe("contain")
     await touchTargets(page,'dialog[open] .session-filters__option')
     const bounds = await page.evaluate(`(()=>{const box=document.querySelector('.overlay--sessions-sheet .overlay__surface').getBoundingClientRect();return {width:box.width,height:box.height,top:box.top}})()`)
@@ -342,6 +396,16 @@ test("native visual-viewport events keep focused controls above an occluded view
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&paletteAcceptance=1&theme=dark`)
     await until(page, `!!document.querySelector('.composer-resident textarea')`)
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
+    expect(await page.evaluate(`(() => {
+      const nav = document.querySelector('.app > .bottom-nav');
+      const navBox = nav.getBoundingClientRect();
+      const labelsFit = [...nav.querySelectorAll('.bottom-nav__label')].every(label => {
+        const box = label.getBoundingClientRect();
+        return box.left >= navBox.left - 1 && box.right <= navBox.right + 1;
+      });
+      const toggleVisible = [...document.querySelectorAll('.session-list-toggle')].some(el => el.getClientRects().length > 0);
+      return { labelsFit, toggleVisible };
+    })()`)).toEqual({ labelsFit: true, toggleVisible: false })
     const safe = await page.evaluate(`({header:parseFloat(getComputedStyle(document.querySelector('.workspace__topbar')).paddingTop),bottom:parseFloat(getComputedStyle(document.querySelector('.app > .bottom-nav')).paddingBottom)})`)
     expect(safe).toEqual({ header: 24, bottom: 20 })
     await page.evaluate(`document.querySelector('.composer-resident textarea').focus()`)
@@ -366,6 +430,16 @@ test("landscape keyboard keeps the open companion in its own bounded row", async
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&paletteAcceptance=1&team=two&theme=dark`)
     await until(page, `!!document.querySelector('.composer-resident textarea')`)
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
+    expect(await page.evaluate(`(() => {
+      const nav = document.querySelector('.app > .bottom-nav');
+      const navBox = nav.getBoundingClientRect();
+      const labelsFit = [...nav.querySelectorAll('.bottom-nav__label')].every(label => {
+        const box = label.getBoundingClientRect();
+        return box.left >= navBox.left - 1 && box.right <= navBox.right + 1;
+      });
+      const toggleVisible = [...document.querySelectorAll('.session-list-toggle')].some(el => el.getClientRects().length > 0);
+      return { labelsFit, toggleVisible };
+    })()`)).toEqual({ labelsFit: true, toggleVisible: false })
     await click(page, "Open Team")
     await until(page, `!!document.querySelector('#session-companion-panel:not([aria-hidden="true"])')`)
     expect(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('.workspace__topbar')).paddingTop)`)).toBeGreaterThanOrEqual(20)

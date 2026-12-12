@@ -494,7 +494,7 @@ impl Workspaces {
         let line = |canvas: &mut Canvas,
                     row: &mut usize,
                     x: usize,
-                    spans: &[(&str, crossterm::style::Color, bool)]| {
+                    spans: &[(&str, crate::style::Color, bool)]| {
             if *row < bottom {
                 let mut at = x;
                 for (text, color, bold) in spans {

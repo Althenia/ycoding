@@ -1,6 +1,7 @@
 use crate::{
-    terminal::{Frame, Ink, Key, Line, Terminal},
+    terminal::{Frame, Ink, Key, Line},
     text_selection::Selection,
+    ui::Terminal,
     wire::{self, field},
 };
 use compio::time::Interval;
@@ -206,7 +207,7 @@ fn dimensions(info: &Value) -> io::Result<(u16, u16)> {
 }
 
 fn screen_line(screen: &vt100::Screen, row: u16, width: u16) -> Line {
-    use crossterm::style::{Attribute, Color, ContentStyle};
+    use crate::style::{Attribute, Color, ContentStyle};
     let color = |value| match value {
         vt100::Color::Default => None,
         vt100::Color::Idx(n) => Some(Color::AnsiValue(n)),
@@ -1084,7 +1085,7 @@ mod tests {
                 },
                 0
             );
-            let (mut master, slave) =
+            let (mut master, mut slave) =
                 unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
             let reader = std::thread::spawn(move || {
                 let mut bytes = Vec::new();
@@ -1093,18 +1094,8 @@ mod tests {
                 }
                 bytes
             });
-            let backend = ratatui_crossterm::CrosstermBackend::new(slave);
-            let mut writer = ratatui::Terminal::with_options(
-                backend,
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 12)),
-                },
-            )
-            .unwrap();
-            writer
-                .draw(|frame| crate::terminal::render_screen(frame, &screen, false))
-                .unwrap();
-            drop(writer);
+            std::io::Write::write_all(&mut slave, &crate::ui::ansi(&screen)).unwrap();
+            drop(slave);
             let mut emulator = vt100::Parser::new(12, 80, 0);
             emulator.process(&reader.join().unwrap());
             emulator.screen().contents()
@@ -1342,7 +1333,12 @@ mod tests {
         assert!(selection.mouse(&Key::Click { row: 3, col: 1 }, &visible, 3, 20));
         assert_eq!(selection.text().as_deref(), Some("雪c\nne"));
         selection.highlight(&mut visible);
-        assert!(visible.lines[2].spans.iter().any(|(style, _)| style.background_color == Some(crossterm::style::Color::DarkGrey)));
+        assert!(
+            visible.lines[2]
+                .spans
+                .iter()
+                .any(|(style, _)| style.background_color == Some(crate::style::Color::DarkGrey))
+        );
 
         let line = action_row(Owner::Agent, true, true);
         assert_eq!(line.text, "Take control · Copy selection · Close view");
@@ -1388,7 +1384,7 @@ mod tests {
         selection.highlight(&mut visible);
         assert_eq!(
             visible.lines[2].spans[0].0.background_color,
-            Some(crossterm::style::Color::DarkGrey)
+            Some(crate::style::Color::DarkGrey)
         );
     }
 

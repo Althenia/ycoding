@@ -1,9 +1,9 @@
+use crate::style::{Color, ContentStyle};
 use crate::{
     dialog::style,
     terminal::{self, Ink, Line},
     wire::field,
 };
-use crossterm::style::{Color, ContentStyle};
 use serde_json::Value;
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {

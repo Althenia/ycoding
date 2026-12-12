@@ -52,6 +52,7 @@ Generated bindings follow `protocol/ycoding/v5`. Several contracts below still n
 | [Instruction sync](./instruction-sync-proposal.md)              | Accepted and implemented    | Record why instruction state is value deltas plus derived rendering.               |
 | [Provider policy](./provider-policy.md)                         | Implemented                 | Record provider authorization as policy statements independent of provider configuration. |
 | [Isolated browser](./isolated-browser.md)                       | Partial; acceptance pending | Define temporary headless ownership, mode separation, and production safety gates. |
+| [TUI rendering](./tui-rendering.md)                             | Implemented (0.16.0, unreleased) | Record the iocraft render pipeline, Kitty image placement, untrusted-content and clipboard contracts. |
 
 ## Historical context
 

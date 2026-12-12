@@ -94,6 +94,7 @@ pub(crate) enum Command {
     Find,
     SessionSkills,
     CopyLast,
+    MessageMenu,
     RefreshProviders,
     Telemetry,
     ThemeMode,

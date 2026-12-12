@@ -162,11 +162,13 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
         <Show when={failed() || unread() > 0}><span class="yc-notification-center__badge" classList={{ "yc-notification-center__badge--error": failed() }} aria-hidden="true">{view().badge}</span></Show>
       </button>
       <Show when={open() || leaving()}>
+        <div class="yc-notification-scrim" classList={{ "yc-notification-scrim--leaving": leaving() }} aria-hidden="true" onClick={() => close(false)} />
         <section id="yc-notification-panel" class="yc-notification-panel" classList={{ "yc-notification-panel--leaving": leaving() }} role="region" aria-label="Notifications" aria-hidden={leaving() ? "true" : undefined} inert={leaving()} onAnimationEnd={finish} onAnimationCancel={finish}>
           <header class="yc-notification-panel__head">
             <h2>Notifications</h2>
             <Show when={newCount() > 0}><span class="yc-notification-panel__new">{newCount()} new</span></Show>
             <span class="yc-notification-panel__spacer" />
+            <button type="button" class="yc-notification-panel__close" aria-label="Close notifications" onClick={() => close(true)}><Icon name="close" size={16} /></button>
             <Show when={unread() > 0}>
               <button type="button" class="yc-notification-panel__action" aria-label="Read all" data-tooltip="Read all" onClick={() => { void remote.store.readAllNotifications(); trigger?.focus() }}><Icon name="check-all" size={16} /></button>
             </Show>

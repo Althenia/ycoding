@@ -3,14 +3,14 @@ if [ "$3" = models ]; then
   printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'
   exit 0
 fi
-[ "$1" = --settings ] && [ "$3" = acp ] && [ "$4" = --disable-telemetry ] || exit 9
+[ "$1" = --settings ] && [ "$3" = acp ] && [ "$4" = --disable-telemetry ] && [ "$5" = --include-default-customizations=false ] && [ "$#" -eq 5 ] || exit 9
 case "$2" in
-*'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
+*'"modelProvider":""'*'"useG1Credits":false'*'"agentMode":""'*'"toolPermission":"strict"'*'"allowNonWorkspaceAccess":false'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"unsandboxed(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(*)"]'*) ;;
 '{"modelProvider":"","useG1Credits":false}') ;;
 *) exit 9 ;;
 esac
 marker_dir=$(dirname "$0")
-[ -d "$PWD" ] || exit 9
+case "$PWD" in */ycoding-antigravity-*) [ -d "$PWD" ] || exit 9 ;; *) exit 9 ;; esac
 printf '%s\n' launched >> "$marker_dir/launches"
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n -e 's/.*"id":\([0-9][0-9]*\).*/\1/p' -e 's/.*"id":\("[^"]*"\).*/\1/p')

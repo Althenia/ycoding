@@ -425,7 +425,7 @@ impl Pane {
         let right = x + w.saturating_sub(1);
         let inner = w.saturating_sub(2).max(20);
         let bottom = y + h;
-        let mut tail: Vec<(String, crossterm::style::Color)> = Vec::new();
+        let mut tail: Vec<(String, crate::style::Color)> = Vec::new();
         if view.busy {
             tail.push(("Saving…".into(), QUIET));
         }
@@ -492,7 +492,7 @@ impl Pane {
             return caret;
         }
         let can_remove = self.can_remove(project);
-        let mut footer: Vec<Vec<(String, crossterm::style::Color)>> = vec![
+        let mut footer: Vec<Vec<(String, crate::style::Color)>> = vec![
             vec![("[a] Add".into(), INFO), ("[n] New session".into(), INFO)],
             vec![
                 (
@@ -664,7 +664,7 @@ fn path_tail(path: &str, cells: usize) -> String {
         .map_or_else(|| truncate_left(path, cells), |tail| format!("…{tail}"))
 }
 
-fn detail_lines(choice: &Choice, width: usize) -> Vec<(String, crossterm::style::Color)> {
+fn detail_lines(choice: &Choice, width: usize) -> Vec<(String, crate::style::Color)> {
     let mut lines = wrap(&choice.title, width)
         .into_iter()
         .map(|line| (line, crate::projects::PLAIN))
@@ -680,9 +680,6 @@ fn detail_lines(choice: &Choice, width: usize) -> Vec<(String, crossterm::style:
     lines
 }
 
-pub(crate) fn picker_detail(
-    choice: &Choice,
-    width: usize,
-) -> Vec<(String, crossterm::style::Color)> {
+pub(crate) fn picker_detail(choice: &Choice, width: usize) -> Vec<(String, crate::style::Color)> {
     detail_lines(choice, width)
 }

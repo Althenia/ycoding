@@ -22,6 +22,9 @@ const RESPONSES: &str = "data: {\"type\":\"response.output_text.delta\",\"item_i
 const MESSAGES: &str = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"usage\":{\"input_tokens\":2}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
 const GEMINI: &str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":3}}\n\n";
 
+#[path = "attachment_support/mod.rs"]
+#[allow(dead_code)]
+mod attachments;
 #[path = "session_support/guardrails.rs"]
 mod guardrails;
 #[path = "session_support/mod.rs"]
@@ -403,6 +406,198 @@ async fn runner_admitted_routes_publish_real_assistant_messages_without_a_bridge
         }
         coordinator.shutdown().await.unwrap();
         store.shutdown().unwrap();
+    }
+}
+
+fn wire_images(value: &serde_json::Value, found: &mut Vec<(String, String)>) {
+    let data_url = |url: &str| {
+        let (mime, data) = url
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split_once(";base64,"))
+            .unwrap();
+        (mime.to_owned(), data.to_owned())
+    };
+    match value {
+        serde_json::Value::Object(object) => {
+            match object.get("type").and_then(serde_json::Value::as_str) {
+                Some("image") if object["source"]["type"] == "base64" => found.push((
+                    object["source"]["media_type"].as_str().unwrap().into(),
+                    object["source"]["data"].as_str().unwrap().into(),
+                )),
+                Some("image_url") => {
+                    found.push(data_url(object["image_url"]["url"].as_str().unwrap()))
+                }
+                Some("input_image") => found.push(data_url(object["image_url"].as_str().unwrap())),
+                _ => {}
+            }
+            if let Some(inline) = object.get("inlineData") {
+                found.push((
+                    inline["mimeType"].as_str().unwrap().into(),
+                    inline["data"].as_str().unwrap().into(),
+                ));
+            }
+            object.values().for_each(|value| wire_images(value, found));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|value| wire_images(value, found)),
+        _ => {}
+    }
+}
+
+fn wire_text(value: &serde_json::Value, text: &mut String) {
+    match value {
+        serde_json::Value::String(value) => {
+            text.push_str(value);
+            text.push('\n');
+        }
+        serde_json::Value::Object(object) => {
+            object.values().for_each(|value| wire_text(value, text))
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|value| wire_text(value, text)),
+        _ => {}
+    }
+}
+
+#[compio::test]
+async fn runner_lowers_admitted_image_attachments_to_native_media_or_an_in_order_notice() {
+    use ycoding_core::{
+        resources::attachment_store,
+        session::{pending, run_coordinator::Coordinator, store::Service},
+    };
+    use ycoding_schema::DomainEncode;
+    let attachments = attachment_store::Store::new(
+        std::env::temp_dir().join("ycoding-provider-glue-attachments"),
+    )
+    .unwrap();
+    let images = attachments::images();
+    let mut files = images
+        .iter()
+        .map(|(name, mime, bytes)| {
+            let content = attachments.import(bytes).unwrap();
+            (name.to_string(), mime.to_string(), content)
+        })
+        .collect::<Vec<_>>();
+    files.push((
+        "notes.txt".into(),
+        "text/plain".into(),
+        attachments.import(b"plain attachment notes").unwrap(),
+    ));
+    let admitted = serde_json::json!({
+        "type": "user",
+        "data": {
+            "text": "Describe these attachments",
+            "files": files.iter().map(|(name, mime, content)| serde_json::json!({
+                "content": serde_json::from_str::<serde_json::Value>(&stringify_json(&content.encode())).unwrap(),
+                "mime": mime,
+                "name": name,
+            })).collect::<Vec<_>>(),
+        },
+        "delivery": "steer",
+    });
+    for (provider, package, stream, codex) in [
+        ("openai", "aisdk:@ai-sdk/openai", RESPONSES, false),
+        ("anthropic", "aisdk:@ai-sdk/anthropic", MESSAGES, false),
+        ("local", "aisdk:@ai-sdk/openai-compatible", CHAT, false),
+        (
+            "openrouter",
+            "aisdk:@openrouter/ai-sdk-provider",
+            RESPONSES,
+            false,
+        ),
+        ("google", "aisdk:@ai-sdk/google", GEMINI, false),
+        ("openai", "aisdk:@ai-sdk/openai", RESPONSES, true),
+    ] {
+        for vision in [true, false] {
+            let label = format!("{provider}/{package}/codex={codex}/vision={vision}");
+            let fixture = Fixture::new(stream).await;
+            let store = support::store();
+            let service = Service::new(store.client());
+            let mut catalog = Catalog::new(Vec::new());
+            let mut settings =
+                serde_json::json!({"baseURL": fixture.base, "apiKey": "fixture-key"});
+            if codex {
+                settings.as_object_mut().unwrap().remove("apiKey");
+                let credentials = ycoding_core::resources::credential::Service::new(store.client());
+                credentials.create("codex-profile".into(), "openai".into(), Some("Work".into()), ycoding_store::resources::Secret::new(parse_json(r#"{"type":"oauth","methodID":"chatgpt-headless","access":"fixture-codex","refresh":"refresh","expires":9007199254740991,"metadata":{"accountID":"fixture-account"}}"#).unwrap()).unwrap(), 1).await.unwrap();
+            }
+            let input = if vision {
+                serde_json::json!(["text", "image"])
+            } else {
+                serde_json::json!(["text"])
+            };
+            catalog.configure(&[parse_json(&serde_json::json!({"model":{"providerID":provider,"model":"selected"},"providers":{provider:{"package":package,"settings":settings,"models":{"selected":{"modelID":"fixture-model","capabilities":{"tools":false,"input":input,"output":["text"]},"limit":{"context":10000,"output":1000}}}}}}).to_string()).unwrap()]).unwrap();
+            let session = service.create(ycoding_store::session::NewEvent {
+                id: "evt_create".into(),
+                aggregate_id: "ses_media".into(),
+                created: 1,
+                type_: "session.created.2".into(),
+                data: parse_json(r#"{"sessionID":"ses_media","projectID":"prj_one","location":{"directory":"/project"},"title":"Media test","created":1}"#).unwrap(),
+            }).await.unwrap();
+            service
+                .admit(pending::Request {
+                    id: ycoding_schema::session_message::Id::new("msg_media").unwrap(),
+                    session_id: session.id.clone(),
+                    input: ycoding_schema::session_pending::Message::decode(
+                        &parse_json(&admitted.to_string()).unwrap(),
+                    )
+                    .unwrap(),
+                    event_id: ycoding_schema::event::Id::new("evt_media").unwrap(),
+                    created: 2,
+                })
+                .await
+                .unwrap();
+            let mut context = ProviderContext::new(BTreeMap::new(), "fixture").unwrap();
+            context
+                .endpoints
+                .insert("openai-codex-responses".into(), fixture.base.clone());
+            let coordinator = Coordinator::new(Arc::new(runner(&store, catalog, context)));
+            ycoding_core::exec::timeout(Duration::from_secs(10), coordinator.run(&session.id))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            let requests = fixture.finish().await;
+            assert_eq!(requests.len(), 1, "{label}");
+            let body = &requests[0].2;
+            let mut found = Vec::new();
+            wire_images(body, &mut found);
+            let mut text = String::new();
+            wire_text(body, &mut text);
+            let notes = files.last().unwrap();
+            let metadata = format!(
+                "Attached managed file: notes.txt\nMIME: text/plain\nPath: {}",
+                attachments.absolute_path(&notes.2).unwrap().display()
+            );
+            assert!(text.contains(&metadata), "{label}: {text}");
+            if vision {
+                assert_eq!(
+                    found,
+                    images
+                        .iter()
+                        .map(|(_, mime, bytes)| (mime.to_string(), attachments::base64(bytes)))
+                        .collect::<Vec<_>>(),
+                    "{label}: native media carries the stored bytes in attachment order"
+                );
+                assert!(!text.contains("Image Analysis"), "{label}");
+                assert!(!text.contains("omitted"), "{label}");
+            } else {
+                assert!(found.is_empty(), "{label}: {found:?}");
+                let mut previous = 0;
+                for (name, mime, content) in &files[..images.len()] {
+                    let notice = format!(
+                        "[Image Analysis: {name} ({mime}) — FAILED]\nAutomated vision analysis failed: image analyzer not configured\nFallback: image could not be analyzed, but metadata is preserved below.\nSHA-256: {}\nBytes: {}",
+                        content.digest.0.as_str().unwrap(),
+                        content.bytes.get()
+                    );
+                    let at = text
+                        .find(&notice)
+                        .unwrap_or_else(|| panic!("{label}: missing notice for {name}: {text}"));
+                    assert!(at >= previous, "{label}: notices keep attachment order");
+                    previous = at;
+                }
+                assert!(text.find(&metadata).unwrap() > previous, "{label}");
+            }
+            coordinator.shutdown().await.unwrap();
+            store.shutdown().unwrap();
+        }
     }
 }
 #[compio::test]

@@ -1,8 +1,13 @@
-#[cfg(target_os = "macos")]
-use std::process::Command;
-use std::{io, path::Path};
+use std::{
+    cell::RefCell,
+    fmt,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+};
 
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_IMAGE_SIDE: usize = 8192;
+const MAX_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct File {
@@ -18,88 +23,274 @@ pub(crate) enum Content {
     Empty,
 }
 
-pub(crate) fn from_text(text: String) -> Content {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let paths: Vec<_> = normalized
-        .trim()
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let files: Option<Vec<File>> = paths.iter().map(|path| read_file(path)).collect();
-    match files {
-        Some(files) if !files.is_empty() => Content::Files(files),
-        _ if normalized.is_empty() => Content::Empty,
-        _ => Content::Text(normalized),
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    TooLarge { name: String },
+    Unreadable { name: String, reason: String },
+    Mislabeled { name: String, mime: &'static str },
+    ImageDimensions { width: usize, height: usize },
+    ImageTooLarge,
 }
 
-fn read_file(input: &str) -> Option<File> {
-    let literal = Path::new(input);
-    let input = input.trim_matches(['\'', '"']);
-    let path = if input.starts_with("file:") {
-        url::Url::parse(input).ok()?.to_file_path().ok()?
-    } else if literal.exists() {
-        literal.to_path_buf()
-    } else if cfg!(windows) || Path::new(input).exists() {
-        input.into()
-    } else {
-        let mut unescaped = String::new();
-        let mut chars = input.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\\'
-                && chars.peek().is_some_and(|next| {
-                    next.is_ascii_whitespace() || "\\'\"$`!#&()[]{};*?<>|~".contains(*next)
-                })
-            {
-                unescaped.push(chars.next().unwrap());
-            } else {
-                unescaped.push(ch);
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const LIMIT: usize = MAX_ATTACHMENT_BYTES / (1024 * 1024);
+        match self {
+            Self::TooLarge { name } => {
+                write!(f, "{name} exceeds the {LIMIT} MiB attachment limit")
+            }
+            Self::Unreadable { name, reason } => write!(f, "{name} could not be read: {reason}"),
+            Self::Mislabeled { name, mime } => write!(f, "{name} does not contain {mime} data"),
+            Self::ImageDimensions { width, height } => write!(
+                f,
+                "Clipboard image {width}x{height} has unsupported dimensions"
+            ),
+            Self::ImageTooLarge => {
+                write!(
+                    f,
+                    "Clipboard image exceeds the {LIMIT} MiB attachment limit"
+                )
             }
         }
-        unescaped.into()
-    };
-    read_path(&path)
+    }
 }
 
-fn read_path(path: &Path) -> Option<File> {
-    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        _ => return None,
-    };
-    let info = std::fs::metadata(path).ok()?;
-    if !info.is_file() || info.len() > MAX_ATTACHMENT_BYTES as u64 {
-        return None;
+impl std::error::Error for Refusal {}
+
+impl From<Refusal> for io::Error {
+    fn from(refusal: Refusal) -> Self {
+        io::Error::new(io::ErrorKind::InvalidData, refusal)
     }
-    let bytes = std::fs::read(path).ok()?;
-    Some(File {
-        name: path.file_name()?.to_string_lossy().into_owned(),
-        mime,
-        bytes,
+}
+
+pub(crate) trait Source {
+    fn file_list(&mut self) -> io::Result<Option<Vec<PathBuf>>>;
+    fn image(&mut self) -> io::Result<Option<arboard::ImageData<'static>>>;
+    fn text(&mut self) -> io::Result<Option<String>>;
+}
+
+impl Source for arboard::Clipboard {
+    fn file_list(&mut self) -> io::Result<Option<Vec<PathBuf>>> {
+        available(self.get().file_list())
+    }
+
+    fn image(&mut self) -> io::Result<Option<arboard::ImageData<'static>>> {
+        available(self.get_image())
+    }
+
+    fn text(&mut self) -> io::Result<Option<String>> {
+        available(self.get_text())
+    }
+}
+
+fn available<T>(result: Result<T, arboard::Error>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+// A probe can fail for one format (an X11 owner may answer a target it does not
+// offer with another type), so a failure surfaces only when no format has content.
+pub(crate) fn read_from(source: &mut impl Source) -> io::Result<Content> {
+    let mut failure = None;
+    if let Some(paths) = settle(source.file_list(), &mut failure).filter(|paths| !paths.is_empty())
+    {
+        return from_paths(&paths);
+    }
+    if let Some(image) = settle(source.image(), &mut failure) {
+        return Ok(Content::Files(vec![png(&image)?]));
+    }
+    match settle(source.text(), &mut failure) {
+        Some(text) => from_text(text),
+        None => failure.map_or(Ok(Content::Empty), Err),
+    }
+}
+
+fn settle<T>(result: io::Result<Option<T>>, failure: &mut Option<io::Error>) -> Option<T> {
+    result.unwrap_or_else(|error| {
+        failure.get_or_insert(error);
+        None
     })
 }
 
-#[cfg(all(unix, any(not(target_os = "macos"), test)))]
-fn files_from_paths(paths: &[std::path::PathBuf]) -> Option<Content> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let files: Option<Vec<_>> = paths
-        .iter()
-        .map(|path| {
-            read_path(path).or_else(|| {
-                let bytes = path.as_os_str().as_bytes().strip_suffix(b"\r")?;
-                read_path(Path::new(&std::ffi::OsString::from_vec(bytes.to_vec())))
-            })
-        })
+pub(crate) fn from_text(text: String) -> io::Result<Content> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let entries: Option<Vec<_>> = normalized
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| read_path(&resolve(line)?))
         .collect();
-    files.filter(|files| !files.is_empty()).map(Content::Files)
+    match entries {
+        Some(entries) if !entries.is_empty() => Ok(Content::Files(
+            entries.into_iter().collect::<Result<_, _>>()?,
+        )),
+        _ if normalized.is_empty() => Ok(Content::Empty),
+        _ => Ok(Content::Text(normalized)),
+    }
+}
+
+fn from_paths(paths: &[PathBuf]) -> io::Result<Content> {
+    let paths: Vec<_> = paths.iter().map(|path| native(path)).collect();
+    let entries: Option<Vec<_>> = paths.iter().map(|path| read_path(path)).collect();
+    match entries {
+        Some(entries) => Ok(Content::Files(
+            entries.into_iter().collect::<Result<_, _>>()?,
+        )),
+        None => Ok(Content::Text(
+            paths
+                .iter()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )),
+    }
+}
+
+fn native(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_suffix('\r')) {
+        Some(stripped) if !path.exists() => stripped.into(),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn resolve(input: &str) -> Option<PathBuf> {
+    let literal = Path::new(input);
+    let input = input.trim_matches(['\'', '"']);
+    if input.starts_with("file:") {
+        return url::Url::parse(input).ok()?.to_file_path().ok();
+    }
+    if literal.exists() {
+        return Some(literal.to_path_buf());
+    }
+    if cfg!(windows) || Path::new(input).exists() {
+        return Some(input.into());
+    }
+    let mut unescaped = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match chars.peek() {
+            Some(&next)
+                if ch == '\\'
+                    && (next.is_ascii_whitespace() || "\\'\"$`!#&()[]{};*?<>|~".contains(next)) =>
+            {
+                unescaped.push(next);
+                chars.next();
+            }
+            _ => unescaped.push(ch),
+        }
+    }
+    Some(unescaped.into())
+}
+
+fn declared(path: &Path) -> Option<(&'static str, bool)> {
+    Some(
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "png" => ("image/png", true),
+            "jpg" | "jpeg" => ("image/jpeg", true),
+            "gif" => ("image/gif", true),
+            "webp" => ("image/webp", true),
+            "avif" => ("image/avif", false),
+            "svg" => ("image/svg+xml", false),
+            "pdf" => ("application/pdf", false),
+            "xls" => ("application/vnd.ms-excel", false),
+            "xlsx" => (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                false,
+            ),
+            _ => return None,
+        },
+    )
+}
+
+fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn read_path(path: &Path) -> Option<Result<File, Refusal>> {
+    let (declared, verified) = declared(path)?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let unreadable = |name: String, error: io::Error| Refusal::Unreadable {
+        name,
+        reason: error.to_string(),
+    };
+    let info = match std::fs::metadata(path) {
+        Ok(info) if info.is_file() => info,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Some(Err(unreadable(name, error)));
+        }
+        _ => return None,
+    };
+    if info.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Some(Err(Refusal::TooLarge { name }));
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = std::fs::File::open(path).and_then(|file| {
+        file.take(MAX_ATTACHMENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+    }) {
+        return Some(Err(unreadable(name, error)));
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Some(Err(Refusal::TooLarge { name }));
+    }
+    let mime = match (sniff(&bytes), verified) {
+        (Some(found), false) => found,
+        (None, false) => declared,
+        (Some(found), true) if found == declared => found,
+        _ => {
+            return Some(Err(Refusal::Mislabeled {
+                name,
+                mime: declared,
+            }));
+        }
+    };
+    Some(Ok(File { name, mime, bytes }))
+}
+
+fn png(image: &arboard::ImageData<'_>) -> io::Result<File> {
+    use ::image::ImageEncoder as _;
+    let (width, height) = (image.width, image.height);
+    let rgba = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_SIDE
+        || height > MAX_IMAGE_SIDE
+        || rgba.is_none_or(|rgba| rgba > MAX_IMAGE_RGBA_BYTES || rgba != image.bytes.len())
+    {
+        return Err(Refusal::ImageDimensions { width, height }.into());
+    }
+    let mut bytes = Vec::new();
+    ::image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            &image.bytes,
+            width as u32,
+            height as u32,
+            ::image::ExtendedColorType::Rgba8,
+        )
+        .map_err(io::Error::other)?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(Refusal::ImageTooLarge.into());
+    }
+    Ok(File {
+        name: "clipboard.png".into(),
+        mime: "image/png",
+        bytes,
+    })
 }
 
 pub(crate) fn read_with(reader: impl FnOnce() -> io::Result<Content>) -> io::Result<Content> {
@@ -144,74 +335,35 @@ pub(crate) fn write_with_mode(
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
 thread_local! {
-    static COPY_CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> = const { std::cell::RefCell::new(None) };
+    static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) fn write_platform(text: &str) -> io::Result<()> {
-    COPY_CLIPBOARD.with(|slot| {
+fn with_clipboard<T>(
+    action: impl FnOnce(&mut arboard::Clipboard) -> io::Result<T>,
+) -> io::Result<T> {
+    CLIPBOARD.with(|slot| {
         let mut slot = slot.try_borrow_mut().map_err(io::Error::other)?;
-        if slot.is_none() {
-            *slot = Some(arboard::Clipboard::new().map_err(io::Error::other)?);
-        }
-        slot.as_mut()
-            .ok_or_else(|| io::Error::other("Clipboard unavailable"))?
-            .set_text(text)
-            .map_err(io::Error::other)
+        let clipboard = match slot.take() {
+            Some(clipboard) => clipboard,
+            None => arboard::Clipboard::new().map_err(io::Error::other)?,
+        };
+        action(slot.insert(clipboard))
     })
 }
 
-#[cfg(target_os = "macos")]
+pub(crate) fn read() -> io::Result<Content> {
+    with_clipboard(read_from)
+}
+
+pub(crate) fn read_text() -> io::Result<Option<String>> {
+    with_clipboard(Source::text)
+}
+
 pub(crate) fn write_platform(text: &str) -> io::Result<()> {
-    write_macos(text, None)
+    with_clipboard(|clipboard| clipboard.set_text(text).map_err(io::Error::other))
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn write_macos(text: &str, name: Option<&str>) -> io::Result<()> {
-    let script = r#"
-ObjC.import('AppKit');
-function run(argv) {
-  const board = argv.length ? $.NSPasteboard.pasteboardWithName(argv[0]) : $.NSPasteboard.generalPasteboard;
-  const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-  const text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
-  if (text.isNil()) throw new Error('Invalid UTF-8');
-  board.clearContents;
-  if (!board.setStringForType(text, $.NSPasteboardTypeString)) throw new Error('Clipboard write failed');
-}
-"#;
-    let mut command = Command::new("/usr/bin/osascript");
-    command.args(["-l", "JavaScript", "-e", script]);
-    if let Some(name) = name {
-        command.arg(name);
-    }
-    write_macos_process(command, text)
-}
-
-#[cfg(target_os = "macos")]
-fn write_macos_process(mut command: Command, text: &str) -> io::Result<()> {
-    use std::{io::Write, process::Stdio};
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("Clipboard input unavailable"))
-        .and_then(|mut input| input.write_all(text.as_bytes()));
-    let status = child.wait();
-    written?;
-    if status?.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("Clipboard write failed"))
-    }
-}
-
-#[cfg(unix)]
 pub(crate) async fn upload(
     client: &ycoding_client::Client,
     session: &str,
@@ -234,7 +386,6 @@ pub(crate) async fn upload(
     .await
 }
 
-#[cfg(unix)]
 fn upload_error(error: ycoding_client::Error) -> io::Error {
     if matches!(
         error,
@@ -257,7 +408,6 @@ fn upload_error(error: ycoding_client::Error) -> io::Error {
     io::Error::other(error)
 }
 
-#[cfg(unix)]
 pub(crate) async fn upload_with<F, Fut>(
     files: &[File],
     mut call: F,
@@ -325,171 +475,60 @@ where
     Ok(output)
 }
 
-#[cfg(unix)]
 fn wire_string(value: &str) -> ycoding_client::Domain {
     ycoding_client::Domain::Text(value.encode_utf16().collect())
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn read() -> io::Result<Content> {
-    read_macos(None)
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Memory {
+    pub files: Option<Vec<PathBuf>>,
+    pub image: Option<arboard::ImageData<'static>>,
+    pub text: Option<String>,
+    pub failing: Vec<&'static str>,
+    pub calls: Vec<&'static str>,
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) fn read() -> io::Result<Content> {
-    let mut clipboard = arboard::Clipboard::new().map_err(io::Error::other)?;
-    match clipboard.get().file_list() {
-        Ok(paths) => {
-            if let Some(files) = files_from_paths(&paths) {
-                return Ok(files);
-            }
+#[cfg(test)]
+impl Memory {
+    fn probe<T: Clone>(
+        &mut self,
+        format: &'static str,
+        value: &Option<T>,
+    ) -> io::Result<Option<T>> {
+        self.calls.push(format);
+        if self.failing.contains(&format) {
+            return Err(io::Error::other("incorrect type received from clipboard"));
         }
-        Err(arboard::Error::ContentNotAvailable) => {}
-        Err(error) => return Err(io::Error::other(error)),
-    }
-    match clipboard.get_image() {
-        Ok(image) => return image_file(image),
-        Err(arboard::Error::ContentNotAvailable) => {}
-        Err(error) => return Err(io::Error::other(error)),
-    }
-    match clipboard.get_text() {
-        Ok(text) => Ok(from_text(text)),
-        Err(arboard::Error::ContentNotAvailable) => Ok(Content::Empty),
-        Err(error) => Err(io::Error::other(error)),
+        Ok(value.clone())
     }
 }
 
-#[cfg(all(unix, any(not(target_os = "macos"), test)))]
-fn image_file(image: arboard::ImageData<'_>) -> io::Result<Content> {
-    let width = u32::try_from(image.width).map_err(io::Error::other)?;
-    let height = u32::try_from(image.height).map_err(io::Error::other)?;
-    let expected = image
-        .width
-        .checked_mul(image.height)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| io::Error::other("Invalid clipboard image dimensions"))?;
-    if width == 0 || height == 0 || expected != image.bytes.len() {
-        return Err(io::Error::other("Invalid clipboard image dimensions"));
+#[cfg(test)]
+impl Source for Memory {
+    fn file_list(&mut self) -> io::Result<Option<Vec<PathBuf>>> {
+        let files = self.files.clone();
+        self.probe("files", &files)
     }
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(io::Error::other)?;
-        writer
-            .write_image_data(&image.bytes)
-            .map_err(io::Error::other)?;
+
+    fn image(&mut self) -> io::Result<Option<arboard::ImageData<'static>>> {
+        let image = self.image.clone();
+        self.probe("image", &image)
     }
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(io::Error::other("Clipboard image too large"));
+
+    fn text(&mut self) -> io::Result<Option<String>> {
+        let text = self.text.clone();
+        self.probe("text", &text)
     }
-    Ok(Content::Files(vec![File {
-        name: "clipboard.png".into(),
-        mime: "image/png",
-        bytes,
-    }]))
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn read_macos(name: Option<&str>) -> io::Result<Content> {
-    let script = r#"
-ObjC.import('AppKit');
-function run(argv) {
-  const board = argv.length > 1 ? $.NSPasteboard.pasteboardWithName(argv[1]) : $.NSPasteboard.generalPasteboard;
-  const only = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
-  const files = board.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), only);
-  if (!files.isNil() && files.count > 0) {
-    const urls = [];
-    for (let i = 0; i < files.count; i++) urls.push(ObjC.unwrap(files.objectAtIndex(i).absoluteString));
-    return JSON.stringify({text: urls.join('\n')});
-  }
-  let png = board.dataForType($.NSPasteboardTypePNG);
-  if (png.isNil() || Number(png.length) === 0) {
-    const types = board.types;
-    const imageTypes = $.NSImage.imageTypes;
-    for (let i = 0; !types.isNil() && i < types.count; i++) {
-      const type = types.objectAtIndex(i);
-      if (!imageTypes.containsObject(type)) continue;
-      const data = board.dataForType(type);
-      if (data.isNil() || Number(data.length) === 0) continue;
-      const image = $.NSImage.alloc.initWithData(data);
-      if (image.isNil()) continue;
-      const tiff = image.TIFFRepresentation;
-      if (tiff.isNil()) continue;
-      const bitmap = $.NSBitmapImageRep.imageRepWithData(tiff);
-      if (!bitmap.isNil()) png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
-      if (!png.isNil() && png.length > 0) break;
+#[cfg(test)]
+pub(crate) fn rgba(width: usize, height: usize, bytes: Vec<u8>) -> arboard::ImageData<'static> {
+    arboard::ImageData {
+        width,
+        height,
+        bytes: bytes.into(),
     }
-  }
-  if (!png.isNil() && png.length > 0) {
-    if (png.length > Number(argv[0])) return JSON.stringify({imageTooLarge: true});
-    return JSON.stringify({image: ObjC.unwrap(png.base64EncodedStringWithOptions(0))});
-  }
-  const text = board.stringForType($.NSPasteboardTypeString);
-  return JSON.stringify({text: text.isNil() ? '' : ObjC.unwrap(text)});
-}
-"#;
-    let mut command = Command::new("/usr/bin/osascript");
-    command
-        .args(["-l", "JavaScript", "-e", script])
-        .arg(MAX_ATTACHMENT_BYTES.to_string());
-    if let Some(name) = name {
-        command.arg(name);
-    }
-    let output = command.output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("Clipboard read failed"));
-    }
-    parse_macos(&output.stdout)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn parse_macos(output: &[u8]) -> io::Result<Content> {
-    let value: serde_json::Value = serde_json::from_slice(output).map_err(io::Error::other)?;
-    if value["imageTooLarge"] == true {
-        return Err(io::Error::other("Clipboard image too large"));
-    }
-    if let Some(encoded) = value["image"].as_str() {
-        let bytes = decode_base64(encoded)?;
-        return Ok(Content::Files(vec![File {
-            name: "clipboard.png".into(),
-            mime: "image/png",
-            bytes,
-        }]));
-    }
-    Ok(from_text(
-        value["text"].as_str().unwrap_or_default().to_owned(),
-    ))
-}
-
-#[cfg(target_os = "macos")]
-fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
-    let mut output = Vec::new();
-    let mut bits = 0u32;
-    let mut count = 0;
-    for byte in input.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return Err(io::Error::other("Invalid clipboard image")),
-        };
-        bits = (bits << 6) | u32::from(value);
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            output.push((bits >> count) as u8);
-            bits &= (1 << count) - 1;
-            if output.len() > MAX_ATTACHMENT_BYTES {
-                return Err(io::Error::other("Clipboard image too large"));
-            }
-        }
-    }
-    Ok(output)
 }
 
 #[cfg(all(test, unix))]
@@ -498,170 +537,286 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
     use ycoding_client::Domain;
 
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ycoding-clipboard-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn refusal(error: &io::Error) -> &Refusal {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Refusal>())
+            .expect("typed refusal")
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic";
+
     #[test]
-    fn rgba_image_becomes_png_attachment_and_invalid_dimensions_fail() {
-        let image = arboard::ImageData {
-            width: 2,
-            height: 1,
-            bytes: std::borrow::Cow::Borrowed(&[255, 0, 0, 255, 0, 128, 255, 128]),
+    fn read_prefers_files_then_image_then_text() {
+        let scratch = Scratch::new();
+        let pdf = scratch.file("one.pdf", b"%PDF-1.7 synthetic");
+        let image = rgba(1, 1, vec![1, 2, 3, 4]);
+        let mut all = Memory {
+            files: Some(vec![pdf.clone()]),
+            image: Some(image.clone()),
+            text: Some("text".into()),
+            ..Memory::default()
         };
-        let Content::Files(files) = image_file(image).unwrap() else {
-            panic!("image attachment")
+        let Content::Files(files) = read_from(&mut all).unwrap() else {
+            panic!("file list")
         };
-        assert_eq!(files[0].mime, "image/png");
-        let decoder = png::Decoder::new(files[0].bytes.as_slice());
-        let mut reader = decoder.read_info().unwrap();
-        let mut pixels = vec![0; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut pixels).unwrap();
-        assert_eq!((info.width, info.height), (2, 1));
-        assert_eq!(
-            &pixels[..info.buffer_size()],
-            &[255, 0, 0, 255, 0, 128, 255, 128]
-        );
-        let invalid = arboard::ImageData {
-            width: 2,
-            height: 2,
-            bytes: std::borrow::Cow::Borrowed(&[1, 2, 3, 4]),
+        assert_eq!(files[0].bytes, b"%PDF-1.7 synthetic");
+        assert_eq!(files[0].mime, "application/pdf");
+        assert_eq!(all.calls, ["files"]);
+        let mut image_and_text = Memory {
+            files: Some(Vec::new()),
+            image: Some(image),
+            text: Some("text".into()),
+            ..Memory::default()
         };
-        assert!(image_file(invalid).is_err());
+        let Content::Files(files) = read_from(&mut image_and_text).unwrap() else {
+            panic!("image")
+        };
+        assert_eq!(files[0].name, "clipboard.png");
+        assert!(files[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(image_and_text.calls, ["files", "image"]);
+        let mut text = Memory {
+            text: Some("héllo".into()),
+            ..Memory::default()
+        };
+        assert_eq!(read_from(&mut text).unwrap(), Content::Text("héllo".into()));
+        assert_eq!(text.calls, ["files", "image", "text"]);
+        assert_eq!(read_from(&mut Memory::default()).unwrap(), Content::Empty);
     }
 
     #[test]
-    fn multiple_file_urls_become_ordered_attachments_and_text_is_preserved() {
-        let directory = std::env::temp_dir().join(format!(
-            "clipboard-files-{}",
-            crate::launch::random_hex().unwrap()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let first = directory.join("one file.pdf");
-        let second = directory.join("two file.png");
-        std::fs::write(&first, b"first").unwrap();
-        std::fs::write(&second, b"second").unwrap();
-        let input = [
-            url::Url::from_file_path(&first).unwrap().to_string(),
-            url::Url::from_file_path(&second).unwrap().to_string(),
-        ]
-        .join("\r\n");
-        let content = from_text(input);
-        let mut crlf_path = second.as_os_str().to_owned();
-        crlf_path.push("\r");
-        let native = files_from_paths(&[first.clone(), crlf_path.into()]).unwrap();
-        std::fs::remove_file(first).unwrap();
-        std::fs::remove_file(second).unwrap();
-        std::fs::remove_dir(directory).unwrap();
-        let Content::Files(files) = content else {
-            panic!("file attachments")
+    fn a_failing_format_probe_does_not_hide_a_later_available_format() {
+        let mut image_only = Memory {
+            image: Some(rgba(1, 1, vec![1, 2, 3, 4])),
+            failing: vec!["files"],
+            ..Memory::default()
+        };
+        let Content::Files(files) = read_from(&mut image_only).unwrap() else {
+            panic!("image")
+        };
+        assert_eq!(files[0].name, "clipboard.png");
+        assert_eq!(image_only.calls, ["files", "image"]);
+        let mut text_only = Memory {
+            text: Some("plain".into()),
+            failing: vec!["files", "image"],
+            ..Memory::default()
         };
         assert_eq!(
-            files
-                .iter()
-                .map(|file| file.bytes.as_slice())
-                .collect::<Vec<_>>(),
-            [b"first".as_slice(), b"second".as_slice()]
+            read_from(&mut text_only).unwrap(),
+            Content::Text("plain".into())
         );
-        assert_eq!(native, Content::Files(files));
+        let mut nothing = Memory {
+            failing: vec!["image"],
+            ..Memory::default()
+        };
         assert_eq!(
-            from_text("héllo\r\n世界".into()),
-            Content::Text("héllo\n世界".into())
+            read_from(&mut nothing).unwrap_err().to_string(),
+            "incorrect type received from clipboard"
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_named_pasteboard_prefers_files_exact_png_converted_image_and_text() {
-        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-        let name = crate::session::new_id("ycoding-clipboard-test").unwrap();
-        let directory = std::env::temp_dir().join(&name);
-        std::fs::create_dir_all(&directory).unwrap();
-        let first = directory.join("one file.pdf");
-        let second = directory.join("two file.pdf");
-        std::fs::write(&first, b"one").unwrap();
-        std::fs::write(&second, b"two").unwrap();
-        let script = r#"
-ObjC.import('AppKit');
-function run(argv) {
-  const board = $.NSPasteboard.pasteboardWithName(argv[0]);
-  const kind = argv[1];
-  const png = $.NSData.alloc.initWithBase64EncodedStringOptions(argv[4], 0);
-  board.clearContents;
-  if (kind === 'files') {
-    const urls = $.NSMutableArray.array;
-    urls.addObject($.NSURL.fileURLWithPath(argv[2]));
-    urls.addObject($.NSURL.fileURLWithPath(argv[3]));
-    if (!board.writeObjects(urls)) throw Error('Could not write fixture URLs');
-  }
-  if (kind === 'files' || kind === 'png') {
-    if (!board.setDataForType(png, $.NSPasteboardTypePNG)) throw Error('Could not write fixture PNG');
-  }
-  if (kind === 'oversized') {
-    const large = $.NSMutableData.dataWithLength(Number(argv[5]) + 1);
-    if (!board.setDataForType(large, $.NSPasteboardTypePNG)) throw Error('Could not write oversized PNG fixture');
-  }
-  if (kind === 'png' || kind === 'text') {
-    const malformed = $('not a TIFF').dataUsingEncoding($.NSUTF8StringEncoding);
-    if (!board.setDataForType(malformed, $.NSPasteboardTypeTIFF)) throw Error('Could not write malformed TIFF fixture');
-  }
-  if (kind === 'tiff') {
-    const bitmap = $.NSBitmapImageRep.imageRepWithData(png);
-    if (!board.setDataForType($.NSData.data, $.NSPasteboardTypePNG) ||
-        !board.setDataForType(bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypeTIFF, $.NSDictionary.dictionary), $.NSPasteboardTypeTIFF)) {
-      throw Error('Could not write TIFF fixture with empty PNG flavor');
-    }
-  }
-  if (!board.setStringForType('héllo 世界', $.NSPasteboardTypeString)) throw Error('Could not write fixture text');
-}
-"#;
-        let set = |kind: &str| -> io::Result<Content> {
-            let output = Command::new("/usr/bin/osascript")
-                .args(["-l", "JavaScript", "-e", script, &name, kind])
-                .arg(&first)
-                .arg(&second)
-                .arg(PNG)
-                .arg(MAX_ATTACHMENT_BYTES.to_string())
-                .output()?;
-            if !output.status.success() {
-                return Err(io::Error::other(
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
-                ));
+    fn oversized_file_is_refused_instead_of_pasted_as_text() {
+        let scratch = Scratch::new();
+        let small = scratch.file("small.pdf", b"%PDF");
+        let large = scratch.0.join("large.pdf");
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_ATTACHMENT_BYTES as u64 + 1)
+            .unwrap();
+        let mut source = Memory {
+            files: Some(vec![small.clone(), large.clone()]),
+            ..Memory::default()
+        };
+        let error = read_from(&mut source).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            refusal(&error),
+            &Refusal::TooLarge {
+                name: "large.pdf".into()
             }
-            read_macos(Some(&name))
-        };
-        let [files, image, tiff, text, oversized] =
-            ["files", "png", "tiff", "text", "oversized"].map(set);
-        let cleanup = r#"ObjC.import('AppKit'); function run(argv) { $.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }"#;
-        assert!(
-            Command::new("/usr/bin/osascript")
-                .args(["-l", "JavaScript", "-e", cleanup, &name])
-                .status()
-                .unwrap()
-                .success()
         );
-        std::fs::remove_file(first).unwrap();
-        std::fs::remove_file(second).unwrap();
-        std::fs::remove_dir(directory).unwrap();
-        let Content::Files(files) = files.unwrap() else {
+        assert_eq!(
+            error.to_string(),
+            "large.pdf exceeds the 20 MiB attachment limit"
+        );
+        let text = [small, large]
+            .map(|path| path.to_string_lossy().into_owned())
+            .join("\n");
+        let error = from_text(text).unwrap_err();
+        assert_eq!(
+            refusal(&error),
+            &Refusal::TooLarge {
+                name: "large.pdf".into()
+            }
+        );
+    }
+
+    #[test]
+    fn file_mime_comes_from_content_and_mislabeled_images_are_refused() {
+        let scratch = Scratch::new();
+        let cases: [(&str, &[u8], &str); 10] = [
+            ("real.png", PNG, "image/png"),
+            ("photo.JPEG", b"\xff\xd8\xff\xe0synthetic", "image/jpeg"),
+            ("anim.gif", b"GIF89asynthetic", "image/gif"),
+            ("still.webp", b"RIFF\x04\0\0\0WEBPVP8 ", "image/webp"),
+            ("vector.svg", b"<svg/>", "image/svg+xml"),
+            ("photo.avif", b"\0\0\0\x1cftypavif", "image/avif"),
+            ("doc.pdf", b"%PDF-1.7", "application/pdf"),
+            ("sheet.xls", b"synthetic", "application/vnd.ms-excel"),
+            (
+                "sheet.xlsx",
+                b"PK\x03\x04",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            ("png-inside.pdf", PNG, "image/png"),
+        ];
+        let paths: Vec<_> = cases
+            .iter()
+            .map(|(name, bytes, _)| scratch.file(name, bytes))
+            .collect();
+        let mut source = Memory {
+            files: Some(paths),
+            ..Memory::default()
+        };
+        let Content::Files(files) = read_from(&mut source).unwrap() else {
             panic!("files")
         };
         assert_eq!(
             files
                 .iter()
-                .map(|file| file.bytes.as_slice())
+                .map(|file| (file.name.as_str(), file.bytes.as_slice(), file.mime))
                 .collect::<Vec<_>>(),
-            vec![b"one".as_slice(), b"two".as_slice()]
+            cases
         );
-        let Content::Files(image) = image.unwrap() else {
-            panic!("image")
+        let mislabeled: [(&str, &[u8], &str); 3] = [
+            ("fake.png", b"not an image", "image/png"),
+            ("swapped.jpg", PNG, "image/jpeg"),
+            ("empty.webp", b"", "image/webp"),
+        ];
+        for (name, bytes, mime) in mislabeled {
+            let path = scratch.file(name, bytes);
+            let expected = Refusal::Mislabeled {
+                name: name.into(),
+                mime,
+            };
+            let error = from_text(path.to_string_lossy().into_owned()).unwrap_err();
+            assert_eq!(refusal(&error), &expected);
+            let mut source = Memory {
+                files: Some(vec![path]),
+                ..Memory::default()
+            };
+            assert_eq!(refusal(&read_from(&mut source).unwrap_err()), &expected);
+        }
+        let notes = scratch.file("notes.txt", b"plain");
+        let mut source = Memory {
+            files: Some(vec![notes.clone()]),
+            image: Some(rgba(1, 1, vec![0; 4])),
+            ..Memory::default()
         };
-        assert_eq!(image[0].bytes, decode_base64(PNG).unwrap());
-        let Content::Files(tiff) = tiff.unwrap() else {
-            panic!("expected a converted image despite the empty PNG flavor")
-        };
-        assert!(tiff[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert_eq!(text.unwrap(), Content::Text("héllo 世界".into()));
         assert_eq!(
-            oversized.unwrap_err().to_string(),
-            "Clipboard image too large"
+            read_from(&mut source).unwrap(),
+            Content::Text(notes.to_string_lossy().into_owned())
         );
+    }
+
+    #[test]
+    fn rgba_image_becomes_png_and_invalid_dimensions_are_refused() {
+        let pixels = vec![255, 0, 0, 255, 0, 128, 255, 128];
+        let mut source = Memory {
+            image: Some(rgba(2, 1, pixels.clone())),
+            ..Memory::default()
+        };
+        let Content::Files(files) = read_from(&mut source).unwrap() else {
+            panic!("image attachment")
+        };
+        assert_eq!(files[0].mime, "image/png");
+        let decoded =
+            ::image::load_from_memory_with_format(&files[0].bytes, ::image::ImageFormat::Png)
+                .unwrap()
+                .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.into_raw(), pixels);
+        for (width, height, bytes) in [
+            (2, 2, vec![1, 2, 3, 4]),
+            (0, 1, Vec::new()),
+            (1, 0, Vec::new()),
+            (MAX_IMAGE_SIDE + 1, 1, Vec::new()),
+            (1, MAX_IMAGE_SIDE + 1, Vec::new()),
+            (MAX_IMAGE_SIDE, 2049, Vec::new()),
+            (usize::MAX, 2, Vec::new()),
+        ] {
+            let mut source = Memory {
+                image: Some(rgba(width, height, bytes)),
+                text: Some("fallback".into()),
+                ..Memory::default()
+            };
+            let error = read_from(&mut source).unwrap_err();
+            assert_eq!(refusal(&error), &Refusal::ImageDimensions { width, height });
+        }
+    }
+
+    #[test]
+    fn text_path_lists_become_ordered_files_and_crlf_is_normalized() {
+        let scratch = Scratch::new();
+        let first = scratch.file("one file.pdf", b"first");
+        let second = scratch.file("two file.png", PNG);
+        let input = [
+            url::Url::from_file_path(&first).unwrap().to_string(),
+            url::Url::from_file_path(&second).unwrap().to_string(),
+        ]
+        .join("\r\n");
+        let Content::Files(files) = from_text(input).unwrap() else {
+            panic!("file attachments")
+        };
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| (file.name.as_str(), file.bytes.as_slice()))
+                .collect::<Vec<_>>(),
+            [("one file.pdf", b"first".as_slice()), ("two file.png", PNG)]
+        );
+        let mut crlf = second.as_os_str().to_owned();
+        crlf.push("\r");
+        let mut source = Memory {
+            files: Some(vec![first, crlf.into()]),
+            ..Memory::default()
+        };
+        assert_eq!(read_from(&mut source).unwrap(), Content::Files(files));
+        assert_eq!(
+            from_text("héllo\r\n世界\rend".into()).unwrap(),
+            Content::Text("héllo\n世界\nend".into())
+        );
+        let missing = scratch.0.join("missing.pdf").to_string_lossy().into_owned();
+        assert_eq!(from_text(missing.clone()).unwrap(), Content::Text(missing));
+        assert_eq!(from_text(String::new()).unwrap(), Content::Empty);
     }
 
     #[test]
@@ -686,80 +841,6 @@ function run(argv) {
                 ("platform", "selected".to_owned())
             ]
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_text_copy_round_trips_plain_text_on_named_pasteboard() {
-        let name = crate::session::new_id("ycoding-clipboard-write-test").unwrap();
-        let texts = ["{\\rtf héllo 世界 😀}\nsecond line\n", ""];
-        let read = r#"
-ObjC.import('AppKit');
-function run(argv) {
-  const board = $.NSPasteboard.pasteboardWithName(argv[0]);
-  const text = board.stringForType($.NSPasteboardTypeString);
-  return JSON.stringify(text.isNil() ? null : ObjC.unwrap(text));
-}
-"#;
-        let copied = texts.map(|text| {
-            write_macos(text, Some(&name))?;
-            let output = Command::new("/usr/bin/osascript")
-                .args(["-l", "JavaScript", "-e", read, &name])
-                .output()?;
-            if !output.status.success() {
-                return Err(io::Error::other(
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
-                ));
-            }
-            serde_json::from_slice::<String>(&output.stdout).map_err(io::Error::other)
-        });
-        let cleanup = r#"ObjC.import('AppKit'); function run(argv) { $.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }"#;
-        assert!(
-            Command::new("/usr/bin/osascript")
-                .args(["-l", "JavaScript", "-e", cleanup, &name])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert_eq!(copied.map(Result::unwrap), texts);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_text_copy_reports_child_failure_without_terminal_output() {
-        const FLAG: &str = "YCODING_CLIPBOARD_CHILD_TEST";
-        if std::env::var_os(FLAG).is_some() {
-            let mut failure = Command::new("/bin/sh");
-            failure.args([
-                "-c",
-                "cat >/dev/null; printf clipboard_stdout_marker; printf clipboard_stderr_marker >&2; exit 7",
-            ]);
-            assert_eq!(
-                write_macos_process(failure, "synthetic")
-                    .unwrap_err()
-                    .to_string(),
-                "Clipboard write failed"
-            );
-            let mut success = Command::new("/bin/sh");
-            success.args(["-c", "cat >/dev/null; exit 0"]);
-            assert!(write_macos_process(success, "héllo 世界\n😀").is_ok());
-            return;
-        }
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "clipboard::tests::macos_text_copy_reports_child_failure_without_terminal_output",
-                "--nocapture",
-            ])
-            .env(FLAG, "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        for bytes in [&output.stdout, &output.stderr] {
-            let output = String::from_utf8_lossy(bytes);
-            assert!(!output.contains("clipboard_stdout_marker"));
-            assert!(!output.contains("clipboard_stderr_marker"));
-        }
     }
 
     #[test]
@@ -803,6 +884,23 @@ function run(argv) {
             |_| Err(io::Error::other("no display")),
         );
         assert_eq!(both_failed.unwrap_err().to_string(), "osc52 failed");
+    }
+
+    #[test]
+    #[ignore = "reads and writes the real system clipboard"]
+    fn system_clipboard_round_trips_text() {
+        let previous = with_clipboard(|clipboard| clipboard.text()).unwrap();
+        let text = "ycoding clipboard héllo 世界\nsecond line";
+        let written = write_platform(text);
+        let read = read();
+        match previous {
+            Some(previous) => write_platform(&previous).unwrap(),
+            None => {
+                with_clipboard(|clipboard| clipboard.clear().map_err(io::Error::other)).unwrap()
+            }
+        }
+        written.unwrap();
+        assert_eq!(read.unwrap(), Content::Text(text.into()));
     }
 
     #[compio::test]
