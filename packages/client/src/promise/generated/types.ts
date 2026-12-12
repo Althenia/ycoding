@@ -236,7 +236,7 @@ export type IntegrationKeyMethod = { type: "key"; label?: string }
 
 export type IntegrationEnvMethod = { type: "env"; names: Array<string> }
 
-export type ConnectionCredentialInfo = { type: "credential"; id: string; label: string }
+export type ConnectionCredentialInfo = { type: "credential"; id: string; label: string; active: boolean }
 
 export type ConnectionEnvInfo = { type: "env"; name: string }
 
@@ -3863,9 +3863,12 @@ export type SessionAutonomyGetOutput = { data: SessionAutonomyState }["data"]
 export type SessionAutonomySetInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
   readonly payload:
-    | { readonly yolo: (0 | 1 | 2 | 3) | boolean }
-    | { readonly goal: string | null; readonly maxNoProgress?: number | null }
-    | { readonly yolo: (0 | 1 | 2 | 3) | boolean; readonly goal: string | null; readonly maxNoProgress?: number | null }
+    | {
+        readonly yolo?: (0 | 1 | 2 | 3) | boolean | null
+        readonly goal: string | true | null
+        readonly maxNoProgress?: number | null
+      }
+    | { readonly yolo: (0 | 1 | 2 | 3) | boolean; readonly goal?: never | null }
 }
 
 export type SessionAutonomySetOutput = { data: SessionAutonomyState }["data"]
@@ -4995,6 +4998,15 @@ export type CredentialUpdateInput = {
 }
 
 export type CredentialUpdateOutput = void
+
+export type CredentialActivateInput = {
+  readonly credentialID: { readonly credentialID: string }["credentialID"]
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+}
+
+export type CredentialActivateOutput = void
 
 export type CredentialRemoveInput = {
   readonly credentialID: { readonly credentialID: string }["credentialID"]

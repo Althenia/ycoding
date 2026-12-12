@@ -40,6 +40,7 @@ const emptyCredentialNode = makeGlobalNode({
       get: () => Effect.succeed(undefined),
       create: () => Effect.die("unused Credential.create"),
       update: () => Effect.die("unused Credential.update"),
+      activate: () => Effect.die("unused Credential.activate"),
       remove: () => Effect.die("unused Credential.remove"),
     }),
   ),
@@ -112,7 +113,6 @@ describe("Config", () => {
       const decoded = Schema.decodeUnknownSync(Config.Info)({
         efficiency: {
           title: "local",
-          goal_synthesis: "model",
           helper_models: {
             title: "openai/gpt-5-mini#low",
             goal: "session",
@@ -129,7 +129,6 @@ describe("Config", () => {
       })
       expect(decoded.efficiency).toEqual({
         title: "local",
-        goal_synthesis: "model",
         helper_models: {
           title: selection("openai/gpt-5-mini#low"),
           goal: "session",
@@ -206,7 +205,8 @@ describe("Config", () => {
       const digest = ConfigCompaction.admissionDigest(resolved)
 
       expect(digest).toBe(ConfigCompaction.admissionDigest(ConfigCompaction.resolve([])))
-      expect(digest).toBe(ConfigCompaction.admissionDigest(resolved, 3))
+      expect(digest).toBe(ConfigCompaction.admissionDigest(resolved, 4))
+      expect(digest).not.toBe(ConfigCompaction.admissionDigest(resolved, 3))
       expect(digest).not.toBe(ConfigCompaction.admissionDigest(resolved, 2))
       expect(digest).not.toBe(ConfigCompaction.admissionDigest(resolved, 1))
       expect(digest).not.toBe(
@@ -447,11 +447,13 @@ describe("Config", () => {
                       integrationID,
                       label: "default",
                       value: Credential.Key.make({ type: "key", key }),
+                      active: true,
                     }),
                   ]),
                 get: () => Effect.die("unused Credential.get"),
                 create: () => Effect.die("unused Credential.create"),
                 update: () => Effect.die("unused Credential.update"),
+                activate: () => Effect.die("unused Credential.activate"),
                 remove: () => Effect.die("unused Credential.remove"),
               }),
             ),

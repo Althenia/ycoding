@@ -1,11 +1,11 @@
 ---
 type: Decision
-title: TUI-Only Product Direction
-description: YCoding is a standalone TUI-only coding agent with durable execution,
+title: Terminal-First Product Direction
+description: YCoding is a standalone terminal-first coding agent with durable execution,
   explicit autonomy, background orchestration, and provider-efficient model usage.
 tags:
 - product
-- tui-only
+- terminal-first
 - scope
 - compatibility
 sources:
@@ -19,7 +19,7 @@ sources:
 
 ## Product Identity
 
-YCoding is a standalone TUI-only coding agent and the terminal application is the sole product and release surface; desktop, browser, console, website, hosted-application, and legacy SDK products must not be restored.[^product-dir]
+YCoding is a standalone coding agent; the terminal application is the primary product and release surface.[^product-dir] Electron, browser-product, console, website, hosted-application, and legacy SDK products must not be restored.[^product-dir]
 
 The product goal is a dependable, highly customizable coding-agent runtime with durable execution state, explicit orchestration, and provider-efficient model usage.[^product-dir]
 

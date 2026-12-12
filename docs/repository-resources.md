@@ -1,7 +1,5 @@
 # Repository resources
 
-Status: **implemented**
-
 YCoding discovers repository-owned resources from `.ycoding` directories while walking upward from the current working directory. Broader ancestor directories load before nearer directories, so nearer resource definitions override or extend earlier definitions according to their domain rules.
 
 The same directory structure is supported globally under the YCoding configuration directory.
@@ -49,6 +47,10 @@ Supported project resource domains are:
 
 There is no generic `.ycoding/tool` loader. Custom tools must be provided by a plugin or MCP server.
 
+## Built-in workspace memory
+
+The built-in `memory` tool stores explicit folder-scoped knowledge outside repository resource discovery. Configure it through the runtime `memory` object; it does not scan `.ycoding` for concepts or automatically load knowledge as instructions. Its actions are `status`, `list`, `search`, `read`, `write`, and offline `graph` export. See [Workspace knowledge memory](./memory.md) for storage, format, permissions, and update semantics.
+
 ## Built-in ntfy attention notifications
 
 The built-in provider-visible `ntfy` tool is configured in the Location's runtime configuration; it is not a repository resource file. Configure it as:
@@ -62,7 +64,9 @@ The built-in provider-visible `ntfy` tool is configured in the Location's runtim
 }
 ```
 
-It is disabled when omitted. The tool returns a configuration failure without requesting permission or making an HTTP request unless `enabled` is exactly `true` and `topic` is present and non-blank. When enabled, it asks permission for the external write, then sends one plain-text message to the configured ntfy topic. Agents use it only when user attention is needed for a question, confirmation/approval, or a verified completed task; it is not for routine progress. During active goal mode, routine autonomous decisions, background progress, retries, and auto-resolvable questions do not warrant notification. Genuine attention triggers are exhausted goal attempts, a user-owned blocker, confirmation/approval that autonomy cannot resolve, or verified task completion. Agents should use the existing goal system and tool state visible to them; ntfy does not read or duplicate Session autonomy state.
+It is disabled when omitted. The tool returns a configuration failure without requesting permission or making an HTTP request unless `enabled` is exactly `true` and `topic` is present and non-blank. When enabled, it asks permission for the external write, then sends one plain-text message to the configured ntfy topic. Agents use it only when user attention is needed for a question, confirmation/approval, or a verified completed task; it is not for routine progress. During active goal mode, routine autonomous decisions, background progress, retries, and auto-resolvable questions do not warrant notification. Genuine attention triggers are exhausted goal attempts, a user-owned blocker, confirmation/approval that autonomy cannot resolve, or verified task completion. Explicit tool calls use the goal and tool state already visible to the agent and do not read or mutate Session autonomy; the automatic lifecycle reads current goal state only to classify terminal attention.
+
+One process-global observer resolves each Session's Location to obtain Location-scoped configuration, permission, and HTTP delivery. It runs a 500 ms attention checkpoint for unresolved Session permissions, questions, guardrails, forms, and eligible root-terminal outcomes. A request that resolves before its checkpoint is silent; each unresolved request has at most one delivery. Lifecycle posting requires an already-effective `allow` for `ntfy` on `https://ntfy.sh/*`; `ask` and `deny` stay silent and never create an approval prompt. This does not alter the explicit tool's normal permission request. A completed explicit `ntfy` tool call after an execution starts suppresses only that execution's automatic successful-terminal post; it does not establish general notification deduplication. Global MCP forms remain local-only: TUI desktop notifications and sounds may alert locally, while they produce no remote ntfy post and create no new permission authority. The external ntfy post does not create a terminal desktop notification or play a sound.
 
 There is no supported project `.ycoding/tui.json`. Terminal preferences are global in `cli.json`.
 
@@ -433,9 +437,9 @@ Do not create `.ycoding/hooks.json`, `.ycoding/hooks/`, or a top-level `hooks` c
 
 YCoding does not auto-load `.ycoding/tool/*.ts` or `.ycoding/tools/*.ts`.
 
-Implemented: local selective compaction is runtime-owned rather than a model tool. At configured `consider` pressure, the context hook durably admits and starts or joins one process-global background worker without waiting for settlement. It admits once more only if the same pressure cycle rises to `advised`, and rearms after returning to `normal`; failed admission remains retryable, while successful or deduplicated admission latches. `mandatory` never starts this soft path. Explicit `/compact` and the mandatory hard-limit gate remain synchronous settlement paths, and all three paths share one per-Session admission gate. Before creating helper state, the owner resolves its configured `efficiency.helper_models.compaction.main` or `.subagent` model. Each job reuses a deterministic taskless child Session with that model and the hidden built-in `compaction` agent, which remains `mode: primary`. The worker validates a bounded canonical TOON checkpoint containing objective, requirements, acceptance criteria, progress, pending work, decisions, blockers, skills, and a bounded fact capsule for every covered source item. Helper timeout or failure uses the local canonical fallback. Required semantic evidence that cannot fit fails closed; arbitrary covered bytes are not guaranteed to survive lossy compression. Activation creates a new immutable context revision without deleting canonical messages or transcript events.
+Local selective compaction is runtime-owned rather than a model tool. At configured `consider` pressure, the context hook durably admits and starts or joins one process-global background worker without waiting for settlement. It admits once more only if the same pressure cycle rises to `advised`, and rearms after returning to `normal`; failed admission remains retryable, while successful or deduplicated admission latches. `mandatory` never starts this soft path. Explicit `/compact` and the mandatory hard-limit gate remain synchronous settlement paths, and all three paths share one per-Session admission gate. Before creating helper state, the owner resolves its configured `efficiency.helper_models.compaction.main` or `.subagent` model. Each job reuses a deterministic taskless child Session with that model and the hidden built-in `compaction` agent, which remains `mode: primary`. The worker validates a bounded canonical TOON checkpoint containing objective, requirements, acceptance criteria, progress, pending work, decisions, blockers, skills, and a bounded fact capsule for every covered source item. Helper timeout or failure uses the local canonical fallback. Required semantic evidence that cannot fit fails closed; arbitrary covered bytes are not guaranteed to survive lossy compression. Activation creates a new immutable context revision without deleting canonical messages or transcript events.
 
-Historical summary events remain decode and migration input only. No active `conversation_summarize` source or tool remains; custom tools must not depend on destructive summary replacement.
+Custom tools must not depend on destructive summary replacement.
 
 Custom tools must be supplied through:
 
@@ -523,6 +527,10 @@ An MCP server can contribute:
 - static resources;
 - resource templates.
 
+Servers declaring the Resources capability and `io.modelcontextprotocol/skills` can also contribute MCP-served skills. Discovery exposes metadata only: the host-assigned server label, a `SKILL.md` URI, frontmatter, and a declared resource manifest. Listing and selecting metadata never read skill-file bytes. The pair of server label and URI gives the model-facing skill identity; the server's self-reported name does not replace the configured label.
+
+Loading an MCP-served skill is lazy and requires the `skill` tool permission. For a fixed manifest, YCoding first binds approval to a digest-derived identity of the server, skill URI, and complete resource manifest, then fetches `SKILL.md`. It verifies the retrieved file's manifest membership, size, digest, and parsed frontmatter before content reaches the model. Dynamic manifests are listed but cannot load. Supporting resources are read only by a later `skill` call for an already active skill, from the manifest retained by its durable activation; unlisted, changed, malformed, or escaping resource references fail without exposing bytes or downloading files to disk.
+
 See [`configuration.md`](./configuration.md#mcp) for local and remote server shapes.
 
 ## Project artifacts
@@ -564,5 +572,5 @@ The following inherited patterns are not current YCoding resource contracts:
 - global `tui.json` or `kv.json`;
 - `.ycoding/tool/**` arbitrary tool loading;
 - `.ycoding/hooks/**` or top-level `hooks` configuration;
-- removed legacy plugin exports;
+- legacy plugin export shapes;
 - other products' schema or documentation URLs as YCoding authority.

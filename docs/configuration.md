@@ -1,8 +1,25 @@
 # Configuration reference
 
-Status: **implemented**
-
 This document is the canonical configuration reference for the current YCoding repository. It is derived from the live Schema and runtime discovery code.
+
+## Configure by task
+
+| Task                                      | Read                                                                                                                                     |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Choose which configuration wins           | [Discovery and precedence](#runtime-configuration-discovery-and-precedence), [JSON/JSONC](#json-and-jsonc-behavior).                     |
+| Connect an account and choose a model     | [Providers and models](#providers-and-models), [profiles](#provider-profiles), [model selectors](#model-selectors).                      |
+| Control agent authority                   | [Permissions](#permissions), [agents](#agents), [guardrails](#guardrail-configuration-and-custom-files).                                 |
+| Extend repository behavior                | [Commands](#commands), [skills and instructions](#skills-and-ambient-instructions), [plugins](#plugins-and-hooks), [MCP](#mcp).          |
+| Manage context and knowledge              | [Compaction](#compaction-and-experimental-settings), [workspace memory](#workspace-memory), [provider efficiency](#provider-efficiency). |
+| Adjust presentation and service operation | [CLI/TUI](#cli-tui-configuration), [managed service](#managed-service-configuration).                                                    |
+
+Runtime settings belong in `ycoding.json` or `ycoding.jsonc`; terminal preferences belong in `cli.json`. These surfaces do not substitute for each other.
+
+## Workspace memory
+
+The `memory` runtime object enables explicit repository-memory and shared-knowledge operations. It defaults to `enabled: true`, `max_concept_bytes: 65536`, `max_bundle_bytes: 8388608`, and `max_concepts: 1000`. Its optional `path` selects the managed base instead of `<YCoding data directory>/memory`; `~/` uses the user home and relative paths use the repository's main checkout, or the current Location outside Git. Fields merge independently in normal configuration order.
+
+Setting `enabled: false` preserves existing files. Enabling memory does not create storage, extract transcripts, or recall concepts into prompts. See [Workspace knowledge memory](./memory.md) for examples, workspace identity, permissions, update conflicts, retrieval bounds, and offline graph use.
 
 ## Configuration surfaces
 
@@ -14,7 +31,7 @@ YCoding has three independent configuration surfaces:
 | CLI/TUI configuration         | `cli.json` in the YCoding global config directory                                                             | Theme, keybindings, notifications, prompt behavior, transcript presentation, mouse, and terminal integration.                          |
 | Managed-service configuration | `service.json`, `service-local.json`, or `service-<channel-hash>.json` in the YCoding global config directory | Managed background-server hostname, port, and private password.                                                                        |
 
-The obsolete files `tui.json` and `kv.json` are ignored. Project-local `.ycoding/tui.json` is not a supported configuration source.
+The obsolete files `tui.json` and `kv.json` have no effect. Project-local `.ycoding/tui.json` is not a supported configuration source.
 
 ## Global directories
 
@@ -43,7 +60,7 @@ When `$XDG_CONFIG_HOME` is `~/.config`, the global JSONC source is `~/.config/yc
 
 Configuration entries are assembled from lowest to highest priority. For scalar values, the latest document that defines the field wins. Agents, commands, providers, plugins, permissions, and similar domains apply their own ordered merge behavior.
 
-The tested document order is:
+The document order is:
 
 1. Global `ycoding.json`.
 2. Global `ycoding.jsonc`.
@@ -53,7 +70,7 @@ The tested document order is:
 6. Authenticated well-known integration configuration.
 7. `YCODING_CONFIG_CONTENT`, which has the highest priority.
 
-Example tested order:
+Example order:
 
 ```text
 global -> explicit file -> project -> inline content
@@ -97,13 +114,13 @@ Example:
 
 Missing environment variables become an empty string. A missing file reference invalidates that configuration document.
 
-The configuration JSON Schema is generated from the runtime-owned `Config.Info` Schema during the GitHub Pages build. Its public endpoint is [`https://althenia.github.io/ycoding/ycoding.schema.json`](https://althenia.github.io/ycoding/ycoding.schema.json). Configure GitHub Pages with GitHub Actions as its source and run the repository Pages workflow before using the endpoint.
+The configuration JSON Schema is generated from the runtime-owned `Config.Info` Schema during the public web build. Its public endpoint is [`https://ycoding.althenia.app/ycoding.schema.json`](https://ycoding.althenia.app/ycoding.schema.json). Publish the built web assets before using the endpoint.
 
 After deployment, use the endpoint in `ycoding.jsonc` for editor validation:
 
 ```jsonc
 {
-  "$schema": "https://althenia.github.io/ycoding/ycoding.schema.json",
+  "$schema": "https://ycoding.althenia.app/ycoding.schema.json",
 }
 ```
 
@@ -111,15 +128,47 @@ Use the generated YCoding schema endpoint rather than a different product's sche
 
 ## Terminal installation and commands
 
-After GitHub Pages and a native release are published, `curl -fsSL https://althenia.github.io/ycoding/install.sh | sh` installs a checksum-verified release executable in `~/.local/bin`. Installation does not require a separate Bun runtime. The installer checks the shell configuration and adds the binary directory to PATH only when needed; unsupported shells receive manual PATH guidance.
+After the public site and a native release are published, `curl -fsSL https://ycoding.althenia.app/install.sh | sh` installs a checksum-verified release executable in `~/.local/bin`. Installation does not require a separate Bun runtime. The installer checks the shell configuration and adds the binary directory to PATH only when needed; unsupported shells receive manual PATH guidance.
 
 `ycoding` opens the interactive terminal interface. `ycoding --model <provider/model> "prompt"` executes a direct non-interactive run instead. `ycoding run --help` lists the explicit run command's options. These paths share the existing durable Session execution and permission handling.
 
 `ycoding update` checks GitHub Releases and replaces an installed release only after verifying its archive checksum and exact contents. On macOS, releases from 0.2.0 onward must contain both `ycoding` and `ycoding-computer-helper`; self-update preserves the installed pair and restores it if either replacement fails. Explicit rollback to a published pre-0.2.0 macOS version accepts its historical single-file archive and leaves any sibling helper unchanged. Linux remains single-file. Self-update supports macOS arm64/x64 and Linux x64, matching the shell installer. Development builds must be rebuilt locally; Windows users must exit YCoding and replace the executable from the release ZIP manually.
 
-## Removed configuration keys
+The background update check resolves the newest release from the same GitHub Releases source and installs it with that release installer; it never consults the npm registry. It runs only after the background service is running or attached, because the release install replaces the executable that service spawns from. The `autoupdate` policy still governs it: `false` disables the check, and major releases are never installed automatically.
 
-A document containing any removed key is ignored as a whole. Current removed keys are:
+### Remote access
+
+`ycoding remote` shares explicitly chosen local Sessions with the YCoding web client through a relay deployment. The local process keeps execution authority; see [Runtime behavior](./runtime.md#remote-relay-agent) for the agent's advertisement, authorization, reconnection, and frame-bounding contract.
+
+The standalone terminal artifact and the full CLI expose the same remote subcommands and handlers. Remote access does not require a separate full-CLI installation.
+
+| Command                                                                                 | Purpose                                                                                              |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `ycoding remote enroll <enrollmentID> [--name <name>] [--relay <origin>] [--replace]`   | Enroll this machine with a relay. The one-use enrollment code is read from the terminal, never argv. |
+| `ycoding remote connect [--relay <origin>] [--server <url> \| --standalone]`            | Run the foreground relay agent for the shared Sessions until Ctrl-C.                                 |
+| `ycoding remote status`                                                                 | Show the enrolled device, credential validity, the local server address, and the shared Sessions.    |
+| `ycoding remote sessions`                                                               | List the Sessions shared with the relay.                                                             |
+| `ycoding remote allow <sessionID> [--directory <dir>] [--server <url> \| --standalone]` | Share one local Session at its verified Location.                                                    |
+| `ycoding remote deny <sessionID>`                                                       | Stop sharing one Session; a running connection drops it within a moment.                             |
+
+`ycoding remote enroll` requires a relay origin, and `--replace` is required before an existing device identity can be overwritten. `ycoding remote connect` requires an enrolled device and reports when no Session is shared. It refuses to bridge a local server over a LAN or public-network endpoint.
+
+Local state lives outside any repository checkout:
+
+| File                 | Location                                                                            | Contents                                                                                                                     |
+| -------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `remote.json`        | Global configuration directory: `$XDG_CONFIG_HOME/ycoding`, or `YCODING_CONFIG_DIR` | The relay origin and the shared-Session allowlist: Session ID, directory, optional workspace ID, and title.                  |
+| `remote-device.json` | Global state directory: `$XDG_STATE_HOME/ycoding`                                   | The device identity: device ID, name, relay origin, P-256 public key, P-256 private key, and the rotated refresh credential. |
+
+Both files are written through a temporary file and renamed into place with mode `0600`, and a symbolic link at either path is refused instead of followed. The device private key never leaves the machine, and credentials travel only in request bodies and the WebSocket upgrade header, never in a URL, a flag, or an environment variable. A malformed file fails explicitly and is left in place for the operator. Credential requests never follow redirects, and a rejected, revoked, or expired device credential is terminal: the device must be enrolled again.
+
+Relay sign-in is restricted by a server-only allowlist. `GOOGLE_ALLOWED_EMAILS` holds comma-, whitespace-, or newline-separated Google addresses matched exactly after trimming and lowercasing, with no wildcards or domain suffixes, and it is never returned through an API, a redirect, a log, or the browser bundle. Admission requires a configured entry, a Google-verified email, and an exact match; a missing or empty list denies every Google sign-in. The relay deployment also supplies `GOOGLE_CLIENT_ID` and the `GOOGLE_CLIENT_SECRET` secret.
+
+Provisioning is an operator action in `infra/cloudflare`. `wrangler.jsonc` selects the Durable Object and D1 bindings, the static-assets binding for the built web client, and the custom domain; the Google secrets are set with `wrangler secret put`.
+
+## Rejected configuration keys
+
+A document containing any rejected key is ignored as a whole. Rejected keys are:
 
 ```text
 logLevel
@@ -141,7 +190,7 @@ attachment
 layout
 ```
 
-The legacy MCP shape where server names appear directly under `mcp` is also rejected. Use `mcp.servers`.
+The MCP shape where server names appear directly under `mcp` is also rejected. Use `mcp.servers`.
 
 ## Complete top-level runtime fields
 
@@ -175,6 +224,7 @@ The legacy MCP shape where server names appear directly under `mcp` is also reje
 | `plugins`               | array                                 | Ordered plugin additions, options, and removals.                                            |
 | `providers`             | record                                | Provider and model overrides.                                                               |
 | `ntfy`                  | object                                | Optional attention-notification tool configuration.                                         |
+| `memory`                | object                                | On-demand workspace knowledge enablement, base path, and concept/bundle limits.             |
 | `efficiency`            | object                                | Helper-model, prompt-cache, and provider-continuation policy.                               |
 | `image_analyzer`        | object                                | Image analysis fallback for text-only models.                                               |
 | `experimental`          | object                                | Subagent depth and resource policies.                                                       |
@@ -202,11 +252,15 @@ The built-in provider-visible `ntfy` tool is disabled by default. Enable it for 
 }
 ```
 
-Each tool execution reads the current merged Location configuration. It returns a configuration failure without requesting permission or sending HTTP unless `ntfy.enabled` is exactly `true` and `ntfy.topic` is present and non-blank. When configured, the tool requests permission for the external write, posts its one plain-text message to `https://ntfy.sh/{URL-encoded-topic}`, and accepts only successful HTTP statuses. Its delivery confirmation does not include the topic or ntfy response data. Agents use this tool for a question, confirmation/approval, or a verified completed task that needs user attention; it is not for routine progress. During active goal mode, routine autonomous decisions, background progress, retries, and auto-resolvable questions do not warrant notification. Genuine attention triggers are exhausted goal attempts, a user-owned blocker, confirmation/approval that autonomy cannot resolve, or verified task completion. Agents should use the existing goal system and tool state visible to them; ntfy does not read or duplicate Session autonomy state.
+Each tool execution reads the current merged Location configuration. It returns a configuration failure without requesting permission or sending HTTP unless `ntfy.enabled` is exactly `true` and `ntfy.topic` is present and non-blank. When configured, the tool requests permission for the external write, posts its one plain-text message to `https://ntfy.sh/{URL-encoded-topic}`, and accepts only successful HTTP statuses. Its delivery confirmation does not include the topic or ntfy response data. Agents use this tool for a question, confirmation/approval, or a verified completed task that needs user attention; it is not for routine progress. During active goal mode, routine autonomous decisions, background progress, retries, and auto-resolvable questions do not warrant notification. Genuine attention triggers are exhausted goal attempts, a user-owned blocker, confirmation/approval that autonomy cannot resolve, or verified task completion. Explicit tool calls use the goal and tool state already visible to the agent and do not read or mutate Session autonomy; the automatic lifecycle below reads current goal state to classify terminal attention.
+
+One process-global attention observer receives lifecycle events and resolves each Session's Location before delivery. Configuration, effective permission, and HTTP delivery remain Location-scoped. It waits 500 ms before posting unresolved Session permission, question, guardrail, or form requests, then posts at most once for that request. A reply before the checkpoint suppresses delivery. This automatic path evaluates the effective `ntfy` permission for `https://ntfy.sh/*` and sends only when it is already `allow`; `ask` and `deny` neither open a permission prompt nor post. That noninteractive allow-only rule applies only to lifecycle delivery: an agent's explicit `ntfy` tool call retains its ordinary permission assertion. Root Session terminal alerts are likewise checkpointed and coalesced across successor executions; child terminal work remains silent. On a successful terminal execution, a completed explicit `ntfy` tool call after that execution started suppresses the automatic successful-terminal post. This is not a general notification deduplication rule.
+
+Global MCP forms are local-only attention: the TUI may use its configured desktop notification and sound, but they do not create a remote ntfy post or a new permission authority. An ntfy post is an external HTTP attention message, not a TUI desktop notification or sound.
 
 ### Field defaults and nested Schema contract
 
-The preceding overview is completed by this field-level ledger. `unset` means the field is optional in Schema and no consumer default is asserted here. This prevents an omitted field from being mistaken for a documented product default.
+The field reference below expands the overview. `unset` means the field is optional in Schema and has no default specified here.
 
 | Field path                                        | Exact type or closed values                                                    | Default         | Operational remark                                                                                |
 | ------------------------------------------------- | ------------------------------------------------------------------------------ | --------------- | ------------------------------------------------------------------------------------------------- |
@@ -281,7 +335,7 @@ The preceding overview is completed by this field-level ledger. `unset` means th
 | `attachments.image.max_width`, `.max_height`, `.max_base64_bytes`                       | positive integer                                                                                                | unset                           | Image limits.                                                                                                                                                                     |
 | `tool_output.max_lines`, `.max_bytes`                                                   | positive integer                                                                                                | unset                           | Output truncation thresholds.                                                                                                                                                     |
 | `watcher.ignore`                                                                        | string[]                                                                                                        | unset                           | Watcher ignore patterns.                                                                                                                                                          |
-| `compaction.keep_recent_messages`                                                       | non-negative integer                                                                                            | `20`                            | Number of newest complete messages protected from selective exclusion. Model-switch boundary advice requires an explicit value.                                                    |
+| `compaction.keep_recent_messages`                                                       | non-negative integer                                                                                            | `20`                            | Number of newest complete messages protected from selective exclusion. Model-switch boundary advice requires an explicit value.                                                   |
 | `compaction.reserved_output_tokens`                                                     | non-negative integer                                                                                            | `0`                             | Output-token reservation used by compaction helper requests.                                                                                                                      |
 | `compaction.context_safety_margin_tokens`                                               | non-negative integer                                                                                            | `4096`                          | Tokens reserved from the model input budget before context-pressure and model-switch fit calculations.                                                                            |
 | `compaction.timeout_seconds`                                                            | non-negative integer                                                                                            | `60`                            | Total provider-assisted checkpoint-generation budget across all helper calls; expiry stops helper traffic and uses the local canonical checkpoint, while `0` disables the budget. |
@@ -296,7 +350,6 @@ The preceding overview is completed by this field-level ledger. `unset` means th
 | `provider_usage.codex_app_server.cwd`                                                   | string                                                                                                          | unset                           | Client working directory.                                                                                                                                                         |
 | `provider_usage.codex_app_server.timeout_ms`                                            | positive integer `<= 30000`                                                                                     | unset                           | App-server timeout.                                                                                                                                                               |
 | `efficiency.title`                                                                      | `local` \| `model` \| `off`                                                                                     | `local`                         | Title policy.                                                                                                                                                                     |
-| `efficiency.goal_synthesis`                                                             | `local` \| `model`                                                                                              | `local`                         | Goal synthesis policy.                                                                                                                                                            |
 | `efficiency.helper_models.title`, `.goal`, `.compaction.main`, `.compaction.subagent`   | model selector \| `session`                                                                                     | `session`                       | Independent model selection for title, goal, and ContextManifest helpers.                                                                                                         |
 | `efficiency.prompt_cache.anthropic_ttl`                                                 | `adaptive` \| `5m` \| `1h`                                                                                      | `adaptive`                      | Cache lifetime policy.                                                                                                                                                            |
 | `efficiency.prompt_cache.openai_mode`                                                   | `auto` \| `implicit` \| `explicit`                                                                              | `auto`                          | OpenAI cache lowering.                                                                                                                                                            |
@@ -308,7 +361,7 @@ The preceding overview is completed by this field-level ledger. `unset` means th
 
 ### Provider-usage reporting
 
-**Implemented:** `provider_usage` currently configures only the optional Codex app-server fields above. GitHub Copilot usage reporting has no `provider_usage` key and requires no separate credential; it reuses the OAuth credential already configured for the `github-copilot` provider.
+`provider_usage` configures only the optional Codex app-server fields above. GitHub Copilot usage reporting has no `provider_usage` key and requires no separate credential; it reuses the OAuth credential already configured for the `github-copilot` provider.
 
 After unsuccessful Copilot model discovery, YCoding removes previously discovered Copilot model entries so stale models cannot remain selectable.
 
@@ -344,7 +397,6 @@ The optional `efficiency` block controls provider-request amplification and prom
 {
   "efficiency": {
     "title": "local",
-    "goal_synthesis": "local",
     "helper_models": {
       "title": "openai/gpt-5-mini#low",
       "goal": "openai/gpt-5-mini#low",
@@ -367,7 +419,6 @@ The optional `efficiency` block controls provider-request amplification and prom
 | Field                                    | Values                         | Default    | Purpose                                                                                                          |
 | ---------------------------------------- | ------------------------------ | ---------- | ---------------------------------------------------------------------------------------------------------------- |
 | `title`                                  | `local`, `model`, `off`        | `local`    | Generate Session titles locally, with a model, or not at all.                                                    |
-| `goal_synthesis`                         | `local`, `model`               | `local`    | Normalize goals locally or use the hidden goal agent.                                                            |
 | `helper_models.title`                    | model selector, `session`      | `session`  | Model for model-generated Session titles.                                                                        |
 | `helper_models.goal`                     | model selector, `session`      | `session`  | Model for model-based goal synthesis.                                                                            |
 | `helper_models.compaction.main`          | model selector, `session`      | `session`  | Model for ContextManifest generation in main chats.                                                              |
@@ -434,7 +485,7 @@ scene:
 objects[2]{type,count,description}:
   cat,1,...
 ...
-````
+```
 
 Original description: ... (if present)
 SHA-256: ...
@@ -454,13 +505,32 @@ Direct OpenAI GPT-5.6 Responses requests automatically request `reasoning.contex
 
 The native OpenAI and ChatGPT/Codex routes do not consume `chunkTimeout`, `headerTimeout`, or `timeout` from `providers.openai.settings`. `chunkTimeout` and `timeout` are AI-SDK adapter controls for providers resolved through an AI-SDK package, while `headerTimeout` currently has no runtime consumer. These fields do not prevent an established Codex SSE socket from being reset; native Codex recovery uses the bounded transport retry policy documented in [`runtime.md`](./runtime.md).
 
+ChatGPT connections discover Daybreak availability from the authenticated Codex model catalog at startup and when the active connection changes. Models explicitly advertising `daybreak_blue` or `daybreak_red` in `available_access_programs.cyber` receive separate `· Daybreak Blue` or `· Daybreak Red` picker entries. Their catalog IDs append `-daybreak-blue` or `-daybreak-red`; requests retain the underlying model ID and send the corresponding `access_programs.cyber` selection. Ordinary model entries remain separate. Discovery runs in the background with a three-second timeout; missing, unknown, invalid, or unavailable metadata does not create Daybreak entries or block ordinary model use. Changing the connection clears the previous account's discovery, and late responses cannot restore it. No API-key entitlement, plan-name inference, or ChatGPT UI toggle is used. The provider still enforces inference authorization.
+
 The Core `websearch` tool is provider-independent local search backed by Exa or Parallel. It is distinct from `OpenAI.webSearch(...)`, which adds OpenAI-hosted `web_search` to a direct Responses request and executes at OpenAI.
 
 When `openai_extended_retention` is true, supported pre-GPT-5.6 direct OpenAI requests use `prompt_cache_retention: "24h"`. GPT-5.6-and-later `auto` and `explicit` requests use `prompt_cache_options.ttl: "30m"`; `30m` is that model family's only supported minimum reuse lifetime, not a hard expiry, and OpenAI applies a separate 24-hour maximum. The setting remains false by default because pre-GPT-5.6 extended provider retention may have different privacy and eligibility properties.
 
 `openai_responses_continuation` never changes `openai_responses_state`. The default `stored` state sends `store: true` on direct OpenAI Responses requests; choose `stateless` to send `store: false` and disable response-ID continuation. Enabling extended cache retention or stored Responses state may change provider data-retention behavior; make that choice explicitly.
 
-The default `local` title and goal modes do not make provider requests. Set `title` or `goal_synthesis` to `model` to restore model-generated behavior. `title: "off"` leaves the initial generated Session title unchanged.
+The default `local` title mode makes no provider request. Set `title` to `model` for model-generated titles; `title: "off"` leaves the initial generated Session title unchanged. Explicit `/goal <text>` calculation always uses a model, while resuming a retained goal does not recalculate it.
+
+Configure the goal pre-prompt with `agents.goal.system`. Select its model with `agents.goal.model` or `efficiency.helper_models.goal`; leave both unset to use the current Session model. For example:
+
+```jsonc
+{
+  "agents": {
+    "goal": {
+      "system": "Derive one concise, verifiable objective from the user's explicit request and conversation. Return only the objective.",
+    },
+  },
+  "efficiency": {
+    "helper_models": { "goal": "session" },
+  },
+}
+```
+
+An unavailable configured model, failed provider request, or empty calculation leaves the prior goal unchanged. The runtime does not fall back to raw input or another model on that failure. The user replaces objectives explicitly; ordinary chat and agent goal-tool calls cannot rewrite them.
 
 For titles and goals, an explicit model on the matching hidden agent takes precedence over `efficiency.helper_models.<role>`; a missing value or `session` uses the current Session model. For selective-compaction manifests, the owner Session resolves `helper_models.compaction.main` for main chats and `.subagent` for child Sessions before creating the helper child. An explicit configured compaction model takes precedence over the agent-pinned model; a missing value or `session` retains the existing `agent model`, then owner-Session-model precedence. A subagent owner's `session` value means that subagent's own model. Each job reuses a deterministic taskless child Session with the hidden primary `compaction` agent, the selected model, and provider/cache identity isolated from the owner. This changes no configuration shape.
 
@@ -474,7 +544,7 @@ Permissions are evaluated in order. Each rule has:
   "resource": "src/**",
   "effect": "allow"
 }
-````
+```
 
 `effect` is `allow`, `deny`, or `ask`.
 
@@ -486,7 +556,7 @@ including approval for the current Session, remain available.
 
 For noninteractive runs, `ycoding run --yolo <0-3>` sets the durable Session level before admitting the prompt. Omitting the flag preserves an adopted Session's autonomy; `--yolo 0` explicitly selects manual handling. A failed autonomy update prevents prompt admission.
 
-**CLI breaking change:** `run --auto` and the former boolean `--yolo` alias are removed. Supply an explicit level, for example `ycoding run --yolo 2 "Run the tests"`. The noninteractive client does not approve requests locally: any remaining permission, question, form or guardrail blocker is rejected or cancelled and the run exits unsuccessfully. Hard guardrail reviews always require a human decision and cannot be approved by this CLI path.
+The noninteractive client does not approve requests locally: any remaining permission, question, form or guardrail blocker is rejected or cancelled and the run exits unsuccessfully. Hard guardrail reviews always require a human decision and cannot be approved by this CLI path.
 
 Home-directory expansion applies to path resources for `external_directory`, `read`, and `edit`. It does not rewrite shell command text.
 
@@ -694,6 +764,8 @@ Override a phase globally under `mcp.timeout` or per server under that server's 
 
 The TUI displays configured MCP servers in `/mcps`, the status dialog, the sidebar, and the Home/Session footer. Footer counts use `connected/configured` form so failed or pending servers remain visible.
 
+An MCP server that declares both the Resources capability and the `io.modelcontextprotocol/skills` extension can publish MCP skills. YCoding lists only validated entry metadata—server label, `SKILL.md` URI, frontmatter, and declared manifest—during catalog discovery; it does not retrieve `SKILL.md` or supporting-file bytes while connecting or listing. The extension is unavailable when either declaration is absent. Loading a selected skill retrieves its declared entry and content only after approval; see [repository resources](./repository-resources.md#mcp-resources-and-prompts) for the content and activation rules.
+
 Status meanings:
 
 | Status                      | Meaning                                                                                                    |
@@ -716,6 +788,20 @@ Provider entries support:
 - package override in `package`;
 - request `settings`, `headers`, and `body` overlays;
 - named `models`.
+
+### Provider profiles
+
+A provider may hold several named profiles: multiple accounts or multiple API keys for the same
+provider. A profile is the stored credential's user-facing name. Connecting asks for that name
+(`/connect`, the command palette's `Connect integration`, or the model selector's connect action),
+and re-using a name updates that profile instead of replacing the provider's credentials.
+
+Exactly one profile per provider is active. The active profile is the one a model request resolves,
+the one provider usage reports, and the one named in the Context sidebar above Provider and in the model selector; a
+provider with a single profile keeps the plain `provider/model` label. Switching the active profile
+does not remove the others, and removing the active profile promotes the remaining one.
+
+The Session header shows model identity without a profile suffix. Context displays the Profile row only for a provider with multiple stored profiles.
 
 Model entries support:
 
@@ -879,36 +965,36 @@ Defaults applied by the TUI:
 
 All other `cli.json` fields are optional and remain `unset` until configured. The schema-recognized field paths are:
 
-| Field path                                                         | Exact type or closed values                       | Default                     | Operational remark                                                                                  |
-| ------------------------------------------------------------------ | ------------------------------------------------- | --------------------------- | --------------------------------------------------------------------------------------------------- |
-| `theme.name`                                                       | string                                            | unset                       | Discovered theme ID.                                                                                |
-| `theme.mode`                                                       | `system` \| `dark` \| `light`                     | unset                       | `system` follows the terminal.                                                                      |
-| `keybinds.<command>`                                               | key-sequence override                             | unset                       | The supported command names and default bindings are owned by `packages/tui/src/config/keybind.ts`. |
-| `plugins[]`                                                        | string \| `{ package: string, options?: record }` | unset                       | TUI-side plugin directives, separate from Core runtime plugins.                                     |
-| `leader.timeout`                                                   | positive integer milliseconds                     | `2000`                      | Wait time after the leader key.                                                                     |
-| `scroll.speed`                                                     | number `>= 0.001`                                 | unset                       | Distance per scroll-input tick.                                                                     |
-| `scroll.acceleration`                                              | boolean                                           | unset                       | Repeated-input acceleration.                                                                        |
-| `attention.enabled`, `.notifications`, `.sound`                    | boolean                                           | `true`                      | Master alerts, system notifications, and attention sound.                                           |
-| `attention.volume`                                                 | number `0..1`                                     | `0.4`                       | Attention-sound volume.                                                                             |
-| `attention.sound_pack`                                             | string                                            | `ycoding.default`           | Active sound-pack ID.                                                                               |
-| `attention.sounds.<event>`                                         | string                                            | unset                       | Event is `default`, `question`, `permission`, `error`, `done`, or `subagent_done`.                  |
-| `diffs.wrap`                                                       | `word` \| `none`                                  | unset                       | Diff line wrapping.                                                                                 |
-| `diffs.tree`, `.single`                                            | boolean                                           | unset                       | File-tree visibility and single-patch view.                                                         |
-| `diffs.view`                                                       | `auto` \| `split` \| `unified`                    | unset                       | `auto` selects from terminal width.                                                                 |
-| `terminal.title`                                                   | boolean                                           | unset                       | Terminal title updates.                                                                             |
-| `terminal.copy_on_select`                                          | boolean                                           | unset; behaviorally ignored | Deprecated compatibility field.                                                                     |
-| `prompt.editor`                                                    | boolean                                           | unset                       | Adds active editor file or selection to prompt context.                                             |
-| `prompt.paste`                                                     | `compact` \| `full`                               | unset                       | Large-paste presentation.                                                                           |
-| `session.sidebar`                                                  | `auto` \| `hide`                                  | unset                       | `auto` shows the sidebar when width permits.                                                        |
-| `session.scrollbar`                                                | boolean                                           | unset                       | Transcript scrollbar.                                                                               |
-| `session.thinking`                                                 | `show` \| `hide`                                  | unset                       | Default reasoning visibility.                                                                       |
-| `session.grouping`                                                 | `auto` \| `none`                                  | unset                       | Related transcript-item grouping.                                                                   |
-| `hints.onboarding`, `debug.devtools`, `debug.timing`, `animations` | boolean                                           | unset                       | Guidance, diagnostics, and animation switches.                                                      |
-| `mouse`                                                            | boolean                                           | `true`                      | Terminal mouse capture.                                                                             |
+| Field path                                                         | Exact type or closed values                       | Default               | Operational remark                                                                                  |
+| ------------------------------------------------------------------ | ------------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------- |
+| `theme.name`                                                       | string                                            | unset                 | Discovered theme ID.                                                                                |
+| `theme.mode`                                                       | `system` \| `dark` \| `light`                     | unset                 | `system` follows the terminal.                                                                      |
+| `keybinds.<command>`                                               | key-sequence override                             | unset                 | The supported command names and default bindings are owned by `packages/tui/src/config/keybind.ts`. |
+| `plugins[]`                                                        | string \| `{ package: string, options?: record }` | unset                 | TUI-side plugin directives, separate from Core runtime plugins.                                     |
+| `leader.timeout`                                                   | positive integer milliseconds                     | `2000`                | Wait time after the leader key.                                                                     |
+| `scroll.speed`                                                     | number `>= 0.001`                                 | unset                 | Distance per scroll-input tick.                                                                     |
+| `scroll.acceleration`                                              | boolean                                           | unset                 | Repeated-input acceleration.                                                                        |
+| `attention.enabled`, `.notifications`, `.sound`                    | boolean                                           | `true`                | Master alerts, system notifications, and attention sound.                                           |
+| `attention.volume`                                                 | number `0..1`                                     | `0.4`                 | Attention-sound volume.                                                                             |
+| `attention.sound_pack`                                             | string                                            | `ycoding.default`     | Active sound-pack ID.                                                                               |
+| `attention.sounds.<event>`                                         | string                                            | unset                 | Event is `default`, `question`, `permission`, `error`, `done`, or `subagent_done`.                  |
+| `diffs.wrap`                                                       | `word` \| `none`                                  | unset                 | Diff line wrapping.                                                                                 |
+| `diffs.tree`, `.single`                                            | boolean                                           | unset                 | File-tree visibility and single-patch view.                                                         |
+| `diffs.view`                                                       | `auto` \| `split` \| `unified`                    | unset                 | `auto` selects from terminal width.                                                                 |
+| `terminal.title`                                                   | boolean                                           | unset                 | Terminal title updates.                                                                             |
+| `terminal.copy_on_select`                                          | boolean                                           | `true` except Windows | Copy the mouse selection when it is released.                                                       |
+| `prompt.editor`                                                    | boolean                                           | unset                 | Adds active editor file or selection to prompt context.                                             |
+| `prompt.paste`                                                     | `compact` \| `full`                               | unset                 | Large-paste presentation.                                                                           |
+| `session.sidebar`                                                  | `auto` \| `hide`                                  | unset                 | `auto` shows the sidebar when width permits.                                                        |
+| `session.scrollbar`                                                | boolean                                           | unset                 | Transcript scrollbar.                                                                               |
+| `session.thinking`                                                 | `show` \| `hide`                                  | unset                 | Default reasoning visibility.                                                                       |
+| `session.grouping`                                                 | `auto` \| `none`                                  | unset                 | Related transcript-item grouping.                                                                   |
+| `hints.onboarding`, `debug.devtools`, `debug.timing`, `animations` | boolean                                           | unset                 | Guidance, diagnostics, and animation switches.                                                      |
+| `mouse`                                                            | boolean                                           | `true`                | Terminal mouse capture.                                                                             |
 
 Attention sound names are `default`, `question`, `permission`, `error`, `done`, and `subagent_done`.
 
-`terminal.copy_on_select` is deprecated and behaviorally ignored. Passive mouse selection highlights text only. Copy the active selection with `Ctrl+C` on every supported platform or `Cmd+C` on macOS; press `Esc` to clear it. Selection copy consumes `Ctrl+C` and cannot exit the application. Without a selection, `Ctrl+C` keeps its prompt behavior and requires two presses to exit from an empty prompt; `Esc` never exits YCoding.
+`terminal.copy_on_select` controls copy-on-select. When enabled (the default except on Windows), releasing a mouse selection copies it; when disabled, use `Ctrl+C` on every supported platform or `Cmd+C` on macOS, and press `Esc` to clear the selection. Selection copy consumes `Ctrl+C` and cannot exit the application. Without a selection, `Ctrl+C` keeps its prompt behavior and requires two presses to exit from an empty prompt; `Esc` never exits YCoding.
 
 `keybinds` is a record of command names to key sequences. The complete current key map lives in `packages/tui/src/config/keybind.ts`; that file is authoritative when bindings are added or renamed.
 
@@ -986,12 +1072,15 @@ Stable operator-facing variables:
 | `YCODING_SIMULATE`               | Enable simulation backend behavior.                        |
 | `YCODING_GIT_BASH_PATH`          | Windows Git Bash path.                                     |
 | `YCODING_FILEWATCHER_DISABLE`    | Disable filesystem watcher.                                |
-| `YCODING_DISABLE_FILEWATCHER`    | Filesystem-watcher compatibility alias.                    |
+| `YCODING_DISABLE_FILEWATCHER`    | Alternate filesystem-watcher disable switch.               |
 | `YCODING_DISABLE_FFF`            | Disable the FFF filesystem backend.                        |
 | `YCODING_WEBSEARCH_PROVIDER`     | Select web-search provider.                                |
 | `YCODING_TERMINAL`               | Override terminal identity used by shell and PTY behavior. |
+| `YCODING_REMOTE_URL`             | Relay origin used by the `ycoding remote` commands.        |
 
 Build, packaging, test, and internal diagnostic variables are not stable end-user configuration. Examples include `YCODING_VERSION`, `YCODING_CHANNEL`, native-library paths, Drive simulation variables, and the internal managed-service startup-error file.
+
+`YCODING_REMOTE_URL` is a relay origin: HTTPS only, except that plain HTTP is accepted for `localhost`, `127.0.0.1`, and `[::1]` development. It must not carry credentials, a query, a fragment, or a path. A `--relay` flag takes precedence over the environment, which takes precedence over the origin stored by `ycoding remote enroll`. Device credentials are bound to the enrolled origin, so an override that changes the origin is refused before any credential is sent.
 
 ## Reload behavior
 
@@ -1005,9 +1094,9 @@ CLI/TUI `cli.json` updates are serialized, written atomically through a temporar
 
 ## Troubleshooting
 
-- A config file containing a removed key is ignored in full; inspect warning logs for the exact keys.
+- A config file containing a rejected key is ignored in full; inspect warning logs for the exact keys.
 - Invalid JSON/JSONC or a failed file substitution causes that document to be skipped.
 - `instructions` is accepted but currently inactive; use `AGENTS.md` or skills.
-- `tui.json`, `kv.json`, legacy `config.json`, and project `.ycoding/tui.json` are not read.
+- `tui.json`, `kv.json`, `config.json`, and project `.ycoding/tui.json` are not read.
 - A managed-service port conflict is not fixed by deleting session data. Change the channel service config port or use `ycoding --standalone`.
 - Run with `--log-level all` and `YCODING_PRINT_LOGS=1` when investigating configuration discovery.

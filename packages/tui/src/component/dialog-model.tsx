@@ -9,6 +9,8 @@ import { DialogVariant } from "./dialog-variant"
 import * as fuzzysort from "fuzzysort"
 import { useConnected } from "./use-connected"
 import { useData } from "../context/data"
+import { useToast } from "../ui/toast"
+import { errorMessage } from "../util/error"
 
 export type DialogModelSelection = {
   providerID: string
@@ -37,12 +39,14 @@ export function completeModelSelection(input: {
 
 export function DialogModel(props: {
   providerID?: string
+  sessionID?: string
   order?: readonly { providerID: string; modelID: string }[]
   onComplete?: (result: DialogModelResult) => void
 }) {
   const local = useLocal()
   const data = useData()
   const dialog = useDialog()
+  const toast = useToast()
   const { themeV2 } = useTheme().contextual("elevated")
   const [query, setQuery] = createSignal("")
   let settled = false
@@ -55,6 +59,29 @@ export function DialogModel(props: {
   const connected = useConnected()
   const providers = createMemo(() => new Map((data.location.provider.list() ?? []).map((item) => [item.id, item])))
   const models = createMemo(() => data.location.model.list() ?? [])
+  // A provider with several stored profiles names the active one on every row, so the selector
+  // states which account a chosen model would run as. A single profile stays unnamed.
+  const profiles = createMemo(() => {
+    const byProvider = new Map<string, { active?: string; count: number }>()
+    const location = data.location.default()
+    for (const provider of data.location.provider.list(location) ?? []) {
+      const integrationID = provider.integrationID ?? provider.id
+      const credentials = (data.location.integration.list(location) ?? [])
+        .filter((integration) => integration.id === integrationID)
+        .flatMap((integration) => integration.connections)
+        .filter((connection) => connection.type === "credential")
+      if (credentials.length === 0) continue
+      byProvider.set(provider.id, {
+        count: credentials.length,
+        active: credentials.find((connection) => connection.active)?.label,
+      })
+    }
+    return byProvider
+  })
+  const profileLabel = (providerID: string) => {
+    const profile = profiles().get(providerID)
+    return profile && profile.count > 1 ? profile.active : undefined
+  }
 
   const showExtra = createMemo(() => connected() && !props.providerID)
 
@@ -115,7 +142,11 @@ export function DialogModel(props: {
                 : model.capabilities.tools
                   ? "tools"
                   : undefined,
-            category: connected() ? (provider?.name ?? model.providerID) : undefined,
+            category: connected()
+              ? profileLabel(model.providerID)
+                ? `${provider?.name ?? model.providerID} · ${profileLabel(model.providerID)}`
+                : (provider?.name ?? model.providerID)
+              : undefined,
             categoryView:
               model.enabled || !connected() ? undefined : (
                 <box height={1}>
@@ -210,7 +241,11 @@ export function DialogModel(props: {
       ))
       return
     }
-    local.model.set({ providerID, modelID }, { recent: true })
+    local.model
+      .select({ providerID, modelID }, { sessionID: props.sessionID })
+      .catch((error: unknown) =>
+        toast.show({ title: "Model switch needs attention", message: errorMessage(error), variant: "warning" }),
+      )
     const list = local.model.variant.list()
     const cur = local.model.variant.current()
     if (cur && list.includes(cur)) {
@@ -218,10 +253,19 @@ export function DialogModel(props: {
       return
     }
     if (list.length > 0) {
-      dialog.replace(() => <DialogVariant />)
+      dialog.replace(() => <DialogVariant onSelect={(variant) => void selectVariant(providerID, modelID, variant)} />)
       return
     }
     dialog.clear()
+  }
+
+  function selectVariant(providerID: string, modelID: string, variant: string) {
+    dialog.clear()
+    return local.model
+      .select({ providerID, modelID, variant }, { sessionID: props.sessionID })
+      .catch((error: unknown) =>
+        toast.show({ title: "Model switch needs attention", message: errorMessage(error), variant: "warning" }),
+      )
   }
 
   return (

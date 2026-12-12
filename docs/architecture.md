@@ -1,8 +1,6 @@
 # Architecture
 
-Status: **implemented**
-
-This document describes the current TUI-only package boundaries and runtime flow. Exact public shapes remain owned by `packages/schema` and `packages/protocol`.
+This document specifies the current package boundaries and runtime flow. Exact public shapes remain owned by `packages/schema` and `packages/protocol`.
 
 ## Workspace boundary
 
@@ -19,14 +17,18 @@ The active package set is explicit and enforced by `script/ycoding-workspace.ts`
 - `httpapi-codegen`
 - `plugin`
 - `protocol`
+- `remote`
 - `schema`
 - `script`
 - `server`
 - `simulation`
 - `tui`
 - `ui`
+- `apps/web` (`@ycoding-ai/web`)
 
-Desktop, browser, console, website, statistics, hosted-application, and legacy SDK packages are outside the product boundary and must not be restored accidentally.
+The terminal application and the SolidJS browser client share one local execution runtime. Console, statistics, hosted-agent execution, and legacy SDK packages are outside the product boundary.
+
+`infra/cloudflare/` is deployment infrastructure outside the Bun workspace. It owns edge authentication, device metadata, and the relay transport. It imports no Core or Server implementation and has no model, shell, repository, or tool execution authority.
 
 ## Dependency direction
 
@@ -50,8 +52,18 @@ Rules:
 - CLI owns the executable, local-service discovery, build, packaging, and TUI startup.
 - TUI owns presentation and interaction, never canonical durable state.
 - UI provides reusable theme and presentation primitives used by the TUI.
+- Remote owns the closed relay envelopes and device-authentication request shapes shared by the CLI, browser, and edge relay. It does not redefine local Session semantics.
+- Web owns the responsive browser presentation and curated public content. It must not import Core or Server implementation code.
 
-Client and TUI code must not import Core or Server implementation modules to mutate durable state.
+Client, TUI, and Web code must not import Core or Server implementation modules to mutate durable state.
+
+### Remote presentation boundary
+
+The local CLI connects outbound to the relay and maps a fixed set of operations onto the existing authenticated local service. A local user selects which Sessions to share. A browser cannot supply an arbitrary local URL, HTTP method, filesystem path, or Location header to this bridge.
+
+The edge authenticates browser users and enrolled devices separately, checks ownership and the advertised Session set, and routes bounded frames. D1 owns authentication and device metadata, not conversation history or streamed tool/model output. Durable Session facts remain in the local runtime.
+
+The public build includes only curated `apps/web` content and the installer/configuration downloads exported by `script/build-web-assets.ts`. The engineering `docs` directory is not a public-site input.
 
 ## Package ownership
 
@@ -71,10 +83,15 @@ Owns:
 - durable subagent orchestration and autonomy;
 - skill discovery, activation, and session status;
 - project-artifact storage, validation, packaging, lifecycle, and accounting;
+- Location-scoped on-demand Markdown knowledge storage and derived offline graph export;
 - database schema, migrations, event history, and projections;
 - process-global and location-scoped runtime services.
 
+Core's ntfy attention observer is process-global so it can receive lifecycle events before a Session's Location services are warm. For each Session it resolves the Location-scoped configuration, permission, and HTTP delivery services; the observer owns no cross-Location delivery authority. Global MCP forms remain local TUI desktop/sound attention and do not enter remote ntfy delivery.
+
 Core remains independent of any specific UI.
+
+`Memory.Service` derives repository identity from the canonical Git common directory so linked worktrees share one collection, reads current configuration lazily, and owns concept validation, bounded retrieval, compare-and-swap writes, and derived files. Shared knowledge uses a separate collection under the same configured base. The built-in `memory` tool applies permissions and Session file-mutation guardrails before calling that service. It imports no UI package and exposes no separate HTTP group or hosted application. See [workspace memory](./memory.md).
 
 ### `packages/protocol`
 
@@ -133,6 +150,12 @@ The TUI keeps bounded read models. It does not own canonical Session state.
 - `packages/simulation`: deterministic runtime and provider simulation.
 - `packages/script`: shared build and release helpers.
 
+### Remote ingress infrastructure
+
+`infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId`; the smoke implementation fixes those identifiers and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory.
+
+The local outbound WebSocket client is process-owned in `packages/cli`. It is transport-only and opt-in for the smoke protocol. Core remains the owner of durable Sessions, Location-scoped execution, tools, filesystem access, and model calls; the TUI remains a client and never owns the remote connection's agent Session.
+
 ## Runtime flow
 
 ```text
@@ -151,6 +174,8 @@ terminal input
   -> bounded TUI read model
   -> terminal render
 ```
+
+The optional development relay adds an outbound edge after local process startup. It does not replace any step in this runtime flow and carries no Session, prompt, tool, shell, or model payload in the smoke milestone.
 
 Prompt admission and provider execution are separate. A prompt is admitted durably before the process-local coordinator wakes execution. One Session is serialized locally; different Sessions may run concurrently.
 
@@ -188,9 +213,9 @@ The TUI applies events to a Solid store and reconciles canonical Client reads. A
 
 ## Constraints
 
-- Removed legacy runtime paths are not part of the product.
+- The product includes only current runtime paths.
 - One logical model step has one explicit provider stream call except documented compaction recovery.
-- Session execution ownership remains process-local until clustering is implemented explicitly.
+- Session execution ownership is process-local.
 - Public HTTP contracts come from Protocol and Schema, not handler-local types.
 - Durable state remains replayable; caches and projections remain rebuildable.
 - TUI Session eviction releases complete resident transcript payloads; canonical reload rebuilds them.

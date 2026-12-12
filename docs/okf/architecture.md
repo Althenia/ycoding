@@ -1,7 +1,7 @@
 ---
 type: Architecture
 title: Package Architecture and Dependency Direction
-description: YCoding enforces a TUI-only package graph with directed Schema-to-Core/Protocol-to-Server
+description: YCoding enforces a terminal-first package graph with directed Schema-to-Core/Protocol-to-Server
   dependencies and explicit state scopes.
 tags:
 - packages
@@ -45,7 +45,7 @@ Terminal input flows through Client request, Protocol operation, Server handler,
 
 ## Workspace Boundary
 
-The active package set is explicit and enforced by script/ycoding-workspace.ts.[^arch-doc] Desktop, browser, console, website, statistics, hosted-application, and legacy SDK packages are outside the product boundary and must not be restored.[^contrib]
+The active package set is explicit and enforced by script/ycoding-workspace.ts.[^arch-doc] Electron, browser-product, console, website, statistics, hosted-application, and legacy SDK packages are outside the product boundary and must not be restored.[^contrib]
 
 ## Authority Order
 

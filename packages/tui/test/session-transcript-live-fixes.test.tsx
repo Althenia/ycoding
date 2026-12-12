@@ -467,6 +467,25 @@ const longBubbleTranscript = [
   },
 ] as SessionMessageInfo[]
 
+/**
+ * An ordinary multi-line prompt. A one-line preview discarded everything after
+ * the first newline, so the reader could not see the prompt they had sent even
+ * though the bubble had room for every line.
+ */
+const multilinePromptLines = [
+  "I found following bugs please find root causes and fix all the issues:",
+  "- when retry occurs and I press esc to cancel, the status hangs at cooking",
+  "- user chat bubble text was truncated as well",
+]
+const multilinePromptTranscript = [
+  {
+    id: "msg_user_multiline",
+    type: "user",
+    text: multilinePromptLines.join("\n"),
+    time: { created: 1 },
+  },
+] as SessionMessageInfo[]
+
 const oversizedMarkdownPrompt = Array.from(
   { length: 40 },
   (_, index) =>
@@ -1232,6 +1251,38 @@ test("collapses file edit results before expanding the board diff grid", async (
   }
 }, 60_000)
 
+test("renders every line of an ordinary multi-line user prompt", async () => {
+  const screen = await renderScreen({
+    ...DESIGN_VIEWPORT,
+    args: { sessionID },
+    route: routeFor(multilinePromptTranscript),
+    settle: multilinePromptLines[0]!,
+  })
+
+  try {
+    // The bubble wraps, so a source line is not a contiguous rendered string. Removing the
+    // border glyphs and normalizing whitespace is what makes "did the reader see this line"
+    // checkable across wrapped rows.
+    const lines = screen.lines().map((line) => transcriptSlice(line, DESIGN_VIEWPORT.width))
+    const flat = lines
+      .join("\n")
+      .replace(/[│╭╮╰╯]/g, " ")
+      .replace(/\s+/g, " ")
+    for (const line of multilinePromptLines) expect(flat).toContain(line.replace(/\s+/g, " "))
+    // A prompt inside the row budget is shown whole. The composer placeholder also contains an
+    // ellipsis, so the bubble body is what must be free of the truncation marker.
+    const body = lines
+      .slice(
+        lines.findIndex((line) => line.includes("╭")),
+        lines.findLastIndex((line) => line.includes("╰")) + 1,
+      )
+      .join("\n")
+    expect(body).not.toContain("…")
+  } finally {
+    await screen.dispose()
+  }
+}, 60_000)
+
 test("renders intrinsic rounded user bubbles without crossing their border at supported widths", async () => {
   const viewports = [NARROW_VIEWPORT, { width: 100, height: 30 }, DESIGN_VIEWPORT, DESIGN_VIEWPORT_WIDE]
   const widths: Array<{ viewport: number; short: number; long: number; maximum: number }> = []
@@ -1264,7 +1315,7 @@ test("renders intrinsic rounded user bubbles without crossing their border at su
   })
 }, 60_000)
 
-test("bounds a pasted multi-section Markdown user prompt without delaying later transcript rows", async () => {
+test("renders a pasted multi-section Markdown user prompt at full height", async () => {
   const screen = await renderScreen({
     ...NARROW_VIEWPORT,
     args: { sessionID },
@@ -1274,31 +1325,76 @@ test("bounds a pasted multi-section Markdown user prompt without delaying later 
 
   try {
     const lines = () => screen.lines().map((line) => transcriptSlice(line, NARROW_VIEWPORT.width))
-    const scroll = async (direction: "up" | "down") => {
-      const deadline = Date.now() + 2_000
-      while (Date.now() < deadline) {
-        await screen.mouse.scroll(8, 12, direction, { delayMs: 10 })
-        const viewport = screen.scrollbox()
-        const target = direction === "up" ? 0 : Math.max(0, (viewport?.scrollHeight ?? 0) - (viewport?.viewport.height ?? 0))
-        const text = direction === "up" ? "## Section 01" : "Follow-up prompt remains visible"
-        if (viewport?.scrollTop === target && screen.frame().includes(text)) return
+    const viewport = screen.scrollbox()
+    expect(viewport).toBeDefined()
+    await stableFrame(screen)
+    // The complete message paints far more rows than the former 10-row preview budget. A capped
+    // bubble plus the follow-up prompt fits the viewport; this content does not.
+    expect(viewport!.scrollHeight).toBeGreaterThan(viewport!.viewport.height * 2)
+
+    const body = () => {
+      const rows = lines()
+      const top = rows.findIndex((line) => line.includes("╭") && line.includes("╮"))
+      const bottom = rows.findLastIndex((line) => line.includes("╰") && line.includes("╯"))
+      return rows.slice(top, bottom + 1).join("\n")
+    }
+    // Full height is not silent truncation: the message bubble must not paint the preview
+    // ellipsis. Scope to the bubble because the composer placeholder always ends in one.
+    expect(body()).not.toContain("…")
+
+    const reachable = async (text: string) => {
+      // Re-read the scrollbox each pass: a terminal resize replaces the renderable, and a stale
+      // reference would keep reporting the pre-resize scroll extent.
+      for (let pass = 0; pass < 400; pass++) {
+        const current = screen.scrollbox()
+        if (!current) return false
+        const maxTop = Math.max(0, current.scrollHeight - current.viewport.height)
+        const top = Math.min(pass * 8, maxTop)
+        current.scrollTo(top)
+        await stableFrame(screen)
+        if (lines().some((line) => line.includes(text))) return true
+        if (top >= maxTop) return false
       }
-      throw new Error(`transcript did not finish scrolling ${direction}`)
+      return false
     }
 
-    expect(lines().some((line) => line.includes("Follow-up prompt remains visible"))).toBe(true)
-    await scroll("up")
-    const before = bubbleBounds(lines(), "## Section 01")
-    await scroll("down")
-    await scroll("up")
-    const after = bubbleBounds(lines(), "## Section 01")
+    // The last pasted section and the following message both remain reachable by scrolling.
+    if (!(await reachable("## Section 40"))) throw new Error("unreachable: ## Section 40")
+    if (!(await reachable("Follow-up prompt remains visible"))) throw new Error("unreachable: follow-up")
 
-    expect(before.bottom - before.top + 1).toBeLessThanOrEqual(6)
-    expect({ ...after, top: 0, bottom: 0 }).toEqual({ ...before, top: 0, bottom: 0 })
+    // Widening the terminal keeps the whole message: wrapping reflows and no remainder is dropped.
+    // The rail docks at this width, so the transcript slice must widen with it.
+    const widenedWidth = NARROW_VIEWPORT.width + 40
+    screen.renderer.resize(widenedWidth, NARROW_VIEWPORT.height)
+    await stableFrame(screen)
+    const widenedLines = () => screen.lines().map((line) => transcriptSlice(line, widenedWidth))
+    const widenedBody = () => {
+      const rows = widenedLines()
+      const top = rows.findIndex((line) => line.includes("╭") && line.includes("╮"))
+      const bottom = rows.findLastIndex((line) => line.includes("╰") && line.includes("╯"))
+      return rows.slice(top, bottom + 1).join("\n")
+    }
+    expect(widenedBody()).not.toContain("…")
+    const reachableWidened = async (text: string) => {
+      for (let pass = 0; pass < 400; pass++) {
+        const current = screen.scrollbox()
+        if (!current) return false
+        const maxTop = Math.max(0, current.scrollHeight - current.viewport.height)
+        const top = Math.min(pass * 8, maxTop)
+        current.scrollTo(top)
+        await stableFrame(screen)
+        if (widenedLines().some((line) => line.includes(text))) return true
+        if (top >= maxTop) return false
+      }
+      return false
+    }
+    if (!(await reachableWidened("## Section 01"))) throw new Error("unreachable-widened: ## Section 01")
+    if (!(await reachableWidened("Follow-up prompt remains visible")))
+      throw new Error("unreachable-widened: follow-up")
   } finally {
     await screen.dispose()
   }
-}, 60_000)
+}, 90_000)
 
 test("renders only truthful icon receipts at the lower-right of outbound user bubbles", async () => {
   const screen = await renderScreen({
@@ -1581,6 +1677,22 @@ async function waitForFrame(frame: () => string, text: string) {
     await Bun.sleep(20)
   }
   throw new Error(`screen did not settle on ${text}`)
+}
+
+/**
+ * Waits until the captured frame stops changing. Scroll clamping and the repaint that follows
+ * it land on different ticks, so a measurement taken right after the scroll can read a
+ * half-painted frame.
+ */
+async function stableFrame(screen: { frame: () => string }) {
+  const deadline = Date.now() + 2_000
+  let previous = screen.frame()
+  while (Date.now() < deadline) {
+    await Bun.sleep(30)
+    const current = screen.frame()
+    if (current === previous) return
+    previous = current
+  }
 }
 
 async function renderMeasuredScreen(input: {

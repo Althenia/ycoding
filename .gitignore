@@ -2,8 +2,11 @@
 node_modules
 .worktrees
 .sst
+.wrangler/
 .env
 .env.local
+.dev.vars
+.dev.vars.*
 .idea
 .vscode
 .codex
@@ -47,3 +50,7 @@ service-*.json
 
 .aphrodite
 output/
+.playwright-cli/
+
+__pycache__/
+*.pyc

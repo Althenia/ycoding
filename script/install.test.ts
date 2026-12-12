@@ -233,6 +233,25 @@ exec /bin/mv "$@"
     expect(unsupportedResult.stderr).toContain("Unsupported platform: linux-arm64")
     expect(await Bun.file(path.join(unsupported.fixture, "curl-called")).exists()).toBe(false)
   })
+
+  test("rejects the removed --office flag instead of installing a desktop app", async () => {
+    const fixture = await setup()
+    const result = await runInstaller(fixture, {}, ["--office"])
+
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("Unknown argument: --office")
+    expect(await Bun.file(path.join(fixture.fixture, "curl-called")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
+  })
+
+  test("rejects an unsupported argument instead of installing less than asked", async () => {
+    const fixture = await setup()
+    const result = await runInstaller(fixture, {}, ["--ofice"])
+
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("Unknown argument: --ofice")
+    expect(await Bun.file(path.join(fixture.fixture, "curl-called")).exists()).toBe(false)
+  })
 })
 
 async function setup(platform: { system: string; machine: string } = { system: "Darwin", machine: "arm64" }) {
@@ -295,8 +314,12 @@ esac
   return { home, fixture, tmp, asset, path: `${bin}:/usr/bin:/bin` }
 }
 
-async function runInstaller(fixture: Awaited<ReturnType<typeof setup>>, environment: Record<string, string> = {}) {
-  const child = Bun.spawn(["/bin/sh", installer], {
+async function runInstaller(
+  fixture: Awaited<ReturnType<typeof setup>>,
+  environment: Record<string, string> = {},
+  args: string[] = [],
+) {
+  const child = Bun.spawn(["/bin/sh", installer, ...args], {
     env: {
       HOME: fixture.home,
       SHELL: "/bin/zsh",

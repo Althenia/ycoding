@@ -60,6 +60,7 @@ import { useEditorContext } from "../../context/editor"
 import { openEditor } from "../../editor"
 import { useDialog } from "../../ui/dialog"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
+import { DialogSessionGoal } from "../../component/dialog-session-goal"
 import { DialogSessionSkills } from "../../component/dialog-session-skills"
 import { DialogSessionTerminals } from "../../component/dialog-session-terminals"
 import { SessionIsolatedBrowserCommand } from "../../component/dialog-session-browser"
@@ -124,6 +125,7 @@ import {
   autonomyModeLabel,
   createSessionAutonomyRefreshGuard,
   currentSessionAutonomy,
+  goalToggleAction,
   type SessionAutonomyResponse,
   yoloLevel,
 } from "../../util/session-autonomy"
@@ -456,8 +458,15 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         count: 1,
         elapsed: session() ? (Date.now() - session()!.time.created) / 1000 : undefined,
       } as const
+    // Durable execution status is the only truth about a running Session. Deriving readiness from
+    // messages alone reported "ready" while a drain worked between steps, with no open assistant
+    // message, so the header invited a prompt the Session could not take yet.
+    const running = data.session.status(route.sessionID) === "running"
     const message = messages().findLast((item) => item.type === "assistant" && !item.time.completed)
-    if (message?.type === "assistant") {
+    // An open assistant row is a live step only while the Session is actually running. A step
+    // interrupted during retry backoff keeps its row open until the next prompt, and reading that
+    // row as activity pinned the header at "cooking" for an idle Session.
+    if (running && message?.type === "assistant") {
       const tool = message.content.find(
         (part) => part.type === "tool" && (part.state.status === "streaming" || part.state.status === "running"),
       )
@@ -466,10 +475,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         return { type: "thinking", startedAt: message.time.created } as const
       return { type: "working", startedAt: message.time.created } as const
     }
-    // Durable execution status is the only truth about a running Session. Deriving readiness from
-    // messages alone reported "ready" while a drain worked between steps, with no open assistant
-    // message, so the header invited a prompt the Session could not take yet.
-    if (data.session.status(route.sessionID) === "running") return { type: "working" } as const
+    if (running) return { type: "working" } as const
     const latest = messages().findLast((item) => item.type === "assistant")
     if (latest?.type === "assistant" && latest.error?.type.startsWith("provider."))
       return { type: "provider-error", message: safeProviderErrorMessage(latest.error.message) } as const
@@ -498,13 +504,18 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   })
   const headerVariant = createMemo(() => session()?.model?.variant ?? headerMessage()?.model.variant)
   const pendingHeaderModel = createMemo(() => {
-    const selected = local.model.current()
+    // While a switch is in flight, show the desired target as pending progress. The durable Session
+    // model is still the active one until the switch settles.
+    const pending = local.model.pendingTarget(route.sessionID)
+    const selected = pending ?? local.model.current()
     if (!selected) return undefined
     const info = models().find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
     const name = info?.name ?? Locale.titlecase(selected.modelID.replaceAll("-", " "))
     return `${selected.providerID}/${name}`
   })
-  const pendingHeaderVariant = createMemo(() => local.model.variant.current())
+  const pendingHeaderVariant = createMemo(
+    () => local.model.pendingTarget(route.sessionID)?.variant ?? local.model.variant.current(),
+  )
   const headerAgent = createMemo(() => {
     const agent = session()?.agent ?? headerMessage()?.agent
     return agent ? Locale.titlecase(agent) : undefined
@@ -981,14 +992,21 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       id: "session.autonomy.goal.toggle",
       group: "Session",
       run: () => {
-        const isActive = autonomy().goal?.status === "active"
-        if (isActive) {
+        const action = goalToggleAction(autonomy())
+        if (action.type === "stop") {
           updateAutonomy({ goal: null })
-        } else {
-          const existing = autonomy().goal?.text
-          const text = existing?.trim() || "Autonomous goal"
-          updateAutonomy({ goal: text })
+          return
         }
+        if (action.type === "resume") {
+          updateAutonomy({ goal: action.text })
+          return
+        }
+        DialogSessionGoal.show(
+          dialog,
+          route.sessionID,
+          undefined,
+          (state) => acceptAutonomy(route.sessionID, state),
+        )
       },
     },
     {
@@ -2643,13 +2661,20 @@ function UserMessage(props: { message: SessionMessageUser }) {
   const renderer = useRenderer()
   const promptRef = usePromptRef()
   const skills = createMemo(() => promptSkillsFromMetadata(props.message.metadata))
-  const maxChars = createMemo(() => 3 * Math.max(20, Math.floor(ctx.width * 0.515) - 2))
-  const content = createMemo(() =>
-    segmentPromptSkills(
-      collapseToolOutput(props.message.text, 1, maxChars()).output,
-      skills(),
-    ),
-  )
+  // The bubble caps at 51.5% of the transcript width. Yoga clamps a `maxWidth` bubble's height to
+  // the container instead of growing with its wrapped content, which silently dropped the
+  // remainder of a long prompt. Capping the text's own width keeps the pill silhouette at every
+  // width while the bubble still grows to the complete message.
+  const intrinsicWidth = createMemo(() => {
+    // The bubble draws a border plus one column of padding on each side, so its usable text width
+    // is the 51.5% share minus those four columns.
+    const cap = Math.max(20, Math.floor(ctx.width * 0.515) - 4)
+    const longest = props.message.text
+      .split("\n")
+      .reduce((widest, line) => Math.max(widest, Math.min(cap, stringWidth(line))), 1)
+    return Math.min(cap, longest)
+  })
+  const content = createMemo(() => segmentPromptSkills(props.message.text, skills()))
   const receipt = createMemo(() => {
     if (data.session.input.has(ctx.sessionID, props.message.id)) return { glyph: "◷", read: false }
     if (props.message.time.consumed !== undefined) return { glyph: "✓✓", read: true }
@@ -2680,7 +2705,6 @@ function UserMessage(props: { message: SessionMessageUser }) {
           paddingBottom={0}
           paddingLeft={1}
           paddingRight={1}
-          maxWidth="51.5%"
           border
           borderStyle="rounded"
           // The rounded border is drawn in the bubble's own fill colour, so it reads as a pill
@@ -2692,7 +2716,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
           flexDirection="column"
           flexShrink={0}
         >
-          <text wrapMode="word" fg={themeV2.text.default}>
+          <text wrapMode="word" fg={themeV2.text.default} width={intrinsicWidth()}>
             <For each={content()}>
               {(part) => (
                 <Show when={part.type === "skill"} fallback={part.value}>

@@ -70,6 +70,15 @@ fail() {
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
+# An unknown argument fails rather than being ignored, because silently accepting
+# a misspelled flag would install less than the user asked for.
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    *) fail "Unknown argument: $1" ;;
+  esac
+  shift
+done
+
 version=${YCODING_VERSION:-}
 if [ -z "$version" ]; then
   latest_url=$(curl --proto '=https' --proto-redir '=https' -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repository/releases/latest") ||
@@ -106,27 +115,33 @@ checksums="ycoding-$version-checksums.txt"
 release_url="https://github.com/$repository/releases/download/v$version"
 temporary=$(mktemp -d "${TMPDIR:-/tmp}/ycoding-install.XXXXXX") || fail "Failed to create a temporary directory"
 
+# Download the release asset and verify it against the release checksum file.
+fetch_verified() {
+  file=$1
+  curl --proto '=https' --proto-redir '=https' -fsSL -o "$temporary/$file" "$release_url/$file" ||
+    fail "Failed to download $file"
+  expected=$(awk -v wanted="$file" '
+    ($2 == wanted || $2 == "*" wanted) {
+      if (found) exit 2
+      print $1
+      found = 1
+    }
+    END { if (!found) exit 1 }
+  ' "$temporary/$checksums") || fail "Checksum file does not contain exactly one entry for $file"
+  printf '%s\n' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$' || fail "Checksum file contains an invalid SHA256 value"
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$temporary/$file" | awk '{ print $1 }')
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$temporary/$file" | awk '{ print $1 }')
+  else
+    fail "sha256sum or shasum is required"
+  fi
+  [ "$actual" = "$expected" ] || fail "Checksum verification failed for $file"
+}
+
 curl --proto '=https' --proto-redir '=https' -fsSL -o "$temporary/$checksums" "$release_url/$checksums" || fail "Failed to download $checksums"
-curl --proto '=https' --proto-redir '=https' -fsSL -o "$temporary/$asset" "$release_url/$asset" || fail "Failed to download $asset"
-
-expected=$(awk -v file="$asset" '
-  ($2 == file || $2 == "*" file) {
-    if (found) exit 2
-    print $1
-    found = 1
-  }
-  END { if (!found) exit 1 }
-' "$temporary/$checksums") || fail "Checksum file does not contain exactly one entry for $asset"
-printf '%s\n' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$' || fail "Checksum file contains an invalid SHA256 value"
-
-if command -v sha256sum >/dev/null 2>&1; then
-  actual=$(sha256sum "$temporary/$asset" | awk '{ print $1 }')
-elif command -v shasum >/dev/null 2>&1; then
-  actual=$(shasum -a 256 "$temporary/$asset" | awk '{ print $1 }')
-else
-  fail "sha256sum or shasum is required"
-fi
-[ "$actual" = "$expected" ] || fail "Checksum verification failed for $asset"
+fetch_verified "$asset"
 
 tar -tzf "$temporary/$asset" >"$temporary/entries" || fail "Failed to inspect $asset"
 entries=$(LC_ALL=C sort "$temporary/entries")

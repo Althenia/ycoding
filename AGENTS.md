@@ -5,7 +5,10 @@
 - This repository is the YCoding product and source of truth.
 - The default branch is `main`.
 - Maintain one current runtime. Do not restore removed session, configuration, plugin, SDK, package, event, or TUI compatibility paths unless the user explicitly requests a migration design.
-- The TUI is the only product, release, and behavior surface. Do not restore desktop, web, console, or website packages.
+- The TUI is the primary product, release, and behavior surface.
+- Maintain `apps/web` as a SolidJS/Vite presentation client and curated public site; keep execution in the local runtime. Keep Core and Server imports out of browser code.
+- Use `packages/remote` for the closed remote transport contract; enforce authenticated user/device ownership and explicit local Session sharing before forwarding controls.
+- Publish user-facing content only. Do not automatically publish engineering `docs`, internal topology, task plans, or private configuration into the web build.
 - Durable sessions, explicit autonomy, durable background subagents, session skills, project artifacts, Session-wide guardrails, provider-efficient caching, and normalized provider usage are current product contracts.
 - Historical upstream material never overrides current code, tests, Schema, Protocol, or root `docs`.
 
@@ -40,7 +43,10 @@ Update documentation in the same change when behavior changes.
 - Public API or schema: update the relevant `specs/v2` contract and regenerate clients/OpenAPI through the owning command.
 - Contributor invariants or required verification: update this file or the relevant package `AGENTS.md`.
 
-Never describe a proposal, historical plan, or incomplete implementation as current behavior. Use explicit statuses: implemented, partial, proposed, or historical.
+- Write product documentation as specifications of current behavior, configuration, interfaces, constraints, and examples.
+- Describe the current contract directly; omit change-history narration such as “no longer uses,” “previously,” or “has been removed.” Keep migration instructions and release history in their dedicated documents.
+- Do not add implementation-status banners, progress labels, delivery ledgers, or test-run tracking to product documentation. Keep delivery evidence and unfinished work in the task's tracking artifacts.
+- State functional limitations in the relevant specification section. Never present proposals, historical plans, or unverified behavior as current capabilities; keep proposals separate from current product guides.
 
 ## Generated content and dependency boundaries
 
@@ -198,6 +204,7 @@ const table = sqliteTable("session", {
 - Unit tests verify requests, responses, branching, ordering, processing, and state transitions with mocked external boundaries while running the implementation under test. Real browsers, listening servers, and packaged executables belong to explicitly named integration/E2E suites and commands, not unit-test commands. Preserve both kinds of evidence; never describe a mixed package-wide suite as unit-only.
 - Browser service/tool and dialog unit checks run with `bun run test:unit:browser`; real Core/Server/TUI browser checks run separately with `bun run test:integration:browser` on macOS arm64 with installed Chrome 152. The latter fails when its required environment is unavailable. Schema/Protocol/Client contract suites remain separate affected-package checks.
 - Run affected package typechecks. Run root `bun run typecheck`, `bun run lint`, and `bun run lint:effect-patterns` when the change crosses their scope.
+- Run `bun run check:cloudflare` after changing `infra/cloudflare`, its generated Worker types, Wrangler configuration, or Cloudflare validation scripts. Regenerate `infra/cloudflare/worker-configuration.d.ts` only with `bun run generate:cloudflare-types`.
 - TUI-visible changes require a TUI render, component, integration, or smoke test that proves the actual displayed behavior.
 - Before claiming completion, inspect `git diff`, run the relevant tests, and report exact commands and outcomes.
 
@@ -219,7 +226,7 @@ const table = sqliteTable("session", {
 - An explicit `queue` input remains pending until the Session would otherwise become idle; promote one queued input at that boundary, then reevaluate continuation before promoting another.
 - Promoting any new user input resets the selected agent's step allowance; a batch of steers resets it once.
 - One step is one logical LLM call; its durable record covers only the model-visible span. Do not use “provider turn”, and do not use bare “turn” for a single call. “Turn” is reserved for the future assistant-turn unit containing all steps from prompt promotion until the session would go idle.
-- Every logical Step that publishes `Step.Started` publishes exactly one terminal `Step.Ended` or `Step.Failed`, including malformed provider settlement and non-LLM stream failures.
+- Every logical Step that publishes `Step.Started` publishes exactly one terminal `Step.Ended` or `Step.Failed`, including malformed provider settlement, non-LLM stream failures, and interruption during provider retry backoff.
 - A settled terminal Step with no non-whitespace assistant text and no local-tool continuation gets exactly one additional text-only recovery Step; recovery has no tools, no synthetic prompt, and cannot start a third Step.
 - Keep EventV2 replay owner claims separate from clustered Session execution ownership.
 - Keep the Instructions algebra and built-ins in `src/instructions`; keep instruction producers with their observed domains, and keep Session History selection plus `InstructionState` and `InstructionEntry` persistence Session-owned.

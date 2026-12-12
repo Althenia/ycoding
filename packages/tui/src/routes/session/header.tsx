@@ -60,7 +60,11 @@ const SEGMENT_HINT: Partial<Record<SessionHeaderSegmentKey, { command: string; v
   variant: { command: "variant.cycle", verb: "cycle" },
 }
 
-export function headerModelLabel(input: { providerID?: string; modelID?: string; name?: string }) {
+export function headerModelLabel(input: {
+  providerID?: string
+  modelID?: string
+  name?: string
+}) {
   const id = input.modelID ?? input.name ?? ""
   const resolvedName = input.name ?? Locale.titlecase(id.replaceAll("-", " "))
   return input.providerID ? `${input.providerID}/${resolvedName}` : resolvedName
@@ -334,7 +338,11 @@ function resolveIdentity(props: SessionHeaderIdentity): ResolvedSessionHeaderIde
     .model
     .list(session.location)
     ?.find((item) => item.providerID === sessionModel.providerID && item.id === sessionModel.id)
-  const modelLabel = headerModelLabel({ providerID: model?.providerID ?? sessionModel.providerID, modelID: sessionModel.id, name: model?.name })
+  const modelLabel = headerModelLabel({
+    providerID: model?.providerID ?? sessionModel.providerID,
+    modelID: sessionModel.id,
+    name: model?.name,
+  })
   return {
     ...props,
     agent: props.agent ?? (session.agent ? Locale.titlecase(session.agent) : undefined),

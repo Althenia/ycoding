@@ -1,8 +1,6 @@
 # Product direction
 
-Status: **implemented direction**
-
-YCoding is a standalone, TUI-only coding agent. This document defines maintained product scope; it is not a roadmap and does not promise unimplemented features.
+YCoding is a standalone coding agent. The terminal application is the primary supported surface; the responsive remote web client controls the same local runtime. This document specifies maintained product scope; it is not a roadmap and does not promise unimplemented features.
 
 ## Product identity
 
@@ -12,17 +10,32 @@ The product goal is a dependable, highly customizable coding-agent runtime with 
 
 ## Priorities
 
-### 1. TUI-only delivery
+### Concepts at a glance
 
-The terminal application is the sole product and release surface.
+| Concept                    | Purpose                                                                               | Read more                                            |
+| -------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| Session                    | Durable intent, history, pending input, and execution state.                          | [Runtime](./runtime.md)                              |
+| Location                   | The folder-scoped runtime environment for configuration, tools, and model resolution. | [Architecture](./architecture.md)                    |
+| Agent and subagent         | Configured behavior and durable background delegation with inherited limits.          | [Repository resources](./repository-resources.md)    |
+| Autonomy                   | Explicit control over automatic answers, approvals, and goal continuation.            | [Runtime](./runtime.md)                              |
+| Permission and guardrail   | Tool authority and family-wide review of high-impact actions.                         | [Operator guide](./guardrails-and-provider-usage.md) |
+| Skill and project artifact | Loadable guidance and managed reusable agent customization.                           | [Repository resources](./repository-resources.md)    |
+| Workspace memory           | Explicit linked knowledge, separate from transcripts and prompt caches.               | [Memory](./memory.md)                                |
+| Provider cache and quota   | Provider-owned reuse telemetry and read-only usage reporting.                         | [Provider efficiency](./provider-efficiency.md)      |
 
-Changes that affect sessions, prompts, tools, permissions, subagents, skills, project artifacts, cache diagnostics, or transcript history must be proven through the CLI/TUI path. Do not restore desktop, browser, console, website, or hosted-application products.
+### 1. Terminal-first delivery
+
+The terminal application is the primary product and release surface.
+
+Changes that affect sessions, prompts, tools, permissions, subagents, skills, project artifacts, cache diagnostics, or transcript history must be proven through the CLI/TUI path.
+
+Supported presentation surfaces are the terminal application and the SolidJS remote web client. The public site and remote client share `ycoding.althenia.app`. The browser and relay own no repository, shell, tool, model, or Session execution authority. There is no hosted-agent runtime, Electron shell, or native office client in the current product.
 
 ### 2. Current runtime architecture
 
-YCoding does not restore removed session, configuration, plugin, client, event, or TUI compatibility paths.
+Supported contracts are the current session, configuration, plugin, client, event, and TUI paths.
 
-New changes extend current contracts. Do not restore removed adapters, duplicate legacy event shapes, or add fallback parsing for obsolete configuration without a documented durable-data migration requirement.
+New changes extend current contracts; there is one current runtime. Changing stored data requires an explicit, tested migration.
 
 ### 3. Durable execution
 
@@ -74,14 +87,22 @@ OpenCode Zen and OpenCode Go remain named as such only because they are external
 
 The terminal executable is distributed as native release archives with SHA-256 checksums. Source archives are provided by GitHub Releases. The release workflow builds and smoke-tests native artifacts before publishing; a manual workflow run prepares artifacts without publishing a release. Each release ships its per-version notes at `docs/releases/v<version>.md`, which is also attached to the GitHub release.
 
-GitHub Pages publishes maintained YCoding documentation, the generated configuration JSON Schema, an example `ycoding.jsonc`, and the shell installer. The site is static documentation, not a separate application package. GitHub Pages must be enabled with GitHub Actions as its source before the public links become available.
+The public web build publishes a landing page, curated user documentation, a changelog, the generated configuration JSON Schema, an example `ycoding.jsonc`, and the shell installer. Public content contains usage, configuration, and troubleshooting guidance, not engineering architecture, internal infrastructure, database schemas, or implementation plans.
+
+### 9. Remote ingress boundary
+
+Remote access preserves the local runtime as the only execution authority. The Cloudflare Worker and its per-device Durable Object coordinate an outbound local-agent connection with authenticated browser clients. D1 stores authentication and device metadata, never conversation history, model reasoning, streamed output, or tool events.
+
+Remote control requires an authenticated user, an authenticated enrolled device, ownership of that device, and an explicitly shared local Session. The operation set is closed; clients cannot proxy arbitrary local requests. Uncertain mutation outcomes must not trigger automatic replay. Reconnection preserves Session identity and reconciles against the existing local durable history.
+
+The responsive layout reflows at desktop, tablet, and mobile breakpoints. Light and dark themes, keyboard-accessible approvals, bounded tool/terminal output, and an accessible composer are required on each surface. Offline mode never queues remote mutations.
 
 ## Compatibility policy
 
 - **Durable data:** preserve current data or provide an explicit tested migration.
 - **Protocol and client:** generated Client output must match the assembled public `HttpApi`.
 - **Plugins:** current contracts only; breaking changes require Schema, API, tests, and documentation updates.
-- **Configuration:** current Schema is authoritative; obsolete keys are not accepted through hidden fallback paths.
+- **Configuration:** current Schema is authoritative; rejected keys are not accepted through hidden fallback paths.
 - **External providers:** preserve provider-owned IDs, URLs, credentials, and names required for interoperability.
 
 ## Definition of complete

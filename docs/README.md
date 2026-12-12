@@ -19,50 +19,65 @@ A plan, deleted package, or stale generated file does not override current code.
 
 ## Index
 
-| Document                                               | Purpose                                                                                                |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
-| [`product-direction.md`](./product-direction.md)       | TUI-only product scope, priorities, and compatibility policy.                                          |
-| [`architecture.md`](./architecture.md)                 | Active package graph, ownership, runtime flow, and constraints.                                        |
-| [`runtime.md`](./runtime.md)                           | Implemented Session, autonomy, subagent, skill, artifact, cache, guardrail, provider-usage, and transcript behavior. |
-| [`browser-extension.md`](./browser-extension.md)       | Selected-tab Chrome bridge installation, isolation boundary, operations, and validation limits.       |
-| [`computer-use.md`](./computer-use.md)                 | Native computer capability, macOS iTerm/Finder boundary, helper development, packaging, and validation limits. |
-| [`tui-redesign-backlog.md`](./tui-redesign-backlog.md) | Proposed post-rebuild design baseline, blocked-contract, diagnostics, provider-reproduction, and scoring backlog. |
-| [`provider-efficiency.md`](./provider-efficiency.md)   | Provider request amplification, prompt-cache capability matrix, OpenAI continuation, diagnostics, privacy, and reproducible benchmarks. |
-| [`configuration.md`](./configuration.md)               | Canonical runtime, CLI/TUI, service, provider, MCP, permission, and environment configuration.         |
-| [`repository-resources.md`](./repository-resources.md) | `.ycoding` agents, commands, skills, plugins, hooks, tools, themes, instructions, and discovery rules. |
+| Document                                                                 | Purpose                                                                                                                                      |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`product-direction.md`](./product-direction.md)                         | Terminal-first product scope, priorities, and compatibility policy.                                                                          |
+| [`architecture.md`](./architecture.md)                                   | Active package graph, ownership, runtime flow, and constraints.                                                                              |
+| [`runtime.md`](./runtime.md)                                             | Session, autonomy, subagent, skill, artifact, cache, guardrail, provider-usage, and transcript behavior.                                     |
+| [`browser-extension.md`](./browser-extension.md)                         | Selected-tab Chrome bridge installation, isolation boundary, operations, and mutation limits.                                                |
+| [`computer-use.md`](./computer-use.md)                                   | Native computer capability, macOS iTerm/Finder boundary, helper development, and packaging.                                                  |
+| [`memory.md`](./memory.md)                                               | On-demand workspace knowledge, Markdown concepts, permissions, conflict-safe updates, and offline graph export.                              |
+| [`tui-redesign-backlog.md`](./tui-redesign-backlog.md)                   | Proposed post-rebuild design baseline, blocked-contract, diagnostics, provider-reproduction, and scoring backlog.                            |
+| [`provider-efficiency.md`](./provider-efficiency.md)                     | Provider request amplification, prompt-cache capability matrix, OpenAI continuation, diagnostics, privacy, and reproducible benchmarks.      |
+| [`configuration.md`](./configuration.md)                                 | Canonical runtime, CLI/TUI, service, provider, MCP, permission, and environment configuration.                                               |
+| [`remote-deployment.md`](./remote-deployment.md)                         | Operator deployment inputs, logging surfaces and privacy limits, and D1 backup, migration, and recovery for the remote relay.                |
+| [`repository-resources.md`](./repository-resources.md)                   | `.ycoding` agents, commands, skills, plugins, hooks, tools, themes, instructions, and discovery rules.                                       |
 | [`guardrails-and-provider-usage.md`](./guardrails-and-provider-usage.md) | Operator configuration for agent permissions, custom guardrail sources, caps, replies, transient approval reuse, and provider quota sources. |
-| [`ycoding-migration.md`](./ycoding-migration.md)       | Canonical YCoding identifiers and external-provider exceptions.                                        |
-| [`releases/`](./releases/)                                                                     | Per-version release notes (`v<version>.md`); the file matching the tag ships as the GitHub release notes and asset. |
-| [`../specs/v2/README.md`](../specs/v2/README.md)       | Detailed cross-module contracts and accepted decisions.                                                |
-| [`../AGENTS.md`](../AGENTS.md)                         | Mandatory contributor and coding-agent invariants.                                                     |
+| [`ycoding-migration.md`](./ycoding-migration.md)                         | Canonical YCoding identifiers and external-provider exceptions.                                                                              |
+| [`releases/`](./releases/)                                               | Per-version release notes (`v<version>.md`); the file matching the tag ships as the GitHub release notes and asset.                          |
+| [`../specs/v2/README.md`](../specs/v2/README.md)                         | Detailed cross-module contracts and accepted decisions.                                                                                      |
+| [`../AGENTS.md`](../AGENTS.md)                                           | Mandatory contributor and coding-agent invariants.                                                                                           |
 
 ## Documentation placement
 
 Use `docs` for maintained product, contributor, and operator behavior. Use `specs/v2` for detailed cross-module contracts and accepted architectural decisions that are difficult to recover from one source file.
 
-The static GitHub Pages site is generated from maintained documents in this directory; it is not a second documentation source or application package. The Pages workflow publishes the site to `https://althenia.github.io/ycoding/` after repository Pages settings are enabled. Build locally with `bun script/build-pages.ts`; output is restricted to `dist/pages`. The build generates `ycoding.schema.json` from the runtime configuration Schema and includes `script/install.sh`.
+The public site at `https://ycoding.althenia.app` contains curated user documentation maintained in `apps/web`, not an automatic publication of this engineering documentation directory. Public content must exclude internal architecture, infrastructure topology, implementation plans, and private configuration. Build it with `bun run build:web`; Vite writes `apps/web/dist` including the generated `sitemap.xml`, then `script/build-web-assets.ts` adds the maintained installer, the runtime-generated configuration JSON Schema, and the public configuration example.
 
 Temporary implementation plans belong under an explicitly temporary planning directory and must not be cited as current behavior.
 
+### Local documentation preview
+
+Build and preview the public site at its root path:
+
+```sh
+bun run build:web
+bun run --cwd apps/web preview --host 127.0.0.1 --port 4174
+```
+
+Open `http://127.0.0.1:4174/`. Stop the preview with Ctrl-C. Use another free port if needed; do not replace a pre-existing server. Vite preview verifies static public assets; it does not supply authentication or a remote relay. Previewing does not publish the site.
+
 ## Required updates
 
-| Change                                                                             | Required documentation                                     |
-| ---------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| Product scope or release surface                                                   | `product-direction.md` and root `README.md`                |
-| Package ownership or dependency direction                                          | `architecture.md` and root `AGENTS.md`                     |
+| Change                                                                                                 | Required documentation                                     |
+| ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| Product scope or release surface                                                                       | `product-direction.md` and root `README.md`                |
+| Package ownership or dependency direction                                                              | `architecture.md` and root `AGENTS.md`                     |
 | Session, autonomy, subagent, skill, artifact, cache, guardrail, provider-usage, or transcript behavior | `runtime.md`                                               |
-| Provider request amplification, cache/continuation capability, diagnostics, or efficiency measurement | `provider-efficiency.md` and `runtime.md`                  |
-| Public HTTP operation or Schema                                                    | relevant `specs/v2` contract and regenerated Client output |
-| Runtime, CLI/TUI, service, provider, MCP, permission, or environment configuration | `configuration.md`                                         |
-| Agent, command, skill, plugin, hook, tool, theme, or repository resource discovery | `repository-resources.md`                                  |
-| Product identity, path, environment, or provider exception                         | `ycoding-migration.md`                                     |
-| Contributor invariant or verification requirement                                  | root or package-level `AGENTS.md`                          |
+| Provider request amplification, cache/continuation capability, diagnostics, or efficiency measurement  | `provider-efficiency.md` and `runtime.md`                  |
+| Public HTTP operation or Schema                                                                        | relevant `specs/v2` contract and regenerated Client output |
+| Runtime, CLI/TUI, service, provider, MCP, permission, or environment configuration                     | `configuration.md`                                         |
+| Agent, command, skill, plugin, hook, tool, theme, or repository resource discovery                     | `repository-resources.md`                                  |
+| Product identity, path, environment, or provider exception                                             | `ycoding-migration.md`                                     |
+| Contributor invariant or verification requirement                                                      | root or package-level `AGENTS.md`                          |
 
-## Status language
+## Authoring guidance
 
-- **Implemented:** verified in current code and a concrete runtime or test path.
-- **Partial:** real implementation exists with a named limitation.
-- **Proposed:** design only; no production behavior may be claimed.
-- **Historical:** retained for context and not authoritative.
+Write product documentation as specifications of current behavior, configuration, interfaces, constraints, and examples.
 
-Never describe proposed or historical behavior as implemented.
+- Describe the current contract directly. Do not narrate change history ("no longer", "previously", "has been removed"); keep migration instructions and release history in their dedicated documents.
+- Do not add implementation-status banners, progress labels, delivery ledgers, or test-run tracking. Keep delivery evidence and unfinished work in the task's tracking artifacts.
+- State functional limitations in the relevant specification section. Keep functional state values (`pending`, `connected`, `rejected`, `uncertain`) as specified behavior.
+- Never present proposals, historical plans, or unverified behavior as current capabilities; keep proposals separate from current product guides.
+
+Documents that record history or proposals (`ycoding-migration.md`, `tui-redesign-backlog.md`, `specs/v2/schema-changelog.md`, and the decision records under `specs/v2`) are exempt and are not current product guides.

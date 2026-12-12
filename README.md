@@ -9,15 +9,18 @@ Work on repositories from your terminal, with durable sessions and explicit cont
 - **Durable work:** preserve session history, pending prompts, and orchestration state.
 - **Background subagents:** delegate work with inherited permission limits.
 - **Repository-native customization:** configure agents, commands, skills, hooks, and MCP tools.
+- **On-demand knowledge:** save and search linked workspace Markdown with an [offline graph and reader](./docs/memory.md), without automatic transcript extraction or recall.
 
-YCoding is terminal-only—there is no desktop or web application.
+YCoding is terminal-first—the TUI is the primary surface. The [remote web client](https://ycoding.althenia.app/remote/) provides browser and mobile control of explicitly shared local sessions.
+
+The agent, repository, filesystem, shell, tools, and model execution remain in the local `ycoding` process. The remote relay authenticates users and enrolled devices and checks device ownership and Session access; it is not a hosted agent runtime. The [public site](https://ycoding.althenia.app/) contains user documentation and the changelog.
 
 ## Install
 
 **macOS (Apple Silicon or Intel) and Linux (x64)** — requires `curl`, `tar`, and `shasum` or `sha256sum`:
 
 ```sh
-curl -fsSL https://althenia.github.io/ycoding/install.sh | sh
+curl -fsSL https://ycoding.althenia.app/install.sh | sh
 ```
 
 The installer downloads the latest release, verifies its SHA-256 checksum, and installs `ycoding` in `~/.local/bin`. Follow its PATH instructions, then open a new terminal and run:
@@ -28,7 +31,7 @@ ycoding
 
 [Configure a provider](./docs/configuration.md) before sending your first model request.
 
-**Windows (x64):** download the ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases/latest), extract `ycoding.exe`, and run it in your terminal. Native archives for all supported platforms are available there too.
+**Windows (x64):** download the ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases/latest), extract `ycoding.exe`, and run it in your terminal.
 
 Update installer-supported binaries with `ycoding update`; replace development builds and Windows binaries manually.
 
@@ -73,6 +76,16 @@ bun run smoke:runtime
 ```
 
 For targeted tests and repository checks, see [contributing guidance](./AGENTS.md). The [documentation index](./docs/README.md) links to architecture, configuration, and runtime details.
+
+Build the SolidJS/Vite public site and remote client:
+
+```sh
+bun run build:web
+bun run test:web
+bun run test:remote
+```
+
+The web build writes `apps/web/dist` and includes the maintained installer and generated configuration Schema. Deployment requires configured sign-in credentials and the reviewed authentication-metadata migration; building does not deploy anything.
 
 ## License
 
