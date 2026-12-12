@@ -7,7 +7,6 @@ import { AgentV2 } from "../agent"
 import { Catalog } from "../catalog"
 import { Config } from "../config"
 import { PluginRuntime } from "../plugin/runtime"
-import { SessionContextBudget } from "../session/context-budget"
 import { SessionContextPressure } from "../session/context-pressure"
 import { SessionSchema } from "../session/schema"
 
@@ -18,8 +17,7 @@ export const Plugin = {
     const config = yield* Config.Service
     const runtime = yield* PluginRuntime.Service
     const policy = SessionContextPressure.policy(yield* config.entries())
-    const pressure = new Map<SessionSchema.ID, SessionContextPressure.AdvisoryPressure>()
-    const inflight = new Set<SessionSchema.ID>()
+    const pressure = new Map<SessionSchema.ID, SessionContextPressure.Level>()
     yield* ctx.session.hook("context", (event) =>
       Effect.gen(function* () {
         if (event.agent === AgentV2.ID.make("compaction")) return
@@ -29,16 +27,19 @@ export const Plugin = {
           description: tool.description,
           inputSchema: tool.input,
         }))
-        const capabilities = SessionContextBudget.resolveCapabilities(models, event.model.providerID, event.model.id, {
-          safetyMarginTokens: policy.contextSafetyMarginTokens,
+        const estimatedInputTokens = SessionContextPressure.estimatedInputTokens({
+          system: event.system,
+          tools,
+          messages: event.messages,
         })
-        if (!capabilities) return
-        const usage = { system: event.system, tools, messages: event.messages }
         const current = SessionContextPressure.modelLevel({
           models,
           model: event.model,
           policy,
-          ...usage,
+          estimate: estimatedInputTokens,
+          system: event.system,
+          tools,
+          messages: event.messages,
         })
         const sessionID = SessionSchema.ID.make(event.sessionID)
         const previous = pressure.get(sessionID)
@@ -47,30 +48,30 @@ export const Plugin = {
           return
         }
         if (current === "mandatory") {
+          pressure.set(sessionID, current)
           return
         }
-        if (inflight.has(sessionID)) return
-        if (
-          !SessionContextPressure.shouldAdmitAdvisory({
-            current,
-            previous,
-            estimatedInputTokens: SessionContextPressure.estimatedInputTokens(usage),
-            hardInputCapTokens: SessionContextPressure.hardInputCapTokens(capabilities),
-          })
-        )
-          return
-        inflight.add(sessionID)
-        pressure.set(sessionID, {
-          level: current,
-          estimatedInputTokens: SessionContextPressure.estimatedInputTokens(usage),
-        })
+        if (previous !== undefined && pressureRank(previous) >= pressureRank(current)) return
+        pressure.set(sessionID, current)
         yield* runtime.session
-          .compact({ id: SessionCompaction.ID.create(), sessionID, trigger: current })
+          .compact({ id: SessionCompaction.ID.create(), sessionID, trigger: current, estimatedInputTokens })
           .pipe(
-            Effect.catch(() => Effect.void),
-            Effect.ensuring(Effect.sync(() => inflight.delete(sessionID))),
+            Effect.catch(() =>
+              Effect.sync(() => {
+                if (pressure.get(sessionID) !== current) return
+                if (previous === undefined) pressure.delete(sessionID)
+                else pressure.set(sessionID, previous)
+              }),
+            ),
           )
       }),
     )
   }),
+}
+
+function pressureRank(level: SessionContextPressure.Level) {
+  if (level === "normal") return 0
+  if (level === "consider") return 1
+  if (level === "advised") return 2
+  return 3
 }

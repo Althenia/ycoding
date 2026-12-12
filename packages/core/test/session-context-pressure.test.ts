@@ -12,12 +12,9 @@ import type { SessionContext } from "@ycoding-ai/core/session/context"
 const systemFor = (initial: string) => {
   const agent = AgentV2.ID.make("build")
   return SessionModelRequest.baseSystem({
-    session: {},
     agent: { id: agent, info: AgentV2.Info.empty(agent) },
     initial,
-  } satisfies Pick<SessionContext.Loaded, "agent" | "initial"> & {
-    readonly session: Pick<SessionContext.Loaded["session"], "parentID">
-  })
+  } satisfies Pick<SessionContext.Loaded, "agent" | "initial">)
 }
 
 const providerID = ProviderV2.ID.make("test")
@@ -63,7 +60,7 @@ test("main-chat prompt leaves compaction scheduling to the runtime", () => {
 test("resolves omitted and configured pressure policy through ConfigCompaction.resolve", () => {
   expect(SessionContextPressure.policy([])).toEqual(ConfigCompaction.resolve([]))
   expect(SessionContextPressure.policy([])).toMatchObject({
-    contextSafetyMarginTokens: 30_000,
+    contextSafetyMarginTokens: 4_096,
     advisory: { considerPercent: 70, stronglyAdvisedPercent: 90 },
   })
 
@@ -82,7 +79,7 @@ test("resolves omitted and configured pressure policy through ConfigCompaction.r
   expect(SessionContextPressure.contextSafetyMarginTokens(entries)).toBe(20)
 })
 
-test("classifies automatic pressure from 70% and 90% of the context window", () => {
+test("classifies pressure against configured percentages of the context window", () => {
   const policy = resolvedPolicy({ advisory: { consider_percent: 50, strongly_advised_percent: 75 } })
   const level = (contextWindow: number) => {
     const input = context({ context: contextWindow, policy })
@@ -105,79 +102,22 @@ test("classifies automatic pressure from 70% and 90% of the context window", () 
   expect(level(60)).toBe("mandatory")
 })
 
-test("uses the context window for advisory pressure and only its safety margin for mandatory pressure", () => {
-  const policy = resolvedPolicy()
-  const classify = (systemTokens: number, maxOutputTokens: number) =>
-    SessionContextPressure.level({
-      ...context({ context: 100, policy }),
-      capabilities: {
-        contextWindowTokens: 100,
-        maxOutputTokens,
-        contextSafetyMarginTokens: 0,
-      },
-      system: [SystemPart.make("x".repeat(systemTokens * 4))],
-    })
-
-  expect(classify(70, 20)).toBe("consider")
-  expect(classify(60, 40)).toBe("normal")
-})
-
-test("latches repeated consider admission until the same pressure cycle gains five percent of the hard cap", () => {
-  const previous = { level: "consider" as const, estimatedInputTokens: 7_000 }
-
-  expect(
-    SessionContextPressure.shouldAdmitAdvisory({
-      current: "consider",
-      previous,
-      estimatedInputTokens: 7_000,
-      hardInputCapTokens: 10_000,
-    }),
-  ).toBe(false)
-  expect(
-    SessionContextPressure.shouldAdmitAdvisory({
-      current: "consider",
-      previous,
-      estimatedInputTokens: 7_499,
-      hardInputCapTokens: 10_000,
-    }),
-  ).toBe(false)
-  expect(
-    SessionContextPressure.shouldAdmitAdvisory({
-      current: "consider",
-      previous,
-      estimatedInputTokens: 7_500,
-      hardInputCapTokens: 10_000,
-    }),
-  ).toBe(true)
-  expect(
-    SessionContextPressure.shouldAdmitAdvisory({
-      current: "advised",
-      previous,
-      estimatedInputTokens: 7_100,
-      hardInputCapTokens: 10_000,
-    }),
-  ).toBe(true)
-})
-
-test("applies the configured safety margin to the hard input cap", () => {
-  const classifyMandatory = (margin: number) => {
+test("applies the configured safety margin only to the hard input cap", () => {
+  const classify = (margin: number) => {
     const policy = resolvedPolicy({ margin })
-    // 100 context, large margin pushes hardCap below estimate -> mandatory regardless of advisory percent
     return SessionContextPressure.modelLevel({ ...context({ context: 100, policy }), policy })
   }
 
-  // Advisory pressure uses the context window; mandatory pressure uses the safety-adjusted hard cap.
-  expect(classifyMandatory(0)).toBe("normal")
-  expect(classifyMandatory(20)).toBe("normal")
-  // mandatory still triggers when hardCap is driven below estimate by large safety margin
-  expect(classifyMandatory(50)).toBe("mandatory")
+  expect(classify(0)).toBe("normal")
+  expect(classify(20)).toBe("normal")
+  expect(classify(40)).toBe("mandatory")
 })
 
 test("classifies exact, exceeded, zero, and negative hard input caps as mandatory", () => {
-  const classify = (contextWindowTokens: number, maxOutputTokens = 0) =>
+  const classify = (contextWindowTokens: number, contextSafetyMarginTokens = 0) =>
     SessionContextPressure.level({
       ...context({ context: contextWindowTokens }),
-      capabilities: { contextWindowTokens, maxOutputTokens, contextSafetyMarginTokens: 0 },
+      capabilities: { contextWindowTokens, maxOutputTokens: 0, contextSafetyMarginTokens },
     })
 
   expect(classify(62)).toBe("mandatory")
@@ -186,16 +126,27 @@ test("classifies exact, exceeded, zero, and negative hard input caps as mandator
   expect(classify(10, 11)).toBe("mandatory")
 })
 
-test("does not count raw image media bytes as input tokens", () => {
-  const image = (data: string) =>
+test("does not count encoded image payloads as input tokens", () => {
+  const image = (data: string | Uint8Array) =>
     Message.make({
       role: "user",
       content: [{ type: "media", mediaType: "image/png", data, filename: "image.png" }],
     })
-  const estimate = (data: string) =>
-    SessionContextPressure.estimatedInputTokens({ system: [], tools: [], messages: [image(data)] })
+  const toolImage = (data: string) =>
+    Message.tool({
+      id: "call-image",
+      name: "read",
+      result: {
+        type: "content",
+        value: [{ type: "file", uri: `data:image/png;base64,${data}`, mime: "image/png", name: "image.png" }],
+      },
+    })
+  const estimate = (message: Message) =>
+    SessionContextPressure.estimatedInputTokens({ system: [], tools: [], messages: [message] })
 
-  expect(estimate("a".repeat(100_000))).toBe(estimate(""))
+  expect(estimate(image("a".repeat(100_000)))).toBe(estimate(image("")))
+  expect(estimate(image(new Uint8Array(100_000)))).toBe(estimate(image(new Uint8Array())))
+  expect(estimate(toolImage("a".repeat(100_000)))).toBe(estimate(toolImage("")))
 })
 
 test("advisory false suppresses soft advice but not mandatory classification", () => {

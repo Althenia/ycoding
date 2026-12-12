@@ -124,13 +124,6 @@ export const RollingSummary = Schema.Struct({
 })
 export type RollingSummary = typeof RollingSummary.Type
 
-export const ProviderCompaction = Schema.Struct({
-  provider: nonempty,
-  modelID: nonempty,
-  output: Schema.Array(Schema.Json),
-})
-export type ProviderCompaction = typeof ProviderCompaction.Type
-
 const decodeJSON = Schema.decodeUnknownSync(Schema.UnknownFromJsonString)
 const decodeCandidateValue = Schema.decodeUnknownSync(Candidate, strictDecodeOptions)
 
@@ -225,6 +218,7 @@ export type RuntimeEvidence = {
   readonly authorities: ReadonlyArray<AuthorityEvidence>
   readonly resourceAuthorities: ReadonlyArray<ToolResourceAuthority>
   readonly toolResults: ReadonlyArray<ToolResultEvidence>
+  readonly recentTail: ReadonlyArray<TargetSelector>
   readonly protectedTargets: ReadonlyArray<TargetSelector>
   readonly providerLinks: ReadonlyArray<ProviderLinkEvidence>
   readonly protectedState: ReadonlyArray<ProtectedStateEntry>
@@ -234,7 +228,6 @@ export type ValidationInput = {
   readonly candidate: Candidate
   readonly evidence: RuntimeEvidence
   readonly summary?: RollingSummary
-  readonly providerCompaction?: ProviderCompaction
   readonly modelTokens?: {
     readonly before: number
     readonly after: number
@@ -256,6 +249,7 @@ export type ValidationIssueCode =
   | "no_token_reduction"
   | "non_chronological_lowering"
   | "part_unsettled"
+  | "protected_recent_tail"
   | "protected_state_changed"
   | "protected_target"
   | "selector_mismatch"
@@ -288,7 +282,6 @@ export type Manifest = {
   readonly protectedState: ReadonlyArray<ProtectedStateEntry>
   readonly exclusions: ReadonlyArray<ValidatedExclusion>
   readonly summary?: RollingSummary
-  readonly providerCompaction?: ProviderCompaction
   readonly inputTokens: number
   readonly retainedTokens: number
 }
@@ -348,16 +341,10 @@ export function validate(input: ValidationInput): ValidationResult {
   if (canonicalJSON(candidateProtectedState) !== canonicalJSON(currentProtectedState))
     addIssue(issues, "protected_state_changed", "The protected-state snapshot changed after candidate generation")
 
+  const recentTail = new Set(input.evidence.recentTail.map(selectorIdentity))
   const protectedTargets = new Set(input.evidence.protectedTargets.map(selectorIdentity))
-  const summarized = validateSummary(input.summary, input.evidence, indexed, protectedTargets, issues)
-  const providerCompaction = validateProviderCompaction(input.providerCompaction, issues)
-  if (summarized.summary !== undefined && providerCompaction !== undefined)
-    addIssue(issues, "invalid_runtime_evidence", "A compaction manifest cannot contain both summary and provider output")
-  const providerItems =
-    providerCompaction === undefined
-      ? []
-      : input.evidence.items.filter((item) => item.terminalSeq <= input.evidence.coveredThrough.seq)
-  const targetIdentities = new Set([...summarized.items, ...providerItems].map(itemIdentity))
+  const summarized = validateSummary(input.summary, input.evidence, indexed, recentTail, protectedTargets, issues)
+  const targetIdentities = new Set(summarized.items.map(itemIdentity))
   const resolved = input.candidate.exclusions.flatMap((exclusion) => {
     const identity = selectorIdentity(exclusion.target)
     if (targetIdentities.has(identity))
@@ -367,6 +354,8 @@ export function validate(input: ValidationInput): ValidationResult {
     if (!item) return []
     validateItemBoundary(item, indexed.boundaryPosition, input.evidence.coveredThrough, "target", issues)
     validatePartSettlement(item, indexed, issues)
+    if (recentTail.has(identity))
+      addIssue(issues, "protected_recent_tail", `Target ${identity} belongs to the protected recent tail`)
     if (protectedTargets.has(identity))
       addIssue(issues, "protected_target", `Target ${identity} is protected live state`)
     validateReason(exclusion, item, input, indexed, targetIdentities, issues)
@@ -379,14 +368,12 @@ export function validate(input: ValidationInput): ValidationResult {
   const canonicalInputTokens = input.evidence.items.reduce((sum, item) => sum + validTokens(item, issues), 0)
   const excludedItems = new Map([
     ...summarized.items.map((item) => [itemIdentity(item), item] as const),
-    ...providerItems.map((item) => [itemIdentity(item), item] as const),
     ...resolved.map((entry) => [entry.identity, entry.item] as const),
   ])
   const canonicalRetainedTokens =
     canonicalInputTokens -
     [...excludedItems.values()].reduce((sum, item) => sum + validTokens(item, issues), 0) +
-    (summarized.summary ? Token.estimate(summarized.summary.text) : 0) +
-    (providerCompaction ? Token.estimate(canonicalJSON(providerCompaction.output)) : 0)
+    (summarized.summary ? Token.estimate(summarized.summary.text) : 0)
   if (
     input.modelTokens &&
     (!Number.isInteger(input.modelTokens.before) ||
@@ -399,7 +386,7 @@ export function validate(input: ValidationInput): ValidationResult {
   const retainedTokens = input.modelTokens?.after ?? canonicalRetainedTokens
   if (retainedTokens >= inputTokens)
     addIssue(issues, "no_token_reduction", "The candidate does not reduce the measured model-input tokens")
-  if (excludedItems.size >= input.evidence.items.length && summarized.summary === undefined && providerCompaction === undefined)
+  if (excludedItems.size >= input.evidence.items.length && summarized.summary === undefined)
     addIssue(issues, "empty_retained_history", "The candidate would leave no retained chronological history")
 
   if (issues.length > 0) return deepFreeze({ valid: false, issues: deduplicateIssues(issues) })
@@ -419,28 +406,10 @@ export function validate(input: ValidationInput): ValidationResult {
     protectedState: candidateProtectedState.map(copyProtectedState),
     exclusions: [...localExclusions, ...providerExclusions],
     ...(summarized.summary === undefined ? {} : { summary: copyRollingSummary(summarized.summary) }),
-    ...(providerCompaction === undefined ? {} : { providerCompaction: copyProviderCompaction(providerCompaction) }),
     inputTokens,
     retainedTokens,
   }
   return deepFreeze({ valid: true, manifest })
-}
-
-function validateProviderCompaction(providerCompaction: ProviderCompaction | undefined, issues: ValidationIssue[]) {
-  if (providerCompaction === undefined) return undefined
-  if (!Schema.is(ProviderCompaction)(providerCompaction) || providerCompaction.output.length === 0) {
-    addIssue(issues, "invalid_runtime_evidence", "The provider compaction output is invalid")
-    return undefined
-  }
-  return providerCompaction
-}
-
-function copyProviderCompaction(providerCompaction: ProviderCompaction): ProviderCompaction {
-  return {
-    provider: providerCompaction.provider,
-    modelID: providerCompaction.modelID,
-    output: providerCompaction.output.map(cloneJson),
-  }
 }
 
 export function summarySelector(summary: RollingSummary): MessageSelector {
@@ -455,6 +424,7 @@ function validateSummary(
   summary: RollingSummary | undefined,
   evidence: RuntimeEvidence,
   indexed: IndexedEvidence,
+  recentTail: ReadonlySet<string>,
   protectedTargets: ReadonlySet<string>,
   issues: ValidationIssue[],
 ): { readonly summary?: RollingSummary; readonly items: ReadonlyArray<ContextItem> } {
@@ -471,6 +441,8 @@ function validateSummary(
   const items = evidence.items.filter((item) => item.position <= boundary.position)
   items.forEach((item) => {
     const identity = itemIdentity(item)
+    if (recentTail.has(identity))
+      addIssue(issues, "protected_recent_tail", `Summary target ${identity} belongs to the protected recent tail`)
     if (protectedTargets.has(identity))
       addIssue(issues, "protected_target", `Summary target ${identity} is protected live state`)
   })

@@ -4,24 +4,30 @@ import {
   LLMClient,
   LLMError,
   LLMEvent,
+  LLMRequest,
   isContextOverflowFailure,
-  type LLMRequest,
   type ProviderErrorEvent,
 } from "@ycoding-ai/ai"
+import { Money } from "@ycoding-ai/schema/money"
 import { SessionError } from "@ycoding-ai/schema/session-error"
 import { Cause, Effect, Exit, Fiber, FiberSet, Layer, Option, Semaphore, Stream } from "effect"
+import { Config } from "../../config"
 import { Database } from "../../database/database"
 import { EventV2 } from "../../event"
+import { EventTable } from "../../event/sql"
 import { PermissionV2 } from "../../permission"
 import { QuestionTool } from "../../tool/question"
 import { ToolOutputStore } from "../../tool-output-store"
+import { OpenAICodex } from "../../plugin/provider/openai-codex"
 import { InstructionState } from "../instruction-state"
 import { SessionCompaction } from "../compaction"
 import { SessionCacheDiagnostics } from "../cache-diagnostics"
 import { SessionContext } from "../context"
+import { SessionCompactionJob } from "../compaction-job"
+import { SessionContextPressure } from "../context-pressure"
 import { SessionEvent } from "../event"
 import { SessionPending } from "../pending"
-import { SessionHistory } from "../history"
+import { SessionProviderRequest } from "../provider-request"
 import { SessionModelRequest } from "../model-request"
 import { SessionMessage } from "../message"
 import { SessionSchema } from "../schema"
@@ -35,13 +41,43 @@ import { makeLocationNode } from "../../effect/app-node"
 import { llmClient } from "../../effect/app-node-platform"
 import { StepFailedError } from "../error"
 import { toSessionError } from "../to-session-error"
+import { SessionCacheRuntime } from "./cache-runtime"
+import { SessionCompactionGate } from "./compaction-gate"
+import { SessionContinuation } from "./continuation"
+import { SessionProviderState } from "../provider-state"
 import { SessionRunnerRetry } from "./retry"
 import { SessionUsage } from "../usage"
+import { SessionLiveState } from "../live-state"
+import { renderTeamObservation } from "../orchestration-view"
+import { SessionHistory } from "../history"
+import { MAX_STEPS_PROMPT, MAX_STEPS_RESET_PROMPT } from "./max-steps"
+import { and, eq, inArray, sql } from "drizzle-orm"
 
 type StepEnd = {
   readonly snapshot?: Snapshot.ID
   readonly files?: readonly RelativePath[]
 }
+
+type AttemptState = {
+  current?: SessionProviderRequest.Tracker
+  attempts: number
+  continuationFallback?: boolean
+  overflowRecovery?: "pending" | "used"
+}
+
+type RecoveryMode = "normal" | "terminal-response" | "transport"
+type ContextSource = "session-state" | "team-view" | "step-limit"
+type ObservationCandidate = {
+  readonly source: ContextSource
+  readonly text: string
+  readonly id: SessionMessage.ID
+}
+
+const isContextSource = (value: unknown): value is ContextSource =>
+  value === "session-state" || value === "team-view" || value === "step-limit"
+
+export const contextObservationBatches = <Value>(values: ReadonlyArray<Value>) =>
+  Array.from({ length: Math.ceil(values.length / 500) }, (_, index) => values.slice(index * 500, (index + 1) * 500))
 
 const layer = Layer.effect(
   Service,
@@ -52,9 +88,17 @@ const layer = Layer.effect(
     const context = yield* SessionContext.Service
     const modelRequests = yield* SessionModelRequest.Service
     const snapshots = yield* Snapshot.Service
-    const db = (yield* Database.Service).db
+    const database = yield* Database.Service
+    const db = database.db
     const compaction = yield* SessionCompaction.Service
+    const compactionJobs = yield* SessionCompactionJob.Service
+    const config = yield* Config.Service
     const title = yield* SessionTitle.Service
+    const providerRequests = yield* SessionProviderRequest.Service
+    const cacheRuntime = yield* SessionCacheRuntime.Service
+    const continuation = yield* SessionContinuation.Service
+    const liveState = yield* SessionLiveState.Service
+    let executionGeneration = 0
     // Title generation is a side effect of the first step; it must not delay step continuation.
     // Tracked per process so repeated wakes before the second user message arrives don't
     // re-fire a redundant LLM call; `SessionTitle` itself is idempotent based on durable history.
@@ -82,16 +126,6 @@ const layer = Layer.effect(
         }
       }
     })
-    const compactBeforeStep = Effect.fn("SessionRunner.compactBeforeStep")(function* (
-      input: SessionCompaction.AutoInput,
-      request?: LLMRequest,
-    ) {
-      if (!compaction.required(input, request) || (yield* SessionPending.compaction(db, input.session.id))) return false
-      const compacted = yield* compaction.compact(input)
-      if (compacted.status === "completed") return true
-      return yield* new StepFailedError({ error: compacted.error })
-    })
-
     // Declining an interactive prompt halts the drain instead of becoming model-facing tool output.
     const isUserDeclined = (cause: Cause.Cause<unknown>) =>
       cause.reasons.some(
@@ -100,53 +134,238 @@ const layer = Layer.effect(
           (reason.defect instanceof PermissionV2.DeclinedError || reason.defect instanceof QuestionTool.CancelledError),
       )
 
+    const appendContextObservations = Effect.fn("SessionRunner.appendContextObservations")(function* (
+      selected: SessionContext.Selection,
+      step: number,
+      terminalResponseRecovery: boolean,
+    ) {
+      const history = yield* SessionHistory.entriesForRunner(db, selected.session.id, selected.instructions)
+      const candidates: ReadonlyArray<ObservationCandidate> = history.entries.flatMap<ObservationCandidate>((entry) => {
+        const source = entry.message.metadata?.contextSource
+        if (!isContextSource(source)) {
+          return []
+        }
+        if (source === "team-view") {
+          if (entry.message.type !== "synthetic" || entry.message.description !== "TeamView update") {
+            return []
+          }
+          return [{ source, text: entry.message.text, id: entry.message.id }]
+        }
+        if (entry.message.type !== "system") {
+          return []
+        }
+        return [{ source, text: entry.message.text, id: entry.message.id }]
+      })
+      const projected = yield* Effect.forEach(
+        contextObservationBatches(candidates),
+        (batch) =>
+          db
+            .select({ id: EventTable.id, data: EventTable.data })
+            .from(EventTable)
+            .where(
+              and(
+                eq(EventTable.aggregate_id, selected.session.id),
+                eq(
+                  EventTable.type,
+                  EventV2.versionedType(SessionEvent.ContextObserved.type, SessionEvent.ContextObserved.durable.version),
+                ),
+                inArray(
+                  EventTable.id,
+                  batch.map((candidate) => EventV2.ID.make(String(candidate.id).replace(/^msg_/, "evt_"))),
+                ),
+              ),
+            )
+            .all()
+            .pipe(Effect.orDie),
+      ).pipe(Effect.map((batches) => batches.flat()))
+      const trusted = new Set(
+        projected.flatMap((event) => {
+          if (event.data.source !== "session-state" && event.data.source !== "team-view" && event.data.source !== "step-limit")
+            return []
+          if (typeof event.data.text !== "string") return []
+          return [`${event.id}\0${event.data.source}\0${event.data.text}`]
+        }),
+      )
+      const observed = yield* db
+        .selectDistinct({ source: sql<string>`json_extract(${EventTable.data}, '$.source')` })
+        .from(EventTable)
+        .where(
+          and(
+            eq(EventTable.aggregate_id, selected.session.id),
+            eq(
+              EventTable.type,
+              EventV2.versionedType(SessionEvent.ContextObserved.type, SessionEvent.ContextObserved.durable.version),
+            ),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      const observedSources = new Set(observed.flatMap((event) => (isContextSource(event.source) ? [event.source] : [])))
+      const latest = candidates.toReversed().reduce((result, candidate) => {
+        const eventID = EventV2.ID.make(String(candidate.id).replace(/^msg_/, "evt_"))
+        if (trusted.has(`${eventID}\0${candidate.source}\0${candidate.text}`) && !result.has(candidate.source))
+          result.set(candidate.source, candidate.text)
+        return result
+      }, new Map<ContextSource, string>())
+      const state = yield* liveState.load(selected.session.id).pipe(Effect.orDie)
+      const inheritedTeam =
+        state.teamView === undefined
+          ? candidates.some((candidate) => candidate.source === "team-view")
+          : false
+      const stepLimitReached = selected.agent.info.steps !== undefined && step >= selected.agent.info.steps
+      const stepLimit = terminalResponseRecovery
+        ? undefined
+        : stepLimitReached
+          ? MAX_STEPS_PROMPT
+          : observedSources.has("step-limit") || candidates.some((candidate) => candidate.source === "step-limit")
+            ? MAX_STEPS_RESET_PROMPT
+            : undefined
+      const observations = [
+        { source: "session-state" as const, text: state.text },
+        ...(state.teamView
+          ? [{ source: "team-view" as const, text: state.teamView.text }]
+          : inheritedTeam || observedSources.has("team-view")
+            ? [{ source: "team-view" as const, text: renderTeamObservation([]).text }]
+            : []),
+        ...(stepLimit ? [{ source: "step-limit" as const, text: stepLimit }] : []),
+      ]
+      yield* Effect.forEach(
+        observations.filter((observation) => latest.get(observation.source) !== observation.text),
+        (observation) =>
+          events.publish(SessionEvent.ContextObserved, {
+            sessionID: selected.session.id,
+            source: observation.source,
+            text: observation.text,
+          }),
+        { discard: true },
+      )
+    })
+
     const attemptStep = Effect.fn("SessionRunner.attemptStep")(function* (
       sessionID: SessionSchema.ID,
       promotion: SessionPending.Delivery | undefined,
       step: number,
-      recoverOverflow?: typeof compaction.compact,
+      requestTrackerState: AttemptState,
+      execution: number,
       assistantMessageID?: SessionMessage.ID,
+      recoveryMode: RecoveryMode = "normal",
+      onPromotion?: () => void,
     ) {
       const selected = yield* context.select(sessionID)
       // Establish what the model knows before admitting what the user said, so
       // a blocked first step leaves pending inputs untouched.
       yield* InstructionState.prepare(db, events, selected.instructions, selected.session.id)
       let currentStep = step
+      let promoted = 0
       if (promotion) {
-        let promoted = 0
         if (promotion === "steer") promoted = yield* SessionPending.promoteSteers(db, events, selected.session.id)
         if (promotion === "queue") {
           promoted += Number(yield* SessionPending.promoteNextQueued(db, events, selected.session.id))
           promoted += yield* SessionPending.promoteSteers(db, events, selected.session.id)
         }
-        if (promoted > 0) currentStep = 1
+        if (promoted > 0) {
+          currentStep = 1
+          onPromotion?.()
+        }
       }
-      const loaded = yield* context.load(selected)
+      yield* appendContextObservations(selected, currentStep, recoveryMode === "terminal-response")
+      const initialContext = yield* context.load(selected)
+      const prepare = (loaded: SessionContext.Loaded, fullRebase = false) =>
+        modelRequests.prepare({
+          context: loaded,
+          step: currentStep,
+          execution,
+          disableContinuation:
+            fullRebase || requestTrackerState.continuationFallback === true || recoveryMode !== "normal",
+          terminalResponseRecovery: recoveryMode === "terminal-response",
+        })
+      const initialPrepared = yield* prepare(initialContext)
+      const limits = initialContext.model.model.route.defaults.limits
+      const compactionPolicy = SessionContextPressure.policy(yield* config.entries())
+      const lastProviderInput = SessionCacheDiagnostics.latestAssistant(initialContext.messages)?.tokens
+      const candidate =
+        limits?.context === undefined || limits.output === undefined
+          ? { context: initialContext, prepared: initialPrepared, compacted: false }
+          : yield* SessionCompactionGate.ensureWithinLimit({
+              sessionID: initialContext.session.id,
+              policy: compactionPolicy,
+              capabilities: {
+                contextWindowTokens: limits.context,
+                maxOutputTokens: limits.output,
+                contextSafetyMarginTokens: compactionPolicy.contextSafetyMarginTokens,
+              },
+              candidate: { context: initialContext, prepared: initialPrepared },
+              force: requestTrackerState.overflowRecovery === "pending",
+              ...(lastProviderInput === undefined
+                ? {}
+                : {
+                    lastProviderInputTokens:
+                      lastProviderInput.input + lastProviderInput.cache.read + lastProviderInput.cache.write,
+                    lastProviderTotalTokens:
+                      lastProviderInput.input +
+                      lastProviderInput.output +
+                      lastProviderInput.reasoning +
+                      lastProviderInput.cache.read +
+                      lastProviderInput.cache.write,
+                  }),
+              reload: ({ fullRebase }) =>
+                Effect.gen(function* () {
+                  if (fullRebase) yield* continuation.clear(sessionID)
+                  const selected = yield* context.select(sessionID)
+                  yield* InstructionState.prepare(db, events, selected.instructions, selected.session.id)
+                  yield* appendContextObservations(selected, currentStep, recoveryMode === "terminal-response")
+                  const loaded = yield* context.load(selected)
+                  return { context: loaded, prepared: yield* prepare(loaded, fullRebase) }
+                }),
+            }).pipe(
+              Effect.provideService(Database.Service, database),
+              Effect.provideService(SessionCompaction.Service, compaction),
+              Effect.provideService(SessionCompactionJob.Service, compactionJobs),
+            )
+      if (candidate.context.contextRevision !== (yield* context.revision(sessionID)))
+        return { _tag: "RestartAfterCompaction", step: currentStep, promoted } as const
+      if (requestTrackerState.overflowRecovery === "pending") requestTrackerState.overflowRecovery = "used"
+      const loaded = candidate.context
+      const originalPrepared = candidate.prepared
       const session = loaded.session
       const agent = loaded.agent
       const resolved = loaded.model
-      const model = resolved.model
-      const compactionInput = {
-        session,
-        messages: loaded.messages,
-        model,
-        cost: resolved.cost,
-        system: SessionModelRequest.baseSystem(loaded),
+      let requestTracker = requestTrackerState.current
+      if (!requestTracker) {
+        requestTracker = yield* providerRequests.next({
+          sessionID: session.id,
+          expectedContextRevision: loaded.contextRevision,
+          inputID: loaded.messages.findLast((message) => message.type === "user")?.id,
+          source: "step",
+          agent: agent.id,
+          model: resolved.ref,
+          routeID: resolved.model.route.id,
+          promptCacheKey: originalPrepared.cache.promptCacheKey,
+          systemDigest: originalPrepared.cache.systemDigest,
+          toolDigest: originalPrepared.cache.toolDigest,
+        }).pipe(
+          Effect.catchTag("SessionProviderRequest.StaleContextRevision", () => Effect.succeed(undefined)),
+        )
+        if (!requestTracker)
+          return { _tag: "RestartAfterCompaction", step: currentStep, promoted } as const
+        requestTrackerState.current = requestTracker
       }
-      if (yield* compactBeforeStep(compactionInput))
-        return { _tag: "RestartAfterCompaction", step: currentStep } as const
-      const originalPrepared = yield* modelRequests.prepare({
-        context: loaded,
-        step: currentStep,
-      })
-      if (yield* compactBeforeStep(compactionInput, originalPrepared.request))
-        return { _tag: "RestartAfterCompaction", step: currentStep } as const
       const startSnapshot = yield* snapshots.capture()
-      const prepared = originalPrepared
+      const prepared = {
+        ...originalPrepared,
+        request: LLMRequest.update(originalPrepared.request, { id: requestTracker.requestID }),
+      }
+      const unreadInputIDs = new Set(
+        loaded.messages.flatMap((message) =>
+          message.type === "user" && message.time.consumed === undefined ? [message.id] : [],
+        ),
+      )
+      const consumedInputIDs = prepared.inputIDs.filter((inputID) => unreadInputIDs.has(inputID))
       const effective = resolved
       const effectiveModel = effective.model
       const toolFibers = yield* FiberSet.make<void, ToolOutputStore.Error>()
       const ownedToolFibers: Array<Fiber.Fiber<void, ToolOutputStore.Error>> = []
+      const providerStateCaptures: SessionProviderState.CaptureInput[] = []
       let needsContinuation = false
       const publisher = createLLMEventPublisher(events, {
         sessionID: session.id,
@@ -157,22 +376,83 @@ const layer = Layer.effect(
         providerMetadataKey: effectiveModel.route.providerMetadataKey ?? effectiveModel.provider,
         snapshot: startSnapshot,
         assistantMessageID,
+        captureProviderState: (state, selector) => {
+          if (state?.opaqueCompactionItem !== undefined)
+            providerStateCaptures.push({
+              ...selector,
+              sessionID: session.id,
+              provider: effectiveModel.provider,
+              modelID: effective.ref.id,
+              contextRevision: originalPrepared.continuation.fingerprint.contextRevision,
+              state,
+            })
+          return SessionProviderState.redact(state)
+        },
       })
       const publication = Semaphore.makeUnsafe(1)
       // Durable publishes are serialized so tool fibers and step settlement never interleave
       // mid-event.
       const serialized = <A, E, R>(effect: Effect.Effect<A, E, R>) => publication.withPermit(effect)
       const publish = (event: LLMEvent, error?: SessionError.Error) => serialized(publisher.publish(event, error))
+      const stepUsage = (settlement: NonNullable<ReturnType<typeof publisher.stepSettlement>>) => ({
+        cost: SessionUsage.calculateCost(effective.cost, settlement.tokens),
+        tokens: settlement.tokens,
+      })
+      const providerCache = (settlement: NonNullable<ReturnType<typeof publisher.stepSettlement>>) => ({
+        mechanism: SessionCacheDiagnostics.mechanism(effectiveModel.route.id, effective.ref, settlement.tokens),
+        ...settlement.reporting,
+      })
       let overflowFailure: ProviderErrorEvent | undefined
+      let continuationFailure: ProviderErrorEvent | undefined
+      const [consumedInputID, ...remainingConsumedInputIDs] = consumedInputIDs
+      let inputConsumptionPending = consumedInputID !== undefined
+      requestTrackerState.attempts += 1
       const providerStream = llm.stream(prepared.request).pipe(
         Stream.runForEach((event) =>
           Effect.gen(function* () {
-            if (overflowFailure || publisher.hasProviderError()) return
+            if (inputConsumptionPending && consumedInputID) {
+              inputConsumptionPending = false
+              yield* serialized(
+                events.publish(SessionEvent.InputConsumed, {
+                  sessionID: session.id,
+                  inputIDs: [consumedInputID, ...remainingConsumedInputIDs],
+                }),
+              )
+            }
+            if (overflowFailure || continuationFailure || publisher.hasProviderError()) return
             if (LLMEvent.is.providerError(event) && isContextOverflowFailure(event) && !publisher.hasRetryEvidence()) {
               overflowFailure = event
               return
             }
+            if (
+              LLMEvent.is.providerError(event) &&
+              originalPrepared.continuation.used &&
+              !publisher.hasRetryEvidence() &&
+              !isContextOverflowFailure(event) &&
+              (isInvalidPreviousResponse(event.message) || isBareInvalidPrompt(event.message))
+            ) {
+              continuationFailure = event
+              return
+            }
             yield* publish(event)
+            if (LLMEvent.is.stepFinish(event)) {
+              const settlement =
+                publisher.stepSettlement() ??
+                (yield* Effect.die(new Error("Step finish did not produce provider settlement")))
+              const usage = stepUsage(settlement)
+              yield* serialized(
+                events.publish(SessionEvent.DiagnosticsUpdated, {
+                  sessionID: session.id,
+                  diagnostics: SessionCacheDiagnostics.calculate({
+                    model: effective.ref,
+                    tokens: usage.tokens,
+                    estimatedCost: usage.cost,
+                    contextLimit: effectiveModel.route.defaults.limits?.context,
+                    providerCache: providerCache(settlement),
+                  }),
+                }),
+              )
+            }
             if (LLMEvent.is.toolInputError(event)) {
               if (prepared.resolveToolCall(event.name).type === "settle") needsContinuation = true
               return
@@ -181,6 +461,7 @@ const layer = Layer.effect(
             const tool = prepared.resolveToolCall(event.name)
             if (tool.type === "reject") {
               yield* serialized(publisher.failUnsettledTools(tool.error))
+              if (recoveryMode === "terminal-response") yield* serialized(publisher.failAssistant(tool.error))
               return
             }
             needsContinuation = true
@@ -224,15 +505,55 @@ const layer = Layer.effect(
         Effect.ensuring(serialized(publisher.flush())),
       )
 
-      const stepUsage = (settlement: NonNullable<ReturnType<typeof publisher.stepSettlement>>) => ({
-        cost: SessionUsage.calculateCost(effective.cost, settlement.tokens),
-        tokens: settlement.tokens,
-      })
-
-      const providerCache = (settlement: NonNullable<ReturnType<typeof publisher.stepSettlement>>) => ({
-        mechanism: SessionCacheDiagnostics.mechanism(effectiveModel.route.id, effective.ref, settlement.tokens),
-        ...settlement.reporting,
-      })
+      const completeProviderRequest = (
+        settlement?: NonNullable<ReturnType<typeof publisher.stepSettlement>>,
+        override?: "provider-not-reported" | "retry-fallback",
+      ) => {
+        const usage = settlement
+          ? stepUsage(settlement)
+          : {
+              cost: Money.USD.zero,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            }
+        const estimatedCost = settlement ? SessionUsage.estimatedCost(effective.cost, settlement.tokens) : undefined
+        const cache = settlement ? providerCache(settlement) : undefined
+        const invalidation =
+          override ??
+          (requestTrackerState.continuationFallback === true
+            ? "retry-fallback"
+            : requestTracker.defaultInvalidation === "compaction-reset"
+              ? "compaction-reset"
+              : settlement && settlement.tokens.cache.read > 0
+              ? "stable-hit"
+              : cache?.mechanism === "none"
+                ? "cache-disabled"
+                : cache && !cache.readReported
+                  ? "provider-not-reported"
+                  : undefined)
+        return Effect.all(
+          [
+            requestTracker.complete({
+              tokens: usage.tokens,
+              ...(estimatedCost === undefined ? {} : { cost: estimatedCost }),
+              continuation:
+                requestTrackerState.continuationFallback === true
+                  ? "fallback"
+                  : originalPrepared.continuation.used
+                    ? "continued"
+                    : "full",
+              ...(invalidation === undefined ? {} : { invalidation }),
+              ...(cache === undefined ? {} : { cacheReadReported: cache.readReported }),
+            }),
+            cacheRuntime.observe({
+              namespace: originalPrepared.cache.promptCacheKey,
+              cacheRead: usage.tokens.cache.read,
+              cacheWrite: usage.tokens.cache.write,
+              eligible: usage.tokens.input + usage.tokens.cache.read + usage.tokens.cache.write,
+            }),
+          ],
+          { discard: true },
+        )
+      }
 
       const captureStepEnd = Effect.fnUntraced(function* () {
         const snapshot = yield* snapshots.capture()
@@ -245,23 +566,44 @@ const layer = Layer.effect(
         return { snapshot, files }
       })
 
-      const publishStepEnd = (
-        settlement: NonNullable<ReturnType<typeof publisher.stepSettlement>>,
-        end: StepEnd,
-      ) =>
+      const publishStepEnd = (settlement: NonNullable<ReturnType<typeof publisher.stepSettlement>>, end: StepEnd) =>
         Effect.gen(function* () {
           const cache = providerCache(settlement)
+          const responseID = settlement.providerState?.responseId
           yield* serialized(
-            events.publish(SessionEvent.Step.Ended, {
-              sessionID: session.id,
-              assistantMessageID: yield* publisher.startAssistant(),
-              finish: settlement.finish,
-              ...stepUsage(settlement),
-              contextLimit: effectiveModel.route.defaults.limits?.context,
-              ...(cache === undefined ? {} : { providerCache: cache }),
-              ...end,
-            }),
+            events.publish(
+              SessionEvent.Step.Ended,
+              {
+                sessionID: session.id,
+                assistantMessageID: yield* publisher.startAssistant(),
+                finish: settlement.finish,
+                ...stepUsage(settlement),
+                contextLimit: effectiveModel.route.defaults.limits?.context,
+                ...(cache === undefined ? {} : { providerCache: cache }),
+                ...end,
+              },
+              {
+                commit: () =>
+                  Effect.gen(function* () {
+                    yield* Effect.forEach(providerStateCaptures, (capture) =>
+                      SessionProviderState.captureInTransaction(db, capture),
+                    )
+                    if (
+                      originalPrepared.continuation.eligible &&
+                      typeof responseID === "string" &&
+                      responseID.length > 0
+                    )
+                      yield* SessionContinuation.rememberInTransaction(db, {
+                        ...originalPrepared.continuation.fingerprint,
+                        responseID,
+                        representedThroughMessageID: originalPrepared.continuation.representedThroughMessageID,
+                        representedMessageCount: originalPrepared.continuation.representedMessageCount,
+                      })
+                  }).pipe(Effect.orDie),
+              },
+            ),
           )
+          yield* completeProviderRequest(settlement)
         })
 
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -272,34 +614,59 @@ const layer = Layer.effect(
           // Note: Exit.hasInterrupts is a type guard whose false branch unsoundly narrows
           // away non-interrupt failures, so both interrupt checks stay Cause-based.
           const streamInterrupted = stream._tag === "Failure" && Cause.hasInterrupts(stream.cause)
+          const streamSettlementFailure =
+            streamFailure ?? (stream._tag === "Failure" && !streamInterrupted ? Cause.squash(stream.cause) : undefined)
+          const llmFailure = streamFailure instanceof LLMError ? streamFailure : undefined
+          const contextOverflowFailure =
+            overflowFailure !== undefined || (llmFailure !== undefined && isContextOverflowFailure(llmFailure))
 
-          // A context overflow before any assistant output is recoverable: compact and
-          // restart the step instead of surfacing the provider error.
-          if (
-            recoverOverflow &&
-            !publisher.hasRetryEvidence() &&
-            isContextOverflowFailure(overflowFailure ?? streamFailure) &&
-            (yield* restore(
-              recoverOverflow({
-                session,
-                messages: loaded.messages,
-                model: effectiveModel,
-                cost: effective.cost,
-                system: prepared.request.system,
-              }),
-            ))
-              .status === "completed"
-          )
-            return { _tag: "RestartAfterOverflowCompaction", step: currentStep } as const
+          let overflowLimit: SessionError.Error | undefined
+          if (contextOverflowFailure && !publisher.hasRetryEvidence()) {
+            if (requestTrackerState.overflowRecovery === undefined) {
+              requestTrackerState.overflowRecovery = "pending"
+              return {
+                _tag: "RestartAfterOverflow",
+                step: currentStep,
+                promoted,
+                assistantMessageID: publisher.hasStepStarted() ? yield* publisher.startAssistant() : undefined,
+              } as const
+            }
+            overflowLimit = {
+              type: "context.limit",
+              message: "The provider still rejected the request for context overflow after one compaction rebase",
+            }
+            yield* serialized(publisher.failAssistant(overflowLimit))
+          }
+
+          const invalidPreviousResponse =
+            continuationFailure !== undefined ||
+            (streamFailure instanceof LLMError && isInvalidPreviousResponse(streamFailure.reason.message)) ||
+            (streamFailure instanceof LLMError &&
+              streamFailure.reason._tag === "InvalidRequest" &&
+              streamFailure.reason.classification !== "context-overflow" &&
+              isBareInvalidPrompt(streamFailure.reason.message))
+          if (originalPrepared.continuation.used && !publisher.hasRetryEvidence() && invalidPreviousResponse) {
+            yield* continuation.clear(session.id)
+            return {
+              _tag: "RestartWithoutContinuation",
+              step: currentStep,
+              promoted,
+              assistantMessageID: publisher.hasStepStarted() ? yield* publisher.startAssistant() : undefined,
+            } as const
+          }
 
           // An unrecovered held-back overflow becomes the step's durable provider error. A
           // thrown LLM failure records the assistant failure unless a provider error was
           // already recorded from the stream. Terminal publication waits for owned tools.
-          if (overflowFailure) yield* publish(overflowFailure)
-          const llmFailure = streamFailure instanceof LLMError ? streamFailure : undefined
-          if (llmFailure && !publisher.hasProviderError()) {
+          if (overflowFailure && !overflowLimit) yield* publish(overflowFailure)
+          if (llmFailure && !streamInterrupted && !publisher.hasProviderError()) {
             const error = toSessionError(llmFailure)
-            if (SessionRunnerRetry.isRetryable(llmFailure) && !publisher.hasRetryEvidence()) {
+            if (
+              recoveryMode !== "terminal-response" &&
+              SessionRunnerRetry.isRetryable(llmFailure) &&
+              !publisher.hasRetryEvidence()
+            ) {
+              yield* serialized(publisher.flush())
               return yield* new SessionRunnerRetry.RetryableFailure({
                 cause: llmFailure,
                 assistantMessageID: yield* publisher.startAssistant(),
@@ -309,8 +676,18 @@ const layer = Layer.effect(
             }
             yield* serialized(publisher.failAssistant(error))
           }
+          if (streamSettlementFailure && !llmFailure && !streamInterrupted && !publisher.hasProviderError())
+            yield* serialized(publisher.failAssistant(toSessionError(streamSettlementFailure)))
           // Provider error events only arrive from the stream, so the flag is final here.
           const providerFailed = publisher.hasProviderError()
+          const postOutputCodexReadFailure =
+            effectiveModel.route.id === OpenAICodex.routeID &&
+            !providerFailed &&
+            !streamInterrupted &&
+            llmFailure?.reason._tag === "Transport" &&
+            llmFailure.reason.kind === "read" &&
+            publisher.hasRetryEvidence()
+          const recoverableTransportFailure = recoveryMode === "normal" && postOutputCodexReadFailure
 
           // Settle every owned tool fiber. FiberSet.join returns on the first failure, so retain
           // the individual fibers and await all exits before publishing the terminal step event.
@@ -375,10 +752,40 @@ const layer = Layer.effect(
               }),
             )
 
-          const stepFailure = publisher.stepFailure()
+          const missingSettlement =
+            stream._tag === "Success" && !providerFailed && publisher.stepSettlement() === undefined
+          let carriedStepFailure: SessionError.Error | undefined
+          if (missingSettlement && !publisher.stepFailure()) {
+            const error = { type: "provider.invalid-output", message: "Provider did not settle the step" } as const
+            if (publisher.hasStepStarted()) yield* serialized(publisher.failAssistant(error))
+            if (!publisher.hasStepStarted() && assistantMessageID !== undefined) {
+              carriedStepFailure = error
+              yield* serialized(
+                events.publish(SessionEvent.Step.Failed, {
+                  sessionID: session.id,
+                  assistantMessageID,
+                  error,
+                  ...(yield* captureStepEnd()),
+                }),
+              )
+            }
+          }
+          const existingStepFailure = publisher.stepFailure() ?? carriedStepFailure
+          if (
+            recoveryMode === "terminal-response" &&
+            !existingStepFailure &&
+            (!publisher.stepSettlement() || !publisher.hasAssistantText() || needsContinuation)
+          )
+            yield* serialized(
+              publisher.failAssistant({
+                type: "provider.invalid-output",
+                message: "Terminal response recovery requires non-whitespace assistant text",
+              }),
+            )
+          const stepFailure = publisher.stepFailure() ?? carriedStepFailure
           const stepSettlement = publisher.stepSettlement()
           if (stepSettlement && !stepFailure) yield* publishStepEnd(stepSettlement, yield* captureStepEnd())
-          if (stepFailure) {
+          if (stepFailure && carriedStepFailure === undefined) {
             const end = yield* captureStepEnd()
             const cache = stepSettlement ? providerCache(stepSettlement) : undefined
             yield* serialized(
@@ -388,18 +795,60 @@ const layer = Layer.effect(
                 ...end,
               }),
             )
+            yield* completeProviderRequest(stepSettlement)
+          }
+          if (!stepSettlement) {
+            yield* completeProviderRequest(undefined, "provider-not-reported")
           }
 
-          if (stream._tag === "Failure") return yield* Effect.failCause(stream.cause)
+          const recoverableTerminalSilence =
+            recoveryMode !== "terminal-response" &&
+            missingSettlement &&
+            !publisher.hasAssistantText() &&
+            !needsContinuation &&
+            (!publisher.hasStepStarted() || stepFailure?.type === "provider.invalid-output")
+          const promotePendingSteerAfterExhaustedRecovery =
+            recoveryMode === "terminal-response" &&
+            !publisher.hasAssistantText() &&
+            !needsContinuation &&
+            stepFailure?.type === "provider.invalid-output" &&
+            (yield* SessionPending.has(db, session.id, "steer"))
+          const promotePendingSteerAfterTransportRecovery =
+            recoveryMode === "transport" &&
+            postOutputCodexReadFailure &&
+            (yield* SessionPending.has(db, session.id, "steer"))
+          if (overflowLimit) return yield* new StepFailedError({ error: overflowLimit })
+          if (streamInterrupted) return yield* Effect.interrupt
+          if (
+            stream._tag === "Failure" &&
+            !recoverableTransportFailure &&
+            !promotePendingSteerAfterTransportRecovery
+          )
+            return yield* Effect.failCause(stream.cause)
           if (userDeclined) return yield* Effect.interrupt
           if ((toolsInterrupted || infraError !== undefined) && settledFailure)
             return yield* Effect.failCause(settledFailure)
           if (toolsInterrupted && settled._tag === "Failure") return yield* Effect.failCause(settled.cause)
-          if (stepFailure) return yield* new StepFailedError({ error: stepFailure })
+          if (
+            stepFailure &&
+            !recoverableTerminalSilence &&
+            !promotePendingSteerAfterExhaustedRecovery &&
+            !promotePendingSteerAfterTransportRecovery &&
+            !recoverableTransportFailure
+          )
+            return yield* new StepFailedError({ error: stepFailure })
           return {
             _tag: "Completed",
-            needsContinuation,
+            needsContinuation:
+              needsContinuation ||
+              promotePendingSteerAfterExhaustedRecovery ||
+              promotePendingSteerAfterTransportRecovery,
             step: currentStep,
+            promoted,
+            transportRecovery: recoverableTransportFailure,
+            terminalSilence:
+              recoverableTerminalSilence ||
+              (stepSettlement !== undefined && !publisher.hasAssistantText() && !needsContinuation),
           } as const
         }),
       )
@@ -409,17 +858,35 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       promotion: SessionPending.Delivery | undefined,
       step: number,
+      execution: number,
+      recoveryMode: RecoveryMode = "normal",
     ) {
-      // Compaction restarts rebuild the request from compacted history without re-promoting.
-      // Overflow recovery is one-shot: a post-compaction attempt must not recover another
-      // overflow, so the recovery hook is dropped after it fires.
-      let recoverOverflow: typeof compaction.compact | undefined = compaction.compact
       let currentPromotion = promotion
       let currentStep = step
       let assistantMessageID: SessionMessage.ID | undefined
+      let promoted = false
+      const requestTrackerState: AttemptState = { attempts: 0 }
+      const completeRetryFallback = () =>
+        requestTrackerState.current?.complete({
+          invalidation: "retry-fallback",
+          continuation: "fallback",
+          cost: Money.USD.zero,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        }) ?? Effect.void
       while (true) {
         const attempt = yield* Effect.suspend(() =>
-          attemptStep(sessionID, currentPromotion, currentStep, recoverOverflow, assistantMessageID),
+          attemptStep(
+            sessionID,
+            currentPromotion,
+            currentStep,
+            requestTrackerState,
+            execution,
+            assistantMessageID,
+            recoveryMode,
+            () => {
+              promoted = true
+            },
+          ),
         ).pipe(
           Effect.tapError((error) =>
             error instanceof SessionRunnerRetry.RetryableFailure
@@ -430,117 +897,118 @@ const layer = Layer.effect(
                 })
               : Effect.void,
           ),
-          Effect.retryOrElse(SessionRunnerRetry.schedule(events, sessionID), (error) => {
+          Effect.retryOrElse(SessionRunnerRetry.schedule(events, sessionID, requestTrackerState.attempts), (error) => {
             if (!(error instanceof SessionRunnerRetry.RetryableFailure)) return Effect.fail(error)
-            return events
-              .publish(SessionEvent.Step.Failed, {
-                sessionID,
-                assistantMessageID: error.assistantMessageID,
-                error: error.error,
-              })
-              .pipe(Effect.andThen(Effect.fail(error.cause)))
+            return completeRetryFallback().pipe(
+              Effect.andThen(
+                events.publish(SessionEvent.Step.Failed, {
+                  sessionID,
+                  assistantMessageID: error.assistantMessageID,
+                  error: error.error,
+                }),
+              ),
+              Effect.andThen(Effect.fail(error.cause)),
+            )
           }),
         )
         if (attempt._tag === "Completed")
           return {
             needsContinuation: attempt.needsContinuation,
             step: attempt.step,
+            promoted,
+            transportRecovery: attempt.transportRecovery,
+            terminalSilence: attempt.terminalSilence,
           }
-        if (attempt._tag === "RestartAfterOverflowCompaction") recoverOverflow = undefined
+        if (attempt._tag === "RestartWithoutContinuation") {
+          requestTrackerState.continuationFallback = true
+          assistantMessageID = attempt.assistantMessageID ?? assistantMessageID
+        }
+        if (attempt._tag === "RestartAfterOverflow")
+          assistantMessageID = attempt.assistantMessageID ?? assistantMessageID
         yield* Effect.yieldNow
         currentPromotion = undefined
         currentStep = attempt.step
       }
     })
 
-    const runPendingCompaction = Effect.fn("SessionRunner.runPendingCompaction")(function* (
-      sessionID: SessionSchema.ID,
-    ) {
-      const pending = yield* SessionPending.compaction(db, sessionID)
-      if (!pending) return
-      const session = yield* getSession(sessionID)
-      return yield* Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          const compacted = yield* restore(
-            Effect.gen(function* () {
-              const messages = yield* SessionHistory.forModel(db, sessionID)
-              const system = SessionCompaction.available(messages)
-                ? yield* Effect.gen(function* () {
-                    const selected = yield* context.select(sessionID)
-                    yield* InstructionState.prepare(db, events, selected.instructions, selected.session.id)
-                    return SessionModelRequest.baseSystem(yield* context.load(selected))
-                  })
-                : undefined
-              return yield* compaction.compactManual({
-                session,
-                messages,
-                inputID: pending.id,
-                system,
-              })
-            }),
-          ).pipe(Effect.exit)
-          if (Exit.isSuccess(compacted)) return
-          if (Exit.isFailure(compacted)) {
-            const unsettled = yield* SessionPending.compaction(db, sessionID)
-            if (unsettled)
-              yield* events.publish(SessionEvent.Compaction.Failed, {
-                sessionID,
-                reason: "manual",
-                error: Cause.hasInterruptsOnly(compacted.cause)
-                  ? { type: "aborted", message: "Compaction cancelled" }
-                  : { type: "compaction.failed", message: Cause.pretty(compacted.cause) },
-                inputID: unsettled.id,
-              })
-            return yield* Effect.failCause(compacted.cause)
-          }
-        }),
-      )
-    })
-
     // Execution lifecycle is published per busy period by SessionExecution, not per drain here.
-    const drain = Effect.fn("SessionRunner.drain")(function* (input: {
-      readonly sessionID: SessionSchema.ID
-      readonly force: boolean
-    }) {
-      yield* runPendingCompaction(input.sessionID)
+    const drainExecution = Effect.fn("SessionRunner.drainExecution")(function* (
+      input: {
+        readonly sessionID: SessionSchema.ID
+        readonly force: boolean
+      },
+      execution: number,
+    ) {
       const hasSteer = yield* SessionPending.has(db, input.sessionID, "steer")
       const hasQueue = hasSteer ? false : yield* SessionPending.has(db, input.sessionID, "queue")
       if (!input.force && !hasSteer && !hasQueue) return
       yield* failInterruptedTools(input.sessionID)
       let promotion: SessionPending.Delivery | undefined = hasSteer ? "steer" : hasQueue ? "queue" : undefined
       let shouldRun = input.force || hasSteer || hasQueue
+      let terminalResponseRecoveryUsed = false
       while (shouldRun) {
         let needsContinuation = true
         let step = 1
+        let recoveryMode: RecoveryMode = "normal"
         // Repeat steps while continuation is needed. A step needs continuation only
         // when it recorded local tool calls whose results the model has not yet seen;
         // a provider error suppresses it. Pending steers also continue the loop so
         // interjections are answered before the session goes idle.
         while (needsContinuation) {
-          const result = yield* runStep(input.sessionID, promotion, step)
+          const result = yield* runStep(input.sessionID, promotion, step, execution, recoveryMode)
           // Steer/queue promotion inside runStep has already made the pending input a visible
           // user message by this point, so the first-user-message check below is reliable.
           if (!titleAttempted.has(input.sessionID)) {
             titleAttempted.add(input.sessionID)
             forkTitle(title.generateForFirstPrompt(yield* getSession(input.sessionID)).pipe(Effect.ignore))
           }
+          if (result.promoted) terminalResponseRecoveryUsed = false
           needsContinuation = result.needsContinuation
           step = result.step + 1
+          recoveryMode = "normal"
+          if (result.transportRecovery) {
+            if (yield* SessionPending.has(db, input.sessionID, "steer")) {
+              needsContinuation = true
+              promotion = "steer"
+              continue
+            }
+            recoveryMode = "transport"
+            needsContinuation = true
+            promotion = undefined
+            continue
+          }
+          if (result.terminalSilence && !needsContinuation && !terminalResponseRecoveryUsed) {
+            if (yield* SessionPending.has(db, input.sessionID, "steer")) {
+              needsContinuation = true
+              promotion = "steer"
+              continue
+            }
+            terminalResponseRecoveryUsed = true
+            recoveryMode = "terminal-response"
+            needsContinuation = true
+            promotion = undefined
+            continue
+          }
           if (needsContinuation) {
-            yield* runPendingCompaction(input.sessionID)
             promotion = "steer"
             continue
           }
-          yield* runPendingCompaction(input.sessionID)
           promotion = "steer"
           needsContinuation = yield* SessionPending.has(db, input.sessionID, "steer")
         }
-        yield* runPendingCompaction(input.sessionID)
         const hasSteer = yield* SessionPending.has(db, input.sessionID, "steer")
         const hasQueue = hasSteer ? false : yield* SessionPending.has(db, input.sessionID, "queue")
         shouldRun = hasSteer || hasQueue
         promotion = hasSteer ? "steer" : hasQueue ? "queue" : undefined
       }
+    })
+
+    const drain = Effect.fn("SessionRunner.drain")(function* (input: {
+      readonly sessionID: SessionSchema.ID
+      readonly force: boolean
+    }) {
+      const execution = ++executionGeneration
+      return yield* drainExecution(input, execution)
     })
 
     return Service.of({ drain })
@@ -554,11 +1022,28 @@ export const node = makeLocationNode({
     EventV2.node,
     llmClient,
     SessionContext.node,
+    SessionLiveState.node,
     SessionModelRequest.node,
+    SessionProviderRequest.node,
+    SessionCacheRuntime.node,
+    SessionContinuation.node,
+    SessionProviderState.node,
+    SessionCompactionJob.node,
     SessionStore.node,
     SessionCompaction.node,
     SessionTitle.node,
+    Config.node,
     Snapshot.node,
     Database.node,
   ],
 })
+
+const isInvalidPreviousResponse = (message: string) =>
+  /previous[_ ]response(?:_id)?/i.test(message) && /invalid|expired|not found|unknown/i.test(message)
+
+// Bare `invalid_prompt` carries no `previous_response` text, but on a stored
+// continuation it means the same thing: the provider-side prefix the request
+// chained onto is unusable. Kept narrow on purpose — a generic
+// "Invalid request" must NOT fall back (covered by
+// "does not treat a generic invalid request as stale continuation state").
+const isBareInvalidPrompt = (message: string) => /invalid_prompt/i.test(message)

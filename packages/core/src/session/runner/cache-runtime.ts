@@ -31,9 +31,21 @@ export interface Observation {
   readonly now?: number
 }
 
+export interface GenerationInput {
+  readonly sessionID: SessionSchema.ID
+  readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string }
+  readonly routeID: string
+  readonly apiModelID: string
+  readonly systemDigest: string
+  readonly toolDigest: string
+  readonly baselineKey: string
+  readonly now?: number
+}
+
 export interface Interface {
   readonly policy: (input: PolicyInput) => Effect.Effect<Policy>
   readonly observe: (input: Observation) => Effect.Effect<void>
+  readonly generation: (input: GenerationInput) => Effect.Effect<number>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@ycoding/v2/SessionCacheRuntime") {}
@@ -135,7 +147,9 @@ export const layer = (options: Options = {}) =>
           touch(input.namespace, state)
         })
 
-      return Service.of({ policy, observe })
+      const generation: Interface["generation"] = () => Effect.succeed(0)
+
+      return Service.of({ policy, observe, generation })
     }),
   )
 
@@ -169,4 +183,22 @@ function restoreState(
   if (!state) return undefined
   if (state.promotedUntil !== undefined) return now <= state.promotedUntil ? state : undefined
   return now - state.lastObservedAt <= REUSE_WINDOW_MS ? state : undefined
+}
+
+function measuredCacheHitRatio(row: {
+  readonly invalidation: string
+  readonly cacheReadReported: boolean | null
+  readonly tokens: { readonly input: number; readonly cache: { readonly read: number; readonly write: number } }
+}, minimumTokens: number | undefined): number | undefined {
+  if (
+    row.invalidation === "below-minimum" ||
+    row.invalidation === "cache-disabled" ||
+    row.invalidation === "retry-fallback"
+  )
+    return undefined
+  if (row.cacheReadReported !== true) return undefined
+  const eligible = row.tokens.input + row.tokens.cache.read + row.tokens.cache.write
+  if (eligible <= 0) return undefined
+  if (minimumTokens !== undefined && eligible < minimumTokens) return undefined
+  return row.tokens.cache.read / eligible
 }

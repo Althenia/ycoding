@@ -5,6 +5,7 @@ import { InstallationVersion } from "@ycoding-ai/core/installation/version"
 import { SessionRestart } from "@ycoding-ai/core/session/execution/restart"
 import { ServiceStatus } from "@ycoding-ai/protocol/groups/health"
 import { hasPtyConnectTicketURL } from "@ycoding-ai/protocol/groups/pty"
+import { isBrowserConnectURL } from "@ycoding-ai/protocol/groups/browser"
 import { Cause, Context, Deferred, Effect, Exit, Layer, Logger, Option, Ref, Schema, Scope } from "effect"
 import { HttpMiddleware, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { randomUUID } from "node:crypto"
@@ -40,8 +41,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const hostname = options.hostname ?? "127.0.0.1"
   const port = Option.fromNullishOr(options.port)
   const shutdown = yield* Deferred.make<void>()
+  const sourceEpoch = ServiceStatus.Epoch.make(lifecycle?.instanceID ?? randomUUID())
   const status = yield* Status.make({
-    instanceID: lifecycle?.instanceID ?? randomUUID(),
+    instanceID: sourceEpoch,
     managed: lifecycle !== undefined,
   })
   // Binding and serving are noisy at Info; the caller used to silence the whole of start() for that,
@@ -83,6 +85,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
           const host = address.family === "IPv6" ? `[${address.address}]` : address.address
           return ServerInfo.connectionURLs(`http://${host}:${address.port}`, hostname)
         },
+        sourceEpoch,
       ).pipe(Layer.provide(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
@@ -130,6 +133,8 @@ function bind(hostname: string, port: number) {
     const parentScope = yield* Scope.Scope
     const serverScope = yield* Scope.fork(parentScope)
     const server = createServer()
+    server.keepAliveTimeout = 65000
+    server.headersTimeout = 66000
     return yield* Effect.gen(function* () {
       const http = yield* NodeHttpServer.make(() => server, { port, host: hostname })
       yield* Effect.addFinalizer(() => Effect.sync(() => server.closeAllConnections()))
@@ -170,7 +175,11 @@ function dispatch(
     const state = yield* status.current
     const app = yield* Ref.get(application)
     const ready = state.type === "ready" && Option.isSome(app)
-    if ((!ready || !hasPtyConnectTicketURL(url)) && !(yield* authorizedRequest(request, auth))) return unauthorized()
+    if (
+      (!ready || (!hasPtyConnectTicketURL(url) && !isBrowserConnectURL(url))) &&
+      !(yield* authorizedRequest(request, auth))
+    )
+      return unauthorized()
     if (ready) return yield* app.value
     return unavailable(state)
   })
@@ -212,7 +221,7 @@ const control = Effect.fnUntraced(function* (
 const healthResponse = Effect.fnUntraced(function* (status: Status.Interface) {
   const state = yield* status.current
   return HttpServerResponse.jsonUnsafe(
-    { healthy: true, version: InstallationVersion, pid: process.pid },
+    { healthy: true, version: InstallationVersion, pid: process.pid, sourceEpoch: status.sourceEpoch },
     {
       status: state.type === "ready" ? 200 : state.type === "failed" ? 500 : 503,
       headers: state.type === "starting" || state.type === "stopping" ? { "retry-after": "1" } : undefined,
@@ -237,12 +246,9 @@ function unavailable(status: Status.State) {
 }
 
 /**
- * The managed server owns restart continuity: it resumes Sessions the previous server suspended and
- * suspends its own active Sessions on graceful shutdown. Suspension runs while the drains are still
- * alive: connections close first, this finalizer runs next, and Session execution teardown follows.
+ * The managed server marks its active Sessions as suspended on graceful shutdown. Startup never
+ * replays suspended provider work; that needs explicit crash-recovery design and admission rules.
  */
 const installRestartContinuity = Effect.fnUntraced(function* (restart: SessionRestart.Interface) {
-  yield* Effect.forkScoped(restart.resumeSuspendedSessions)
-  // Registered after the fork so suspension observes still-running resumed drains during teardown.
   yield* Effect.addFinalizer(() => restart.suspendActiveSessions)
 })

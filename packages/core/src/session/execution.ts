@@ -1,6 +1,7 @@
 export * as SessionExecution from "./execution"
 
-import { Cause, Context, Effect, Exit, Layer } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option } from "effect"
+import { LLMError } from "@ycoding-ai/ai"
 import { EventV2 } from "../event"
 import { LocationServiceMap } from "../location-service-map"
 import { makeGlobalNode } from "../effect/app-node"
@@ -10,15 +11,17 @@ import { SessionRunner } from "./runner/index"
 import { SessionSchema } from "./schema"
 import { SessionStore } from "./store"
 import { toSessionError } from "./to-session-error"
-import { UserInterruptedError } from "./error"
+import { StepFailedError, UserInterruptedError } from "./error"
 import { Database } from "../database/database"
 import { Hash } from "../util/hash"
 import { SessionAutonomy } from "./autonomy"
+import { SessionCompactionExecution } from "./compaction-execution"
 import { SessionMessage } from "./message"
 import { SessionPending } from "./pending"
 import { SessionTaskTable } from "./sql"
-import { eq } from "drizzle-orm"
+import { and, eq, inArray } from "drizzle-orm"
 import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
+import { Shell } from "../shell"
 
 export interface Interface {
   /** Snapshots active execution owned by this process. */
@@ -55,6 +58,7 @@ export const layer = Layer.effect(
     const events = yield* EventV2.Service
     const db = (yield* Database.Service).db
     const autonomy = yield* SessionAutonomy.Service
+    const compactionExecution = yield* SessionCompactionExecution.Service
     const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
       effect.pipe(
         Effect.tapCause((cause) =>
@@ -66,43 +70,54 @@ export const layer = Layer.effect(
         ),
         Effect.asVoid,
       )
-    // Scores the turn that just settled. This runs before the terminal execution event because that
-    // event is the only signal a client gets that the loop moved: reading autonomy any earlier
-    // returns the previous iteration and still reports goal mode after the run has already ended.
-    const advanceGoal = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+    const continuedGoal = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
       const state = yield* autonomy
         .get(sessionID)
         .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(SessionAutonomy.defaultState)))
-      if (state.mode !== "goal" || !state.goal || state.goal.status !== "active") return undefined
-      const messages = yield* store.context(sessionID)
-      const assistant = messages.findLast((message) => message.type === "assistant")
-      const progress =
-        assistant?.content
-          .filter((item) => item.type === "text")
-          .map((item) => item.text)
-          .join("\n") ?? ""
-      const advanced = yield* autonomy.advance({
-        sessionID,
-        progress,
-        completed: SessionAutonomy.isCompleted(progress),
-      })
-      if (advanced.mode !== "goal" || !advanced.goal || advanced.goal.status !== "active") return undefined
-      return { goal: advanced.goal, progress }
+      if (!state.goal || state.goal.status !== "active") return undefined
+      const activeChild = yield* db
+        .select({ sessionID: SessionTaskTable.session_id })
+        .from(SessionTaskTable)
+        .where(
+          and(
+            eq(SessionTaskTable.parent_id, sessionID),
+            inArray(SessionTaskTable.state, ["starting", "running", "waiting", "cancelling"]),
+          ),
+        )
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      if (activeChild) return undefined
+      const session = yield* store.get(sessionID)
+      if (!session) return undefined
+      const activeShell = yield* Effect.gen(function* () {
+        const shell = yield* Shell.Service
+        return (yield* shell.list()).some((info) => info.metadata.sessionID === sessionID)
+      }).pipe(Effect.provide(locations.get(session.location)))
+      if (activeShell) return undefined
+      const advanced = yield* autonomy.advance({ sessionID, progress: "" })
+      if (!advanced.goal || advanced.goal.status !== "active") return undefined
+      return { goal: advanced.goal, yolo: SessionAutonomy.yoloLevel(advanced) }
     })
 
     const admitGoalContinuation = Effect.fnUntraced(function* (
       sessionID: SessionSchema.ID,
-      advanced: { readonly goal: SessionAutonomy.Goal; readonly progress: string },
+      advanced: { readonly goal: SessionAutonomy.Goal; readonly yolo: number },
     ) {
+      const assistant = (yield* store.context(sessionID)).findLast((message) => message.type === "assistant")
+      const latestAssistantText = assistant?.content
+        .filter((part): part is Extract<(typeof assistant.content)[number], { type: "text" }> => part.type === "text")
+        .map((part) => part.text)
+        .join("")
       const id = SessionMessage.ID.make(
         `msg_goal_${Hash.sha256(`${sessionID}\0${advanced.goal.iteration}`).slice(0, 24)}`,
       )
       const input = SessionPending.Message.make({
         type: "synthetic",
         data: {
-          text: SessionAutonomy.continuationPrompt(advanced.goal, { latestAssistantText: advanced.progress }),
+          text: SessionAutonomy.continuationPrompt(advanced.goal, { latestAssistantText }),
           description: "Autonomous goal continuation",
-          metadata: { autonomy: { mode: "goal", iteration: advanced.goal.iteration } },
+          metadata: { autonomy: { yolo: advanced.yolo, goal: true, iteration: advanced.goal.iteration } },
         },
         delivery: "steer",
       })
@@ -166,14 +181,40 @@ export const layer = Layer.effect(
           .where(eq(SessionTaskTable.session_id, sessionID))
           .get()
           .pipe(Effect.orDie)
-        if (task && task.state !== "running") return
+        if (task && task.state !== "running") {
+          // Silent early return used to strand admitted prompts with no
+          // trace; name the gate so "pending but idle" is diagnosable.
+          yield* Effect.logWarning("Session drain skipped for non-running managed task", {
+            state: task.state,
+          }).pipe(Effect.annotateLogs({ sessionID }))
+          return
+        }
         return yield* SessionRunner.Service.use((runner) => runner.drain({ sessionID, force })).pipe(
           Effect.provide(locations.get(session.location)),
-          Effect.tapCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.void
-              : Effect.logError("Failed to drain Session", cause).pipe(Effect.annotateLogs({ sessionID })),
-          ),
+          SessionCompactionExecution.bind(compactionExecution),
+          Effect.tapCause((cause) => {
+            if (Cause.hasInterruptsOnly(cause)) return Effect.void
+            const maybeError = Option.getOrUndefined(Cause.findErrorOption(cause))
+            const failure = (maybeError ?? Cause.squash(cause)) as unknown
+            const sessionError = (() => {
+              try {
+                return toSessionError(failure)
+              } catch {
+                return undefined
+              }
+            })()
+            const isExpectedAuth =
+              failure instanceof StepFailedError
+                ? failure.error.type === "provider.auth"
+                : failure instanceof LLMError
+                  ? failure.reason._tag === "Authentication"
+                  : sessionError?.type === "provider.auth"
+            if (isExpectedAuth)
+              return Effect.logWarning("Session drain ended with expected auth error", cause).pipe(
+                Effect.annotateLogs({ sessionID }),
+              )
+            return Effect.logError("Failed to drain Session", cause).pipe(Effect.annotateLogs({ sessionID }))
+          }),
         )
       }),
       // One terminal observation per busy period, covering every coalesced drain.
@@ -182,9 +223,9 @@ export const layer = Layer.effect(
           const outcome = terminal(exit, reason)
           const advanced =
             outcome.type === "succeeded"
-              ? yield* advanceGoal(sessionID).pipe(
+              ? yield* continuedGoal(sessionID).pipe(
                   Effect.catchCause((cause) =>
-                    Effect.logWarning("Failed to advance the autonomous goal", cause).pipe(
+                    Effect.logWarning("Failed to continue the autonomous goal", cause).pipe(
                       Effect.annotateLogs({ sessionID }),
                       Effect.as(undefined),
                     ),
@@ -250,7 +291,14 @@ export const layer = Layer.effect(
 export const node = makeGlobalNode({
   service: Service,
   layer,
-  deps: [Database.node, SessionAutonomy.node, SessionStore.node, LocationServiceMap.node, EventV2.node],
+  deps: [
+    Database.node,
+    SessionAutonomy.node,
+    SessionCompactionExecution.node,
+    SessionStore.node,
+    LocationServiceMap.node,
+    EventV2.node,
+  ],
 })
 
 /** Low-level compatibility layer for callers that only need durable Session recording. */

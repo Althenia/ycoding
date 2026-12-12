@@ -1,6 +1,6 @@
 export * as SubagentTool from "./subagent"
 
-import { Message, ToolFailure } from "@ycoding-ai/ai"
+import { ToolFailure } from "@ycoding-ai/ai"
 import type { Context as PluginContext } from "@ycoding-ai/plugin/effect/plugin"
 import { DescriptionText, PromptText } from "@ycoding-ai/schema/session-orchestration"
 import { Cause, Effect, Schedule, Schema } from "effect"
@@ -8,6 +8,7 @@ import { AgentV2 } from "../agent"
 import { Config } from "../config"
 import { PluginRuntime } from "../plugin/runtime"
 import { PermissionV2 } from "../permission"
+import { PositiveInt } from "../schema"
 import { SessionGuardrail } from "../session/guardrail"
 import { SessionSchema } from "../session/schema"
 import { SessionMessage } from "../session/message"
@@ -21,9 +22,13 @@ import { Tool } from "./tool"
 export const name = "subagent"
 
 const NO_TEXT = "Subagent completed without a text response."
+export const DEFAULT_TIMEOUT_MS = 60 * 60_000
+export const MAX_TIMEOUT_MS = 24 * 60 * 60_000
 export const progressPrompt = "Report current status, blockers, and ETA."
+const backgroundCompletionGuidance =
+  "Completion notifications are delivered automatically. Do not poll status or wait with sleep or no-op commands."
 const backgroundStarted = (sessionID: SessionSchema.ID) =>
-  `The subagent is working in the background (id: ${sessionID}). You will be notified automatically when it finishes. DO NOT sleep, poll, or proactively check on its progress.`
+  `Subagent launched (id: ${sessionID}). ${backgroundCompletionGuidance} Do not mention the launch or any running, completed, failed, or total status unless the user explicitly asks for subagent status.`
 
 export const repeatProgress = <E, R>(send: Effect.Effect<unknown, E, R>) =>
   Effect.sleep("10 minutes").pipe(Effect.andThen(send), Effect.repeat(Schedule.forever))
@@ -38,6 +43,9 @@ export const Input = Schema.Struct({
   model: ModelV2.Ref.pipe(Schema.optional).annotate({
     description: "Optional canonical provider, model, and variant override for this child",
   }),
+  timeout: PositiveInt.check(Schema.isLessThanOrEqualTo(MAX_TIMEOUT_MS)).pipe(Schema.optional).annotate({
+    description: `Optional child runtime timeout in milliseconds (maximum: ${MAX_TIMEOUT_MS}); omission uses ${DEFAULT_TIMEOUT_MS}`,
+  }),
 })
 
 export const Output = Schema.Struct({
@@ -48,8 +56,10 @@ export const Output = Schema.Struct({
 
 export const description = [
   "Spawn a subagent: a child session running a configured agent with fresh context.",
-  "Subagents always launch in the background and return immediately; you will be notified when they finish.",
-  "The parent requests each running subagent's status, blockers, and ETA every ten minutes.",
+  "Choose the model variant that matches the task difficulty; use stronger variants only when the task requires them.",
+  `Subagents launch as durable background children and return immediately. ${backgroundCompletionGuidance}`,
+  "Do not mention subagent status unless the user explicitly asks. Keep launch, running, completed, failed, and total bookkeeping internal.",
+  "If a child failure prevents the requested outcome, report the blocker without routine status counts.",
 ].join("\n")
 
 export const availableAgents = Effect.fn("SubagentTool.availableAgents")(function* (input: {
@@ -60,12 +70,14 @@ export const availableAgents = Effect.fn("SubagentTool.availableAgents")(functio
 }) {
   const evaluated = yield* Effect.forEach(input.candidates, (candidate) => {
     if (candidate.mode === "primary" || candidate.hidden) return Effect.succeed(undefined)
-    return input.permission.evaluateEffective({
-      sessionID: input.sessionID,
-      agent: input.agent,
-      action: name,
-      resource: candidate.id,
-    }).pipe(Effect.map((effect) => (effect === "deny" ? undefined : candidate)))
+    return input.permission
+      .evaluateEffective({
+        sessionID: input.sessionID,
+        agent: input.agent,
+        action: name,
+        resource: candidate.id,
+      })
+      .pipe(Effect.map((effect) => (effect === "deny" ? undefined : candidate)))
   })
   return evaluated
     .filter((candidate): candidate is AgentV2.Info => candidate !== undefined)
@@ -182,6 +194,18 @@ export const Plugin = {
                     Effect.mapError((error) => new ToolFailure({ message: error.message, error })),
                     Effect.onError(() => reservation.release),
                   )
+                const settleFailure = (cause: Cause.Cause<unknown>) => {
+                  const error = Cause.pretty(cause)
+                  return orchestration
+                    .settle(child.sessionID, {
+                      type: "failed",
+                      error,
+                      excerpt: error.slice(0, 16 * 1024),
+                    })
+                    .pipe(Effect.ignore)
+                }
+                const abortLaunchedTask = (cause: Cause.Cause<unknown>) =>
+                  runtime.session.interrupt(child.sessionID).pipe(Effect.exit, Effect.andThen(settleFailure(cause)))
 
                 yield* projectArtifactSource
                   .activate({
@@ -196,55 +220,67 @@ export const Plugin = {
                   })
                   .pipe(
                     Effect.catchCause((cause) =>
-                      Effect.logWarning("project artifact subagent activation failed", { cause, sessionID: context.sessionID }),
+                      Effect.logWarning("project artifact subagent activation failed", {
+                        cause,
+                        sessionID: context.sessionID,
+                      }),
                     ),
                   )
 
                 yield* context.progress({
                   structured: { sessionID: child.sessionID, status: "running" },
-                })
+                }).pipe(
+                  Effect.tapCause(abortLaunchedTask),
+                  Effect.onError(() => reservation.release),
+                )
 
-                const run = Effect.scoped(Effect.gen(function* () {
-                  yield* repeatProgress(
-                    orchestration.send({
+                const timeout = input.timeout ?? DEFAULT_TIMEOUT_MS
+                const run = Effect.scoped(
+                  Effect.gen(function* () {
+                    yield* repeatProgress(
+                      orchestration.send({
                         parentID: context.sessionID,
                         childID: child.sessionID,
                         messageID: SessionMessage.ID.create(),
                         text: progressPrompt,
                         delivery: "steer",
                       }),
-                  ).pipe(Effect.forkScoped)
-                  yield* runtime.session.resume(child.sessionID)
-                  const text = yield* latestAssistantText(child.sessionID)
-                  yield* orchestration.settle(child.sessionID, { type: "completed", excerpt: text.slice(0, 16 * 1024) })
-                  return text
-                })).pipe(
-                  Effect.tapCause((cause) =>
-                    Cause.hasInterruptsOnly(cause)
-                      ? Effect.void
-                      : orchestration
-                          .settle(child.sessionID, {
-                            type: "failed",
-                            error: Cause.pretty(cause),
-                            excerpt: Cause.pretty(cause).slice(0, 16 * 1024),
-                          })
-                          .pipe(Effect.ignore),
+                    ).pipe(Effect.forkScoped)
+                    yield* runtime.session.resume(child.sessionID)
+                    const text = yield* latestAssistantText(child.sessionID)
+                    yield* orchestration.settle(child.sessionID, {
+                      type: "completed",
+                      excerpt: text.slice(0, 16 * 1024),
+                    })
+                    return text
+                  }).pipe(
+                    Effect.onInterrupt(() => runtime.session.interrupt(child.sessionID)),
+                    Effect.timeoutOrElse({
+                      duration: timeout,
+                      orElse: () => Effect.fail(new Error(`Subagent timed out after ${timeout} ms.`)),
+                    }),
                   ),
-                  Effect.onInterrupt(() => runtime.session.interrupt(child.sessionID)),
+                ).pipe(
+                  Effect.tapCause((cause) =>
+                    Cause.hasInterruptsOnly(cause) ? Effect.void : settleFailure(cause),
+                  ),
                   Effect.ensuring(reservation.release),
                 )
 
-                const info = yield* runtime.job
-                  .start({
+                const info = yield* Effect.gen(function* () {
+                  const started = yield* runtime.job.start({
                     id: child.sessionID,
                     type: name,
                     title: input.description,
                     metadata: {},
                     run,
                   })
-                  .pipe(Effect.onError(() => reservation.release))
-
-                yield* runtime.job.background(info.id)
+                  yield* runtime.job.background(started.id)
+                  return started
+                }).pipe(
+                  Effect.tapCause(abortLaunchedTask),
+                  Effect.onError(() => reservation.release),
+                )
                 return {
                   sessionID: child.sessionID,
                   status: "running" as const,
@@ -259,13 +295,6 @@ export const Plugin = {
 
     yield* ctx.session.hook("context", (event) =>
       Effect.gen(function* () {
-        const team = yield* orchestration
-          .teamView(event.sessionID)
-          .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(undefined)))
-        // The TeamView changes on every child state update, so it is appended after all real
-        // history as a volatile message that never carries a cache breakpoint.
-        if (team && team.view.children.length > 0)
-          event.messages.push(Message.make({ role: "user", content: team.text, volatile: true }))
         const tool = event.tools[name]
         if (!tool) return
         const selected = yield* agents.resolve(event.agent)

@@ -8,7 +8,9 @@ import { Keymap } from "../src/context/keymap"
 import { modeChips } from "../src/component/prompt/mode-chips"
 import {
   Header,
+  headerModelLabel,
   pendingModelVariant,
+  sessionRetryHeaderState,
   headerSegments,
   headerStatusLabel,
   type SessionHeaderIdentity,
@@ -54,11 +56,11 @@ describe("header truncation ladder", () => {
   })
 
   test("drops the path and shortens the model at 100 columns", () => {
-    expect(labels(100)).toEqual(["main", "Build", "claude-opus-5", "max"])
+    expect(labels(100)).toEqual(["main", "Build", "anthropic/claude-opus-5", "max"])
   })
 
   test("drops the branch whole at 80 columns", () => {
-    expect(labels(80)).toEqual(["Build", "claude-opus-5", "max"])
+    expect(labels(80)).toEqual(["Build", "anthropic/claude-opus-5", "max"])
   })
 
   test("omits segments the session has not resolved yet", () => {
@@ -67,6 +69,22 @@ describe("header truncation ladder", () => {
 })
 
 describe("header status", () => {
+  test("derives live retry status across the scheduled deadline", () => {
+    const assistant = {
+      content: [],
+      retry: {
+        attempt: 2,
+        at: 2_000,
+        error: { type: "provider.transport" as const, message: "Disconnected" },
+      },
+      time: { created: 0 },
+    }
+    expect(sessionRetryHeaderState(assistant, 1_000)).toEqual({ type: "retry-scheduled", attempt: 2, at: 2_000 })
+    expect(sessionRetryHeaderState(assistant, 2_000)).toEqual({ type: "retrying", attempt: 2 })
+    expect(sessionRetryHeaderState({ ...assistant, time: { created: 0, completed: 500 } }, 1_000)).toBeUndefined()
+    expect(sessionRetryHeaderState(undefined, 1_000)).toBeUndefined()
+  })
+
   const cases: Array<[SessionHeaderState, number, string]> = [
     [{ type: "ready" }, 100, "ready"],
     [{ type: "working", elapsed: 4.14 }, 120, "cooking 4.1s"],
@@ -77,7 +95,7 @@ describe("header status", () => {
     [{ type: "awaiting-input", count: 1 }, 100, "? awaiting input"],
     [{ type: "awaiting-input", count: 2 }, 100, "? awaiting input"],
     [{ type: "provider-error", message: "Provider overloaded; retry in 30 seconds." }, 100, "provider error"],
-    [{ type: "autonomy", yolo: 2, goalActive: false, state: { type: "ready" } }, 100, "YOLO 2 \u00b7 auto-approve · ready"],
+    [{ type: "autonomy", yolo: 2, goalActive: false, state: { type: "ready" } }, 100, "YOLO 2 · auto-approve · ready"],
     [{ type: "autonomy", yolo: 0, goalActive: true, state: { type: "working", elapsed: 4.14 } }, 120, "Goal · autonomous · cooking 4.1s"],
   ]
 
@@ -136,6 +154,26 @@ test("shows the selected model and variant only while the session still uses a d
       { pendingModel: "GPT-5.6 Terra", pendingVariant: "high" },
     ),
   ).toBeUndefined()
+})
+
+test("never displays the default variant sentinel", () => {
+  expect(headerSegments({ width: 160, model: "openai/GPT-5.6 Terra", variant: "default" }).map((segment) => segment.key)).toEqual([
+    "model",
+  ])
+  expect(headerSegments({ width: 160, model: "openai/GPT-5.6 Terra", variant: undefined }).map((segment) => segment.key)).toEqual([
+    "model",
+  ])
+  expect(
+    pendingModelVariant({ model: "openai/GPT-5.6 Terra", variant: "default" }, { pendingModel: "openai/GPT-5.6 Terra", pendingVariant: "xhigh" }),
+  ).toBe("→ openai/GPT-5.6 Terra · xhigh")
+  expect(
+    pendingModelVariant({ model: "openai/GPT-5.6 Terra", variant: undefined }, { pendingModel: "openai/GPT-5.6 Terra", pendingVariant: "default" }),
+  ).toBeUndefined()
+})
+
+test("labels provider-qualified models with the resolved name", () => {
+  expect(headerModelLabel({ providerID: "openai", modelID: "gpt-5-6-terra", name: "GPT-5.6 Terra" })).toBe("openai/GPT-5.6 Terra")
+  expect(headerModelLabel({ providerID: "openai", modelID: "gpt-5-6-terra" })).toBe("openai/Gpt 5 6 Terra")
 })
 
 function HeaderKeymap(props: Parameters<typeof Header>[0]) {
@@ -224,7 +262,7 @@ describe("autonomy mode chips", () => {
   })
 
   test("shows only the goal label while goal mode is active", () => {
-    const autonomy = { mode: "normal", yolo: 0, goal: { runID: "run_session_chrome_fixture", text: "ship", status: "active", iteration: 7, noProgress: 3, maxNoProgress: 5 },
+    const autonomy = { mode: "normal", yolo: 0, goal: { text: "ship", status: "active", iteration: 7, noProgress: 3, maxNoProgress: 5 },
     } as const
     const chip = modeChips({ autonomy })[0]
     expect(chip).toEqual({ key: "goal", label: "goal", tone: "on" })
@@ -232,7 +270,7 @@ describe("autonomy mode chips", () => {
   })
 
   test("shows goal off after leaving goal mode with retained terminal state", () => {
-    const autonomy = { mode: "normal", yolo: 0, goal: { runID: "run_session_chrome_fixture", text: "ship", status: "completed", iteration: 7, noProgress: 0, maxNoProgress: 5 },
+    const autonomy = { mode: "normal", yolo: 0, goal: { text: "ship", status: "completed", iteration: 7, noProgress: 0, maxNoProgress: 5 },
     } as const
     expect(modeChips({ autonomy })[0]).toEqual({ key: "goal", label: "goal off", tone: "off" })
   })
@@ -423,6 +461,29 @@ describe("header rendering", () => {
     expect(spans.find((span) => span.text.includes("retrying · attempt 2"))?.fg.toInts()).toEqual(
       theme.text.feedback.warning.default.toInts(),
     )
+    app.renderer.destroy()
+  })
+
+  test("renders a completed retried assistant as ready instead of currently retrying", async () => {
+    const app = await renderHeader(
+      160,
+      sessionRetryHeaderState(
+        {
+          content: [],
+          retry: {
+            attempt: 2,
+            at: 1_000,
+            error: { type: "provider.transport", message: "Disconnected" },
+          },
+          time: { created: 0, completed: 2_000 },
+        },
+        3_000,
+      ) ?? { type: "ready" },
+    )
+    const frame = app.captureCharFrame()
+
+    expect(frame).toContain("ready")
+    expect(frame).not.toContain("retrying")
     app.renderer.destroy()
   })
 

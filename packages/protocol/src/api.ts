@@ -5,6 +5,7 @@ import { GenerateGroup } from "./groups/generate.js"
 import { MessageGroup } from "./groups/message.js"
 import { ModelGroup } from "./groups/model.js"
 import { ProviderGroup } from "./groups/provider.js"
+import { ProviderUsageGroup } from "./groups/provider-usage.js"
 import { makeSessionGroup } from "./groups/session.js"
 import { makePermissionGroup } from "./groups/permission.js"
 import { FileSystemGroup } from "./groups/fs.js"
@@ -32,6 +33,8 @@ import { ProjectGroup } from "./groups/project.js"
 import { ProjectCopyGroup } from "./groups/project-copy.js"
 import { VcsGroup } from "./groups/vcs.js"
 import { ProjectArtifactGroup } from "./groups/project-artifact.js"
+import { makeBrowserGroup } from "./groups/browser.js"
+import { makeIsolatedBrowserGroup } from "./groups/isolated-browser.js"
 
 type LocationGroups<LocationId extends HttpApiMiddleware.AnyId> =
   | HttpApiGroup.AddMiddleware<typeof LocationGroup, LocationId>
@@ -40,6 +43,7 @@ type LocationGroups<LocationId extends HttpApiMiddleware.AnyId> =
   | HttpApiGroup.AddMiddleware<typeof ModelGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof GenerateGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof ProviderGroup, LocationId>
+  | HttpApiGroup.AddMiddleware<typeof ProviderUsageGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof IntegrationGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof McpGroup, LocationId>
   | HttpApiGroup.AddMiddleware<typeof CredentialGroup, LocationId>
@@ -57,6 +61,8 @@ type LocationGroups<LocationId extends HttpApiMiddleware.AnyId> =
 type SessionGroups<SessionLocationId extends HttpApiMiddleware.AnyId, SessionLocationService> =
   | ReturnType<typeof makeSessionGroup<SessionLocationId, SessionLocationService>>
   | ReturnType<typeof makeGuardrailGroup<SessionLocationId, SessionLocationService>>
+  | ReturnType<typeof makeBrowserGroup<SessionLocationId, SessionLocationService>>
+  | ReturnType<typeof makeIsolatedBrowserGroup<SessionLocationId, SessionLocationService>>
   | HttpApiGroup.AddMiddleware<typeof MessageGroup, SessionLocationId>
 
 type FormGroups<
@@ -157,6 +163,7 @@ const makeApiFromGroup = <
     .add(ModelGroup.middleware(locationMiddleware))
     .add(GenerateGroup.middleware(locationMiddleware))
     .add(ProviderGroup.middleware(locationMiddleware))
+    .add(ProviderUsageGroup.middleware(locationMiddleware))
     .add(IntegrationGroup.middleware(locationMiddleware))
     .add(McpGroup.middleware(locationMiddleware))
     .add(CredentialGroup.middleware(locationMiddleware))
@@ -175,6 +182,8 @@ const makeApiFromGroup = <
     .add(VcsGroup.middleware(locationMiddleware))
     .add(ProjectArtifactGroup.middleware(locationMiddleware))
     .add(DebugGroup)
+    .add(makeBrowserGroup(sessionLocationMiddleware))
+    .add(makeIsolatedBrowserGroup(sessionLocationMiddleware))
     .annotateMerge(
       OpenApi.annotations({
         title: "ycoding HttpApi",

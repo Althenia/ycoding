@@ -1,12 +1,16 @@
 import { Effect, Layer, LayerMap } from "effect"
 import { AgentV2 } from "./agent"
 import { AISDK } from "./aisdk"
+import { Browser } from "./browser"
+import { BrowserAdmission } from "./browser/admission"
+import { IsolatedBrowserExecutor } from "./browser/isolated-executor"
+import { IsolatedBrowser } from "./isolated-browser"
 import { Catalog } from "./catalog"
+import { Computer } from "./computer"
 import { CommandV2 } from "./command"
 import { Config } from "./config"
 import { LayerNode } from "./effect/layer-node"
 import { Node } from "./effect/app-node"
-import { EventV2 } from "./event"
 import { FileMutation } from "./file-mutation"
 import { FileSystem } from "./filesystem"
 import { FileSystemSearch } from "./filesystem/search"
@@ -26,6 +30,7 @@ import { PermissionV2 } from "./permission"
 import { PluginV2 } from "./plugin"
 import { PluginSupervisor } from "./plugin/supervisor"
 import { ProjectCopy } from "./project/copy"
+import { ProviderUsageV2 } from "./provider-usage"
 import { ProjectArtifactSource } from "./project-artifact/source"
 import { Pty } from "./pty"
 import { QuestionV2 } from "./question"
@@ -36,11 +41,15 @@ import { SessionCompaction } from "./session/compaction"
 import { SessionContext } from "./session/context"
 import { SessionGoal } from "./session/goal"
 import { SessionGuardrail } from "./session/guardrail"
+import { SessionHelperPolicy } from "./session/helper-policy"
 import { SessionGenerateNode } from "./session/generate-node"
 import { InstructionEntry } from "./session/instruction-entry"
 import { SessionInstructions } from "./session/instructions"
+import { SessionLiveState } from "./session/live-state"
+import { SessionContinuation } from "./session/runner/continuation"
 import { SessionRunnerLLM } from "./session/runner/llm"
 import { SessionRunnerModel } from "./session/runner/model"
+import { SessionProviderState } from "./session/provider-state"
 import { SessionTitle } from "./session/title"
 import { SessionTodo } from "./session/todo"
 import { SkillV2 } from "./skill"
@@ -65,6 +74,7 @@ const locationServiceNodes = [
   Catalog.node,
   AISDK.node,
   PluginV2.node,
+  ProviderUsageV2.node,
   PluginSupervisor.node,
   ProjectCopy.node,
   ProjectCopy.refreshNode,
@@ -81,6 +91,11 @@ const locationServiceNodes = [
   MCP.node,
   PermissionV2.node,
   SessionGuardrail.node,
+  BrowserAdmission.node,
+  IsolatedBrowserExecutor.node,
+  Browser.node,
+  IsolatedBrowser.node,
+  Computer.node,
   ToolOutputStore.node,
   ToolRegistry.node,
   ToolRegistry.toolsNode,
@@ -95,13 +110,17 @@ const locationServiceNodes = [
   ReadToolFileSystem.node,
   McpTool.node,
   SessionInstructions.node,
+  SessionLiveState.node,
   SessionRunnerModel.node,
+  SessionHelperPolicy.node,
   SessionCompaction.node,
   SessionContext.node,
   SessionGoal.node,
   SessionTitle.node,
   SessionTodo.node,
   Snapshot.node,
+  SessionProviderState.node,
+  SessionContinuation.node,
   SessionRunnerLLM.node,
   Vcs.node,
   // Start repository watches only after boot-critical filesystem and Git work.

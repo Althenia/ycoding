@@ -2,17 +2,12 @@ import { expect, test } from "bun:test"
 import { SessionGuardrail } from "@ycoding-ai/core/session/guardrail"
 import { SessionV2 } from "@ycoding-ai/core/session"
 import { Effect } from "effect"
-import {
-  GuardrailHandler,
-  guardrailRequests,
-  guardrailStatus,
-  replyGuardrail,
-} from "../src/handlers/guardrail"
+import { GuardrailHandler, guardrailRequests, guardrailStatus, replyGuardrail } from "../src/handlers/guardrail"
 
 const parentID = SessionV2.ID.make("ses_guardrail_parent")
 const childID = SessionV2.ID.make("ses_guardrail_child")
 const unrelatedID = SessionV2.ID.make("ses_guardrail_unrelated")
-const requestID = "grq_guardrail_test" as SessionGuardrail.ReplyInput["requestID"]
+const requestID = SessionGuardrail.RequestID.create("grq_guardrail_test")
 
 type GuardrailStatus = Effect.Success<ReturnType<SessionGuardrail.Interface["status"]>>
 type GuardrailRequest = Effect.Success<ReturnType<SessionGuardrail.Interface["forSession"]>>[number]
@@ -40,9 +35,13 @@ const request: GuardrailRequest = {
 
 test("guardrail handlers preserve family ownership and normalized output", async () => {
   const calls: unknown[] = []
+  const snapshot = (sessionID: SessionV2.ID) =>
+    Effect.succeed({ sequence: 0, digest: sessionID === childID ? parentID : sessionID })
   const service = SessionGuardrail.Service.of({
     evaluate: () => Effect.die("unused"),
     assert: () => Effect.die("unused"),
+    snapshot,
+    withSnapshot: (sessionID, use) => snapshot(sessionID).pipe(Effect.flatMap(use)),
     status: (sessionID) =>
       Effect.sync(() => {
         calls.push(["status", sessionID])
@@ -65,7 +64,7 @@ test("guardrail handlers preserve family ownership and normalized output", async
 
   expect(await Effect.runPromise(guardrailStatus(service, childID))).toEqual(status)
   expect(await Effect.runPromise(guardrailRequests(service, parentID))).toEqual([request])
-  await Effect.runPromise(replyGuardrail(service, { sessionID: parentID, requestID, reply: "once" }))
+  await Effect.runPromise(replyGuardrail(service, { sessionID: parentID, requestID, reply: "always" }))
 
   await expect(
     Effect.runPromise(replyGuardrail(service, { sessionID: unrelatedID, requestID, reply: "reject" })),
@@ -73,7 +72,7 @@ test("guardrail handlers preserve family ownership and normalized output", async
   expect(calls).toEqual([
     ["status", childID],
     ["list", parentID],
-    ["reply", { sessionID: parentID, requestID, reply: "once" }],
+    ["reply", { sessionID: parentID, requestID, reply: "always" }],
     ["reply", { sessionID: unrelatedID, requestID, reply: "reject" }],
   ])
   expect(GuardrailHandler).toBeDefined()

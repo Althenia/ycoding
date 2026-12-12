@@ -16,6 +16,7 @@ import { SessionV2 } from "@ycoding-ai/core/session"
 import { SessionEvent } from "@ycoding-ai/core/session/event"
 import { SessionMessage } from "@ycoding-ai/core/session/message"
 import { Money } from "@ycoding-ai/schema/money"
+import { SessionCompaction } from "@ycoding-ai/schema/session-compaction"
 import { SessionMessageUpdater } from "@ycoding-ai/core/session/message-updater"
 import { SessionProjector } from "@ycoding-ai/core/session/projector"
 import { SessionExecution } from "@ycoding-ai/core/session/execution"
@@ -23,7 +24,10 @@ import { fromRow } from "@ycoding-ai/core/session/info"
 import { SessionPending } from "@ycoding-ai/core/session/pending"
 import { Shell } from "@ycoding-ai/schema/shell"
 import {
+  CompactionManifestBlobTable,
   InstructionStateTable,
+  SessionCompactionJobTable,
+  SessionContextRevisionTable,
   SessionPendingTable,
   SessionMessageTable,
   SessionTable,
@@ -57,6 +61,110 @@ const assistantRow = (
 }
 
 describe("SessionProjector", () => {
+  it.effect("projects a completed current compaction as a restart-stable transcript marker", () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+        .run()
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID,
+          project_id: Project.ID.global,
+          directory: "/project",
+          title: "test",
+        })
+        .run()
+      yield* db
+        .insert(SessionContextRevisionTable)
+        .values({ session_id: sessionID, revision: 0, time_created: 0 })
+        .run()
+      const manifestDigest = "a".repeat(64)
+      yield* db
+        .insert(CompactionManifestBlobTable)
+        .values({
+          digest: manifestDigest,
+          schema_version: 1,
+          content: {},
+          input_tokens: 100,
+          retained_tokens: 40,
+          time_created: 1,
+        })
+        .run()
+      const jobID = SessionCompaction.ID.make("cmp_restart_marker")
+      const boundary = { messageID: SessionMessage.ID.make("msg_compaction_boundary"), seq: 2 }
+      yield* db
+        .insert(SessionCompactionJobTable)
+        .values({
+          id: jobID,
+          session_id: sessionID,
+          trigger: "manual",
+          requested_through_message_id: boundary.messageID,
+          requested_through_seq: boundary.seq,
+          base_context_revision: 0,
+          target_max_input_tokens: 8_000,
+          config_digest: "b".repeat(64),
+          status: "pending",
+          attempts: 0,
+          time_created: 1,
+        })
+        .run()
+
+      const events = yield* EventV2.Service
+      const pressure = { estimatedInputTokens: 7_200, safeInputTokens: 8_000 }
+      yield* events.publish(SessionEvent.Compaction.Admitted, { sessionID, jobID, pressure })
+      const pending = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.session_id, sessionID))
+        .get()
+      expect(
+        pending &&
+          Schema.decodeUnknownSync(SessionMessage.Info)({ ...pending.data, id: pending.id, type: pending.type }),
+      ).toMatchObject({ type: "compaction", jobID, trigger: "manual", status: "pending", pressure })
+
+      yield* db
+        .update(SessionCompactionJobTable)
+        .set({
+          status: "ended",
+          attempts: 1,
+          manifest_digest: manifestDigest,
+          time_started: 2,
+          time_ended: 3,
+        })
+        .where(eq(SessionCompactionJobTable.id, jobID))
+        .run()
+      yield* events.publish(SessionEvent.Compaction.Ended, {
+        sessionID,
+        jobID,
+        revision: 1,
+        boundary,
+        metrics: { excludedMessages: 2, excludedParts: 3, inputTokens: 100, retainedTokens: 40 },
+      })
+
+      const row = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.session_id, sessionID))
+        .get()
+      expect(row?.id).toBe(pending?.id)
+      expect(row?.seq).toBe(pending?.seq)
+      expect(
+        row && Schema.decodeUnknownSync(SessionMessage.Info)({ ...row.data, id: row.id, type: row.type }),
+      ).toMatchObject({
+        type: "compaction",
+        jobID,
+        trigger: "manual",
+        status: "completed",
+        revision: 1,
+        boundary,
+        pressure,
+      })
+    }),
+  )
+
   it.effect("does not settle a pending manual compaction on an auto failure", () =>
     Effect.gen(function* () {
       const db = (yield* Database.Service).db
@@ -77,13 +185,14 @@ describe("SessionProjector", () => {
       const inputID = SessionMessage.ID.make("msg_manual_compaction")
       yield* SessionPending.admitCompaction(db, events, { id: inputID, sessionID })
 
-      yield* events.publish(SessionEvent.Compaction.Failed, {
+      yield* events.publish(SessionEvent.Compaction.FailedV1, {
         sessionID,
         reason: "auto",
         error: { type: "compaction.failed", message: "Auto compaction failed" },
       })
 
       expect(yield* SessionPending.compaction(db, sessionID)).toMatchObject({ id: inputID })
+      expect(yield* SessionPending.list(db, sessionID)).toEqual([])
     }),
   )
 
@@ -310,6 +419,18 @@ describe("SessionProjector", () => {
       expect(
         (yield* sessions.context(sessionID)).map((message) => (message.type === "user" ? message.text : message.type)),
       ).toEqual(["first", "second"])
+
+      const projection = yield* sessions.snapshot(sessionID)
+      expect(projection.session.id).toBe(sessionID)
+      expect(projection.messages.map((message) => (message.type === "user" ? message.text : message.type))).toEqual([
+        "first",
+        "second",
+      ])
+      expect(projection.watermark).toEqual({
+        type: "log.synced",
+        aggregateID: sessionID,
+        seq: EventV2.Seq.make(yield* EventV2.latestSequence((yield* Database.Service).db, sessionID)),
+      })
     }).pipe(Effect.provide(sessionsLayer)),
   )
 
@@ -388,6 +509,21 @@ describe("SessionProjector", () => {
         text: "synthetic context",
         metadata: { source: "projector-test" },
       })
+      yield* events.publish(SessionEvent.Synthetic, {
+        sessionID,
+        text: "untrusted context source",
+        metadata: { contextSource: "session-state" },
+      })
+      yield* events.publish(SessionEvent.ContextObserved, {
+        sessionID,
+        source: "session-state",
+        text: "trusted state",
+      })
+      yield* events.publish(SessionEvent.ContextObserved, {
+        sessionID,
+        source: "team-view",
+        text: "trusted team view",
+      })
       yield* events.publish(SessionEvent.Shell.Started, {
         sessionID,
         shell: Shell.Info.make({
@@ -416,7 +552,7 @@ describe("SessionProjector", () => {
         }),
         output: { output: "/project", cursor: 8, size: 8, truncated: false },
       })
-      yield* events.publish(SessionEvent.Compaction.Started, {
+      yield* events.publish(SessionEvent.Compaction.StartedV1, {
         sessionID,
         reason: "manual",
         recent: "recent context",
@@ -441,7 +577,7 @@ describe("SessionProjector", () => {
           .all()
           .pipe(Effect.orDie),
       ).toEqual([{ data: expect.objectContaining({ status: "running", summary: "", recent: "recent context" }) }])
-      yield* events.publish(SessionEvent.Compaction.Ended, {
+      yield* events.publish(SessionEvent.Compaction.EndedV1, {
         sessionID,
         reason: "manual",
         text: "summary",
@@ -463,12 +599,27 @@ describe("SessionProjector", () => {
         "agent-switched",
         "model-switched",
         "synthetic",
+        "synthetic",
+        "system",
+        "synthetic",
         "shell",
         "compaction",
       ])
       expect(messages.find((message) => message.type === "synthetic")).toMatchObject({
         text: "synthetic context",
         metadata: { source: "projector-test" },
+      })
+      expect(messages.find((message) => message.type === "system")).toMatchObject({
+        text: "trusted state",
+        metadata: { contextSource: "session-state" },
+      })
+      expect(messages.findLast((message) => message.type === "synthetic")).toMatchObject({
+        text: "trusted team view",
+        description: "TeamView update",
+        metadata: { contextSource: "team-view" },
+      })
+      expect(messages.find((message) => message.type === "synthetic" && message.text === "untrusted context source")).toMatchObject({
+        metadata: { contextSource: "session-state" },
       })
       expect(messages.find((message) => message.type === "model-switched")).toMatchObject({ previous: previousModel })
       expect(messages.find((message) => message.type === "shell")).toMatchObject({
@@ -478,14 +629,17 @@ describe("SessionProjector", () => {
         output: { output: "/project", truncated: false },
         time: { completed: DateTime.makeUnsafe(0) },
       })
-      expect(messages.find((message) => message.type === "compaction")).toMatchObject({
+      const compaction = messages.find((message) => message.type === "compaction")
+      expect(compaction).toMatchObject({
         summary: "summary",
         recent: "recent context",
       })
+      expect(compaction && "messages" in compaction).toBeFalse()
+      expect(compaction && "tokens" in compaction).toBeFalse()
       expect(
         yield* db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie),
       ).toMatchObject({
-        agent: "build",
+        agent: build,
         model,
         time_updated: DateTime.toEpochMillis(created),
       })
@@ -769,6 +923,7 @@ describe("SessionProjector", () => {
         sessionID,
         assistantMessageID: SessionMessage.ID.make("msg_assistant_completed"),
         ordinal: 0,
+        phase: "commentary",
       })
 
       const rows = yield* db
@@ -787,7 +942,7 @@ describe("SessionProjector", () => {
           type: "assistant",
           agent: build,
           model,
-          content: [SessionMessage.AssistantText.make({ type: "text", text: "" })],
+          content: [SessionMessage.AssistantText.make({ type: "text", text: "", phase: "commentary" })],
           time: { created: DateTime.makeUnsafe(1), completed: DateTime.makeUnsafe(2) },
         }),
         SessionMessage.Assistant.make({

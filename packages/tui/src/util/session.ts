@@ -17,7 +17,21 @@ type BtwSessionApi = {
     delivery: "steer"
     resume: false
   }): Promise<unknown>
-  prompt(input: { sessionID: string; text: string; delivery?: "steer" }): Promise<unknown>
+  prompt(input: { id?: string; sessionID: string; text: string; delivery?: "steer" }): Promise<unknown>
+}
+
+function rawParentSlice(messages: readonly SessionMessageInfo[]): string {
+  const recent = messages
+    .flatMap((message) => {
+      if (message.type === "user") return [{ role: "User", text: message.text }]
+      if (message.type === "synthetic") return [{ role: "Context", text: message.text }]
+      if (message.type !== "assistant") return []
+      return message.content
+        .filter((part) => part.type === "text")
+        .map((part) => ({ role: "Assistant", text: part.text }))
+    })
+    .slice(-12)
+  return ["Recent parent session history:", ...recent.map((item) => `${item.role}:\n${item.text}`)].join("\n\n")
 }
 
 export async function openBtwSession(input: {
@@ -28,19 +42,9 @@ export async function openBtwSession(input: {
   text?: string
 }) {
   const session = await input.api.create({ parentID: input.parentID, agent: "btw", model: input.model })
-  const recent = input.messages
-    .flatMap((message) => {
-      if (message.type === "user") return [{ role: "User", text: message.text }]
-      if (message.type === "synthetic") return [{ role: "Context", text: message.text }]
-      if (message.type !== "assistant") return []
-      return message.content
-        .filter((part) => part.type === "text")
-        .map((part) => ({ role: "Assistant", text: part.text }))
-    })
-    .slice(-12)
   await input.api.synthetic({
     sessionID: session.id,
-    text: ["Recent parent session history:", ...recent.map((item) => `${item.role}:\n${item.text}`)].join("\n\n"),
+    text: rawParentSlice(input.messages),
     description: "Parent session history snapshot",
     delivery: "steer",
     resume: false,
@@ -51,10 +55,11 @@ export async function openBtwSession(input: {
 
 export async function steerBtwConclusion(input: {
   api: Pick<BtwSessionApi, "prompt">
+  id: string
   parentID: string
   text: string
 }) {
-  await input.api.prompt({ sessionID: input.parentID, text: input.text, delivery: "steer" })
+  await input.api.prompt({ id: input.id, sessionID: input.parentID, text: input.text, delivery: "steer" })
 }
 
 export type SessionShellGroup = {
@@ -81,7 +86,7 @@ export function groupSessionShells(
     const owned = visible.filter((shell) => shell.metadata.sessionID === sessionID)
     if (!owned.length) return []
     const owner = sessions.find((session) => session.id === sessionID)
-    const label = sessionID === currentSessionID ? "Main chat" : `${owner?.agent ?? "Subagent"} · ${owner?.title ?? ""}`
+    const label = sessionID === currentSessionID ? "Main chat" : `${owner?.agent === "btw" ? "BTW" : owner?.agent ?? "Subagent"} · ${owner?.title ?? ""}`
     return [{ owner: { label }, shells: owned }]
   })
   const unknown = visible.filter((shell) => {

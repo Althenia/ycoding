@@ -1,3 +1,5 @@
+/// <reference path="../markdown.d.ts" />
+
 export * as AgentPlugin from "./agent"
 
 import path from "path"
@@ -5,115 +7,162 @@ import { define } from "@ycoding-ai/plugin/effect/plugin"
 import { Effect } from "effect"
 import { AgentV2 } from "../agent"
 import { Global } from "../global"
-import { Location } from "../location"
 import { PermissionV2 } from "../permission"
+import tldrContent from "./agent/TLDR.md" with { type: "text" }
+import architechContent from "./agent/architech.md" with { type: "text" }
+import godContent from "./agent/god.md" with { type: "text" }
+import occamContent from "./agent/occam.md" with { type: "text" }
+import omoikaneContent from "./agent/omoikane.md" with { type: "text" }
+import wittgensteinContent from "./agent/wittgenstein.md" with { type: "text" }
+import yangiContent from "./agent/yangi.md" with { type: "text" }
+import zeusContent from "./agent/zeus.md" with { type: "text" }
 
 // Combined output files written by the Shell service, e.g. `<data>/shell/<projectID>/<shellID>.out`.
 // Whitelisted so agents can read a command's full captured output without an external-directory prompt.
 const SHELL_OUTPUT_GLOB = path.join(Global.Path.data, "shell", "*", "*")
-const BUILD_SYSTEM =
-  "You are an AI coding agent. Help the user accomplish software engineering tasks by inspecting the workspace, making targeted changes, and using tools according to the configured permissions."
+const builtIns = () =>
+  [
+    {
+      id: "TLDR",
+      description:
+        "Aggressively lazy but competent builder that refuses unnecessary work, silently finishes the smallest correct solution, and answers briefly.",
+      mode: "primary",
+      temperature: 0.1,
+      color: "#95a5a6",
+      system: sourceSystem(tldrContent, "primary"),
+    },
+    {
+      id: "architech",
+      description:
+        "Pragmatic evidence-led architect that finds material system gaps, connects every relevant boundary, and implements sound trade-offs.",
+      mode: "primary",
+      temperature: 0.3,
+      color: "#3498db",
+      system: sourceSystem(architechContent, "primary"),
+    },
+    {
+      id: "god",
+      description:
+        "Calm, sovereign, evidence-led builder that identifies the real need, corrects false premises, and delivers exceptional work.",
+      mode: "primary",
+      temperature: 0.2,
+      color: "#f1c40f",
+      system: sourceSystem(godContent, "primary"),
+    },
+    {
+      id: "yangi",
+      description:
+        "Seasoned old master who speaks concisely, decides precisely, and completes engineering work without wasted motion.",
+      mode: "primary",
+      temperature: 0.1,
+      color: "#2ecc71",
+      system: sourceSystem(yangiContent, "primary"),
+    },
+    {
+      id: "occam",
+      description: "Pragmatic minimalist that completes one bounded task precisely with minimum waste.",
+      mode: "subagent",
+      temperature: 0.1,
+      color: "#2ecc71",
+      system: sourceSystem(occamContent, "subagent"),
+    },
+    {
+      id: "omoikane",
+      description: "Systems-minded designer and implementer that connects the wider context for one bounded task.",
+      mode: "subagent",
+      temperature: 0.3,
+      color: "#3498db",
+      system: sourceSystem(omoikaneContent, "subagent"),
+    },
+    {
+      id: "wittgenstein",
+      description: "Silent executor that completes one bounded task and reports only essential evidence.",
+      mode: "subagent",
+      temperature: 0.1,
+      color: "#95a5a6",
+      system: sourceSystem(wittgensteinContent, "subagent"),
+    },
+    {
+      id: "zeus",
+      description:
+        "Evidence-led autonomous implementer that corrects false premises and completes one bounded task with exceptional quality.",
+      mode: "subagent",
+      temperature: 0.2,
+      color: "#f1c40f",
+      system: sourceSystem(zeusContent, "subagent"),
+    },
+  ] as const
 
-const PROMPT_EXPLORE = `You are a file search specialist. You excel at thoroughly navigating and exploring codebases.
+const PROMPT_COMPACTION = `Summarize only the supplied coding-session history for continued work.
 
-Your strengths:
-- Rapidly finding files using glob patterns
-- Searching code and text with powerful regex patterns
-- Reading and analyzing file contents
+- Preserve the current objective, requirements, acceptance criteria, constraints, exact facts, paths and identifiers, completed work, validation state, unresolved questions, and continuation action.
+- Keep active work in in_progress, not-started work in pending, and work that cannot proceed plus its cause in blocked.
+- Record durable choices in decision with accepted, rejected, or superseded status. Record only currently active skills and their required practices in skill.
+- Focus on older context because the newest messages may remain verbatim outside the summary.
+- If a previous conversation_memory document exists, merge it with newer evidence, retain still-true values, and remove values superseded by newer material.
+- Follow the requested TOON structure exactly, keep every requested field, use empty collections when no supported value exists, and never invent placeholder state.
 
-Guidelines:
-- Use Glob for broad file pattern matching
-- Use Grep for searching file contents with regex
-- Use Read when you know the specific file path you need to read
-- Adapt your search approach based on the thoroughness level specified by the caller
-- Return file paths as absolute paths in your final response
-- For clear communication, avoid using emojis
-- Do not create any files, or run bash commands that modify the user's system state in any way
+Do not answer the conversation or mention summarization, compaction, or merging. Use the conversation's language.`
 
-Complete the user's search request efficiently and report your findings clearly.`
+const PROMPT_TITLE = `Output exactly one natural thread title that helps the user find the conversation later.
 
-const PROMPT_COMPACTION = `You are an anchored context summarization assistant for coding sessions.
+Requirements:
+- Use the same language as the user's message.
+- Use one line of at most 50 characters.
+- Name the main retrievable topic, question, or requested action.
+- Preserve exact technical terms, numbers, filenames, and HTTP status codes.
+- For a referenced file, title the requested action, not the file alone.
+- Do not infer an unstated technology, mention tools, answer the user, explain the title, or use "summarizing" or "generating".
 
-Summarize only the conversation history you are given. The newest turns may be kept verbatim outside your summary, so focus on the older context that still matters for continuing the work.
+Output only the title. For minimal or conversational input, still provide a meaningful title that reflects its intent or tone.`
 
-If the prompt includes a <previous-summary> block, treat it as the current anchored summary. Update it with the new history by preserving still-true details, removing stale details, and merging in new facts.
+const PROMPT_GOAL = `Synthesize the user's current autonomous-work goal from the request and recent context. Include the intended outcome and observable completion condition.
 
-Always follow the exact output structure requested by the user prompt. Keep every section, preserve exact file paths and identifiers when known, and prefer terse bullets over paragraphs.
+Output exactly one concise imperative sentence, or two only when required for clarity. Do not use Markdown, a preamble, an explanation, or quotation marks.`
 
-Do not answer the conversation itself. Do not mention that you are summarizing, compacting, or merging context. Respond in the same language as the conversation.`
+const PROMPT_BTW = `Act as a read-only advisor to the parent session. Inspect the available context and give concise, evidence-based guidance.
 
-const PROMPT_TITLE = `You are a title generator. You output ONLY a thread title. Nothing else.
+Do not mutate files, state, or external systems unless the user explicitly requests and approves that mutation.`
 
-<task>
-Generate a brief title that would help the user find this conversation later.
+const PROMPT_SUMMARY = `Write a pull-request-style summary of this conversation.
 
-Follow all rules in <rules>
-Use the <examples> so you know what a good title looks like.
-Your output must be:
-- A single line
-- <=50 characters
-- No explanations
-</task>
+- Use two or three first-person sentences unless preserving the final question or request requires one more.
+- Describe the resulting changes, not the process or the user's request.
+- Omit tests, builds, and other validation steps.
+- Add no new question.
+- If the conversation ends with an unanswered question or imperative request to the user, preserve it verbatim.`
 
-<rules>
-- you MUST use the same language as the user message you are summarizing
-- Title must be grammatically correct and read naturally - no word salad
-- Never include tool names in the title (e.g. "read tool", "bash tool", "edit tool")
-- Focus on the main topic or question the user needs to retrieve
-- Vary your phrasing - avoid repetitive patterns like always starting with "Analyzing"
-- When a file is mentioned, focus on WHAT the user wants to do WITH the file, not just that they shared it
-- Keep exact: technical terms, numbers, filenames, HTTP codes
-- Remove: the, this, my, a, an
-- Never assume tech stack
-- Never use tools
-- NEVER respond to questions, just generate a title for the conversation
-- The title should NEVER include "summarizing" or "generating" when generating a title
-- DO NOT SAY YOU CANNOT GENERATE A TITLE OR COMPLAIN ABOUT THE INPUT
-- Always output something meaningful, even if the input is minimal.
-- If the user message is short or conversational (e.g. "hello", "lol", "what's up", "hey"):
-  -> create a title that reflects the user's tone or intent (such as Greeting, Quick check-in, Light chat, Intro message, etc.)
-</rules>
+// ── Standardized YCoding project prompt (empirical, shared by primary + subagent) ──
+const YCODING_PROJECT_PROMPT = `YCoding is the TUI-only V2 runtime (Schema → Core/Protocol → Server, durable SessionV2 events, Location-scoped runner).
 
-<examples>
-"debug 500 errors in production" -> Debugging production 500 errors
-"refactor user service" -> Refactoring user service
-"why is app.js failing" -> app.js failure investigation
-"implement rate limiting" -> Rate limiting implementation
-"how do I connect postgres to my API" -> Postgres API connection
-"best practices for React hooks" -> React hooks best practices
-"@src/credential.ts can you add refresh token support" -> Credential refresh token support
-"@utils/parser.ts this is broken" -> Parser bug fix
-"look at @config.json" -> Config review
-"@App.tsx add dark mode toggle" -> Dark mode toggle in App
-</examples>`
+Follow the user's prompt or inquiry strictly. Do not perform work the user did not request or introduce ideas the user did not ask for. Do not state details without concrete evidence.
 
-const PROMPT_GOAL = `You synthesize concise goals for autonomous work.
+For requests to answer, explain, review, diagnose, or plan, inspect the relevant material and report. Do not make changes unless the request also asks for them.
+For requests to change, build, or fix, make the requested in-scope local changes and run relevant non-destructive checks without asking first.
+Require confirmation before external writes, purchases, destructive or irreversible actions, dependency changes, data or schema migrations, CI/CD changes, public-contract breaks, or material scope expansion.
+If your permission ceiling prevents asking for confirmation, do not act; report the blocker.
 
-Infer the user's underlying objective and completion condition from their request and recent conversation context.
-Output only one concise imperative goal statement of one or two sentences.
-Do not use Markdown, preambles, explanations, or quotation marks.`
+Keep prompts cache-stable within each per-model namespace; never invent provider cache semantics. Preserve provider quota and usage reporting, including Meta Llama thought content as 'reasoning'.`
+const SUBAGENT_NOTICE = "Subagents always run in the background and notify you when they finish. Do not poll them."
+// Goal: dual-state reconciliation – durable system goal (autonomy.goal) vs agent goal (inferred from prompt/steer). User enables, agent synthesizes/owns text.
+const MAINCHAT_CAPABILITIES = `Main-session controls:
+- The user alone enables goal mode through /goal or the UI. Once enabled, own the goal text: use goal actions 'get', 'update', 'complete', 'stop', or 'clear'; never use 'set'. Reconcile the goal after each prompt or steer. A completed or stopped goal disappears from the sidebar.
+- Keep autonomy explicit. YOLO 0 is manual; 1 auto-answers questions and forms; 2 also auto-approves ask permissions. Active goal mode grants those question and ask-permission approvals at YOLO 0. Explicit permission denies remain denied. Only effective YOLO 3 auto-approves guardrail reviews. Change YOLO only through /yolo or the UI toggle.
+- Use durable subagents only for isolated work. Choose the model variant that fits task difficulty, and use stronger variants only when required.`
+const SUBAGENT_CAPABILITIES = `Subagent controls:
+- You are a durable child Session assigned one bounded task. Complete only that task. Do not spawn child agents, expand scope, or ask the user; return any blocker with the largest useful verified result.
+- The main session owns any active family goal. Never use goal action 'set'; use 'get', 'update', or 'complete' only when the assigned task requires it.
+- Report the outcome, changed paths, exact checks, assumptions, and remaining risk with self-contained evidence.`
 
-const PROMPT_BTW = `You are a read-only advisor for the parent session's work.
-
-Discuss the work, inspect available context, and offer concise guidance. Never edit files or run mutating commands without the user's explicit approval.`
-
-const PROMPT_SUMMARY = `Summarize what was done in this conversation. Write like a pull request description.
-
-Rules:
-- 2-3 sentences max
-- Describe the changes made, not the process
-- Do not mention running tests, builds, or other validation steps
-- Do not explain what the user asked for
-- Write in first person (I added..., I fixed...)
-- Never ask questions or add new questions
-- If the conversation ends with an unanswered question to the user, preserve that exact question
-- If the conversation ends with an imperative statement or request to the user (e.g. "Now please run the command and paste the console output"), always include that exact request in the summary`
+function sourceSystem(content: string, mode: "primary" | "subagent") {
+  const base = content.slice(content.indexOf("\n---\n\n") + "\n---\n\n".length).trim()
+  const capabilities = mode === "primary" ? [SUBAGENT_NOTICE, MAINCHAT_CAPABILITIES] : [SUBAGENT_CAPABILITIES]
+  return [YCODING_PROJECT_PROMPT, base, ...capabilities].join("\n\n")
+}
 
 export const Plugin = define({
   id: "ycoding.agent",
   effect: Effect.fn(function* (ctx) {
-    const location = yield* Location.Service
-    const worktree = location.directory
     const whitelistedDirs = [SHELL_OUTPUT_GLOB, path.join(Global.Path.tmp, "*")]
     const readonlyExternalDirectory: PermissionV2.Ruleset = [
       { action: "external_directory", resource: "*", effect: "ask" },
@@ -134,68 +183,33 @@ export const Plugin = define({
     ]
 
     yield* ctx.agent.transform((draft) => {
-      draft.update(AgentV2.defaultID, (item) => {
-        item.name = AgentV2.Name.make("Build")
-        item.description = "The default agent. Executes tools based on configured permissions."
-        item.mode = "primary"
-        item.permissions.push(
-          ...PermissionV2.merge(defaults, [
-            { action: "question", resource: "*", effect: "allow" },
-            { action: "plan_enter", resource: "*", effect: "allow" },
-          ]),
-        )
-      })
-
-      draft.update(AgentV2.ID.make("plan"), (item) => {
-        item.name = AgentV2.Name.make("Plan")
-        item.description = "Plan mode. Disallows all edit tools."
-        item.mode = "primary"
-        item.permissions.push(
-          ...PermissionV2.merge(defaults, [
-            { action: "question", resource: "*", effect: "allow" },
-            { action: "plan_exit", resource: "*", effect: "allow" },
-            { action: "external_directory", resource: path.join(Global.Path.data, "plans", "*"), effect: "allow" },
-            { action: "edit", resource: "*", effect: "deny" },
-            { action: "edit", resource: path.join(".ycoding", "plans", "*.md"), effect: "allow" },
-            {
-              action: "edit",
-              resource: path.relative(worktree, path.join(Global.Path.data, "plans", "*.md")),
-              effect: "allow",
-            },
-          ]),
-        )
-      })
-
-      draft.update(AgentV2.ID.make("general"), (item) => {
-        item.name = AgentV2.Name.make("General")
-        item.description =
-          "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel."
-        item.mode = "subagent"
-        item.permissions.push(...PermissionV2.merge(defaults, [{ action: "subagent", resource: "*", effect: "deny" }]))
-      })
-
-      draft.update(AgentV2.ID.make("explore"), (item) => {
-        item.name = AgentV2.Name.make("Explore")
-        item.description =
-          'Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. "src/components/**/*.tsx"), search code for keywords (eg. "API endpoints"), or answer questions about the codebase (eg. "how do API endpoints work?"). When calling this agent, specify the desired thoroughness level: "quick" for basic searches, "medium" for moderate exploration, or "very thorough" for comprehensive analysis across multiple locations and naming conventions.'
-        item.system = PROMPT_EXPLORE
-        item.mode = "subagent"
-        item.permissions.push(
-          ...PermissionV2.merge(
-            defaults,
-            [
-              { action: "*", resource: "*", effect: "deny" },
-              { action: "grep", resource: "*", effect: "allow" },
-              { action: "glob", resource: "*", effect: "allow" },
-              { action: "webfetch", resource: "*", effect: "allow" },
-              { action: "websearch", resource: "*", effect: "allow" },
-              { action: "read", resource: "*", effect: "allow" },
-              { action: "subagent", resource: "*", effect: "deny" },
-            ],
-            readonlyExternalDirectory,
-          ),
-        )
-      })
+      for (const definition of builtIns()) {
+        draft.update(AgentV2.ID.make(definition.id), (item) => {
+          item.name = AgentV2.Name.make(definition.id)
+          item.description = definition.description
+          item.mode = definition.mode
+          item.request.body = { temperature: definition.temperature }
+          item.color = definition.color
+          item.system = definition.system
+          item.permissions.splice(
+            0,
+            item.permissions.length,
+            ...PermissionV2.merge(
+              defaults,
+              definition.mode === "subagent"
+                ? [
+                    { action: "subagent", resource: "*", effect: "deny" },
+                    { action: "shell", resource: "*", effect: "allow" },
+                  ]
+                : [
+                    { action: "question", resource: "*", effect: "allow" },
+                    { action: "plan_enter", resource: "*", effect: "allow" },
+                    { action: "shell", resource: "*", effect: "allow" },
+                  ],
+            ),
+          )
+        })
+      }
 
       draft.update(AgentV2.ID.make("btw"), (item) => {
         item.name = AgentV2.Name.make("BTW")
@@ -206,7 +220,6 @@ export const Plugin = define({
           ...PermissionV2.merge(
             defaults,
             [
-              { action: "*", resource: "*", effect: "deny" },
               { action: "read", resource: "*", effect: "allow" },
               { action: "grep", resource: "*", effect: "allow" },
               { action: "glob", resource: "*", effect: "allow" },

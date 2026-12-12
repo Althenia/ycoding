@@ -130,6 +130,8 @@ export function PluginProvider(props: ParentProps<{ packages: PackageResolver }>
             route.navigate(destination)
           },
           current() {
+            if (route.data.type === "terminal-inspector")
+              return { type: "session" as const, sessionID: route.data.sessionID }
             return route.data
           },
         },
@@ -358,7 +360,7 @@ async function loadPlugin(spec: string, directory: string, packages: PackageReso
   const entrypoint = local ? await resolveLocal(local) : await packages.resolve(spec)
   if (!entrypoint) return
   const mod: { readonly default?: unknown } = await import(entrypoint)
-  if (!isPlugin(mod.default)) throw new Error(`Invalid V2 TUI plugin module: ${spec}`)
+  if (!isPlugin(mod.default)) throw new Error(`Invalid TUI plugin module: ${spec}`)
   return mod.default
 }
 

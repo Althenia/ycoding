@@ -45,27 +45,25 @@ export const key = (messageID: SessionMessage.ID, partOrdinal: number, partKind:
   `${messageID}:${partOrdinal}:${partKind}`
 
 export function redact(state: Record<string, unknown> | undefined) {
-  if (!state || (!("opaqueCompactionItem" in state) && !("opaqueCompactionOutput" in state))) return state
-  const { opaqueCompactionItem: _, opaqueCompactionOutput: __, ...publicState } = state
+  if (!state || !("opaqueCompactionItem" in state)) return state
+  const { opaqueCompactionItem: _, ...publicState } = state
   return Object.keys(publicState).length === 0 ? undefined : publicState
 }
 
 export function captureInTransaction(tx: Transaction | DatabaseClient, input: CaptureInput) {
   return Effect.gen(function* () {
-    const opaque = input.state?.opaqueCompactionOutput ?? input.state?.opaqueCompactionItem
+    const opaque = input.state?.opaqueCompactionItem
     if (!Schema.is(Schema.Json)(opaque)) return redact(input.state)
     const content = canonicalJson(opaque)
     const digest = Hash.sha256(content)
     const itemType =
-      input.state?.opaqueCompactionOutput !== undefined
-        ? "compaction-output"
-        : typeof opaque === "object" &&
-            opaque !== null &&
-            !Array.isArray(opaque) &&
-            "type" in opaque &&
-            typeof opaque.type === "string"
-          ? opaque.type
-          : "opaque"
+      typeof opaque === "object" &&
+      opaque !== null &&
+      !Array.isArray(opaque) &&
+      "type" in opaque &&
+      typeof opaque.type === "string"
+        ? opaque.type
+        : "opaque"
     yield* tx
       .insert(SessionProviderStateBlobTable)
       .values({
@@ -161,17 +159,16 @@ export const layer = () =>
               )
               .all()
             return new Map(
-              rows.flatMap((row) => {
-                const state =
-                  row.blob.item_type === "compaction-output" && Array.isArray(row.blob.content)
-                    ? { opaqueCompactionOutput: row.blob.content }
-                    : typeof row.blob.content === "object" && row.blob.content !== null && !Array.isArray(row.blob.content)
-                      ? { opaqueCompactionItem: row.blob.content }
-                      : undefined
-                return state
-                  ? [[key(row.link.message_id, row.link.part_ordinal, row.link.part_kind), state] as const]
-                  : []
-              }),
+              rows.flatMap((row) =>
+                typeof row.blob.content === "object" && row.blob.content !== null && !Array.isArray(row.blob.content)
+                  ? [
+                      [
+                        key(row.link.message_id, row.link.part_ordinal, row.link.part_kind),
+                        { opaqueCompactionItem: row.blob.content },
+                      ] as const,
+                    ]
+                  : [],
+              ),
             )
           }).pipe(Effect.orDie),
         rebase: (sessionID, through) => db.transaction((tx) => rebaseInTransaction(tx, sessionID, through)).pipe(Effect.orDie),

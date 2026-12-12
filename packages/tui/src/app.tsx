@@ -12,7 +12,6 @@ import * as Selection from "./util/selection"
 import {
   CliRenderEvents,
   createCliRenderer,
-  MouseButton,
   type CliRenderer,
   type CliRendererConfig,
   type ThemeMode,
@@ -39,19 +38,18 @@ import {
 } from "./context/runtime"
 import { DialogProvider, useDialog } from "./ui/dialog"
 import { DialogIntegration } from "./component/dialog-integration"
-import { ErrorComponent } from "./component/error-component"
+import { ErrorComponent, FatalCrashGuard } from "./component/error-component"
 import { PluginRouteMissing } from "./component/plugin-route-missing"
 import { EditorContextProvider } from "./context/editor"
 import { useEvent } from "./context/event"
 import { ClientProvider, useClient } from "./context/client"
-import { StartupLoading } from "./component/startup-loading"
+import { createStartupReady, StartupLoading } from "./component/startup-loading"
 import { DevToolsSidebar } from "./component/devtools-sidebar"
 import { DevTools } from "./devtools"
 import { Reconnecting } from "./component/reconnecting"
 import { DataProvider, useData } from "./context/data"
 import { LocationProvider, useLocation } from "./context/location"
 import { LocalProvider, useLocal } from "./context/local"
-import { PermissionProvider } from "./context/permission"
 import { DialogModel } from "./component/dialog-model"
 import { useConnected } from "./component/use-connected"
 import { DialogMcp } from "./component/dialog-mcp"
@@ -65,7 +63,9 @@ import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
 import { ThemeProvider, useTheme } from "./context/theme"
 import { Home } from "./routes/home"
-import { Session } from "./routes/session"
+import { Session, type SessionViewportStore } from "./routes/session"
+import { ShellOutput } from "./routes/shell-output"
+import { SessionTerminalInspector } from "./routes/terminal-inspector"
 import { PromptHistoryProvider } from "./component/prompt/history"
 import { FrecencyProvider } from "./component/prompt/frecency"
 import { PromptStashProvider } from "./component/prompt/stash"
@@ -167,8 +167,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const config = Config.resolve(yield* Effect.tryPromise(() => input.config.get()), {
     terminalSuspend: process.platform !== "win32",
   })
-  const options = { baseUrl: input.server.endpoint.url, headers: Service.headers(input.server.endpoint) }
-  const api = YCoding.make(options)
+  const clientOptions = { baseUrl: input.server.endpoint.url, headers: Service.headers(input.server.endpoint) }
+  const api = YCoding.make(clientOptions)
   const directory = yield* Effect.tryPromise(() => api.file.list({ location: { directory: process.cwd() } })).pipe(
     Effect.map((response) => response.location.directory),
     Effect.catch(() => Effect.tryPromise(() => api.location.get()).pipe(Effect.map((response) => response.directory))),
@@ -180,7 +180,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         reconnect: async (signal: AbortSignal) => {
           const endpoint = await managed.reconnect(signal)
           const next = { baseUrl: endpoint.url, headers: Service.headers(endpoint) }
-          return { api: YCoding.make(next) }
+          return { api: YCoding.make(next), baseUrl: next.baseUrl }
         },
         restart: managed.restart,
       }
@@ -221,6 +221,13 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         )
       })
       win32DisableProcessedInput()
+      // Many components subscribe to resize via useTerminalDimensions().
+      // With >10 mounted components the renderer's EventEmitter hits the
+      // default 10-listener limit and emits MaxListenersExceededWarning,
+      // which surfaces inside the composer textarea. The fan-out is
+      // expected, so raise the limit; each subscription still cleans up
+      // via off() on unmount.
+      ;(renderer as unknown as { setMaxListeners?: (n: number) => void }).setMaxListeners?.(0)
       const finalizers = new Set<() => Promise<void>>()
       yield* Effect.addFinalizer(() =>
         Effect.promise(async () => {
@@ -260,7 +267,11 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
               >
                 <EpilogueProvider set={(value) => (exit.epilogue = value)}>
                   <ErrorBoundary
-                    fallback={(error, reset) => <ErrorComponent error={error} reset={reset} mode={mode} />}
+                    fallback={(error, reset) => (
+                      <FatalCrashGuard error={error}>
+                        <ErrorComponent error={error} reset={reset} mode={mode} />
+                      </FatalCrashGuard>
+                    )}
                   >
                     <TuiPathsProvider
                       value={{
@@ -319,8 +330,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                         }
                                       >
                                         <PluginRuntimeProvider value={pluginRuntime}>
-                                          <ClientProvider api={api} service={service}>
-                                            <PermissionProvider>
+                                          <ClientProvider api={api} baseUrl={clientOptions.baseUrl} service={service}>
                                               <DataProvider>
                                                 <LocationProvider>
                                                   <ThemeProvider mode={mode}>
@@ -354,7 +364,6 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                   </ThemeProvider>
                                                 </LocationProvider>
                                               </DataProvider>
-                                            </PermissionProvider>
                                           </ClientProvider>
                                         </PluginRuntimeProvider>
                                       </RouteProvider>
@@ -391,6 +400,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
 })
 
 function App(props: { pair?: DialogPairCredentials; started: number }) {
+  const sessionViewports: SessionViewportStore = new Map()
   const log = useLog({ component: "app" })
   const startup = useTuiStartup()
   const config = useConfig()
@@ -412,6 +422,7 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
   const promptRef = usePromptRef()
   const pluginRuntime = usePluginRuntime()
   const plugins = usePlugin()
+  const pluginsStarted = createStartupReady(plugins.ready)
   const clipboard = useClipboard()
 
   createEffect(() => {
@@ -447,12 +458,11 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
     }
   })
 
-  // Let selection copy/dismiss win ahead of normal bindings when explicit copy is required.
+  // Let explicit selection copy/dismiss win ahead of normal bindings.
   const offSelectionKeys = keymap.intercept(
     "key",
     ({ event }) => {
-      if (config.data.terminal?.copy_on_select ?? process.platform !== "win32") return
-      Selection.handleSelectionKey(renderer, toast, event, clipboard)
+      Selection.handleSelectionKey(renderer, toast, event, clipboard, process.platform)
     },
     { priority: 1 },
   )
@@ -472,7 +482,6 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
     renderer.clearSelection()
   }
   const terminalTitleEnabled = () => config.data.terminal?.title ?? true
-  const copyOnSelectEnabled = () => config.data.terminal?.copy_on_select ?? process.platform !== "win32"
   const pasteSummaryEnabled = () => config.data.prompt?.paste !== "full"
 
   createEffect(() => {
@@ -957,16 +966,6 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
           dialog.clear()
         },
       },
-      {
-        name: "permission.mode",
-        title:
-          local.permission.mode === "auto" ? "Disable auto-approve permissions" : "Enable auto-approve permissions",
-        category: "System",
-        run: () => {
-          local.permission.toggle()
-          dialog.clear()
-        },
-      },
     ].map(
       ({ name, category, ...command }) =>
         ({
@@ -1067,26 +1066,13 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
       height={dimensions().height}
       flexDirection="column"
       backgroundColor={themeV2.background.default}
-      onMouseDown={(evt) => {
-        if (copyOnSelectEnabled()) return
-        if (evt.button !== MouseButton.RIGHT) return
-
-        if (!Selection.copy(renderer, toast, clipboard)) return
-        evt.preventDefault()
-        evt.stopPropagation()
-      }}
-      onMouseUp={
-        copyOnSelectEnabled()
-          ? () => Selection.copy(renderer, toast, clipboard)
-          : undefined
-      }
     >
       <Show when={config.data.debug?.timing}>
         <TimeToFirstDraw />
       </Show>
       <box flexGrow={1} minHeight={0} flexDirection="row">
         <box flexGrow={1} minWidth={0} flexDirection="column">
-          <Show when={plugins.ready()}>
+          <Show when={pluginsStarted()}>
             <box flexGrow={1} minHeight={0} flexDirection="column">
               <Switch>
                 <Match when={route.data.type === "home"}>
@@ -1094,7 +1080,7 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
                 </Match>
                 <Match when={route.data.type === "session"}>
                   <Show when={route.data.type === "session" ? route.data.sessionID : undefined} keyed>
-                    {(_) => <Session />}
+                    {(_) => <Session viewports={sessionViewports} />}
                   </Show>
                 </Match>
                 <Match when={route.data.type === "plugin"}>
@@ -1103,6 +1089,12 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
                       <PluginRouteMissing id={id} name={name} onHome={() => route.navigate({ type: "home" })} />
                     )}
                   />
+                </Match>
+                <Match when={route.data.type === "shell-output"}>
+                  <ShellOutput />
+                </Match>
+                <Match when={route.data.type === "terminal-inspector"}>
+                  <SessionTerminalInspector />
                 </Match>
               </Switch>
             </box>
@@ -1117,7 +1109,7 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
         </Show>
       </box>
       <Show when={!startup.skipInitialLoading}>
-        <StartupLoading ready={plugins.ready} />
+        <StartupLoading ready={pluginsStarted} />
       </Show>
       <Show when={showReconnecting()}>
         <Reconnecting />

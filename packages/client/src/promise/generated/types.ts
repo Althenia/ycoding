@@ -1,6 +1,6 @@
 export type JsonValue = null | boolean | number | string | Array<JsonValue> | { [key: string]: JsonValue }
 
-export type ServiceHealth = { healthy: true; version: string; pid: number }
+export type ServiceHealth = { healthy: true; version: string; pid: number; sourceEpoch: string }
 
 export type ServiceStopResponse = { accepted: boolean }
 
@@ -35,47 +35,6 @@ export type FileDiffInfo = {
 
 export type SessionActive = { type: "running" }
 
-export type SessionCacheMechanism =
-  | "openai-prefix-cache"
-  | "openrouter-cache-control"
-  | "anthropic-cache-control"
-  | "bedrock-cache-point"
-  | "gemini-prefix-cache"
-  | "provider-reported"
-  | "none"
-
-export type SessionAutonomyMode = "normal" | "yolo" | "goal"
-
-export type SessionAutonomyGoalStatus = "active" | "completed" | "stopped" | "exhausted"
-
-export type SessionOrchestrationProgress = { text: string; time: number }
-
-export type SessionOrchestrationQuestion = { id: string; text: string; data?: JsonValue; time: number }
-
-export type SessionTodoInfo = {
-  content: string
-  status: "pending" | "in_progress" | "completed" | "cancelled"
-  priority: "high" | "medium" | "low"
-}
-
-export type PromptBase64 = string
-
-export type PromptFileSource = { type: "inline" } | { type: "uri"; uri: string }
-
-export type PromptMention = { start: number; end: number; text: string }
-
-export type SkillConflicts = { skills: Array<string>; instructions: Array<string> }
-
-export type SessionPendingSyntheticData = { text: string; description?: string; metadata?: { [x: string]: JsonValue } }
-
-export type SessionPendingCompaction = {
-  admittedSeq: number
-  id: string
-  sessionID: string
-  timeCreated: number
-  type: "compaction"
-}
-
 export type SessionMessageArtifactProvenance = {
   scopeID: string
   versionID: string
@@ -83,6 +42,10 @@ export type SessionMessageArtifactProvenance = {
   id: string
   sourceScope: "project" | "global"
 }
+
+export type PromptAttachmentDigest = string
+
+export type PromptMention = { start: number; end: number; text: string }
 
 export type SessionMessageSynthetic = {
   id: string
@@ -101,6 +64,10 @@ export type SessionMessageSystem = {
   text: string
 }
 
+export type SkillConflicts = { skills: Array<string>; instructions: Array<string> }
+
+export type SessionMessageSkillDeactivation = { skill: string; reason: "conflict_resolved" }
+
 export type SessionMessageShell = {
   id: string
   metadata?: { [x: string]: JsonValue }
@@ -108,12 +75,12 @@ export type SessionMessageShell = {
   type: "shell"
   shellID: string
   command: string
-  status: "running" | "exited" | "timeout" | "killed"
+  status: "running" | "exited" | "timeout" | "memory-limit" | "killed"
   exit?: number | "Infinity" | "-Infinity" | "NaN"
   output?: { output: string; cursor: number; size: number; truncated: boolean }
 }
 
-export type SessionMessageAssistantText = { type: "text"; text: string }
+export type SessionMessageAssistantText = { type: "text"; text: string; phase?: "commentary" | "final_answer" }
 
 export type SessionMessageProviderState = { [x: string]: JsonValue }
 
@@ -125,27 +92,60 @@ export type ToolFileContent = { type: "file"; uri: string; mime: string; name?: 
 
 export type SessionStructuredError = { type: string; message: string }
 
-export type SessionMessageCompactionRunning = {
+export type SessionCacheMechanism =
+  | "openai-prefix-cache"
+  | "openrouter-cache-control"
+  | "anthropic-cache-control"
+  | "bedrock-cache-point"
+  | "gemini-prefix-cache"
+  | "provider-reported"
+  | "none"
+
+export type SessionCompactionPressure = { estimatedInputTokens: number; safeInputTokens: number }
+
+export type SessionMessageCompactionRunningV1 = {
   type: "compaction"
   id: string
   metadata?: { [x: string]: JsonValue }
   time: { created: number }
-  status: "running"
   reason: "auto" | "manual"
+  status: "running"
   summary: string
   recent: string
 }
 
-export type SessionMessageCompactionCompleted = {
-  type: "compaction"
-  id: string
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number }
-  status: "completed"
-  reason: "auto" | "manual"
-  summary: string
-  recent: string
+export type SessionCompactionBoundary = { messageID: string; seq: number }
+
+export type SessionCompactionMetrics = {
+  excludedMessages: number
+  excludedParts: number
+  inputTokens: number
+  retainedTokens: number
 }
+
+export type EventLogSynced = { type: "log.synced"; aggregateID: string; seq?: number }
+
+export type SessionAutonomyMode = "normal"
+
+export type SessionAutonomyYoloLevel = 0 | 1 | 2 | 3
+
+export type SessionAutonomyGoalStatus = "active" | "completed" | "stopped" | "exhausted"
+
+export type SessionOrchestrationProgress = { text: string; time: number }
+
+export type SessionOrchestrationQuestion = { id: string; text: string; data?: JsonValue; time: number }
+
+export type SessionOrchestrationSummary = { total: number; active: number; running: number; waiting: number }
+
+export type SessionTodoInfo = {
+  content: string
+  status: "pending" | "in_progress" | "completed" | "cancelled"
+  priority: "high" | "medium" | "low"
+}
+
+export type SessionPendingSyntheticData = { text: string; description?: string; metadata?: { [x: string]: JsonValue } }
+
+export type SessionEventFileChangeInfo = { path: string; patch: string; additions: number; deletions: number }
 
 export type InstructionEntryKey = string
 
@@ -167,7 +167,7 @@ export type SessionOrchestrationAnswer = { questionID: string; text?: string; da
 
 export type ShellInfo = {
   id: string
-  status: "running" | "exited" | "timeout" | "killed"
+  status: "running" | "exited" | "timeout" | "memory-limit" | "killed"
   command: string
   cwd: string
   shell: string
@@ -175,6 +175,7 @@ export type ShellInfo = {
   pid?: number
   exit?: number
   metadata: { [x: string]: any }
+  toolCallID?: string
   time: { started: number; completed?: number }
 }
 
@@ -187,8 +188,6 @@ export type SessionMessageProviderState5 = { [x: string]: any }
 export type SessionMessageProviderState6 = { [x: string]: any }
 
 export type SessionMessageProviderState7 = { [x: string]: any }
-
-export type EventLogSynced = { type: "log.synced"; aggregateID: string; seq?: number }
 
 export type GuardrailCounter1 = { id: string; current: number; limit: number; scope: "session" | "family" }
 
@@ -215,6 +214,19 @@ export type ProviderV2Info = {
   headers?: { [x: string]: string }
   body?: { [x: string]: JsonValue }
 }
+
+export type ProviderUsageStatus = "available" | "stale" | "unsupported" | "unauthorized" | "error"
+
+export type ProviderUsageSource =
+  | "provider_api"
+  | "local_client_rpc"
+  | "response_headers"
+  | "provider_internal_api"
+  | "local_session"
+
+export type ProviderUsageStability = "stable" | "client_contract" | "observed" | "best_effort"
+
+export type ProviderUsageUnit = "percent" | "usd" | "requests" | "tokens" | "count"
 
 export type IntegrationWhen = { key: string; op: "eq" | "neq"; value: string }
 
@@ -328,20 +340,11 @@ export type FileSystemEntry = { path: string; type: "file" | "directory" }
 
 export type PermissionV2Reply = "once" | "always" | "reject"
 
-export type GuardrailReply = "once" | "reject"
+export type GuardrailReply = "once" | "always" | "reject"
 
 export type GuardrailDecision = "allow" | "ask" | "deny" | "cap_exceeded"
 
-export type Pty = {
-  id: string
-  title: string
-  command: string
-  args: Array<string>
-  cwd: string
-  status: "running" | "exited"
-  pid: number
-  exitCode?: number
-}
+export type PtySize = { rows: number; cols: number }
 
 export type QuestionV2Option = { label: string; description: string }
 
@@ -364,9 +367,17 @@ export type SessionStatus =
     }
   | { type: "busy" }
 
+export type PtyTicketConnectToken = {
+  ticket: string
+  expires_in: number
+  access: "inspect" | "control"
+  generation: number
+  fence?: number
+}
+
 export type ShellInfo1 = {
   id: string
-  status: "running" | "exited" | "timeout" | "killed"
+  status: "running" | "exited" | "timeout" | "memory-limit" | "killed"
   command: string
   cwd: string
   shell: string
@@ -374,6 +385,7 @@ export type ShellInfo1 = {
   pid?: number
   exit?: number
   metadata: { [x: string]: JsonValue }
+  toolCallID?: string
   time: { started: number; completed?: number }
 }
 
@@ -395,6 +407,8 @@ export type VcsFileStatus = {
   deletions: number
   status: "added" | "deleted" | "modified"
 }
+
+export type VcsBranch = { current?: string; default?: string }
 
 export type ProjectArtifactProjectScope = { type: "project"; id: string; projectID: string; storageID: string }
 
@@ -438,6 +452,20 @@ export type ProjectArtifactConfidence = {
   eligible: boolean
 }
 
+export type BrowserStatus = {
+  state: "unavailable" | "pairing" | "connected" | "paused"
+  generation?: number
+  pairingExpiresAt?: number
+  extensionID?: string
+  pendingCallID?: string
+}
+
+export type BrowserPage = { origin: string; path: string }
+
+export type BrowserPairing = { secret: string; expiresAt: number }
+
+export type BrowserCaptureOutput = { mediaType: "image/png"; data: string; bytes: number }
+
 export type SessionMessageModelSelected = {
   id: string
   metadata?: { [x: string]: JsonValue }
@@ -465,10 +493,105 @@ export type ProviderRequest = {
 
 export type PermissionV2Rule = { action: string; resource: string; effect: PermissionV2Effect }
 
+export type SessionMessageCompactionCompletedV1 = {
+  type: "compaction"
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  reason: "auto" | "manual"
+  status: "completed"
+  summary: string
+  recent: string
+  messages?: number
+  tokens?: TokenUsageInfo
+}
+
+export type ProviderRequestSummary = {
+  logical: number
+  physical: number
+  helpers: number
+  continued: number
+  fallback: number
+  cost?: MoneyUSD
+  models?: Array<{
+    model: ModelRef
+    requests: number
+    tokens: TokenUsageInfo
+    cost?: MoneyUSD
+    costProvenance?: "recorded" | "current_catalog"
+  }>
+  tokens: TokenUsageInfo
+  latestInvalidation?:
+    | "first-request"
+    | "compaction-reset"
+    | "model-switched"
+    | "model-variant-switched"
+    | "stable-hit"
+    | "prefix-changed"
+    | "system-prefix-changed"
+    | "tool-prefix-changed"
+    | "below-minimum"
+    | "provider-not-reported"
+    | "cache-disabled"
+    | "retry-fallback"
+  latestNamespace?: string
+}
+
+export type ModelsDevRefreshed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "models-dev.refreshed"
+  location?: LocationRef
+  data: {}
+}
+
+export type IntegrationUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "integration.updated"
+  location?: LocationRef
+  data: {}
+}
+
+export type IntegrationConnectionUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "integration.connection.updated"
+  location?: LocationRef
+  data: { integrationID: string }
+}
+
+export type CatalogUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "catalog.updated"
+  location?: LocationRef
+  data: {}
+}
+
+export type AgentUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "agent.updated"
+  location?: LocationRef
+  data: {}
+}
+
 export type SessionModelSelected = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.model.selected"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -479,6 +602,7 @@ export type SessionProjectArtifactsEnded = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.project-artifacts-ended"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -489,6 +613,7 @@ export type SessionMoved = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.moved"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -499,17 +624,51 @@ export type SessionRenamed = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.renamed"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; title: string }
 }
 
+export type SessionUsageUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.usage.updated"
+  location?: LocationRef
+  data: { sessionID: string; cost: MoneyUSD; tokens: TokenUsageInfo }
+}
+
 export type SessionDeleted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.deleted"
+  durable: { aggregateID: string; seq: number; version: 2 }
+  location?: LocationRef
+  data: { sessionID: string }
+}
+
+export type SessionArchived = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.archived"
+  durable: { aggregateID: string; seq: number; version: 2 }
+  location?: LocationRef
+  data: { sessionID: string }
+}
+
+export type SessionUnarchived = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.unarchived"
   durable: { aggregateID: string; seq: number; version: 2 }
   location?: LocationRef
   data: { sessionID: string }
@@ -519,6 +678,7 @@ export type SessionForked = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.forked"
   durable: { aggregateID: string; seq: number; version: 2 }
   location?: LocationRef
@@ -529,16 +689,29 @@ export type SessionInputPromoted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.input.promoted"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; inputID: string }
 }
 
+export type SessionInputConsumed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.input.consumed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; inputIDs: [string, ...Array<string>] }
+}
+
 export type SessionExecutionStarted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.execution.started"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -549,6 +722,7 @@ export type SessionExecutionSucceeded = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.execution.succeeded"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -559,6 +733,7 @@ export type SessionExecutionInterrupted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.execution.interrupted"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -569,26 +744,51 @@ export type SessionInstructionsUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.instructions.updated"
   durable: { aggregateID: string; seq: number; version: 2 }
   location?: LocationRef
   data: { sessionID: string; delta: { [x: string]: string | "removed" } }
 }
 
+export type SessionContextObserved = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.context.observed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; source: "session-state" | "team-view" | "step-limit"; text: string }
+}
+
 export type SessionSynthetic = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.synthetic"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; text: string; description?: string; metadata?: { [x: string]: any } }
 }
 
+export type SessionSkillDeactivated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.skill.deactivated"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; id: string; activationMessageID: string; reason: "conflict_resolved" }
+}
+
 export type SessionStepStarted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.step.started"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -599,76 +799,108 @@ export type SessionTextStarted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.text.started"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
-  data: { sessionID: string; assistantMessageID: string; ordinal: number }
+  data: { sessionID: string; assistantMessageID: string; ordinal: number; phase?: "commentary" | "final_answer" }
+}
+
+export type SessionTextDelta = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.text.delta"
+  location?: LocationRef
+  data: { sessionID: string; assistantMessageID: string; ordinal: number; delta: string }
 }
 
 export type SessionTextEnded = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.text.ended"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
-  data: { sessionID: string; assistantMessageID: string; ordinal: number; text: string }
+  data: {
+    sessionID: string
+    assistantMessageID: string
+    ordinal: number
+    text: string
+    phase?: "commentary" | "final_answer"
+  }
+}
+
+export type SessionReasoningDelta = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.reasoning.delta"
+  location?: LocationRef
+  data: { sessionID: string; assistantMessageID: string; ordinal: number; delta: string }
 }
 
 export type SessionToolInputStarted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.tool.input.started"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; assistantMessageID: string; callID: string; name: string }
 }
 
+export type SessionToolInputDelta = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.tool.input.delta"
+  location?: LocationRef
+  data: { sessionID: string; assistantMessageID: string; callID: string; delta: string }
+}
+
 export type SessionToolInputEnded = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.tool.input.ended"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; assistantMessageID: string; callID: string; text: string }
 }
 
-export type SessionCompactionAdmitted = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.compaction.admitted"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: { sessionID: string; inputID: string }
-}
-
 export type SessionCompactionStarted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.compaction.started"
-  durable: { aggregateID: string; seq: number; version: 1 }
+  durable: { aggregateID: string; seq: number; version: 2 }
   location?: LocationRef
-  data: { sessionID: string; reason: "auto" | "manual"; recent: string; inputID?: string }
+  data: { sessionID: string; jobID: string }
 }
 
-export type SessionCompactionEnded = {
+export type SessionCompactionDelta = {
   id: string
   created: number
   metadata?: { [x: string]: any }
-  type: "session.compaction.ended"
-  durable: { aggregateID: string; seq: number; version: 1 }
+  sourceEpoch?: string
+  type: "session.compaction.delta"
   location?: LocationRef
-  data: { sessionID: string; reason: "auto" | "manual"; text: string; recent: string }
+  data: { sessionID: string; text: string }
 }
 
 export type SessionRevertCleared = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.revert.cleared"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -679,116 +911,18 @@ export type SessionRevertCommitted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.revert.committed"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; to: string }
 }
 
-export type SessionUsageRecorded = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.usage.recorded"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: { sessionID: string; source: "title" | "compaction" | "goal"; cost: MoneyUSD; tokens: TokenUsageInfo }
-}
-
-export type ModelsDevRefreshed = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "models-dev.refreshed"
-  location?: LocationRef
-  data: {}
-}
-
-export type IntegrationUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "integration.updated"
-  location?: LocationRef
-  data: {}
-}
-
-export type IntegrationConnectionUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "integration.connection.updated"
-  location?: LocationRef
-  data: { integrationID: string }
-}
-
-export type CatalogUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "catalog.updated"
-  location?: LocationRef
-  data: {}
-}
-
-export type AgentUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "agent.updated"
-  location?: LocationRef
-  data: {}
-}
-
-export type SessionUsageUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.usage.updated"
-  location?: LocationRef
-  data: { sessionID: string; cost: MoneyUSD; tokens: TokenUsageInfo }
-}
-
-export type SessionTextDelta = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.text.delta"
-  location?: LocationRef
-  data: { sessionID: string; assistantMessageID: string; ordinal: number; delta: string }
-}
-
-export type SessionReasoningDelta = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.reasoning.delta"
-  location?: LocationRef
-  data: { sessionID: string; assistantMessageID: string; ordinal: number; delta: string }
-}
-
-export type SessionToolInputDelta = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.tool.input.delta"
-  location?: LocationRef
-  data: { sessionID: string; assistantMessageID: string; callID: string; delta: string }
-}
-
-export type SessionCompactionDelta = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.compaction.delta"
-  location?: LocationRef
-  data: { sessionID: string; text: string }
-}
-
 export type FilesystemChanged = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "filesystem.changed"
   location?: LocationRef
   data: { file: string; event: "add" | "change" | "unlink" }
@@ -798,6 +932,7 @@ export type ReferenceUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "reference.updated"
   location?: LocationRef
   data: {}
@@ -807,6 +942,7 @@ export type GuardrailAsked = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "guardrail.asked"
   location?: LocationRef
   data: {
@@ -818,7 +954,8 @@ export type GuardrailAsked = {
     ruleIDs: Array<string>
     reason: string
     standard: boolean
-    metadata?: { [x: string]: any }
+    hardReview?: boolean
+    metadata?: { [x: string]: JsonValue }
   }
 }
 
@@ -826,6 +963,7 @@ export type PluginAdded = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "plugin.added"
   location?: LocationRef
   data: { id: string }
@@ -835,6 +973,7 @@ export type PluginUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "plugin.updated"
   location?: LocationRef
   data: {}
@@ -844,6 +983,7 @@ export type ProjectDirectoriesUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "project.directories.updated"
   location?: LocationRef
   data: { projectID: string }
@@ -853,6 +993,7 @@ export type CommandUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "command.updated"
   location?: LocationRef
   data: {}
@@ -862,6 +1003,7 @@ export type ConfigUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "config.updated"
   location?: LocationRef
   data: {}
@@ -871,6 +1013,7 @@ export type SkillUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "skill.updated"
   location?: LocationRef
   data: {}
@@ -880,15 +1023,17 @@ export type PtyExited = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "pty.exited"
   location?: LocationRef
-  data: { id: string; exitCode: number }
+  data: { id: string; exitCode: number; reason: "exit" | "timeout" }
 }
 
 export type PtyDeleted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "pty.deleted"
   location?: LocationRef
   data: { id: string }
@@ -898,15 +1043,17 @@ export type ShellExited = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "shell.exited"
   location?: LocationRef
-  data: { id: string; exit?: number; status: "running" | "exited" | "timeout" | "killed" }
+  data: { id: string; exit?: number; status: "running" | "exited" | "timeout" | "memory-limit" | "killed" }
 }
 
 export type ShellDeleted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "shell.deleted"
   location?: LocationRef
   data: { id: string }
@@ -916,6 +1063,7 @@ export type QuestionV2Rejected = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "question.v2.rejected"
   location?: LocationRef
   data: { sessionID: string; requestID: string }
@@ -925,6 +1073,7 @@ export type FormCancelled = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "form.cancelled"
   location?: LocationRef
   data: { id: string; sessionID: string }
@@ -934,6 +1083,7 @@ export type SessionIdle = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.idle"
   location?: LocationRef
   data: { sessionID: string }
@@ -943,6 +1093,7 @@ export type TuiPromptAppend = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "tui.prompt.append"
   location?: LocationRef
   data: { text: string }
@@ -952,6 +1103,7 @@ export type TuiCommandExecute = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "tui.command.execute"
   location?: LocationRef
   data: {
@@ -981,6 +1133,7 @@ export type TuiToastShow = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "tui.toast.show"
   location?: LocationRef
   data: {
@@ -995,6 +1148,7 @@ export type TuiSessionSelect = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "tui.session.select"
   location?: LocationRef
   data: { sessionID: string }
@@ -1004,6 +1158,7 @@ export type InstallationUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "installation.updated"
   location?: LocationRef
   data: { version: string }
@@ -1013,6 +1168,7 @@ export type InstallationUpdateAvailable = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "installation.update-available"
   location?: LocationRef
   data: { version: string }
@@ -1022,6 +1178,7 @@ export type VcsBranchUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "vcs.branch.updated"
   location?: LocationRef
   data: { branch?: string }
@@ -1031,6 +1188,7 @@ export type McpStatusChanged = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "mcp.status.changed"
   location?: LocationRef
   data: { server: string }
@@ -1040,6 +1198,7 @@ export type McpResourcesChanged = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "mcp.resources.changed"
   location?: LocationRef
   data: { server: string }
@@ -1049,26 +1208,119 @@ export type V2EventServerConnected = {
   id: string
   metadata?: { [x: string]: any } | undefined
   location?: LocationRef | undefined
+  sourceEpoch: string
   type: "server.connected"
   data: {}
 }
 
 export type SessionRevert = { messageID: string; snapshot?: string; files?: Array<FileDiffInfo> }
 
-export type SessionCacheDiagnostics = {
-  model: ModelRef
-  context: { total: number; limit?: number; remaining?: number; percent?: number }
-  tokens: { uncachedInput: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
-  cache: {
-    eligible: number
-    hitRatio?: number
-    mechanism: SessionCacheMechanism
-    readReported: boolean
-    writeReported: boolean
-    minimumTokens?: number
-    belowMinimum?: boolean
+export type SessionMessageAgentSelected = {
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  type: "agent-switched"
+  agent: string
+  artifact?: SessionMessageArtifactProvenance
+}
+
+export type PromptManagedAttachmentContent = {
+  type: "managed"
+  digest: PromptAttachmentDigest
+  bytes: number
+  path: string
+}
+
+export type PromptAgentAttachment = { name: string; mention?: PromptMention }
+
+export type SkillInfo = {
+  id: string
+  name: string
+  description?: string
+  slash?: boolean
+  autoinvoke?: boolean
+  conflicts?: SkillConflicts
+  location: string
+  content: string
+}
+
+export type SessionMessageSkill = {
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  type: "skill"
+  skill: string
+  name: string
+  text: string
+  conflicts?: SkillConflicts
+  skillDeactivations?: Array<SessionMessageSkillDeactivation>
+  artifact?: SessionMessageArtifactProvenance
+}
+
+export type SessionMessageAssistantReasoning = {
+  type: "reasoning"
+  text: string
+  state?: SessionMessageProviderState
+  time?: { created: number; completed?: number }
+}
+
+export type LLMToolContent = ToolTextContent | ToolFileContent
+
+export type SessionMessageAssistantRetry = { attempt: number; at: number; error: SessionStructuredError }
+
+export type SessionMessageCompactionFailedV1 = {
+  type: "compaction"
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  reason: "auto" | "manual"
+  status: "failed"
+  error: SessionStructuredError
+}
+
+export type SessionExecutionFailed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.execution.failed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; error: SessionStructuredError }
+}
+
+export type SessionRetryScheduled = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.retry.scheduled"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; assistantMessageID: string; attempt: number; at: number; error: SessionStructuredError }
+}
+
+export type SessionCompactionFailed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.compaction.failed"
+  durable: { aggregateID: string; seq: number; version: 2 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    jobID: string
+    code:
+      | "cancelled"
+      | "superseded"
+      | "invalid_manifest"
+      | "protected_state_changed"
+      | "context_limit_unresolved"
+      | "migration_failed"
+      | "provider_failed"
+    error: SessionStructuredError
   }
-  estimatedCost: MoneyUSD
 }
 
 export type SessionProviderCacheDiagnostics = {
@@ -1077,13 +1329,122 @@ export type SessionProviderCacheDiagnostics = {
   writeReported: boolean
 }
 
+export type SessionMessageCompactionPending = {
+  type: "compaction"
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  jobID: string
+  trigger: "consider" | "advised" | "mandatory" | "manual"
+  pressure?: SessionCompactionPressure
+  status: "pending"
+  summary?: string
+  recent?: string
+}
+
+export type SessionMessageCompactionRunning = {
+  type: "compaction"
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  jobID: string
+  trigger: "consider" | "advised" | "mandatory" | "manual"
+  pressure?: SessionCompactionPressure
+  status: "running"
+  summary?: string
+  recent?: string
+}
+
+export type SessionMessageCompactionFailed = {
+  type: "compaction"
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  jobID: string
+  trigger: "consider" | "advised" | "mandatory" | "manual"
+  pressure?: SessionCompactionPressure
+  status: "failed"
+  code:
+    | "cancelled"
+    | "superseded"
+    | "invalid_manifest"
+    | "protected_state_changed"
+    | "context_limit_unresolved"
+    | "migration_failed"
+    | "provider_failed"
+  error: SessionStructuredError
+  summary?: string
+  recent?: string
+}
+
+export type SessionCompactionAdmitted = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.compaction.admitted"
+  durable: { aggregateID: string; seq: number; version: 2 }
+  location?: LocationRef
+  data: { sessionID: string; jobID: string; pressure?: SessionCompactionPressure }
+}
+
+export type SessionCompactionResult = {
+  id: string
+  sessionID: string
+  trigger: "consider" | "advised" | "mandatory" | "manual"
+  status: "ended" | "failed"
+  requestedThrough: SessionCompactionBoundary
+  timeCreated: number
+  failure?:
+    | "cancelled"
+    | "superseded"
+    | "invalid_manifest"
+    | "protected_state_changed"
+    | "context_limit_unresolved"
+    | "migration_failed"
+    | "provider_failed"
+}
+
+export type SessionMessageCompactionCompleted = {
+  type: "compaction"
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  jobID: string
+  trigger: "consider" | "advised" | "mandatory" | "manual"
+  pressure?: SessionCompactionPressure
+  status: "completed"
+  revision: number
+  boundary: SessionCompactionBoundary
+  metrics: SessionCompactionMetrics
+  summary?: string
+  recent?: string
+}
+
+export type SessionCompactionEnded = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.compaction.ended"
+  durable: { aggregateID: string; seq: number; version: 2 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    jobID: string
+    revision: number
+    boundary: SessionCompactionBoundary
+    metrics: SessionCompactionMetrics
+  }
+}
+
 export type SessionAutonomyGoal = {
   text: string
   status: SessionAutonomyGoalStatus
   iteration: number
   noProgress: number
   maxNoProgress: number
-  lastProgressDigest?: string | undefined
+  lastProgressDigest?: string | null
 }
 
 export type SessionOrchestrationTask = {
@@ -1104,31 +1465,10 @@ export type TodoUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "todo.updated"
   location?: LocationRef
   data: { sessionID: string; todos: Array<SessionTodoInfo> }
-}
-
-export type PromptFileAttachment = {
-  data: PromptBase64
-  mime: string
-  source: PromptFileSource
-  name?: string
-  description?: string
-  mention?: PromptMention
-}
-
-export type PromptAgentAttachment = { name: string; mention?: PromptMention }
-
-export type SkillInfo = {
-  id: string
-  name: string
-  description?: string
-  slash?: boolean
-  autoinvoke?: boolean
-  conflicts?: SkillConflicts
-  location: string
-  content: string
 }
 
 export type SessionPendingSynthetic = {
@@ -1141,76 +1481,15 @@ export type SessionPendingSynthetic = {
   delivery: "steer" | "queue"
 }
 
-export type SessionMessageAgentSelected = {
-  id: string
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number }
-  type: "agent-switched"
-  agent: string
-  artifact?: SessionMessageArtifactProvenance
-}
-
-export type SessionMessageSkill = {
-  id: string
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number }
-  type: "skill"
-  skill: string
-  name: string
-  text: string
-  conflicts?: SkillConflicts
-  artifact?: SessionMessageArtifactProvenance
-}
-
-export type SessionMessageAssistantReasoning = {
-  type: "reasoning"
-  text: string
-  state?: SessionMessageProviderState
-  time?: { created: number; completed?: number }
-}
-
-export type LLMToolContent = ToolTextContent | ToolFileContent
-
-export type SessionMessageAssistantRetry = { attempt: number; at: number; error: SessionStructuredError }
-
-export type SessionMessageCompactionFailed = {
-  type: "compaction"
-  id: string
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number }
-  status: "failed"
-  reason: "auto" | "manual"
-  error: SessionStructuredError
-}
-
-export type SessionExecutionFailed = {
+export type SessionFileChangeRecorded = {
   id: string
   created: number
   metadata?: { [x: string]: any }
-  type: "session.execution.failed"
+  sourceEpoch?: string
+  type: "session.file-change.recorded"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
-  data: { sessionID: string; error: SessionStructuredError }
-}
-
-export type SessionRetryScheduled = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.retry.scheduled"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: { sessionID: string; assistantMessageID: string; attempt: number; at: number; error: SessionStructuredError }
-}
-
-export type SessionCompactionFailed = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.compaction.failed"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: { sessionID: string; reason: "auto" | "manual"; error: SessionStructuredError; inputID?: string }
+  data: { sessionID: string; change: SessionEventFileChangeInfo }
 }
 
 export type InstructionEntryInfo = { key: InstructionEntryKey; value: JsonValue }
@@ -1219,6 +1498,7 @@ export type SessionAgentSelected = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.agent.selected"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1229,6 +1509,7 @@ export type SessionSkillActivated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.skill.activated"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1252,6 +1533,7 @@ export type SessionTaskUpdated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.task.updated"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1288,6 +1570,7 @@ export type SessionShellStarted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.shell.started"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1298,6 +1581,7 @@ export type SessionShellEnded = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.shell.ended"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1312,6 +1596,7 @@ export type ShellCreated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "shell.created"
   location?: LocationRef
   data: { info: ShellInfo }
@@ -1321,6 +1606,7 @@ export type SessionReasoningStarted = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.reasoning.started"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1331,6 +1617,7 @@ export type SessionReasoningEnded = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.reasoning.ended"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1347,6 +1634,7 @@ export type SessionToolCalled = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.tool.called"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1364,6 +1652,7 @@ export type SessionToolFailed = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.tool.failed"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1513,6 +1802,7 @@ export type PermissionV2Asked = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "permission.v2.asked"
   location?: LocationRef
   data: {
@@ -1530,6 +1820,7 @@ export type PermissionV2Replied = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "permission.v2.replied"
   location?: LocationRef
   data: { sessionID: string; requestID: string; reply: PermissionV2Reply }
@@ -1539,6 +1830,7 @@ export type GuardrailReplied = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "guardrail.replied"
   location?: LocationRef
   data: { rootSessionID: string; sessionID: string; requestID: string; reply: GuardrailReply }
@@ -1548,6 +1840,7 @@ export type GuardrailDecided = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "guardrail.decided"
   location?: LocationRef
   data: {
@@ -1559,22 +1852,22 @@ export type GuardrailDecided = {
   }
 }
 
-export type PtyCreated = {
+export type Pty = {
   id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "pty.created"
-  location?: LocationRef
-  data: { info: Pty }
-}
-
-export type PtyUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "pty.updated"
-  location?: LocationRef
-  data: { info: Pty }
+  title: string
+  command: string
+  args: Array<string>
+  cwd: string
+  sessionID: string
+  status: "running" | "exited"
+  pid: number
+  exitCode?: number
+  exitReason?: "exit" | "timeout" | "terminated"
+  generation: number
+  size: PtySize
+  control: { owner: "agent" | "user" | "paused"; fence: number }
+  output: { startOffset: number; endOffset: number; truncated: boolean }
+  limits: { maxRuntimeSeconds: number; maxRetainedBytes: number; maxInputBytes: number }
 }
 
 export type QuestionV2Info = {
@@ -1589,6 +1882,7 @@ export type QuestionV2Replied = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "question.v2.replied"
   location?: LocationRef
   data: { sessionID: string; requestID: string; answers: Array<QuestionV2Answer> }
@@ -1663,6 +1957,7 @@ export type SessionStatus2 = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.status"
   location?: LocationRef
   data: { sessionID: string; status: SessionStatus }
@@ -1750,82 +2045,64 @@ export type ProjectArtifactApiMetrics = {
   lastUsedAt?: ProjectArtifactTimestampMillis | undefined
 }
 
+export type BrowserTab = {
+  id: string
+  sessionID: string
+  title: string
+  page: BrowserPage
+  status: "shared" | "paused" | "unavailable"
+  generation: number
+  documentGeneration: number
+  observationRevision: number
+  pauseReason?: "user_active" | "requested" | "uncertain" | "disconnected"
+  uncertainCallID?: string
+}
+
+export type BrowserElement = {
+  ref: string
+  role: string
+  name: string
+  description?: string
+  disabled?: boolean
+  destination?: BrowserPage
+}
+
 export type PermissionV2Ruleset = Array<PermissionV2Rule>
+
+export type SessionCacheDiagnostics = {
+  model: ModelRef
+  context: { total: number; limit?: number; remaining?: number; percent?: number }
+  tokens: { uncachedInput: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
+  cache: {
+    eligible: number
+    hitRatio?: number
+    mechanism: SessionCacheMechanism
+    readReported: boolean
+    writeReported: boolean
+    minimumTokens?: number
+    belowMinimum?: boolean
+  }
+  estimatedCost?: MoneyUSD
+  requests?: ProviderRequestSummary
+}
 
 export type SessionRevertStaged = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.revert.staged"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; revert: SessionRevert }
 }
 
-export type SessionStepEnded = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.step.ended"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: {
-    sessionID: string
-    assistantMessageID: string
-    finish: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
-    cost: MoneyUSD
-    tokens: TokenUsageInfo
-    contextLimit?: number
-    providerCache?: SessionProviderCacheDiagnostics
-    snapshot?: string
-    files?: Array<string>
-  }
-}
-
-export type SessionStepFailed = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.step.failed"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: {
-    sessionID: string
-    assistantMessageID: string
-    error: SessionStructuredError
-    cost?: MoneyUSD
-    tokens?: TokenUsageInfo
-    contextLimit?: number
-    providerCache?: SessionProviderCacheDiagnostics
-    snapshot?: string
-    files?: Array<string>
-  }
-}
-
-export type SessionAutonomyState = { mode: SessionAutonomyMode; goal?: SessionAutonomyGoal | undefined }
-
-export type SessionPendingUserData = {
-  text: string
-  files?: Array<PromptFileAttachment>
-  agents?: Array<PromptAgentAttachment>
-  metadata?: { [x: string]: JsonValue }
-}
-
-export type SessionMessageUser = {
-  id: string
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number }
-  text: string
-  files?: Array<PromptFileAttachment>
-  agents?: Array<PromptAgentAttachment>
-  type: "user"
-}
-
-export type SessionPendingUserData1 = {
-  text: string
-  files?: Array<PromptFileAttachment>
-  agents?: Array<PromptAgentAttachment>
-  metadata?: { [x: string]: any }
+export type PromptFileAttachment = {
+  content: PromptManagedAttachmentContent
+  mime: string
+  name?: string
+  description?: string
+  mention?: PromptMention
 }
 
 export type SessionMessageToolStateRunning = {
@@ -1856,6 +2133,7 @@ export type SessionToolProgress = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.tool.progress"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1872,6 +2150,7 @@ export type SessionToolSuccess = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.tool.success"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
@@ -1887,10 +2166,68 @@ export type SessionToolSuccess = {
   }
 }
 
+export type SessionStepEnded = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.step.ended"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    assistantMessageID: string
+    finish: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
+    cost: MoneyUSD
+    tokens: TokenUsageInfo
+    contextLimit?: number
+    providerCache?: SessionProviderCacheDiagnostics
+    snapshot?: string
+    files?: Array<string>
+  }
+}
+
+export type SessionStepFailed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.step.failed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    assistantMessageID: string
+    error: SessionStructuredError
+    cost?: MoneyUSD
+    tokens?: TokenUsageInfo
+    contextLimit?: number
+    providerCache?: SessionProviderCacheDiagnostics
+    snapshot?: string
+    files?: Array<string>
+  }
+}
+
 export type SessionMessageCompaction =
+  | SessionMessageCompactionPending
+  | SessionMessageCompactionRunningV1
   | SessionMessageCompactionRunning
+  | SessionMessageCompactionCompletedV1
   | SessionMessageCompactionCompleted
+  | SessionMessageCompactionFailedV1
   | SessionMessageCompactionFailed
+
+export type SessionAutonomyState = {
+  mode: SessionAutonomyMode
+  yolo: SessionAutonomyYoloLevel | boolean
+  goal?: SessionAutonomyGoal | null
+}
+
+export type SessionOrchestrationPage = {
+  data: Array<SessionOrchestrationTask>
+  summary: SessionOrchestrationSummary
+  cursor: { previous?: string; next?: string }
+}
 
 export type GuardrailStatus1 = {
   rootSessionID: string
@@ -1942,15 +2279,37 @@ export type FormReplied = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "form.replied"
   location?: LocationRef
   data: { id: string; sessionID: string; answer: FormAnswer }
+}
+
+export type PtyCreated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "pty.created"
+  location?: LocationRef
+  data: { info: Pty }
+}
+
+export type PtyUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "pty.updated"
+  location?: LocationRef
+  data: { info: Pty }
 }
 
 export type QuestionV2Asked = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "question.v2.asked"
   location?: LocationRef
   data: { id: string; sessionID: string; questions: Array<QuestionV2Info>; tool?: QuestionV2Tool }
@@ -2029,6 +2388,56 @@ export type ProjectArtifactVersion = {
   timeStateChanged: ProjectArtifactTimestampMillis
 }
 
+export type BrowserActionResult = {
+  callID: string
+  tab: BrowserTab
+  status: "completed" | "paused" | "rejected" | "uncertain"
+  message?: string
+  capture?: BrowserCaptureOutput
+}
+
+export type IsolatedBrowserStatus = {
+  mode: "isolated"
+  state: "unavailable" | "starting" | "ready" | "paused" | "stopped"
+  reason?: string
+  instanceID?: string
+  tab?: BrowserTab
+}
+
+export type IsolatedBrowserActionResult = {
+  mode: "isolated"
+  instanceID: string
+  callID: string
+  tab: BrowserTab
+  status: "completed" | "rejected" | "uncertain"
+  message?: string
+  capture?: BrowserCaptureOutput
+}
+
+export type BrowserObservation = {
+  tabID: string
+  generation: number
+  documentGeneration: number
+  revision: number
+  title: string
+  page: BrowserPage
+  elements: Array<BrowserElement>
+  truncated: boolean
+}
+
+export type IsolatedBrowserObservation = {
+  tabID: string
+  generation: number
+  documentGeneration: number
+  revision: number
+  title: string
+  page: BrowserPage
+  elements: Array<BrowserElement>
+  truncated: boolean
+  mode: "isolated"
+  instanceID: string
+}
+
 export type AgentInfo = {
   id: string
   name: string
@@ -2065,6 +2474,7 @@ export type SessionCreated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "session.created"
   durable: { aggregateID: string; seq: number; version: 2 }
   location?: LocationRef
@@ -2091,17 +2501,39 @@ export type ProjectArtifactAgentDefinition = {
   permissions: PermissionV2Ruleset
 }
 
-export type SessionPendingUser = {
-  admittedSeq: number
+export type SessionDiagnosticsUpdated = {
   id: string
-  sessionID: string
-  timeCreated: number
-  type: "user"
-  data: SessionPendingUserData
-  delivery: "steer" | "queue"
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.diagnostics.updated"
+  location?: LocationRef
+  data: { sessionID: string; diagnostics: SessionCacheDiagnostics }
 }
 
-export type SessionPendingUserMessage = { type: "user"; data: SessionPendingUserData1; delivery: "steer" | "queue" }
+export type SessionMessageUser = {
+  id: string
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number; consumed?: number }
+  text: string
+  files?: Array<PromptFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  type: "user"
+}
+
+export type SessionPendingUserData = {
+  text: string
+  files?: Array<PromptFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  metadata?: { [x: string]: JsonValue }
+}
+
+export type SessionPendingUserData1 = {
+  text: string
+  files?: Array<PromptFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  metadata?: { [x: string]: any }
+}
 
 export type SessionMessageAssistantTool = {
   type: "tool"
@@ -2149,9 +2581,17 @@ export type ProjectArtifactDefinition =
   | ProjectArtifactAgentDefinition
   | ProjectArtifactPluginDefinition
 
-export type SessionPendingInfo = SessionPendingUser | SessionPendingSynthetic | SessionPendingCompaction
+export type SessionPendingUser = {
+  admittedSeq: number
+  id: string
+  sessionID: string
+  timeCreated: number
+  type: "user"
+  data: SessionPendingUserData
+  delivery: "steer" | "queue"
+}
 
-export type SessionPendingMessage = SessionPendingUserMessage | SessionPendingSyntheticMessage
+export type SessionPendingUserMessage = { type: "user"; data: SessionPendingUserData1; delivery: "steer" | "queue" }
 
 export type SessionMessageAssistant = {
   id: string
@@ -2161,6 +2601,7 @@ export type SessionMessageAssistant = {
   agent: string
   model: ModelRef
   content: Array<SessionMessageAssistantText | SessionMessageAssistantReasoning | SessionMessageAssistantTool>
+  skillDeactivations?: Array<SessionMessageSkillDeactivation>
   snapshot?: { start?: string; end?: string; files?: Array<string> }
   finish?: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
   cost?: MoneyUSD
@@ -2203,15 +2644,9 @@ export type ProjectArtifactArtifactDetails = {
   diagnostics: Array<ProjectArtifactCollisionDiagnostic>
 }
 
-export type SessionInputAdmitted = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.input.admitted"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: { sessionID: string; inputID: string; input: SessionPendingMessage }
-}
+export type SessionPendingInfo = SessionPendingUser | SessionPendingSynthetic
+
+export type SessionPendingMessage = SessionPendingUserMessage | SessionPendingSyntheticMessage
 
 export type SessionMessageInfo =
   | SessionMessageAgentSelected
@@ -2228,6 +2663,7 @@ export type FormCreated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
+  sourceEpoch?: string
   type: "form.created"
   location?: LocationRef
   data: { form: FormInfo1 }
@@ -2235,54 +2671,632 @@ export type FormCreated = {
 
 export type ProjectArtifactApiListItem = ProjectArtifactArtifactSummary | ProjectArtifactApiTrashSummary
 
-export type SessionEventDurable =
-  | SessionCreated
-  | SessionAgentSelected
-  | SessionModelSelected
-  | SessionProjectArtifactsEnded
-  | SessionMoved
-  | SessionRenamed
-  | SessionDeleted
-  | SessionForked
-  | SessionInputPromoted
-  | SessionInputAdmitted
-  | SessionExecutionStarted
-  | SessionExecutionSucceeded
-  | SessionExecutionFailed
-  | SessionExecutionInterrupted
-  | SessionInstructionsUpdated
-  | SessionTaskUpdated
-  | SessionSynthetic
-  | SessionSkillActivated
-  | SessionShellStarted
-  | SessionShellEnded
-  | SessionStepStarted
-  | SessionStepEnded
-  | SessionStepFailed
-  | SessionTextStarted
-  | SessionTextEnded
-  | SessionReasoningStarted
-  | SessionReasoningEnded
-  | SessionToolInputStarted
-  | SessionToolInputEnded
-  | SessionToolCalled
-  | SessionToolProgress
-  | SessionToolSuccess
-  | SessionToolFailed
-  | SessionRetryScheduled
-  | SessionCompactionAdmitted
-  | SessionCompactionStarted
-  | SessionCompactionEnded
-  | SessionCompactionFailed
-  | SessionRevertStaged
-  | SessionRevertCleared
-  | SessionRevertCommitted
-  | SessionUsageRecorded
+export type SessionLogItem =
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.created"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        projectID: string
+        location: LocationRef
+        parentID?: string
+        agent?: string
+        model?: ModelRef
+        permissionCeiling?: PermissionV2Ruleset
+        title: string
+        subpath?: string
+        created: number
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.agent.selected"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; agent: string; artifact?: SessionEventArtifactProvenance }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.model.selected"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; model: ModelRef }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.project-artifacts-ended"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; oldProjectID: string; newProjectID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.moved"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; location: LocationRef; projectID?: string; subpath?: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.renamed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; title: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.deleted"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: { sessionID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.archived"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: { sessionID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.unarchived"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: { sessionID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.forked"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: { sessionID: string; parentID: string; parentSeq: number; from?: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.input.promoted"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; inputID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.input.admitted"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; inputID: string; input: SessionPendingMessage }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.input.consumed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; inputIDs: [string, ...Array<string>] }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.execution.started"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.execution.succeeded"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.execution.failed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; error: SessionStructuredError }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.execution.interrupted"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; reason: "user" | "shutdown" | "superseded" }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.instructions.updated"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: { sessionID: string; delta: { [x: string]: string | "removed" } }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.context.observed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; source: "session-state" | "team-view" | "step-limit"; text: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.task.updated"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        change:
+          | {
+              type: "launched"
+              parentID: string
+              parentAssistantMessageID: string
+              toolCallID: string
+              inputID: string
+              description: string
+              agent: string
+              model: ModelRef
+              promptDigest: string
+              background: boolean
+              delivery: "steer" | "queue"
+            }
+          | { type: "started" }
+          | { type: "backgrounded" }
+          | { type: "progressed"; progress: SessionOrchestrationProgress }
+          | { type: "question_asked"; question: SessionOrchestrationQuestion1 }
+          | { type: "question_answered"; answer: SessionOrchestrationAnswer }
+          | { type: "cancel_requested" }
+          | { type: "cancelled" }
+          | { type: "completed"; excerpt?: string }
+          | { type: "failed"; error: string; excerpt?: string }
+          | { type: "lost"; excerpt?: string }
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.synthetic"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; text: string; description?: string; metadata?: { [x: string]: any } }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.skill.activated"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        id: string
+        name: string
+        text: string
+        conflicts?: SkillConflicts
+        artifact?: SessionEventArtifactProvenance
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.skill.deactivated"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; id: string; activationMessageID: string; reason: "conflict_resolved" }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.shell.started"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; shell: ShellInfo }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.shell.ended"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        shell: ShellInfo
+        output: { output: string; cursor: number; size: number; truncated: boolean }
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.step.started"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; assistantMessageID: string; agent: string; model: ModelRef; snapshot?: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.step.ended"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        finish: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
+        cost: MoneyUSD
+        tokens: TokenUsageInfo
+        contextLimit?: number
+        providerCache?: SessionProviderCacheDiagnostics
+        snapshot?: string
+        files?: Array<string>
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.step.failed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        error: SessionStructuredError
+        cost?: MoneyUSD
+        tokens?: TokenUsageInfo
+        contextLimit?: number
+        providerCache?: SessionProviderCacheDiagnostics
+        snapshot?: string
+        files?: Array<string>
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.text.started"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; assistantMessageID: string; ordinal: number; phase?: "commentary" | "final_answer" }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.text.ended"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        ordinal: number
+        text: string
+        phase?: "commentary" | "final_answer"
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.reasoning.started"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; assistantMessageID: string; ordinal: number; state?: SessionMessageProviderState3 }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.reasoning.ended"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        ordinal: number
+        text: string
+        state?: SessionMessageProviderState4
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.tool.input.started"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; assistantMessageID: string; callID: string; name: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.tool.input.ended"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; assistantMessageID: string; callID: string; text: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.tool.called"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        callID: string
+        input: { [x: string]: any }
+        executed: boolean
+        state?: SessionMessageProviderState5
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.tool.progress"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        callID: string
+        structured: { [x: string]: any }
+        content: Array<LLMToolContent>
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.tool.success"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        callID: string
+        structured: { [x: string]: any }
+        content: Array<LLMToolContent>
+        result?: any
+        executed: boolean
+        resultState?: SessionMessageProviderState6
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.tool.failed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        callID: string
+        error: SessionStructuredError
+        result?: any
+        executed: boolean
+        resultState?: SessionMessageProviderState7
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.file-change.recorded"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; change: SessionEventFileChangeInfo }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.retry.scheduled"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        assistantMessageID: string
+        attempt: number
+        at: number
+        error: SessionStructuredError
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.compaction.admitted"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: { sessionID: string; jobID: string; pressure?: SessionCompactionPressure }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.compaction.started"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: { sessionID: string; jobID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.compaction.ended"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        jobID: string
+        revision: number
+        boundary: SessionCompactionBoundary
+        metrics: SessionCompactionMetrics
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.compaction.failed"
+      durable: { aggregateID: string; seq: number; version: 2 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        jobID: string
+        code:
+          | "cancelled"
+          | "superseded"
+          | "invalid_manifest"
+          | "protected_state_changed"
+          | "context_limit_unresolved"
+          | "migration_failed"
+          | "provider_failed"
+        error: SessionStructuredError
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.revert.staged"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; revert: SessionRevert }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.revert.cleared"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.revert.committed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; to: string }
+    }
+  | { type: "log.synced"; aggregateID: string; seq?: number; sourceEpoch: string }
 
-export type SessionMessagesResponse = {
-  data: Array<SessionMessageInfo>
-  cursor: { previous?: string | null; next?: string | null }
+export type SessionInputAdmitted = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.input.admitted"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; inputID: string; input: SessionPendingMessage }
 }
+
+export type SessionProjection = {
+  sourceEpoch: string
+  session: SessionInfo
+  messages: Array<SessionMessageInfo>
+  watermark: EventLogSynced
+}
+
+export type SessionMessagesResponse = { data: Array<SessionMessageInfo> }
 
 export type V2Event =
   | ModelsDevRefreshed
@@ -2297,18 +3311,24 @@ export type V2Event =
   | SessionMoved
   | SessionRenamed
   | SessionUsageUpdated
+  | SessionDiagnosticsUpdated
   | SessionDeleted
+  | SessionArchived
+  | SessionUnarchived
   | SessionForked
   | SessionInputPromoted
   | SessionInputAdmitted
+  | SessionInputConsumed
   | SessionExecutionStarted
   | SessionExecutionSucceeded
   | SessionExecutionFailed
   | SessionExecutionInterrupted
   | SessionInstructionsUpdated
+  | SessionContextObserved
   | SessionTaskUpdated
   | SessionSynthetic
   | SessionSkillActivated
+  | SessionSkillDeactivated
   | SessionShellStarted
   | SessionShellEnded
   | SessionStepStarted
@@ -2327,6 +3347,7 @@ export type V2Event =
   | SessionToolProgress
   | SessionToolSuccess
   | SessionToolFailed
+  | SessionFileChangeRecorded
   | SessionRetryScheduled
   | SessionCompactionAdmitted
   | SessionCompactionStarted
@@ -2375,8 +3396,6 @@ export type V2Event =
   | McpStatusChanged
   | McpResourcesChanged
   | V2EventServerConnected
-
-export type SessionLogItem = SessionEventDurable | EventLogSynced
 
 export type UnauthorizedError = { readonly _tag: "UnauthorizedError"; readonly message: string }
 export const isUnauthorizedError = (value: unknown): value is UnauthorizedError =>
@@ -2448,6 +3467,20 @@ export type MessageNotFoundError = {
 export const isMessageNotFoundError = (value: unknown): value is MessageNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "MessageNotFoundError"
 
+export type ModelSwitchBlockedError = {
+  readonly _tag: "ModelSwitchBlockedError"
+  readonly status: "blocked"
+  readonly currentModel: { readonly id: string; readonly providerID: string; readonly variant?: string }
+  readonly targetModel: { readonly id: string; readonly providerID: string; readonly variant?: string }
+  readonly currentContextTokens: number
+  readonly targetSafeInputTokens: number
+  readonly requiredReductionTokens: number
+  readonly maximumSafeSummaryBoundary?: string
+  readonly reason: "context-window-exceeded"
+}
+export const isModelSwitchBlockedError = (value: unknown): value is ModelSwitchBlockedError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ModelSwitchBlockedError"
+
 export type CommandNotFoundError = {
   readonly _tag: "CommandNotFoundError"
   readonly command: string
@@ -2471,6 +3504,10 @@ export type SkillNotFoundError = {
 }
 export const isSkillNotFoundError = (value: unknown): value is SkillNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SkillNotFoundError"
+
+export type SkillConflictNotFoundError = { readonly _tag: "SkillConflictNotFoundError"; readonly message: string }
+export const isSkillConflictNotFoundError = (value: unknown): value is SkillConflictNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SkillConflictNotFoundError"
 
 export type SessionBusyError = {
   readonly _tag: "SessionBusyError"
@@ -2544,9 +3581,21 @@ export type PermissionNotFoundError = {
 export const isPermissionNotFoundError = (value: unknown): value is PermissionNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "PermissionNotFoundError"
 
+export type PtyResourceLimitError = {
+  readonly _tag: "PtyResourceLimitError"
+  readonly resource: string
+  readonly message: string
+}
+export const isPtyResourceLimitError = (value: unknown): value is PtyResourceLimitError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "PtyResourceLimitError"
+
 export type PtyNotFoundError = { readonly _tag: "PtyNotFoundError"; readonly ptyID: string; readonly message: string }
 export const isPtyNotFoundError = (value: unknown): value is PtyNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "PtyNotFoundError"
+
+export type PtyConflictError = { readonly _tag: "PtyConflictError"; readonly ptyID: string; readonly message: string }
+export const isPtyConflictError = (value: unknown): value is PtyConflictError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "PtyConflictError"
 
 export type ShellNotFoundError = { readonly _tag: "ShellNotFoundError"; readonly id: string; readonly message: string }
 export const isShellNotFoundError = (value: unknown): value is ShellNotFoundError =>
@@ -2799,6 +3848,10 @@ export type SessionGetInput = { readonly sessionID: { readonly sessionID: string
 
 export type SessionGetOutput = { data: SessionInfo }["data"]
 
+export type SessionSnapshotInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type SessionSnapshotOutput = SessionProjection
+
 export type SessionDiagnosticsInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
 export type SessionDiagnosticsOutput = { data?: SessionCacheDiagnostics | null }["data"]
@@ -2810,8 +3863,9 @@ export type SessionAutonomyGetOutput = { data: SessionAutonomyState }["data"]
 export type SessionAutonomySetInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
   readonly payload:
-    | { readonly mode: "normal" | "yolo" }
-    | { readonly mode: "goal"; readonly goal: string; readonly maxNoProgress?: number | null }
+    | { readonly yolo: (0 | 1 | 2 | 3) | boolean }
+    | { readonly goal: string | null; readonly maxNoProgress?: number | null }
+    | { readonly yolo: (0 | 1 | 2 | 3) | boolean; readonly goal: string | null; readonly maxNoProgress?: number | null }
 }
 
 export type SessionAutonomySetOutput = { data: SessionAutonomyState }["data"]
@@ -2820,9 +3874,21 @@ export type SessionRemoveInput = { readonly sessionID: { readonly sessionID: str
 
 export type SessionRemoveOutput = void
 
-export type SessionSubagentListInput = { readonly parentID: { readonly parentID: string }["parentID"] }
+export type SessionArchiveInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
-export type SessionSubagentListOutput = { data: Array<SessionOrchestrationTask> }["data"]
+export type SessionArchiveOutput = void
+
+export type SessionUnarchiveInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type SessionUnarchiveOutput = void
+
+export type SessionSubagentListInput = {
+  readonly parentID: { readonly parentID: string }["parentID"]
+  readonly limit?: { readonly limit?: number | undefined; readonly cursor?: string | undefined }["limit"]
+  readonly cursor?: { readonly limit?: number | undefined; readonly cursor?: string | undefined }["cursor"]
+}
+
+export type SessionSubagentListOutput = SessionOrchestrationPage
 
 export type SessionSubagentLaunchInput = {
   readonly parentID: { readonly parentID: string }["parentID"]
@@ -3317,6 +4383,10 @@ export type SessionSkillInput = {
 
 export type SessionSkillOutput = void
 
+export type SessionUsageInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type SessionUsageOutput = { data: ProviderRequestSummary }["data"]
+
 export type SessionSkillsInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
 export type SessionSkillsOutput = {
@@ -3341,10 +4411,18 @@ export type SessionSkillsOutput = {
         conflicts: Array<{ type: "skill" | "instruction"; id: string; name: string }>
         declarations: SkillConflicts
         state: "inactive"
-        inactiveReason: "agent_switched" | "compacted"
+        inactiveReason: "agent_switched" | "compacted" | "conflict_resolved"
       }
   >
 }["data"]
+
+export type SessionResolveSkillConflictInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly winner: { readonly winner: string; readonly loser: string }["winner"]
+  readonly loser: { readonly winner: string; readonly loser: string }["loser"]
+}
+
+export type SessionResolveSkillConflictOutput = void
 
 export type SessionSyntheticInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
@@ -3413,7 +4491,7 @@ export type SessionCompactInput = {
   readonly id?: { readonly id?: string | undefined }["id"]
 }
 
-export type SessionCompactOutput = { data: SessionPendingCompaction }["data"]
+export type SessionCompactOutput = { data: SessionCompactionResult }["data"]
 
 export type SessionWaitInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
@@ -3438,6 +4516,10 @@ export type SessionRevertCommitOutput = void
 export type SessionContextInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
 export type SessionContextOutput = { data: Array<SessionMessageInfo> }["data"]
+
+export type SessionFileChangeListInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type SessionFileChangeListOutput = { data: Array<SessionEventFileChangeInfo> }["data"]
 
 export type SessionPendingListInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
@@ -3508,6 +4590,7 @@ export type GuardrailRequestListOutput = {
     ruleIDs: Array<string>
     reason: string
     standard: boolean
+    hardReview?: boolean
     metadata?: { [x: string]: JsonValue }
   }>
 }["data"]
@@ -3515,31 +4598,14 @@ export type GuardrailRequestListOutput = {
 export type GuardrailRequestReplyInput = {
   readonly sessionID: { readonly sessionID: string; readonly requestID: string }["sessionID"]
   readonly requestID: { readonly sessionID: string; readonly requestID: string }["requestID"]
-  readonly reply: { readonly reply: "once" | "reject" }["reply"]
+  readonly reply: { readonly reply: "once" | "always" | "reject" }["reply"]
 }
 
 export type GuardrailRequestReplyOutput = void
 
-export type MessageListInput = {
-  readonly sessionID: { readonly sessionID: string }["sessionID"]
-  readonly limit?: {
-    readonly limit?: number | undefined
-    readonly order?: "asc" | "desc" | undefined
-    readonly cursor?: string | undefined
-  }["limit"]
-  readonly order?: {
-    readonly limit?: number | undefined
-    readonly order?: "asc" | "desc" | undefined
-    readonly cursor?: string | undefined
-  }["order"]
-  readonly cursor?: {
-    readonly limit?: number | undefined
-    readonly order?: "asc" | "desc" | undefined
-    readonly cursor?: string | undefined
-  }["cursor"]
-}
+export type MessageListInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
-export type MessageListOutput = SessionMessagesResponse
+export type MessageListOutput = SessionMessagesResponse["data"]
 
 export type ModelListInput = {
   readonly location?: {
@@ -3600,6 +4666,77 @@ export type ProviderGetInput = {
 export type ProviderGetOutput = {
   location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
   data: ProviderV2Info
+}
+
+export type ProviderUsageListInput = {
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly refresh?: boolean | undefined
+  }["location"]
+  readonly refresh?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly refresh?: boolean | undefined
+  }["refresh"]
+}
+
+export type ProviderUsageListOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: Array<{
+    providerID: string
+    label: string
+    status: ProviderUsageStatus
+    source: ProviderUsageSource
+    stability: ProviderUsageStability
+    updatedAt: number
+    windows: Array<{
+      id: string
+      label: string
+      unit: ProviderUsageUnit
+      used?: number
+      limit?: number
+      remaining?: number
+      unlimited?: boolean
+      resetAt?: number
+      periodSeconds?: number
+    }>
+    message?: string
+  }>
+}
+
+export type ProviderUsageGetInput = {
+  readonly providerID: { readonly providerID: string }["providerID"]
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly refresh?: boolean | undefined
+  }["location"]
+  readonly refresh?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly refresh?: boolean | undefined
+  }["refresh"]
+}
+
+export type ProviderUsageGetOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: {
+    providerID: string
+    label: string
+    status: ProviderUsageStatus
+    source: ProviderUsageSource
+    stability: ProviderUsageStability
+    updatedAt: number
+    windows: Array<{
+      id: string
+      label: string
+      unit: ProviderUsageUnit
+      used?: number
+      limit?: number
+      remaining?: number
+      unlimited?: boolean
+      resetAt?: number
+      periodSeconds?: number
+    }>
+    message?: string
+  }
 }
 
 export type IntegrationListInput = {
@@ -4935,7 +6072,12 @@ export type EventSubscribeOutput = V2Event
 export type PtyListInput = {
   readonly location?: {
     readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID: string
   }["location"]
+  readonly sessionID: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID: string
+  }["sessionID"]
 }
 
 export type PtyListOutput = {
@@ -4947,41 +6089,105 @@ export type PtyCreateInput = {
   readonly location?: {
     readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
   }["location"]
-  readonly command?: {
+  readonly sessionID: {
+    readonly sessionID: string
     readonly command?: string
     readonly args?: ReadonlyArray<string>
     readonly cwd?: string
     readonly title?: string
     readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
+  }["sessionID"]
+  readonly command?: {
+    readonly sessionID: string
+    readonly command?: string
+    readonly args?: ReadonlyArray<string>
+    readonly cwd?: string
+    readonly title?: string
+    readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
   }["command"]
   readonly args?: {
+    readonly sessionID: string
     readonly command?: string
     readonly args?: ReadonlyArray<string>
     readonly cwd?: string
     readonly title?: string
     readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
   }["args"]
   readonly cwd?: {
+    readonly sessionID: string
     readonly command?: string
     readonly args?: ReadonlyArray<string>
     readonly cwd?: string
     readonly title?: string
     readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
   }["cwd"]
   readonly title?: {
+    readonly sessionID: string
     readonly command?: string
     readonly args?: ReadonlyArray<string>
     readonly cwd?: string
     readonly title?: string
     readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
   }["title"]
   readonly env?: {
+    readonly sessionID: string
     readonly command?: string
     readonly args?: ReadonlyArray<string>
     readonly cwd?: string
     readonly title?: string
     readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
   }["env"]
+  readonly size?: {
+    readonly sessionID: string
+    readonly command?: string
+    readonly args?: ReadonlyArray<string>
+    readonly cwd?: string
+    readonly title?: string
+    readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
+  }["size"]
+  readonly maxRuntimeSeconds?: {
+    readonly sessionID: string
+    readonly command?: string
+    readonly args?: ReadonlyArray<string>
+    readonly cwd?: string
+    readonly title?: string
+    readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
+  }["maxRuntimeSeconds"]
+  readonly maxRetainedBytes?: {
+    readonly sessionID: string
+    readonly command?: string
+    readonly args?: ReadonlyArray<string>
+    readonly cwd?: string
+    readonly title?: string
+    readonly env?: { readonly [x: string]: string }
+    readonly size?: { readonly rows: number; readonly cols: number }
+    readonly maxRuntimeSeconds?: number
+    readonly maxRetainedBytes?: number
+  }["maxRetainedBytes"]
 }
 
 export type PtyCreateOutput = {
@@ -4993,7 +6199,12 @@ export type PtyGetInput = {
   readonly ptyID: { readonly ptyID: string }["ptyID"]
   readonly location?: {
     readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID: string
   }["location"]
+  readonly sessionID: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID: string
+  }["sessionID"]
 }
 
 export type PtyGetOutput = {
@@ -5006,11 +6217,54 @@ export type PtyUpdateInput = {
   readonly location?: {
     readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
   }["location"]
+  readonly sessionID: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly actor: "agent" | "user"
+    readonly title?: string
+    readonly size?: { readonly rows: number; readonly cols: number }
+  }["sessionID"]
+  readonly generation: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly actor: "agent" | "user"
+    readonly title?: string
+    readonly size?: { readonly rows: number; readonly cols: number }
+  }["generation"]
+  readonly expectedFence: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly actor: "agent" | "user"
+    readonly title?: string
+    readonly size?: { readonly rows: number; readonly cols: number }
+  }["expectedFence"]
+  readonly actor: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly actor: "agent" | "user"
+    readonly title?: string
+    readonly size?: { readonly rows: number; readonly cols: number }
+  }["actor"]
   readonly title?: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly actor: "agent" | "user"
     readonly title?: string
     readonly size?: { readonly rows: number; readonly cols: number }
   }["title"]
-  readonly size?: { readonly title?: string; readonly size?: { readonly rows: number; readonly cols: number } }["size"]
+  readonly size?: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly actor: "agent" | "user"
+    readonly title?: string
+    readonly size?: { readonly rows: number; readonly cols: number }
+  }["size"]
 }
 
 export type PtyUpdateOutput = {
@@ -5022,10 +6276,88 @@ export type PtyRemoveInput = {
   readonly ptyID: { readonly ptyID: string }["ptyID"]
   readonly location?: {
     readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID: string
   }["location"]
+  readonly sessionID: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID: string
+  }["sessionID"]
 }
 
 export type PtyRemoveOutput = void
+
+export type PtyControlInput = {
+  readonly ptyID: { readonly ptyID: string }["ptyID"]
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+  readonly sessionID: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly action: "take" | "pause" | "agent"
+  }["sessionID"]
+  readonly generation: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly action: "take" | "pause" | "agent"
+  }["generation"]
+  readonly expectedFence: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly action: "take" | "pause" | "agent"
+  }["expectedFence"]
+  readonly action: {
+    readonly sessionID: string
+    readonly generation: number
+    readonly expectedFence: number
+    readonly action: "take" | "pause" | "agent"
+  }["action"]
+}
+
+export type PtyControlOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: Pty
+}
+
+export type PtyConnectTokenInput = {
+  readonly ptyID: { readonly ptyID: string }["ptyID"]
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+  readonly "x-ycoding-ticket": { readonly "x-ycoding-ticket": "1" }["x-ycoding-ticket"]
+  readonly sessionID: {
+    readonly sessionID: string
+    readonly access: "inspect" | "control"
+    readonly generation: number
+    readonly expectedFence?: number
+  }["sessionID"]
+  readonly access: {
+    readonly sessionID: string
+    readonly access: "inspect" | "control"
+    readonly generation: number
+    readonly expectedFence?: number
+  }["access"]
+  readonly generation: {
+    readonly sessionID: string
+    readonly access: "inspect" | "control"
+    readonly generation: number
+    readonly expectedFence?: number
+  }["generation"]
+  readonly expectedFence?: {
+    readonly sessionID: string
+    readonly access: "inspect" | "control"
+    readonly generation: number
+    readonly expectedFence?: number
+  }["expectedFence"]
+}
+
+export type PtyConnectTokenOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: PtyTicketConnectToken
+}
 
 export type ShellListInput = {
   readonly location?: {
@@ -5046,24 +6378,35 @@ export type ShellCreateInput = {
     readonly command: string
     readonly cwd?: string
     readonly timeout: number
+    readonly memoryLimitMb?: number
     readonly metadata?: { readonly [x: string]: JsonValue }
   }["command"]
   readonly cwd?: {
     readonly command: string
     readonly cwd?: string
     readonly timeout: number
+    readonly memoryLimitMb?: number
     readonly metadata?: { readonly [x: string]: JsonValue }
   }["cwd"]
   readonly timeout: {
     readonly command: string
     readonly cwd?: string
     readonly timeout: number
+    readonly memoryLimitMb?: number
     readonly metadata?: { readonly [x: string]: JsonValue }
   }["timeout"]
+  readonly memoryLimitMb?: {
+    readonly command: string
+    readonly cwd?: string
+    readonly timeout: number
+    readonly memoryLimitMb?: number
+    readonly metadata?: { readonly [x: string]: JsonValue }
+  }["memoryLimitMb"]
   readonly metadata?: {
     readonly command: string
     readonly cwd?: string
     readonly timeout: number
+    readonly memoryLimitMb?: number
     readonly metadata?: { readonly [x: string]: JsonValue }
   }["metadata"]
 }
@@ -5213,6 +6556,17 @@ export type VcsStatusInput = {
 export type VcsStatusOutput = {
   location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
   data: Array<VcsFileStatus>
+}
+
+export type VcsBranchInput = {
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+}
+
+export type VcsBranchOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: VcsBranch
 }
 
 export type VcsDiffInput = {
@@ -5874,3 +7228,283 @@ export type DebugLocationEvictInput = {
 }
 
 export type DebugLocationEvictOutput = void
+
+export type BrowserStatusInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type BrowserStatusOutput = { data: BrowserStatus }["data"]
+
+export type BrowserTabsInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type BrowserTabsOutput = { data: Array<BrowserTab> }["data"]
+
+export type BrowserStartInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type BrowserStartOutput = { data: BrowserPairing }["data"]
+
+export type BrowserObserveInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly tabID: { readonly tabID: string; readonly generation: number; readonly callID: string }["tabID"]
+  readonly generation: { readonly tabID: string; readonly generation: number; readonly callID: string }["generation"]
+  readonly callID: { readonly tabID: string; readonly generation: number; readonly callID: string }["callID"]
+}
+
+export type BrowserObserveOutput = { data: BrowserObservation }["data"]
+
+export type BrowserActionInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly tabID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+  }["tabID"]
+  readonly generation: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+  }["generation"]
+  readonly documentGeneration: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+  }["documentGeneration"]
+  readonly observationRevision: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+  }["observationRevision"]
+  readonly callID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+  }["callID"]
+  readonly action: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+  }["action"]
+}
+
+export type BrowserActionOutput = { data: BrowserActionResult }["data"]
+
+export type BrowserControlInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly action: { readonly action: "pause" | "resume" }["action"]
+}
+
+export type BrowserControlOutput = { data: BrowserStatus }["data"]
+
+export type BrowserStopInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type BrowserStopOutput = void
+
+export type BrowserForgetInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type BrowserForgetOutput = void
+
+export type IsolatedBrowserStatusInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type IsolatedBrowserStatusOutput = { data: IsolatedBrowserStatus }["data"]
+
+export type IsolatedBrowserStartInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly url: { readonly url: string }["url"]
+}
+
+export type IsolatedBrowserStartOutput = { data: IsolatedBrowserStatus }["data"]
+
+export type IsolatedBrowserTabsInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type IsolatedBrowserTabsOutput = { data: Array<BrowserTab> }["data"]
+
+export type IsolatedBrowserObserveInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly tabID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly instanceID: string
+  }["tabID"]
+  readonly generation: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly instanceID: string
+  }["generation"]
+  readonly callID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly instanceID: string
+  }["callID"]
+  readonly instanceID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly instanceID: string
+  }["instanceID"]
+}
+
+export type IsolatedBrowserObserveOutput = { data: IsolatedBrowserObservation }["data"]
+
+export type IsolatedBrowserActionInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly tabID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+    readonly instanceID: string
+  }["tabID"]
+  readonly generation: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+    readonly instanceID: string
+  }["generation"]
+  readonly documentGeneration: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+    readonly instanceID: string
+  }["documentGeneration"]
+  readonly observationRevision: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+    readonly instanceID: string
+  }["observationRevision"]
+  readonly callID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+    readonly instanceID: string
+  }["callID"]
+  readonly action: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+    readonly instanceID: string
+  }["action"]
+  readonly instanceID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly documentGeneration: number
+    readonly observationRevision: number
+    readonly callID: string
+    readonly action:
+      | { readonly type: "navigate"; readonly url: string }
+      | { readonly type: "click"; readonly ref: string }
+      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "scroll"; readonly deltaY: number }
+      | { readonly type: "capture" }
+    readonly instanceID: string
+  }["instanceID"]
+}
+
+export type IsolatedBrowserActionOutput = { data: IsolatedBrowserActionResult }["data"]
+
+export type IsolatedBrowserControlInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly action: { readonly action: "pause" | "resume" }["action"]
+}
+
+export type IsolatedBrowserControlOutput = { data: IsolatedBrowserStatus }["data"]
+
+export type IsolatedBrowserStopInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type IsolatedBrowserStopOutput = void

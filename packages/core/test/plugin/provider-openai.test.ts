@@ -159,6 +159,49 @@ describe("OpenAIPlugin", () => {
     }),
   )
 
+  it.effect("preserves gpt-5.6 context limits from master data for the OpenAI catalog", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const family = ["gpt-5.6", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"]
+      const masterLimit = { context: 1_050_000, input: 922_000, output: 128_000 }
+      yield* catalog.transform((catalog) => {
+        const item = ProviderV2.Info.make({
+          ...ProviderV2.Info.empty(ProviderV2.ID.openai),
+          package: ProviderV2.aisdk("@ai-sdk/openai"),
+        })
+        catalog.provider.update(item.id, (draft) => {
+          draft.package = item.package
+        })
+        for (const id of family) {
+          catalog.model.update(item.id, ModelV2.ID.make(id), (model) => {
+            model.limit = { ...masterLimit }
+          })
+        }
+        catalog.model.update(item.id, ModelV2.ID.make("gpt-5.5"), (model) => {
+          model.limit = { context: 400_000, input: 300_000, output: 100_000 }
+        })
+        catalog.model.update(ProviderV2.ID.openrouter, ModelV2.ID.make("gpt-5.6"), (model) => {
+          model.limit = { ...masterLimit }
+        })
+      })
+      yield* addPlugin()
+
+      for (const id of family) {
+        expect(required(yield* catalog.model.get(ProviderV2.ID.openai, ModelV2.ID.make(id))).limit).toEqual(
+          masterLimit,
+        )
+      }
+      expect(required(yield* catalog.model.get(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.5"))).limit).toEqual({
+        context: 400_000,
+        input: 300_000,
+        output: 100_000,
+      })
+      expect(required(yield* catalog.model.get(ProviderV2.ID.openrouter, ModelV2.ID.make("gpt-5.6"))).limit).toEqual(
+        masterLimit,
+      )
+    }),
+  )
+
   it.effect("filters the OpenAI catalog to codex-eligible models under a ChatGPT connection", () =>
     Effect.gen(function* () {
       const catalog = yield* Catalog.Service
@@ -190,6 +233,7 @@ describe("OpenAIPlugin", () => {
         })
         catalog.model.update(item.id, ModelV2.ID.make("gpt-5.6"), () => {})
         catalog.model.update(item.id, ModelV2.ID.make("gpt-5.6-sol"), () => {})
+        catalog.model.update(item.id, ModelV2.ID.make("gpt-6-astra"), () => {})
         catalog.model.update(item.id, ModelV2.ID.make("gpt-4.1"), () => {})
       })
       yield* credentials.create({
@@ -206,7 +250,16 @@ describe("OpenAIPlugin", () => {
       yield* addPlugin()
 
       const eligible = required(yield* catalog.model.get(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.5")))
-      expect(eligible.cost).toEqual([])
+      expect(eligible.cost).toEqual([
+        {
+          input: Money.USDPerMillionTokens.make(1),
+          output: Money.USDPerMillionTokens.make(2),
+          cache: {
+            read: Money.USDPerMillionTokens.make(0.1),
+            write: Money.USDPerMillionTokens.zero,
+          },
+        },
+      ])
       expect(eligible.enabled).toBe(true)
       expect(required(yield* catalog.model.get(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.5-pro"))).enabled).toBe(
         false,
@@ -216,6 +269,9 @@ describe("OpenAIPlugin", () => {
       )
       expect(required(yield* catalog.model.get(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.6"))).enabled).toBe(false)
       expect(required(yield* catalog.model.get(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.6-sol"))).enabled).toBe(
+        true,
+      )
+      expect(required(yield* catalog.model.get(ProviderV2.ID.openai, ModelV2.ID.make("gpt-6-astra"))).enabled).toBe(
         true,
       )
       expect(required(yield* catalog.model.get(ProviderV2.ID.openai, ModelV2.ID.make("gpt-4.1"))).enabled).toBe(false)

@@ -11,19 +11,19 @@ import { createTuiResolvedConfig } from "./fixture/tui-runtime"
 
 test("derives the goal chip from the current mode instead of retained goal state", () => {
   const active = modeChips({
-    autonomy: { mode: "normal", yolo: false, goal: { runID: "run_footer_guardrail_mode_chips_fixture", text: "ship", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
+    autonomy: { mode: "normal", yolo: false, goal: { text: "ship", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
     },
   })[0]
   expect(active).toEqual({ key: "goal", label: "goal", tone: "on" })
   expect(active?.label).not.toContain("/")
 
-  const completed = { runID: "run_footer_guardrail_mode_chips_fixture", text: "ship", status: "completed" as const, iteration: 3, noProgress: 0, maxNoProgress: 5 }
+  const completed = { text: "ship", status: "completed" as const, iteration: 3, noProgress: 0, maxNoProgress: 5 }
   expect(modeChips({ autonomy: { mode: "normal", yolo: false, goal: completed } })).toEqual([
     { key: "goal", label: "goal off", tone: "off" },
     { key: "yolo", label: "YOLO off", tone: "off" },
   ])
 
-  const retained = { runID: "run_footer_guardrail_mode_chips_fixture", text: "ship", status: "active" as const, iteration: 3, noProgress: 3, maxNoProgress: 5 }
+  const retained = { text: "ship", status: "active" as const, iteration: 3, noProgress: 3, maxNoProgress: 5 }
   expect(modeChips({ autonomy: { mode: "normal", yolo: true, goal: retained } })).toEqual([
     { key: "goal", label: "goal off", tone: "off" },
     { key: "yolo", label: "YOLO", tone: "danger" },
@@ -46,14 +46,14 @@ test("renders the idle, goal, YOLO, and guardrail footer states at 80 columns", 
               <box><ModeChips autonomy={{ mode: "normal", yolo: false }} /></box>
               <box>
                 <ModeChips
-                  autonomy={{ mode: "normal", yolo: false, goal: { runID: "run_footer_guardrail_mode_chips_fixture", text: "ship", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
+                  autonomy={{ mode: "normal", yolo: false, goal: { text: "ship", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
                   }}
                 />
               </box>
               <box><ModeChips autonomy={{ mode: "normal", yolo: true }} /></box>
               <box>
                 <ModeChips
-                  autonomy={{ mode: "normal", yolo: true, goal: { runID: "run_footer_guardrail_mode_chips_fixture", text: "ship", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
+                  autonomy={{ mode: "normal", yolo: true, goal: { text: "ship", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
                   }}
                   guardrailPending={guardrailPending()}
                 />
@@ -88,7 +88,7 @@ test("renders the idle, goal, YOLO, and guardrail footer states at 80 columns", 
 
 test("clearing a pending guardrail restores the prior YOLO footer state", async () => {
   const [guardrailPending, setGuardrailPending] = createSignal(true)
-  const autonomy = { mode: "normal" as const, yolo: true, goal: { runID: "run_footer_guardrail_mode_chips_fixture", text: "ship", status: "active" as const, iteration: 3, noProgress: 3, maxNoProgress: 5 },
+  const autonomy = { mode: "normal" as const, yolo: true, goal: { text: "ship", status: "active" as const, iteration: 3, noProgress: 3, maxNoProgress: 5 },
   }
   const app = await testRender(
     () => (

@@ -15,8 +15,11 @@ import {
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import { AgentV2 } from "../agent";
+import { Browser } from "../browser";
+import { IsolatedBrowser } from "../isolated-browser";
 import { Catalog } from "../catalog";
 import { CommandV2 } from "../command";
+import { Computer } from "../computer";
 import { Config } from "../config";
 import { ConfigPlugin } from "../config/plugin";
 import { Credential } from "../credential";
@@ -35,11 +38,14 @@ import { LocationMutation } from "../location-mutation";
 import { ModelsDev } from "../models-dev";
 import { Npm } from "../npm";
 import { PermissionV2 } from "../permission";
+import { ProviderUsageV2 } from "../provider-usage";
 import { PluginV2 } from "../plugin";
 import { PluginPromise } from "../plugin/promise";
 import { Reference } from "../reference";
 import { Ripgrep } from "../ripgrep";
+import { SessionAutonomy } from "../session/autonomy";
 import { SessionGuardrail } from "../session/guardrail";
+import { SessionCompaction } from "../session/compaction";
 import { SessionInstructions } from "../session/instructions";
 import { SessionRunnerModel } from "../session/runner/model";
 import { SessionTodo } from "../session/todo";
@@ -366,8 +372,11 @@ export const node = makeLocationNode({
     PluginV2.node,
     SdkPlugins.node,
     AgentV2.node,
+    Browser.node,
+    IsolatedBrowser.node,
     Catalog.node,
     CommandV2.node,
+    Computer.node,
     Config.node,
     Credential.node,
     EventV2.node,
@@ -383,7 +392,10 @@ export const node = makeLocationNode({
     ModelsDev.node,
     Npm.node,
     PermissionV2.node,
+    ProviderUsageV2.node,
+    SessionAutonomy.node,
     SessionGuardrail.node,
+    SessionCompaction.node,
     PluginRuntime.node,
     Form.node,
     ReadToolFileSystem.node,

@@ -1,12 +1,14 @@
 import { expect } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 import { Database } from "@ycoding-ai/core/database/database"
 import { Project } from "@ycoding-ai/core/project"
 import { ProjectTable } from "@ycoding-ai/core/project/sql"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
 import { SessionV2 } from "@ycoding-ai/core/session"
 import { SessionAutonomy } from "@ycoding-ai/core/session/autonomy"
+import { goalReminder } from "@ycoding-ai/core/session/live-state"
 import { SessionTable } from "@ycoding-ai/core/session/sql"
+import { GoalTool } from "@ycoding-ai/core/tool/goal"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(Database.layer({ path: ":memory:" }))
@@ -34,18 +36,91 @@ const setup = Effect.gen(function* () {
   return SessionAutonomy.make({ db })
 })
 
+it.effect("exposes one explicit agent no-progress report action", () =>
+  Effect.sync(() => {
+    expect(Schema.decodeUnknownSync(GoalTool.Input)({ action: "report", noProgress: false })).toEqual({
+      action: "report",
+    })
+  }),
+)
+
+it.effect("renders terminal goals as visible Session-state reminders", () =>
+  Effect.sync(() => {
+    const state = (status: "completed" | "stopped" | "exhausted"): SessionAutonomy.State => ({
+      mode: "normal",
+      yolo: 0,
+      goal: {
+        text: "Finish the bounded task",
+        status,
+        iteration: 2,
+        noProgress: 1,
+        maxNoProgress: 3,
+      },
+    })
+    expect((["completed", "stopped", "exhausted"] as const).map((status) => goalReminder(state(status)))).toEqual([
+      "Autonomous goal is completed: Finish the bounded task",
+      "Autonomous goal is stopped: Finish the bounded task",
+      "Autonomous goal is exhausted: Finish the bounded task",
+    ])
+  }),
+)
+
 it.effect("persists modes in the current autonomy column", () =>
   Effect.gen(function* () {
     const service = yield* setup
-    expect(yield* service.get(sessionID)).toEqual({ mode: "normal" })
-    expect(yield* service.setMode({ sessionID, mode: "yolo" })).toEqual({ mode: "yolo" })
-    expect(yield* service.get(sessionID)).toEqual({ mode: "yolo" })
+    expect(yield* service.get(sessionID)).toEqual({ mode: "normal", yolo: 0 })
+    expect(yield* service.setMode({ sessionID, mode: "yolo" })).toEqual({ mode: "normal", yolo: 2 })
+    expect(yield* service.get(sessionID)).toEqual({ mode: "normal", yolo: 2 })
     const row = yield* (yield* Database.Service).db
       .select({ autonomy: SessionTable.autonomy })
       .from(SessionTable)
       .get()
       .pipe(Effect.orDie)
-    expect(row?.autonomy).toEqual({ mode: "yolo" })
+    expect(row?.autonomy).toEqual({ mode: "normal", yolo: 2 })
+  }),
+)
+
+it.effect("snapshots autonomy state with a durable ABA fence", () =>
+  Effect.gen(function* () {
+    const service = yield* setup
+    const initial = yield* service.snapshot(sessionID)
+    expect(initial).toEqual({
+      state: { mode: "normal", yolo: 0 },
+      sequence: 0,
+      digest: "7bca8b42480222ddfa0cf4adc95073d9b40726221d52a79b4c55ef354dec7b52",
+    })
+
+    expect(yield* service.report({ sessionID })).toEqual(initial.state)
+    expect(yield* service.snapshot(sessionID)).toEqual(initial)
+
+    yield* service.setMode({ sessionID, mode: "yolo" })
+    const changed = yield* service.snapshot(sessionID)
+    expect(changed.sequence).toBe(1)
+    expect(changed.digest).not.toBe(initial.digest)
+
+    yield* service.setMode({ sessionID, mode: "normal" })
+    expect(yield* service.snapshot(sessionID)).toEqual({
+      state: initial.state,
+      sequence: 2,
+      digest: initial.digest,
+    })
+  }),
+)
+
+it.effect("serializes concurrent no-progress reports", () =>
+  Effect.gen(function* () {
+    const service = yield* setup
+    yield* service.setGoal({ sessionID, text: "Ship the fix" })
+
+    yield* Effect.all(
+      [service.report({ sessionID }), service.report({ sessionID })],
+      { concurrency: "unbounded" },
+    )
+
+    expect(yield* service.snapshot(sessionID)).toMatchObject({
+      state: { mode: "normal", yolo: 0, goal: { iteration: 0, noProgress: 2, status: "active" } },
+      sequence: 3,
+    })
   }),
 )
 
@@ -54,7 +129,8 @@ it.effect("persists the original text alongside an active goal", () =>
     const service = yield* setup
 
     expect(yield* service.setGoal({ sessionID, text: "Ship the fix" })).toMatchObject({
-      mode: "goal",
+      mode: "normal",
+      yolo: 0,
       goal: { text: "Ship the fix", rawText: "Ship the fix", status: "active" },
     })
   }),
@@ -64,10 +140,11 @@ it.effect("resets a completed goal to active with identical or new text", () =>
   Effect.gen(function* () {
     const service = yield* setup
     yield* service.setGoal({ sessionID, text: "Ship the fix", maxNoProgress: 2 })
-    yield* service.advance({ sessionID, progress: "done", completed: true })
+    yield* service.complete(sessionID)
 
     expect(yield* service.setGoal({ sessionID, text: "Ship the fix" })).toEqual({
-      mode: "goal",
+      mode: "normal",
+      yolo: 0,
       goal: {
         text: "Ship the fix",
         rawText: "Ship the fix",
@@ -77,10 +154,11 @@ it.effect("resets a completed goal to active with identical or new text", () =>
         maxNoProgress: 3,
       },
     })
-    yield* service.advance({ sessionID, progress: "done", completed: true })
+    yield* service.complete(sessionID)
 
     expect(yield* service.setGoal({ sessionID, text: "Ship the follow-up" })).toEqual({
-      mode: "goal",
+      mode: "normal",
+      yolo: 0,
       goal: {
         text: "Ship the follow-up",
         rawText: "Ship the follow-up",
@@ -93,32 +171,27 @@ it.effect("resets a completed goal to active with identical or new text", () =>
   }),
 )
 
-it.effect("ends goal continuation by completion and repeated no-progress", () =>
+it.effect("uses every report as one no-progress retry attempt", () =>
   Effect.gen(function* () {
     const service = yield* setup
     yield* service.setGoal({ sessionID, text: "Ship the fix", maxNoProgress: 3 })
 
-    expect((yield* service.advance({ sessionID, progress: "step one" })).goal).toMatchObject({
+    expect((yield* service.report({ sessionID })).goal).toMatchObject({
       status: "active",
-      iteration: 1,
-      noProgress: 0,
-    })
-    expect((yield* service.advance({ sessionID, progress: "step one" })).goal).toMatchObject({
-      status: "active",
-      iteration: 2,
+      iteration: 0,
       noProgress: 1,
     })
-    expect((yield* service.advance({ sessionID, progress: "step one" })).goal).toMatchObject({
+    expect((yield* service.report({ sessionID })).goal).toMatchObject({
       status: "active",
-      iteration: 3,
+      iteration: 0,
       noProgress: 2,
     })
-    const exhausted = yield* service.advance({ sessionID, progress: "step one" })
-    expect(exhausted).toMatchObject({ mode: "normal", goal: { status: "exhausted", iteration: 4, noProgress: 3 } })
+    const exhausted = yield* service.report({ sessionID })
+    expect(exhausted).toMatchObject({ mode: "normal", goal: { status: "exhausted", iteration: 0, noProgress: 3 } })
 
     yield* service.setGoal({ sessionID, text: "Finish" })
-    const completed = yield* service.advance({ sessionID, progress: "done", completed: true })
-    expect(completed).toMatchObject({ mode: "normal", goal: { status: "completed", iteration: 1 } })
+    const completed = yield* service.complete(sessionID)
+    expect(completed).toMatchObject({ mode: "normal", goal: { status: "completed", iteration: 0 } })
   }),
 )
 
@@ -132,7 +205,8 @@ it.effect("keeps a progressing goal active beyond fifty-one iterations", () =>
     )
 
     expect(states.at(-1)).toMatchObject({
-      mode: "goal",
+      mode: "normal",
+      yolo: 0,
       goal: { status: "active", iteration: 51, noProgress: 0 },
     })
   }),
@@ -142,8 +216,8 @@ it.effect("stops an active goal durably", () =>
   Effect.gen(function* () {
     const service = yield* setup
     yield* service.setGoal({ sessionID, text: "Keep going" })
-    expect(yield* service.stop(sessionID)).toMatchObject({ mode: "normal", goal: { status: "stopped" } })
-    expect(yield* service.get(sessionID)).toMatchObject({ mode: "normal", goal: { status: "stopped" } })
+    expect(yield* service.stop(sessionID)).toMatchObject({ mode: "normal", yolo: 0, goal: { status: "stopped" } })
+    expect(yield* service.get(sessionID)).toMatchObject({ mode: "normal", yolo: 0, goal: { status: "stopped" } })
   }),
 )
 
@@ -151,16 +225,23 @@ it.effect("keeps goal history when a mode switch leaves goal mode", () =>
   Effect.gen(function* () {
     const service = yield* setup
     yield* service.setGoal({ sessionID, text: "Keep going" })
-    expect(yield* service.setMode({ sessionID, mode: "normal" })).toMatchObject({
+    expect(yield* service.setMode({ sessionID, mode: "yolo" })).toMatchObject({
       mode: "normal",
+      yolo: 2,
+      goal: { text: "Keep going", status: "active" },
+    })
+    expect(yield* service.get(sessionID)).toMatchObject({ mode: "normal", yolo: 2, goal: { status: "active" } })
+    expect(yield* service.stop(sessionID)).toMatchObject({
+      mode: "normal",
+      yolo: 2,
       goal: { text: "Keep going", status: "stopped" },
     })
-    expect(yield* service.get(sessionID)).toMatchObject({ mode: "normal", goal: { status: "stopped" } })
 
     yield* service.setGoal({ sessionID, text: "Finish" })
-    expect(yield* service.setMode({ sessionID, mode: "yolo" })).toMatchObject({
-      mode: "yolo",
-      goal: { text: "Finish", status: "stopped" },
+    expect(yield* service.setMode({ sessionID, mode: "normal" })).toMatchObject({
+      mode: "normal",
+      yolo: 0,
+      goal: { text: "Finish", status: "active" },
     })
   }),
 )
@@ -169,54 +250,39 @@ it.effect("preserves an already terminal goal status across mode switches", () =
   Effect.gen(function* () {
     const service = yield* setup
     yield* service.setGoal({ sessionID, text: "Ship it" })
-    yield* service.advance({ sessionID, progress: "done", completed: true })
+    yield* service.complete(sessionID)
     expect(yield* service.setMode({ sessionID, mode: "yolo" })).toMatchObject({
-      mode: "yolo",
+      mode: "normal",
+      yolo: 2,
       goal: { status: "completed" },
     })
   }),
 )
 
-it.effect("treats a text-free turn as neither progress nor repetition", () =>
+it.effect("does not spend or reset the no-progress budget when ordinary progress advances", () =>
   Effect.gen(function* () {
     const service = yield* setup
     yield* service.setGoal({ sessionID, text: "Ship the fix", maxNoProgress: 2 })
 
-    // Turns that end on tool calls carry no assistant text; absence of text is not a repeat.
-    expect((yield* service.advance({ sessionID, progress: "" })).goal).toMatchObject({
+    expect((yield* service.report({ sessionID })).goal).toMatchObject({
+      status: "active",
+      iteration: 0,
+      noProgress: 1,
+    })
+    expect((yield* service.advance({ sessionID, progress: "Implemented the fix" })).goal).toMatchObject({
       status: "active",
       iteration: 1,
-      noProgress: 0,
+      noProgress: 1,
     })
-    expect((yield* service.advance({ sessionID, progress: "   " })).goal).toMatchObject({
-      status: "active",
-      iteration: 2,
-      noProgress: 0,
-    })
-    expect((yield* service.advance({ sessionID, progress: "\n\t" })).goal).toMatchObject({
-      status: "active",
-      iteration: 3,
-      noProgress: 0,
-    })
-  }),
-)
-
-it.effect("still detects repeated assistant text across a text-free turn", () =>
-  Effect.gen(function* () {
-    const service = yield* setup
-    yield* service.setGoal({ sessionID, text: "Ship the fix", maxNoProgress: 2 })
-
-    expect((yield* service.advance({ sessionID, progress: "same" })).goal).toMatchObject({ noProgress: 0 })
-    expect((yield* service.advance({ sessionID, progress: "" })).goal).toMatchObject({ noProgress: 0 })
-    expect((yield* service.advance({ sessionID, progress: "same" })).goal).toMatchObject({ noProgress: 1 })
-    expect((yield* service.advance({ sessionID, progress: "same" })).goal).toMatchObject({
+    expect((yield* service.report({ sessionID })).goal).toMatchObject({
       status: "exhausted",
+      iteration: 1,
       noProgress: 2,
     })
   }),
 )
 
-it.effect("creates continuation instructions and recognizes only the explicit completion marker", () =>
+it.effect("creates continuation instructions that reserve reports for unresolved blockers", () =>
   Effect.sync(() => {
     const goal: SessionAutonomy.Goal = {
       text: "Ship the fix",
@@ -228,13 +294,11 @@ it.effect("creates continuation instructions and recognizes only the explicit co
     const prompt = SessionAutonomy.continuationPrompt(goal)
     expect(prompt).toContain("Goal: Ship the fix")
     expect(prompt).toContain("Continuation: 3")
-    expect(SessionAutonomy.isCompleted("work complete")).toBe(false)
-    expect(SessionAutonomy.isCompleted(`verified ${SessionAutonomy.CompletionMarker}`)).toBe(true)
-    // Models normalize self-closing tags, so the detector tolerates the spacing they emit.
-    expect(SessionAutonomy.isCompleted("verified <goal-complete />")).toBe(true)
-    expect(SessionAutonomy.isCompleted("verified `<goal-complete/>`")).toBe(true)
-    expect(SessionAutonomy.isCompleted("<goal-completed/>")).toBe(false)
-    expect(SessionAutonomy.isCompleted("<goal-complete>")).toBe(false)
+    expect(prompt).toContain("Only call goal report after you encounter a blocker")
+    expect(prompt).toContain("Do not call goal report for ordinary progress")
+    expect(prompt).toContain("consumes one no-progress retry attempt")
+    expect(prompt).toContain("background subagent or shell")
+    expect(prompt).toContain("goal complete")
   }),
 )
 
@@ -254,8 +318,8 @@ it.effect("answers a free-text assistant question on the user's behalf before co
     expect(prompt).toContain("The assistant is waiting for user input.")
     expect(prompt).toContain("Latest assistant request: Which database should I use?")
     expect(prompt).toContain("Answer it on the user's behalf")
-    expect(SessionAutonomy.continuationPrompt(goal, { latestAssistantText: "Implemented the migration." })).not.toContain(
-      "The assistant is waiting for user input.",
-    )
+    expect(
+      SessionAutonomy.continuationPrompt(goal, { latestAssistantText: "Implemented the migration." }),
+    ).not.toContain("The assistant is waiting for user input.")
   }),
 )

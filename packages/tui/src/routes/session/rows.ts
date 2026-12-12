@@ -1,7 +1,7 @@
 import type { SessionMessageAssistant, SessionMessageInfo } from "@ycoding-ai/client"
 import { createEffect, on, onCleanup, type Accessor } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
-import { useData, type DataMessageHistoryPlaceholder } from "../../context/data"
+import { useData } from "../../context/data"
 import { useClient } from "../../context/client"
 
 export type PartRef = {
@@ -10,9 +10,11 @@ export type PartRef = {
 }
 
 export type SessionRow =
-  | { type: "history"; placeholder: DataMessageHistoryPlaceholder }
   | { type: "message"; messageID: string }
-  | { type: "compaction-queued"; inputID: string }
+  | { type: "compaction"; jobID: string }
+  | { type: "guardrail"; requestID: string; reason: string }
+  | { type: "subagent"; sessionID: string; agent: string; created: number }
+  | { type: "task"; content: string; status: "completed" | "in_progress" }
   | { type: "part"; ref: PartRef }
   | {
       type: "group"
@@ -46,32 +48,78 @@ export async function resolveMessageJump(input: {
   return "loaded" as const
 }
 
+function residentCompactionBoundary(sessionID: string, messages: SessionMessageInfo[], compactionList: ReturnType<ReturnType<typeof useData>["session"]["compaction"]["list"]>) {
+  const fromStore = compactionList
+    .filter((lifecycle) => lifecycle.status === "completed" && !!lifecycle.boundary)
+    .map((lifecycle) => messages.findIndex((message) => message.id === lifecycle.boundary!.messageID))
+    .reduce((latest, position) => Math.max(latest, position), -1)
+  const fromMessages = messages
+    .filter(
+      (message): message is Extract<SessionMessageInfo, { type: "compaction" }> =>
+        message.type === "compaction" &&
+        "jobID" in message &&
+        (message as unknown as { status: string }).status === "completed" &&
+        !!(message as unknown as { boundary?: unknown }).boundary,
+    )
+    .map((message) => messages.findIndex((item) => item.id === (message as unknown as { boundary: { messageID: string } }).boundary.messageID))
+    .reduce((latest, position) => Math.max(latest, position), -1)
+  return Math.max(fromStore, fromMessages)
+}
+
 export function createSessionRows(sessionID: Accessor<string>) {
   const data = useData()
   const client = useClient()
   const [rows, setRows] = createStore<SessionRow[]>([])
   const revertBoundary = () => data.session.get(sessionID())?.revert?.messageID
 
+  function hydrateCompactionLifecycle(targetID: string) {
+    // Re-derive completed compaction boundaries from both the store lifecycle
+    // and the resident message payloads so pruning is reapplied before
+    // resident rows are published on sessionID change. This covers the
+    // keep_recent_messages:0 case where covered rows must stay pruned after
+    // jumping to a subagent and back (previously only initial hydration/reconnect pruned).
+    const messages = data.session.message.list(targetID)
+    void data.session.compaction.list(targetID)
+    void messages
+  }
+
   function reduce() {
     const messages = data.session.message.list(sessionID())
     const inputs = new Set(data.session.input.list(sessionID()))
-    const boundary = revertBoundary()
-    const rows = [
-      ...data.session.message
-        .history(sessionID())
-        .map((placeholder): SessionRow => ({ type: "history", placeholder })),
-      ...reduceSessionRows(boundary ? messages.filter((message) => message.id < boundary) : messages, inputs),
-    ]
-    partitionPending(rows, pendingPermissions())
-    const position = rows.findIndex((row) => row.type === "message" && inputs.has(row.messageID))
-    rows.splice(
-      position === -1 ? rows.length : position,
-      0,
-      ...data.session.pending
-        .list(sessionID())
-        .filter((item) => item.type === "compaction")
-        .map((item): SessionRow => ({ type: "compaction-queued", inputID: item.id })),
+    const revertID = revertBoundary()
+    const compactions = data.session.compaction.list(sessionID())
+    const compactionBoundaryIndex = residentCompactionBoundary(sessionID(), messages, compactions)
+    const pruned = compactionBoundaryIndex === -1 ? messages : messages.filter((message, index) => index > compactionBoundaryIndex || message.type === "compaction")
+    const latestLifecycle = compactions.filter(compactionTranscriptVisible).at(-1)
+    const latestLegacy = pruned.findLast(
+      (message): message is Extract<SessionMessageInfo, { type: "compaction" }> =>
+        message.type === "compaction" && compactionMessageTranscriptVisible(message),
     )
+    const showLifecycle =
+      latestLifecycle !== undefined &&
+      (latestLegacy === undefined || latestLifecycle.time.created >= latestLegacy.time.created)
+    const visible = (revertID ? pruned.filter((message) => message.id < revertID) : pruned).filter(
+      (message) => message.type !== "compaction" || (!showLifecycle && message.id === latestLegacy?.id),
+    )
+    const rows = reduceSessionRows(visible, inputs, data.session.status(sessionID()) === "idle")
+    if (showLifecycle) {
+      const row: SessionRow = { type: "compaction", jobID: latestLifecycle.jobID }
+      const index = compactionRowIndex(latestLifecycle, messages, rows)
+      if (index === -1) rows.push(row)
+      else rows.splice(index, 0, row)
+    }
+    // A pending guardrail review blocks the Session family, so its row must render in every
+    // Session view where it can block work, including a subagent chat and an autonomous Session.
+    // The list only contains requests that are still awaiting a reply.
+    const pendingGuardrails = activityRows()
+    if (pendingGuardrails.length > 0) rows.push(...pendingGuardrails)
+    partitionPending(rows, pendingPermissions())
+    // Attach a stable unique key so keyed reconcile reuses tail activity rows instead of
+    // rebuilding them positionally when an earlier message row is inserted.
+    rows.forEach((row) => {
+      const message = row.type === "message" ? data.session.message.get(sessionID(), row.messageID) : undefined
+      Object.assign(row, { key: rowKey(row, message) })
+    })
     return rows
   }
 
@@ -81,6 +129,12 @@ export function createSessionRows(sessionID: Accessor<string>) {
         request.source?.type === "tool" ? [request.source.callID] : [],
       ),
     )
+  }
+
+  function activityRows(): SessionRow[] {
+    return data.session.guardrail
+      .list(sessionID())
+      .map((request): SessionRow => ({ type: "guardrail", requestID: request.id, reason: request.reason }))
   }
 
   createEffect(() => {
@@ -93,16 +147,17 @@ export function createSessionRows(sessionID: Accessor<string>) {
   })
 
   createEffect(
-    on([sessionID, () => client.connection.status()], ([id, status], previous) => {
-      if (previous && previous[0] !== id) data.session.message.evict(previous[0])
+    on([sessionID, () => client.connection.status()], ([id, status]) => {
       if (status !== "connected") return
-      setRows(reconcile(reduce()))
+      hydrateCompactionLifecycle(id)
+      setRows(reconcile(reduce(), { key: "key" }))
       void data.session.pending.sync(id).catch(() => undefined)
       void data.session.diagnostics.sync(id).catch(() => undefined)
       void data.session.message.sync(id).then(
         () => {
           if (sessionID() !== id) return
-          setRows(reconcile(reduce()))
+          hydrateCompactionLifecycle(id)
+          setRows(reconcile(reduce(), { key: "key" }))
         },
         () => undefined,
       )
@@ -112,30 +167,25 @@ export function createSessionRows(sessionID: Accessor<string>) {
   // Re-reduce when the revert boundary changes (stage/clear/commit).
   createEffect(
     on(revertBoundary, () => {
-      setRows(reconcile(reduce()))
+      setRows(reconcile(reduce(), { key: "key" }))
     }),
   )
 
   createEffect(
     on(
       () => [
-        ...data.session.message
-          .history(sessionID())
-          .map((item) => `${item.cursor}:${item.state}:${item.count}:${item.oldestID}:${item.newestID}`),
-        ...data.session.message.page(sessionID()).map((item) => item.id),
+        // The closing assistant footer depends on execution state, so idling must re-reduce.
+        data.session.status(sessionID()),
+        ...data.session.guardrail.list(sessionID()).map((request) => `${request.id}:${request.reason}`),
       ],
-      () => setRows(reconcile(reduce())),
+      () => setRows(reconcile(reduce(), { key: "key" })),
     ),
   )
 
   createEffect(
     on(
-      () =>
-        data.session.pending
-          .list(sessionID())
-          .filter((item) => item.type === "compaction")
-          .map((item) => item.id),
-      () => setRows(reconcile(reduce())),
+      () => data.session.compaction.list(sessionID()).map((item) => `${item.jobID}:${item.status}:${item.messageID}`),
+      () => setRows(reconcile(reduce(), { key: "key" })),
     ),
   )
 
@@ -160,7 +210,7 @@ export function createSessionRows(sessionID: Accessor<string>) {
                 ]
               : [],
         ),
-      () => setRows(reconcile(reduce())),
+      () => setRows(reconcile(reduce(), { key: "key" })),
     ),
   )
 
@@ -173,7 +223,9 @@ export function createSessionRows(sessionID: Accessor<string>) {
         const index =
           message?.type === "compaction" && pending ? queuedStart(draft) : pending ? draft.length : queuedStart(draft)
         if (!pending) completePrevious(draft, index)
-        draft.splice(index, 0, { type: "message", messageID })
+        const row: SessionRow = { type: "message", messageID }
+        Object.assign(row, { key: rowKey(row, message) })
+        draft.splice(index, 0, row)
       }),
     )
 
@@ -181,7 +233,7 @@ export function createSessionRows(sessionID: Accessor<string>) {
     setRows(
       produce((draft) => {
         if (hasPart(draft, ref)) return
-        append(draft, ref, part, queuedStart(draft))
+        append(draft, ref, part, queuedStart(draft), true)
       }),
     )
 
@@ -191,7 +243,9 @@ export function createSessionRows(sessionID: Accessor<string>) {
         if (draft.some((row) => row.type === "assistant-footer" && row.messageID === messageID)) return
         const index = queuedStart(draft)
         completePrevious(draft, index)
-        draft.splice(index, 0, { type: "assistant-footer", messageID })
+        const row: SessionRow = { type: "assistant-footer", messageID }
+        Object.assign(row, { key: rowKey(row) })
+        draft.splice(index, 0, row)
       }),
     )
 
@@ -206,13 +260,11 @@ export function createSessionRows(sessionID: Accessor<string>) {
   const isPending = (messageID: string) => {
     const message = data.session.message.get(sessionID(), messageID)
     if (message?.type === "user" || message?.type === "synthetic") return data.session.input.has(sessionID(), messageID)
-    return message?.type === "compaction" && message.status === "running"
+    return false
   }
 
   const queuedStart = (rows: SessionRow[]) => {
-    const index = rows.findIndex(
-      (row) => row.type === "compaction-queued" || (row.type === "message" && isPending(row.messageID)),
-    )
+    const index = rows.findIndex((row) => row.type === "message" && isPending(row.messageID))
     return index === -1 ? rows.length : index
   }
 
@@ -240,10 +292,8 @@ export function createSessionRows(sessionID: Accessor<string>) {
   }
   const subscriptions = [
     data.on("session.input.admitted", input),
-    data.on("session.compaction.started", (event) => {
-      if (event.data.sessionID === sessionID()) appendMessage(event.data.inputID ?? event.id.replace(/^evt_/, "msg_"))
-    }),
     data.on("session.instructions.updated", message),
+    data.on("session.context.observed", message),
     data.on("session.synthetic", (event) => {
       if (event.data.sessionID === sessionID() && event.data.description?.trim())
         appendMessage(event.id.replace(/^evt_/, "msg_"))
@@ -302,9 +352,18 @@ export function createSessionRows(sessionID: Accessor<string>) {
   return rows
 }
 
-export function reduceSessionRows(messages: SessionMessageInfo[], inputs = new Set<string>()) {
+export function reduceSessionRows(messages: SessionMessageInfo[], inputs = new Set<string>(), idle = false) {
   const isInput = (message: SessionMessageInfo) => inputs.has(message.id)
-  const pendingCompactions = messages.filter((message) => message.type === "compaction" && message.status === "running")
+  // An idle Session has stopped replying, so its last assistant message is terminal even when that
+  // step settled on a tool call. Without this the conversation ends on a dangling tool row instead
+  // of on YCoding's own block. A Session with no assistant message gets no invented footer.
+  const closing = idle ? messages.findLast((message) => message.type === "assistant")?.id : undefined
+  const pendingCompactions = messages.filter(
+    (message) =>
+      message.type === "compaction" &&
+      (message.status === "running" ||
+        ("jobID" in message && message.status !== "completed" && message.status !== "failed")),
+  )
   const pending = new Set([...pendingCompactions.map((message) => message.id), ...inputs])
   return [
     ...messages.filter((message) => !pending.has(message.id)),
@@ -323,12 +382,29 @@ export function reduceSessionRows(messages: SessionMessageInfo[], inputs = new S
       if ((part.type === "text" || part.type === "reasoning") && !part.text.trim()) return
       append(rows, { messageID: message.id, partID }, part)
     })
-    if ((message.finish && !["tool-calls", "unknown"].includes(message.finish)) || message.error || message.retry) {
+    if (
+      (message.finish && !["tool-calls", "unknown"].includes(message.finish)) ||
+      message.error ||
+      message.retry ||
+      message.id === closing
+    ) {
       completePrevious(rows)
       rows.push({ type: "assistant-footer", messageID: message.id })
     }
     return rows
   }, [])
+}
+
+export function compactionMessageTranscriptVisible(message: Extract<SessionMessageInfo, { type: "compaction" }>) {
+  if ("jobID" in message) return false
+  return message.status !== "failed" || message.error.type === "aborted"
+}
+
+export function compactionTranscriptVisible(lifecycle: {
+  status: "pending" | "running" | "completed" | "failed"
+  code?: string
+}) {
+  return lifecycle.status !== "failed" || lifecycle.code === "cancelled" || lifecycle.code === "superseded"
 }
 
 export function messageBoundaryIDs(rows: SessionRow[], messages: SessionMessageInfo[]) {
@@ -372,7 +448,15 @@ export function resolvePart(message: SessionMessageAssistant, partID: string) {
 
 type AppendPart = { type: "text" } | { type: "reasoning" } | { type: "tool"; name: string }
 
-function append(rows: SessionRow[], ref: PartRef, part: AppendPart, index = rows.length) {
+// `keyed` is set only on the incremental store paths (appendPart) so newly created rows carry the
+// same key reduce() would assign. Without it, a later reconcile(reduce(), { key }) cannot match the
+// streamed rows and tears down and recreates their renderables (and native text buffers). reduce()
+// itself passes keyed=false and re-keys its whole output afterwards, so its shape stays unchanged.
+function append(rows: SessionRow[], ref: PartRef, part: AppendPart, index = rows.length, keyed = false) {
+  const insert = (row: SessionRow) => {
+    if (keyed) Object.assign(row, { key: rowKey(row) })
+    rows.splice(index, 0, row)
+  }
   if (part.type === "reasoning") {
     const previous = rows[index - 1]
     if (previous?.type === "group" && previous.kind === "reasoning") {
@@ -380,7 +464,7 @@ function append(rows: SessionRow[], ref: PartRef, part: AppendPart, index = rows
       return
     }
     completePrevious(rows, index)
-    rows.splice(index, 0, { type: "group", kind: "reasoning", refs: [ref], completed: false })
+    insert({ type: "group", kind: "reasoning", refs: [ref], completed: false })
     return
   }
   if (part.type === "tool" && exploration(part.name)) {
@@ -390,11 +474,11 @@ function append(rows: SessionRow[], ref: PartRef, part: AppendPart, index = rows
       return
     }
     completePrevious(rows, index)
-    rows.splice(index, 0, { type: "group", kind: "exploration", refs: [ref], pending: [], completed: false })
+    insert({ type: "group", kind: "exploration", refs: [ref], pending: [], completed: false })
     return
   }
   completePrevious(rows, index)
-  rows.splice(index, 0, { type: "part", ref })
+  insert({ type: "part", ref })
 }
 
 function completePrevious(rows: SessionRow[], index = rows.length) {
@@ -413,6 +497,66 @@ function partitionPending(rows: SessionRow[], pending: Set<string>) {
 
 function exploration(name: string) {
   return ["read", "glob", "grep"].includes(name.toLowerCase())
+}
+
+function rowKey(row: SessionRow, message?: SessionMessageInfo): string {
+  switch (row.type) {
+    case "message": {
+      const jobID = message?.type === "compaction" && "jobID" in message ? message.jobID : undefined
+      if (typeof jobID === "string") return `compaction:${jobID}`
+      return `message:${row.messageID}`
+    }
+    case "compaction":
+      return `compaction:${row.jobID}`
+    case "guardrail":
+      return `guardrail:${row.requestID}`
+    case "subagent":
+      return `subagent:${row.sessionID}`
+    case "task":
+      // Task activity rows have no runtime producer, so `content` is the only stable identity
+      // available and cannot collide.
+      return `task:${row.content}`
+    case "part":
+      return `part:${row.ref.messageID}:${row.ref.partID}`
+    case "group": {
+      const first = row.refs[0] ?? (row.kind === "exploration" ? row.pending[0] : undefined)
+      return `group:${row.kind}:${first?.messageID ?? ""}:${first?.partID ?? ""}`
+    }
+    case "assistant-footer":
+      return `assistant-footer:${row.messageID}`
+  }
+}
+
+function compactionRowIndex(
+  lifecycle: {
+    messageID?: string
+    status: "pending" | "running" | "completed" | "failed"
+    boundary?: { messageID: string; seq: number }
+  },
+  messages: SessionMessageInfo[],
+  rows: SessionRow[],
+) {
+  if (!lifecycle.messageID) {
+    if (lifecycle.status !== "completed" || !lifecycle.boundary) return -1
+    return rows.findIndex((row) => {
+      if (row.type === "compaction") return false
+      if (row.type !== "message") return true
+      return messages.find((message) => message.id === row.messageID)?.type !== "compaction"
+    })
+  }
+  const position = messages.findIndex((message) => message.id === lifecycle.messageID)
+  if (position === -1) return -1
+  const laterMessageIDs = new Set(messages.slice(position + 1).map((message) => message.id))
+  return rows.findIndex((row) => {
+    const messageID = sessionRowMessageID(row)
+    return messageID !== undefined && laterMessageIDs.has(messageID)
+  })
+}
+
+function sessionRowMessageID(row: SessionRow) {
+  if (row.type === "message" || row.type === "assistant-footer") return row.messageID
+  if (row.type === "part") return row.ref.messageID
+  if (row.type === "group") return row.refs[0]?.messageID ?? (row.kind === "exploration" ? row.pending[0]?.messageID : undefined)
 }
 
 function hasPart(rows: SessionRow[], ref: PartRef) {

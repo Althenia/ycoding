@@ -11,12 +11,14 @@ import { SessionRunnerModel } from "./runner/model"
 import { SessionSchema } from "./schema"
 
 export type TitleMode = "local" | "model" | "off"
-export type Role = "title" | "compaction"
+export type GoalMode = "local" | "model"
+export type Role = "title" | "goal" | "compaction"
 export type CompactionScope = "main" | "subagent"
 export type ModelSelection = ModelV2.Ref | "session"
 
 export interface Settings {
   readonly titleMode: TitleMode
+  readonly goalMode: GoalMode
   readonly models: Partial<Record<Role, ModelSelection>>
   readonly compactionScopes?: Partial<Record<CompactionScope, ModelSelection>>
 }
@@ -63,7 +65,7 @@ export const selectHelperModel = (input: SelectHelperModelInput) =>
  * model (a `ConfigModel.Selection`, not `"session"` and not absent) overrides an
  * agent-pinned model, otherwise the configured per-chat setting would be inert
  * whenever an agent pins a model. Absent and `"session"` keep the historical
- * `agentModel ?? sessionModel` precedence. `title` never takes this path.
+ * `agentModel ?? sessionModel` precedence. `title` and `goal` never take this path.
  */
 const selectCompactionModel = (
   scopes: NonNullable<Settings["compactionScopes"]>,
@@ -89,12 +91,15 @@ const configuredModel = (
 export const settings = (entries: readonly Config.Entry[]): Settings => {
   const efficiency = Config.latest(entries, "efficiency")
   const title = configuredModel(efficiency?.helper_models?.title)
+  const goal = configuredModel(efficiency?.helper_models?.goal)
   const compactionMain = configuredModel(efficiency?.helper_models?.compaction?.main)
   const compactionSubagent = configuredModel(efficiency?.helper_models?.compaction?.subagent)
   return {
     titleMode: efficiency?.title ?? "local",
+    goalMode: efficiency?.goal_synthesis ?? "local",
     models: {
       ...(title === undefined ? {} : { title }),
+      ...(goal === undefined ? {} : { goal }),
     },
     compactionScopes: {
       ...(compactionMain === undefined ? {} : { main: compactionMain }),

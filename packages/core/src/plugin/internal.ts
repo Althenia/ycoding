@@ -4,9 +4,12 @@ import type { Plugin } from "@ycoding-ai/plugin/effect/plugin";
 import { Context, Effect, Scope } from "effect";
 import { HttpClient } from "effect/unstable/http";
 import { AgentV2 } from "../agent";
+import { Browser } from "../browser";
+import { IsolatedBrowser } from "../isolated-browser";
 import { Catalog } from "../catalog";
 import { CommandV2 } from "../command";
 import { Config } from "../config";
+import { Computer } from "../computer";
 import { Credential } from "../credential";
 import { ConfigAgentPlugin } from "../config/plugin/agent";
 import { ConfigCommandPlugin } from "../config/plugin/command";
@@ -27,9 +30,14 @@ import { LocationMutation } from "../location-mutation";
 import { ModelsDev } from "../models-dev";
 import { Npm } from "../npm";
 import { PermissionV2 } from "../permission";
+import { ProviderUsageV2 } from "../provider-usage";
 import { Reference } from "../reference";
 import { Ripgrep } from "../ripgrep";
+import { SessionAutonomy } from "../session/autonomy";
 import { SessionGuardrail } from "../session/guardrail";
+import { BrowserTool } from "../tool/browser";
+import { ConversationCompactTool } from "../tool/conversation-compact";
+import { ComputerTool } from "../tool/computer";
 import { SessionInstructions } from "../session/instructions";
 import { SessionRunnerModel } from "../session/runner/model";
 import { SessionTodo } from "../session/todo";
@@ -48,6 +56,8 @@ import { SubagentTool } from "../tool/subagent";
 import { SubagentControlTool } from "../tool/subagent-control";
 import { SubagentReportTool } from "../tool/subagent-report";
 import { TodoWriteTool } from "../tool/todowrite";
+import { GoalTool } from "../tool/goal";
+import { NtfyTool } from "../tool/ntfy";
 import { ProjectArtifactTool } from "../tool/project-artifact";
 import { ProjectArtifactStore } from "../project-artifact";
 import { Tools } from "../tool/tools";
@@ -68,9 +78,12 @@ import { ProjectArtifactSource } from "../project-artifact/source";
 
 const services = Effect.fn("PluginInternal.services")(function* () {
   const agent = yield* AgentV2.Service;
+  const browser = yield* Browser.Service;
+  const isolatedBrowser = yield* IsolatedBrowser.Service;
   const catalog = yield* Catalog.Service;
   const command = yield* CommandV2.Service;
   const config = yield* Config.Service;
+  const computer = yield* Computer.Service;
   const credential = yield* Credential.Service;
   const events = yield* EventV2.Service;
   const mutation = yield* FileMutation.Service;
@@ -85,6 +98,7 @@ const services = Effect.fn("PluginInternal.services")(function* () {
   const models = yield* ModelsDev.Service;
   const npm = yield* Npm.Service;
   const permission = yield* PermissionV2.Service;
+  const providerUsage = yield* ProviderUsageV2.Service;
   const guardrail = yield* SessionGuardrail.Service;
   const runtime = yield* PluginRuntime.Service;
   const form = yield* Form.Service;
@@ -94,6 +108,7 @@ const services = Effect.fn("PluginInternal.services")(function* () {
   const instructions = yield* SessionInstructions.Service;
   const sessionRunnerModel = yield* SessionRunnerModel.Service;
   const todo = yield* SessionTodo.Service;
+  const autonomy = yield* SessionAutonomy.Service;
   const shell = yield* Shell.Service;
   const skill = yield* SkillV2.Service;
   const tools = yield* Tools.Service;
@@ -103,9 +118,12 @@ const services = Effect.fn("PluginInternal.services")(function* () {
   const projectArtifactStore = yield* ProjectArtifactStore.Service;
   return Context.mergeAll(
     Context.make(AgentV2.Service, agent),
+    Context.make(Browser.Service, browser),
+    Context.make(IsolatedBrowser.Service, isolatedBrowser),
     Context.make(Catalog.Service, catalog),
     Context.make(CommandV2.Service, command),
     Context.make(Config.Service, config),
+    Context.make(Computer.Service, computer),
     Context.make(Credential.Service, credential),
     Context.make(EventV2.Service, events),
     Context.make(FileMutation.Service, mutation),
@@ -120,6 +138,7 @@ const services = Effect.fn("PluginInternal.services")(function* () {
     Context.make(ModelsDev.Service, models),
     Context.make(Npm.Service, npm),
     Context.make(PermissionV2.Service, permission),
+    Context.make(ProviderUsageV2.Service, providerUsage),
     Context.make(SessionGuardrail.Service, guardrail),
     Context.make(PluginRuntime.Service, runtime),
     Context.make(Form.Service, form),
@@ -129,6 +148,7 @@ const services = Effect.fn("PluginInternal.services")(function* () {
     Context.make(SessionInstructions.Service, instructions),
     Context.make(SessionRunnerModel.Service, sessionRunnerModel),
     Context.make(SessionTodo.Service, todo),
+    Context.make(SessionAutonomy.Service, autonomy),
     Context.make(Shell.Service, shell),
     Context.make(SkillV2.Service, skill),
     Context.make(Tools.Service, tools),
@@ -152,6 +172,8 @@ const pre = [
   AgentPlugin.Plugin,
   CommandPlugin.Plugin,
   SkillPlugin.Plugin,
+  ConversationCompactTool.Plugin,
+  ComputerTool.Plugin,
   ...SystemPromptPlugin.Plugins,
   ModelsDevPlugin,
   ...ProviderPlugins,
@@ -168,9 +190,12 @@ const pre = [
   SubagentReportTool.Plugin,
   TodoWriteTool.Plugin,
   ProjectArtifactTool.Plugin,
+  NtfyTool.Plugin,
   WebFetchTool.Plugin,
   WebSearchTool.Plugin,
   WriteTool.Plugin,
+  GoalTool.Plugin,
+  BrowserTool.Plugin,
 ] as const satisfies readonly InternalPlugin[];
 
 const post = [

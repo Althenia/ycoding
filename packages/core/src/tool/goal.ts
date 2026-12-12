@@ -10,14 +10,14 @@ import { Tool } from "./tool"
 export const name = "goal"
 
 export const Input = Schema.Struct({
-  action: Schema.Literals(["get", "set", "update", "complete", "stop", "clear"]).annotate({
-    description: "Goal action: get current goal, set new goal, update existing goal text/status, complete goal, or stop/clear goal",
+  action: Schema.Literals(["get", "set", "update", "report", "complete", "stop", "clear"]).annotate({
+    description: "Goal action: get, update, report no progress, complete, or stop/clear the current goal",
   }),
   text: Schema.String.pipe(Schema.optional).annotate({
     description: "Goal text for set/update actions",
   }),
   maxNoProgress: Schema.Int.pipe(Schema.optional).annotate({
-    description: "Maximum no-progress iterations before exhausted (1-10, default 3)",
+    description: "Maximum no-progress attempts before exhausted (1-10, default 3)",
   }),
   status: Schema.Literals(["active", "completed", "stopped"]).pipe(Schema.optional).annotate({
     description: "Desired status for update action",
@@ -43,7 +43,7 @@ export const Plugin = {
           name,
           Tool.make({
             description:
-              "Manage the current autonomous goal for this session. Goals are started by the user via /goal. Use get to inspect, set to create, update to change text/status, complete to mark done, stop/clear to remove. When completed it remains visible in the sidebar until the user turns goal off; when stopped it is removed.",
+              "Manage the current autonomous goal for this session. Goals are enabled by the user only (via /goal command or UI) but the goal text is owned by the agent. After enable, synthesize and maintain the goal from user prompts/history; update it when the user's direction changes. Do not report ordinary progress. Use report only after encountering a blocker, attempting reasonable self-resolution, and remaining unable to progress; every report consumes one no-progress retry attempt. Active background subagents or shells are unfinished work, not automatic no progress. Use complete only after the goal is achieved and verified; completion is agent-owned. Use get to inspect, update to change text/status, complete to mark done, stop/clear to remove. Do not use set to create a goal; it will be rejected.",
             input: Input,
             output: Output,
             toModelOutput: ({ output }) => [{ type: "text", text: output.message }],
@@ -71,22 +71,24 @@ export const Plugin = {
                         return { action: "get", message: `Active goal (iteration ${goal.iteration}, noProgress ${goal.noProgress}/${goal.maxNoProgress}): ${goal.text}`, goal }
                       }
                       if (input.action === "set") {
+                        return yield* Effect.fail(
+                          new ToolFailure({
+                            message: "Goal can only be started by the user. The user must create the goal via the /goal command or goal dialog; the assistant can then manage it with get/update/complete/stop.",
+                          }),
+                        )
+                      }
+                      if (input.action === "report") {
                         const state = yield* autonomy.get(context.sessionID).pipe(
                           Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(SessionAutonomy.defaultState)),
                         )
-                        const trimmed = input.text?.trim() ?? ""
-                        if (!trimmed) return yield* Effect.fail(new ToolFailure({ message: "set text cannot be empty" }))
-                        const updated = yield* autonomy.setGoal({
-                          sessionID: context.sessionID,
-                          text: trimmed,
-                          rawText: trimmed,
-                          maxNoProgress: input.maxNoProgress ?? state.goal?.maxNoProgress ?? 3,
-                        })
-                        const goal = updated.goal!
+                        if (!state.goal || state.goal.status !== "active")
+                          return yield* Effect.fail(new ToolFailure({ message: "No active goal to report" }))
+                        const reported = yield* autonomy.report({ sessionID: context.sessionID })
+                        const goal = reported.goal!
                         return {
-                          action: "set",
+                          action: "report",
                           goal,
-                          message: `Goal set/updated: ${goal.text} It remains in sidebar. Goal remains visible when completed; it disappears only when goal mode is off.`,
+                          message: `Goal no-progress attempt ${goal.noProgress}/${goal.maxNoProgress} reported; status ${goal.status}.`,
                         }
                       }
                       if (input.action === "update") {
@@ -96,24 +98,19 @@ export const Plugin = {
                         const existing = stateBefore.goal
                         if (!existing) return yield* Effect.fail(new ToolFailure({ message: "No existing goal to update. Use set." }))
                         if (input.status === "completed") {
-                          const advanced = yield* autonomy.advance({
-                            sessionID: context.sessionID,
-                            progress: existing.text,
-                            completed: true,
-                            expected: { runID: existing.runID, iteration: existing.iteration },
-                          })
+                          const advanced = yield* autonomy.complete(context.sessionID)
                           const goal = advanced.goal!
                           return { action: "update", goal, message: `Goal marked completed: ${goal.text}` }
                         }
                         if (input.status === "stopped") {
                           const stopped = yield* autonomy.clearGoal(context.sessionID)
                           const goal = stopped.goal
-                          return { action: "update", message: "Goal removed.", ...(goal ? { goal } : {}) }
+                          return { action: "update", message: "Goal stopped and removed from sidebar.", ...(goal ? { goal } : {}) }
                         }
                         if (input.text !== undefined) {
                           const trimmed = input.text.trim()
                           if (!trimmed) return yield* Effect.fail(new ToolFailure({ message: "update text cannot be empty" }))
-                          const updated = yield* autonomy.updateGoal({
+                          const updated = yield* autonomy.setGoal({
                             sessionID: context.sessionID,
                             text: trimmed,
                             rawText: trimmed,
@@ -137,19 +134,14 @@ export const Plugin = {
                         )
                         const existing = stateBefore.goal
                         if (!existing || existing.status !== "active") return yield* Effect.fail(new ToolFailure({ message: "No active goal to complete" }))
-                        const advanced = yield* autonomy.advance({
-                          sessionID: context.sessionID,
-                          progress: existing.text,
-                          completed: true,
-                          expected: { runID: existing.runID, iteration: existing.iteration },
-                        })
+                        const advanced = yield* autonomy.complete(context.sessionID)
                         const goal = advanced.goal!
-                        return { action: "complete", goal, message: `Goal completed: ${goal.text}. It remains in sidebar until user turns goal off.` }
+                        return { action: "complete", goal, message: `Goal completed: ${goal.text}. It will disappear from sidebar.` }
                       }
                       // stop / clear
                       const stopped = yield* autonomy.clearGoal(context.sessionID)
                       const goal = stopped.goal
-                      return { action: "stop", message: "Goal removed.", ...(goal ? { goal } : {}) }
+                      return { action: "stop", message: "Goal stopped and removed from sidebar.", ...(goal ? { goal } : {}) }
                     }).pipe(Effect.catchTag("SessionAutonomy.NotFound", (error) => Effect.fail(new ToolFailure({ message: "Session not found", error })))),
                   ),
                 ),

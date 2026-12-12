@@ -54,6 +54,9 @@ export function createEventStream() {
     emit(event: YCodingEvent) {
       send(v2, pending, event)
     },
+    subscriptions() {
+      return v2.size
+    },
     v2() {
       return response(v2, pending, { id: "evt_connected", type: "server.connected", data: {} })
     },
@@ -94,6 +97,11 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
     if (url.pathname === "/experimental/capabilities") return json({ backgroundSubagents: true })
     if (url.pathname === "/path") return json({ home: "", state: "", config: "", worktree, directory })
     if (url.pathname === "/api/location") return json({ directory, project: { id: "proj_test", directory: worktree } })
+    if (url.pathname === "/api/vcs/branch")
+      return json({
+        location: { directory, project: { id: "proj_test", directory: worktree } },
+        data: { current: "main", default: "main" },
+      })
     if (url.pathname === "/api/fs/list")
       return json({ location: { directory, project: { id: "proj_test", directory: worktree } }, data: [] })
     if (url.pathname === "/api/project/current") return json({ id: "proj_test", directory: worktree })
@@ -113,8 +121,13 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
       return json({ location: { directory, project: { id: "proj_test", directory: worktree } }, data: [] })
     if (url.pathname === "/api/form/request")
       return json({ location: { directory, project: { id: "proj_test", directory: worktree } }, data: [] })
+    if (/^\/api\/session\/[^/]+\/guardrail\/request$/.test(url.pathname)) return json({ data: [] })
     if (/^\/api\/session\/[^/]+\/diagnostics$/.test(url.pathname)) return json({ data: null })
-    if (/^\/api\/session\/[^/]+\/autonomy$/.test(url.pathname)) return json({ data: { mode: "normal" } })
+    if (/^\/api\/session\/[^/]+\/usage$/.test(url.pathname)) return json({ data: null })
+    // Provider-usage refresh is read-only and best effort. Absent usage renders as unreported, so the
+    // fixture returns no payload rather than zeroed quota values.
+    if (/^\/api\/provider\/[^/]+\/usage$/.test(url.pathname)) return json({ data: null })
+    if (/^\/api\/session\/[^/]+\/autonomy$/.test(url.pathname)) return json({ data: { mode: "normal", yolo: 0 } })
     if (/^\/api\/session\/[^/]+\/form$/.test(url.pathname)) return json({ data: [] })
     if (
       ["/api/agent", "/api/model", "/api/provider", "/api/integration", "/api/command", "/api/skill"].includes(

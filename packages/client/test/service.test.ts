@@ -42,7 +42,12 @@ test("a concurrent same-version start cannot invalidate a resolved endpoint", as
 
   expect(starts).toEqual([])
   expect(await Bun.file(registration).json()).toEqual(original)
-  expect(await health(resolved.url)).toEqual({ healthy: true, version: "test", pid: original.pid })
+  expect(await health(resolved.url)).toEqual({
+    healthy: true,
+    version: "test",
+    pid: original.pid,
+    sourceEpoch: original.id,
+  })
 })
 
 test("waits for a registered service to finish starting", async () => {
@@ -145,7 +150,12 @@ test("waits for a slow winner while bounding lock probes", async () => {
   const info = await Bun.file(registration).json()
   try {
     expect(endpoint.url).toBe(info.url)
-    expect(await health(endpoint.url)).toEqual({ healthy: true, version: "test", pid: info.pid })
+    expect(await health(endpoint.url)).toEqual({
+      healthy: true,
+      version: "test",
+      pid: info.pid,
+      sourceEpoch: info.id,
+    })
     expect((await Bun.file(registration + ".starts").text()).trim().split("\n")).toHaveLength(2)
   } finally {
     process.kill(info.pid, "SIGTERM")
@@ -164,6 +174,20 @@ test("reports a contender that fails to start", async () => {
       }),
     ),
   ).rejects.toThrow("Server process exited with code 1")
+}, 10_000)
+
+test("includes the child startup error when a managed service exits", async () => {
+  const directory = await temp()
+  const registration = join(directory, "service.json")
+  const options = {
+    file: registration,
+    version: "test",
+    command: [process.execPath, fixture, registration, "failed-with-message"],
+    startupErrorFile: join(directory, "startup-error"),
+  }
+  await expect(run(Service.ensure(options))).rejects.toThrow(
+    "Managed service port is already in use by another process",
+  )
 }, 10_000)
 
 test("reports a contender terminated by a signal", async () => {

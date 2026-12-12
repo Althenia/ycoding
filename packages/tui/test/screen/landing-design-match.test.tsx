@@ -49,10 +49,10 @@ async function selectModelVariant() {
 async function expectLandingDesign(viewport: typeof DESIGN_VIEWPORT) {
   const restoreModelPreference = await selectModelVariant()
   try {
-    const screen = await renderScreen({ ...viewport, route: landingRoute, settle: "Ling-3.0-flash" })
+      const screen = await renderScreen({ ...viewport, route: landingRoute, settle: "Ling-3.0-flash" })
     try {
       for (let attempt = 0; attempt < 100; attempt++) {
-        if (screen.frame().includes("Ling-3.0-flash")) break
+        if (screen.frame().includes("Ling-3.0-flash") && screen.frame().includes("max")) break
         await Bun.sleep(20)
       }
       const lines = screen.lines()
@@ -69,7 +69,7 @@ async function expectLandingDesign(viewport: typeof DESIGN_VIEWPORT) {
       expect(lines.findIndex((line) => line.includes("Message YCoding…"))).toBe(62)
       expect(placeholder?.indexOf("Message YCoding…")).toBe(3)
       expect(header).toContain("Ling-3.0-flash · max")
-      expect(screen.colorOf("max")).toEqual([103, 215, 170, 255])
+      expect(screen.colorOf("max")).toEqual([103, 215, 164, 255])
       expect(lines.some((line) => /Enter send|↓ subagents|⌃x b sidebar/.test(line))).toBe(false)
       expect(lines[67]).toContain("⌃p commands")
       await screen.mouse.click(3, 62)

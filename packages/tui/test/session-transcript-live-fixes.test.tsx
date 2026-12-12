@@ -1,7 +1,14 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, mock, test } from "bun:test"
+import { MarkdownRenderable, ScrollBoxRenderable, TextBufferRenderable, type Renderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
-import type { SessionAutonomyState, SessionMessageInfo, SessionPendingInfo, SessionTodoInfo, YCodingEvent } from "@ycoding-ai/client"
+import type {
+  SessionAutonomyState,
+  SessionMessageInfo,
+  SessionPendingInfo,
+  SessionTodoInfo,
+  YCodingEvent,
+} from "@ycoding-ai/client"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { Global } from "@ycoding-ai/core/global"
 import { Effect, FileSystem } from "effect"
@@ -57,7 +64,7 @@ const guardrailRequest = {
   standard: true,
 }
 
-const yoloGoal: SessionAutonomyState = { mode: "normal", yolo: true, goal: { runID: "run_session_transcript_live_fixes_fixture", text: "Keep todos in the sidebar", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 5 },
+const yoloGoal: SessionAutonomyState = { mode: "normal", yolo: true, goal: { text: "Keep todos in the sidebar", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 5 },
 }
 const yoloTodos: SessionTodoInfo[] = [{ content: "Yolo sidebar todo", status: "in_progress", priority: "medium" }]
 
@@ -227,6 +234,110 @@ const narrowTranscript = [
     time: { created: 2 },
   },
 ] as SessionMessageInfo[]
+
+const resourceTranscript = [
+  { id: "msg_user_resource", type: "user", text: "Inspect the long tool output", time: { created: 1 } },
+  {
+    id: "msg_shell_resource",
+    type: "shell",
+    shellID: "sh_resource_output",
+    command: "resource-probe",
+    status: "exited",
+    exit: 0,
+    output: {
+      output: Array.from({ length: 512 }, (_, index) => `resource-line-${index.toString().padStart(3, "0")}`).join(
+        "\n",
+      ),
+      cursor: 0,
+      size: 512,
+      truncated: false,
+    },
+    time: { created: 2, completed: 3 },
+  },
+] as SessionMessageInfo[]
+
+const markdownResourceTranscript = [
+  { id: "msg_user_markdown_resource", type: "user", text: "Render the long answer", time: { created: 1 } },
+  {
+    id: "msg_assistant_markdown_resource",
+    type: "assistant",
+    agent: "build",
+    model: { providerID: "anthropic", id: "claude-opus-5" },
+    content: [
+      {
+        type: "text",
+        text: Array.from(
+          { length: 128 },
+          (_, index) =>
+            `markdown-resource-${index.toString().padStart(3, "0")} keeps one logical answer block bounded.`,
+        ).join("\n\n"),
+      },
+    ],
+    finish: "stop",
+    time: { created: 2, completed: 3 },
+  },
+] as SessionMessageInfo[]
+
+const imageMarkdownTranscript = [
+  { id: "msg_user_image_markdown", type: "user", text: "Render the image receipt", time: { created: 1 } },
+  {
+    id: "msg_assistant_image_markdown",
+    type: "assistant",
+    agent: "build",
+    model: { providerID: "anthropic", id: "claude-opus-5" },
+    content: [{ type: "text", text: "# Image result\n\nThe **[Image 1]** placeholder remains visible." }],
+    finish: "stop",
+    time: { created: 2, completed: 3 },
+  },
+] as SessionMessageInfo[]
+
+const skillResourceTranscript = [
+  { id: "msg_user_skill_resource", type: "user", text: "Load the resource skill", time: { created: 1 } },
+  {
+    id: "msg_assistant_skill_resource",
+    type: "assistant",
+    agent: "build",
+    model: { providerID: "anthropic", id: "claude-opus-5" },
+    content: [
+      {
+        type: "tool",
+        id: "call_skill_resource",
+        name: "skill",
+        state: {
+          status: "completed",
+          input: { id: "resource-skill" },
+          content: [
+            {
+              type: "text",
+              text: Array.from(
+                { length: 512 },
+                (_, index) => `skill-resource-${index.toString().padStart(3, "0")}`,
+              ).join("\n"),
+            },
+          ],
+          structured: {},
+        },
+        time: { created: 2, ran: 2, completed: 3 },
+      },
+    ],
+    finish: "tool-calls",
+    time: { created: 2, completed: 3 },
+  },
+] as SessionMessageInfo[]
+
+const largeTranscript: SessionMessageInfo[] = Array.from({ length: 600 }, (_, i) => {
+  const idx = String(i).padStart(4, "0")
+  if (i % 2 === 0) return { id: `msg_large_user_${idx}`, type: "user", text: `Large prompt ${idx}`, time: { created: i } } as SessionMessageInfo
+  return {
+    id: `msg_large_assistant_${idx}`,
+    type: "assistant",
+    agent: "build",
+    model: { providerID: "anthropic", id: "claude-opus-5" },
+    content: [{ type: "text", text: `Large answer ${idx} keeps coalesced rendering bounded.` }],
+    finish: "stop",
+    time: { created: i, completed: i + 1 },
+  } as SessionMessageInfo
+})
 
 const lifecycleStart = 1_000
 const lifecycleEnd = lifecycleStart + 134_000
@@ -471,12 +582,16 @@ function routeFor(
   autonomy: SessionAutonomyState = { mode: "normal", yolo: false },
   todos: SessionTodoInfo[] = [],
 ) {
+  const completedCompactionFileChanges = messages.some(
+    (message) => message.type === "compaction" && message.status === "completed",
+  )
   return (url: URL) => {
     if (url.pathname === "/api/fs/list") return json({ location, data: [] })
     if (url.pathname === "/api/location") return json(location)
     if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
     if (url.pathname === `/api/session/${sessionID}`) return json({ data: session })
     if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: messages, cursor: {} })
+    if (completedCompactionFileChanges && url.pathname === `/api/session/${sessionID}/file-change`) return json({ data: [] })
     if (url.pathname === `/api/session/${sessionID}/pending`) return json({ data: pending })
     if (url.pathname === `/api/session/${sessionID}/guardrail/request`) return json({ location, data: guardrails })
     if (url.pathname === `/api/session/${sessionID}/subagent`)
@@ -695,6 +810,90 @@ test("does not mount TodoWrite tasks in the transcript", async () => {
   }
 }, 60_000)
 
+test("hides retained Session state and TeamView bodies while keeping message order", async () => {
+  const messages: SessionMessageInfo[] = [
+    { id: "msg_context_prompt", type: "user", text: "Coordinate the work", time: { created: 1 } },
+    {
+      id: "msg_context_state",
+      type: "system",
+      text: "Authoritative current Session state: normal mode",
+      metadata: { contextSource: "session-state" },
+      time: { created: 2 },
+    },
+    {
+      id: "msg_context_team",
+      type: "synthetic",
+      text: "TeamView: reviewer is running",
+      description: "TeamView update",
+      metadata: { contextSource: "team-view" },
+      time: { created: 3 },
+    },
+    { id: "msg_context_followup", type: "user", text: "Continue after the update", time: { created: 4 } },
+  ]
+  const screen = await renderScreen({
+    ...DESIGN_VIEWPORT,
+    args: { sessionID },
+    route: routeFor(messages),
+    settle: "Continue after the update",
+  })
+  try {
+    const frame = screen.frame()
+    expect(frame).not.toContain("Authoritative current Session state: normal mode")
+    expect(frame).not.toContain("TeamView: reviewer is running")
+    expect(frame).toContain("Coordinate the work")
+    expect(frame).toContain("Continue after the update")
+    expect(frame.indexOf("Coordinate the work")).toBeLessThan(frame.indexOf("Continue after the update"))
+    expect(messages.some((message) => message.id === "msg_context_state")).toBe(true)
+    expect(messages.some((message) => message.id === "msg_context_team")).toBe(true)
+  } finally {
+    await screen.dispose()
+  }
+}, 60_000)
+
+test("hides Session state and TeamView notices while keeping messages", async () => {
+  const sessionState =
+    'Authoritative current Session state (JSON):\n{"autonomy":{"mode":"normal"},"todos":[{"content":"First task","status":"pending"},{"content":"Second task","status":"pending"},{"content":"Third task","status":"pending"},{"content":"Fourth task","status":"pending"},{"content":"Fifth task","status":"pending"},{"content":"Sixth task","status":"pending"}]}'
+  const teamView =
+    'Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless the user explicitly asks; report a failure only when it blocks the requested outcome:\n{"children":[{"state":"running"},{"state":"completed"}],"omitted":1}'
+  const messages: SessionMessageInfo[] = [
+    { id: "msg_context_before", type: "user", text: "Before notices", time: { created: 1 } },
+    {
+      id: "msg_context_state_table",
+      type: "system",
+      text: sessionState,
+      metadata: { contextSource: "session-state" },
+      time: { created: 2 },
+    },
+    {
+      id: "msg_context_team_table",
+      type: "synthetic",
+      text: teamView,
+      description: "TeamView update",
+      metadata: { contextSource: "team-view" },
+      time: { created: 3 },
+    },
+    { id: "msg_context_after", type: "user", text: "After notices", time: { created: 4 } },
+  ]
+  const screen = await renderScreen({
+    ...DESIGN_VIEWPORT,
+    args: { sessionID },
+    route: routeFor(messages),
+    settle: "After notices",
+  })
+  try {
+    expect(screen.frame()).not.toContain("Session state · normal")
+    expect(screen.frame()).not.toContain("TeamView · 1 running")
+    expect(screen.frame()).not.toContain("First task")
+    expect(screen.frame()).not.toContain("Sixth task")
+    expect(screen.frame()).toContain("Before notices")
+    expect(screen.frame()).toContain("After notices")
+    expect(messages[1]).toMatchObject({ text: sessionState })
+    expect(messages[2]).toMatchObject({ text: teamView })
+  } finally {
+    await screen.dispose()
+  }
+}, 60_000)
+
 test("keeps yolo-goal todos in the sidebar instead of the transcript", async () => {
   const screen = await renderScreen({
     ...DESIGN_VIEWPORT,
@@ -815,6 +1014,7 @@ test("restores main-session tail and non-tail view across repeated subagent navi
     const tailTop = Math.max(0, restored.scrollHeight - restored.viewport.height)
     restored.scrollTo(restored.scrollHeight)
     await waitForScrollTop(tailTop)
+    expect(restored.stickyScroll).toBe(true)
 
     await navigateToChild()
     await navigateToParent()
@@ -999,7 +1199,11 @@ test("collapses file edit results before expanding the board diff grid", async (
     expect(screen.frame()).not.toContain("Old cache note")
 
     await screen.mouse.click(12, rowOf("docs/runtime.md"))
-    await waitForFrame(() => screen.frame(), "+ Current cache note")
+    await waitForFrame(() => {
+      const scroll = screen.scrollbox()
+      scroll?.scrollTo(scroll.scrollHeight)
+      return screen.frame()
+    }, "+ Current cache note")
     const expanded = screen.lines()
     const expandedRowOf = (text: string) =>
       expanded.findIndex((line) => line.includes(text) && line.indexOf(text) < railStart)
@@ -1071,8 +1275,15 @@ test("bounds a pasted multi-section Markdown user prompt without delaying later 
   try {
     const lines = () => screen.lines().map((line) => transcriptSlice(line, NARROW_VIEWPORT.width))
     const scroll = async (direction: "up" | "down") => {
-      for (let index = 0; index < 12; index++) await screen.mouse.scroll(8, 12, direction)
-      await Bun.sleep(100)
+      const deadline = Date.now() + 2_000
+      while (Date.now() < deadline) {
+        await screen.mouse.scroll(8, 12, direction, { delayMs: 10 })
+        const viewport = screen.scrollbox()
+        const target = direction === "up" ? 0 : Math.max(0, (viewport?.scrollHeight ?? 0) - (viewport?.viewport.height ?? 0))
+        const text = direction === "up" ? "## Section 01" : "Follow-up prompt remains visible"
+        if (viewport?.scrollTop === target && screen.frame().includes(text)) return
+      }
+      throw new Error(`transcript did not finish scrolling ${direction}`)
     }
 
     expect(lines().some((line) => line.includes("Follow-up prompt remains visible"))).toBe(true)
@@ -1196,6 +1407,97 @@ test("bounds streaming growth renders and confines spinner frame changes to its 
   }
 }, 60_000)
 
+test("keeps multiline tool output in one native text buffer", async () => {
+  const screen = await renderMeasuredScreen({
+    ...DESIGN_VIEWPORT,
+    route: routeFor(resourceTranscript),
+    settle: "resource-line-000",
+    config: { animations: false },
+  })
+
+  try {
+    expect(countTextBuffersContaining(screen.renderer.root, "resource-line-")).toBe(1)
+  } finally {
+    await screen.dispose()
+  }
+}, 60_000)
+
+test("keeps one assistant Markdown message in one native text buffer", async () => {
+  const screen = await renderMeasuredScreen({
+    ...DESIGN_VIEWPORT,
+    route: routeFor(markdownResourceTranscript),
+    settle: "markdown-resource-127",
+    config: { animations: false },
+  })
+
+  try {
+    const markdown = findMarkdown(screen.renderer.root)
+    expect(markdown).toBeDefined()
+    expect(markdown ? countTextBuffers(markdown) : 0).toBe(1)
+  } finally {
+    await screen.dispose()
+  }
+}, 60_000)
+
+test("finalizes completed Markdown while preserving image placeholders", async () => {
+  const screen = await renderMeasuredScreen({
+    ...DESIGN_VIEWPORT,
+    route: routeFor(imageMarkdownTranscript),
+    settle: "[Image 1]",
+    config: { animations: false },
+  })
+
+  try {
+    const markdown = findMarkdown(screen.renderer.root)
+    expect(markdown).toBeDefined()
+    expect(markdown?.streaming).toBe(false)
+    expect(screen.frame().match(/\[Image 1\]/g)).toHaveLength(1)
+  } finally {
+    await screen.dispose()
+  }
+}, 60_000)
+
+test("keeps expanded skill content in one native text buffer", async () => {
+  const screen = await renderMeasuredScreen({
+    ...DESIGN_VIEWPORT,
+    route: routeFor(skillResourceTranscript),
+    settle: "+ Skill content",
+    config: { animations: false },
+  })
+
+  try {
+    const label = findTextBuffer(screen.renderer.root, "+ Skill content")
+    const focusable = label ? findFocusableAncestor(label) : undefined
+    expect(focusable).toBeDefined()
+    focusable?.focus()
+    screen.input.pressEnter()
+    await waitForFrame(screen.frame, "skill-resource-000")
+
+    expect(countTextBuffersContaining(screen.renderer.root, "skill-resource-")).toBe(1)
+  } finally {
+    await screen.dispose()
+  }
+}, 60_000)
+
+test("caps large transcript at bounded mounted window", async () => {
+  const screen = await renderMeasuredScreen({
+    ...DESIGN_VIEWPORT,
+    route: routeFor(largeTranscript),
+    settle: "Large answer 0599",
+    config: { animations: false },
+  })
+  try {
+    expect(screen.frame()).toContain("older rows hidden")
+    expect(screen.frame()).toContain("Large answer 0599")
+    // 600 messages produce >400 rows; mounted window keeps handle count bounded.
+    expect(countTextBuffers(screen.renderer.root)).toBeLessThan(900)
+    // Oldest prompt should be hidden by the cap.
+    expect(screen.frame()).not.toContain("Large prompt 0000")
+  } finally {
+    await screen.dispose()
+  }
+}, 60_000)
+
 function bubbleBounds(lines: string[], text: string) {
   const bodyRow = lines.findIndex((line) => line.includes(text))
   if (bodyRow === -1) throw new Error(`missing bubble text: ${text}`)
@@ -1238,6 +1540,38 @@ async function renderBubble(
 function changedRows(before: string, after: string) {
   const previous = before.split("\n")
   return after.split("\n").flatMap((line, index) => (line === previous[index] ? [] : [index]))
+}
+
+function countTextBuffersContaining(root: Renderable, text: string): number {
+  return (
+    Number(root instanceof TextBufferRenderable && root.plainText.includes(text)) +
+    root.getChildren().reduce((total, child) => total + countTextBuffersContaining(child, text), 0)
+  )
+}
+
+function countTextBuffers(root: Renderable): number {
+  return (
+    Number(root instanceof TextBufferRenderable) +
+    root.getChildren().reduce((total, child) => total + countTextBuffers(child), 0)
+  )
+}
+
+function findTextBuffer(root: Renderable, text: string): TextBufferRenderable | undefined {
+  if (root instanceof TextBufferRenderable && root.plainText.includes(text)) return root
+  return root
+    .getChildren()
+    .map((child) => findTextBuffer(child, text))
+    .find(Boolean)
+}
+
+function findFocusableAncestor(renderable: Renderable): Renderable | undefined {
+  if (renderable.focusable) return renderable
+  return renderable.parent ? findFocusableAncestor(renderable.parent) : undefined
+}
+
+function findMarkdown(root: Renderable): MarkdownRenderable | undefined {
+  if (root instanceof MarkdownRenderable) return root
+  return root.getChildren().map(findMarkdown).find(Boolean)
 }
 
 async function waitForFrame(frame: () => string, text: string) {
@@ -1284,6 +1618,7 @@ async function renderMeasuredScreen(input: {
   return {
     events,
     renderer: setup.renderer,
+    input: setup.mockInput,
     frame: () => setup.captureCharFrame(),
     async dispose() {
       if (!setup.renderer.isDestroyed) setup.renderer.destroy()

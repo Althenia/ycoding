@@ -6,6 +6,7 @@ import { Database } from "@ycoding-ai/core/database/database"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { EventV2 } from "@ycoding-ai/core/event"
+import { EventTable } from "@ycoding-ai/core/event/sql"
 import { LocationServiceMap } from "@ycoding-ai/core/location-service-map"
 import type { LocationServices } from "@ycoding-ai/core/location-services"
 import { Project } from "@ycoding-ai/core/project"
@@ -31,7 +32,7 @@ import {
 } from "@ycoding-ai/core/session/sql"
 import { SessionStore } from "@ycoding-ai/core/session/store"
 import { Hash } from "@ycoding-ai/core/util/hash"
-import { asc } from "drizzle-orm"
+import { and, asc, eq } from "drizzle-orm"
 import { DateTime, Effect, Layer, LayerMap, Schema } from "effect"
 import { testEffect } from "./lib/effect"
 
@@ -126,6 +127,88 @@ describe("Session hard context gate", () => {
     }),
   )
 
+  it.effect("admits mandatory work when the last provider-reported input total reaches the cap", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup("provider_total")
+      const reloads: boolean[] = []
+
+      const result = yield* runGate({
+        fixture,
+        candidate: candidate(10),
+        lastProviderInputTokens: 900,
+        reload: (fullRebase) =>
+          Effect.sync(() => {
+            reloads.push(fullRebase)
+            return candidate(10)
+          }),
+      })
+
+      expect(result.compacted).toBe(true)
+      expect(reloads).toEqual([true])
+      expect(yield* allJobs()).toMatchObject([{ status: "ended", trigger: "mandatory" }])
+    }),
+  )
+
+  it.effect("admits mandatory work when the last provider-reported full total reaches the cap", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup("provider_full_total")
+      const reloads: boolean[] = []
+
+      const result = yield* runGate({
+        fixture,
+        candidate: candidate(10),
+        lastProviderInputTokens: 100,
+        lastProviderTotalTokens: 900,
+        reload: (fullRebase) =>
+          Effect.sync(() => {
+            reloads.push(fullRebase)
+            return candidate(10)
+          }),
+      })
+
+      expect(result.compacted).toBe(true)
+      expect(reloads).toEqual([true])
+      expect(yield* allJobs()).toMatchObject([{ status: "ended", trigger: "mandatory" }])
+    }),
+  )
+
+  it.effect("does not admit compaction for encoded tool-result image bytes", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup("tool_image")
+      const result = yield* runGate({
+        fixture,
+        candidate: {
+          context: { revision: 0 },
+          prepared: {
+            request: LLM.request({
+              model,
+              messages: [
+                Message.tool({
+                  id: "call-image",
+                  name: "read",
+                  result: {
+                    type: "content",
+                    value: [
+                      {
+                        type: "file",
+                        uri: `data:image/png;base64,${"a".repeat(100_000)}`,
+                        mime: "image/png",
+                      },
+                    ],
+                  },
+                }),
+              ],
+            }),
+          },
+        },
+        reload: () => Effect.die("reload must not run"),
+      })
+
+      expect(result.compacted).toBe(false)
+      expect(yield* allJobs()).toEqual([])
+    }),
+  )
+
   it.effect("continues without admission when the exact cap is non-positive", () =>
     Effect.gen(function* () {
       const fixture = yield* setup("non_positive")
@@ -133,7 +216,7 @@ describe("Session hard context gate", () => {
       const result = yield* runGate({
         fixture,
         candidate: candidate(10),
-        capabilities: { contextWindowTokens: 200, maxOutputTokens: 100, contextSafetyMarginTokens: 100 },
+        capabilities: { contextWindowTokens: 100, maxOutputTokens: 100, contextSafetyMarginTokens: 100 },
         reload: () => Effect.die("reload must not run"),
       })
 
@@ -165,7 +248,7 @@ describe("Session hard context gate", () => {
       const existing = yield* jobs.admit(
         admission(fixture, {
           trigger: "consider",
-          targetMaxInputTokens: 300,
+          targetMaxInputTokens: 500,
         }),
       )
       const reloads: boolean[] = []
@@ -209,10 +292,31 @@ describe("Session hard context gate", () => {
         {
           status: "ended",
           trigger: "mandatory",
-          targetMaxInputTokens: 630,
+          targetMaxInputTokens: 700,
           configDigest: ConfigCompaction.admissionDigest(disabledPolicy),
         },
       ])
+      const event = yield* (yield* Database.Service).db
+        .select({ data: EventTable.data })
+        .from(EventTable)
+        .where(
+          and(
+            eq(EventTable.aggregate_id, fixture.sessionID),
+            eq(EventTable.type, "session.compaction.admitted.2"),
+          ),
+        )
+        .get()
+      expect(event?.data).toMatchObject({
+        pressure: { safeInputTokens: 900, estimatedInputTokens: expect.any(Number) },
+      })
+      const pressure = event?.data.pressure
+      if (
+        pressure &&
+        typeof pressure === "object" &&
+        "estimatedInputTokens" in pressure &&
+        typeof pressure.estimatedInputTokens === "number"
+      )
+        expect(pressure.estimatedInputTokens).toBeGreaterThanOrEqual(900)
     }),
   )
 
@@ -348,8 +452,8 @@ describe("Session hard context gate", () => {
 
       expect((yield* runGate({ ...oversized, policy: disabledPolicy })).compacted).toBe(false)
       expect(yield* allJobs()).toMatchObject([
-        { status: "failed", targetMaxInputTokens: 450 },
-        { status: "failed", targetMaxInputTokens: 630 },
+        { status: "failed", targetMaxInputTokens: 500 },
+        { status: "failed", targetMaxInputTokens: 700 },
       ])
     }),
   )
@@ -472,6 +576,8 @@ const runGate = (input: {
     readonly maxOutputTokens: number
     readonly contextSafetyMarginTokens: number
   }
+  readonly lastProviderInputTokens?: number
+  readonly lastProviderTotalTokens?: number
   readonly reload: (fullRebase: boolean) => Effect.Effect<Candidate>
 }) =>
   Effect.gen(function* () {
@@ -485,6 +591,8 @@ const runGate = (input: {
         contextSafetyMarginTokens: 100,
       },
       candidate: input.candidate,
+      ...(input.lastProviderInputTokens === undefined ? {} : { lastProviderInputTokens: input.lastProviderInputTokens }),
+      ...(input.lastProviderTotalTokens === undefined ? {} : { lastProviderTotalTokens: input.lastProviderTotalTokens }),
       reload: ({ fullRebase }) => input.reload(fullRebase),
     }).pipe(SessionCompactionExecution.bind(execution))
   })
@@ -555,7 +663,7 @@ function admission(
     trigger: "mandatory",
     requestedThrough: fixture.boundary,
     baseContextRevision: 0,
-    targetMaxInputTokens: 400,
+    targetMaxInputTokens: 500,
     configDigest: ConfigCompaction.admissionDigest(policy),
     ...overrides,
   }

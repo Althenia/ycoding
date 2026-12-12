@@ -5,9 +5,8 @@ import { optional } from "./schema.js"
 import { ToolContent } from "./llm.js"
 import { Model } from "./model.js"
 import { Prompt } from "./prompt.js"
-import { DateTimeUtcFromMillis, NonNegativeInt, PositiveInt, RelativePath, statics } from "./schema.js"
-import { ascending } from "./identifier.js"
-import { Event } from "./event.js"
+import { DateTimeUtcFromMillis, NonNegativeInt, PositiveInt, RelativePath } from "./schema.js"
+import { ID as SessionMessageID } from "./session-message-id.js"
 import { Shell as ShellSchema } from "./shell.js"
 import { FinishReason } from "./llm.js"
 import { SessionError } from "./session-error.js"
@@ -17,14 +16,9 @@ import { Skill as SkillSchema } from "./skill.js"
 import { Money } from "./money.js"
 import { Snapshot } from "./snapshot.js"
 import { TokenUsage } from "./token-usage.js"
+import { SessionCompaction } from "./session-compaction.js"
 
-export const ID = Schema.String.check(Schema.isStartsWith("msg_")).pipe(
-  Schema.brand("Session.Message.ID"),
-  statics((schema) => ({
-    create: () => schema.make("msg_" + ascending()),
-    fromEvent: (eventID: Event.ID) => schema.make(eventID.replace(/^evt_/, "msg_")),
-  })),
-)
+export const ID = SessionMessageID
 export type ID = typeof ID.Type
 
 const Base = {
@@ -36,12 +30,12 @@ const Base = {
 const projectArtifactScopeBrand: string = "ProjectArtifact.ScopeID"
 const projectArtifactVersionBrand: string = "ProjectArtifact.VersionID"
 const projectArtifactIDBrand: string = "ProjectArtifact.ID"
-const ArtifactScopeID = Schema.String.check(
-  Schema.isPattern(/^pas_[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/),
-).pipe(Schema.brand(projectArtifactScopeBrand))
-const ArtifactVersionID = Schema.String.check(
-  Schema.isPattern(/^pav_[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/),
-).pipe(Schema.brand(projectArtifactVersionBrand))
+const ArtifactScopeID = Schema.String.check(Schema.isPattern(/^pas_[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/)).pipe(
+  Schema.brand(projectArtifactScopeBrand),
+)
+const ArtifactVersionID = Schema.String.check(Schema.isPattern(/^pav_[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/)).pipe(
+  Schema.brand(projectArtifactVersionBrand),
+)
 const ArtifactID = Schema.String.check(
   Schema.isPattern(/^(?!(?:aux|com[1-9]|con|lpt[1-9]|nul|prn)$)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/),
 ).pipe(Schema.brand(projectArtifactIDBrand))
@@ -83,6 +77,10 @@ export const User = Schema.Struct({
   files: Prompt.fields.files,
   agents: Prompt.fields.agents,
   type: Schema.tag("user"),
+  time: Schema.Struct({
+    created: DateTimeUtcFromMillis,
+    consumed: DateTimeUtcFromMillis.pipe(optional),
+  }),
 }).annotate({ identifier: "Session.Message.User" })
 
 export interface Synthetic extends Schema.Schema.Type<typeof Synthetic> {}
@@ -100,6 +98,12 @@ export const System = Schema.Struct({
   text: Schema.String,
 }).annotate({ identifier: "Session.Message.System" })
 
+export interface SkillDeactivation extends Schema.Schema.Type<typeof SkillDeactivation> {}
+export const SkillDeactivation = Schema.Struct({
+  skill: SkillSchema.ID,
+  reason: Schema.Literal("conflict_resolved"),
+}).annotate({ identifier: "Session.Message.SkillDeactivation" })
+
 export interface Skill extends Schema.Schema.Type<typeof Skill> {}
 export const Skill = Schema.Struct({
   ...Base,
@@ -108,6 +112,7 @@ export const Skill = Schema.Struct({
   name: SkillSchema.Name,
   text: Schema.String,
   conflicts: SkillSchema.Conflicts.pipe(optional),
+  skillDeactivations: Schema.Array(SkillDeactivation).pipe(optional),
   artifact: ArtifactProvenance.pipe(optional),
 }).annotate({ identifier: "Session.Message.Skill" })
 
@@ -184,6 +189,7 @@ export interface AssistantText extends Schema.Schema.Type<typeof AssistantText> 
 export const AssistantText = Schema.Struct({
   type: Schema.tag("text"),
   text: Schema.String,
+  phase: Schema.Literals(["commentary", "final_answer"]).pipe(optional),
 }).annotate({ identifier: "Session.Message.Assistant.Text" })
 
 export interface AssistantReasoning extends Schema.Schema.Type<typeof AssistantReasoning> {}
@@ -216,6 +222,7 @@ export const Assistant = Schema.Struct({
   agent: Agent.ID,
   model: Model.Ref,
   content: AssistantContent.pipe(Schema.Array),
+  skillDeactivations: Schema.Array(SkillDeactivation).pipe(optional),
   snapshot: Schema.Struct({
     start: Snapshot.ID.pipe(optional),
     end: Snapshot.ID.pipe(optional),
@@ -238,37 +245,98 @@ export const Assistant = Schema.Struct({
 
 const CompactionBase = { type: Schema.tag("compaction"), ...Base }
 
-export interface CompactionRunning extends Schema.Schema.Type<typeof CompactionRunning> {}
-export const CompactionRunning = Schema.Struct({
-  ...CompactionBase,
-  status: Schema.tag("running"),
+const CompactionCurrent = {
+  jobID: SessionCompaction.ID,
+  trigger: SessionCompaction.Trigger,
+  pressure: SessionCompaction.Pressure.pipe(optional),
+}
+
+const CompactionLegacy = {
   reason: Schema.Literals(["auto", "manual"]),
+}
+
+export interface CompactionRunningV1 extends Schema.Schema.Type<typeof CompactionRunningV1> {}
+export const CompactionRunningV1 = Schema.Struct({
+  ...CompactionBase,
+  ...CompactionLegacy,
+  status: Schema.tag("running"),
   summary: Schema.String,
   recent: Schema.String,
+}).annotate({ identifier: "Session.Message.Compaction.RunningV1" })
+
+export interface CompactionCompletedV1 extends Schema.Schema.Type<typeof CompactionCompletedV1> {}
+export const CompactionCompletedV1 = Schema.Struct({
+  ...CompactionBase,
+  ...CompactionLegacy,
+  status: Schema.tag("completed"),
+  summary: Schema.String,
+  recent: Schema.String,
+  messages: NonNegativeInt.pipe(optional),
+  tokens: TokenUsage.Info.pipe(optional),
+}).annotate({ identifier: "Session.Message.Compaction.CompletedV1" })
+
+export interface CompactionFailedV1 extends Schema.Schema.Type<typeof CompactionFailedV1> {}
+export const CompactionFailedV1 = Schema.Struct({
+  ...CompactionBase,
+  ...CompactionLegacy,
+  status: Schema.tag("failed"),
+  error: SessionError.Error,
+}).annotate({ identifier: "Session.Message.Compaction.FailedV1" })
+
+export interface CompactionPending extends Schema.Schema.Type<typeof CompactionPending> {}
+export const CompactionPending = Schema.Struct({
+  ...CompactionBase,
+  ...CompactionCurrent,
+  status: Schema.tag("pending"),
+  summary: Schema.String.pipe(optional),
+  recent: Schema.String.pipe(optional),
+}).annotate({ identifier: "Session.Message.Compaction.Pending" })
+
+export interface CompactionRunningCurrent extends Schema.Schema.Type<typeof CompactionRunningCurrent> {}
+export const CompactionRunningCurrent = Schema.Struct({
+  ...CompactionBase,
+  ...CompactionCurrent,
+  status: Schema.tag("running"),
+  summary: Schema.String.pipe(optional),
+  recent: Schema.String.pipe(optional),
 }).annotate({ identifier: "Session.Message.Compaction.Running" })
 
-export interface CompactionCompleted extends Schema.Schema.Type<typeof CompactionCompleted> {}
-export const CompactionCompleted = Schema.Struct({
+export const CompactionRunning = Schema.Union([CompactionRunningV1, CompactionRunningCurrent], { mode: "oneOf" })
+export type CompactionRunning = typeof CompactionRunning.Type
+
+export interface CompactionCompletedCurrent extends Schema.Schema.Type<typeof CompactionCompletedCurrent> {}
+export const CompactionCompletedCurrent = Schema.Struct({
   ...CompactionBase,
+  ...CompactionCurrent,
   status: Schema.tag("completed"),
-  reason: Schema.Literals(["auto", "manual"]),
-  summary: Schema.String,
-  recent: Schema.String,
+  revision: NonNegativeInt,
+  boundary: SessionCompaction.Boundary,
+  metrics: SessionCompaction.Metrics,
+  summary: Schema.String.pipe(optional),
+  recent: Schema.String.pipe(optional),
 }).annotate({ identifier: "Session.Message.Compaction.Completed" })
 
-export interface CompactionFailed extends Schema.Schema.Type<typeof CompactionFailed> {}
-export const CompactionFailed = Schema.Struct({
+export const CompactionCompleted = Schema.Union([CompactionCompletedV1, CompactionCompletedCurrent], { mode: "oneOf" })
+export type CompactionCompleted = typeof CompactionCompleted.Type
+
+export interface CompactionFailedCurrent extends Schema.Schema.Type<typeof CompactionFailedCurrent> {}
+export const CompactionFailedCurrent = Schema.Struct({
   ...CompactionBase,
+  ...CompactionCurrent,
   status: Schema.tag("failed"),
-  reason: Schema.Literals(["auto", "manual"]),
+  code: SessionCompaction.FailureCode,
   error: SessionError.Error,
+  summary: Schema.String.pipe(optional),
+  recent: Schema.String.pipe(optional),
 }).annotate({ identifier: "Session.Message.Compaction.Failed" })
 
-export const Compaction = Schema.Union([CompactionRunning, CompactionCompleted, CompactionFailed]).pipe(
-  Schema.toTaggedUnion("status"),
+export const CompactionFailed = Schema.Union([CompactionFailedV1, CompactionFailedCurrent], { mode: "oneOf" })
+export type CompactionFailed = typeof CompactionFailed.Type
+
+export const Compaction = Schema.Union([CompactionPending, CompactionRunning, CompactionCompleted, CompactionFailed]).pipe(
   Schema.annotate({ identifier: "Session.Message.Compaction" }),
 )
-export type Compaction = CompactionRunning | CompactionCompleted | CompactionFailed
+export type Compaction = typeof Compaction.Type
 
 export const Info = Schema.Union([
   AgentSelected,

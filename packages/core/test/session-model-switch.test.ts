@@ -443,7 +443,7 @@ describe("SessionV2.switchModel context validation", () => {
     }),
   )
 
-  it.effect("uses the default compaction safety margin without an advisory boundary", () =>
+  it.effect("uses the default 4,096-token compaction safety margin when blocking a switch", () =>
     Effect.gen(function* () {
       const { sessionID, location } = createSession()
       const session = yield* SessionV2.Service
@@ -460,13 +460,38 @@ describe("SessionV2.switchModel context validation", () => {
       if (outcome.status !== "blocked") throw new Error("Expected a blocked switch, got a switch")
       expect(outcome.currentModel).toMatchObject({ id: "claude-sonnet-4-5", providerID: "anthropic" })
       expect(outcome.targetModel).toMatchObject({ id: "claude-haiku-4-5", providerID: "anthropic" })
-      expect(outcome.targetSafeInputTokens).toBe(64_000 - 30_000)
+      expect(outcome.targetSafeInputTokens).toBe(64_000 - 4_096)
       expect(outcome.currentContextTokens).toBeGreaterThan(outcome.targetSafeInputTokens)
       expect(outcome.requiredReductionTokens).toBe(outcome.currentContextTokens - outcome.targetSafeInputTokens)
       expect(outcome.reason).toBe("context-window-exceeded")
+      expect(outcome.maximumSafeSummaryBoundary).toBeUndefined()
     }),
   )
 
+  it.effect("omits an advisory boundary when keep-recent is not configured", () =>
+    Effect.gen(function* () {
+      compactionConfig = []
+      const { sessionID, location } = createSession()
+      const session = yield* SessionV2.Service
+      yield* session.create({ id: sessionID, location, model: sonnet })
+      yield* seedTranscript({
+        sessionID,
+        summary: "x".repeat(250_000),
+        posts: Array.from({ length: 25 }, (_, index) => ({
+          id: SessionMessage.ID.make(`msg_p${index}`),
+          text: "post-switch context",
+        })),
+      })
+
+      const outcome = yield* session.switchModel({ sessionID, model: haiku })
+
+      expect(outcome).toMatchObject({
+        status: "blocked",
+      })
+      if (outcome.status !== "blocked") throw new Error("Expected a blocked switch, got a switch")
+      expect(outcome.maximumSafeSummaryBoundary).toBeUndefined()
+    }),
+  )
 
   it.effect("uses the last configured compaction safety margin when blocking a switch", () =>
     Effect.gen(function* () {
@@ -488,7 +513,7 @@ describe("SessionV2.switchModel context validation", () => {
     }),
   )
 
-  it.effect("retains the default safety margin when compaction advice is disabled", () =>
+  it.effect("retains the mandatory default safety margin when compaction advice is disabled", () =>
     Effect.gen(function* () {
       compactionConfig = [new ConfigCompaction.Info({ advisory: false })]
       const { sessionID, location } = createSession()
@@ -500,7 +525,7 @@ describe("SessionV2.switchModel context validation", () => {
 
       expect(outcome).toMatchObject({
         status: "blocked",
-        targetSafeInputTokens: 64_000 - 30_000,
+        targetSafeInputTokens: 64_000 - 4_096,
       })
     }),
   )
@@ -694,25 +719,26 @@ describe("SessionRunnerCache prompt cache namespace identity", () => {
     directory: "/project",
     providerID: "openai",
     modelID: "gpt-5.6",
+    variant: "default",
     policyRevision: "revision",
     permissions: [],
     system: [],
     tools: [],
   }
-  test("stays stable when the model id changes without changing the visible prefix", () => {
-    expect(SessionRunnerCache.promptCacheNamespace(base)).toBe(
+  test("changes when the model id changes on a model switch", () => {
+    expect(SessionRunnerCache.promptCacheNamespace(base)).not.toBe(
       SessionRunnerCache.promptCacheNamespace({ ...base, modelID: "gpt-5.6-mini" }),
     )
   })
-  test("stays stable when the provider changes without changing the visible prefix", () => {
-    expect(SessionRunnerCache.promptCacheNamespace(base)).toBe(
+  test("changes when the provider changes on a provider switch", () => {
+    expect(SessionRunnerCache.promptCacheNamespace(base)).not.toBe(
       SessionRunnerCache.promptCacheNamespace({ ...base, providerID: "anthropic", modelID: "claude-sonnet-4-5" }),
     )
   })
-  test("stays stable when the reasoning variant changes on one catalog model", () => {
-    const high = { ...base, variant: "high" }
-
-    expect(SessionRunnerCache.promptCacheNamespace(base)).toBe(SessionRunnerCache.promptCacheNamespace(high))
+  test("changes when the variant changes", () => {
+    expect(SessionRunnerCache.promptCacheNamespace(base)).not.toBe(
+      SessionRunnerCache.promptCacheNamespace({ ...base, variant: "high" }),
+    )
   })
   test("stays stable for the same model identity", () => {
     expect(SessionRunnerCache.promptCacheNamespace(base)).toBe(SessionRunnerCache.promptCacheNamespace(base))
@@ -720,6 +746,43 @@ describe("SessionRunnerCache prompt cache namespace identity", () => {
 })
 
 describe("SessionModelSwitch decision logic", () => {
+  test("offers an advisory boundary only when keep_recent_messages is configured", () => {
+    const posts = ["msg_p0", "msg_p1", "msg_p2", "msg_p3", "msg_p4"].map((id, index) =>
+      SessionMessage.User.make({
+        type: "user",
+        id: SessionMessage.ID.make(id),
+        text: index < 3 ? "y".repeat(60_000) : "short recent message",
+        files: [],
+        agents: [],
+        time: { created: DateTime.makeUnsafe(index) },
+      }),
+    )
+    const outcome = SessionModelSwitch.decide({
+      currentModel: sonnet,
+      targetModel: haiku,
+      model: sonnet,
+      target: SessionContextBudget.resolveCapabilities(
+        catalogModels,
+        ProviderV2.ID.make("anthropic"),
+        ModelV2.ID.make("claude-haiku-4-5"),
+        { safetyMarginTokens: 0 },
+      ),
+      messages: [
+        SessionMessage.CompactionCompleted.make({
+          type: "compaction",
+          id: SessionMessage.ID.make("msg_summary"),
+          status: "completed",
+          reason: "auto",
+          summary: "x".repeat(195_000),
+          recent: "R1",
+          time: { created: DateTime.makeUnsafe(0) },
+        }),
+        ...posts,
+      ],
+      keepRecentMessages: 2,
+    })
+    expect(outcome).toMatchObject({ status: "blocked", maximumSafeSummaryBoundary: SessionMessage.ID.make("msg_p2") })
+  })
 
   test("an unresolvable target proceeds exactly as before", () => {
     expect(
@@ -729,6 +792,7 @@ describe("SessionModelSwitch decision logic", () => {
         messages: [],
         model: sonnet,
         target: undefined,
+        keepRecentMessages: undefined,
       }),
     ).toEqual({ status: "switched" })
   })
@@ -743,6 +807,7 @@ describe("SessionModelSwitch decision logic", () => {
           ProviderV2.ID.make("anthropic"),
           ModelV2.ID.make("claude-haiku-4-5"),
         ),
+        keepRecentMessages: undefined,
       }),
     ).toEqual({ status: "switched" })
   })

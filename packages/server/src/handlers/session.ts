@@ -1,9 +1,9 @@
 import { SessionV2 } from "@ycoding-ai/core/session"
 import { InstructionEntry } from "@ycoding-ai/core/session/instruction-entry"
-import { DateTime, Effect, Stream } from "effect"
+import { DateTime, Effect, Schema, Stream } from "effect"
 import { HttpApiBuilder, HttpApiSchema } from "effect/unstable/httpapi"
 import { Api } from "../api"
-import { SessionsCursor } from "@ycoding-ai/protocol/groups/session"
+import { SessionsCursor, SubagentCursor } from "@ycoding-ai/protocol/groups/session"
 import {
   ConflictError,
   CommandEvaluationError,
@@ -11,9 +11,11 @@ import {
   InvalidRequestError,
   InvalidCursorError,
   MessageNotFoundError,
+  ModelSwitchBlockedError,
   ServiceUnavailableError,
   SessionBusyError,
   SessionNotFoundError,
+  SkillConflictNotFoundError,
   SkillNotFoundError,
   UnknownError,
   ForbiddenError,
@@ -23,13 +25,17 @@ import { AbsolutePath } from "@ycoding-ai/core/schema"
 import { SessionTodo } from "@ycoding-ai/core/session/todo"
 import { SessionOrchestration } from "@ycoding-ai/core/session/orchestration"
 import { AgentV2 } from "@ycoding-ai/core/agent"
+import { SessionEvent } from "@ycoding-ai/core/session/event"
+import { ProcessIdentity } from "../process-identity"
 
 const DefaultSessionsLimit = 50
+const isPublicDurableSessionEvent = Schema.is(SessionEvent.PublicDurable)
 
 export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handlers) =>
   Effect.gen(function* () {
     const session = yield* SessionV2.Service
     const orchestration = yield* SessionOrchestration.Service
+    const identity = yield* ProcessIdentity
 
     return handlers
       .handle(
@@ -127,6 +133,16 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.snapshot",
+        Effect.fn(function* (ctx) {
+          const projection = yield* session.snapshot(ctx.params.sessionID).pipe(
+            Effect.catchTag("Session.NotFoundError", (error) => Effect.fail(mapSessionNotFound(error))),
+            Effect.catchTag("Session.MessageDecodeError", Effect.die),
+          )
+          return { sourceEpoch: identity.sourceEpoch, ...projection }
+        }),
+      )
+      .handle(
         "session.diagnostics",
         Effect.fn(function* (ctx) {
           return {
@@ -150,6 +166,23 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                   ),
                 )
               }),
+            ),
+          }
+        }),
+      )
+      .handle(
+        "session.usage",
+        Effect.fn(function* (ctx) {
+          return {
+            data: yield* session.usage(ctx.params.sessionID).pipe(
+              Effect.catchTag("Session.NotFoundError", (error) =>
+                Effect.fail(
+                  new SessionNotFoundError({
+                    sessionID: error.sessionID,
+                    message: `Session not found: ${error.sessionID}`,
+                  }),
+                ),
+              ),
             ),
           }
         }),
@@ -205,9 +238,45 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.archive",
+        Effect.fn(function* (ctx) {
+          yield* session.archive(ctx.params.sessionID).pipe(Effect.mapError(mapSessionNotFound))
+          return HttpApiSchema.NoContent.make()
+        }),
+      )
+      .handle(
+        "session.unarchive",
+        Effect.fn(function* (ctx) {
+          yield* session.unarchive(ctx.params.sessionID).pipe(Effect.mapError(mapSessionNotFound))
+          return HttpApiSchema.NoContent.make()
+        }),
+      )
+      .handle(
         "session.subagent.list",
         Effect.fn(function* (ctx) {
-          return { data: yield* orchestration.list(ctx.params.parentID).pipe(Effect.mapError(mapSessionNotFound)) }
+          const parsed =
+            ctx.query.cursor === undefined
+              ? undefined
+              : yield* SubagentCursor.parse(ctx.query.cursor).pipe(
+                  Effect.mapError(() => new InvalidCursorError({ message: "Invalid cursor" })),
+                )
+          if (parsed && parsed.parentID !== ctx.params.parentID)
+            return yield* new InvalidCursorError({ message: "Invalid cursor" })
+          const page = yield* orchestration
+            .page({ parentID: ctx.params.parentID, limit: ctx.query.limit ?? 10, cursor: parsed?.anchor })
+            .pipe(Effect.mapError(mapSessionNotFound))
+          return {
+            data: page.data,
+            summary: page.summary,
+            cursor: {
+              previous: page.cursor.previous
+                ? SubagentCursor.make({ parentID: ctx.params.parentID, anchor: page.cursor.previous })
+                : undefined,
+              next: page.cursor.next
+                ? SubagentCursor.make({ parentID: ctx.params.parentID, anchor: page.cursor.next })
+                : undefined,
+            },
+          }
         }),
       )
       .handle(
@@ -347,16 +416,30 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.switchModel",
         Effect.fn(function* (ctx) {
-          yield* session.switchModel({ sessionID: ctx.params.sessionID, model: ctx.payload.model }).pipe(
-            Effect.catchTag("Session.NotFoundError", (error) =>
-              Effect.fail(
-                new SessionNotFoundError({
-                  sessionID: error.sessionID,
-                  message: `Session not found: ${error.sessionID}`,
-                }),
+          const outcome = yield* session
+            .switchModel({ sessionID: ctx.params.sessionID, model: ctx.payload.model })
+            .pipe(
+              Effect.catchTag("Session.NotFoundError", (error) =>
+                Effect.fail(
+                  new SessionNotFoundError({
+                    sessionID: error.sessionID,
+                    message: `Session not found: ${error.sessionID}`,
+                  }),
+                ),
               ),
-            ),
-          )
+              Effect.catchTag("Session.MessageDecodeError", (error) => {
+                const ref = `err_${crypto.randomUUID().slice(0, 8)}`
+                return Effect.logError("failed to decode session transcript for model switch").pipe(
+                  Effect.annotateLogs({ ref, sessionID: error.sessionID, messageID: error.messageID }),
+                  Effect.andThen(
+                    Effect.fail(
+                      new UnknownError({ message: "Unexpected server error. Check server logs for details.", ref }),
+                    ),
+                  ),
+                )
+              }),
+            )
+          if (outcome.status === "blocked") return yield* Effect.fail(new ModelSwitchBlockedError(outcome))
           return HttpApiSchema.NoContent.make()
         }),
       )
@@ -541,6 +624,17 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.resolveSkillConflict",
+        Effect.fn(function* (ctx) {
+          yield* resolveSkillConflict(session, {
+            sessionID: ctx.params.sessionID,
+            winner: ctx.payload.winner,
+            loser: ctx.payload.loser,
+          })
+          return HttpApiSchema.NoContent.make()
+        }),
+      )
+      .handle(
         "session.synthetic",
         Effect.fn(function* (ctx) {
           const data = yield* session
@@ -592,6 +686,10 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 "ShellSandbox.Unavailable",
                 (error) => new ServiceUnavailableError({ message: error.message, service: "shell-sandbox" }),
               ),
+              Effect.catchTag(
+                "Shell.MemoryLimitUnavailable",
+                (error) => new ServiceUnavailableError({ message: error.message, service: "shell-memory" }),
+              ),
               Effect.catchTag("Shell.SpawnError", (error) => new InvalidRequestError({ message: error.message })),
               Effect.catchTag(
                 "Guardrail.BlockedError",
@@ -629,8 +727,8 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               Effect.catchTag("Session.CompactionConflictError", (error) =>
                 Effect.fail(
                   new ConflictError({
-                    message: `Compaction input ID conflicts with an existing durable record: ${error.inputID}`,
-                    resource: error.inputID,
+                    message: `Compaction job ID conflicts with an existing durable record: ${error.jobID}: ${error.message}`,
+                    resource: error.jobID,
                   }),
                 ),
               ),
@@ -798,6 +896,16 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.fileChange.list",
+        Effect.fn(function* (ctx) {
+          return {
+            data: yield* session
+              .fileChanges(ctx.params.sessionID)
+              .pipe(Effect.catchTag("Session.NotFoundError", mapSessionNotFound)),
+          }
+        }),
+      )
+      .handle(
         "session.pending.list",
         Effect.fn(function* (ctx) {
           return {
@@ -857,9 +965,11 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         "session.log",
         Effect.fn((ctx) =>
           Effect.succeed(
-            session
-              .log({ sessionID: ctx.params.sessionID, after: ctx.query.after, follow: ctx.query.follow })
-              .pipe(Stream.orDie),
+            session.log({ sessionID: ctx.params.sessionID, after: ctx.query.after, follow: ctx.query.follow }).pipe(
+              Stream.filter((item) => item.type === "log.synced" || isPublicDurableSessionEvent(item)),
+              Stream.map((item) => ({ ...item, sourceEpoch: identity.sourceEpoch })),
+              Stream.orDie,
+            ),
           ),
         ),
       )
@@ -903,6 +1013,21 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
 
 const mapSessionNotFound = (error: SessionV2.NotFoundError) =>
   new SessionNotFoundError({ sessionID: error.sessionID, message: `Session not found: ${error.sessionID}` })
+
+export const resolveSkillConflict = (
+  session: SessionV2.Interface,
+  input: Parameters<SessionV2.Interface["resolveSkillConflict"]>[0],
+) =>
+  session.resolveSkillConflict(input).pipe(
+    Effect.catchTag("Session.NotFoundError", (error) => Effect.fail(mapSessionNotFound(error))),
+    Effect.catchTag("Session.SkillConflictNotFoundError", () =>
+      Effect.fail(new SkillConflictNotFoundError({ message: "Skill conflict not found" })),
+    ),
+    Effect.catchTags({
+      "Session.AgentNotFoundError": Effect.die,
+      "Session.MessageDecodeError": Effect.die,
+    }),
+  )
 
 function mapOwnershipError(error: SessionOrchestration.OwnershipError) {
   if (error._tag === "Session.NotFoundError") return mapSessionNotFound(error)

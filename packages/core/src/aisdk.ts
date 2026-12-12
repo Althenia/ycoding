@@ -26,6 +26,7 @@ import {
   Model,
   ProviderID,
   ProviderMetadata,
+  TransportReason,
   ToolResultValue,
   ToolSchemaProjection,
   UnknownProviderReason,
@@ -68,38 +69,62 @@ function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   if (!res.headers.get("content-type")?.includes("text/event-stream")) return res
 
   const reader = res.body.getReader()
+
   const body = new ReadableStream<Uint8Array>({
     async pull(ctrl) {
-      const part = await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
-        const id = setTimeout(() => {
-          const err = new Error("SSE read timed out")
-          ctl.abort(err)
-          void reader.cancel(err)
-          reject(err)
-        }, ms)
-
-        reader.read().then(
-          (part) => {
-            clearTimeout(id)
-            resolve(part)
-          },
-          (err) => {
-            clearTimeout(id)
-            reject(err)
-          },
-        )
-      })
-
-      if (part.done) {
-        ctrl.close()
-        return
+      let id: ReturnType<typeof setTimeout> | undefined
+      const clear = () => {
+        if (id !== undefined) {
+          clearTimeout(id)
+          id = undefined
+        }
       }
+      try {
+        const part = await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+          id = setTimeout(() => {
+            const err = new Error("SSE read timed out")
+            try {
+              ctl.abort(err)
+            } catch {}
+            void reader.cancel(err).finally(clear)
+            reject(err)
+          }, ms)
 
-      ctrl.enqueue(part.value)
+          reader.read().then(
+            (part) => {
+              clear()
+              resolve(part)
+            },
+            (err) => {
+              clear()
+              reject(err)
+            },
+          )
+        })
+
+        if (part.done) {
+          clear()
+          ctrl.close()
+          return
+        }
+
+        ctrl.enqueue(part.value)
+      } catch (error) {
+        clear()
+        const reason = error instanceof Error ? error : new Error(String(error))
+        try {
+          await reader.cancel(reason)
+        } catch {}
+        throw error
+      }
     },
     async cancel(reason) {
-      ctl.abort(reason)
-      await reader.cancel(reason)
+      try {
+        ctl.abort(reason)
+      } catch {}
+      try {
+        await reader.cancel(reason)
+      } catch {}
     },
   })
 
@@ -515,14 +540,25 @@ function anthropicMessages(request: LLMRequest): LanguageModelV3Message[] {
 function message(request: LLMRequest, input: LLMRequest["messages"][number]): LanguageModelV3Message[] {
   switch (input.role) {
     case "system": {
+      if (isAnthropicMessagesRoute(request)) {
+        const options = AISDKCache.options(request.model.route.id, latestTextCache(input.content))
+        return [
+          {
+            role: "system",
+            content: input.content.flatMap(text).join("\n\n"),
+            ...(options === undefined ? {} : { providerOptions: options }),
+          },
+        ]
+      }
       const options = AISDKCache.options(request.model.route.id, latestTextCache(input.content))
-      return [
-        {
-          role: "system",
-          content: input.content.flatMap(text).join("\n\n"),
-          ...(options === undefined ? {} : { providerOptions: options }),
-        },
-      ]
+      const block = {
+        type: "text" as const,
+        text: ProviderShared.wrapSystemUpdate(
+          input.content.flatMap((part) => (part.type === "text" ? [{ text: part.text }] : [])),
+        ),
+        ...(options === undefined ? {} : { providerOptions: options }),
+      }
+      return [{ role: "user", content: [block] }]
     }
     case "user":
       return [{ role: "user", content: input.content.flatMap((part) => userPart(request, part)) }]
@@ -1042,12 +1078,21 @@ function llmError(method: string, error: unknown) {
     error instanceof LLMError
       ? new InvalidProviderOutputReason({ message: error.message })
       : (aiSdkProviderReason(error) ??
-        new UnknownProviderReason({ message: error instanceof Error ? error.message : String(error) }))
+        (isTransportError(error)
+          ? new TransportReason({ message: error.message })
+          : new UnknownProviderReason({ message: error instanceof Error ? error.message : String(error) })))
   return new LLMError({
     module: "AISDK",
     method,
     reason,
   })
+}
+
+function isTransportError(error: unknown): error is Error {
+  if (!(error instanceof Error)) return false
+  return /(?:socket|connection) (?:was )?closed unexpectedly|cannot connect to api|websocket closed with code 1006/i.test(
+    error.message,
+  )
 }
 
 export const node = makeLocationNode({ service: Service, layer: locationLayer, deps: [] })

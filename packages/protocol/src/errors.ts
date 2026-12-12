@@ -1,5 +1,6 @@
 import { Schema } from "effect"
 import { Skill } from "@ycoding-ai/schema/skill"
+import { Session } from "@ycoding-ai/schema/session"
 
 export class InvalidRequestError extends Schema.TaggedErrorClass<InvalidRequestError>()(
   "InvalidRequestError",
@@ -71,6 +72,12 @@ export class SessionNotFoundError extends Schema.TaggedErrorClass<SessionNotFoun
   { httpApiStatus: 404 },
 ) {}
 
+export class ModelSwitchBlockedError extends Schema.TaggedErrorClass<ModelSwitchBlockedError>()(
+  "ModelSwitchBlockedError",
+  Session.ModelSwitchBlocked.fields,
+  { httpApiStatus: 409 },
+) {}
+
 export class MessageNotFoundError extends Schema.TaggedErrorClass<MessageNotFoundError>()(
   "MessageNotFoundError",
   {
@@ -87,6 +94,12 @@ export class SkillNotFoundError extends Schema.TaggedErrorClass<SkillNotFoundErr
     skill: Skill.ID,
     message: Schema.String,
   },
+  { httpApiStatus: 404 },
+) {}
+
+export class SkillConflictNotFoundError extends Schema.TaggedErrorClass<SkillConflictNotFoundError>()(
+  "SkillConflictNotFoundError",
+  { message: Schema.String },
   { httpApiStatus: 404 },
 ) {}
 
@@ -190,6 +203,18 @@ export class PtyNotFoundError extends Schema.TaggedErrorClass<PtyNotFoundError>(
     message: Schema.String,
   },
   { httpApiStatus: 404 },
+) {}
+
+export class PtyConflictError extends Schema.TaggedErrorClass<PtyConflictError>()(
+  "PtyConflictError",
+  { ptyID: Schema.String, message: Schema.String },
+  { httpApiStatus: 409 },
+) {}
+
+export class PtyResourceLimitError extends Schema.TaggedErrorClass<PtyResourceLimitError>()(
+  "PtyResourceLimitError",
+  { resource: Schema.String, message: Schema.String },
+  { httpApiStatus: 429 },
 ) {}
 
 export class ShellNotFoundError extends Schema.TaggedErrorClass<ShellNotFoundError>()(

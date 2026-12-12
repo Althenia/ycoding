@@ -10,6 +10,7 @@ import type { ContextManifest } from "./context-manifest"
 import { SessionContextState } from "./context-state"
 
 const LeaseDurationMillis = 30_000
+const ActivationAttempts = 3
 
 export interface RunInput<E, R> {
   readonly jobID: CompactionSchema.ID
@@ -97,7 +98,7 @@ export const layer = Layer.effect(
             Effect.flatMap((currentTime) => jobs.heartbeat(claimed.id, owner, currentTime + LeaseDurationMillis)),
             Effect.forever,
           )
-          yield* activate(contextState, claimed, owner, input.manifest).pipe(
+          yield* activate(contextState, claimed, owner, input.manifest, ActivationAttempts).pipe(
             Effect.raceFirst(heartbeat),
             Effect.exit,
             Effect.flatMap((exit) => settle(jobs, claimed, owner, exit)),
@@ -141,14 +142,15 @@ const activate = <E, R>(
   job: SessionCompactionJob.Job,
   owner: string,
   manifest: (job: SessionCompactionJob.Job) => Effect.Effect<ContextManifest.Manifest, E, R>,
+  attempts: number,
 ): Effect.Effect<void, E | SessionContextState.ActivationError, R> =>
   manifest(job).pipe(
     Effect.flatMap((candidate) =>
       contextState.activate({ sessionID: job.sessionID, jobID: job.id, leaseOwner: owner, manifest: candidate }),
     ),
     Effect.catchIf(
-      recoverableActivation,
-      () => activate(contextState, job, owner, manifest),
+      (error) => attempts > 1 && recoverableActivation(error),
+      () => activate(contextState, job, owner, manifest, attempts - 1),
     ),
   )
 

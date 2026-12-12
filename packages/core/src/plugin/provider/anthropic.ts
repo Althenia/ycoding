@@ -1,4 +1,5 @@
 import { define } from "@ycoding-ai/plugin/effect/plugin";
+import { ProviderUsage } from "@ycoding-ai/schema/provider-usage";
 import { Effect, Semaphore, Stream } from "effect";
 import { join } from "node:path";
 import { Credential } from "../../credential";
@@ -6,7 +7,13 @@ import { EventV2 } from "../../event";
 import { Global } from "../../global";
 import { Integration } from "../../integration";
 import { ProviderV2 } from "../../provider";
+import { ProviderUsageV2 } from "../../provider-usage";
+import { ClaudeUsage } from "../../provider-usage/claude";
+import { SessionMessage } from "../../session/message";
+import { SessionSchema } from "../../session/schema";
+import type { PluginRuntime } from "../runtime";
 import {
+  claudeCodeBillingSample,
   createClaudeCodeCredentialStore,
   createClaudeCodeFetch,
   createSystemClaudeCodeCredentialSource,
@@ -96,7 +103,10 @@ export function makeAnthropicPlugin(options: AnthropicPluginOptions = {}) {
         onEvent,
       });
       const credentials = yield* Credential.Service;
+      const providerUsage = yield* ProviderUsageV2.Service;
       const events = yield* EventV2.Service;
+      const { PluginRuntime } = yield* Effect.promise(() => import("../runtime"));
+      const runtime = yield* PluginRuntime.Service;
       yield* Effect.forEach(
         yield* credentials.list(Integration.ID.make("anthropic")),
         (credential) =>
@@ -250,13 +260,6 @@ export function makeAnthropicPlugin(options: AnthropicPluginOptions = {}) {
               [claudeCodeSourceSetting]: activeSource,
             });
           });
-          if (!activeSource) continue;
-          for (const model of item.models.values())
-            evt.model.update(
-              item.provider.id,
-              model.id,
-              (draft) => (draft.cost = []),
-            );
         }
       });
 
@@ -298,8 +301,37 @@ export function makeAnthropicPlugin(options: AnthropicPluginOptions = {}) {
             evt.options.fetch = createClaudeCodeFetch({
               fetch: upstream,
               credentials: () => store.resolve(source),
-              reload: () => store.reload(source),
+              reload: () => store.refresh(source),
+              billingSample: (sessionID) =>
+                Effect.runPromise(
+                  durableBillingSample(runtime, SessionSchema.ID.make(sessionID)).pipe(
+                    Effect.catch(() => Effect.succeed(undefined)),
+                  ),
+                ),
               onEvent,
+              onResponse: async (response) => {
+                const credentials = await store.resolve(source);
+                const snapshot = ClaudeUsage.normalizeHeaders({
+                  providerID: ProviderV2.ID.make("anthropic"),
+                  label: "Claude",
+                  subscriptionType: credentials?.subscriptionType,
+                  observedAt: Date.now(),
+                  headers: response.headers,
+                });
+                if (snapshot.windows.length === 0) return;
+                await Effect.runPromise(
+                  providerUsage.observe(
+                    new ProviderUsage.Observation({
+                      providerID: snapshot.providerID,
+                      label: snapshot.label,
+                      source: snapshot.source,
+                      stability: snapshot.stability,
+                      observedAt: snapshot.updatedAt,
+                      windows: snapshot.windows,
+                    }),
+                  ),
+                );
+              },
             });
           }
           const mod = yield* Effect.promise(() => import("@ai-sdk/anthropic"));
@@ -311,3 +343,25 @@ export function makeAnthropicPlugin(options: AnthropicPluginOptions = {}) {
 }
 
 export const AnthropicPlugin = makeAnthropicPlugin();
+
+const BILLING_MESSAGE_PAGE_SIZE = 32;
+
+const durableBillingSample = Effect.fn("AnthropicPlugin.durableBillingSample")(function* (
+  runtime: PluginRuntime.Interface,
+  sessionID: SessionSchema.ID,
+) {
+  let cursor: { readonly id: SessionMessage.ID; readonly direction: "next" } | undefined;
+  while (true) {
+    const messages = yield* runtime.session.messages({
+      sessionID,
+      limit: BILLING_MESSAGE_PAGE_SIZE,
+      order: "asc",
+      ...(cursor ? { cursor } : {}),
+    });
+    const first = messages.find((message) => message.type === "user");
+    if (first) return claudeCodeBillingSample(first.text);
+    const last = messages.at(-1);
+    if (!last || messages.length < BILLING_MESSAGE_PAGE_SIZE) return undefined;
+    cursor = { id: last.id, direction: "next" };
+  }
+});

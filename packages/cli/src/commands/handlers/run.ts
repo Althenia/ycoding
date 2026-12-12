@@ -1,31 +1,28 @@
 import { Effect, Option } from "effect"
-import { Commands } from "../commands"
+import { RunCommand } from "../run"
 import { Runtime } from "../../framework/runtime"
-import { ServerConnection } from "../../services/server-connection"
+import { runCommand } from "./run-shared"
 
-export default Runtime.handler(Commands.commands.run, (input) =>
-  Effect.gen(function* () {
-    const { runNonInteractive } = yield* Effect.promise(() => import("../../run/run"))
-    const separator = process.argv.indexOf("--", 2)
-    const server = yield* ServerConnection.resolve({
-      server: Option.getOrUndefined(input.server),
-      standalone: input.standalone,
+export default Runtime.handler(RunCommand, (input) => {
+  const separator = process.argv.indexOf("--", 2)
+  if (process.argv.slice(2, separator === -1 ? undefined : separator).includes("--yolo") && Option.isNone(input.yolo))
+    return Effect.sync(() => {
+      process.exitCode = 1
+      process.stderr.write("ycoding: --yolo requires one of 0, 1, 2, or 3\n")
     })
-    yield* Effect.promise(() =>
-      runNonInteractive({
-        server,
-        message: [...input.message, ...(separator === -1 ? [] : process.argv.slice(separator + 1))],
-        continue: input.continue,
-        session: Option.getOrUndefined(input.session),
-        fork: input.fork,
-        model: Option.getOrUndefined(input.model),
-        agent: Option.getOrUndefined(input.agent),
-        format: input.format,
-        file: [...input.file],
-        title: Option.getOrUndefined(input.title),
-        thinking: input.thinking,
-        auto: input.auto || input.yolo,
-      }),
-    )
-  }),
-)
+  return runCommand({
+    server: Option.getOrUndefined(input.server),
+    standalone: input.standalone,
+    message: [...input.message, ...(separator === -1 ? [] : process.argv.slice(separator + 1))],
+    continue: input.continue,
+    session: Option.getOrUndefined(input.session),
+    fork: input.fork,
+    model: Option.getOrUndefined(input.model),
+    agent: Option.getOrUndefined(input.agent),
+    format: input.format,
+    file: [...input.file],
+    title: Option.getOrUndefined(input.title),
+    thinking: input.thinking,
+    yolo: Option.getOrUndefined(input.yolo),
+  })
+})

@@ -23,8 +23,10 @@ import { Snapshot } from "./snapshot.js"
 import { TokenUsage } from "./token-usage.js"
 import { SessionPending } from "./session-pending.js"
 import { Project } from "./project.js"
+import { ProviderRequest } from "./provider-request.js"
 import { SessionOrchestration } from "./session-orchestration.js"
 import { Permission } from "./permission.js"
+import { SessionCompaction } from "./session-compaction.js"
 
 export { FileAttachment }
 
@@ -139,6 +141,13 @@ export const UsageRecorded = Event.durable({
 })
 export type UsageRecorded = typeof UsageRecorded.Type
 
+export const ProviderRequestRecorded = Event.durable({
+  type: "session.provider.request.recorded",
+  ...options,
+  schema: ProviderRequest.Record.fields,
+})
+export type ProviderRequestRecorded = typeof ProviderRequestRecorded.Type
+
 export const UsageUpdated = Event.ephemeral({
   type: "session.usage.updated",
   schema: {
@@ -149,6 +158,15 @@ export const UsageUpdated = Event.ephemeral({
 })
 export type UsageUpdated = typeof UsageUpdated.Type
 
+export const DiagnosticsUpdated = Event.ephemeral({
+  type: "session.diagnostics.updated",
+  schema: {
+    ...Base,
+    diagnostics: SessionCacheDiagnostics.Info,
+  },
+})
+export type DiagnosticsUpdated = typeof DiagnosticsUpdated.Type
+
 export const Deleted = Event.durable({
   type: "session.deleted",
   durable: {
@@ -158,6 +176,26 @@ export const Deleted = Event.durable({
   schema: Base,
 })
 export type Deleted = typeof Deleted.Type
+
+export const Archived = Event.durable({
+  type: "session.archived",
+  durable: {
+    aggregate: "sessionID",
+    version: 2,
+  },
+  schema: Base,
+})
+export type Archived = typeof Archived.Type
+
+export const Unarchived = Event.durable({
+  type: "session.unarchived",
+  durable: {
+    aggregate: "sessionID",
+    version: 2,
+  },
+  schema: Base,
+})
+export type Unarchived = typeof Unarchived.Type
 
 export const Forked = Event.durable({
   type: "session.forked",
@@ -195,6 +233,16 @@ export const InputAdmitted = Event.durable({
 })
 export type InputAdmitted = typeof InputAdmitted.Type
 
+export const InputConsumed = Event.durable({
+  type: "session.input.consumed",
+  ...options,
+  schema: {
+    ...Base,
+    inputIDs: Schema.NonEmptyArray(SessionMessage.ID),
+  },
+})
+export type InputConsumed = typeof InputConsumed.Type
+
 export namespace Execution {
   export const Started = Event.durable({ type: "session.execution.started", ...options, schema: Base })
   export type Started = typeof Started.Type
@@ -229,6 +277,17 @@ export const InstructionsUpdated = Event.durable({
   },
 })
 export type InstructionsUpdated = typeof InstructionsUpdated.Type
+
+export const ContextObserved = Event.durable({
+  type: "session.context.observed",
+  ...options,
+  schema: {
+    ...Base,
+    source: Schema.Literals(["session-state", "team-view", "step-limit"]),
+    text: Schema.String,
+  },
+})
+export type ContextObserved = typeof ContextObserved.Type
 
 export namespace Task {
   export const Updated = Event.durable({
@@ -265,6 +324,18 @@ export namespace Skill {
     },
   })
   export type Activated = typeof Activated.Type
+
+  export const Deactivated = Event.durable({
+    type: "session.skill.deactivated",
+    ...options,
+    schema: {
+      ...Base,
+      id: SkillSchema.ID,
+      activationMessageID: SessionMessage.ID,
+      reason: Schema.Literal("conflict_resolved"),
+    },
+  })
+  export type Deactivated = typeof Deactivated.Type
 }
 
 export namespace Shell {
@@ -347,6 +418,7 @@ export namespace Text {
       ...Base,
       assistantMessageID: SessionMessage.ID,
       ordinal: NonNegativeInt,
+      phase: Schema.Literals(["commentary", "final_answer"]).pipe(optional),
     },
   })
   export type Started = typeof Started.Type
@@ -371,6 +443,7 @@ export namespace Text {
       assistantMessageID: SessionMessage.ID,
       ordinal: NonNegativeInt,
       text: Schema.String,
+      phase: Schema.Literals(["commentary", "final_answer"]).pipe(optional),
     },
   })
   export type Ended = typeof Ended.Type
@@ -509,6 +582,26 @@ export namespace Tool {
   export type Failed = typeof Failed.Type
 }
 
+export namespace FileChange {
+  export interface Info extends Schema.Schema.Type<typeof Info> {}
+  export const Info = Schema.Struct({
+    path: RelativePath,
+    patch: Schema.String,
+    additions: NonNegativeInt,
+    deletions: NonNegativeInt,
+  }).annotate({ identifier: "Session.Event.FileChange.Info" })
+
+  export const Recorded = Event.durable({
+    type: "session.file-change.recorded",
+    ...options,
+    schema: {
+      ...Base,
+      change: Info,
+    },
+  })
+  export type Recorded = typeof Recorded.Type
+}
+
 export const RetryScheduled = Event.durable({
   type: "session.retry.scheduled",
   ...options,
@@ -523,7 +616,7 @@ export const RetryScheduled = Event.durable({
 export type RetryScheduled = typeof RetryScheduled.Type
 
 export namespace Compaction {
-  export const Admitted = Event.durable({
+  export const AdmittedV1 = Event.durable({
     type: "session.compaction.admitted",
     ...options,
     schema: {
@@ -531,9 +624,9 @@ export namespace Compaction {
       inputID: SessionMessage.ID,
     },
   })
-  export type Admitted = typeof Admitted.Type
+  export type AdmittedV1 = typeof AdmittedV1.Type
 
-  export const Started = Event.durable({
+  export const StartedV1 = Event.durable({
     type: "session.compaction.started",
     ...options,
     schema: {
@@ -543,7 +636,7 @@ export namespace Compaction {
       inputID: SessionMessage.ID.pipe(optional),
     },
   })
-  export type Started = typeof Started.Type
+  export type StartedV1 = typeof StartedV1.Type
 
   export const Delta = Event.ephemeral({
     type: "session.compaction.delta",
@@ -554,29 +647,106 @@ export namespace Compaction {
   })
   export type Delta = typeof Delta.Type
 
-  export const Ended = Event.durable({
+  export const EndedV1 = Event.durable({
     type: "session.compaction.ended",
     ...options,
     schema: {
       ...Base,
-      reason: Started.data.fields.reason,
+      reason: StartedV1.data.fields.reason,
       text: Schema.String,
       recent: Schema.String,
+      messages: NonNegativeInt.pipe(optional),
+      tokens: TokenUsage.Info.pipe(optional),
+    },
+  })
+  export type EndedV1 = typeof EndedV1.Type
+
+  /** Signals that compaction replaced canonical history without producing another message row. */
+  export const Replaced = Event.durable({
+    type: "session.compaction.replaced",
+    ...options,
+    schema: {
+      ...Base,
+      summaryMessageID: SessionMessage.ID,
+      through: NonNegativeInt,
+      summaryRevision: NonNegativeInt,
+      deletedMessageCount: NonNegativeInt,
+      remainingMessageCount: NonNegativeInt,
+    },
+  })
+  export type Replaced = typeof Replaced.Type
+
+  export const FailedV1 = Event.durable({
+    type: "session.compaction.failed",
+    ...options,
+    schema: {
+      ...Base,
+      reason: StartedV1.data.fields.reason,
+      error: SessionError.Error,
+      inputID: SessionMessage.ID.pipe(optional),
+    },
+  })
+  export type FailedV1 = typeof FailedV1.Type
+
+  const current = {
+    durable: {
+      aggregate: "sessionID",
+      version: 2,
+    },
+  } as const
+
+  export const Admitted = Event.durable({
+    type: "session.compaction.admitted",
+    ...current,
+    schema: { ...Base, jobID: SessionCompaction.ID, pressure: SessionCompaction.Pressure.pipe(optional) },
+  })
+  export type Admitted = typeof Admitted.Type
+
+  export const Started = Event.durable({
+    type: "session.compaction.started",
+    ...current,
+    schema: { ...Base, jobID: SessionCompaction.ID },
+  })
+  export type Started = typeof Started.Type
+
+  export const Ended = Event.durable({
+    type: "session.compaction.ended",
+    ...current,
+    schema: {
+      ...Base,
+      jobID: SessionCompaction.ID,
+      revision: NonNegativeInt,
+      boundary: SessionCompaction.Boundary,
+      metrics: SessionCompaction.Metrics,
     },
   })
   export type Ended = typeof Ended.Type
 
   export const Failed = Event.durable({
     type: "session.compaction.failed",
-    ...options,
+    ...current,
     schema: {
       ...Base,
-      reason: Started.data.fields.reason,
+      jobID: SessionCompaction.ID,
+      code: SessionCompaction.FailureCode,
       error: SessionError.Error,
-      inputID: SessionMessage.ID.pipe(optional),
     },
   })
   export type Failed = typeof Failed.Type
+
+  export const DurableDefinitions = Event.inventory(
+    AdmittedV1,
+    StartedV1,
+    EndedV1,
+    Replaced,
+    FailedV1,
+    Admitted,
+    Started,
+    Ended,
+    Failed,
+  )
+
+  export const LegacyDurableDefinitions = Event.inventory(AdmittedV1, StartedV1, EndedV1, Replaced, FailedV1)
 }
 
 export namespace RevertEvent {
@@ -601,18 +771,24 @@ export const Definitions = Event.inventory(
   Moved,
   Renamed,
   UsageUpdated,
+  DiagnosticsUpdated,
   Deleted,
+  Archived,
+  Unarchived,
   Forked,
   InputPromoted,
   InputAdmitted,
+  InputConsumed,
   Execution.Started,
   Execution.Succeeded,
   Execution.Failed,
   Execution.Interrupted,
   InstructionsUpdated,
+  ContextObserved,
   Task.Updated,
   Synthetic,
   Skill.Activated,
+  Skill.Deactivated,
   Shell.Started,
   Shell.Ended,
   Step.Started,
@@ -631,6 +807,7 @@ export const Definitions = Event.inventory(
   Tool.Progress,
   Tool.Success,
   Tool.Failed,
+  FileChange.Recorded,
   RetryScheduled,
   Compaction.Admitted,
   Compaction.Started,
@@ -642,19 +819,32 @@ export const Definitions = Event.inventory(
   RevertEvent.Committed,
 )
 
-// UsageRecorded is durable but internal: excluded from Definitions so it never reaches the public manifest.
-export const DurableDefinitions = Event.inventory(
+export const PublicDurableDefinitions = Event.inventory(
   ...Definitions.filter((definition) => definition.durability === "durable"),
-  UsageRecorded,
 )
 
-export const Durable = Schema.Union(DurableDefinitions, { mode: "oneOf" })
+export const PublicDurable = Schema.Union(PublicDurableDefinitions, { mode: "oneOf" })
   .pipe(Schema.toTaggedUnion("type"))
-  .annotate({ identifier: "Session.Event.Durable" })
+  .annotate({ identifier: "Session.Event.PublicDurable" })
+export type PublicDurableEvent = typeof PublicDurable.Type
+
+// UsageRecorded and ProviderRequestRecorded remain durable for replay/projectors but are excluded from public logs.
+export const DurableDefinitions = Event.inventory(
+  ...PublicDurableDefinitions,
+  ...Compaction.LegacyDurableDefinitions,
+  UsageRecorded,
+  ProviderRequestRecorded,
+)
+
+// Durable replay accepts legacy and current payloads for the same event type.
+// They are distinguished by the persisted durable version rather than `type`.
+export const Durable = Schema.Union(DurableDefinitions, { mode: "oneOf" }).annotate({
+  identifier: "Session.Event.Durable",
+})
 export type DurableEvent = typeof Durable.Type
 
 const Public = Schema.Union(Definitions, { mode: "oneOf" })
-export const All = Schema.Union([Public, UsageRecorded], { mode: "oneOf" })
+export const All = Schema.Union([Public, UsageRecorded, ProviderRequestRecorded], { mode: "oneOf" })
 export type Event = typeof All.Type
 export type Type = Event["type"]
 

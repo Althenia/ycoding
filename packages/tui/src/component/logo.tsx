@@ -1,62 +1,16 @@
-import { RGBA, TextAttributes } from "@opentui/core"
-import { For, type JSX } from "solid-js"
-import { useTheme } from "../context/theme"
-import { tint } from "../theme/color"
-import { logo } from "../logo"
+import { For } from "solid-js"
 
-export function Logo() {
-  const { themeV2 } = useTheme()
+const MINT = "#67D7A4"
+const LANDING_MARK = ["██        ██", "██        ██", "██▄▄▄   ▄▄██", "██▀▀▀   ▀▀██", "██        ██", "     ██     "]
+const HEADER_MARK = ["▌▐"]
 
-  const renderLine = (line: string, fg: RGBA, bold: boolean): JSX.Element[] => {
-    const shadow = tint(themeV2.background.default, fg, 0.25)
-    const attrs = bold ? TextAttributes.BOLD : undefined
-    return Array.from(line).map((char) => {
-      if (char === "_") {
-        return (
-          <text fg={fg} bg={shadow} attributes={attrs} selectable={false}>
-            {" "}
-          </text>
-        )
-      }
-      if (char === "^") {
-        return (
-          <text fg={fg} bg={shadow} attributes={attrs} selectable={false}>
-            ▀
-          </text>
-        )
-      }
-      if (char === "~") {
-        return (
-          <text fg={shadow} attributes={attrs} selectable={false}>
-            ▀
-          </text>
-        )
-      }
-      if (char === ",") {
-        return (
-          <text fg={shadow} attributes={attrs} selectable={false}>
-            ▄
-          </text>
-        )
-      }
-      return (
-        <text fg={fg} attributes={attrs} selectable={false}>
-          {char}
-        </text>
-      )
-    })
-  }
-
+export function BrandMark(props: { width?: number; height?: number }) {
+  const width = props.width ?? 12
+  const height = props.height ?? 6
+  const rows = width === 2 && height === 1 ? HEADER_MARK : LANDING_MARK
   return (
-    <box>
-      <For each={logo.left}>
-        {(line, index) => (
-          <box flexDirection="row" gap={1}>
-            <box flexDirection="row">{renderLine(line, themeV2.text.subdued, false)}</box>
-            <box flexDirection="row">{renderLine(logo.right[index()], themeV2.text.default, true)}</box>
-          </box>
-        )}
-      </For>
+    <box width={width} height={height} flexShrink={0} flexDirection="column">
+      <For each={rows}>{(row) => <text fg={MINT} wrapMode="none">{row}</text>}</For>
     </box>
   )
 }

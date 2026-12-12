@@ -1,13 +1,13 @@
 import type { KeymapCommand, KeymapLayer } from "@ycoding-ai/plugin/tui/context"
 import { InputRenderable, TextareaRenderable, type KeyEvent, type Renderable } from "@opentui/core"
-import { stringifyKeyStroke, type Binding, type CommandContext } from "@opentui/keymap"
+import { stringifyKeyStroke, type Binding, type CommandContext, type KeyInputContext } from "@opentui/keymap"
 import {
   registerBackspacePopsPendingSequence,
   registerBaseLayoutFallback,
   registerCommaBindings,
   registerEscapeClearsPendingSequence,
+  registerLeader,
   registerManagedTextareaLayer,
-  registerTimedLeader,
 } from "@opentui/keymap/addons/opentui"
 import { formatCommandBindings, formatKeySequence } from "@opentui/keymap/extras"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
@@ -50,6 +50,11 @@ const Context = createContext<{
   readonly input: (id: string) => string | undefined
 }>()
 
+function consumeEmptyNamedKey(context: KeyInputContext) {
+  if (context.event.name && context.event.name.trim()) return
+  context.consume({ preventDefault: false, stopPropagation: true })
+}
+
 function Provider(props: ParentProps<{ config?: KeymapConfig }>) {
   const renderer = useRenderer()
   const config: KeymapConfig = props.config ?? useConfig().data
@@ -66,6 +71,12 @@ function Provider(props: ParentProps<{ config?: KeymapConfig }>) {
     }
   }
   const dispose = [
+    // Some terminal sequences parse into a key event with an empty name. OpenTUI's default
+    // event-match resolver calls resolveKey({ name }), which throws "Invalid key name: key name
+    // cannot be empty", and the keymap logs that error for every such event. They can never match
+    // a binding, so consume them (press and release) before dispatch.
+    keymap.intercept("key", consumeEmptyNamedKey),
+    keymap.intercept("key", consumeEmptyNamedKey, { release: true }),
     registerCommaBindings(keymap),
     keymap.appendBindingExpander((context) => {
       const key = Object.entries({ enter: "return", esc: "escape", pgdown: "pagedown", pgup: "pageup" }).reduce(
@@ -127,10 +138,9 @@ function Provider(props: ParentProps<{ config?: KeymapConfig }>) {
   const leader = config.keybinds.get("leader")?.[0]?.key
   if (leader) {
     dispose.push(
-      registerTimedLeader(keymap, {
+      registerLeader(keymap, {
         trigger: leader,
         name: "leader",
-        timeoutMs: config.leader?.timeout ?? ("leader_timeout" in config ? config.leader_timeout : undefined) ?? 2000,
       }),
     )
   }
@@ -225,7 +235,7 @@ function createLayer(input: () => KeymapLayer) {
       }),
       bindings: [
         ...grouped.inline.map((command) => ({
-          key: command.bind,
+          key: command.bind.startsWith("ctrl+x ") ? `<leader>${command.bind.slice("ctrl+x ".length)}` : command.bind,
           cmd: () => {
             if (command.enabled === false) return false
             if (typeof command.enabled === "function" && !command.enabled()) return false
@@ -241,7 +251,8 @@ function createLayer(input: () => KeymapLayer) {
           const configured = value.config.keybinds.get(command.id)
           if (configured.length) return configured
           if (typeof command.bind !== "string") return []
-          return [{ key: command.bind, cmd: command.id }]
+          const key = command.bind.startsWith("ctrl+x ") ? `<leader>${command.bind.slice("ctrl+x ".length)}` : command.bind
+          return [{ key, cmd: command.id }]
         }),
         ...(bindings ?? []).flatMap((id) => value.config.keybinds.get(id)),
       ],

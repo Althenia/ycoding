@@ -2,16 +2,18 @@ import { Effect, Encoding, Schema } from "effect"
 import { Route } from "../route/client"
 import { Auth } from "../route/auth"
 import { Endpoint } from "../route/endpoint"
+import { Framing } from "../route/framing"
 import { HttpTransport, WebSocketTransport } from "../route/transport"
 import { Protocol } from "../route/protocol"
 import {
   LLMError,
   LLMEvent,
+  Message,
   Usage,
+  LLMRequest,
   type CacheHint,
   type FinishReason,
   type JsonSchema,
-  type LLMRequest,
   type ProviderMetadata,
   type ReasoningPart,
   type TextPart,
@@ -23,7 +25,6 @@ import {
 import { JsonObject, optionalArray, optionalNull, ProviderShared } from "./shared"
 import { classifyProviderFailure } from "../provider-error"
 import { OpenAIOptions } from "./utils/openai-options"
-import * as Cache from "./utils/cache"
 import { Lifecycle } from "./utils/lifecycle"
 import { ToolSchemaProjection } from "./utils/tool-schema"
 import { ToolStream } from "./utils/tool-stream"
@@ -46,6 +47,7 @@ const OpenAIResponsesInputText = Schema.Struct({
 const OpenAIResponsesInputImage = Schema.Struct({
   type: Schema.tag("input_image"),
   image_url: Schema.String,
+  detail: Schema.optional(OpenAIOptions.OpenAIImageDetail),
   prompt_cache_breakpoint: Schema.optional(OpenAIOptions.OpenAIPromptCacheBreakpoint),
 })
 const OpenAIResponsesInputContent = Schema.Union([OpenAIResponsesInputText, OpenAIResponsesInputImage])
@@ -68,10 +70,33 @@ const OpenAIResponsesReasoningItem = Schema.Struct({
   encrypted_content: optionalNull(Schema.String),
 })
 
+const OpenAIResponsesCompactionItem = Schema.StructWithRest(
+  Schema.Struct({
+    type: Schema.tag("compaction"),
+    id: Schema.optional(Schema.String),
+    encrypted_content: Schema.String,
+  }),
+  [Schema.Record(Schema.String, Schema.Json)],
+)
+type OpenAIResponsesCompactionItem = Schema.Schema.Type<typeof OpenAIResponsesCompactionItem>
+type Json = Schema.Schema.Type<typeof Schema.Json>
+type OpaqueCompactionMetadata = {
+  readonly opaqueCompactionItem: Json
+}
+
 const OpenAIResponsesItemReference = Schema.Struct({
   type: Schema.tag("item_reference"),
   id: Schema.String,
 })
+
+const OpenAIResponsesHostedToolReplay = Schema.StructWithRest(
+  Schema.Struct({
+    type: Schema.Literals(["web_search_call", "web_search_preview_call"]),
+    id: Schema.String,
+  }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+)
+type OpenAIResponsesHostedToolReplay = Schema.Schema.Type<typeof OpenAIResponsesHostedToolReplay>
 
 // `function_call_output.output` accepts either a plain string or an ordered
 // array of content items so tools can return images in addition to text.
@@ -83,15 +108,29 @@ const OpenAIResponsesFunctionCallOutput = Schema.Union([
   Schema.Array(OpenAIResponsesFunctionCallOutputContent),
 ])
 
+const OpenAIResponsesUserInputItem = Schema.Struct({
+  role: Schema.tag("user"),
+  content: Schema.Array(OpenAIResponsesInputContent),
+})
+
+const OpenAIResponsesMessagePhase = Schema.Literals(["commentary", "final_answer"])
+type OpenAIResponsesMessagePhase = Schema.Schema.Type<typeof OpenAIResponsesMessagePhase>
+
 const OpenAIResponsesInputItem = Schema.Union([
   // Plain string content is the default (backward-compatible with every
   // existing cassette); the array-of-blocks form is only produced when a
   // cache breakpoint must be marked (GPT-5.6+ with a `.cache` hint).
   Schema.Struct({ role: Schema.tag("system"), content: Schema.Union([Schema.String, Schema.Array(OpenAIResponsesInputText)]) }),
-  Schema.Struct({ role: Schema.tag("user"), content: Schema.Array(OpenAIResponsesInputContent) }),
-  Schema.Struct({ role: Schema.tag("assistant"), content: Schema.Array(OpenAIResponsesOutputText) }),
+  OpenAIResponsesUserInputItem,
+  Schema.Struct({
+    role: Schema.tag("assistant"),
+    content: Schema.Array(OpenAIResponsesOutputText),
+    phase: Schema.optional(OpenAIResponsesMessagePhase),
+  }),
   OpenAIResponsesReasoningItem,
+  OpenAIResponsesCompactionItem,
   OpenAIResponsesItemReference,
+  OpenAIResponsesHostedToolReplay,
   Schema.Struct({
     type: Schema.tag("function_call"),
     call_id: Schema.String,
@@ -134,13 +173,39 @@ const OpenAIResponsesImageGenerationTool = Schema.Struct({
   quality: Schema.optional(Schema.Literals(["auto", "low", "medium", "high"])),
   size: Schema.optional(OpenAIImage.Size),
 })
-const OpenAIResponsesTools = Schema.Union([OpenAIResponsesTool, OpenAIResponsesImageGenerationTool])
+const OpenAIResponsesWebSearchTool = Schema.Struct({
+  type: Schema.tag("web_search"),
+  filters: Schema.optional(
+    Schema.Struct({
+      allowed_domains: optionalArray(Schema.String),
+      blocked_domains: optionalArray(Schema.String),
+    }),
+  ),
+  search_context_size: Schema.optional(Schema.Literals(["low", "medium", "high"])),
+  user_location: Schema.optional(
+    Schema.Struct({
+      type: Schema.tag("approximate"),
+      city: Schema.optional(Schema.String),
+      country: Schema.optional(Schema.String),
+      region: Schema.optional(Schema.String),
+      timezone: Schema.optional(Schema.String),
+    }),
+  ),
+  external_web_access: Schema.optional(Schema.Boolean),
+  return_token_budget: Schema.optional(Schema.Literals(["default", "unlimited"])),
+})
+const OpenAIResponsesTools = Schema.Union([
+  OpenAIResponsesTool,
+  OpenAIResponsesImageGenerationTool,
+  OpenAIResponsesWebSearchTool,
+])
 type OpenAIResponsesTool = Schema.Schema.Type<typeof OpenAIResponsesTools>
 
 const OpenAIResponsesToolChoice = Schema.Union([
   Schema.Literals(["auto", "none", "required"]),
   Schema.Struct({ type: Schema.tag("function"), name: Schema.String }),
   Schema.Struct({ type: Schema.tag("image_generation") }),
+  Schema.Struct({ type: Schema.tag("web_search") }),
 ])
 
 // Fields shared between the HTTP body and the WebSocket `response.create`
@@ -154,6 +219,7 @@ const OpenAIResponsesCoreFields = {
   tools: optionalArray(OpenAIResponsesTools),
   tool_choice: Schema.optional(OpenAIResponsesToolChoice),
   store: Schema.optional(Schema.Boolean),
+  previous_response_id: Schema.optional(Schema.String),
   service_tier: Schema.optional(OpenAIOptions.OpenAIServiceTier),
   prompt_cache_key: Schema.optional(Schema.String),
   // Pre-GPT-5.6 only — rejected with a 400 by GPT-5.6+ models.
@@ -165,11 +231,13 @@ const OpenAIResponsesCoreFields = {
       ttl: Schema.optional(Schema.Literal("30m")),
     }),
   ),
+  context_management: optionalArray(OpenAIOptions.OpenAIContextManagement),
   include: optionalArray(OpenAIOptions.OpenAIResponseIncludable),
   reasoning: Schema.optional(
     Schema.Struct({
       effort: Schema.optional(OpenAIOptions.OpenAIReasoningEffort),
       summary: Schema.optional(Schema.Literal("auto")),
+      context: Schema.optional(OpenAIOptions.OpenAIReasoningContext),
     }),
   ),
   text: Schema.optional(
@@ -212,30 +280,34 @@ const OpenAIResponsesUsage = Schema.Struct({
 })
 type OpenAIResponsesUsage = Schema.Schema.Type<typeof OpenAIResponsesUsage>
 
-const OpenAIResponsesStreamItem = Schema.Struct({
-  type: Schema.String,
-  id: Schema.optional(Schema.String),
-  call_id: Schema.optional(Schema.String),
-  name: Schema.optional(Schema.String),
-  arguments: Schema.optional(Schema.String),
-  // Hosted (provider-executed) tool fields. Each hosted tool item carries its
-  // own subset of these — we capture them generically so we can surface the
-  // call's typed input portion and round-trip the full result payload without
-  // hand-rolling a per-tool schema.
-  status: Schema.optional(Schema.String),
-  action: Schema.optional(Schema.Unknown),
-  queries: Schema.optional(Schema.Unknown),
-  results: Schema.optional(Schema.Unknown),
-  code: Schema.optional(Schema.String),
-  container_id: Schema.optional(Schema.String),
-  outputs: Schema.optional(Schema.Unknown),
-  server_label: Schema.optional(Schema.String),
-  output: Schema.optional(Schema.Unknown),
-  result: Schema.optional(Schema.String),
-  output_format: Schema.optional(Schema.Literals(["png", "jpeg", "webp"])),
-  error: Schema.optional(Schema.Unknown),
-  encrypted_content: optionalNull(Schema.String),
-})
+const OpenAIResponsesStreamItem = Schema.StructWithRest(
+  Schema.Struct({
+    type: Schema.String,
+    id: Schema.optional(Schema.String),
+    call_id: Schema.optional(Schema.String),
+    name: Schema.optional(Schema.String),
+    arguments: Schema.optional(Schema.String),
+    // Hosted (provider-executed) tool fields. Each hosted tool item carries its
+    // own subset of these — we capture them generically so we can surface the
+    // call's typed input portion and round-trip the full result payload without
+    // hand-rolling a per-tool schema.
+    status: Schema.optional(Schema.String),
+    action: Schema.optional(Schema.Json),
+    queries: Schema.optional(Schema.Json),
+    results: Schema.optional(Schema.Json),
+    code: Schema.optional(Schema.String),
+    container_id: Schema.optional(Schema.String),
+    outputs: Schema.optional(Schema.Json),
+    server_label: Schema.optional(Schema.String),
+    output: Schema.optional(Schema.Json),
+    result: Schema.optional(Schema.String),
+    output_format: Schema.optional(Schema.Literals(["png", "jpeg", "webp"])),
+    phase: Schema.optional(OpenAIResponsesMessagePhase),
+    error: Schema.optional(Schema.Json),
+    encrypted_content: optionalNull(Schema.String),
+  }),
+  [Schema.Record(Schema.String, Schema.Json)],
+)
 type OpenAIResponsesStreamItem = Schema.Schema.Type<typeof OpenAIResponsesStreamItem>
 
 // The Responses schema puts streaming error details at the top level and
@@ -249,11 +321,19 @@ const OpenAIResponsesErrorPayload = Schema.Struct({
   param: optionalNull(Schema.String),
 })
 
+const OpenAIResponsesAnnotation = Schema.Struct({
+  type: Schema.String,
+  title: Schema.optional(Schema.String),
+  url: Schema.optional(Schema.String),
+})
+type OpenAIResponsesAnnotation = Schema.Schema.Type<typeof OpenAIResponsesAnnotation>
+
 const OpenAIResponsesEvent = Schema.Struct({
   type: Schema.String,
   delta: Schema.optional(Schema.String),
   item_id: Schema.optional(Schema.String),
   summary_index: Schema.optional(Schema.Number),
+  annotation: Schema.optional(OpenAIResponsesAnnotation),
   item: Schema.optional(OpenAIResponsesStreamItem),
   response: Schema.optional(
     Schema.StructWithRest(
@@ -278,6 +358,7 @@ interface ParserState {
   readonly tools: ToolStream.State<string>
   readonly hasFunctionCall: boolean
   readonly lifecycle: Lifecycle.State
+  readonly messagePhases: Readonly<Record<string, OpenAIResponsesMessagePhase>>
   readonly reasoningItems: Readonly<Record<string, ReasoningStreamItem>>
   readonly store: boolean | undefined
 }
@@ -307,11 +388,26 @@ const nativeImageTool = (tool: ToolDefinition) => {
   return Schema.is(OpenAIResponsesImageGenerationTool)(native) ? native : undefined
 }
 
+const nativeWebSearchToolInput = (tool: ToolDefinition) => {
+  const native = tool.native?.openai
+  return ProviderShared.isRecord(native) && native.type === "web_search" ? native : undefined
+}
+
+const nativeWebSearchTool = (tool: ToolDefinition) => {
+  const native = nativeWebSearchToolInput(tool)
+  return Schema.is(OpenAIResponsesWebSearchTool)(native) ? native : undefined
+}
+
 const lowerTool = Effect.fn("OpenAIResponses.lowerTool")(function* (tool: ToolDefinition, inputSchema: JsonSchema) {
-  const native = nativeImageToolInput(tool)
-  if (native !== undefined) {
-    if (Schema.is(OpenAIResponsesImageGenerationTool)(native)) return native
+  const image = nativeImageToolInput(tool)
+  if (image !== undefined) {
+    if (Schema.is(OpenAIResponsesImageGenerationTool)(image)) return image
     return yield* invalid("OpenAI Responses image generation tool options are invalid")
+  }
+  const webSearch = nativeWebSearchToolInput(tool)
+  if (webSearch !== undefined) {
+    if (Schema.is(OpenAIResponsesWebSearchTool)(webSearch)) return webSearch
+    return yield* invalid("OpenAI Responses web search tool options are invalid")
   }
   return {
     type: "function" as const,
@@ -328,10 +424,12 @@ const lowerToolChoice = (toolChoice: NonNullable<LLMRequest["toolChoice"]>, tool
     auto: () => "auto" as const,
     none: () => "none" as const,
     required: () => "required" as const,
-    tool: (name) =>
-      tools.some((tool) => tool.name === name && nativeImageTool(tool) !== undefined)
-        ? ({ type: "image_generation" } as const)
-        : { type: "function" as const, name },
+    tool: (name) => {
+      const tool = tools.find((tool) => tool.name === name)
+      if (tool && nativeImageTool(tool) !== undefined) return { type: "image_generation" } as const
+      if (tool && nativeWebSearchTool(tool) !== undefined) return { type: "web_search" } as const
+      return { type: "function" as const, name }
+    },
   })
 
 const lowerToolCall = (part: ToolCallPart): OpenAIResponsesInputItem => ({
@@ -341,10 +439,19 @@ const lowerToolCall = (part: ToolCallPart): OpenAIResponsesInputItem => ({
   arguments: ProviderShared.encodeJson(part.input),
 })
 
-const lowerReasoning = (part: ReasoningPart): OpenAIResponsesReasoningInput | undefined => {
+const lowerReasoning = (
+  part: ReasoningPart,
+): OpenAIResponsesReasoningInput | OpenAIResponsesCompactionItem | undefined => {
   const openai = part.providerMetadata?.openai
-  if (!ProviderShared.isRecord(openai) || typeof openai.itemId !== "string" || openai.itemId.length === 0)
-    return undefined
+  if (!ProviderShared.isRecord(openai)) return undefined
+  if (Schema.is(OpenAIResponsesCompactionItem)(openai.opaqueCompactionItem)) return openai.opaqueCompactionItem
+  if (typeof openai.compactionEncryptedContent === "string")
+    return {
+      type: "compaction",
+      ...(typeof openai.itemId === "string" && openai.itemId.length > 0 ? { id: openai.itemId } : {}),
+      encrypted_content: openai.compactionEncryptedContent,
+    }
+  if (typeof openai.itemId !== "string" || openai.itemId.length === 0) return undefined
   const encryptedContent =
     typeof openai.reasoningEncryptedContent === "string"
       ? openai.reasoningEncryptedContent
@@ -359,6 +466,15 @@ const lowerReasoning = (part: ReasoningPart): OpenAIResponsesReasoningInput | un
   }
 }
 
+const isCompactionReasoning = (part: ReasoningPart) => {
+  const openai = part.providerMetadata?.openai
+  return (
+    ProviderShared.isRecord(openai) &&
+    (Schema.is(OpenAIResponsesCompactionItem)(openai.opaqueCompactionItem) ||
+      typeof openai.compactionEncryptedContent === "string")
+  )
+}
+
 const hostedToolItemID = (part: ToolResultPart) => {
   const openai = part.providerMetadata?.openai
   return ProviderShared.isRecord(openai) && typeof openai.itemId === "string" && openai.itemId.length > 0
@@ -366,30 +482,33 @@ const hostedToolItemID = (part: ToolResultPart) => {
     : undefined
 }
 
-// GPT-5.6+ accepts at most 4 explicit `prompt_cache_breakpoint` writes per
-// request; in the default `implicit` mode the latest message consumes one of
-// those slots server-side, leaving 3 for callers. Pre-5.6 models never reach
-// this — `lowerMessages` sizes the cap at 0 for them, so `remaining` is
-// already exhausted and every marker silently drops.
-const cacheBreakpoint = (breakpoints: Cache.Breakpoints, cache: CacheHint | undefined) => {
-  if (!cache) return undefined
-  if (breakpoints.remaining <= 0) {
-    breakpoints.dropped += 1
-    return undefined
-  }
-  breakpoints.remaining -= 1
-  return { mode: "explicit" as const }
+const hostedToolReplay = (part: ToolResultPart): OpenAIResponsesHostedToolReplay | undefined => {
+  if (part.name !== "web_search" && part.name !== "web_search_preview") return undefined
+  if (part.result.type !== "json") return undefined
+  return Schema.is(OpenAIResponsesHostedToolReplay)(part.result.value) ? part.result.value : undefined
+}
+
+const cacheBreakpoint = (cache: CacheHint | undefined) => (cache ? { mode: "explicit" as const } : undefined)
+
+const assistantPhase = (parts: ReadonlyArray<TextPart>): OpenAIResponsesMessagePhase | undefined => {
+  const openai = parts.findLast((part) => {
+    const value = part.providerMetadata?.openai
+    return ProviderShared.isRecord(value) && (value.phase === "commentary" || value.phase === "final_answer")
+  })?.providerMetadata?.openai
+  if (!ProviderShared.isRecord(openai)) return undefined
+  return openai.phase === "commentary" || openai.phase === "final_answer" ? openai.phase : undefined
 }
 
 const lowerUserContent = Effect.fn("OpenAIResponses.lowerUserContent")(function* (
   part: LLMRequest["messages"][number]["content"][number],
-  breakpoints: Cache.Breakpoints,
+  supportsBreakpoints: boolean,
+  imageDetail: OpenAIOptions.OpenAIImageDetail | undefined,
 ) {
   if (part.type === "text")
     return {
       type: "input_text" as const,
       text: part.text,
-      prompt_cache_breakpoint: cacheBreakpoint(breakpoints, part.cache),
+      prompt_cache_breakpoint: supportsBreakpoints ? cacheBreakpoint(part.cache) : undefined,
     }
   if (part.type === "media") {
     const media = yield* ProviderShared.validateMedia(
@@ -397,7 +516,7 @@ const lowerUserContent = Effect.fn("OpenAIResponses.lowerUserContent")(function*
       part,
       new Set<string>(ProviderShared.IMAGE_MIMES),
     )
-    return { type: "input_image" as const, image_url: media.dataUrl }
+    return { type: "input_image" as const, image_url: media.dataUrl, ...(imageDetail ? { detail: imageDetail } : {}) }
   }
   return yield* ProviderShared.unsupportedContent("OpenAI Responses", "user", ["text", "media"])
 })
@@ -406,33 +525,82 @@ const lowerUserContent = Effect.fn("OpenAIResponses.lowerUserContent")(function*
 // content instead of JSON-stringifying base64 into a prompt string.
 const lowerToolResultContentItem = Effect.fn("OpenAIResponses.lowerToolResultContentItem")(function* (
   item: ToolContent,
+  breakpoint?: OpenAIOptions.OpenAIPromptCacheBreakpoint,
+  imageDetail?: OpenAIOptions.OpenAIImageDetail,
 ) {
-  if (item.type === "text") return { type: "input_text" as const, text: item.text }
+  if (item.type === "text") return { type: "input_text" as const, text: item.text, prompt_cache_breakpoint: breakpoint }
   const media = yield* ProviderShared.validateToolFile(
     "OpenAI Responses",
     item,
     new Set<string>(ProviderShared.IMAGE_MIMES),
   )
-  return { type: "input_image" as const, image_url: media.dataUrl }
+  return { type: "input_image" as const, image_url: media.dataUrl, ...(imageDetail ? { detail: imageDetail } : {}) }
 })
 
-const lowerToolResultOutput = Effect.fn("OpenAIResponses.lowerToolResultOutput")(function* (part: ToolResultPart) {
-  // Text/json/error results are encoded as a plain string for backward
-  // compatibility with existing cassettes and provider expectations.
-  if (part.result.type !== "content") return ProviderShared.toolResultText(part)
+const lowerToolResultOutput = Effect.fn("OpenAIResponses.lowerToolResultOutput")(function* (
+  part: ToolResultPart,
+  supportsBreakpoints: boolean,
+  imageDetail: OpenAIOptions.OpenAIImageDetail | undefined,
+) {
+  // Unmarked text/json/error results stay plain strings for compatibility.
+  // A marked GPT-5.6 result must become input_text because breakpoints are
+  // valid on content blocks, not on the function_call_output item itself.
+  if (part.result.type !== "content") {
+    const text = ProviderShared.toolResultText(part)
+    if (!supportsBreakpoints || !part.cache || text.trim().length === 0) return text
+    return [{ type: "input_text" as const, text, prompt_cache_breakpoint: cacheBreakpoint(part.cache) }]
+  }
   // Preserve the narrowed array element type when compiled through a consumer package.
   const content: ReadonlyArray<ToolContent> = part.result.value
-  return yield* Effect.forEach(content, lowerToolResultContentItem)
+  const markAt =
+    supportsBreakpoints && part.cache
+      ? content.findLastIndex((item) => item.type === "text" && item.text.trim().length > 0)
+      : -1
+  return yield* Effect.forEach(content, (item, index) =>
+    lowerToolResultContentItem(item, index === markAt ? cacheBreakpoint(part.cache) : undefined, imageDetail),
+  )
 })
 
+export const pruneMessagesForServerCompaction = (request: LLMRequest) => {
+  if (OpenAIOptions.store(request) !== false) return request.messages
+  const boundary = request.messages
+    .flatMap((message, messageIndex) =>
+      message.role !== "assistant"
+        ? []
+        : message.content.flatMap((part, contentIndex) =>
+            part.type === "reasoning" && isCompactionReasoning(part) ? [{ messageIndex, contentIndex }] : [],
+          ),
+    )
+    .at(-1)
+  if (!boundary) return request.messages
+  return request.messages.slice(boundary.messageIndex).map((message, messageIndex) =>
+    messageIndex === 0 && message.role === "assistant"
+      ? Message.make({
+          id: message.id,
+          role: message.role,
+          content: message.content.slice(boundary.contentIndex),
+          volatile: message.volatile,
+          metadata: message.metadata,
+          native: message.native,
+        })
+      : message,
+  )
+}
+
 const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (request: LLMRequest) {
-  // Explicit `prompt_cache_breakpoint` is GPT-5.6+ only, so pre-5.6 requests
-  // get a zero-capacity budget: `cacheBreakpoint` then silently drops every
-  // hint instead of marking the wire body, and the system block stays a
-  // plain string for full backward compatibility.
-  const isGpt56 = OpenAIOptions.isGpt56OrLater(request.model.id)
-  const cacheMode = OpenAIOptions.promptCacheOptions(request)?.mode ?? "implicit"
-  const breakpoints = Cache.newBreakpoints(isGpt56 ? (cacheMode === "explicit" ? 4 : 3) : 0)
+  const invalidImageDetail = OpenAIOptions.invalidImageDetail(request)
+  if (invalidImageDetail !== undefined)
+    return yield* ProviderShared.invalidRequest(
+      `OpenAI Responses image detail is invalid: ${typeof invalidImageDetail === "string" ? invalidImageDetail : "non-string value"}`,
+    )
+  const imageDetail = OpenAIOptions.imageDetail(request)
+  if (imageDetail === "original" && !OpenAIOptions.supportsOriginalImageDetail(request.model.id))
+    return yield* ProviderShared.invalidRequest(
+      `OpenAI Responses image detail original requires GPT-5.4 or later: ${request.model.id}`,
+    )
+  const supportsBreakpoints =
+    request.model.route.id !== "github-copilot-responses" &&
+    OpenAIOptions.supportsPromptCacheBreakpoints(request.model.route.id, request.model.id)
 
   const systemCacheHint = request.system.find((part) => part.cache !== undefined)?.cache
   const system: OpenAIResponsesInputItem[] =
@@ -442,12 +610,12 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
           {
             role: "system",
             content:
-              isGpt56 && systemCacheHint
+              supportsBreakpoints && systemCacheHint
                 ? [
                     {
                       type: "input_text" as const,
                       text: ProviderShared.joinText(request.system),
-                      prompt_cache_breakpoint: cacheBreakpoint(breakpoints, systemCacheHint),
+                      prompt_cache_breakpoint: cacheBreakpoint(systemCacheHint),
                     },
                   ]
                 : ProviderShared.joinText(request.system),
@@ -455,12 +623,28 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
         ]
   const input: OpenAIResponsesInputItem[] = [...system]
   const store = OpenAIOptions.store(request)
+  const previousResponseId = store === true ? OpenAIOptions.previousResponseId(request) : undefined
+  const continuationInputStart =
+    previousResponseId === undefined ? 0 : Math.min(OpenAIOptions.continuationInputStart(request) ?? 0, request.messages.length)
 
-  for (const message of request.messages) {
+  for (const message of pruneMessagesForServerCompaction(request).slice(continuationInputStart)) {
     if (message.role === "system") {
+      if (
+        ["openai-codex-responses", "openai-codex-websocket-responses"].includes(request.model.route.id) ||
+        (["openai-responses", "openai-responses-websocket", "github-copilot-responses"].includes(
+          request.model.route.id,
+        ) && OpenAIOptions.isGpt56OrLater(request.model.id))
+      ) {
+        const content = yield* ProviderShared.systemUpdateText("OpenAI Responses", message)
+        input.push({
+          role: "system",
+          content: content.map((part) => ({ type: "input_text" as const, text: part.text })),
+        })
+        continue
+      }
       const part = yield* ProviderShared.wrappedSystemUpdate("OpenAI Responses", message)
       const previous = input.at(-1)
-      if (previous && "role" in previous && previous.role === "user")
+      if (previous && Schema.is(OpenAIResponsesUserInputItem)(previous))
         input[input.length - 1] = {
           role: "user",
           content: [...previous.content, { type: "input_text", text: part.text }],
@@ -472,7 +656,9 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
     if (message.role === "user") {
       input.push({
         role: "user",
-        content: yield* Effect.forEach(message.content, (part) => lowerUserContent(part, breakpoints)),
+        content: yield* Effect.forEach(message.content, (part) =>
+          lowerUserContent(part, supportsBreakpoints, imageDetail),
+        ),
       })
       continue
     }
@@ -481,10 +667,16 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
       const content: TextPart[] = []
       const reasoningItems: Record<string, OpenAIResponsesReasoningReplay> = {}
       const reasoningReferences = new Set<string>()
+      const compactionReferences = new Set<string>()
       const hostedToolReferences = new Set<string>()
       const flushText = () => {
         if (content.length === 0) return
-        input.push({ role: "assistant", content: content.map((part) => ({ type: "output_text", text: part.text })) })
+        const phase = assistantPhase(content)
+        input.push({
+          role: "assistant",
+          ...(phase === undefined ? {} : { phase }),
+          content: content.map((part) => ({ type: "output_text" as const, text: part.text })),
+        })
         content.splice(0, content.length)
       }
       for (const part of message.content) {
@@ -496,6 +688,15 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
           flushText()
           const reasoning = lowerReasoning(part)
           if (!reasoning) continue
+          if (reasoning.type === "compaction") {
+            if (store !== false && reasoning.id) {
+              if (!compactionReferences.has(reasoning.id)) input.push({ type: "item_reference", id: reasoning.id })
+              compactionReferences.add(reasoning.id)
+              continue
+            }
+            input.push(reasoning)
+            continue
+          }
           if (store !== false) {
             if (!reasoningReferences.has(reasoning.id)) input.push({ type: "item_reference", id: reasoning.id })
             reasoningReferences.add(reasoning.id)
@@ -528,11 +729,17 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
           const itemID = hostedToolItemID(part)
           if (store !== false && itemID && !hostedToolReferences.has(itemID))
             input.push({ type: "item_reference", id: itemID })
+          if (store === false) {
+            const replay = hostedToolReplay(part)
+            if (replay) input.push(replay)
+          }
           if (store === false && part.name === "image_generation" && part.result.type === "content") {
             const content: ReadonlyArray<ToolContent> = part.result.value
             input.push({
               role: "user",
-              content: yield* Effect.forEach(content, lowerToolResultContentItem),
+              content: yield* Effect.forEach(content, (item) =>
+                lowerToolResultContentItem(item, undefined, imageDetail),
+              ),
             })
           }
           if (itemID) hostedToolReferences.add(itemID)
@@ -555,7 +762,7 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
       input.push({
         type: "function_call_output",
         call_id: part.id,
-        output: yield* lowerToolResultOutput(part),
+        output: yield* lowerToolResultOutput(part, supportsBreakpoints, imageDetail),
       })
     }
   }
@@ -572,27 +779,43 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
 
 const lowerOptions = Effect.fn("OpenAIResponses.lowerOptions")(function* (request: LLMRequest) {
   const store = OpenAIOptions.store(request)
+  const previousResponseId = store === true ? OpenAIOptions.previousResponseId(request) : undefined
   const promptCacheKey = OpenAIOptions.promptCacheKey(request)
   const effort = OpenAIOptions.reasoningEffort(request)
   const summary = OpenAIOptions.reasoningSummary(request)
+  const context = OpenAIOptions.resolvedReasoningContext(request)
   const include = OpenAIOptions.include(request)
   const verbosity = OpenAIOptions.textVerbosity(request)
   const instructions = OpenAIOptions.instructions(request)
   const serviceTier = OpenAIOptions.serviceTier(request)
-  // `prompt_cache_retention` (pre-5.6) and `prompt_cache_options` (5.6+) are
-  // mutually exclusive on the wire — sending either to the wrong family
-  // returns a 400 — so both are gated on the same family check here.
-  const isGpt56 = OpenAIOptions.isGpt56OrLater(request.model.id)
-  const retention = !isGpt56 ? OpenAIOptions.promptCacheRetention(request) : undefined
-  const cacheOptions = isGpt56 ? OpenAIOptions.promptCacheOptions(request) : undefined
+  const cacheCapability =
+    request.model.route.id === "github-copilot-responses"
+      ? "key-only"
+      : OpenAIOptions.publicPromptCacheCapability(request.model.route.id, request.model.id)
+  const configuredRetention = cacheCapability === "legacy" ? OpenAIOptions.promptCacheRetention(request) : undefined
+  const retention =
+    configuredRetention === "24h" && !OpenAIOptions.supportsExtendedPromptCacheRetention(request.model.id)
+      ? undefined
+      : configuredRetention
+  const cacheOptions = cacheCapability === "gpt-5.6" ? OpenAIOptions.promptCacheOptions(request) : undefined
+  const contextManagement = OpenAIOptions.resolvedContextManagement(request)
   return {
     ...(instructions ? { instructions } : {}),
     ...(store !== undefined ? { store } : {}),
+    ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
     ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
     ...(retention ? { prompt_cache_retention: retention } : {}),
     ...(cacheOptions ? { prompt_cache_options: cacheOptions } : {}),
+    ...(contextManagement && contextManagement.length > 0
+      ? {
+          context_management: contextManagement.map((entry) => ({
+            type: entry.type,
+            compact_threshold: entry.compactThreshold,
+          })),
+        }
+      : {}),
     ...(include ? { include } : {}),
-    ...(effort || summary ? { reasoning: { effort, summary } } : {}),
+    ...(effort || summary || context ? { reasoning: { effort, summary, context } } : {}),
     ...(verbosity ? { text: { verbosity } } : {}),
     ...(serviceTier ? { service_tier: serviceTier } : {}),
   }
@@ -697,6 +920,11 @@ const isReasoningItem = (
 ): item is OpenAIResponsesStreamItem & { type: "reasoning"; id: string } =>
   item.type === "reasoning" && typeof item.id === "string" && item.id.length > 0
 
+const isCompactionItem = (
+  item: OpenAIResponsesStreamItem,
+): item is OpenAIResponsesStreamItem & { type: "compaction"; encrypted_content: string } =>
+  item.type === "compaction" && typeof item.encrypted_content === "string"
+
 // Round-trip the full item as the structured result so consumers can extract
 // outputs / sources / status without re-decoding.
 const hostedToolResult = Effect.fn("OpenAIResponses.hostedToolResult")(function* (item: OpenAIResponsesStreamItem) {
@@ -754,16 +982,68 @@ const TERMINAL_TYPES = new Set(["response.completed", "response.incomplete", "re
 const onOutputTextDelta = (state: ParserState, event: OpenAIResponsesEvent): StepResult => {
   if (!event.delta) return [state, NO_EVENTS]
   const events: LLMEvent[] = []
+  const itemID = event.item_id ?? "text-0"
+  const phase = state.messagePhases[itemID]
   return [
-    { ...state, lifecycle: Lifecycle.textDelta(state.lifecycle, events, event.item_id ?? "text-0", event.delta) },
+    {
+      ...state,
+      lifecycle: Lifecycle.textDelta(
+        state.lifecycle,
+        events,
+        itemID,
+        event.delta,
+        phase === undefined ? undefined : openaiMetadata({ phase }),
+      ),
+    },
+    events,
+  ]
+}
+
+const onOutputTextAnnotationAdded = (state: ParserState, event: OpenAIResponsesEvent): StepResult => {
+  const text = urlCitationText(event.annotation)
+  if (text === undefined) return [state, NO_EVENTS]
+  const events: LLMEvent[] = []
+  const itemID = event.item_id ?? "text-0"
+  const phase = state.messagePhases[itemID]
+  return [
+    {
+      ...state,
+      lifecycle: Lifecycle.textDelta(
+        state.lifecycle,
+        events,
+        itemID,
+        text,
+        phase === undefined ? undefined : openaiMetadata({ phase }),
+      ),
+    },
     events,
   ]
 }
 
 const onOutputTextDone = (state: ParserState, event: OpenAIResponsesEvent): StepResult => {
   const events: LLMEvent[] = []
-  return [{ ...state, lifecycle: Lifecycle.textEnd(state.lifecycle, events, event.item_id ?? "text-0") }, events]
+  const itemID = event.item_id ?? "text-0"
+  const phase = state.messagePhases[itemID]
+  const { [itemID]: _phase, ...messagePhases } = state.messagePhases
+  return [
+    {
+      ...state,
+      messagePhases,
+      lifecycle: Lifecycle.textEnd(
+        state.lifecycle,
+        events,
+        itemID,
+        phase === undefined ? undefined : openaiMetadata({ phase }),
+      ),
+    },
+    events,
+  ]
 }
+
+const urlCitationText = (annotation: OpenAIResponsesAnnotation | undefined) =>
+  annotation?.type === "url_citation" && annotation.title && annotation.url
+    ? `\n\nSource: ${annotation.title}\n${annotation.url}`
+    : undefined
 
 const onReasoningDelta = (state: ParserState, event: OpenAIResponsesEvent): StepResult => {
   if (!event.delta) return [state, NO_EVENTS]
@@ -785,6 +1065,9 @@ const onReasoningDone = (state: ParserState, _event: OpenAIResponsesEvent): Step
 const reasoningMetadata = (item: OpenAIResponsesStreamItem & { id: string }) =>
   openaiMetadata({ itemId: item.id, reasoningEncryptedContent: item.encrypted_content ?? null })
 
+const compactionMetadata = (item: OpenAIResponsesStreamItem & { type: "compaction"; encrypted_content: string }) =>
+  openaiMetadata({ opaqueCompactionItem: item } satisfies OpaqueCompactionMetadata)
+
 // OpenAI Responses streams reasoning items in a stable order:
 //   `output_item.added` (reasoning) →
 //     `reasoning_summary_part.added` (index=0) →
@@ -799,6 +1082,8 @@ const reasoningMetadata = (item: OpenAIResponsesStreamItem & { id: string }) =>
 // best-effort, not guaranteed.
 const onOutputItemAdded = (state: ParserState, event: OpenAIResponsesEvent): StepResult => {
   const item = event.item
+  if (item?.type === "message" && item.id && item.phase)
+    return [{ ...state, messagePhases: { ...state.messagePhases, [item.id]: item.phase } }, NO_EVENTS]
   if (item && isReasoningItem(item)) {
     const events: LLMEvent[] = []
     return [
@@ -984,6 +1269,17 @@ const onOutputItemDone = Effect.fn("OpenAIResponses.onOutputItemDone")(function*
     ] satisfies StepResult
   }
 
+  if (isCompactionItem(item)) {
+    const events: LLMEvent[] = []
+    const id = item.id ?? "compaction-0"
+    const providerMetadata = compactionMetadata(item)
+    const started = Lifecycle.reasoningStart(state.lifecycle, events, id, providerMetadata)
+    return [
+      { ...state, lifecycle: Lifecycle.reasoningEnd(started, events, id, providerMetadata) },
+      events,
+    ] satisfies StepResult
+  }
+
   if (isHostedToolItem(item)) {
     const events: LLMEvent[] = []
     const lifecycle = Lifecycle.stepStart(state.lifecycle, events)
@@ -1061,6 +1357,8 @@ const providerError = (event: OpenAIResponsesEvent, fallback: string) => {
 
 const step = (state: ParserState, event: OpenAIResponsesEvent) => {
   if (event.type === "response.output_text.delta") return Effect.succeed(onOutputTextDelta(state, event))
+  if (event.type === "response.output_text.annotation.added")
+    return Effect.succeed(onOutputTextAnnotationAdded(state, event))
   if (event.type === "response.output_text.done") return Effect.succeed(onOutputTextDone(state, event))
   if (
     event.type === "response.reasoning_text.delta" ||
@@ -1108,6 +1406,7 @@ export const protocol = Protocol.make({
       hasFunctionCall: false,
       tools: ToolStream.empty<string>(),
       lifecycle: Lifecycle.initial(),
+      messagePhases: {},
       reasoningItems: {},
       store: OpenAIOptions.store(request),
     }),
@@ -1142,12 +1441,70 @@ const webSocketMessage = (body: OpenAIResponsesBody | Record<string, unknown>) =
     return yield* decodeWebSocketMessage({ ...message, type: "response.create" })
   })
 
+const requestWebSocketMessage = (
+  request: LLMRequest,
+  messages: LLMRequest["messages"],
+  system: LLMRequest["system"],
+) =>
+  fromRequest(LLMRequest.update(request, { messages, system })).pipe(Effect.flatMap(webSocketMessage))
+
+const normalizedWebSocketOutput = (value: unknown): unknown | undefined => {
+  if (!ProviderShared.isRecord(value) || typeof value.type !== "string") return undefined
+  if (value.type === "message") {
+    if (!Array.isArray(value.content)) return undefined
+    const content = value.content.flatMap((part) => {
+      if (!ProviderShared.isRecord(part) || part.type !== "output_text" || typeof part.text !== "string") return []
+      return [{ type: "output_text" as const, text: part.text }]
+    })
+    if (content.length === 0) return undefined
+    return {
+      role: "assistant",
+      ...(value.phase === "commentary" || value.phase === "final_answer" ? { phase: value.phase } : {}),
+      content,
+    }
+  }
+  if (value.type === "function_call") {
+    if (typeof value.call_id !== "string" || typeof value.name !== "string" || typeof value.arguments !== "string")
+      return undefined
+    return { type: "function_call", call_id: value.call_id, name: value.name, arguments: value.arguments }
+  }
+  if (value.type === "reasoning") {
+    if (!Array.isArray(value.summary)) return undefined
+    return {
+      type: "reasoning",
+      summary: value.summary,
+      ...(value.encrypted_content === undefined ? {} : { encrypted_content: value.encrypted_content }),
+    }
+  }
+  const { id: _id, status: _status, ...item } = value
+  return item
+}
+
 export const webSocketTransport = WebSocketTransport.jsonTransport.with<
   OpenAIResponsesBody,
   OpenAIResponsesWebSocketMessage
 >({
   toMessage: webSocketMessage,
   encodeMessage: encodeWebSocketMessage,
+  continuation: {
+    session: (request) => {
+      const session = OpenAIOptions.responsesWebSocket(request)
+      return session === undefined
+        ? undefined
+        : {
+            key: session.sessionKey,
+            fingerprint: session.fingerprint,
+            messageBoundary: session.messageBoundary,
+            fullReplay: session.fullReplay,
+          }
+    },
+    replayMessage: (request, messageCount) =>
+      requestWebSocketMessage(request, request.messages.slice(0, messageCount), request.system),
+    deltaMessage: (request, messageStart) =>
+      requestWebSocketMessage(request, request.messages.slice(messageStart), []),
+    normalizeOutput: normalizedWebSocketOutput,
+    fallback: Framing.sse,
+  },
 })
 
 export const webSocketRoute = Route.make({

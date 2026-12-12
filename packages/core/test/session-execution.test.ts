@@ -10,6 +10,7 @@ import { Project } from "@ycoding-ai/core/project"
 import { ProjectTable } from "@ycoding-ai/core/project/sql"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
 import { SessionV2 } from "@ycoding-ai/core/session"
+import { SessionCompactionExecution } from "@ycoding-ai/core/session/compaction-execution"
 import { SessionExecution } from "@ycoding-ai/core/session/execution"
 import { SessionAutonomy } from "@ycoding-ai/core/session/autonomy"
 import { SessionRestart } from "@ycoding-ai/core/session/execution/restart"
@@ -25,7 +26,10 @@ import { ModelV2 } from "@ycoding-ai/core/model"
 import { ProviderV2 } from "@ycoding-ai/core/provider"
 import { ToolOutputStore } from "@ycoding-ai/core/tool-output-store"
 import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
-import { Cause, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Schema, Scope } from "effect"
+import { Shell } from "@ycoding-ai/core/shell"
+import { ID, Info } from "@ycoding-ai/schema/shell"
+import { Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Logger, Schema, Scope } from "effect"
+import { eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node, EventV2.node, SessionStore.node])))
@@ -135,6 +139,40 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("starts a fresh drain after an interrupt so an admitted steer is not stranded", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = SessionV2.ID.make("ses_interrupt_steer")
+      yield* seedSessions(database, [sessionID])
+
+      let drains = 0
+      const firstDrainEntered = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, () =>
+        Effect.gen(function* () {
+          drains += 1
+          // The first drain models a long-running step. Interruption ends it; a later wake must
+          // schedule a successor, otherwise a steer admitted during the step waits for nothing.
+          if (drains > 1) return
+          yield* Deferred.succeed(firstDrainEntered, undefined)
+          yield* Effect.never
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.resume(sessionID).pipe(Effect.forkScoped)
+      yield* Deferred.await(firstDrainEntered)
+      expect(drains).toBe(1)
+
+      // Steer-now admits the input first, then interrupts the active step, then wakes.
+      yield* execution.interrupt(sessionID)
+      yield* execution.resume(sessionID)
+
+      expect(drains).toBe(2)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
   it.effect("does not invoke the runner for a waiting managed child", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -162,19 +200,58 @@ describe("SessionExecution lifecycle", () => {
         })
         .run()
       const drained: SessionV2.ID[] = []
-      const scope = yield* Scope.make()
-      const context = yield* buildExecution(scope, ({ sessionID }) =>
-        Effect.sync(() => {
-          drained.push(sessionID)
-        }),
-      )
-      yield* Context.get(context, SessionExecution.Service).resume(childID)
+      const warnings: string[] = []
+      const logger = Logger.map(Logger.formatStructured, (entry) => {
+        const message = Array.isArray(entry.message) ? entry.message[0] : entry.message
+        if (typeof message === "string" && message.includes("non-running managed task"))
+          warnings.push(JSON.stringify(entry))
+      })
+      // The drain fiber is forked from a runtime built during layer
+      // construction, so the logger must be provided around the build —
+      // providing it only around `resume` never reaches the fork.
+      yield* Effect.gen(function* () {
+        const scope = yield* Scope.make()
+        const context = yield* buildExecution(scope, ({ sessionID }) =>
+          Effect.sync(() => {
+            drained.push(sessionID)
+          }),
+        )
+        yield* Context.get(context, SessionExecution.Service).resume(childID)
+        yield* Scope.close(scope, Exit.void)
+      }).pipe(Effect.provide(Logger.layer([logger])))
       expect(drained).toEqual([])
+      // The silent gate used to strand admitted prompts with no trace.
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain("waiting")
+      expect(warnings[0]).toContain(childID)
+    }),
+  )
+
+  it.effect("binds the process-global compaction executor to Location runner drains", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = SessionV2.ID.make("ses_compaction_execution_binding")
+      yield* seedSessions(database, [sessionID])
+      const compactionExecution = noopCompactionExecution()
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(
+        scope,
+        () =>
+          SessionCompactionExecution.use((bound) =>
+            Effect.sync(() => {
+              expect(bound).toBe(compactionExecution)
+            }),
+          ),
+        undefined,
+        compactionExecution,
+      )
+
+      yield* Context.get(context, SessionExecution.Service).resume(sessionID)
       yield* Scope.close(scope, Exit.void)
     }),
   )
 
-  it.effect("stops goal continuations after three repeated no-progress responses", () =>
+  it.effect("stops goal continuations after three unresolved-blocker reports", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const sessionID = SessionV2.ID.make("ses_goal_loop")
@@ -187,6 +264,7 @@ describe("SessionExecution lifecycle", () => {
       const context = yield* buildExecution(scope, () =>
         Effect.gen(function* () {
           drains += 1
+          yield* autonomy.report({ sessionID }).pipe(Effect.orDie)
           yield* recordAssistant(database, sessionID, drains, [{ type: "text", text: "Still investigating." }])
         }),
       )
@@ -195,13 +273,13 @@ describe("SessionExecution lifecycle", () => {
       yield* execution.resume(sessionID)
       yield* execution.awaitIdle(sessionID)
 
-      expect(drains).toBe(4)
+      expect(drains).toBe(3)
       expect(yield* autonomy.get(sessionID)).toMatchObject({
         mode: "normal",
-        goal: { status: "exhausted", iteration: 4, noProgress: 3 },
+        goal: { status: "exhausted", iteration: 2, noProgress: 3 },
       })
       expect(yield* admittedInputs(database)).toEqual(
-        Array.from({ length: 3 }, (_, index) => ({
+        Array.from({ length: 2 }, (_, index) => ({
           inputID: `msg_goal_${Hash.sha256(`${sessionID}\0${index + 1}`).slice(0, 24)}`,
           delivery: "steer",
         })),
@@ -210,7 +288,7 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  it.effect("completes a goal when the final assistant turn carries the completion marker", () =>
+  it.effect("continues without reports or marker inference until the agent explicitly completes the goal", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const sessionID = SessionV2.ID.make("ses_goal_completed")
@@ -223,10 +301,9 @@ describe("SessionExecution lifecycle", () => {
       const context = yield* buildExecution(scope, () =>
         Effect.gen(function* () {
           drains += 1
-          // A real turn ends on prose interleaved with tool calls; the marker rides the last text part.
+          if (drains === 3) yield* autonomy.complete(sessionID).pipe(Effect.orDie)
           yield* recordAssistant(database, sessionID, drains, [
-            { type: "text", text: "Ran the suite." },
-            { type: "text", text: `All green. ${SessionAutonomy.CompletionMarker}` },
+            { type: "text", text: "Made useful progress. <goal-complete/>" },
           ])
         }),
       )
@@ -235,15 +312,157 @@ describe("SessionExecution lifecycle", () => {
       yield* execution.resume(sessionID)
       yield* execution.awaitIdle(sessionID)
 
-      expect(drains).toBe(1)
+      expect(drains).toBe(3)
       expect(yield* autonomy.get(sessionID)).toMatchObject({
         mode: "normal",
-        goal: { status: "completed", iteration: 1 },
+        goal: { status: "completed", iteration: 2, noProgress: 0 },
+      })
+      expect(yield* admittedInputs(database)).toEqual(
+        Array.from({ length: 2 }, (_, index) => ({
+          inputID: `msg_goal_${Hash.sha256(`${sessionID}\0${index + 1}`).slice(0, 24)}`,
+          delivery: "steer",
+        })),
+      )
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("uses only the newest assistant question for goal continuations", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = SessionV2.ID.make("ses_goal_latest_question")
+      yield* seedSessions(database, [sessionID])
+      const autonomy = SessionAutonomy.make({ db: database.db })
+      yield* autonomy.setGoal({ sessionID, text: "Ship the fix" })
+
+      let drains = 0
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, () =>
+        Effect.gen(function* () {
+          drains += 1
+          const text = drains === 1 ? "Which database should I use?" : "The database is selected."
+          yield* recordAssistant(database, sessionID, drains, [{ type: "text", text }])
+          if (drains === 3) yield* autonomy.stop(sessionID).pipe(Effect.orDie)
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.resume(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toBe(3)
+      const continuations = yield* admittedInputTexts(database)
+      expect(continuations).toHaveLength(2)
+      expect(continuations[0]).toContain("The assistant is waiting for user input.")
+      expect(continuations[0]).toContain("Which database should I use?")
+      expect(continuations[1]).not.toContain("The assistant is waiting for user input.")
+      expect(continuations[1]).not.toContain("Which database should I use?")
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("does not spin a parent goal while its background shell is still running", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = SessionV2.ID.make("ses_goal_background_shell")
+      yield* seedSessions(database, [sessionID])
+      const autonomy = SessionAutonomy.make({ db: database.db })
+      yield* autonomy.setGoal({ sessionID, text: "Ship the fix" })
+
+      let drains = 0
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(
+        scope,
+        () =>
+          Effect.gen(function* () {
+            drains += 1
+          }),
+        undefined,
+        noopCompactionExecution(),
+        () =>
+          Effect.succeed([
+            Info.make({
+              id: ID.make("sh_goal_background_shell"),
+              status: "running",
+              command: "sleep",
+              cwd: "/project",
+              shell: "/bin/sh",
+              file: "/tmp/sh_goal_background_shell.log",
+              metadata: { sessionID },
+              time: { started: 1 },
+            }),
+          ]),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.resume(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toBe(1)
+      expect(yield* autonomy.get(sessionID)).toMatchObject({
+        goal: { status: "active", iteration: 0, noProgress: 0 },
       })
       expect(yield* admittedInputs(database)).toEqual([])
       yield* Scope.close(scope, Exit.void)
     }),
   )
+
+  for (const state of ["running", "waiting"] as const) {
+    for (const terminal of ["completed", "failed", "lost"] as const) {
+      it.effect(`continues a goal after a direct ${terminal} child settles from ${state}`, () =>
+        Effect.gen(function* () {
+          const database = yield* Database.Service
+          const parentID = SessionV2.ID.make(`ses_goal_${state}_parent`)
+          const childID = SessionV2.ID.make(`ses_goal_${state}_child`)
+          yield* seedSessions(database, [parentID, childID])
+          yield* seedTask(database, { parentID, childID, state })
+          const autonomy = SessionAutonomy.make({ db: database.db })
+          yield* autonomy.setGoal({ sessionID: parentID, text: "Ship the fix" })
+
+          let drains = 0
+          const scope = yield* Scope.make()
+          const context = yield* buildExecution(scope, () =>
+            Effect.gen(function* () {
+              drains += 1
+              if (drains === 2) yield* autonomy.complete(parentID).pipe(Effect.orDie)
+              yield* recordAssistant(database, parentID, drains, [
+                { type: "text", text: "Verified." },
+              ])
+            }),
+          )
+          const execution = Context.get(context, SessionExecution.Service)
+
+          yield* execution.resume(parentID)
+          yield* execution.awaitIdle(parentID)
+
+          expect(drains).toBe(1)
+          expect(yield* autonomy.get(parentID)).toMatchObject({
+            mode: "normal",
+            yolo: 0,
+            goal: { status: "active", iteration: 0 },
+          })
+          expect(yield* admittedInputs(database)).toEqual([])
+
+          yield* database.db
+            .update(SessionTaskTable)
+            .set({ state: terminal })
+            .where(eq(SessionTaskTable.session_id, childID))
+            .run()
+            .pipe(Effect.orDie)
+          yield* execution.wake(parentID)
+          yield* execution.awaitIdle(parentID)
+
+          expect(drains).toBe(2)
+          expect(yield* autonomy.get(parentID)).toMatchObject({
+            mode: "normal",
+            goal: { status: "completed", iteration: 0 },
+          })
+          expect(yield* admittedInputs(database)).toEqual([])
+          yield* Scope.close(scope, Exit.void)
+        }),
+      )
+    }
+  }
 
   it.effect("settles the goal before publishing the terminal execution event", () =>
     Effect.gen(function* () {
@@ -259,9 +478,9 @@ describe("SessionExecution lifecycle", () => {
       const context = yield* buildExecution(
         scope,
         () =>
-          recordAssistant(database, sessionID, 1, [
-            { type: "text", text: `Verified. ${SessionAutonomy.CompletionMarker}` },
-          ]),
+          autonomy
+            .complete(sessionID)
+            .pipe(Effect.orDie, Effect.andThen(recordAssistant(database, sessionID, 1, [{ type: "text", text: "Verified." }]))),
         (type) =>
           autonomy.get(sessionID).pipe(
             Effect.tap((state) => Effect.sync(() => void observed.push({ type, state }))),
@@ -275,7 +494,7 @@ describe("SessionExecution lifecycle", () => {
 
       expect(observed.find((entry) => entry.type === "session.execution.succeeded")?.state).toMatchObject({
         mode: "normal",
-        goal: { status: "completed", iteration: 1 },
+        goal: { status: "completed", iteration: 0 },
       })
       yield* Scope.close(scope, Exit.void)
     }),
@@ -304,7 +523,7 @@ describe("SessionExecution lifecycle", () => {
       yield* execution.resume(sessionID).pipe(Effect.exit)
       yield* execution.awaitIdle(sessionID)
 
-      expect(yield* autonomy.get(sessionID)).toMatchObject({ mode: "goal", goal: { status: "active", iteration: 0 } })
+      expect(yield* autonomy.get(sessionID)).toMatchObject({ mode: "normal", yolo: 0, goal: { status: "active", iteration: 0 } })
       expect(yield* admittedInputs(database)).toEqual([])
       yield* Scope.close(scope, Exit.void)
     }),
@@ -377,6 +596,30 @@ function recordAssistant(
     .pipe(Effect.orDie, Effect.asVoid)
 }
 
+function seedTask(
+  database: Database.Service["Service"],
+  input: { parentID: SessionV2.ID; childID: SessionV2.ID; state: "running" | "waiting" },
+) {
+  return database.db
+    .insert(SessionTaskTable)
+    .values({
+      session_id: input.childID,
+      parent_id: input.parentID,
+      parent_assistant_message_id: SessionMessage.ID.make("msg_parent"),
+      tool_call_id: "call_goal_child",
+      input_id: SessionMessage.ID.make("msg_goal_child_input"),
+      description: "goal child",
+      agent: AgentV2.ID.make("reviewer"),
+      model: ModelV2.Ref.make({ providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("model") }),
+      prompt_digest: "digest",
+      background: true,
+      delivery: "steer",
+      state: input.state,
+    })
+    .run()
+    .pipe(Effect.orDie, Effect.asVoid)
+}
+
 function seedSessions(
   database: Database.Service["Service"],
   sessionIDs: ReadonlyArray<SessionV2.ID>,
@@ -434,11 +677,29 @@ function admittedInputs(database: Database.Service["Service"]) {
     )
 }
 
+function admittedInputTexts(database: Database.Service["Service"]) {
+  return database.db
+    .select({ type: EventTable.type, data: EventTable.data })
+    .from(EventTable)
+    .all()
+    .pipe(
+      Effect.orDie,
+      Effect.map((rows) =>
+        rows
+          .filter((row) => row.type.startsWith("session.input.admitted"))
+          .map((row) => (row.data.input as { data?: { text?: unknown } } | undefined)?.data?.text)
+          .filter((text): text is string => typeof text === "string"),
+      ),
+    )
+}
+
 /** Builds the local execution layer plus the restart actions against the test harness services. */
 function buildExecution(
   scope: Scope.Closeable,
   drain: SessionRunner.Interface["drain"],
   observePublish?: (type: string) => Effect.Effect<void>,
+  compactionExecution = noopCompactionExecution(),
+  shells: Shell.Interface["list"] = () => Effect.succeed([]),
 ) {
   return Effect.gen(function* () {
     const database = yield* Database.Service
@@ -453,13 +714,14 @@ function buildExecution(
     const store = yield* SessionStore.Service
     const autonomy = SessionAutonomy.make({ db: database.db })
     const runner = Layer.succeed(SessionRunner.Service, SessionRunner.Service.of({ drain }))
+    const shell = Layer.mock(Shell.Service, { list: shells })
     const locations = Layer.effect(
       LocationServiceMap.Service,
       LayerMap.make(
         () =>
           // The local execution test only needs the Session runner from the Location graph.
           // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
-          runner as unknown as Layer.Layer<LocationServices>,
+          Layer.mergeAll(runner, shell) as unknown as Layer.Layer<LocationServices>,
       ),
     )
     return yield* Layer.buildWithScope(
@@ -469,9 +731,16 @@ function buildExecution(
         Layer.provide(Layer.succeed(EventV2.Service, events)),
         Layer.provide(Layer.succeed(SessionStore.Service, store)),
         Layer.provide(Layer.succeed(SessionAutonomy.Service, autonomy)),
+        Layer.provide(Layer.succeed(SessionCompactionExecution.Service, compactionExecution)),
         Layer.provide(locations),
       ),
       scope,
     )
   })
+}
+
+function noopCompactionExecution() {
+  const start: SessionCompactionExecution.Interface["start"] = () => Effect.die("unused")
+  const run: SessionCompactionExecution.Interface["run"] = () => Effect.die("unused")
+  return SessionCompactionExecution.Service.of({ start, run })
 }

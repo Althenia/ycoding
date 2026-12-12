@@ -2,12 +2,16 @@
 import { TextRenderable } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import type { GuardrailStatusOutput, SessionAutonomyState, SessionCacheDiagnostics, SessionTodoInfo } from "@ycoding-ai/client"
-import { expect, test } from "bun:test"
+import { expect, test, beforeEach } from "bun:test"
 import { createSignal, type JSX } from "solid-js"
 import { useTheme } from "../src/context/theme"
-import type { SessionSkill } from "../src/util/session-skills"
 import { TestTuiContexts } from "./fixture/tui-environment"
 import { createTuiResolvedConfig } from "./fixture/tui-runtime"
+
+beforeEach(async () => {
+  const { resetRailExpansion } = await import("../src/routes/session/rail-section")
+  resetRailExpansion()
+})
 
 async function mount(body: () => JSX.Element, dimensions = { width: 40, height: 20 }) {
   const config = createTuiResolvedConfig()
@@ -31,7 +35,7 @@ async function mount(body: () => JSX.Element, dimensions = { width: 40, height: 
   return app
 }
 
-test("expands the default sections and collapses the summarised ones", async () => {
+test("keeps every section toggleable with others collapsed by default", async () => {
   const { RailProvider, RailSection } = await import("../src/routes/session/rail-section")
   const app = await mount(() => (
     <RailProvider>
@@ -45,12 +49,25 @@ test("expands the default sections and collapses the summarised ones", async () 
   ))
   await app.waitForFrame((frame) => frame.includes("TODO"))
 
-  const frame = app.captureCharFrame()
-  expect(frame).toContain("todo body")
-  // MCP summarises itself on the header row, so collapsing it costs no information.
-  expect(frame).toContain("3 connected")
-  expect(frame).not.toContain("mcp body")
-  app.renderer.destroy()
+  try {
+    expect(app.captureCharFrame()).toContain("todo body")
+    expect(app.captureCharFrame()).toContain("3 connected")
+    expect(app.captureCharFrame()).not.toContain("mcp body")
+
+    // Every section expands: MCP opens when its header is clicked.
+    const mcpRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("MCP"))
+    await app.mockMouse.click(2, mcpRow)
+    await app.waitForFrame((frame) => frame.includes("mcp body"))
+    expect(app.captureCharFrame()).toContain("mcp body")
+
+    const todoRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("TODO"))
+    await app.mockMouse.click(2, todoRow)
+    await app.waitForFrame((frame) => !frame.includes("todo body"))
+    await app.mockMouse.click(2, todoRow)
+    await app.waitForFrame((frame) => frame.includes("todo body"))
+  } finally {
+    app.renderer.destroy()
+  }
 })
 
 test("registers sidebar content in the rail design order", async () => {
@@ -65,7 +82,6 @@ test("registers sidebar content in the rail design order", async () => {
     "internal:sidebar-todo",
     "internal:sidebar-subagents",
     "internal:sidebar-shells",
-    "internal:sidebar-skills",
     "internal:sidebar-mcp",
   ])
 })
@@ -109,7 +125,7 @@ test("renders guardrail auto-approval only at effective YOLO 3", async () => {
       autonomy: {
         mode: "normal",
         yolo: 2,
-        goal: { runID: "run_session_rail_section_fixture", text: "Ship safely", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3 },
+        goal: { text: "Ship safely", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3 },
       },
       expected: "enforced",
     },
@@ -123,6 +139,8 @@ test("renders guardrail auto-approval only at effective YOLO 3", async () => {
     try {
       const row = app.captureCharFrame().split("\n").find((line) => line.includes("Guardrails"))
       expect(row?.trimEnd(), item.name).toEndWith(item.expected)
+      const hard = app.captureCharFrame().split("\n").find((line) => line.includes("Hard reviews"))
+      expect(hard?.trimEnd(), item.name).toEndWith("human only")
     } finally {
       app.renderer.destroy()
     }
@@ -191,39 +209,16 @@ test("renders a summary on both expanded and collapsed headers", async () => {
 })
 
 test("renders compact operational rail summaries from live component state", async () => {
-  const [{ RailProvider }, { SessionRailContent, AutonomyRailContent }, { TodoRailContent }, { SubagentRailContent }, { ShellRailContent }, { SkillsRailContent }] =
+  const [{ RailProvider }, { SessionRailContent, AutonomyRailContent }, { TodoRailContent }, { SubagentRailContent }, { ShellRailContent }] =
     await Promise.all([
       import("../src/routes/session/rail-section"),
       import("../src/routes/session/sidebar"),
       import("../src/feature-plugins/sidebar/todo"),
       import("../src/feature-plugins/sidebar/subagents"),
       import("../src/feature-plugins/sidebar/shells"),
-      import("../src/feature-plugins/sidebar/skills"),
     ])
-  const autonomy: SessionAutonomyState = { mode: "normal", yolo: true, goal: { runID: "run_session_rail_section_fixture", text: "Ship summaries", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 5 },
+  const autonomy: SessionAutonomyState = { mode: "normal", yolo: true, goal: { text: "Ship summaries", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 5 },
   }
-  const skills: SessionSkill[] = [
-    {
-      id: "review",
-      name: "review",
-      activatedBy: "tool",
-      activationMessageID: "msg_review",
-      content: "",
-      conflicts: [{ type: "skill", id: "test", name: "test" }],
-      declarations: {},
-      state: "active",
-    },
-    {
-      id: "test",
-      name: "test",
-      activatedBy: "tool",
-      activationMessageID: "msg_test",
-      content: "",
-      conflicts: [],
-      declarations: {},
-      state: "active",
-    },
-  ]
   const app = await mount(
     () => (
       <box width={50}>
@@ -247,7 +242,6 @@ test("renders compact operational rail summaries from live component state", asy
             ]}
             terminalCount={1}
           />
-          <SkillsRailContent skills={skills} />
         </RailProvider>
       </box>
     ),
@@ -263,15 +257,12 @@ test("renders compact operational rail summaries from live component state", asy
       ["TODO LIST", "1/2 open"],
       ["SUBAGENTS", "3/12 running · 2 waiting"],
       ["SHELLS", "1/2 running · 1 orphaned"],
-      ["SKILLS", "2/2 active · 1 conflict"],
     ]
     for (const [title, summary] of expectations) {
       const header = frame.split("\n").find((line) => line.includes(title))
       expect(header).toContain(summary)
     }
-    expect(frame).toContain("+10 more")
-    expect(frame).not.toContain("0 / 5")
-    expect(frame).not.toContain("█")
+    // Headers carry summaries; attention-owned sections may expand their bodies.
   } finally {
     app.renderer.destroy()
   }
@@ -293,27 +284,25 @@ test("keeps guardrail profile identity and surfaces only its highest-priority ex
   expect(guardrailSummary(base).header).toBe("Standard")
 })
 
-test("leaves one blank row after normal expanded SUBAGENTS content", async () => {
-  const [{ RailProvider, RailSection }, { SubagentRailContent }] = await Promise.all([
+test("leaves one blank row after expanded TODO content", async () => {
+  const [{ RailProvider, RailSection }, { TodoRailContent }] = await Promise.all([
     import("../src/routes/session/rail-section"),
-    import("../src/feature-plugins/sidebar/subagents"),
+    import("../src/feature-plugins/sidebar/todo"),
   ])
   const app = await mount(() => (
     <RailProvider>
-      <SubagentRailContent
-        tasks={[
-          { sessionID: "ses_running", description: "Running task", state: "running", elapsed: "2m" },
-          { sessionID: "ses_completed", description: "Completed task", state: "completed", elapsed: "1m" },
+      <TodoRailContent
+        list={[
+          { content: "Running task", status: "pending", priority: "medium" },
+          { content: "Completed task", status: "completed", priority: "low" },
         ]}
       />
       <RailSection section="mcp" title="NEXT" summary="next" />
     </RailProvider>
   ))
-  await app.waitForFrame((frame) => frame.includes("SUBAGENTS"))
+  await app.waitForFrame((frame) => frame.includes("TODO LIST"))
 
   try {
-    const header = app.captureCharFrame().split("\n").findIndex((line) => line.includes("SUBAGENTS"))
-    await app.mockMouse.click(2, header)
     await app.waitForFrame((frame) => frame.includes("Completed task"))
 
     const lines = app.captureCharFrame().split("\n")
@@ -328,51 +317,31 @@ test("leaves one blank row after normal expanded SUBAGENTS content", async () =>
   }
 })
 
-test("applies one outer surface row around populated normal rail sections", async () => {
-  const [{ RailProvider, RailRow, RailSection }, { SubagentRailContent }, { ShellRailContent }, { SkillsRailContent }] =
-    await Promise.all([
-      import("../src/routes/session/rail-section"),
-      import("../src/feature-plugins/sidebar/subagents"),
-      import("../src/feature-plugins/sidebar/shells"),
-      import("../src/feature-plugins/sidebar/skills"),
-    ])
+test("applies one outer surface row around populated expandable rail sections", async () => {
+  const { RailProvider, RailRow, RailSection } = await import("../src/routes/session/rail-section")
   const app = await mount(() => (
-    <RailProvider>
-      <SubagentRailContent tasks={[{ sessionID: "ses_subagent", description: "subagent row", state: "running", elapsed: "2m" }]} />
-      <ShellRailContent groups={[{ owner: { label: "Main chat" }, shells: [{ id: "shell", status: "running" }] }]} terminalCount={0} />
-      <SkillsRailContent
-        skills={[
-          {
-            id: "writer",
-            name: "writer row",
-            activatedBy: "tool",
-            activationMessageID: "msg_writer",
-            content: "",
-            conflicts: [],
-            declarations: {},
-            state: "active",
-          },
-        ]}
-      />
-      <RailSection section="mcp" title="MCP" summary="1/1 connected">
-        <RailRow label="server row" value="Connected" />
+    <RailProvider allExpanded>
+      <RailSection section="session" title="SESSION" summary="audit">
+        <RailRow label="session row" value="Active" />
+      </RailSection>
+      <RailSection section="context" title="CONTEXT" summary="56%">
+        <RailRow label="context row" value="56%" />
+      </RailSection>
+      <RailSection section="todo" title="TODO LIST" summary="1/1 open">
+        <RailRow label="todo row" value="Open" />
       </RailSection>
     </RailProvider>
   ))
-  await app.waitForFrame((frame) => frame.includes("SUBAGENTS") && frame.includes("MCP"))
+  await app.waitForFrame((frame) => frame.includes("SESSION") && frame.includes("TODO LIST"))
 
   try {
-    for (const title of ["SUBAGENTS", "SHELLS", "SKILLS"]) {
-      const row = app.captureCharFrame().split("\n").findIndex((line) => line.includes(title))
-      await app.mockMouse.click(2, row)
-    }
-    await app.waitForFrame((frame) => frame.includes("writer row"))
+    // session/context/todo expand by default, so all three bodies are already visible.
+    await app.waitForFrame((frame) => frame.includes("session row"))
 
     const lines = app.captureCharFrame().split("\n")
-    const pairs = [
-      ["SUBAGENTS", "subagent row", "SHELLS"],
-      ["SHELLS", "Main chat", "SKILLS"],
-      ["SKILLS", "writer row", "MCP"],
+    const pairs: Array<[string, string, string]> = [
+      ["SESSION", "session row", "CONTEXT"],
+      ["CONTEXT", "context row", "TODO LIST"],
     ]
     for (const [header, content, nextHeader] of pairs) {
       const headerRow = lines.findIndex((line) => line.includes(header))
@@ -566,8 +535,8 @@ test("renders rail header glyphs and colors for expanded, collapsed, and attenti
       <RailProvider>
         <RailSection section="todo" title="EXPANDED" />
         <RailSection section="mcp" title="COLLAPSED" />
-        <RailSection section="subagents" title="ATTENTION EXPANDED" attention />
-        <RailSection section="shells" title="ATTENTION COLLAPSED" attention />
+        <RailSection section="context" title="ATTENTION EXPANDED" attention />
+        <RailSection section="session" title="ATTENTION COLLAPSED" attention />
       </RailProvider>
     )
   })
@@ -603,7 +572,31 @@ test("renders rail header glyphs and colors for expanded, collapsed, and attenti
   }
 })
 
-test("auto-expands on attention and re-collapses once it clears", async () => {
+test("auto-expands an expandable section on attention and re-collapses once it clears", async () => {
+  const { RailProvider, RailSection } = await import("../src/routes/session/rail-section")
+  const [waiting, setWaiting] = createSignal(false)
+  const app = await mount(() => (
+    <RailProvider>
+      <RailSection section="todo" title="TODO" summary="1 open" attention={waiting()}>
+        <text>todo body</text>
+      </RailSection>
+    </RailProvider>
+  ))
+  await app.waitForFrame((frame) => frame.includes("TODO"))
+  // TODO starts expanded; collapse it first so attention ownership is observable.
+  const headingRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("TODO"))
+  await app.mockMouse.click(2, headingRow)
+  await app.waitForFrame((frame) => !frame.includes("todo body"))
+
+  setWaiting(true)
+  await app.waitForFrame((frame) => frame.includes("todo body"))
+
+  setWaiting(false)
+  await app.waitForFrame((frame) => !frame.includes("todo body"))
+  app.renderer.destroy()
+})
+
+test("expands every section on attention", async () => {
   const { RailProvider, RailSection } = await import("../src/routes/session/rail-section")
   const [waiting, setWaiting] = createSignal(false)
   const app = await mount(() => (
@@ -614,28 +607,29 @@ test("auto-expands on attention and re-collapses once it clears", async () => {
     </RailProvider>
   ))
   await app.waitForFrame((frame) => frame.includes("SUBAGENTS"))
-  expect(app.captureCharFrame()).not.toContain("subagent body")
-
-  setWaiting(true)
-  await app.waitForFrame((frame) => frame.includes("subagent body"))
-
-  setWaiting(false)
-  await app.waitForFrame((frame) => !frame.includes("subagent body"))
-  app.renderer.destroy()
+  try {
+    expect(app.captureCharFrame()).not.toContain("subagent body")
+    setWaiting(true)
+    await app.waitForFrame((frame) => frame.includes("subagent body"))
+    expect(app.captureCharFrame()).toContain("subagent body")
+    setWaiting(false)
+    await app.waitForFrame((frame) => !frame.includes("subagent body"))
+    expect(app.captureCharFrame()).not.toContain("subagent body")
+  } finally {
+    app.renderer.destroy()
+  }
 })
 
 test("renders distinct GOAL and AUTONOMY sections, SUBAGENTS and SHELLS rail rows, and a TODO LIST in the correct order", async () => {
-  const [{ SessionRailContent, AutonomyRailContent }, { TodoRailContent }, { SubagentRailContent }, { ShellRailContent }, { SkillsRailContent }] =
+  const [{ SessionRailContent, AutonomyRailContent }, { TodoRailContent }, { SubagentRailContent }, { ShellRailContent }] =
     await Promise.all([
       import("../src/routes/session/sidebar"),
       import("../src/feature-plugins/sidebar/todo"),
       import("../src/feature-plugins/sidebar/subagents"),
       import("../src/feature-plugins/sidebar/shells"),
-      import("../src/feature-plugins/sidebar/skills"),
     ])
   const [themeV2, setThemeV2] = createSignal<ReturnType<typeof useTheme>["themeV2"]>()
   const autonomy: SessionAutonomyState = { mode: "normal", yolo: true, goal: {
-      runID: "run_session_rail_section_fixture",
       text: "Fix provider cache accounting",
       status: "active",
       iteration: 3,
@@ -644,18 +638,6 @@ test("renders distinct GOAL and AUTONOMY sections, SUBAGENTS and SHELLS rail row
     },
   }
   const todos: SessionTodoInfo[] = [{ content: "Verify baseline", status: "completed", priority: "medium" }]
-  const skills: SessionSkill[] = [
-    {
-      id: "review",
-      name: "Code Review",
-      activatedBy: "tool",
-      activationMessageID: "msg_skill",
-      content: "Review the change.",
-      conflicts: [],
-      declarations: {},
-      state: "active",
-    },
-  ]
   const app = await mount(() => {
     setThemeV2(useTheme().themeV2)
     return (
@@ -665,7 +647,6 @@ test("renders distinct GOAL and AUTONOMY sections, SUBAGENTS and SHELLS rail row
         <TodoRailContent list={todos} />
         <SubagentRailContent tasks={[{ sessionID: "ses_docs", description: "docs-sync", state: "running", elapsed: "2m14s" }]} />
         <ShellRailContent groups={[{ owner: { label: "docs-sync" }, shells: [{ id: "running" }] }]} terminalCount={0} />
-        <SkillsRailContent skills={skills} />
       </>
     )
   }, { width: 40, height: 60 })
@@ -683,7 +664,6 @@ test("renders distinct GOAL and AUTONOMY sections, SUBAGENTS and SHELLS rail row
       "TODO LIST",
       "SUBAGENTS",
       "SHELLS",
-      "SKILLS",
     ]
     const indexes = sectionHeaders.map((label) => frame.indexOf(label))
     expect(indexes.every((index) => index >= 0)).toBe(true)
@@ -701,7 +681,6 @@ test("renders distinct GOAL and AUTONOMY sections, SUBAGENTS and SHELLS rail row
     expect(frame).not.toContain("ses_0085fc701234567")
     expect(frame).not.toContain("workspace")
     expect(frame).toContain("docs-sync")
-    expect(frame).toContain("1/1 active")
     const subagentHeader = frame.split("\n").find((line) => line.includes("SUBAGENTS"))
     expect(subagentHeader).toContain("1/1 running")
     expect(subagentHeader).not.toContain("subagents")
@@ -724,45 +703,80 @@ function hasChildren(value: unknown): value is { getChildren(): readonly unknown
   return typeof value === "object" && value !== null && "getChildren" in value && typeof value.getChildren === "function"
 }
 
-test("an attention event preserves every expanded section", async () => {
+test("an attention event preserves default-expanded sections and releases its own section", async () => {
   const { RailProvider, RailSection } = await import("../src/routes/session/rail-section")
-  const [waiting, setWaiting] = createSignal(false)
+  const [contextAttention, setContextAttention] = createSignal(false)
+  const [todoAttention, setTodoAttention] = createSignal(false)
   const app = await mount(
     () => (
       <RailProvider goal autonomy>
-        <RailSection section="context" title="CONTEXT">
+        <RailSection section="context" title="CONTEXT" attention={contextAttention()}>
           <text>context body</text>
         </RailSection>
-        <RailSection section="goal" title="GOAL">
-          <text>goal body</text>
+        <RailSection section="session" title="SESSION">
+          <text>session body</text>
         </RailSection>
-        <RailSection section="autonomy" title="AUTONOMY">
-          <text>autonomy body</text>
-        </RailSection>
-        <RailSection section="todo" title="TODO">
+        <RailSection section="todo" title="TODO" attention={todoAttention()}>
           <text>todo body</text>
-        </RailSection>
-        <RailSection section="subagents" title="SUBAGENTS" summary="1 waiting" attention={waiting()}>
-          <text>subagent body</text>
         </RailSection>
       </RailProvider>
     ),
     { width: 40, height: 60 },
   )
   await app.waitForFrame((frame) => frame.includes("context body"))
+  expect(app.captureCharFrame()).toContain("todo body")
 
-  setWaiting(true)
-  await app.waitForFrame((frame) => frame.includes("subagent body"))
+  // Collapse TODO so attention ownership is observable; CONTEXT stays expanded throughout.
+  const todoRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("TODO"))
+  await app.mockMouse.click(2, todoRow)
+  await app.waitForFrame((frame) => !frame.includes("todo body"))
+
+  setTodoAttention(true)
+  await app.waitForFrame((frame) => frame.includes("todo body"))
 
   const frame = app.captureCharFrame()
   expect(frame).toContain("context body")
-  expect(frame).toContain("goal body")
+  expect(frame).toContain("session body")
   expect(frame).toContain("todo body")
-  expect(frame).toContain("subagent body")
+
+  setContextAttention(true)
+  await app.waitForFrame((value) => value.includes("context body"))
+  setContextAttention(false)
+  await app.waitForFrame((value) => value.includes("context body"))
+
+  setTodoAttention(false)
+  await app.waitForFrame((value) => !value.includes("todo body"))
+  const cleared = app.captureCharFrame()
+  expect(cleared).toContain("context body")
+  expect(cleared).toContain("session body")
+  expect(cleared).not.toContain("todo body")
   app.renderer.destroy()
 })
 
-test("a user can toggle a collapsed section from its header", async () => {
+test("a user can toggle an expandable section from its header", async () => {
+  const { RailProvider, RailSection } = await import("../src/routes/session/rail-section")
+  const app = await mount(() => (
+    <RailProvider>
+      <RailSection section="todo" title="TODO" summary="1 open">
+        <text>todo body</text>
+      </RailSection>
+    </RailProvider>
+  ))
+  await app.waitForFrame((frame) => frame.includes("TODO"))
+
+  try {
+    expect(app.captureCharFrame()).toContain("todo body")
+    const headingRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("TODO"))
+    await app.mockMouse.click(2, headingRow)
+    await app.waitForFrame((frame) => !frame.includes("todo body"))
+    await app.mockMouse.click(2, headingRow)
+    await app.waitForFrame((frame) => frame.includes("todo body"))
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("every section toggles from its header", async () => {
   const { RailProvider, RailSection } = await import("../src/routes/session/rail-section")
   const app = await mount(() => (
     <RailProvider>
@@ -778,32 +792,96 @@ test("a user can toggle a collapsed section from its header", async () => {
     const headingRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("MCP"))
     await app.mockMouse.click(2, headingRow)
     await app.waitForFrame((frame) => frame.includes("mcp body"))
+    expect(app.captureCharFrame()).toContain("mcp body")
     await app.mockMouse.click(2, headingRow)
     await app.waitForFrame((frame) => !frame.includes("mcp body"))
+    expect(app.captureCharFrame()).not.toContain("mcp body")
   } finally {
     app.renderer.destroy()
   }
 })
 
-test("renders accurate shell and skills summaries and releases orphaned-shell attention", async () => {
-  const [{ RailProvider }, { ShellRailContent }, { SkillsRailContent }] = await Promise.all([
+test("preserves user toggles across session prop changes", async () => {
+  const { RailProvider, RailSection } = await import("../src/routes/session/rail-section")
+  const [goal, setGoal] = createSignal(false)
+  const app = await mount(() => (
+    <RailProvider goal={goal()} autonomy={goal()}>
+      <RailSection section="context" title="CONTEXT">
+        <text>context body</text>
+      </RailSection>
+      <RailSection section="todo" title="TODO">
+        <text>todo body</text>
+      </RailSection>
+    </RailProvider>
+  ))
+  await app.waitForFrame((frame) => frame.includes("context body"))
+
+  try {
+    expect(app.captureCharFrame()).toContain("todo body")
+    const headingRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("TODO"))
+    await app.mockMouse.click(2, headingRow)
+    await app.waitForFrame((frame) => !frame.includes("todo body"))
+    // Simulate navigating to a subagent chat and back by changing session-driven props.
+    setGoal(true)
+    await app.waitForFrame((frame) => frame.includes("CONTEXT"))
+    expect(app.captureCharFrame()).toContain("context body")
+    expect(app.captureCharFrame()).not.toContain("todo body")
+    setGoal(false)
+    await app.waitForFrame((frame) => frame.includes("CONTEXT"))
+    expect(app.captureCharFrame()).not.toContain("todo body")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("preserves expand/collapse across Session remounts (main <-> subagent)", async () => {
+  const { RailProvider, RailSection } = await import("../src/routes/session/rail-section")
+  const app = await mount(() => (
+    <RailProvider>
+      <RailSection section="context" title="CONTEXT">
+        <text>context body</text>
+      </RailSection>
+      <RailSection section="todo" title="TODO">
+        <text>todo body</text>
+      </RailSection>
+    </RailProvider>
+  ))
+  await app.waitForFrame((frame) => frame.includes("todo body"))
+  try {
+    const headingRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("TODO"))
+    await app.mockMouse.click(2, headingRow)
+    await app.waitForFrame((frame) => !frame.includes("todo body"))
+  } finally {
+    app.renderer.destroy()
+  }
+
+  // Remount simulates navigating to a subagent chat and back; the Session route is keyed by
+  // sessionID so the whole provider remounts.
+  const next = await mount(() => (
+    <RailProvider>
+      <RailSection section="context" title="CONTEXT">
+        <text>context body</text>
+      </RailSection>
+      <RailSection section="todo" title="TODO">
+        <text>todo body</text>
+      </RailSection>
+    </RailProvider>
+  ))
+  await next.waitForFrame((frame) => frame.includes("CONTEXT"))
+  try {
+    expect(next.captureCharFrame()).toContain("context body")
+    expect(next.captureCharFrame()).not.toContain("todo body")
+  } finally {
+    next.renderer.destroy()
+  }
+})
+
+test("renders accurate shell summaries and expands on orphaned-shell attention", async () => {
+  const [{ RailProvider }, { ShellRailContent }] = await Promise.all([
     import("../src/routes/session/rail-section"),
     import("../src/feature-plugins/sidebar/shells"),
-    import("../src/feature-plugins/sidebar/skills"),
   ])
   const [orphaned, setOrphaned] = createSignal(false)
-  const skills: SessionSkill[] = [
-    {
-      id: "review",
-      name: "Code Review",
-      activatedBy: "tool",
-      activationMessageID: "msg_skill",
-      content: "Review the change.",
-      conflicts: [],
-      declarations: {},
-      state: "active",
-    },
-  ]
   const app = await mount(() => (
     <RailProvider>
       <ShellRailContent
@@ -817,7 +895,6 @@ test("renders accurate shell and skills summaries and releases orphaned-shell at
         }
         terminalCount={1}
       />
-      <SkillsRailContent skills={skills} />
     </RailProvider>
   ))
   await app.waitForFrame((frame) => frame.includes("SHELLS"))
@@ -826,13 +903,17 @@ test("renders accurate shell and skills summaries and releases orphaned-shell at
     let frame = app.captureCharFrame()
     expect(frame).toContain("1/2 running")
     expect(frame).not.toContain("orphaned")
-    expect(frame).toContain("1/1 active")
+    expect(frame).not.toContain("Main chat")
 
+    // Orphaned attention expands SHELLS to show its bodies.
     setOrphaned(true)
-    await app.waitForFrame((value) => value.includes("Unknown session 1"))
+    await app.waitForFrame((value) => value.includes("1 orphaned"))
+    await app.waitForFrame((value) => value.includes("Main chat"))
+    expect(app.captureCharFrame()).toContain("Unknown session 1")
 
     setOrphaned(false)
-    await app.waitForFrame((value) => !value.includes("Unknown session 1"))
+    await app.waitForFrame((value) => !value.includes("orphaned"))
+    await app.waitForFrame((value) => !value.includes("Main chat"))
     frame = app.captureCharFrame()
     expect(frame).toContain("1/2 running")
   } finally {
@@ -840,7 +921,7 @@ test("renders accurate shell and skills summaries and releases orphaned-shell at
   }
 })
 
-test("prioritizes and expands SHELLS only while the Shell composer surface is active", async () => {
+test("expands SHELLS when its header is toggled", async () => {
   const [{ RailProvider }, { SessionRailContent }, { ShellRailContent }] = await Promise.all([
     import("../src/routes/session/rail-section"),
     import("../src/routes/session/sidebar"),
@@ -861,6 +942,11 @@ test("prioritizes and expands SHELLS only while the Shell composer surface is ac
   await app.waitForFrame((frame) => frame.includes("SHELLS"))
 
   try {
+    expect(app.captureCharFrame()).toContain("SHELLS")
+    expect(app.captureCharFrame()).not.toContain("Main chat")
+    const headingRow = app.captureCharFrame().split("\n").findIndex((line) => line.includes("SHELLS"))
+    await app.mockMouse.click(2, headingRow)
+    await app.waitForFrame((frame) => frame.includes("Main chat"))
     const frame = app.captureCharFrame()
 
     expect(frame).toContain("SHELLS")

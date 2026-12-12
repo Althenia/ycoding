@@ -6,6 +6,7 @@ import {
   InvalidProviderOutputReason,
   InvalidRequestReason,
   LLMError,
+  TransportReason,
   type ContentPart,
   type LLMRequest,
   type MediaPart,
@@ -276,31 +277,75 @@ export const toolResultText = (part: ToolResultPart) => {
   return encodeJson(part.result.value)
 }
 
-export const errorText = (error: unknown) => {
-  if (error instanceof Error) return error.message
+export const errorText = (error: unknown): string => {
+  if (error instanceof Error) {
+    const cause = (error as Error & { cause?: unknown }).cause
+    if (cause !== undefined) {
+      const causeText = errorText(cause)
+      if (causeText !== "Unknown stream error" && causeText.length > 0) return `${error.message}: ${causeText}`
+    }
+    return error.message
+  }
   if (typeof error === "string") return error
   if (typeof error === "number" || typeof error === "boolean" || typeof error === "bigint") return String(error)
   if (error === null) return "null"
   if (error === undefined) return "undefined"
+  if (isRecord(error)) {
+    if (typeof error.message === "string" && error.message.length > 0) return error.message
+    if (typeof error.error === "string" && error.error.length > 0) return error.error
+    try {
+      const json = JSON.stringify(error)
+      if (json.length < 500 && json !== "{}") return json
+    } catch {}
+  }
   return "Unknown stream error"
 }
 
+const responseStreamFailureMessage = (error: unknown) => {
+  const message = errorText(error).toLowerCase()
+  if (message.includes("socket connection was closed unexpectedly"))
+    return "The socket connection was closed unexpectedly"
+  if (message.includes("connection reset") || message.includes("reset by peer") || message.includes("econnreset"))
+    return "The connection was reset"
+  if (message.includes("timed out") || message.includes("timeout") || message.includes("etimedout"))
+    return "The response stream timed out"
+  return "The HTTP response stream failed"
+}
+
+export const streamReadError = (route: string, error: unknown) => {
+  if (error instanceof LLMError) return error
+  const message = `Failed to read ${route} stream: ${responseStreamFailureMessage(error)}`
+  return new LLMError({
+    module: "ProviderShared",
+    method: "stream",
+    reason: new TransportReason({ message, kind: "read" }),
+  })
+}
+
 /**
- * `framing` step for Server-Sent Events. Decodes UTF-8, runs the SSE channel
- * decoder, and drops empty / `[DONE]` keep-alive events so the downstream
- * `decodeChunk` sees one JSON string per element. The SSE channel emits a
- * `Retry` control event on its error channel; we drop it here (we don't
- * implement client-driven retries) so the public error channel stays
- * `LLMError`.
+ * Decode SSE data without reconnecting on `retry:` directives. `Sse.decode`
+ * turns those directives into terminal failures; catching them would discard
+ * subsequent response chunks. The parser callback lets us ignore only the
+ * directive while preserving the active stream and its read errors.
  */
 export const sseFraming = (bytes: Stream.Stream<Uint8Array, LLMError>): Stream.Stream<string, LLMError> =>
-  bytes.pipe(
-    Stream.decodeText(),
-    Stream.pipeThroughChannel(Sse.decode()),
-    Stream.catchTag("Retry", () => Stream.empty),
-    Stream.filter((event) => event.data.length > 0 && event.data !== "[DONE]"),
-    Stream.map((event) => event.data),
-  )
+  Stream.suspend(() => {
+    const frames: string[] = []
+    const parser = Sse.makeParser((event) => {
+      if (event._tag === "Event" && event.data.length > 0 && event.data !== "[DONE]") frames.push(event.data)
+    })
+    return bytes.pipe(
+      Stream.decodeText(),
+      // Feed complete normalized lines: the parser loses fields when one feed
+      // mixes CRLF and LF, and does not retain CRLF state across feeds.
+      Stream.splitLines,
+      Stream.map((line) => {
+        parser.feed(`${line}\n`)
+        return frames.splice(0)
+      }),
+      Stream.flatMap(Stream.fromIterable),
+    )
+  })
 
 /**
  * Canonical invalid-request constructor. Lift one-line `const invalid =

@@ -4,10 +4,10 @@
 
 - This repository is the YCoding product and source of truth.
 - The default branch is `main`.
-- The runtime is V2 only. Do not restore V1 session, configuration, plugin, SDK, package, event, or TUI compatibility paths unless the user explicitly requests a migration design.
+- Maintain one current runtime. Do not restore removed session, configuration, plugin, SDK, package, event, or TUI compatibility paths unless the user explicitly requests a migration design.
 - The TUI is the only product, release, and behavior surface. Do not restore desktop, web, console, or website packages.
-- Durable sessions, explicit autonomy, durable background subagents, session skills, project artifacts, and provider-efficient caching are current product contracts.
-- Historical upstream material is isolated in `docs/upstream-differences.md`. It never overrides current code, tests, Schema, Protocol, or root `docs`.
+- Durable sessions, explicit autonomy, durable background subagents, session skills, project artifacts, Session-wide guardrails, provider-efficient caching, and normalized provider usage are current product contracts.
+- Historical upstream material never overrides current code, tests, Schema, Protocol, or root `docs`.
 
 Read [`docs/README.md`](./docs/README.md), [`docs/product-direction.md`](./docs/product-direction.md), and the relevant package-level `AGENTS.md` before changing cross-package behavior.
 
@@ -35,7 +35,8 @@ Update documentation in the same change when behavior changes.
 - Product direction or supported surfaces: update root `README.md` and `docs/product-direction.md`.
 - Package ownership or dependency direction: update `docs/architecture.md`.
 - Session, autonomy, subagent, skill, project-artifact, cache, or transcript behavior: update `docs/runtime.md`.
-- Externally visible behavior that differs from upstream: update `docs/upstream-differences.md`.
+- Runtime, CLI/TUI, service, provider, MCP, permission, or environment configuration: update `docs/configuration.md`.
+- Agent, command, skill, plugin, hook, tool, theme, instruction, or repository-resource discovery: update `docs/repository-resources.md`.
 - Public API or schema: update the relevant `specs/v2` contract and regenerate clients/OpenAPI through the owning command.
 - Contributor invariants or required verification: update this file or the relevant package `AGENTS.md`.
 
@@ -194,11 +195,13 @@ const table = sqliteTable("session", {
 - Avoid mocks as much as possible. Do not use `globalThis.*` unless no realistic alternative exists.
 - Test actual implementation behavior; do not duplicate production logic in tests.
 - The root `bun test` script intentionally fails. Run tests from the affected package or with an explicit package working directory.
+- Unit tests verify requests, responses, branching, ordering, processing, and state transitions with mocked external boundaries while running the implementation under test. Real browsers, listening servers, and packaged executables belong to explicitly named integration/E2E suites and commands, not unit-test commands. Preserve both kinds of evidence; never describe a mixed package-wide suite as unit-only.
+- Browser service/tool and dialog unit checks run with `bun run test:unit:browser`; real Core/Server/TUI browser checks run separately with `bun run test:integration:browser` on macOS arm64 with installed Chrome 152. The latter fails when its required environment is unavailable. Schema/Protocol/Client contract suites remain separate affected-package checks.
 - Run affected package typechecks. Run root `bun run typecheck`, `bun run lint`, and `bun run lint:effect-patterns` when the change crosses their scope.
 - TUI-visible changes require a TUI render, component, integration, or smoke test that proves the actual displayed behavior.
 - Before claiming completion, inspect `git diff`, run the relevant tests, and report exact commands and outcomes.
 
-## V2 session core
+## Session core
 
 - Keep durable events minimal: record irreducible new facts and do not repeat state derivable by folding ordered aggregate history. Enrich projections and read models when consumers need self-contained views.
 - Keep durable prompt admission separate from model execution. `SessionV2.prompt(...)` admits one durable `session_pending` row before scheduling advisory `SessionExecution.wake(sessionID)` unless `resume: false` requests admit-only behavior.
@@ -206,16 +209,18 @@ const table = sqliteTable("session", {
 - Reusing a Session ID adopts the existing Session. Reusing a prompt message ID reconciles an exact retry only when Session, prompt, and delivery mode match; conflicting reuse fails.
 - Retry of an already-promoted input reconciles against the projected message and durable admitted event rather than a retained pending row.
 - Keep `SessionExecution` process-global and Session-ID based. Its local implementation owns the process-local Session coordinator and discovers placement through `SessionStore` plus `LocationServiceMap.get(session.location)` only when a drain starts; no layer should take a Session ID.
-- V2 interruption targets the active process-local ownership chain for that Session. Interruption of a known but idle or locally unowned Session is a no-op; the public API rejects an unknown Session.
+- Interruption targets the active process-local ownership chain for that Session. Interruption of a known but idle or locally unowned Session is a no-op; the public API rejects an unknown Session.
 - Keep `SessionRunner`, model resolution, tool registry, permissions, and filesystem Location-scoped. Omitted `Location.workspaceID` means implicit-local placement; explicit workspace identity remains reserved for future placement semantics.
 - Preserve one explicit `llm.stream(request)` call per physical attempt and reload projected history before durable continuation. Most steps have one physical attempt; overflow-triggered compaction recovery may rebuild one step for a second attempt.
-- Do not bridge through a legacy prompt loop or delegate V2 orchestration to an in-memory tool loop.
+- Do not bridge through a legacy prompt loop or delegate Session orchestration to an in-memory tool loop.
 - Keep local Session drains process-local until clustering is implemented. `SessionRunCoordinator` joins explicit same-Session resumes, coalesces prompt wakeups, and allows different Sessions to run concurrently.
 - Advisory wakes drain eligible durable inbox rows only. Post-crash continuation recovery requires an explicit design before it may retry provider work. A drain has no durable identity or transcript boundary.
 - Keep delivery vocabulary explicit. Prompts steer by default and promote at the next safe step boundary while the current drain requires continuation.
 - An explicit `queue` input remains pending until the Session would otherwise become idle; promote one queued input at that boundary, then reevaluate continuation before promoting another.
 - Promoting any new user input resets the selected agent's step allowance; a batch of steers resets it once.
 - One step is one logical LLM call; its durable record covers only the model-visible span. Do not use “provider turn”, and do not use bare “turn” for a single call. “Turn” is reserved for the future assistant-turn unit containing all steps from prompt promotion until the session would go idle.
+- Every logical Step that publishes `Step.Started` publishes exactly one terminal `Step.Ended` or `Step.Failed`, including malformed provider settlement and non-LLM stream failures.
+- A settled terminal Step with no non-whitespace assistant text and no local-tool continuation gets exactly one additional text-only recovery Step; recovery has no tools, no synthetic prompt, and cannot start a third Step.
 - Keep EventV2 replay owner claims separate from clustered Session execution ownership.
 - Keep the Instructions algebra and built-ins in `src/instructions`; keep instruction producers with their observed domains, and keep Session History selection plus `InstructionState` and `InstructionEntry` persistence Session-owned.
 - `InstructionDiscovery` observes ambient global and upward-project instructions. The runner composes built-ins, discovery, guidance, and entries explicitly in `loadInstructions`; there is no instruction registry.
@@ -227,10 +232,12 @@ const table = sqliteTable("session", {
 
 - Keep autonomy state durable on the Session. Valid modes are `normal`, `yolo`, and `goal`.
 - Goal mode must terminate explicitly as `completed`, `stopped`, or `exhausted`; leaving goal mode must not silently discard the final goal state.
-- No-progress accounting uses the normalized progress digest. A tool-only turn with no assistant text spends an iteration without counting as repeated progress.
+- Goal reports are reserved for unresolved blockers after reasonable self-resolution; each accepted report consumes one no-progress attempt. Successful active-goal settlement advances continuation without a report and does not reset the no-progress budget.
 - Subagents are durable child Sessions and always launch in the background. Do not add a synchronous result path disguised by the deprecated `background` input.
 - Preserve parent-child ownership, permission ceilings, explicit agent selection, and the configured nesting bound.
-- TeamView is volatile context appended after stable history. It must not receive a cache breakpoint or destabilize the provider-cache prefix.
+- Session guardrails apply to the root Session family independently from tool permissions. `yolo` levels `1-2` and `goal`/`permission auto-approval` never auto-answer ordinary guardrail reviews; only `yolo 3` auto-approves ordinary reviews. Hard reviews always require a human `once` or `reject` reply and cannot use YOLO 0-3, goal/agent automation, `always`, disabled ordinary guardrails, or custom allow rules.
+- Ordinary guardrail reviews expose one-time approval, session-scoped Always approval for exact matching asks and metadata within the root Session family and current Location process, or rejection; hard reviews expose only one-time approval or rejection.
+- Runtime observations are append-only durable messages in chronological history. TeamView is user-authority synthetic context, while trusted Session state and step-limit notices are System messages; none is an assistant narration of routine bookkeeping.
 - TUI subagent indicators must rehydrate from durable state after reconnect or restart. Requiring the user to enter each child session to rebuild counts is a defect.
 
 ## Session skills and project artifacts
@@ -245,17 +252,18 @@ const table = sqliteTable("session", {
 
 ## TUI transcript history
 
-- Keep the hot transcript window at the latest 50 completed messages plus every active or incomplete boundary unless a separately approved design changes it.
-- Archive page requests use `MESSAGE_PAGE_LIMIT`, currently 1000.
-- Keep only one expanded archive page resident. Collapsed placeholders retain cursor and page metadata but no transcript payload.
-- Collapse, page replacement, navigation, resume, reconnect, and eviction must release archived payloads without losing canonical reload ability.
+- The TUI fetches each Session's complete current projected transcript in one canonical ascending-order request and retains it while that Session is resident.
+- Navigation, resume, reconnect, and eviction invalidate or release the complete resident transcript without changing durable history.
 - Every message-backed transcript row must verify that its message or assistant part is resident before mounting. An unresolved row must consume zero terminal lines and must not initialize child components that require Session context.
-- Timeline selection follows option identity, not list index, because archive expansion and new events reorder options.
-- Archived messages must render through the same typed transcript components as hot messages when expanded.
+- Timeline selection follows option identity, not list index, because new events can reorder options.
+- Messages render through the same typed transcript components.
 
-## Provider cache behavior
+## Provider cache and usage behavior
 
-- Separate provider prompt caching, TUI cache diagnostics, and project-artifact reuse. Do not label them as one cache layer.
+- Separate provider prompt caching, TUI cache diagnostics, project-artifact reuse, and provider quota reporting. Do not label them as one cache layer.
+- Provider-usage refresh is read-only and best effort. It must never block Session startup or model execution.
+- Preserve source and stability labels. Unknown quota values are absent and render as unreported; never coerce them to zero.
+- Never expose provider credentials, credential IDs, account emails, arbitrary response headers, or raw usage payloads through Protocol, logs, events, or TUI state.
 - Preserve stable model-visible prefixes before optimizing cache placement.
 - Gate model-family-specific wire fields. GPT-5.6+ uses its explicit prompt-cache options and breakpoints; pre-5.6 requests use compatible retention fields.
 - Preserve Anthropic cache-control placement across direct and compatible provider routes.

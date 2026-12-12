@@ -5,10 +5,11 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "packageManager": "bun@1.3.14",
+  "packageManager": "bun@1.4.2",
   "scripts": {
     "dev": "bun run --cwd packages/cli --conditions=browser src/index.ts",
-    "build:tui": "bun run --cwd packages/cli build:tui --single --skip-install --outdir=../../dist/tui",
+    "build:tui": "bun run --cwd packages/cli build:tui --single --outdir=../../dist/tui",
+    "build:computer-helper": "bun run --cwd packages/cli build:computer-helper",
     "smoke:tui": "bun run --cwd packages/cli smoke:tui -- --dir=../../dist/tui",
     "smoke:runtime": "bun run --cwd packages/cli smoke:runtime -- --dir=../../dist/tui",
     "refresh:models": "bun run --cwd packages/cli refresh:models",
@@ -19,7 +20,7 @@
     "lint": "oxlint",
     "lint:effect-patterns": "ast-grep scan -c script/ast-grep/sgconfig.yml packages/core/src packages/server/src packages/protocol/src packages/cli/src",
     "test:lint-rules": "ast-grep test -c script/ast-grep/sgconfig.yml",
-    "typecheck": "bun turbo typecheck --concurrency=3",
+    "typecheck": "bun turbo typecheck --concurrency=3 --filter='./packages/*'",
     "typecheck:profile": "bun script/profile-typecheck.ts",
     "typecheck:profile:packages": "bun script/profile-typecheck-packages.ts",
     "upgrade-opentui": "bun run script/upgrade-opentui.ts",
@@ -27,7 +28,9 @@
     "prepare": "husky",
     "random": "echo 'Random script'",
     "sso": "aws sso login --sso-session=ycoding --no-browser",
-    "test": "echo 'do not run tests from root' && exit 1"
+    "test": "echo 'do not run tests from root' && exit 1",
+    "test:unit:browser": "bun run --cwd packages/core test:unit:browser && bun run --cwd packages/tui test:unit:browser",
+    "test:integration:browser": "bun run --cwd packages/core test:integration:browser && bun run --cwd packages/server test:integration:browser && bun run --cwd packages/tui test:integration:browser"
   },
   "workspaces": {
     "packages": [
@@ -55,9 +58,9 @@
       "@effect/sql-sqlite-bun": "4.0.0-beta.98",
       "@types/bun": "1.3.13",
       "@types/cross-spawn": "6.0.6",
-      "@opentui/core": "0.4.5",
-      "@opentui/keymap": "0.4.5",
-      "@opentui/solid": "0.4.5",
+      "@opentui/core": "0.5.10",
+      "@opentui/keymap": "0.5.10",
+      "@opentui/solid": "0.5.10",
       "@shikijs/stream": "4.2.0",
       "@kobalte/core": "0.13.11",
       "@types/luxon": "3.7.1",
@@ -132,6 +135,7 @@
     "@opentui/core": "catalog:",
     "@opentui/keymap": "catalog:",
     "@opentui/solid": "catalog:",
+    "solid-js": "catalog:",
     "@types/bun": "catalog:",
     "@types/node": "catalog:"
   },

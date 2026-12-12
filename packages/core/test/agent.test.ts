@@ -3,6 +3,7 @@ import { Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { AgentV2 } from "@ycoding-ai/core/agent"
 import { EventV2 } from "@ycoding-ai/core/event"
+import { Global } from "@ycoding-ai/core/global"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { Location } from "@ycoding-ai/core/location"
@@ -44,6 +45,7 @@ describe("AgentV2", () => {
 
       expect(yield* agent.list()).toEqual([])
       expect(yield* agent.get(AgentV2.ID.make("build"))).toBeUndefined()
+      expect(yield* agent.select()).toEqual({ id: AgentV2.ID.make("god"), info: undefined })
     }),
   )
 
@@ -60,6 +62,21 @@ describe("AgentV2", () => {
 
       expect(yield* agent.get(id)).toMatchObject({ id, description: "Reviews code", mode: "subagent" })
       expect((yield* agent.list()).map((info) => info.id)).toEqual([id])
+    }),
+  )
+
+  it.effect("lists the effective configured default agent first", () =>
+    Effect.gen(function* () {
+      const agent = yield* AgentV2.Service
+      const god = AgentV2.ID.make("god")
+      const reviewer = AgentV2.ID.make("reviewer")
+      yield* agent.transform((editor) => {
+        editor.update(god, () => {})
+        editor.update(reviewer, () => {})
+        editor.default(reviewer)
+      })
+
+      expect((yield* agent.list()).map((info) => info.id)).toEqual([reviewer, god])
     }),
   )
 
@@ -127,7 +144,7 @@ describe("AgentV2", () => {
     }),
   )
 
-  it.effect("does not ambiently opt built-in agents into bash", () =>
+  it.effect("registers the maintained built-in catalog without ambient bash access", () =>
     Effect.gen(function* () {
       const agent = yield* AgentV2.Service
       yield* AgentPlugin.Plugin.effect(
@@ -142,25 +159,55 @@ describe("AgentV2", () => {
       )
 
       const agents = yield* agent.list()
+      expect(agents[0]?.id).toBe(AgentV2.ID.make("god"))
       expect(agents.map((item) => String(item.id)).sort()).toEqual([
+        "TLDR",
+        "architech",
         "btw",
-        "build",
         "compaction",
-        "explore",
-        "general",
         "goal",
-        "plan",
+        "god",
+        "occam",
+        "omoikane",
         "summary",
         "title",
+        "wittgenstein",
+        "yangi",
+        "zeus",
       ])
-      expect((yield* agent.get(AgentV2.defaultID))?.system).toBeUndefined()
-      for (const item of agents) {
+      expect(AgentV2.defaultID).toBe(AgentV2.ID.make("god"))
+      expect(yield* agent.resolve()).toMatchObject({ id: AgentV2.ID.make("god"), mode: "primary" })
+      expect(yield* agent.get(AgentV2.ID.make("build"))).toBeUndefined()
+      expect(yield* agent.get(AgentV2.ID.make("plan"))).toBeUndefined()
+      expect(yield* agent.get(AgentV2.ID.make("explore"))).toBeUndefined()
+      expect(yield* agent.get(AgentV2.ID.make("general"))).toBeUndefined()
+      expect(yield* agent.get(AgentV2.ID.make("analyze"))).toBeUndefined()
+      expect(yield* agent.get(AgentV2.ID.make("brainstorm"))).toBeUndefined()
+      for (const id of ["TLDR", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein", "zeus"]) {
+        const item = agents.find((agent) => String(agent.id) === id)
+        if (!item) throw new Error(`expected built-in agent ${id}`)
         expect(item.permissions.some((rule) => rule.action === "bash" && rule.effect !== "deny")).toBe(false)
+        expect(PermissionV2.evaluate("shell", "git status", item.permissions).effect).toBe("allow")
+      }
+      for (const id of ["TLDR", "architech", "god", "yangi"]) {
+        const item = agents.find((agent) => String(agent.id) === id)
+        if (!item) throw new Error(`expected build-equivalent agent ${id}`)
+        expect(PermissionV2.evaluate("edit", "README.md", item.permissions).effect).toBe("allow")
+        expect(PermissionV2.evaluate("question", "*", item.permissions).effect).toBe("allow")
+        expect(PermissionV2.evaluate("plan_enter", "*", item.permissions).effect).toBe("allow")
+      }
+      for (const id of ["occam", "omoikane", "wittgenstein", "zeus"]) {
+        const item = agents.find((agent) => String(agent.id) === id)
+        if (!item) throw new Error(`expected general-equivalent agent ${id}`)
+        expect(PermissionV2.evaluate("edit", "README.md", item.permissions).effect).toBe("allow")
+        expect(PermissionV2.evaluate("question", "*", item.permissions).effect).toBe("deny")
+        expect(PermissionV2.evaluate("plan_enter", "*", item.permissions).effect).toBe("deny")
+        expect(PermissionV2.evaluate("subagent", "*", item.permissions).effect).toBe("deny")
       }
     }),
   )
 
-  it.effect("denies the subagent tool for built-in subagents", () =>
+  it.effect("preserves representative built-in agent metadata and prompts", () =>
     Effect.gen(function* () {
       const agent = yield* AgentV2.Service
       yield* AgentPlugin.Plugin.effect(
@@ -174,15 +221,137 @@ describe("AgentV2", () => {
         ),
       )
 
-      yield* Effect.forEach(["general", "explore"], (id) =>
-        Effect.gen(function* () {
-          const info = yield* agent.get(AgentV2.ID.make(id))
-          if (!info) throw new Error(`expected built-in agent: ${id}`)
-          expect(info.mode).toBe("subagent")
-          expect(info.permissions).toContainEqual({ action: "subagent", resource: "*", effect: "deny" })
-          expect(PermissionV2.evaluate("subagent", "*", info.permissions).effect).toBe("deny")
+      const god = yield* agent.get(AgentV2.ID.make("god"))
+      const zeus = yield* agent.get(AgentV2.ID.make("zeus"))
+      if (!god?.system || !zeus?.system) throw new Error("expected built-in agents with system prompts")
+
+      expect(god.system.startsWith("YCoding is the TUI-only V2 runtime")).toBe(true)
+      expect(zeus.system.startsWith("YCoding is the TUI-only V2 runtime")).toBe(true)
+      expect(god.system).toContain("Follow the user's prompt or inquiry strictly")
+      expect(zeus.system).toContain("Do not perform work the user did not request")
+      expect(god.system).toContain("concrete evidence")
+      expect(god.system).toContain("You are God, an autonomous production software builder.")
+      expect(god.system).toContain("## Delivery")
+      expect(god).toMatchObject({
+        description:
+          "Calm, sovereign, evidence-led builder that identifies the real need, corrects false premises, and delivers exceptional work.",
+        mode: "primary",
+        request: { body: { temperature: 0.2 } },
+        color: "#f1c40f",
+      })
+      expect(god.permissions).toEqual([
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "external_directory", resource: "*", effect: "ask" },
+        { action: "external_directory", resource: `${Global.Path.data}/shell/*/*`, effect: "allow" },
+        { action: "external_directory", resource: `${Global.Path.tmp}/*`, effect: "allow" },
+        { action: "question", resource: "*", effect: "deny" },
+        { action: "plan_enter", resource: "*", effect: "deny" },
+        { action: "plan_exit", resource: "*", effect: "deny" },
+        { action: "read", resource: "*", effect: "allow" },
+        { action: "read", resource: "*.env", effect: "ask" },
+        { action: "read", resource: "*.env.*", effect: "ask" },
+        { action: "read", resource: "*.env.example", effect: "allow" },
+        { action: "question", resource: "*", effect: "allow" },
+        { action: "plan_enter", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "allow" },
+      ])
+      expect(zeus.system).toContain("You are Zeus, an autonomous software implementer.")
+      expect(zeus.system).toContain("## Execution")
+      expect(zeus).toMatchObject({
+        description:
+          "Evidence-led autonomous implementer that corrects false premises and completes one bounded task with exceptional quality.",
+        mode: "subagent",
+        request: { body: { temperature: 0.2 } },
+        color: "#f1c40f",
+      })
+      expect(PermissionV2.evaluate("shell", "git status", zeus.permissions).effect).toBe("allow")
+    }),
+  )
+
+  it.effect("gives execution agents explicit action boundaries and keeps the title prompt lean", () =>
+    Effect.gen(function* () {
+      const agent = yield* AgentV2.Service
+      yield* AgentPlugin.Plugin.effect(
+        host({
+          agent: agentHost(agent),
         }),
+      ).pipe(
+        Effect.provideService(
+          Location.Service,
+          Location.Service.of(location({ directory: AbsolutePath.make("/project") })),
+        ),
       )
+
+      for (const id of ["TLDR", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein", "zeus"]) {
+        const item = yield* agent.get(AgentV2.ID.make(id))
+        if (!item?.system) throw new Error(`expected built-in agent ${id} with a system prompt`)
+        expect(item.system).toContain(
+          "For requests to answer, explain, review, diagnose, or plan, inspect the relevant material and report.",
+        )
+        expect(item.system).toContain("Do not make changes unless the request also asks for them.")
+        expect(item.system).toContain(
+          "For requests to change, build, or fix, make the requested in-scope local changes and run relevant non-destructive checks without asking first.",
+        )
+        expect(item.system).toContain(
+          "Require confirmation before external writes, purchases, destructive or irreversible actions, dependency changes, data or schema migrations, CI/CD changes, public-contract breaks, or material scope expansion.",
+        )
+        expect(item.system).toContain(
+          "If your permission ceiling prevents asking for confirmation, do not act; report the blocker.",
+        )
+        expect(item.system.split("For requests to change, build, or fix")).toHaveLength(2)
+      }
+
+      const god = yield* agent.get(AgentV2.ID.make("god"))
+      if (!god?.system) throw new Error("expected god agent with a system prompt")
+      expect(god.system).toContain("Explicit permission denies remain denied.")
+      expect(god.system).toContain("Only effective YOLO 3 auto-approves guardrail reviews.")
+
+      const zeus = yield* agent.get(AgentV2.ID.make("zeus"))
+      if (!zeus?.system) throw new Error("expected zeus agent with a system prompt")
+      expect(zeus.system).toContain("You are a durable child Session")
+      expect(zeus.system).toContain("Do not spawn child agents")
+
+      const title = yield* agent.get(AgentV2.ID.make("title"))
+      if (!title?.system) throw new Error("expected title agent with a system prompt")
+      expect(title.system).toContain("Output exactly one natural thread title")
+      expect(title.system).not.toContain("<examples>")
+      expect(title.system.length).toBeLessThan(900)
+    }),
+  )
+
+  it.effect("preserves each utility agent's output contract", () =>
+    Effect.gen(function* () {
+      const agent = yield* AgentV2.Service
+      yield* AgentPlugin.Plugin.effect(
+        host({
+          agent: agentHost(agent),
+        }),
+      ).pipe(
+        Effect.provideService(
+          Location.Service,
+          Location.Service.of(location({ directory: AbsolutePath.make("/project") })),
+        ),
+      )
+
+      const compaction = yield* agent.get(AgentV2.ID.make("compaction"))
+      const goal = yield* agent.get(AgentV2.ID.make("goal"))
+      const summary = yield* agent.get(AgentV2.ID.make("summary"))
+      const btw = yield* agent.get(AgentV2.ID.make("btw"))
+      if (!compaction?.system || !goal?.system || !summary?.system || !btw?.system) {
+        throw new Error("expected utility agents with system prompts")
+      }
+
+      expect(compaction.system).toContain("previous conversation_memory")
+      expect(compaction.system).toContain("in_progress")
+      expect(compaction.system).toContain("decision")
+      expect(compaction.system).toContain("skill")
+      expect(compaction.system).toContain("Do not answer the conversation")
+      expect(goal.system).toContain("observable completion condition")
+      expect(goal.system).toContain("Output exactly one concise imperative sentence")
+      expect(summary.system).toContain("two or three first-person sentences")
+      expect(summary.system).toContain("preserve it verbatim")
+      expect(btw.system).toContain("read-only advisor")
+      expect(btw.system).toContain("Do not mutate files, state, or external systems")
     }),
   )
 

@@ -1,6 +1,8 @@
 // Pure ordering/merging helpers for the prompt autocomplete menu.
 // Kept out of the component so they can be tested without a terminal renderer.
 
+import { displaySlice, promptOffsetWidth } from "./display"
+
 export type MentionEntry = { path: string; type: "file" | "directory" }
 
 /** Number of non-file options (agents, references, MCP resources) shown above file results. */
@@ -52,9 +54,31 @@ export function clampAutocompleteIndex(index: number, count: number) {
   return Math.min(index, count - 1)
 }
 
+/** Keep only the rows that can be displayed resident while retaining their indexes in the full list. */
+export function autocompleteWindow<T>(options: readonly T[], selected: number, rows: number) {
+  const size = Math.max(0, Math.floor(rows))
+  if (size === 0 || options.length === 0) return { start: 0, options: options.slice(0, 0) }
+  const index = clampAutocompleteIndex(selected, options.length)
+  const start = Math.min(Math.max(0, index - size + 1), Math.max(0, options.length - size))
+  return { start, options: options.slice(start, start + size) }
+}
+
 /** Directory entries already carry a trailing separator; drilling into one must not double it. */
 export function expandDirectoryQuery(display: string) {
   const text = display.trim()
   const base = text.startsWith("@") ? text.slice(1) : text
   return base.replace(/[\\/]*$/, "") + "/"
+}
+
+export function resourceTriggerIndex(value: string, offset: number) {
+  const text = displaySlice(value, 0, offset)
+  const index = text.lastIndexOf("#")
+  if (index === -1) return undefined
+
+  const before = index === 0 ? undefined : text[index - 1]
+  const query = text.slice(index)
+  if (/\s/.test(query)) return undefined
+  if (before !== undefined && !/\s/.test(before) && !"([{<\"'`,;:=|".includes(before)) return undefined
+
+  return promptOffsetWidth(text.slice(0, index))
 }

@@ -42,10 +42,31 @@ test("fetches a bounded validated refresh and rejects non-success responses", as
   ).rejects.toThrow("Models.dev refresh failed with status 503")
 })
 
-test("committed snapshot contains current Claude 5 catalog metadata", async () => {
+test("committed snapshot contains current OpenAI and Anthropic catalog pricing", async () => {
   const snapshot = JSON.parse(
     await Bun.file(path.join(import.meta.dir, "models-dev.snapshot.json")).text(),
   ) as {
+    openai?: {
+      models?: Record<
+        string,
+        {
+          limit?: { context?: number; output?: number }
+          cost?: {
+            input?: number
+            output?: number
+            cache_read?: number
+            cache_write?: number
+            tiers?: Array<{
+              input?: number
+              output?: number
+              cache_read?: number
+              cache_write?: number
+              tier?: { type?: string; size?: number }
+            }>
+          }
+        }
+      >
+    }
     anthropic?: {
       models?: Record<
         string,
@@ -59,9 +80,26 @@ test("committed snapshot contains current Claude 5 catalog metadata", async () =
       >
     }
   }
+  const sol = snapshot.openai?.models?.["gpt-5.6-sol"]
+  const astra = snapshot.openai?.models?.["gpt-6-astra"]
   const opus = snapshot.anthropic?.models?.["claude-opus-5"]
   const fable = snapshot.anthropic?.models?.["claude-fable-5"]
 
+  expect(sol?.cost).toMatchObject({
+    input: 5,
+    output: 30,
+    cache_read: 0.5,
+    cache_write: 6.25,
+    tiers: [
+      {
+        input: 10,
+        output: 45,
+        cache_read: 1,
+        cache_write: 12.5,
+        tier: { type: "context", size: 272_000 },
+      },
+    ],
+  })
   expect(opus).toMatchObject({
     id: "claude-opus-5",
     reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh", "max"] }],
@@ -74,6 +112,24 @@ test("committed snapshot contains current Claude 5 catalog metadata", async () =
     reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh", "max"] }],
     temperature: false,
     limit: { context: 1_000_000, output: 128_000 },
+  })
+  expect(astra).toMatchObject({
+    limit: { context: 1_050_000, output: 128_000 },
+    cost: {
+      input: 10,
+      output: 50,
+      cache_read: 1,
+      cache_write: 12.5,
+      tiers: [
+        {
+          input: 20,
+          output: 75,
+          cache_read: 2,
+          cache_write: 25,
+          tier: { type: "context", size: 272_000 },
+        },
+      ],
+    },
   })
 })
 

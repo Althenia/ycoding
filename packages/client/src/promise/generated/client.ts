@@ -16,6 +16,8 @@ import type {
   SessionActiveOutput,
   SessionGetInput,
   SessionGetOutput,
+  SessionSnapshotInput,
+  SessionSnapshotOutput,
   SessionDiagnosticsInput,
   SessionDiagnosticsOutput,
   SessionAutonomyGetInput,
@@ -24,6 +26,10 @@ import type {
   SessionAutonomySetOutput,
   SessionRemoveInput,
   SessionRemoveOutput,
+  SessionArchiveInput,
+  SessionArchiveOutput,
+  SessionUnarchiveInput,
+  SessionUnarchiveOutput,
   SessionSubagentListInput,
   SessionSubagentListOutput,
   SessionSubagentLaunchInput,
@@ -56,8 +62,12 @@ import type {
   SessionCommandOutput,
   SessionSkillInput,
   SessionSkillOutput,
+  SessionUsageInput,
+  SessionUsageOutput,
   SessionSkillsInput,
   SessionSkillsOutput,
+  SessionResolveSkillConflictInput,
+  SessionResolveSkillConflictOutput,
   SessionSyntheticInput,
   SessionSyntheticOutput,
   SessionShellInput,
@@ -74,6 +84,8 @@ import type {
   SessionRevertCommitOutput,
   SessionContextInput,
   SessionContextOutput,
+  SessionFileChangeListInput,
+  SessionFileChangeListOutput,
   SessionPendingListInput,
   SessionPendingListOutput,
   SessionInstructionsEntryListInput,
@@ -110,6 +122,10 @@ import type {
   ProviderListOutput,
   ProviderGetInput,
   ProviderGetOutput,
+  ProviderUsageListInput,
+  ProviderUsageListOutput,
+  ProviderUsageGetInput,
+  ProviderUsageGetOutput,
   IntegrationListInput,
   IntegrationListOutput,
   IntegrationGetInput,
@@ -202,6 +218,10 @@ import type {
   PtyUpdateOutput,
   PtyRemoveInput,
   PtyRemoveOutput,
+  PtyControlInput,
+  PtyControlOutput,
+  PtyConnectTokenInput,
+  PtyConnectTokenOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -232,6 +252,8 @@ import type {
   ProjectCopyRefreshOutput,
   VcsStatusInput,
   VcsStatusOutput,
+  VcsBranchInput,
+  VcsBranchOutput,
   VcsDiffInput,
   VcsDiffOutput,
   ProjectArtifactArtifactListInput,
@@ -273,6 +295,36 @@ import type {
   DebugLocationListOutput,
   DebugLocationEvictInput,
   DebugLocationEvictOutput,
+  BrowserStatusInput,
+  BrowserStatusOutput,
+  BrowserTabsInput,
+  BrowserTabsOutput,
+  BrowserStartInput,
+  BrowserStartOutput,
+  BrowserObserveInput,
+  BrowserObserveOutput,
+  BrowserActionInput,
+  BrowserActionOutput,
+  BrowserControlInput,
+  BrowserControlOutput,
+  BrowserStopInput,
+  BrowserStopOutput,
+  BrowserForgetInput,
+  BrowserForgetOutput,
+  IsolatedBrowserStatusInput,
+  IsolatedBrowserStatusOutput,
+  IsolatedBrowserStartInput,
+  IsolatedBrowserStartOutput,
+  IsolatedBrowserTabsInput,
+  IsolatedBrowserTabsOutput,
+  IsolatedBrowserObserveInput,
+  IsolatedBrowserObserveOutput,
+  IsolatedBrowserActionInput,
+  IsolatedBrowserActionOutput,
+  IsolatedBrowserControlInput,
+  IsolatedBrowserControlOutput,
+  IsolatedBrowserStopInput,
+  IsolatedBrowserStopOutput,
 } from "./types"
 import { ClientError } from "./client-error"
 
@@ -543,6 +595,17 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+      snapshot: (input: SessionSnapshotInput, requestOptions?: RequestOptions) =>
+        request<SessionSnapshotOutput>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/snapshot`,
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ),
       diagnostics: (input: SessionDiagnosticsInput, requestOptions?: RequestOptions) =>
         request<{ readonly data: SessionDiagnosticsOutput }>(
           {
@@ -590,18 +653,41 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ),
+      archive: (input: SessionArchiveInput, requestOptions?: RequestOptions) =>
+        request<SessionArchiveOutput>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/archive`,
+            successStatus: 204,
+            declaredStatuses: [404, 400, 401],
+            empty: true,
+          },
+          requestOptions,
+        ),
+      unarchive: (input: SessionUnarchiveInput, requestOptions?: RequestOptions) =>
+        request<SessionUnarchiveOutput>(
+          {
+            method: "DELETE",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/archive`,
+            successStatus: 204,
+            declaredStatuses: [404, 400, 401],
+            empty: true,
+          },
+          requestOptions,
+        ),
       subagent: {
         list: (input: SessionSubagentListInput, requestOptions?: RequestOptions) =>
-          request<{ readonly data: SessionSubagentListOutput }>(
+          request<SessionSubagentListOutput>(
             {
               method: "GET",
               path: `/api/session/${encodeURIComponent(input.parentID)}/subagent`,
+              query: { limit: input["limit"], cursor: input["cursor"] },
               successStatus: 200,
               declaredStatuses: [404, 400, 401],
               empty: false,
             },
             requestOptions,
-          ).then((value) => value.data),
+          ),
         launch: (input: SessionSubagentLaunchInput, requestOptions?: RequestOptions) =>
           request<{ readonly data: SessionSubagentLaunchOutput }>(
             {
@@ -725,7 +811,7 @@ export function make(options: ClientOptions) {
             path: `/api/session/${encodeURIComponent(input.sessionID)}/model`,
             body: { model: input["model"] },
             successStatus: 204,
-            declaredStatuses: [404, 400, 401],
+            declaredStatuses: [404, 409, 500, 400, 401],
             empty: true,
           },
           requestOptions,
@@ -808,6 +894,17 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ),
+      usage: (input: SessionUsageInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: SessionUsageOutput }>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/usage`,
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
       skills: (input: SessionSkillsInput, requestOptions?: RequestOptions) =>
         request<{ readonly data: SessionSkillsOutput }>(
           {
@@ -819,6 +916,18 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+      resolveSkillConflict: (input: SessionResolveSkillConflictInput, requestOptions?: RequestOptions) =>
+        request<SessionResolveSkillConflictOutput>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/skill/resolve`,
+            body: { winner: input["winner"], loser: input["loser"] },
+            successStatus: 204,
+            declaredStatuses: [404, 400, 401],
+            empty: true,
+          },
+          requestOptions,
+        ),
       synthetic: (input: SessionSyntheticInput, requestOptions?: RequestOptions) =>
         request<{ readonly data: SessionSyntheticOutput }>(
           {
@@ -920,6 +1029,19 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
+      "file-change": {
+        list: (input: SessionFileChangeListInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: SessionFileChangeListOutput }>(
+            {
+              method: "GET",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/file-change`,
+              successStatus: 200,
+              declaredStatuses: [404, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+      },
       pending: {
         list: (input: SessionPendingListInput, requestOptions?: RequestOptions) =>
           request<{ readonly data: SessionPendingListOutput }>(
@@ -1069,17 +1191,16 @@ export function make(options: ClientOptions) {
     },
     message: {
       list: (input: MessageListInput, requestOptions?: RequestOptions) =>
-        request<MessageListOutput>(
+        request<{ readonly data: MessageListOutput }>(
           {
             method: "GET",
             path: `/api/session/${encodeURIComponent(input.sessionID)}/message`,
-            query: { limit: input["limit"], order: input["order"], cursor: input["cursor"] },
             successStatus: 200,
-            declaredStatuses: [400, 404, 500, 401],
+            declaredStatuses: [404, 500, 400, 401],
             empty: false,
           },
           requestOptions,
-        ),
+        ).then((value) => value.data),
     },
     model: {
       list: (input?: ModelListInput, requestOptions?: RequestOptions) =>
@@ -1143,6 +1264,32 @@ export function make(options: ClientOptions) {
             query: { location: input["location"] },
             successStatus: 200,
             declaredStatuses: [404, 503, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
+    },
+    providerUsage: {
+      list: (input?: ProviderUsageListInput, requestOptions?: RequestOptions) =>
+        request<ProviderUsageListOutput>(
+          {
+            method: "GET",
+            path: `/api/provider/usage`,
+            query: { location: input?.["location"], refresh: input?.["refresh"] },
+            successStatus: 200,
+            declaredStatuses: [503, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
+      get: (input: ProviderUsageGetInput, requestOptions?: RequestOptions) =>
+        request<ProviderUsageGetOutput>(
+          {
+            method: "GET",
+            path: `/api/provider/${encodeURIComponent(input.providerID)}/usage`,
+            query: { location: input["location"], refresh: input["refresh"] },
+            successStatus: 200,
+            declaredStatuses: [503, 401, 400],
             empty: false,
           },
           requestOptions,
@@ -1684,33 +1831,37 @@ export function make(options: ClientOptions) {
         ),
     },
     pty: {
-      list: (input?: PtyListInput, requestOptions?: RequestOptions) =>
+      list: (input: PtyListInput, requestOptions?: RequestOptions) =>
         request<PtyListOutput>(
           {
             method: "GET",
             path: `/api/pty`,
-            query: { location: input?.["location"] },
+            query: { location: input["location"], sessionID: input["sessionID"] },
             successStatus: 200,
             declaredStatuses: [401, 400],
             empty: false,
           },
           requestOptions,
         ),
-      create: (input?: PtyCreateInput, requestOptions?: RequestOptions) =>
+      create: (input: PtyCreateInput, requestOptions?: RequestOptions) =>
         request<PtyCreateOutput>(
           {
             method: "POST",
             path: `/api/pty`,
-            query: { location: input?.["location"] },
+            query: { location: input["location"] },
             body: {
-              command: input?.["command"],
-              args: input?.["args"],
-              cwd: input?.["cwd"],
-              title: input?.["title"],
-              env: input?.["env"],
+              sessionID: input["sessionID"],
+              command: input["command"],
+              args: input["args"],
+              cwd: input["cwd"],
+              title: input["title"],
+              env: input["env"],
+              size: input["size"],
+              maxRuntimeSeconds: input["maxRuntimeSeconds"],
+              maxRetainedBytes: input["maxRetainedBytes"],
             },
             successStatus: 200,
-            declaredStatuses: [401, 400],
+            declaredStatuses: [404, 429, 401, 400],
             empty: false,
           },
           requestOptions,
@@ -1720,9 +1871,9 @@ export function make(options: ClientOptions) {
           {
             method: "GET",
             path: `/api/pty/${encodeURIComponent(input.ptyID)}`,
-            query: { location: input["location"] },
+            query: { location: input["location"], sessionID: input["sessionID"] },
             successStatus: 200,
-            declaredStatuses: [404, 401, 400],
+            declaredStatuses: [403, 404, 401, 400],
             empty: false,
           },
           requestOptions,
@@ -1733,9 +1884,16 @@ export function make(options: ClientOptions) {
             method: "PUT",
             path: `/api/pty/${encodeURIComponent(input.ptyID)}`,
             query: { location: input["location"] },
-            body: { title: input["title"], size: input["size"] },
+            body: {
+              sessionID: input["sessionID"],
+              generation: input["generation"],
+              expectedFence: input["expectedFence"],
+              actor: input["actor"],
+              title: input["title"],
+              size: input["size"],
+            },
             successStatus: 200,
-            declaredStatuses: [404, 401, 400],
+            declaredStatuses: [403, 409, 404, 401, 400],
             empty: false,
           },
           requestOptions,
@@ -1745,13 +1903,52 @@ export function make(options: ClientOptions) {
           {
             method: "DELETE",
             path: `/api/pty/${encodeURIComponent(input.ptyID)}`,
-            query: { location: input["location"] },
+            query: { location: input["location"], sessionID: input["sessionID"] },
             successStatus: 204,
-            declaredStatuses: [404, 401, 400],
+            declaredStatuses: [403, 404, 401, 400],
             empty: true,
           },
           requestOptions,
         ),
+      control: (input: PtyControlInput, requestOptions?: RequestOptions) =>
+        request<PtyControlOutput>(
+          {
+            method: "POST",
+            path: `/api/pty/${encodeURIComponent(input.ptyID)}/control`,
+            query: { location: input["location"] },
+            body: {
+              sessionID: input["sessionID"],
+              generation: input["generation"],
+              expectedFence: input["expectedFence"],
+              action: input["action"],
+            },
+            successStatus: 200,
+            declaredStatuses: [403, 409, 404, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
+      connect: {
+        token: (input: PtyConnectTokenInput, requestOptions?: RequestOptions) =>
+          request<PtyConnectTokenOutput>(
+            {
+              method: "POST",
+              path: `/api/pty/${encodeURIComponent(input.ptyID)}/connect-token`,
+              query: { location: input["location"] },
+              headers: { "x-ycoding-ticket": input["x-ycoding-ticket"] },
+              body: {
+                sessionID: input["sessionID"],
+                access: input["access"],
+                generation: input["generation"],
+                expectedFence: input["expectedFence"],
+              },
+              successStatus: 200,
+              declaredStatuses: [403, 409, 404, 401, 400],
+              empty: false,
+            },
+            requestOptions,
+          ),
+      },
     },
     shell: {
       list: (input?: ShellListInput, requestOptions?: RequestOptions) =>
@@ -1776,6 +1973,7 @@ export function make(options: ClientOptions) {
               command: input["command"],
               cwd: input["cwd"],
               timeout: input["timeout"],
+              memoryLimitMb: input["memoryLimitMb"],
               metadata: input["metadata"],
             },
             successStatus: 200,
@@ -1944,6 +2142,18 @@ export function make(options: ClientOptions) {
           {
             method: "GET",
             path: `/api/vcs/status`,
+            query: { location: input?.["location"] },
+            successStatus: 200,
+            declaredStatuses: [401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ),
+      branch: (input?: VcsBranchInput, requestOptions?: RequestOptions) =>
+        request<VcsBranchOutput>(
+          {
+            method: "GET",
+            path: `/api/vcs/branch`,
             query: { location: input?.["location"] },
             successStatus: 200,
             declaredStatuses: [401, 400],
@@ -2262,6 +2472,202 @@ export function make(options: ClientOptions) {
             requestOptions,
           ),
       },
+    },
+    browser: {
+      status: (input: BrowserStatusInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: BrowserStatusOutput }>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser`,
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      tabs: (input: BrowserTabsInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: BrowserTabsOutput }>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/tabs`,
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      start: (input: BrowserStartInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: BrowserStartOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/start`,
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      observe: (input: BrowserObserveInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: BrowserObserveOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/observe`,
+            body: { tabID: input["tabID"], generation: input["generation"], callID: input["callID"] },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      action: (input: BrowserActionInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: BrowserActionOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/action`,
+            body: {
+              tabID: input["tabID"],
+              generation: input["generation"],
+              documentGeneration: input["documentGeneration"],
+              observationRevision: input["observationRevision"],
+              callID: input["callID"],
+              action: input["action"],
+            },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      control: (input: BrowserControlInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: BrowserControlOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/control`,
+            body: { action: input["action"] },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      stop: (input: BrowserStopInput, requestOptions?: RequestOptions) =>
+        request<BrowserStopOutput>(
+          {
+            method: "DELETE",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser`,
+            successStatus: 204,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: true,
+          },
+          requestOptions,
+        ),
+      forget: (input: BrowserForgetInput, requestOptions?: RequestOptions) =>
+        request<BrowserForgetOutput>(
+          {
+            method: "DELETE",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/pairing`,
+            successStatus: 204,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: true,
+          },
+          requestOptions,
+        ),
+    },
+    isolatedBrowser: {
+      status: (input: IsolatedBrowserStatusInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: IsolatedBrowserStatusOutput }>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/isolated`,
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      start: (input: IsolatedBrowserStartInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: IsolatedBrowserStartOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/isolated/start`,
+            body: { url: input["url"] },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      tabs: (input: IsolatedBrowserTabsInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: IsolatedBrowserTabsOutput }>(
+          {
+            method: "GET",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/isolated/tabs`,
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      observe: (input: IsolatedBrowserObserveInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: IsolatedBrowserObserveOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/isolated/observe`,
+            body: {
+              tabID: input["tabID"],
+              generation: input["generation"],
+              callID: input["callID"],
+              instanceID: input["instanceID"],
+            },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      action: (input: IsolatedBrowserActionInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: IsolatedBrowserActionOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/isolated/action`,
+            body: {
+              tabID: input["tabID"],
+              generation: input["generation"],
+              documentGeneration: input["documentGeneration"],
+              observationRevision: input["observationRevision"],
+              callID: input["callID"],
+              action: input["action"],
+              instanceID: input["instanceID"],
+            },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      control: (input: IsolatedBrowserControlInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: IsolatedBrowserControlOutput }>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/isolated/control`,
+            body: { action: input["action"] },
+            successStatus: 200,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      stop: (input: IsolatedBrowserStopInput, requestOptions?: RequestOptions) =>
+        request<IsolatedBrowserStopOutput>(
+          {
+            method: "DELETE",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/isolated`,
+            successStatus: 204,
+            declaredStatuses: [404, 403, 409, 400, 503, 401],
+            empty: true,
+          },
+          requestOptions,
+        ),
     },
   }
 }

@@ -5,6 +5,7 @@ import { Session } from "@ycoding-ai/schema/session"
 import { Money } from "@ycoding-ai/schema/money"
 import type { TokenUsage } from "@ycoding-ai/schema/token-usage"
 import type { ModelV2 } from "../model"
+import { OpenAICodex } from "../plugin/provider/openai-codex"
 import type { SessionMessage } from "./message"
 
 export interface CalculateInput {
@@ -28,11 +29,18 @@ const ROUTE_MECHANISMS: Record<string, Session.CacheMechanism | undefined> = {
   "ai-sdk:@ai-sdk/anthropic": "anthropic-cache-control",
   "ai-sdk:@ai-sdk/google-vertex/anthropic": "anthropic-cache-control",
   openrouter: "openrouter-cache-control",
+  "openrouter-responses": "openrouter-cache-control",
   "ai-sdk:@openrouter/ai-sdk-provider": "openrouter-cache-control",
   "bedrock-converse": "bedrock-cache-point",
   "ai-sdk:@ai-sdk/amazon-bedrock": "bedrock-cache-point",
   "openai-chat": "openai-prefix-cache",
   "openai-responses": "openai-prefix-cache",
+  "openai-responses-websocket": "openai-prefix-cache",
+  "github-copilot-chat": "openai-prefix-cache",
+  "github-copilot-responses": "openai-prefix-cache",
+  "ai-sdk:@ai-sdk/github-copilot": "openai-prefix-cache",
+  [OpenAICodex.routeID]: "openai-prefix-cache",
+  [OpenAICodex.webSocketRouteID]: "openai-prefix-cache",
   "openai-compatible-chat": "openai-prefix-cache",
   "openai-compatible-responses": "openai-prefix-cache",
   "azure-openai-chat": "openai-prefix-cache",
@@ -62,6 +70,7 @@ export function mechanism(
       case "azure":
       case "github-copilot":
       case "ycoding":
+      case "meta":
         return "openai-prefix-cache"
       case "openrouter":
         return "openrouter-cache-control"

@@ -6,7 +6,7 @@ YCoding is a standalone, TUI-only coding agent. This document defines maintained
 
 ## Product identity
 
-YCoding owns its runtime, terminal experience, package names, configuration, storage, protocol, client, plugin API, and release artifact. Historical upstream material is comparison input only.
+YCoding owns its runtime, terminal experience, package names, configuration, storage, protocol, client, plugin API, and release artifact.
 
 The product goal is a dependable, highly customizable coding-agent runtime with durable execution state, explicit orchestration, and provider-efficient model usage.
 
@@ -18,9 +18,9 @@ The terminal application is the sole product and release surface.
 
 Changes that affect sessions, prompts, tools, permissions, subagents, skills, project artifacts, cache diagnostics, or transcript history must be proven through the CLI/TUI path. Do not restore desktop, browser, console, website, or hosted-application products.
 
-### 2. V2-only architecture
+### 2. Current runtime architecture
 
-YCoding does not carry V1 session, configuration, plugin, client, event, or TUI compatibility paths.
+YCoding does not restore removed session, configuration, plugin, client, event, or TUI compatibility paths.
 
 New changes extend current contracts. Do not restore removed adapters, duplicate legacy event shapes, or add fallback parsing for obsolete configuration without a documented durable-data migration requirement.
 
@@ -35,10 +35,10 @@ Durable state owns prompt admission, session history, instructions, compaction r
 The runtime supports three explicit modes:
 
 - `normal`: standard interactive execution;
-- `yolo`: autonomous execution under the configured permission policy;
+- `yolo` (`0-3`): tiered autonomous execution — `1` questions/forms, `2` + permissions (`true` → `2`), `3` + guardrail reviews; `goal` active also auto-answers questions/permissions at `0` but guardrails still require `3`;
 - `goal`: repeated progress toward a durable goal until completion, stop, or a bounded no-progress terminal state.
 
-Autonomy remains visible, inspectable, interruptible, and subject to permission ceilings. Completion claims require verification evidence.
+Autonomy remains visible, inspectable, interruptible, and subject to permission ceilings and Session guardrails. Only effective YOLO 3 auto-approves ordinary guardrail reviews; `normal`, YOLO 0-2, and active `goal` below YOLO 3 keep reviews enforced. Hard reviews always require a fresh human decision and cannot be bypassed by autonomy or reusable approval. The expanded AUTONOMY sidebar reports Guardrails as `auto · YOLO 3` only at effective YOLO 3 and as `enforced` otherwise, with Hard reviews separately marked `human only`. Completion claims require verification evidence.
 
 ### 5. Durable background orchestration
 
@@ -57,7 +57,8 @@ Customization is a product capability. Supported domains include:
 - TUI slots;
 - MCP servers and tools;
 - project and global artifacts;
-- model providers.
+- model providers;
+- Session guardrails and provider-usage sources.
 
 Project artifacts provide managed scope, lifecycle, validation, provenance, and rollback for reusable agent behavior.
 
@@ -65,21 +66,15 @@ Project artifacts provide managed scope, lifecycle, validation, provenance, and 
 
 Provider integration optimizes cost and cache reuse without changing semantic behavior.
 
-Priorities include stable prompt prefixes, provider-specific cache controls, accurate cache telemetry, normalized usage, bounded retries, and explicit incompatibility handling. A cache optimization is incomplete if it lowers correctness or hides provider errors.
+Priorities include stable prompt prefixes, provider-specific cache controls, accurate cache telemetry, normalized usage and quota reporting, bounded retries, and explicit incompatibility handling. A cache optimization is incomplete if it lowers correctness or hides provider errors. Provider-usage diagnostics must not block model execution or expose credentials.
 
 OpenCode Zen and OpenCode Go remain named as such only because they are external provider identities.
 
-### 8. Selective upstream adoption
+### 8. Documentation and distribution
 
-Upstream changes are candidates, not authority.
+The terminal executable is distributed as native release archives with SHA-256 checksums. Source archives are provided by GitHub Releases. The release workflow builds and smoke-tests native artifacts before publishing; a manual workflow run prepares artifacts without publishing a release. Each release ships its per-version notes at `docs/releases/v<version>.md`, which is also attached to the GitHub release.
 
-Before porting a change:
-
-1. Identify the user-visible outcome.
-2. Compare it with current Session, Protocol, Plugin, TUI, Cache, and Artifact contracts.
-3. Port the smallest compatible behavior.
-4. Preserve YCoding tests and invariants.
-5. Record externally visible divergence in `docs/upstream-differences.md`.
+GitHub Pages publishes maintained YCoding documentation, the generated configuration JSON Schema, an example `ycoding.jsonc`, and the shell installer. The site is static documentation, not a separate application package. GitHub Pages must be enabled with GitHub Actions as its source before the public links become available.
 
 ## Compatibility policy
 
@@ -87,7 +82,6 @@ Before porting a change:
 - **Protocol and client:** generated Client output must match the assembled public `HttpApi`.
 - **Plugins:** current contracts only; breaking changes require Schema, API, tests, and documentation updates.
 - **Configuration:** current Schema is authoritative; obsolete keys are not accepted through hidden fallback paths.
-- **Upstream:** best effort only and never allowed to silently override YCoding behavior.
 - **External providers:** preserve provider-owned IDs, URLs, credentials, and names required for interoperability.
 
 ## Definition of complete

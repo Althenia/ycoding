@@ -297,10 +297,10 @@ test("omits the MCP failure exception when no server has failed", async () => {
 test("keeps the rail top below the header across autonomy modes and retained goals", async () => {
   const modes: ReadonlyArray<[string, SessionAutonomyState]> = [
     ["normal", { mode: "normal", yolo: false }],
-    ["active goal", { mode: "normal", yolo: false, goal: { runID: "run_session_rail_live_fixes_fixture", text: "Finish audit", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 5 } }],
+    ["active goal", { mode: "normal", yolo: false, goal: { text: "Finish audit", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 5 } }],
     ["yolo", { mode: "normal", yolo: true }],
-    ["yolo with completed goal", { mode: "normal", yolo: true, goal: { runID: "run_session_rail_live_fixes_fixture", text: "Finish audit", status: "completed", iteration: 1, noProgress: 0, maxNoProgress: 5 } }],
-    ["yolo with stopped goal", { mode: "normal", yolo: true, goal: { runID: "run_session_rail_live_fixes_fixture", text: "Finish audit", status: "stopped", iteration: 1, noProgress: 0, maxNoProgress: 5 } }],
+    ["yolo with completed goal", { mode: "normal", yolo: true, goal: { text: "Finish audit", status: "completed", iteration: 1, noProgress: 0, maxNoProgress: 5 } }],
+    ["yolo with stopped goal", { mode: "normal", yolo: true, goal: { text: "Finish audit", status: "stopped", iteration: 1, noProgress: 0, maxNoProgress: 5 } }],
   ]
   const tops: number[] = []
 

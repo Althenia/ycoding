@@ -5,8 +5,8 @@ import {
   Question,
   QuestionID,
   Task,
-  TeamView,
   truncateUtf8,
+  ListAnchor,
   type Change,
   type NotificationType,
   type State,
@@ -18,19 +18,24 @@ import { EventV2 } from "../event"
 import { KeyedMutex } from "../effect/keyed-mutex"
 import { PermissionV2 } from "../permission"
 import { Hash } from "../util/hash"
+import { canonicalJSON } from "./context-manifest"
 import { Context, Effect, Layer, Schema } from "effect"
-import { and, asc, eq, inArray } from "drizzle-orm"
+import { SqlError } from "effect/unstable/sql/SqlError"
+import { and, asc, count, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm"
 import { SessionV2 } from "../session"
 import { SessionExecution } from "./execution"
+import { SessionAutonomy } from "./autonomy"
 import { SessionEvent } from "./event"
 import { SessionMessage } from "./message"
 import { SessionPermissionCeiling } from "./permission-ceiling"
 import { SessionRunnerModel } from "./runner/model"
 import { SessionSchema } from "./schema"
 import { SessionPendingTable, SessionTable, SessionTaskTable } from "./sql"
+import { isTerminal, readTeamView, renderTeamView, taskFromRow } from "./orchestration-view"
 
-const TeamViewBytes = 32 * 1024
-const terminalStates = new Set<State>(["cancelled", "completed", "failed", "lost"])
+export { isTerminal, readTeamView, renderTeamView }
+const PageSize = 10
+type DatabaseService = Database.Interface["db"]
 export { truncateUtf8 }
 export const failureText = (input: string) => truncateUtf8(input, 16 * 1024)
 
@@ -39,6 +44,165 @@ export const selectModel = (
   agent: Model.Ref | undefined,
   parent: Model.Ref | undefined,
 ) => spawn ?? agent ?? parent
+
+const taskRank = (state: State): ListAnchor["rank"] => {
+  if (state === "waiting") return 0
+  if (state === "starting") return 1
+  if (state === "running") return 2
+  if (state === "cancelling") return 3
+  return 4
+}
+
+const taskPriority = sql<number>`case ${SessionTaskTable.state}
+  when 'waiting' then 0
+  when 'starting' then 1
+  when 'running' then 2
+  when 'cancelling' then 3
+  else 4
+end`
+
+export type Page = {
+  readonly data: ReadonlyArray<Task>
+  readonly summary: {
+    readonly total: number
+    readonly active: number
+    readonly running: number
+    readonly waiting: number
+  }
+  readonly cursor: {
+    readonly previous?: ListAnchor
+    readonly next?: ListAnchor
+  }
+}
+
+export const page = Effect.fn("SessionOrchestration.page")(function* (
+  db: DatabaseService,
+  input: { readonly parentID: SessionSchema.ID; readonly limit?: number; readonly cursor?: ListAnchor },
+) {
+  const limit = Math.min(input.limit ?? PageSize, PageSize)
+  return yield* db
+    .transaction(() =>
+      Effect.gen(function* () {
+        const parent = yield* db
+          .select({ id: SessionTable.id })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, input.parentID))
+          .get()
+          .pipe(Effect.orDie)
+        if (!parent) return yield* new SessionV2.NotFoundError({ sessionID: input.parentID })
+
+        const summary = yield* db
+          .select({
+            total: count(),
+            active: sql<number>`coalesce(sum(case when ${SessionTaskTable.state} in ('starting', 'running', 'waiting', 'cancelling') then 1 else 0 end), 0)`,
+            running: sql<number>`coalesce(sum(case when ${SessionTaskTable.state} = 'running' then 1 else 0 end), 0)`,
+            waiting: sql<number>`coalesce(sum(case when ${SessionTaskTable.state} = 'waiting' then 1 else 0 end), 0)`,
+          })
+          .from(SessionTaskTable)
+          .where(eq(SessionTaskTable.parent_id, input.parentID))
+          .get()
+          .pipe(Effect.orDie)
+        const cursor = input.cursor
+        const previous = cursor?.direction === "previous"
+        const boundary = cursor
+          ? previous
+            ? or(
+                lt(taskPriority, cursor.rank),
+                and(eq(taskPriority, cursor.rank), gt(SessionTaskTable.time_updated, cursor.updated)),
+                and(
+                  eq(taskPriority, cursor.rank),
+                  eq(SessionTaskTable.time_updated, cursor.updated),
+                  lt(SessionTaskTable.session_id, cursor.sessionID),
+                ),
+              )
+            : or(
+                gt(taskPriority, cursor.rank),
+                and(eq(taskPriority, cursor.rank), lt(SessionTaskTable.time_updated, cursor.updated)),
+                and(
+                  eq(taskPriority, cursor.rank),
+                  eq(SessionTaskTable.time_updated, cursor.updated),
+                  gt(SessionTaskTable.session_id, cursor.sessionID),
+                ),
+              )
+          : undefined
+        const rows = yield* db
+          .select()
+          .from(SessionTaskTable)
+          .where(and(eq(SessionTaskTable.parent_id, input.parentID), boundary))
+          .orderBy(
+            previous ? desc(taskPriority) : asc(taskPriority),
+            previous ? asc(SessionTaskTable.time_updated) : desc(SessionTaskTable.time_updated),
+            previous ? desc(SessionTaskTable.session_id) : asc(SessionTaskTable.session_id),
+          )
+          .limit(limit + 1)
+          .all()
+          .pipe(Effect.orDie)
+        const hasMore = rows.length > limit
+        const data = (previous ? rows.slice(0, limit).toReversed() : rows.slice(0, limit)).map(taskFromRow)
+        const first = data[0]
+        const last = data.at(-1)
+        const previousCursor =
+          first && (previous ? hasMore : cursor !== undefined)
+            ? ListAnchor.make({
+                rank: taskRank(first.state),
+                updated: first.time.updated,
+                sessionID: first.sessionID,
+                direction: "previous",
+              })
+            : undefined
+        const nextCursor =
+          last && (previous ? cursor !== undefined : hasMore)
+            ? ListAnchor.make({
+                rank: taskRank(last.state),
+                updated: last.time.updated,
+                sessionID: last.sessionID,
+                direction: "next",
+              })
+            : undefined
+        return {
+          data,
+          summary: {
+            total: summary?.total ?? 0,
+            active: summary?.active ?? 0,
+            running: summary?.running ?? 0,
+            waiting: summary?.waiting ?? 0,
+          },
+          cursor: {
+            previous: previousCursor,
+            next: nextCursor,
+          },
+        }
+      }),
+    )
+    .pipe(Effect.catchTag("SqlError", Effect.die))
+})
+
+export const snapshot = Effect.fn("SessionOrchestration.snapshot")(function* (
+  db: DatabaseService,
+  parentID: SessionSchema.ID,
+) {
+  return yield* db
+    .transaction(() =>
+      Effect.gen(function* () {
+        const parent = yield* db
+          .select({ sequence: SessionTable.orchestration_revision })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, parentID))
+          .get()
+          .pipe(Effect.orDie)
+        if (!parent) return yield* new SessionV2.NotFoundError({ sessionID: parentID })
+        const versions = yield* db
+          .select({ sessionID: SessionTaskTable.session_id, revision: SessionTaskTable.revision })
+          .from(SessionTaskTable)
+          .where(eq(SessionTaskTable.parent_id, parentID))
+          .orderBy(asc(SessionTaskTable.session_id))
+          .all()
+          .pipe(Effect.orDie)
+        return { sequence: parent.sequence, digest: Hash.sha256(canonicalJSON(versions)) }
+      }),
+    )
+    .pipe(Effect.catchTag("SqlError", Effect.die))
+})
 
 export const identities = (parentID: SessionSchema.ID, messageID: SessionMessage.ID, callID: string) => {
   const digest = Hash.sha256(`${parentID}\0${messageID}\0${callID}`)
@@ -51,36 +215,6 @@ export const identities = (parentID: SessionSchema.ID, messageID: SessionMessage
     notification: (revision: number, type: NotificationType) =>
       SessionMessage.ID.make(`msg_task_notice_${Hash.sha256(`${digest}\0${revision}\0${type}`).slice(0, 24)}`),
   }
-}
-
-export const renderTeamView = (tasks: ReadonlyArray<Task>, maxBytes = TeamViewBytes) => {
-  const sorted = tasks
-    .map(
-      (task): Task => ({
-        ...task,
-        description: truncateUtf8(task.description, 4 * 1024),
-        progress: task.progress ? { ...task.progress, text: truncateUtf8(task.progress.text, 4 * 1024) } : undefined,
-        question: task.question ? { ...task.question, text: truncateUtf8(task.question.text, 8 * 1024) } : undefined,
-      }),
-    )
-    .toSorted((a, b) => {
-      const state = Number(terminalStates.has(a.state)) - Number(terminalStates.has(b.state))
-      if (state !== 0) return state
-      if (a.time.updated !== b.time.updated) return b.time.updated - a.time.updated
-      return String(a.sessionID).localeCompare(String(b.sessionID))
-    })
-  const prefix = "Current direct subagent TeamView (JSON data):\n"
-  const children = new Array<Task>()
-  for (const task of sorted) {
-    const view = TeamView.make({
-      children: [...children, task],
-      omitted: sorted.length - children.length - 1,
-    })
-    if (Buffer.byteLength(prefix + JSON.stringify(view)) > maxBytes) break
-    children.push(task)
-  }
-  const view = TeamView.make({ children, omitted: sorted.length - children.length })
-  return { view, text: prefix + JSON.stringify(view) }
 }
 
 export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("SessionOrchestration.NotFoundError", {
@@ -182,9 +316,12 @@ export interface Interface {
     childID: SessionSchema.ID,
   ) => Effect.Effect<Task, SessionV2.NotFoundError | NotFoundError | ForbiddenError>
   readonly launch: (input: LaunchInput) => Effect.Effect<Task, LaunchError>
-  readonly list: (
-    parentID: SessionSchema.ID,
-  ) => Effect.Effect<ReadonlyArray<Task>, SessionV2.NotFoundError>
+  readonly list: (parentID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<Task>, SessionV2.NotFoundError>
+  readonly page: (input: {
+    readonly parentID: SessionSchema.ID
+    readonly limit?: number
+    readonly cursor?: ListAnchor
+  }) => Effect.Effect<Page, SessionV2.NotFoundError>
   readonly send: (input: {
     readonly parentID: SessionSchema.ID
     readonly childID: SessionSchema.ID
@@ -207,15 +344,12 @@ export interface Interface {
     readonly parentID: SessionSchema.ID
     readonly childID: SessionSchema.ID
   }) => Effect.Effect<Task, ControlError>
-  readonly progress: (
-    childID: SessionSchema.ID,
-    text: string,
-  ) => Effect.Effect<Task, TaskNotFoundError | ConflictError>
+  readonly progress: (childID: SessionSchema.ID, text: string) => Effect.Effect<Task, TaskNotFoundError | ConflictError>
   readonly question: (
     childID: SessionSchema.ID,
     text: string,
     data?: Schema.Json,
-  ) => Effect.Effect<Question, TaskNotFoundError | ConflictError>
+  ) => Effect.Effect<{ readonly question: Question; readonly autoAnswered: boolean }, TaskNotFoundError | ConflictError>
   readonly settle: (
     childID: SessionSchema.ID,
     result:
@@ -223,9 +357,7 @@ export interface Interface {
       | { readonly type: "failed"; readonly error: string; readonly excerpt?: string }
       | { readonly type: "lost"; readonly excerpt?: string },
   ) => Effect.Effect<Task, TaskNotFoundError | ConflictError>
-  readonly background: (
-    childID: SessionSchema.ID,
-  ) => Effect.Effect<Task, TaskNotFoundError | ConflictError>
+  readonly background: (childID: SessionSchema.ID) => Effect.Effect<Task, TaskNotFoundError | ConflictError>
   readonly teamView: (
     parentID: SessionSchema.ID,
   ) => Effect.Effect<ReturnType<typeof renderTeamView>, SessionV2.NotFoundError>
@@ -250,25 +382,6 @@ export type AnswerError = ControlError | InvalidRequestError | QuestionNotFoundE
 
 export class Service extends Context.Service<Service, Interface>()("@ycoding/v2/SessionOrchestration") {}
 
-const taskFromRow = (row: typeof SessionTaskTable.$inferSelect): Task =>
-  Task.make({
-    sessionID: row.session_id,
-    parentID: row.parent_id,
-    description: row.description,
-    agent: AgentV2.ID.make(row.agent),
-    model: row.model,
-    background: row.background,
-    state: row.state,
-    progress:
-      row.progress === null || row.progress_time === null ? undefined : { text: row.progress, time: row.progress_time },
-    question:
-      row.question_id === null || row.question === null || row.question_time === null
-        ? undefined
-        : { id: row.question_id, text: row.question, data: row.question_data ?? undefined, time: row.question_time },
-    revision: row.revision,
-    time: { created: row.time_created, updated: row.time_updated },
-  })
-
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -276,6 +389,7 @@ const layer = Layer.effect(
     const events = yield* EventV2.Service
     const execution = yield* SessionExecution.Service
     const sessions = yield* SessionV2.Service
+    const autonomy = yield* SessionAutonomy.Service
     const locks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
 
     const task = Effect.fn("SessionOrchestration.task")(function* (childID: SessionSchema.ID) {
@@ -407,11 +521,12 @@ const layer = Layer.effect(
           .pipe(Effect.orDie)
         return rows.map(taskFromRow)
       }),
+      page: Effect.fn("SessionOrchestration.page")((input) => page(db, input)),
       send: Effect.fn("SessionOrchestration.send")((input) =>
         locks.withLock(input.childID)(
           Effect.gen(function* () {
             const row = yield* owned(input.parentID, input.childID)
-            if (row.state !== "running" && !terminalStates.has(row.state))
+            if (row.state !== "running" && !isTerminal(row.state))
               return yield* new ConflictError({ message: `Cannot send to task in ${row.state}` })
             yield* sessions
               .synthetic({
@@ -432,16 +547,18 @@ const layer = Layer.effect(
                 Effect.mapError((error) =>
                   error._tag === "Session.NotFoundError"
                     ? error
-                  : new ConflictError({ message: `Conflicting parent message for ${input.childID}` }),
+                    : new ConflictError({ message: `Conflicting parent message for ${input.childID}` }),
                 ),
               )
             const pending = yield* db
               .select({ id: SessionPendingTable.id })
               .from(SessionPendingTable)
-              .where(and(eq(SessionPendingTable.id, input.messageID), eq(SessionPendingTable.session_id, input.childID)))
+              .where(
+                and(eq(SessionPendingTable.id, input.messageID), eq(SessionPendingTable.session_id, input.childID)),
+              )
               .get()
               .pipe(Effect.orDie)
-            if (terminalStates.has(row.state)) {
+            if (isTerminal(row.state)) {
               if (!pending) return taskFromRow(row)
               yield* publish(input.childID, { type: "started" })
             }
@@ -500,7 +617,7 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             const row = yield* owned(input.parentID, input.childID)
             if (row.state === "cancelled") return taskFromRow(row)
-            if (row.state !== "running" && row.state !== "waiting")
+            if (row.state !== "starting" && row.state !== "running" && row.state !== "waiting")
               return yield* new ConflictError({ message: `Cannot cancel task in ${row.state}` })
             yield* publish(input.childID, { type: "cancel_requested" })
             yield* execution.interrupt(input.childID)
@@ -551,15 +668,43 @@ const layer = Layer.effect(
             if (row.state !== "running" || row.question_id !== null)
               return yield* new ConflictError({ message: `Cannot ask a question in ${row.state}` })
             const question = Question.make({
-              id: QuestionID.make(
-                `qst_${Hash.sha256(`${childID}\0${row.revision}\0${text}`).slice(0, 24)}`,
-              ),
+              id: QuestionID.make(`qst_${Hash.sha256(`${childID}\0${row.revision}\0${text}`).slice(0, 24)}`),
               text: truncateUtf8(text, 8 * 1024),
               data,
               time: Date.now(),
             })
+            if (yield* autonomy.canAutoAnswer(childID).pipe(Effect.mapError(() => new TaskNotFoundError({ childID })))) {
+              yield* sessions
+                .synthetic({
+                  id: identities(row.parent_id, row.parent_assistant_message_id, row.tool_call_id).answer(question.id),
+                  sessionID: childID,
+                  text: `Parent answer:\n${JSON.stringify({
+                    questionID: question.id,
+                    text: SessionAutonomy.AutomaticAnswer,
+                  })}`,
+                  description: "Autonomous subagent answer",
+                  metadata: {
+                    source: "subagent_parent",
+                    parentID: row.parent_id,
+                    childID,
+                    kind: "answer",
+                    questionID: question.id,
+                  },
+                  delivery: "steer",
+                  resume: false,
+                })
+                .pipe(
+                  Effect.mapError((error) =>
+                    error._tag === "Session.NotFoundError"
+                      ? new TaskNotFoundError({ childID })
+                      : new ConflictError({ message: `Conflicting autonomous answer for ${question.id}` }),
+                  ),
+                )
+              yield* execution.wake(childID)
+              return { question, autoAnswered: true }
+            }
             yield* publish(childID, { type: "question_asked", question })
-            return question
+            return { question, autoAnswered: false }
           }),
         ),
       ),
@@ -602,7 +747,7 @@ const layer = Layer.effect(
         ),
       ),
       teamView: Effect.fn("SessionOrchestration.teamView")(function* (parentID) {
-        return renderTeamView(yield* result.list(parentID))
+        return (yield* readTeamView(db, parentID)) ?? renderTeamView([])
       }),
       recover: Effect.gen(function* () {
         const active = yield* db
@@ -633,7 +778,7 @@ const layer = Layer.effect(
                   (latest.state !== "starting" &&
                     latest.state !== "running" &&
                     latest.state !== "cancelling" &&
-                    !terminalStates.has(latest.state))
+                    !isTerminal(latest.state))
                 )
                   return
                 if (latest.state === "cancelling") {
@@ -654,7 +799,7 @@ const layer = Layer.effect(
                   .limit(1)
                   .get()
                   .pipe(Effect.orDie)
-                if (terminalStates.has(latest.state)) {
+                if (isTerminal(latest.state)) {
                   if (!pending) return
                   yield* publish(latest.session_id, { type: "started" })
                   yield* execution.wake(latest.session_id)
@@ -684,5 +829,5 @@ const layer = Layer.effect(
 export const node = makeGlobalNode({
   service: Service,
   layer,
-  deps: [Database.node, EventV2.node, SessionExecution.node, SessionV2.node],
+  deps: [Database.node, EventV2.node, SessionAutonomy.node, SessionExecution.node, SessionV2.node],
 })

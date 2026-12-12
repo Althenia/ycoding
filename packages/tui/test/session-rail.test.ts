@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test"
 import {
   collapseSection,
   defaultExpanded,
+  EXPANDABLE_RAIL_SECTIONS,
   expandSection,
+  isExpandableRailSection,
   railPlacement,
   railWidth,
   resolveExpanded,
@@ -10,16 +12,70 @@ import {
 } from "../src/routes/session/rail"
 
 describe("rail default expansion", () => {
-  test("expands the sections that carry no header summary", () => {
-    expect(defaultExpanded({})).toEqual(["session", "context", "todo"])
+  test("expands only session context and todo by default", () => {
+    expect(defaultExpanded({})).toEqual([
+      "session",
+      "context",
+      "todo",
+    ])
   })
 
-  test("adds goal and autonomy while they are active", () => {
-    expect(defaultExpanded({ goal: true, autonomy: true })).toEqual(["session", "context", "goal", "autonomy", "todo"])
+  test("keeps goal and autonomy collapsed alongside the persistent sections", () => {
+    expect(defaultExpanded({ goal: true, autonomy: true })).toEqual([
+      "session",
+      "context",
+      "todo",
+    ])
   })
 
-  test("keeps every default section expanded", () => {
-    expect(defaultExpanded({ goal: true, autonomy: true })).toHaveLength(5)
+  test("keeps SHELLS collapsed while its composer surface is active", () => {
+    expect(defaultExpanded({ shellSurface: true, goal: true, autonomy: true })).toEqual([
+      "session",
+      "context",
+      "todo",
+    ])
+  })
+
+  test("keeps unrelated sections collapsed without broadening to operational ones", () => {
+    expect(defaultExpanded({ allExpanded: true })).toEqual([
+      "session",
+      "context",
+      "todo",
+    ])
+  })
+})
+
+describe("rail expandable sections", () => {
+  test("allows every section to expand", () => {
+    expect(EXPANDABLE_RAIL_SECTIONS).toEqual([
+      "session",
+      "context",
+      "todo",
+      "goal",
+      "autonomy",
+      "subagents",
+      "shells",
+      "skills",
+      "mcp",
+      "plugins",
+      "guardrails",
+      "lsp",
+    ])
+    for (const key of [
+      "session",
+      "context",
+      "todo",
+      "goal",
+      "autonomy",
+      "subagents",
+      "shells",
+      "skills",
+      "mcp",
+      "plugins",
+      "guardrails",
+      "lsp",
+    ] as const)
+      expect(isExpandableRailSection(key)).toBe(true)
   })
 })
 

@@ -209,6 +209,7 @@ function evidence(input: {
   readonly authorities?: ReadonlyArray<ContextManifest.AuthorityEvidence>
   readonly resourceAuthorities?: ReadonlyArray<ContextManifest.ToolResourceAuthority>
   readonly toolResults?: ReadonlyArray<ContextManifest.ToolResultEvidence>
+  readonly recentTail?: ReadonlyArray<ContextManifest.TargetSelector>
   readonly protectedTargets?: ReadonlyArray<ContextManifest.TargetSelector>
   readonly providerLinks?: ReadonlyArray<ContextManifest.ProviderLinkEvidence>
   readonly currentProtectedState?: ReadonlyArray<ContextManifest.ProtectedStateEntry>
@@ -221,6 +222,7 @@ function evidence(input: {
     authorities: input.authorities ?? [],
     resourceAuthorities: input.resourceAuthorities ?? [],
     toolResults: input.toolResults ?? [],
+    recentTail: input.recentTail ?? [],
     protectedTargets: input.protectedTargets ?? [],
     providerLinks: input.providerLinks ?? [],
     protectedState: input.currentProtectedState ?? protectedState,
@@ -326,17 +328,18 @@ describe("ContextManifest selector identity and canonical manifests", () => {
     const items = duplicateItems().map((item) => ({ ...item, tokens: 1_000 }))
     const boundary = items.at(-1)!
     const text = SessionSummaryToon.encode({
-      version: 1,
+      version: 2,
       through_sequence: boundary.terminalSeq,
       objective: "Continue the session",
+      in_progress: [],
+      pending: [],
+      blocked: [],
+      decision: [],
       current_state: "The selected boundary is checkpointed",
       facts: [],
-      decisions: [],
       preferences: [],
       constraints: [],
       completed: [],
-      pending: [],
-      blockers: [],
       unresolved: [],
       important_identifiers: [],
       continuation: "Use the checkpoint for earlier history",
@@ -355,30 +358,6 @@ describe("ContextManifest selector identity and canonical manifests", () => {
     expect(result.valid).toBe(true)
     if (!result.valid) return
     expect(result.manifest.summary?.coveredThrough).toEqual(result.manifest.coveredThrough)
-    expect(result.manifest.retainedTokens).toBeLessThan(result.manifest.inputTokens)
-  })
-
-  test("accepts opaque provider compaction without a local checkpoint", () => {
-    const items = duplicateItems().map((item) => ({ ...item, tokens: 1_000 }))
-    const runtime = evidence({ items })
-    const result = ContextManifest.validate({
-      candidate: decodeCandidate([]),
-      providerCompaction: {
-        provider: "openai",
-        modelID: "gpt-5.6",
-        output: [{ type: "compaction", encrypted_content: "opaque" }],
-      },
-      evidence: runtime,
-    })
-
-    expect(result.valid).toBe(true)
-    if (!result.valid) return
-    expect(result.manifest.summary).toBeUndefined()
-    expect(result.manifest.providerCompaction).toEqual({
-      provider: "openai",
-      modelID: "gpt-5.6",
-      output: [{ type: "compaction", encrypted_content: "opaque" }],
-    })
     expect(result.manifest.retainedTokens).toBeLessThan(result.manifest.inputTokens)
   })
 
@@ -797,8 +776,16 @@ describe("ContextManifest safety and lowering checks", () => {
     expect(issueCodes(result)).toContain("dependency_closure")
   })
 
-  test("rejects protected, post-boundary, and changed protected-state targets", () => {
+  test("rejects recent-tail, protected, post-boundary, and changed protected-state targets", () => {
     const fixture = duplicateFixture()
+    expect(
+      issueCodes(
+        ContextManifest.validate({
+          candidate: fixture.candidate,
+          evidence: { ...fixture.evidence, recentTail: [fixture.target] },
+        }),
+      ),
+    ).toContain("protected_recent_tail")
     expect(
       issueCodes(
         ContextManifest.validate({
@@ -1043,17 +1030,18 @@ describe("ContextManifest activation integration", () => {
         const fixture = yield* activationFixture(SessionSchema.ID.make("ses_manifest_model_checkpoint"))
         const summaryBoundary = fixture.items[0]!
         const text = SessionSummaryToon.encode({
-          version: 1,
+          version: 2,
           through_sequence: summaryBoundary.terminalSeq,
           objective: "Continue the current task",
+          in_progress: [],
+          pending: [],
+          blocked: [],
+          decision: [],
           current_state: "Earlier canonical messages are represented by this checkpoint",
           facts: [],
-          decisions: [],
           preferences: [],
           constraints: [],
           completed: [],
-          pending: [],
-          blockers: [],
           unresolved: [],
           important_identifiers: [],
           continuation: "Continue from the later canonical messages",
@@ -1085,6 +1073,7 @@ describe("ContextManifest activation integration", () => {
             authorities: [],
             resourceAuthorities: [],
             toolResults: [],
+            recentTail: [],
             protectedTargets: [],
             providerLinks: [],
             protectedState: fixture.protectedState,
@@ -1104,18 +1093,9 @@ describe("ContextManifest activation integration", () => {
         expect(model[0]?.id).toBe(SessionMessage.ID.make(`msg_compaction_${activation.manifestDigest}`))
         expect(model[0]?.time.created).toEqual(DateTime.makeUnsafe(current.timeActivated!))
         expect(model[0]?.type === "synthetic" ? model[0].text : "").toContain(text)
-        expect(model.slice(1).map((message) => message.id)).toEqual([
-          fixture.retained.id,
-          fixture.afterBoundary.id,
-        ])
+        expect(model.slice(1).map((message) => message.id)).toEqual([fixture.retained.id, fixture.afterBoundary.id])
         expect(repeated[0]?.id).toBe(model[0]?.id)
         expect(repeated[0]?.time.created).toEqual(model[0]?.time.created)
-
-        const durableCount = yield* SessionHistory.durableMessageCount(fixture.db, fixture.sessionID)
-        expect(durableCount).toBe(canonical.length)
-        expect(durableCount).toBeGreaterThan(
-          model.filter((message) => canonical.some((canonicalMessage) => canonicalMessage.id === message.id)).length,
-        )
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -1589,6 +1569,7 @@ const activationFixture = Effect.fnUntraced(function* (sessionID: SessionSchema.
       authorities: [],
       resourceAuthorities: [],
       toolResults: [],
+      recentTail: [],
       protectedTargets: [],
       providerLinks: [
         {

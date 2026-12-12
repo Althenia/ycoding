@@ -48,6 +48,7 @@ test("helper policy reads independent role models", () => {
     efficiency: {
       helper_models: {
         title: "openai/gpt-5-mini#low",
+        goal: "session",
         compaction: { main: "anthropic/claude-opus-5" },
       },
     },
@@ -56,6 +57,7 @@ test("helper policy reads independent role models", () => {
   expect(settings([new Config.Document({ type: "document", info })])).toMatchObject({
     models: {
       title: ref("openai", "gpt-5-mini", "low"),
+      goal: "session",
     },
     compactionScopes: {
       main: ref("anthropic", "claude-opus-5"),
@@ -71,6 +73,7 @@ test("compaction model selection uses the owner Session scope before the hidden 
   const policy = make(
     {
       titleMode: "local",
+      goalMode: "local",
       models: {},
       compactionScopes: { main, subagent },
     },

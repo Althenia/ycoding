@@ -3,6 +3,7 @@ import { GenerateHandler } from "./handlers/generate"
 import { MessageHandler } from "./handlers/message"
 import { ModelHandler } from "./handlers/model"
 import { ProviderHandler } from "./handlers/provider"
+import { ProviderUsageHandler } from "./handlers/provider-usage"
 import { SessionHandler } from "./handlers/session"
 import { PermissionHandler } from "./handlers/permission"
 import { FileSystemHandler } from "./handlers/fs"
@@ -29,6 +30,8 @@ import { ProjectCopyHandler } from "./handlers/project-copy"
 import { VcsHandler } from "./handlers/vcs"
 import { ProjectArtifactHandler } from "./handlers/project-artifact"
 import { EventFeed } from "./event-feed"
+import { BrowserHandler } from "./handlers/browser"
+import { IsolatedBrowserHandler } from "./handlers/isolated-browser"
 
 export const handlers = Layer.mergeAll(
   HealthHandler,
@@ -42,6 +45,7 @@ export const handlers = Layer.mergeAll(
   ModelHandler,
   GenerateHandler,
   ProviderHandler,
+  ProviderUsageHandler,
   IntegrationHandler,
   McpHandler,
   CredentialHandler,
@@ -60,4 +64,6 @@ export const handlers = Layer.mergeAll(
   ProjectCopyHandler,
   VcsHandler,
   ProjectArtifactHandler,
+  BrowserHandler,
+  IsolatedBrowserHandler,
 )

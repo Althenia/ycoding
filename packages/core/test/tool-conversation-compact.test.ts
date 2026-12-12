@@ -39,7 +39,7 @@ const advisorConfig = Config.Service.of({
 })
 
 describe("conversation compaction advisor scheduling", () => {
-  it.effect("schedules each soft pressure cycle once until escalation, material growth, or normal rearm", () => {
+  it.effect("ignores the helper and schedules each rising soft edge once with failure retry and normal rearm", () => {
     let attempts = 0
     let settled = false
     return advisorHarness(
@@ -59,6 +59,7 @@ describe("conversation compaction advisor scheduling", () => {
           yield* trigger("consider")
         }),
       (input) => {
+        expect(input.estimatedInputTokens).toBeGreaterThan(0)
         attempts += 1
         if (attempts === 1) return Effect.fail({ message: "No completed compaction boundary is available" })
         if (attempts === 3)
@@ -78,28 +79,18 @@ describe("conversation compaction advisor scheduling", () => {
     ).pipe(
       Effect.tap(({ calls }) =>
         Effect.sync(() => {
-          expect(calls).toEqual(["consider", "advised", "consider"])
+          expect(calls).toEqual(["consider", "consider", "advised", "consider"])
           expect(settled).toBe(false)
         }),
       ),
     )
   })
-
-  it.effect("admits advisory pressure from the context window before the safe input budget", () =>
-    advisorHarness(
-      (trigger, calls) =>
-        Effect.gen(function* () {
-          yield* trigger({ contextWindowTokens: 100, maxOutputTokens: 20, systemTokens: 70 })
-          expect(calls).toEqual(["consider"])
-        }),
-    ),
-  )
 })
 
 function advisorHarness(
   run: (
     trigger: (
-      pressure: Pressure,
+      level: "normal" | "consider" | "advised" | "mandatory",
       agent?: AgentV2.ID,
     ) => Effect.Effect<void, never, Scope.Scope>,
     calls: ReadonlyArray<"consider" | "advised">,
@@ -131,15 +122,14 @@ function advisorHarness(
       Effect.provideService(Config.Service, advisorConfig),
       Effect.provideService(PluginRuntime.Service, runtime),
     )
-    const trigger = (pressure: Pressure, agent?: AgentV2.ID) =>
+    const trigger = (level: "normal" | "consider" | "advised" | "mandatory", agent?: AgentV2.ID) =>
       Effect.gen(function* () {
-        const limits = resolveLimits(pressure)
         yield* catalog.transform((draft) =>
           draft.model.update(providerID, modelID, (model) => {
-            model.limit = limits
+            model.limit = { context: contextWindow(level), output: 0 }
           }),
         )
-        const event = advisorEvent(agent, resolveSystemTokens(pressure))
+        const event = advisorEvent(agent)
         yield* hooks.trigger("session", "context", event)
         expect(event.messages).toEqual([])
       })
@@ -148,25 +138,19 @@ function advisorHarness(
   })
 }
 
-function resolveLimits(pressure: Pressure) {
-  if (typeof pressure !== "string")
-    return { context: pressure.contextWindowTokens, output: pressure.maxOutputTokens }
-  if (pressure === "normal") return { context: 100, output: 0 }
-  if (pressure === "consider") return { context: 90, output: 0 }
-  if (pressure === "advised") return { context: 70, output: 0 }
-  return { context: 60, output: 0 }
+function contextWindow(level: "normal" | "consider" | "advised" | "mandatory") {
+  if (level === "normal") return 100
+  if (level === "consider") return 90
+  if (level === "advised") return 70
+  return 60
 }
 
-function resolveSystemTokens(pressure: Pressure) {
-  return typeof pressure === "string" ? 60 : pressure.systemTokens
-}
-
-function advisorEvent(agent = AgentV2.ID.make("build"), systemTokens = 60): SessionHooks["context"] {
+function advisorEvent(agent = AgentV2.ID.make("build")): SessionHooks["context"] {
   return {
     sessionID: advisorSessionID,
     agent,
     model: ModelV2.Ref.make({ providerID, id: modelID }),
-    system: [SystemPart.make("x".repeat(systemTokens * 4))],
+    system: [SystemPart.make("x".repeat(240))],
     messages: [],
     tools: {},
   }
@@ -191,11 +175,5 @@ type Compact = (input: {
   readonly id: SessionCompaction.ID
   readonly sessionID: SessionSchema.ID
   readonly trigger: "consider" | "advised"
+  readonly estimatedInputTokens: number
 }) => Effect.Effect<SessionCompaction.Admission | undefined, { readonly message: string }, Scope.Scope>
-
-type Pressure =
-  | "normal"
-  | "consider"
-  | "advised"
-  | "mandatory"
-  | { readonly contextWindowTokens: number; readonly maxOutputTokens: number; readonly systemTokens: number }

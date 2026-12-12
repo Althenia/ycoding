@@ -18,16 +18,22 @@ import { EOL, tmpdir } from "node:os"
 import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
 import { createStore } from "solid-js/store"
-import { MESSAGE_PAGE_LIMIT, sessionMemoryLines, useData, type DataSessionMemoryEstimate } from "../../context/data"
+import {
+  sessionMemoryLines,
+  useData,
+  type DataSessionCompactionLifecycle,
+  type DataSessionMemoryEstimate,
+} from "../../context/data"
 import { SplitBorder } from "../../ui/border"
 import { DialogSelect } from "../../ui/dialog-select"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner, SPINNER_FRAMES } from "../../component/spinner"
-import { useTheme } from "../../context/theme"
+import { ThemeContext, useTheme } from "../../context/theme"
 import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
 import type {
   ModelInfo,
+  SessionEventFileChangeInfo,
   SessionMessageInfo,
   SessionMessageAssistant,
   SessionMessageAssistantReasoning,
@@ -39,6 +45,7 @@ import type {
 } from "@ycoding-ai/client"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
+import { contextCompositionBar } from "../../util/provider-usage"
 import { FilePath } from "../../ui/file-path"
 import {
   canonicalToolName,
@@ -54,13 +61,26 @@ import { openEditor } from "../../editor"
 import { useDialog } from "../../ui/dialog"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import { DialogSessionSkills } from "../../component/dialog-session-skills"
+import { DialogSessionTerminals } from "../../component/dialog-session-terminals"
+import { SessionIsolatedBrowserCommand } from "../../component/dialog-session-browser"
 import { DialogProjectArtifacts } from "../../component/dialog-project-artifacts"
 import { DialogMessage } from "./dialog-message"
 import { DialogFork } from "./dialog-fork"
 import { DialogTimeline } from "./dialog-timeline"
 import { Sidebar } from "./sidebar"
 import { Composer } from "./composer"
-import { SubagentFooter } from "./subagent-footer"
+import { Footer } from "./footer"
+import { ProviderUsageCommand } from "./provider-usage"
+import {
+  hydrateSubagentPage,
+  navigateSubagentSibling,
+  subagentEconomics,
+  subagentSiblingEconomics,
+  SubagentFooter,
+} from "./subagent-footer"
+import { SubagentSiblingSwitcher } from "./subagent-sibling-switcher"
+import { SubagentEconomicsSurface } from "./subagent-economics"
+import { SubagentAnswerComposer, SubagentBlockedSurface } from "./subagent-blocked"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
@@ -71,6 +91,7 @@ import { projectedPromptInput } from "../../prompt/codec"
 import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
+import { GuardrailPrompt, activeGuardrail } from "./guardrail"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
@@ -86,6 +107,8 @@ import { Keymap, type KeymapCommand } from "../../context/keymap"
 import { usePathFormatter } from "../../context/path-format"
 import { useLocation } from "../../context/location"
 import {
+  compactionMessageTranscriptVisible,
+  compactionTranscriptVisible,
   createSessionRows,
   messageBoundaryIDs,
   resolveMessageJump,
@@ -95,28 +118,63 @@ import {
 } from "./rows"
 import { switchLabel } from "../../util/model"
 import { findMessageBoundary, messageNavigationSlack } from "./message-navigation"
+import { noticeSummary } from "./notice-summary"
 import { stringWidth } from "../../util/string-width"
 import {
   autonomyModeLabel,
   createSessionAutonomyRefreshGuard,
   currentSessionAutonomy,
   type SessionAutonomyResponse,
-  stripGoalCompletionMarker,
+  yoloLevel,
 } from "../../util/session-autonomy"
 import { promptSkillsFromMetadata, segmentPromptSkills } from "../../prompt/skill"
 import { sessionSkillContent } from "../../util/session-skills"
+import { Header, sessionRetryHeaderState, type SessionHeaderOperationalState, type SessionHeaderState } from "./header"
+import { railPlacement, railWidth } from "./rail"
+import { InlineDiff, inlineDiffGroups, parseInlineDiff, type InlineDiffFile, type InlineDiffGroup } from "./inline-diff"
+import { parseInlineCommandResult, type InlineCommandResult } from "./inline-command"
+import {
+  SessionActivityRow,
+  SessionActivitySpacer,
+  SessionToolActivityRow,
+  ToolLifecycleStatus,
+  toolLifecyclePresentation,
+  type ToolLifecycleInput,
+} from "./activity-row"
 
 addDefaultParsers(parsers.parsers)
 
 // Exclude temporary bottom space when measuring the real transcript height.
 const NAVIGATION_SLACK_ID = "session-navigation-slack"
 
+function SessionLoading() {
+  const { themeV2 } = useTheme()
+  const dimensions = useTerminalDimensions()
+  return (
+    <box
+      width={dimensions().width}
+      height={dimensions().height}
+      position="absolute"
+      top={0}
+      left={0}
+      flexDirection="column"
+      alignItems="center"
+      justifyContent="center"
+      backgroundColor={themeV2.background.default}
+    >
+      <box width={62} maxWidth="90%" flexDirection="column" alignItems="center" gap={1}>
+        <Spinner color={themeV2.text.subdued}>Waiting for server...</Spinner>
+        <text fg={themeV2.text.subdued}>Loading session...</text>
+      </box>
+    </box>
+  )
+}
+
 const context = createContext<{
   width: number
   sessionID: string
   thinkingMode: () => ThinkingMode
   showThinking: () => boolean
-  markdownMode: () => "source" | "rendered"
   groupExploration: () => boolean
   diffWrapMode: () => "word" | "none"
   models: () => ModelInfo[]
@@ -129,7 +187,16 @@ function use() {
   return ctx
 }
 
-export function Session() {
+export type SessionViewportState = {
+  scrollTop: number
+  follow: boolean
+  navigationMessage?: string
+  navigationSlack: number
+}
+
+export type SessionViewportStore = Map<string, SessionViewportState>
+
+export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const setEpilogue = useEpilogue()
   const clipboard = useClipboard()
   const writeExport = async (file: string, content: string) => {
@@ -138,6 +205,7 @@ export function Session() {
   }
   const pluginRuntime = usePluginRuntime()
   const route = useRouteData("session")
+  const mountedSessionID = route.sessionID
   const { navigate } = useRoute()
   const data = useData()
   const local = useLocal()
@@ -148,6 +216,20 @@ export function Session() {
   const promptRef = usePromptRef()
   const session = createMemo(() => data.session.get(route.sessionID))
   const messages = () => data.session.message.list(route.sessionID)
+  const [capturedChildIDs, setCapturedChildIDs] = createSignal<string[]>([])
+  let capturedChangesGeneration = 0
+  const capturedChanges = createMemo(() =>
+    capturedChangeFiles([
+      ...messages(),
+      ...capturedChildIDs().flatMap((sessionID) => data.session.message.list(sessionID)),
+    ]),
+  )
+  const durableCapturedChanges = createMemo(() => {
+    const compacted = messages().some((message) => message.type === "compaction" && message.status === "completed")
+    const completedAssistant = messages().some((message) => message.type === "assistant" && message.time.completed)
+    if (!compacted || completedAssistant) return []
+    return durableCapturedChangeFiles(data.session.fileChange.list(route.sessionID))
+  })
   const location = createMemo(() => session()?.location)
   const currentLocation = useLocation()
 
@@ -158,15 +240,33 @@ export function Session() {
     setEpilogue(sessionEpilogue({ title, sessionID: session()?.id }))
   })
   onCleanup(() => setEpilogue())
+  // Sessions whose pending permission and form state this view surfaces. A root view covers the
+  // whole family; a subagent view must still surface prompts for its own subtree, otherwise the
+  // subagent blocks invisibly until the Session is interrupted.
   const descendantSessionIDs = createMemo(() => {
-    if (session()?.parentID) return []
-    return data.session.family(route.sessionID).filter((id) => id !== route.sessionID)
+    const members = data.session.family(route.sessionID).filter((id) => id !== route.sessionID)
+    if (!session()?.parentID) return members
+    const visited = new Set([route.sessionID])
+    const collect = (parentID: string): string[] =>
+      members
+        .filter((id) => data.session.get(id)?.parentID === parentID && !visited.has(id))
+        .flatMap((id) => {
+          visited.add(id)
+          return [id, ...collect(id)]
+        })
+    return collect(route.sessionID)
   })
-  const permissions = createMemo(() => {
-    if (session()?.parentID) return []
-    return [route.sessionID, ...descendantSessionIDs()].flatMap(
+  const permissions = createMemo(() =>
+    [route.sessionID, ...descendantSessionIDs()].flatMap(
       (sessionID) => data.session.permission.list(sessionID) ?? [],
-    )
+    ),
+  )
+  const guardrails = createMemo(() => data.session.guardrail.list(route.sessionID))
+  const [guardrailReview, setGuardrailReview] = createSignal<string>()
+  const reviewingGuardrail = createMemo(() => guardrails().find((request) => request.id === guardrailReview()))
+  const activeGuardrailRequest = createMemo(() => activeGuardrail(guardrails(), guardrailReview()))
+  createEffect(() => {
+    if (guardrailReview() && !reviewingGuardrail()) setGuardrailReview(undefined)
   })
   const forms = createMemo(() => {
     const global = data.session.form.list("global", location()) ?? []
@@ -179,37 +279,100 @@ export function Session() {
     open: false,
     tab: undefined as string | undefined,
   })
-  const disabled = createMemo(() => permissions().length > 0 || forms().length > 0)
+  const disabled = createMemo(() => permissions().length > 0 || forms().length > 0 || guardrails().length > 0)
+
+  createEffect(() => {
+    if (disabled() && composer.open) setComposer("open", false)
+  })
+
+  const blockedReason = createMemo(() => {
+    if (guardrails().length > 0) return "Composer paused: guardrail review"
+    if (permissions().length > 0) return "Composer paused: permission review"
+    if (forms().length > 0) return "Composer paused: form input"
+    return undefined
+  })
+  const queuedPending = createMemo(() => data.session.pending.list(route.sessionID))
+  const runningShells = createMemo(() => {
+    const target = location()
+    if (!target) return 0
+    return data.shell.list(target).filter((shell) => shell.status === "running").length
+  })
+  const queuedNotice = createMemo(() => {
+    const count = queuedPending().length
+    if (count === 0) return undefined
+    if (data.session.status(route.sessionID) !== "idle" && runningShells() === 0) return undefined
+    return runningShells() > 0
+      ? `Queued: ${count} prompt${count === 1 ? "" : "s"} waiting on running shell`
+      : `Queued: ${count} prompt${count === 1 ? "" : "s"} waiting`
+  })
 
   const pending = createMemo(() => {
     const completed = messages().findLast((x) => x.type === "assistant" && x.time.completed)?.id
     return messages().findLast((x) => x.type === "assistant" && !x.time.completed && (!completed || x.id > completed))
       ?.id
   })
-
   const dimensions = useTerminalDimensions()
   const sidebar = createMemo(() => config.session?.sidebar ?? "auto")
   const [sidebarOpen, setSidebarOpen] = createSignal(false)
-  const thinkingMode = createMemo<ThinkingMode>(() => config.session?.thinking ?? "hide")
+  const thinkingMode = createMemo<ThinkingMode>(() => config.session?.thinking ?? "show")
   const showThinking = createMemo(() => true)
   const showScrollbar = createMemo(() => config.session?.scrollbar ?? false)
-  const markdownMode = createMemo(() => config.session?.markdown ?? "rendered")
   const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
   const groupExploration = createMemo(() => config.session?.grouping !== "none")
 
-  const wide = createMemo(() => dimensions().width > 120)
+  const wide = createMemo(() => railPlacement(dimensions().width) === "docked")
   const sidebarVisible = createMemo(() => {
     if (session()?.parentID) return false
     if (sidebarOpen()) return true
     if (sidebar() === "auto" && wide()) return true
     return false
   })
-  const contentWidth = createMemo(() => dimensions().width - (sidebarVisible() ? 42 : 0) - 4)
+  const contentWidth = createMemo(() => dimensions().width - (sidebarVisible() ? railWidth(dimensions().width) : 0) - 4)
   const models = createMemo(() => data.location.model.list(location()) ?? [])
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   const toast = useToast()
   const client = useClient()
+  const [sessionMessagesSynced, setSessionMessagesSynced] = createSignal(false)
+  createEffect(() => {
+    const sid = route.sessionID
+    const status = client.connection.status()
+    if (status !== "connected") {
+      setSessionMessagesSynced(false)
+      return
+    }
+    setSessionMessagesSynced(false)
+    void data.session.message.sync(sid)
+      .then(() => {
+        if (route.sessionID === sid && client.connection.status() === "connected") setSessionMessagesSynced(true)
+      })
+      .catch(() => undefined)
+  })
+  const sessionReady = createMemo(() => {
+    const s = data.session.get(route.sessionID)
+    if (!s) return false
+    const msgs = data.session.message.list(route.sessionID)
+    if (msgs === undefined) return false
+    if (!sessionMessagesSynced()) return false
+    const locReady = !!data.location.info(s.location)
+    if (!locReady) return false
+    if (client.connection.status() !== "connected") return false
+    return true
+  })
+  const [branch, setBranch] = createSignal<string>()
+  createEffect(
+    on([location, () => client.connection.status()], ([target, status]) => {
+      setBranch()
+      if (!target || status !== "connected") return
+      void client.api.vcs
+        .branch({ location: target })
+        .then((response) => {
+          if (location() !== target) return
+          setBranch(response.data.current)
+        })
+        .catch(() => undefined)
+    }),
+  )
   const [autonomyResponse, setAutonomyResponse] = createSignal<SessionAutonomyResponse>()
   const autonomyRefresh = createSessionAutonomyRefreshGuard()
   const autonomy = createMemo(() =>
@@ -220,18 +383,30 @@ export function Session() {
     setAutonomyResponse({ sessionID, state })
     return true
   }
-  const updateAutonomy = (input: { mode: "normal" | "yolo" } | { mode: "goal"; goal: string }) => {
+  const updateAutonomy = (input: { yolo?: number; goal?: string | null; maxNoProgress?: number }) => {
     const sessionID = route.sessionID
     autonomyRefresh.invalidate()
+    const payload = (() => {
+      if (input.yolo !== undefined && input.goal !== undefined)
+        return { yolo: input.yolo, goal: input.goal, ...(input.maxNoProgress !== undefined ? { maxNoProgress: input.maxNoProgress } : {}) } as const
+      if (input.yolo !== undefined) return { yolo: input.yolo } as const
+      if (input.goal !== undefined) return { goal: input.goal, ...(input.maxNoProgress !== undefined ? { maxNoProgress: input.maxNoProgress } : {}) } as const
+      return undefined
+    })()
+    if (!payload) return
     void client.api.session.autonomy
-      .set({ sessionID, payload: input })
+      .set({ sessionID, payload } as never)
       .then((state) => {
         if (!acceptAutonomy(sessionID, state)) return
         toast.show({ message: `${autonomyModeLabel(state)} mode activated`, variant: "success", duration: 3000 })
         dialog.clear()
       })
       .catch((error) =>
-        toast.show({ message: `Failed to change session mode: ${errorMessage(error)}`, variant: "error", duration: 5000 }),
+        toast.show({
+          message: `Failed to change session mode: ${errorMessage(error)}`,
+          variant: "error",
+          duration: 5000,
+        }),
       )
   }
   const refreshAutonomy = (sessionID: string) => {
@@ -267,29 +442,184 @@ export function Session() {
     data.on("session.execution.interrupted", settledAutonomy),
   ]
   onCleanup(() => autonomySubscriptions.forEach((unsubscribe) => unsubscribe()))
-  const autoApproved = new Set<string>()
-  createEffect(() => {
-    if (local.permission.mode !== "auto") return
-    permissions().forEach((request) => {
-      if (autoApproved.has(request.id)) return
-      autoApproved.add(request.id)
-      void client.api.permission
-        .reply({
-          sessionID: request.sessionID,
-          reply: "once",
-          requestID: request.id,
-        })
-        .catch((error) => {
-          autoApproved.delete(request.id)
-          toast.error(error)
-        })
-    })
+  const operationalHeaderState = createMemo<SessionHeaderOperationalState>(() => {
+    const lastAssistant = messages().findLast((item): item is SessionMessageAssistant => item.type === "assistant")
+    const retry = sessionRetryHeaderState(lastAssistant)
+    if (retry) return retry
+    const parentID = session()?.parentID
+    const child = parentID
+      ? data.session.subagent.page(parentID)?.data.find((task) => task.sessionID === route.sessionID)
+      : undefined
+    if (child?.state === "waiting" && child.question)
+      return {
+        type: "awaiting-input",
+        count: 1,
+        elapsed: session() ? (Date.now() - session()!.time.created) / 1000 : undefined,
+      } as const
+    const message = messages().findLast((item) => item.type === "assistant" && !item.time.completed)
+    if (message?.type === "assistant") {
+      const tool = message.content.find(
+        (part) => part.type === "tool" && (part.state.status === "streaming" || part.state.status === "running"),
+      )
+      if (tool?.type === "tool") return { type: "tool-running", startedAt: tool.time.created } as const
+      if (message.content.some((part) => part.type === "reasoning"))
+        return { type: "thinking", startedAt: message.time.created } as const
+      return { type: "working", startedAt: message.time.created } as const
+    }
+    // Durable execution status is the only truth about a running Session. Deriving readiness from
+    // messages alone reported "ready" while a drain worked between steps, with no open assistant
+    // message, so the header invited a prompt the Session could not take yet.
+    if (data.session.status(route.sessionID) === "running") return { type: "working" } as const
+    const latest = messages().findLast((item) => item.type === "assistant")
+    if (latest?.type === "assistant" && latest.error?.type.startsWith("provider."))
+      return { type: "provider-error", message: safeProviderErrorMessage(latest.error.message) } as const
+    const waiting = data.session.subagent.summary(route.sessionID)?.active ?? 0
+    if (waiting) return { type: "waiting", count: waiting } as const
+    return { type: "ready" } as const
   })
+  const headerState = createMemo<SessionHeaderState>(() => {
+    const state = operationalHeaderState()
+    const raw = (autonomy() as unknown as { yolo?: unknown }).yolo
+    const level = typeof raw === "number" ? raw : raw === true ? 2 : 0
+    const goalActive = autonomy().goal?.status === "active"
+    if (level === 0 && !goalActive) return state
+    return { type: "autonomy", yolo: level, goalActive, state }
+  })
+  const headerMessage = createMemo(() => {
+    const message = messages().findLast((item) => item.type === "assistant")
+    return message?.type === "assistant" ? message : undefined
+  })
+  const headerModel = createMemo(() => {
+    const model = session()?.model ?? headerMessage()?.model
+    if (!model) return
+    const info = models().find((item) => item.providerID === model.providerID && item.id === model.id)
+    const name = info?.name ?? Locale.titlecase(model.id.replaceAll("-", " "))
+    return `${model.providerID}/${name}`
+  })
+  const headerVariant = createMemo(() => session()?.model?.variant ?? headerMessage()?.model.variant)
+  const pendingHeaderModel = createMemo(() => {
+    const selected = local.model.current()
+    if (!selected) return undefined
+    const info = models().find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
+    const name = info?.name ?? Locale.titlecase(selected.modelID.replaceAll("-", " "))
+    return `${selected.providerID}/${name}`
+  })
+  const pendingHeaderVariant = createMemo(() => local.model.variant.current())
+  const headerAgent = createMemo(() => {
+    const agent = session()?.agent ?? headerMessage()?.agent
+    return agent ? Locale.titlecase(agent) : undefined
+  })
+  const pendingHeaderAgent = createMemo(() => {
+    const agent = local.agent.current()
+    return agent?.name ?? (agent ? Locale.titlecase(agent.id) : undefined)
+  })
+  const parentID = createMemo(() => session()?.parentID)
+  const btw = createMemo(() => Boolean(session()?.parentID && session()?.agent === "btw"))
+  const parent = createMemo(() => (parentID() ? data.session.get(parentID()!) : undefined))
+  const siblings = createMemo(() => {
+    const parent = parentID()
+    if (!parent) return []
+    const tasks = data.session.subagent.page(parent)?.data ?? []
+    if (session()?.agent === "btw") return tasks
+    // include btw child sessions created via session.create for navigation
+    const btw = data.session
+      .list()
+      .filter((s) => s.parentID === parent && s.agent === "btw")
+      .map((s) => ({ sessionID: s.id, agent: s.agent, state: "running" as const, title: s.title })) as unknown as typeof tasks
+    return [...tasks, ...btw]
+  })
+  const currentTask = createMemo(() => siblings().find((task) => task.sessionID === route.sessionID))
+  createEffect(
+    on([() => session()?.id, parentID, () => client.connection.status()], ([sessionID, parent, status]) => {
+      if (!sessionID || !parent || status !== "connected") return
+      void hydrateSubagentPage({
+        pagination: data.session.subagent,
+        parentID: parent,
+        currentSessionID: sessionID,
+      }).catch(() => undefined)
+    }),
+  )
+  const navigateSibling = (direction: -1 | 1) => {
+    const parent = parentID()
+    if (!parent) return
+    void navigateSubagentSibling({
+      pagination: data.session.subagent,
+      parentID: parent,
+      currentSessionID: route.sessionID,
+      direction,
+    })
+      .then((sibling) => {
+        if (sibling) navigate({ type: "session", sessionID: sibling })
+      })
+      .catch(toast.error)
+  }
+  const assistantIdentity = createMemo(() => {
+    if (!session()?.parentID) return { label: "YCODING", subagent: false }
+    if (session()?.agent === "btw") return { label: "BTW SIDE CHAT", subagent: true }
+    return {
+      label: `${(currentTask()?.agent ?? session()?.title ?? "Subagent").toUpperCase()} SUBAGENT`,
+      subagent: true,
+    }
+  })
+  const economics = createMemo(() =>
+    subagentEconomics(session(), data.session.diagnostics.get(route.sessionID), parent()?.title),
+  )
+  const blockedQuestion = createMemo(() =>
+    currentTask()?.state === "waiting" ? currentTask()?.question?.text : undefined,
+  )
+  const blockedBody = createMemo(() => {
+    const message = messages().findLast((item) => item.type === "assistant")
+    if (message?.type !== "assistant") return undefined
+    return message.content.find((part) => part.type === "text")?.text
+  })
+  const blockedActivity = createMemo(() => currentTask()?.description)
   const editor = useEditorContext()
   const rows = createSessionRows(() => route.sessionID)
+  createEffect(
+    on(
+      [() => route.sessionID, () => session()?.parentID, () => client.connection.status()],
+      ([sessionID, parentID, status]) => {
+        const generation = ++capturedChangesGeneration
+        if (parentID || status !== "connected") {
+          setCapturedChildIDs([])
+          return
+        }
+        void (async () => {
+          await data.session.subagent.sync(sessionID)
+          const children = await data.session.subagent.completed(sessionID)
+          await Promise.all(children.map((child) => data.session.message.sync(child.sessionID)))
+          if (generation === capturedChangesGeneration) setCapturedChildIDs(children.map((child) => child.sessionID))
+        })().catch(() => undefined)
+      },
+    ),
+  )
+  createEffect(
+    on(
+      [
+        () => route.sessionID,
+        () => messages().some((message) => message.type === "compaction" && message.status === "completed"),
+        () => messages().some((message) => message.type === "assistant" && message.time.completed),
+      ],
+      ([sessionID, compacted, completedAssistant]) => {
+        if (!compacted || completedAssistant) return
+        void data.session.fileChange.sync(sessionID).catch(() => undefined)
+      },
+    ),
+  )
   const boundaries = createMemo(() => messageBoundaryIDs(rows, messages()))
+  const MAX_MOUNTED_ROWS = 400
+  const mountedRows = createMemo(() =>
+    rows.length > MAX_MOUNTED_ROWS ? rows.slice(rows.length - MAX_MOUNTED_ROWS) : rows.slice(),
+  )
+  const mountedBoundaries = createMemo(() => {
+    const all = boundaries()
+    const count = mountedRows().length
+    return count >= all.length ? all.slice() : all.slice(all.length - count)
+  })
+  const hiddenCount = createMemo(() => rows.length - mountedRows().length)
   const [navigationMessage, setNavigationMessage] = createSignal<string>()
   const [navigationSlack, setNavigationSlack] = createSignal(0)
+  const [restoringViewport, setRestoringViewport] = createSignal(props.viewports?.get(mountedSessionID)?.follow === false)
 
   const clearMessageNavigation = () => {
     setNavigationSlack(0)
@@ -320,7 +650,9 @@ export function Session() {
     void (async () => {
       await Promise.all([
         data.session.sync(sessionID),
+        data.session.message.sync(sessionID),
         data.session.permission.sync(sessionID),
+        data.session.guardrail.sync(sessionID),
         data.session.form.sync(sessionID),
       ])
       const info = data.session.get(sessionID)
@@ -334,7 +666,7 @@ export function Session() {
         return
       }
       editor.reconnect(info.location.directory)
-      if (route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
+      restoreViewport(sessionID)
     })().catch((error) => {
       if (route.sessionID !== sessionID) return
       toast.show({
@@ -348,6 +680,32 @@ export function Session() {
 
   let seeded = false
   let scroll: ScrollBoxRenderable
+  const restoreViewport = (sessionID: string) => {
+    const saved = props.viewports?.get(sessionID)
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (route.sessionID !== sessionID || !scroll || scroll.isDestroyed || !rows.length) return
+        if (saved && !saved.follow) {
+          setNavigationSlack(saved.navigationSlack)
+          setNavigationMessage(saved.navigationMessage)
+          scroll.scrollTo(saved.scrollTop)
+          setRestoringViewport(false)
+          return
+        }
+        clearMessageNavigation()
+        scroll.scrollTo(scroll.scrollHeight)
+      })
+    })
+  }
+  onCleanup(() => {
+    if (!props.viewports || !scroll || scroll.isDestroyed) return
+    props.viewports.set(mountedSessionID, {
+      scrollTop: scroll.scrollTop,
+      follow: !navigationMessage() && scroll.scrollTop >= Math.max(0, scroll.scrollHeight - scroll.viewport.height) - 1,
+      navigationMessage: navigationMessage(),
+      navigationSlack: navigationSlack(),
+    })
+  })
   let prompt: PromptRef | undefined
   const bind = (r: PromptRef | undefined) => {
     prompt = r
@@ -359,7 +717,7 @@ export function Session() {
   const dialog = useDialog()
   const renderer = useRenderer()
   const unavailable = (feature: string) => {
-    toast.show({ message: `${feature} is not implemented for V2 sessions yet`, variant: "error", duration: 5000 })
+    toast.show({ message: `${feature} is not implemented for sessions yet`, variant: "error", duration: 5000 })
     dialog.clear()
   }
 
@@ -423,7 +781,10 @@ export function Session() {
     })
       .then((result) => {
         if (result !== "missing") return
-        toast.show({ message: "Message is no longer available. Retry timeline after history reload.", variant: "error" })
+        toast.show({
+          message: "Message is no longer available. Retry timeline after history reload.",
+          variant: "error",
+        })
       })
       .catch((error) => toast.error(error))
   }
@@ -431,7 +792,7 @@ export function Session() {
   function toBottom() {
     clearMessageNavigation()
     setTimeout(() => {
-      if (!scroll || scroll.isDestroyed) return
+      if (!scroll || scroll.isDestroyed || !rows.length) return
       scroll.scrollTo(scroll.scrollHeight)
     }, 50)
   }
@@ -566,7 +927,7 @@ export function Session() {
       id: "session.skills",
       group: "Session",
       run: () => {
-        dialog.replace(() => <DialogSessionSkills sessionID={route.sessionID} />)
+        dialog.replace(() => <DialogSessionSkills sessionID={route.sessionID} location={location()} />)
       },
     },
     {
@@ -596,18 +957,39 @@ export function Session() {
       },
     },
     {
-      title: `Set mode: Normal${autonomy().mode === "normal" ? " (active)" : ""}`,
-      id: "session.autonomy.normal",
-      group: "Session",
-      slash: { name: "normal" },
-      run: () => updateAutonomy({ mode: "normal" }),
-    },
-    {
-      title: `Set mode: YOLO${autonomy().mode === "yolo" ? " (active)" : ""}`,
-      id: "session.autonomy.yolo",
+      title: (() => {
+        const lvl = yoloLevel(autonomy() as unknown as { yolo?: unknown })
+        return `YOLO: ${lvl > 0 ? `${lvl} on` : "off"} (cycle 0→1→2→3, /yolo 0|1|2|3)`
+      })(),
+      id: "session.autonomy.yolo.toggle",
       group: "Session",
       slash: { name: "yolo" },
-      run: () => updateAutonomy({ mode: "yolo" }),
+      run: (input?: string) => {
+        const token = input?.trim().split(/\s+/)[0]
+        const parsed = token !== undefined && token !== "" ? Number.parseInt(token, 10) : Number.NaN
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 3) {
+          updateAutonomy({ yolo: parsed as 0 | 1 | 2 | 3 })
+          return
+        }
+        const lvl = yoloLevel(autonomy() as unknown as { yolo?: unknown })
+        const next = ((lvl + 1) % 4) as 0 | 1 | 2 | 3
+        updateAutonomy({ yolo: next })
+      },
+    },
+    {
+      title: autonomy().goal?.status === "active" ? "Goal: on (toggle off)" : "Goal: off (toggle on)",
+      id: "session.autonomy.goal.toggle",
+      group: "Session",
+      run: () => {
+        const isActive = autonomy().goal?.status === "active"
+        if (isActive) {
+          updateAutonomy({ goal: null })
+        } else {
+          const existing = autonomy().goal?.text
+          const text = existing?.trim() || "Autonomous goal"
+          updateAutonomy({ goal: text })
+        }
+      },
     },
     {
       title: "Compact session",
@@ -618,7 +1000,7 @@ export function Session() {
         aliases: ["summarize"],
       },
       run: () => {
-        void client.api.session.compact({ sessionID: route.sessionID })
+        void client.api.session.compact({ sessionID: route.sessionID }).catch(toast.error)
         dialog.clear()
       },
     },
@@ -887,17 +1269,7 @@ export function Session() {
                     return JSON.stringify({ info: sessionData, events }, null, 2) + EOL
                   }
 
-                  const messages: unknown[] = []
-                  let cursor: string | undefined
-                  do {
-                    const page = await client.api.message.list(
-                      cursor
-                        ? { sessionID: sessionData.id, limit: MESSAGE_PAGE_LIMIT, cursor }
-                        : { sessionID: sessionData.id, limit: MESSAGE_PAGE_LIMIT, order: "asc" },
-                    )
-                    messages.push(...page.data)
-                    cursor = page.data.length ? (page.cursor.next ?? undefined) : undefined
-                  } while (cursor)
+                  const messages = await client.api.message.list({ sessionID: sessionData.id })
                   return JSON.stringify({ info: sessionData, messages }, null, 2) + EOL
                 })()
 
@@ -921,6 +1293,17 @@ export function Session() {
       },
     },
     {
+      title: "Inspect Session terminal",
+      id: "session.terminal.inspect",
+      group: "Session",
+      enabled: !!session(),
+      run: () => {
+        const owner = session()
+        if (!owner) return
+        dialog.replace(() => <DialogSessionTerminals sessionID={owner.id} location={owner.location} />)
+      },
+    },
+    {
       title: "Background blocking tools",
       id: "session.background",
       group: "Session",
@@ -935,8 +1318,11 @@ export function Session() {
       id: "session.child.first",
       group: "Session",
       run: () => {
-        if (composer.open || session()?.parentID) setComposer("open", false)
-        else setComposer("open", true)
+        if (disabled() || composer.open || (session()?.parentID && !btw())) {
+          setComposer("open", false)
+        } else {
+          setComposer({ open: true, tab: "subagents" })
+        }
         dialog.clear()
       },
     },
@@ -963,7 +1349,9 @@ export function Session() {
       group: "Session",
       palette: undefined,
       enabled: !!session()?.parentID,
-      run: () => unavailable("Subagent navigation"),
+      run: () => {
+        navigateSibling(1)
+      },
     },
     {
       title: "Previous subagent",
@@ -971,7 +1359,9 @@ export function Session() {
       group: "Session",
       palette: undefined,
       enabled: !!session()?.parentID,
-      run: () => unavailable("Subagent navigation"),
+      run: () => {
+        navigateSibling(-1)
+      },
     },
   ])
 
@@ -1001,100 +1391,166 @@ export function Session() {
     bindings: [...baseAndUnfocusedCommands, ...baseCommands()].map((command) => command.id),
   }))
 
-  // snap to bottom when session changes
-  createEffect(on(() => route.sessionID, toBottom))
-  createEffect(
-    on(
-      () => route.sessionID,
-      () => {
-        setComposer("open", false)
-        clearMessageNavigation()
-      },
-    ),
-  )
-
   return (
-    <context.Provider
-      value={{
-        get width() {
-          return contentWidth()
-        },
-        sessionID: route.sessionID,
-        thinkingMode,
-        showThinking,
-        markdownMode,
-        groupExploration,
-        diffWrapMode,
-        models,
-        config,
-      }}
-    >
-      <SessionMemoryCommand sessionID={route.sessionID} />
+    <Show when={sessionReady()} fallback={<SessionLoading />}>
+      <context.Provider
+        value={{
+          get width() {
+            return contentWidth()
+          },
+          sessionID: route.sessionID,
+          thinkingMode,
+          showThinking,
+          groupExploration,
+          diffWrapMode,
+          models,
+          config,
+        }}
+      >
+        <SessionMemoryCommand sessionID={route.sessionID} />
+        <Show when={location()}>
+          {(ownerLocation) => <SessionIsolatedBrowserCommand sessionID={route.sessionID} location={ownerLocation()} />}
+        </Show>
+        <ProviderUsageCommand />
+        <Header
+        path={location()?.directory}
+        branch={branch()}
+        agent={headerAgent()}
+        pendingAgent={pendingHeaderAgent()}
+        model={headerModel()}
+        variant={headerVariant()}
+        pendingModel={pendingHeaderModel()}
+        pendingVariant={pendingHeaderVariant()}
+        state={headerState()}
+        subagent={!!session()?.parentID}
+      />
       <box flexDirection="row" flexGrow={1} minHeight={0}>
-        <box flexGrow={1} minHeight={0} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1}>
+        <box flexGrow={1} minHeight={0}>
           <Show when={session()}>
-            <scrollbox
-              ref={(r) => (scroll = r)}
-              viewportOptions={{
-                paddingRight: showScrollbar() ? 1 : 0,
-              }}
-              verticalScrollbarOptions={{
-                paddingLeft: 1,
-                visible: showScrollbar(),
-                trackOptions: {
-                  backgroundColor: themeV2.raise(themeV2.background.surface.offset),
-                  foregroundColor: themeV2.border.default,
-                },
-              }}
-              stickyScroll={!navigationMessage()}
-              stickyStart="bottom"
-              flexGrow={1}
-              scrollAcceleration={scrollAcceleration()}
-            >
-              <For each={rows}>
-                {(row, index) => (
-                  <SessionRowView
-                    row={row}
-                    message={(messageID) => data.session.message.get(route.sessionID, messageID)}
-                    boundaryID={boundaries()[index()]}
-                    history={(placeholder) => {
-                      if (placeholder.state === "loading") return
-                      if (placeholder.state === "expanded") {
-                        data.session.message.collapse(route.sessionID)
-                        return
+            <box flexGrow={1} minHeight={0} paddingLeft={2} paddingRight={2} gap={1}>
+              <Show when={session()?.parentID}>
+                <SubagentSiblingSwitcher />
+              </Show>
+              <Show when={hiddenCount() > 0}>
+                <box paddingLeft={1} flexShrink={0}>
+                  <text fg={themeV2.text.subdued}>
+                    {hiddenCount()} older rows hidden — scroll history is capped at {MAX_MOUNTED_ROWS} mounted rows
+                  </text>
+                </box>
+              </Show>
+              <scrollbox
+                ref={(r) => {
+                  scroll = r
+                }}
+                viewportOptions={{
+                  paddingRight: showScrollbar() ? 1 : 0,
+                }}
+                verticalScrollbarOptions={{
+                  paddingLeft: 1,
+                  visible: showScrollbar(),
+                  trackOptions: {
+                    backgroundColor: themeV2.raise(themeV2.background.surface.offset),
+                    foregroundColor: themeV2.border.default,
+                  },
+                }}
+                stickyScroll={rows.length > 0 && !navigationMessage() && !restoringViewport()}
+                stickyStart="bottom"
+                marginTop={session()?.parentID ? 1 : 0}
+                flexGrow={1}
+                scrollAcceleration={scrollAcceleration()}
+              >
+                <Show when={blockedQuestion()}>
+                  {(question) => (
+                    <SubagentBlockedSurface
+                      title={session()?.title ?? "Subagent"}
+                      body={blockedBody()}
+                      activity={blockedActivity()}
+                      blockedAt={currentTask()?.question?.time}
+                      question={question()}
+                    />
+                  )}
+                </Show>
+                <For each={mountedRows()}>
+                  {(row, index) => (
+                    <SessionRowView
+                      row={row}
+                      message={(messageID) => data.session.message.get(route.sessionID, messageID)}
+                      compaction={(jobID) => data.session.compaction.get(route.sessionID, jobID)}
+                      compactions={() => data.session.compaction.list(route.sessionID)}
+                      assistantIdentity={assistantIdentity()}
+                      boundaryID={mountedBoundaries()[index()]}
+                      width={contentWidth()}
+                      hidden={!!blockedQuestion()}
+                      running={data.session.status(route.sessionID) === "running"}
+                      guardrail={(requestID) => setGuardrailReview(requestID)}
+                      subagent={(sessionID) => navigate({ type: "session", sessionID })}
+                      capturedChanges={
+                        row.type === "assistant-footer" &&
+                        row.messageID ===
+                          messages().findLast((message) => message.type === "assistant" && message.time.completed)?.id
+                          ? capturedChanges()
+                          : undefined
                       }
-                      void data.session.message
-                        .expand(route.sessionID, placeholder.cursor)
-                        .catch((error) => toast.error(error))
-                    }}
+                      durableCapturedChanges={
+                        row.type === "compaction" ||
+                        (row.type === "message" && data.session.message.get(route.sessionID, row.messageID)?.type === "compaction")
+                          ? durableCapturedChanges()
+                          : undefined
+                      }
+                    />
+                  )}
+                </For>
+                <BackgroundToolHint messages={messages()} />
+                <Show when={session()?.revert?.messageID}>
+                  <RevertMessage
+                    count={
+                      messages().filter(
+                        (message) => message.id >= session()!.revert!.messageID && message.type === "user",
+                      ).length
+                    }
+                    files={session()!.revert!.files ?? []}
                   />
-                )}
-              </For>
-              <BackgroundToolHint messages={messages()} />
-              <Show when={session()?.revert?.messageID}>
-                <RevertMessage
-                  count={
-                    messages().filter(
-                      (message) => message.id >= session()!.revert!.messageID && message.type === "user",
-                    ).length
-                  }
-                  files={session()!.revert!.files ?? []}
-                />
-              </Show>
-              <Show when={navigationSlack()}>
-                {(height) => <box id={NAVIGATION_SLACK_ID} height={height()} flexShrink={0} />}
-              </Show>
-            </scrollbox>
-            <box flexShrink={0}>
+                </Show>
+                <Show when={navigationSlack()}>
+                  {(height) => <box id={NAVIGATION_SLACK_ID} height={height()} flexShrink={0} />}
+                </Show>
+              </scrollbox>
+            </box>
+            <box
+              flexShrink={0}
+              paddingBottom={
+                forms().length > 0 || permissions().length > 0 || guardrails().length > 0
+                  ? 0
+                  : Math.max(1, Math.min(4, Math.floor(dimensions().height / 16)))
+              }
+            >
               <PluginSlot name="session.composer.top" input={{ sessionID: route.sessionID }} />
+              <Show when={blockedReason()}>
+                {(reason) => (
+                  <box paddingLeft={1} flexShrink={0}>
+                    <text fg={themeV2.text.subdued}>{reason()}</text>
+                  </box>
+                )}
+              </Show>
+              <Show when={!blockedReason() && queuedNotice()}>
+                {(notice) => (
+                  <box paddingLeft={1} flexShrink={0}>
+                    <text fg={themeV2.text.subdued}>{notice()}</text>
+                  </box>
+                )}
+              </Show>
               <Composer
                 sessionID={route.sessionID}
-                open={composer.open || (!!session()?.parentID && forms().length === 0)}
-                defaultTab={composer.tab ?? (session()?.parentID ? "subagents" : undefined)}
+                open={composer.open}
+                defaultTab={composer.tab}
                 onClose={() => setComposer("open", false)}
+                prompt={composer.open && !disabled() ? sessionPrompt() : undefined}
               />
               <Switch>
-                <Match when={composer.open || (!!session()?.parentID && forms().length === 0)}>{null}</Match>
+                <Match when={blockedQuestion()}>
+                  <SubagentAnswerComposer sessionID={route.sessionID} branch={branch()} />
+                </Match>
+                <Match when={activeGuardrailRequest()}>{(request) => <GuardrailPrompt request={request()} />}</Match>
                 <Match when={permissions().length > 0}>
                   <Show when={permissions()[0]?.id} keyed>
                     {(_) => {
@@ -1113,41 +1569,19 @@ export function Session() {
                     }}
                   </Show>
                 </Match>
-                <Match when={!disabled()}>
-                  <pluginRuntime.Slot
-                    name="session_prompt"
-                    mode="replace"
-                    session_id={route.sessionID}
-                    visible={true}
-                    disabled={false}
-                    on_submit={toBottom}
-                    ref={bind}
-                  >
-                    <Prompt
-                      visible={true}
-                      ref={bind}
-                      disabled={false}
-                      onSubmit={() => {
-                        toBottom()
-                      }}
-                      sessionID={route.sessionID}
-                      autonomy={autonomy()}
-                      onAutonomyUpdated={acceptAutonomy}
-                      right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
-                    />
-                  </pluginRuntime.Slot>
-                </Match>
+                <Match when={session()?.parentID && !btw()}>{null}</Match>
+                <Match when={!disabled() && !composer.open}>{sessionPrompt()}</Match>
               </Switch>
-              <Show when={session()?.parentID}>
-                <SubagentFooter />
+              <Show when={session()?.parentID && !blockedQuestion()}>
+                <SubagentEconomicsSurface economics={economics()} />
               </Show>
             </box>
-          </Show>
+            </Show>
         </box>
         <Show when={sidebarVisible()}>
           <Switch>
             <Match when={wide()}>
-              <Sidebar sessionID={route.sessionID} autonomy={autonomy()} />
+              <Sidebar sessionID={route.sessionID} autonomy={autonomy()} shellSurface={composer.open} />
             </Match>
             <Match when={!wide()}>
               <box
@@ -1159,14 +1593,49 @@ export function Session() {
                 alignItems="flex-end"
                 backgroundColor={RGBA.fromInts(0, 0, 0, 70)}
               >
-                <Sidebar sessionID={route.sessionID} autonomy={autonomy()} />
+                <Sidebar sessionID={route.sessionID} autonomy={autonomy()} shellSurface={composer.open} />
               </box>
             </Match>
           </Switch>
         </Show>
       </box>
-    </context.Provider>
+      <Show
+        when={session()?.parentID}
+        fallback={<Footer branch={branch()} sessionID={route.sessionID} autonomy={autonomy()} />}
+      >
+        <SubagentFooter />
+      </Show>
+      </context.Provider>
+    </Show>
   )
+
+  function sessionPrompt() {
+    return (
+      <pluginRuntime.Slot
+        name="session_prompt"
+        mode="replace"
+        session_id={route.sessionID}
+        visible={true}
+        disabled={false}
+        on_submit={toBottom}
+        ref={bind}
+      >
+        <Prompt
+          visible={true}
+          ref={bind}
+          disabled={false}
+          onSubmit={toBottom}
+          sessionID={route.sessionID}
+          branch={branch()}
+          autonomy={autonomy()}
+          onAutonomyUpdated={acceptAutonomy}
+          inset={{ left: 3, right: 4 }}
+          placeholders={btw() ? { normal: ["Message BTW…"] } : undefined}
+          right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
+        />
+      </pluginRuntime.Slot>
+    )
+  }
 }
 
 export function SessionMemoryCommand(props: { sessionID: string }) {
@@ -1227,49 +1696,43 @@ export function DialogSessionMemory(props: { sessionID: string }) {
   )
 }
 
-function SessionHistoryRow(props: {
-  placeholder: Extract<SessionRow, { type: "history" }>["placeholder"]
-  onToggle: (placeholder: Extract<SessionRow, { type: "history" }>["placeholder"]) => void
-}) {
-  const { themeV2 } = useTheme()
-  const [hover, setHover] = createSignal(false)
-  const label = () => {
-    if (props.placeholder.state === "loading") return "  Loading older messages..."
-    if (props.placeholder.state === "error") return "+ Retry older messages"
-    if (props.placeholder.state === "expanded")
-      return `- Hide ${props.placeholder.count ?? "loaded"} older messages`
-    return `+ Load ${props.placeholder.count ? `${props.placeholder.count} ` : ""}older messages`
-  }
-  return (
-    <box
-      height={1}
-      flexShrink={0}
-      onMouseOver={() => setHover(true)}
-      onMouseOut={() => setHover(false)}
-      onMouseUp={() => props.placeholder.state !== "loading" && props.onToggle(props.placeholder)}
-    >
-      <text wrapMode="none" fg={hover() ? themeV2.text.default : themeV2.text.subdued}>
-        {label()}
-      </text>
-    </box>
-  )
-}
-
 export function SessionRowView(props: {
   row: SessionRow
   message: (messageID: string) => SessionMessageInfo | undefined
+  compaction?: (jobID: string) => DataSessionCompactionLifecycle | undefined
+  compactions?: () => DataSessionCompactionLifecycle[]
+  assistantIdentity?: { label: string; subagent: boolean }
   boundaryID?: string
-  history: (placeholder: Extract<SessionRow, { type: "history" }>["placeholder"]) => void
+  width?: number
+  hidden?: boolean
+  running?: boolean
+  guardrail?: (requestID: string) => void
+  subagent?: (sessionID: string) => void
+  capturedChanges?: InlineDiffFile[]
+  durableCapturedChanges?: InlineDiffFile[]
 }) {
-  // Rows can outlive an evicted archive page for one reactive frame. Resolve every
-  // message-backed row before mounting its component so stale refs consume no space.
+  // Rows can outlive a session eviction for one reactive frame. Resolve every message-backed row
+  // before mounting its component so stale refs consume no space.
   const visible = createMemo(() => {
     const row = props.row
-    if (row.type === "message") return props.message(row.messageID) !== undefined
+    if (row.type === "message") {
+      const message = props.message(row.messageID)
+      if (message?.type === "compaction") return compactionMessageTranscriptVisible(message)
+      return message !== undefined
+    }
+    if (row.type === "compaction") {
+      const lifecycle = props.compaction?.(row.jobID)
+      return lifecycle !== undefined && compactionTranscriptVisible(lifecycle)
+    }
     if (row.type === "assistant-footer") return props.message(row.messageID)?.type === "assistant"
     if (row.type === "part") {
       const message = props.message(row.ref.messageID)
-      return message?.type === "assistant" && resolvePart(message, row.ref.partID) !== undefined
+      if (message?.type !== "assistant") return false
+      const content = resolvePart(message, row.ref.partID)
+      return (
+        content !== undefined &&
+        (content.type !== "tool" || transcriptToolPartVisible(content))
+      )
     }
     if (row.type === "group") {
       const refs = row.kind === "exploration" ? [...row.refs, ...row.pending] : row.refs
@@ -1278,53 +1741,103 @@ export function SessionRowView(props: {
         if (message?.type !== "assistant") return false
         const part = resolvePart(message, ref.partID)
         if (row.kind === "reasoning") return part?.type === "reasoning" && Boolean(reasoningContent(part))
-        return part?.type === "tool"
+        return part?.type === "tool" && transcriptToolPartVisible(part)
       })
     }
     return true
   })
   return (
     <Show when={visible()}>
-      <box id={props.boundaryID} marginTop={props.row.type === "history" ? 0 : 1} flexShrink={0}>
+      <box id={props.boundaryID} width="100%" marginTop={1} flexShrink={0} visible={!props.hidden}>
         <Switch>
-        <Match when={props.row.type === "history" ? props.row : undefined}>
-          {(row) => <SessionHistoryRow placeholder={row().placeholder} onToggle={props.history} />}
-        </Match>
-        <Match when={props.row.type === "message" ? props.row : undefined}>
-          {(row) => (
-            <Show when={props.message(row().messageID)}>{(message) => <SessionMessageView message={message()} />}</Show>
-          )}
-        </Match>
-        <Match when={props.row.type === "compaction-queued"}>
-          <CompactionQueued />
-        </Match>
-        <Match when={props.row.type === "part" ? props.row : undefined}>
-          {(row) => <SessionPartView partRef={row().ref} message={props.message} />}
-        </Match>
-        <Match when={props.row.type === "group" && props.row.kind === "reasoning" ? props.row : undefined}>
-          {(row) => <SessionReasoningGroupView refs={row().refs} completed={row().completed} message={props.message} />}
-        </Match>
-        <Match when={props.row.type === "group" && props.row.kind === "exploration" ? props.row : undefined}>
-          {(row) => (
-            <SessionGroupView
-              refs={row().refs}
-              pending={row().pending}
-              completed={row().completed}
-              message={props.message}
-            />
-          )}
-        </Match>
-        <Match when={props.row.type === "assistant-footer" ? props.row : undefined}>
-          {(row) => (
-            <Show when={props.message(row().messageID)}>
-              {(message) => (
-                <Show when={message().type === "assistant"}>
-                  <AssistantFooter message={message() as SessionMessageAssistant} />
-                </Show>
-              )}
-            </Show>
-          )}
-        </Match>
+          <Match when={props.row.type === "message" ? props.row : undefined}>
+            {(row) => (
+              <Show when={props.message(row().messageID)}>
+                {(message) => (
+                  <>
+                    <SessionMessageView message={message()} />
+                    <Show when={message().type === "compaction" && props.durableCapturedChanges?.length}>
+                      <FileChangeBlock files={props.durableCapturedChanges!} label="Captured changes" collapsed />
+                    </Show>
+                  </>
+                )}
+              </Show>
+            )}
+          </Match>
+          <Match when={props.row.type === "compaction" ? props.row : undefined}>
+            {(row) => (
+              <Show when={props.compaction?.(row().jobID)}>
+                {(item) => (
+                  <>
+                    <CompactionLifecycleMessage lifecycle={item()} compactions={props.compactions?.()} />
+                    <Show when={props.durableCapturedChanges?.length}>
+                      <FileChangeBlock files={props.durableCapturedChanges!} label="Captured changes" collapsed />
+                    </Show>
+                  </>
+                )}
+              </Show>
+            )}
+          </Match>
+          <Match
+            when={
+              props.row.type === "guardrail" || props.row.type === "subagent" || props.row.type === "task"
+                ? props.row
+                : undefined
+            }
+          >
+            {(row) => (
+              <SessionActivityRow
+                row={row()}
+                running={props.running === true}
+                width={props.width}
+                onGuardrail={(requestID) => props.guardrail?.(requestID)}
+                onSubagent={(sessionID) => props.subagent?.(sessionID)}
+              />
+            )}
+          </Match>
+          <Match when={props.row.type === "part" ? props.row : undefined}>
+            {(row) => (
+              <SessionPartView
+                partRef={row().ref}
+                message={props.message}
+                assistantIdentity={props.assistantIdentity}
+              />
+            )}
+          </Match>
+          <Match when={props.row.type === "group" && props.row.kind === "reasoning" ? props.row : undefined}>
+            {(row) => (
+              <SessionReasoningGroupView
+                refs={row().refs}
+                completed={row().completed}
+                message={props.message}
+                subagent={props.assistantIdentity?.subagent}
+              />
+            )}
+          </Match>
+          <Match when={props.row.type === "group" && props.row.kind === "exploration" ? props.row : undefined}>
+            {(row) => (
+              <SessionGroupView
+                refs={row().refs}
+                pending={row().pending}
+                completed={row().completed}
+                message={props.message}
+              />
+            )}
+          </Match>
+          <Match when={props.row.type === "assistant-footer" ? props.row : undefined}>
+            {(row) => (
+              <Show when={props.message(row().messageID)}>
+                {(message) => (
+                  <Show when={message().type === "assistant"}>
+                    <AssistantFooter message={message() as SessionMessageAssistant} />
+                    <Show when={props.capturedChanges?.length}>
+                      <FileChangeBlock files={props.capturedChanges!} label="Captured changes" collapsed />
+                    </Show>
+                  </Show>
+                )}
+              </Show>
+            )}
+          </Match>
         </Switch>
       </box>
     </Show>
@@ -1385,25 +1898,41 @@ function SessionMessageView(props: { message: SessionMessageInfo }) {
   )
 }
 
-function SessionPartView(props: { partRef: PartRef; message: (messageID: string) => SessionMessageInfo | undefined }) {
+function SessionPartView(props: {
+  partRef: PartRef
+  message: (messageID: string) => SessionMessageInfo | undefined
+  assistantIdentity?: { label: string; subagent: boolean }
+}) {
   const message = createMemo(() => props.message(props.partRef.messageID))
   const part = createMemo(() => {
     const item = message()
     if (item?.type !== "assistant") return
     return resolvePart(item, props.partRef.partID)
   })
+  const streaming = createMemo(() => {
+    const item = message()
+    return item?.type === "assistant" && item.time.completed === undefined
+  })
   return (
     <Show when={part()}>
       {(item) => (
         <Switch>
           <Match when={item().type === "text"}>
-            <TextPart part={item() as SessionMessageAssistantText} last={false} />
+            <TextPart
+              part={item() as SessionMessageAssistantText}
+              last={false}
+              streaming={streaming()}
+              identity={props.partRef.partID === "text:0" ? props.assistantIdentity : undefined}
+              subagent={props.assistantIdentity?.subagent}
+              index={Number(props.partRef.partID.split(":")[1])}
+            />
           </Match>
           <Match when={item().type === "reasoning"}>
             <ReasoningPart
               part={item() as SessionMessageAssistantReasoning}
               message={message() as SessionMessageAssistant}
               last={false}
+              subagent={props.assistantIdentity?.subagent}
             />
           </Match>
           <Match when={item().type === "tool"}>
@@ -1419,6 +1948,7 @@ function SessionReasoningGroupView(props: {
   refs: PartRef[]
   completed: boolean
   message: (messageID: string) => SessionMessageInfo | undefined
+  subagent?: boolean
 }) {
   const ctx = use()
   const { themeV2, syntax } = useTheme()
@@ -1442,6 +1972,13 @@ function SessionReasoningGroupView(props: {
     if (item.part.time?.completed !== undefined || item.message.time.completed !== undefined) return null
     return previous
   }, null)
+  const thought = createMemo(() => {
+    if (props.subagent)
+      return parts()
+        .map((item) => reasoningContent(item.part))
+        .join(" ")
+    return latest()
+  })
   const duration = createMemo(() =>
     parts().reduce((total, item) => {
       const start = item.part.time?.created
@@ -1459,21 +1996,17 @@ function SessionReasoningGroupView(props: {
         <box flexDirection="column" flexShrink={0}>
           <InlineToolRow
             icon={expanded() ? "-" : "+"}
-            color={
-              !props.completed
-                ? themeV2.text.default
-                : hover() || expanded()
-                  ? themeV2.text.feedback.warning.default
-                  : RGBA.fromValues(
-                      themeV2.text.feedback.warning.default.r,
-                      themeV2.text.feedback.warning.default.g,
-                      themeV2.text.feedback.warning.default.b,
-                      0.6,
-                    )
-            }
+            color={hover() || expanded() ? themeV2.text.default : themeV2.text.subdued}
             complete={props.completed}
             pending={latest() ? `Thinking: ${latest()}` : "Thinking"}
             spinner={!props.completed}
+            status={
+              props.completed && duration() ? (
+                <text flexShrink={0} fg={themeV2.text.subdued}>
+                  {Locale.duration(duration())}
+                </text>
+              ) : undefined
+            }
             onMouseOver={() => setHover(true)}
             onMouseOut={() => setHover(false)}
             onMouseUp={() => {
@@ -1482,12 +2015,11 @@ function SessionReasoningGroupView(props: {
             }}
           >
             {props.completed ? "Thought" : latest() ? `Thinking: ${latest()}` : "Thinking"}
-            <Show when={props.completed && !expanded() && latest()}>: {latest()}</Show>
+            <Show when={props.completed && !expanded() && thought()}>: {thought()}</Show>
             <Show when={props.completed && parts().length > 1}> · {parts().length} steps</Show>
-            <Show when={props.completed && duration()}> · {Locale.duration(duration())}</Show>
           </InlineToolRow>
           <Show when={expanded()}>
-            <box paddingLeft={3}>
+            <box paddingLeft={8}>
               <For each={props.refs}>
                 {(ref) => {
                   const message = createMemo(() => {
@@ -1519,7 +2051,7 @@ function SessionReasoningGroupView(props: {
                             streaming={part()?.time?.completed === undefined && message()?.time.completed === undefined}
                             syntaxStyle={syntax()}
                             content={content()}
-                            conceal={ctx.markdownMode() === "rendered"}
+                            conceal={true}
                             fg={themeV2.text.subdued}
                           />
                         </box>
@@ -1552,50 +2084,73 @@ function SessionGroupView(props: {
       const message = props.message(ref.messageID)
       if (message?.type !== "assistant") return []
       const part = resolvePart(message, ref.partID)
-      if (part?.type !== "tool") return []
+      if (part?.type !== "tool" || !transcriptToolPartVisible(part)) return []
       return [part]
     })
   const grouped = createMemo(() => parts(props.refs))
   const pending = createMemo(() => parts(props.pending))
+  const lifecycle = createMemo(() => groupedToolLifecycle([...grouped(), ...pending()]))
+  const lifecyclePresentation = createMemo(() => toolLifecyclePresentation(lifecycle()))
+  const active = createMemo(() => lifecycle().status === "streaming" || lifecycle().status === "running")
+  const singleGrep = createMemo(() => {
+    const part = grouped().length === 1 && pending().length === 0 && props.completed ? grouped()[0] : undefined
+    if (part?.name.toLowerCase() !== "grep" || part.state.status !== "completed") return undefined
+    const input = typeof part.state.input === "string" ? {} : part.state.input
+    const pattern = stringValue(input.pattern)
+    const matches = finiteNumber(toolDisplayMetadata(part.state).matches)
+    if (!pattern || matches === undefined) return undefined
+    return { pattern, matches, part }
+  })
   const label = createMemo(() => {
-    const counts = grouped().reduce<Record<string, number>>((result, part) => {
-      const tool = toolDisplay(part.name)
-      const name = tool === "grep" || tool === "glob" ? "search" : tool
-      result[name] = (result[name] ?? 0) + 1
-      return result
-    }, {})
-    const tools = Object.entries(counts).map(
-      ([name, count]) => `${count} ${count === 1 ? name : name === "search" ? "searches" : `${name}s`}`,
-    )
-    return `${props.completed ? "Explored" : "Exploring"} — ${tools.join(", ")}`
+    const count = grouped().length + pending().length
+    return `${active() ? "Exploring" : "Explored"} — ${count} ${count === 1 ? "search" : "searches"}`
   })
   return (
     <Show when={grouped().length > 0 || pending().length > 0}>
       <Show
-        when={ctx.groupExploration()}
-        fallback={<For each={[...grouped(), ...pending()]}>{(part) => <ToolPart part={part} />}</For>}
-      >
-        <Show when={grouped().length > 0}>
-          <InlineToolRow
-            icon={props.completed ? "→" : "✱"}
-            color={hover() ? themeV2.text.default : themeV2.text.subdued}
-            complete={props.completed}
-            pending={label()}
-            spinner={!props.completed}
-            onMouseOver={() => setHover(true)}
-            onMouseOut={() => setHover(false)}
-            onMouseUp={() => {
-              if (renderer.getSelection()?.getSelectedText()) return
-              setExpanded((value) => !value)
-            }}
+        when={singleGrep()}
+        fallback={
+          <Show
+            when={ctx.groupExploration()}
+            fallback={<For each={[...grouped(), ...pending()]}>{(part) => <ToolPart part={part} />}</For>}
           >
-            {label()}
-          </InlineToolRow>
-        </Show>
-        <Show when={expanded() && grouped().length > 0}>
-          <For each={grouped()}>{(part) => <ToolPart part={part} />}</For>
-        </Show>
-        <For each={pending()}>{(part) => <ToolPart part={part} />}</For>
+            <Show when={grouped().length > 0}>
+              <InlineToolRow
+                icon={active() ? "✱" : "→"}
+                color={hover() ? themeV2.text.default : themeV2.text.subdued}
+                complete={!active()}
+                pending={label()}
+                spinner={active()}
+                failed={lifecyclePresentation().variant === "error"}
+                warning={lifecyclePresentation().variant === "warning"}
+                status={<ToolLifecycleStatus lifecycle={lifecycle()} />}
+                onMouseOver={() => setHover(true)}
+                onMouseOut={() => setHover(false)}
+                onMouseUp={() => {
+                  if (renderer.getSelection()?.getSelectedText()) return
+                  setExpanded((value) => !value)
+                }}
+              >
+                {label()}
+              </InlineToolRow>
+            </Show>
+            <Show when={expanded() && grouped().length > 0}>
+              <For each={grouped()}>{(part) => <ToolPart part={part} nested />}</For>
+            </Show>
+            <For each={pending()}>{(part) => <ToolPart part={part} />}</For>
+          </Show>
+        }
+      >
+        {(grep) => (
+          <SessionToolActivityRow
+            tool="grep"
+            detail={`"${grep().pattern}"`}
+            lifecycle={toolLifecycle(grep().part, {
+              summary: `${grep().matches} ${grep().matches === 1 ? "match" : "matches"}`,
+            })}
+            width={ctx.width}
+          />
+        )}
       </Show>
     </Show>
   )
@@ -1616,28 +2171,29 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
     props.message.time.completed ? props.message.time.completed - props.message.time.created : 0,
   )
   const interrupted = createMemo(() => props.message.error?.message === "Step interrupted")
+  const providerError = createMemo(() => Boolean(props.message.error && !interrupted()))
   return (
     <>
-      <Show when={props.message.error && !interrupted()}>
-        <box
-          border={["left"]}
-          paddingTop={1}
-          paddingBottom={1}
-          paddingLeft={2}
-          backgroundColor={themeV2.background.default}
-          customBorderChars={SplitBorder.customBorderChars}
-          borderColor={themeV2.text.feedback.error.default}
-        >
-          <text fg={themeV2.text.subdued}>{errorMessage(props.message.error)}</text>
+      <Show when={providerError()}>
+        <box paddingLeft={3} flexDirection="column">
+          <text fg={themeV2.text.feedback.error.default}>{Locale.titlecase(props.message.agent)}</text>
+          <text fg={themeV2.text.feedback.error.default}>{safeProviderErrorMessage(props.message.error?.message ?? "")}</text>
         </box>
       </Show>
       <AssistantRetry retry={props.message.retry} />
-      <box paddingLeft={3} marginTop={props.message.error && !interrupted() ? 1 : 0}>
+      <box paddingLeft={3} marginTop={providerError() ? 1 : 0}>
         <text>
-          <span style={{ fg: props.message.error ? themeV2.text.subdued : local.agent.color(props.message.agent) }}>
-            {Locale.titlecase(props.message.agent)}
-          </span>
-          <span style={{ fg: themeV2.text.subdued }}> · {model()}</span>
+          <Show when={!providerError()}>
+            <span style={{ fg: props.message.error ? themeV2.text.subdued : local.agent.color(props.message.agent) }}>
+              {Locale.titlecase(props.message.agent)}
+            </span>
+          </Show>
+          <Show when={providerError()}>
+            <span style={{ fg: themeV2.text.subdued }}>{model()}</span>
+          </Show>
+          <Show when={!providerError()}>
+            <span style={{ fg: themeV2.text.subdued }}> · {model()}</span>
+          </Show>
           <Show when={duration()}>
             <span style={{ fg: themeV2.text.subdued }}> · {Locale.duration(duration())}</span>
           </Show>
@@ -1671,19 +2227,28 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const { themeV2 } = useTheme()
   const metadata = () => (props.message.type === "synthetic" ? props.message.metadata : undefined)
   const source = () => stringValue(metadata()?.source)
+  const contextSource = () => stringValue(props.message.metadata?.contextSource)
+  const subagentNotification = () => source() === "subagent_notification"
   const completion = () => source() === "subagent" || source() === "shell"
   const state = () => stringValue(metadata()?.state)
   const actor = () => (source() === "shell" ? "Shell" : Locale.titlecase(stringValue(metadata()?.agent) ?? "Subagent"))
   const text = () => {
     if (props.message.type === "system") return props.message.text
-    if (props.message.type === "synthetic") return props.message.description ?? ""
+    if (props.message.type === "synthetic")
+      return props.message.metadata?.contextSource === "team-view" ? props.message.text : props.message.description ?? ""
     return ""
   }
+  const notice = createMemo(() => noticeSummary(contextSource(), text()))
   const description = () => (source() === "shell" ? text().replace(/\s+/g, " ").trim() : text())
   const status = () => {
     if (state() === "completed") return "finished"
     if (state() === "error") return "failed"
     return state() ?? "finished"
+  }
+  const notificationStatus = () => {
+    const type = stringValue(metadata()?.type)
+    if (type === "completed" || type === "failed" || type === "waiting") return type
+    return "updated"
   }
   const heading = () => `${state() === "completed" ? "↳" : "!"} ${actor()} ${status()}`
   const suffix = () => Locale.truncateWidth(` · ${description()}`, Math.max(0, ctx.width - 3 - stringWidth(heading())))
@@ -1693,21 +2258,70 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     return themeV2.text.feedback.info.default
   }
   return (
-    <Show
-      when={completion()}
-      fallback={
-        <InlineToolRow icon="◈" color={themeV2.text.subdued} pending="Notice" complete={true}>
-          {text()}
-        </InlineToolRow>
-      }
-    >
-      <box marginLeft={3}>
-        <text wrapMode="none">
-          <span style={{ fg: color() }}>{heading()}</span>
-          <span style={{ fg: themeV2.text.subdued }}>{suffix()}</span>
-        </text>
+    <Switch>
+      <Match when={subagentNotification()}>
+        <SessionToolActivityRow
+          tool="subagent"
+          detail=""
+          status={notificationStatus()}
+          variant="subagent"
+          width={ctx.width}
+        />
+      </Match>
+      <Match when={completion()}>
+        <box marginLeft={3}>
+          <text wrapMode="none">
+            <span style={{ fg: color() }}>{heading()}</span>
+            <span style={{ fg: themeV2.text.subdued }}>{suffix()}</span>
+          </text>
+        </box>
+      </Match>
+      <Match when={true}>
+        {/* Session-state and TeamView notices stay in the message store but never render. */}
+        <Show when={contextSource() !== "session-state" && contextSource() !== "team-view"}>
+          <Show when={notice()} fallback={<RawNoticeMarkdown content={text()} />}>
+            {(summary) => <SummaryNoticeMessage summary={summary()} />}
+          </Show>
+        </Show>
+      </Match>
+    </Switch>
+  )
+}
+
+function SummaryNoticeMessage(props: { summary: string }) {
+  const ctx = use()
+  const { themeV2 } = useTheme()
+  return (
+    <box flexDirection="column">
+      <InlineToolRow icon="◈" color={themeV2.text.subdued} pending="Notice" complete={true}>
+        Notice
+      </InlineToolRow>
+      <box paddingLeft={3} paddingTop={1}>
+        <text fg={themeV2.text.subdued}>{Locale.truncateWidth(props.summary, Math.max(0, ctx.width - 5))}</text>
       </box>
-    </Show>
+    </box>
+  )
+}
+
+function RawNoticeMarkdown(props: { content: string }) {
+  const { themeV2, syntax } = useTheme()
+  return (
+    <box flexDirection="column">
+      <InlineToolRow icon="◈" color={themeV2.text.subdued} pending="Notice" complete={true}>
+        Notice
+      </InlineToolRow>
+      <box paddingLeft={3} paddingTop={1}>
+        <markdown
+          syntaxStyle={syntax()}
+          streaming={false}
+          internalBlockMode="top-level"
+          content={props.content}
+          tableOptions={{ style: "grid" }}
+          conceal={true}
+          fg={themeV2.markdown.text}
+        />
+      </box>
+    </box>
   )
 }
 
@@ -1718,81 +2332,169 @@ function SessionSkillMessage(props: { message: Extract<SessionMessageInfo, { typ
     <>
       <InlineToolRow
         icon="✦"
-        color={accent()}
+        color={themeV2.text.default}
         pending="Loading skill..."
         complete={true}
         status={<StatusBadge color={accent()}>Loaded</StatusBadge>}
       >
-        <span style={{ fg: accent(), bold: true }}>Skill "{props.message.name}"</span>
+        Skill "{props.message.name}"
       </InlineToolRow>
-      <SkillContent content={props.message.text} />
     </>
   )
 }
 
 function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type: "compaction" }> }) {
-  const ctx = use()
-  const { themeV2, syntax } = useTheme()
-  const status = () => props.message.status
-  const cancelled = () => props.message.status === "failed" && props.message.error.type === "aborted"
-  const text = () =>
-    props.message.status === "failed" ? (cancelled() ? "" : props.message.error.message) : props.message.summary
-  const content = createMemo(() => text().trim())
-  const color = () =>
-    status() === "failed" && !cancelled() ? themeV2.text.feedback.error.default : themeV2.text.subdued
+  const message = () => legacyCompaction(props.message)
+  const cancelled = () => {
+    const current = message()
+    return current?.status === "failed" && current.error.type === "aborted"
+  }
   return (
-    <box>
+    <Show when={message()}>
+      {(item) => (
+        <CompactionMarker message={item()} cancelled={cancelled()} />
+      )}
+    </Show>
+  )
+}
+
+function legacyCompaction(message: Extract<SessionMessageInfo, { type: "compaction" }>) {
+  if (!("reason" in message) || !compactionMessageTranscriptVisible(message)) return undefined
+  return message
+}
+
+function compactTokenCount(tokens: number) {
+  if (tokens < 1_000) return Locale.number(tokens)
+  return `${Math.round(tokens / 1_000)}k`
+}
+
+function compactionLabel(lifecycle: {
+  trigger?: string
+  status: "pending" | "running" | "completed" | "failed"
+  metrics?: { excludedMessages: number; inputTokens: number; retainedTokens: number }
+  code?: string
+}) {
+  if (lifecycle.status === "pending") return "~ compaction pending"
+  if (lifecycle.status === "running") {
+    if (!lifecycle.trigger) return "~ compacting"
+    return `~ compacting · ${lifecycle.trigger}`
+  }
+  if (lifecycle.status === "completed") {
+    if (!lifecycle.metrics) return "~ compacted"
+    return `~ compacted · ${lifecycle.metrics.excludedMessages} items excluded · ${compactTokenCount(lifecycle.metrics.inputTokens)} → ${compactTokenCount(lifecycle.metrics.retainedTokens)} tokens`
+  }
+  if (lifecycle.code === "cancelled") return "~ compaction cancelled"
+  if (lifecycle.code === "superseded") return "~ compaction superseded"
+  return ""
+}
+
+function CompactionLifecycleMessage(props: {
+  lifecycle: DataSessionCompactionLifecycle
+  compactions?: DataSessionCompactionLifecycle[]
+}) {
+  const { themeV2 } = useTheme()
+  const color = () => themeV2.text.hint
+  const completed = createMemo(() =>
+    (props.compactions?.length ? props.compactions : [props.lifecycle]).filter(
+      (lifecycle): lifecycle is DataSessionCompactionLifecycle & { metrics: NonNullable<DataSessionCompactionLifecycle["metrics"]> } =>
+        lifecycle.status === "completed" && lifecycle.metrics !== undefined,
+    ),
+  )
+  const compression = createMemo(() => completed().findIndex((lifecycle) => lifecycle.jobID === props.lifecycle.jobID))
+  const saved = createMemo(() => completed().reduce((total, lifecycle) => total + lifecycle.metrics.inputTokens - lifecycle.metrics.retainedTokens, 0))
+  const reduction = createMemo(() => {
+    const metrics = props.lifecycle.metrics
+    if (!metrics || metrics.inputTokens === 0) return 0
+    return Math.round(((metrics.inputTokens - metrics.retainedTokens) / metrics.inputTokens) * 100)
+  })
+  const composition = createMemo(() => {
+    const metrics = props.lifecycle.metrics
+    if (!metrics) return { retained: "", removed: "" }
+    return contextCompositionBar(metrics.inputTokens, metrics.retainedTokens)
+  })
+  return (
+    <box paddingLeft={1} flexDirection="column">
       <box flexDirection="row" alignItems="center">
         <box border={["top"]} borderColor={color()} flexGrow={1} />
-        <box flexDirection="row" gap={1} paddingLeft={1} paddingRight={1}>
-          <Switch>
-            <Match when={status() === "running"}>
-              <Show when={ctx.config.animations ?? true} fallback={<text fg={color()}>⋯</text>}>
-                <spinner frames={SPINNER_FRAMES} interval={80} color={color()} />
-              </Show>
-            </Match>
-            <Match when={status() === "failed" && !cancelled()}>
-              <text fg={color()}>✗</text>
-            </Match>
-          </Switch>
-          <text fg={color()}>Compaction</text>
-          <Show when={cancelled()}>
-            <text fg={color()}>· cancelled</text>
-          </Show>
+        <box paddingLeft={1} paddingRight={1}>
+          <text fg={color()}>{compactionLabel(props.lifecycle)}</text>
         </box>
         <box border={["top"]} borderColor={color()} flexGrow={1} />
       </box>
-      <Show when={content()}>
-        <box paddingTop={1} paddingLeft={3}>
-          <markdown
-            syntaxStyle={syntax()}
-            streaming={true}
-            internalBlockMode="top-level"
-            content={content()}
-            tableOptions={{ style: "grid" }}
-            conceal={ctx.markdownMode() === "rendered"}
-            fg={themeV2.markdown.text}
-            bg={themeV2.background.default}
-          />
-        </box>
+      <Show when={props.lifecycle.status === "completed" && props.lifecycle.metrics}>
+        {(metrics) => (
+          <box paddingLeft={3} paddingTop={1} flexDirection="column">
+            <text fg={themeV2.text.subdued}>~{compactTokenCount(saved())} tokens saved total</text>
+            <box border width="100%" flexDirection="row" borderColor={themeV2.border.default}>
+              <box flexGrow={Math.max(1, metrics().inputTokens - metrics().retainedTokens)} backgroundColor={themeV2.text.subdued}>
+                <text fg={themeV2.background.default}>{composition().removed}</text>
+              </box>
+              <box flexGrow={Math.max(1, metrics().retainedTokens)} backgroundColor={themeV2.background.surface.offset}>
+                <text fg={themeV2.text.subdued}>{composition().retained}</text>
+              </box>
+            </box>
+            <text fg={themeV2.text.default}>
+              Compression #{compression() + 1} (~{compactTokenCount(metrics().inputTokens - metrics().retainedTokens)} tokens removed, {reduction()}% reduction)
+            </text>
+            <text fg={themeV2.text.subdued}>Items: {metrics().excludedMessages} messages compressed · {Locale.todayTimeOrDateTime(props.lifecycle.time.created)}</text>
+          </box>
+        )}
       </Show>
     </box>
   )
 }
 
-function CompactionQueued() {
+function CompactionMarker(props: {
+  message: Extract<SessionMessageInfo, { type: "compaction"; reason: "auto" | "manual" }>
+  cancelled: boolean
+}) {
   const { themeV2 } = useTheme()
+  const tokenLabel = createMemo(() => {
+    const tokens = props.message.status === "completed" && "tokens" in props.message ? props.message.tokens : undefined
+    return tokens
+      ? `${Locale.number(tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write)} tokens`
+      : undefined
+  })
+  const messageLabel = createMemo(() => {
+    const messages =
+      props.message.status === "completed" && "messages" in props.message ? props.message.messages : undefined
+    return messages === undefined ? undefined : `${messages} messages`
+  })
+  const color = () => themeV2.text.hint
   return (
-    <box flexDirection="row" alignItems="center">
-      <box border={["top"]} borderColor={themeV2.border.default} flexGrow={1} />
-      <box flexDirection="row" gap={1} paddingLeft={1} paddingRight={1}>
-        <text fg={themeV2.text.subdued}>◇</text>
-        <text fg={themeV2.text.subdued}>Compaction queued</text>
+    <box paddingLeft={1}>
+      <box flexDirection="row" alignItems="center">
+        <box border={["top"]} borderColor={color()} flexGrow={1} />
+        <box flexDirection="row" gap={1} paddingLeft={1} paddingRight={1}>
+          <Switch>
+            <Match when={props.message.status === "running"}>
+              <CompactionSpinner color={color()} />
+            </Match>
+          </Switch>
+          <text fg={color()}>
+            {props.message.status === "completed" ? "~ compacted" : "Compaction"}
+            <Show when={messageLabel()}>{(value) => <span> · {value()}</span>}</Show>
+            <Show when={tokenLabel()}>{(value) => <span> → {value()}</span>}</Show>
+          </text>
+          <Show when={props.cancelled}>
+            <text fg={color()}>· cancelled</text>
+          </Show>
+        </box>
+        <box border={["top"]} borderColor={color()} flexGrow={1} />
       </box>
-      <box border={["top"]} borderColor={themeV2.border.default} flexGrow={1} />
     </box>
   )
 }
+
+function CompactionSpinner(props: { color: RGBA }) {
+  const ctx = use()
+  return (
+    <Show when={ctx.config.animations ?? true} fallback={<text fg={props.color}>⋯</text>}>
+      <spinner frames={SPINNER_FRAMES} interval={80} color={props.color} />
+    </Show>
+  )
+}
+
 
 function statusLabel(status: "added" | "modified" | "deleted") {
   if (status === "added") return "A"
@@ -1883,31 +2585,44 @@ function RevertMessage(props: {
 }
 
 function ShellMessage(props: { message: Extract<SessionMessageInfo, { type: "shell" }> }) {
+  const ctx = use()
   const { themeV2 } = useTheme().contextual("elevated")
   const output = createMemo(() => stripAnsi(props.message.output?.output.trim() ?? ""))
   const warnings = createMemo(() => {
     const value = props.message.metadata?.sandboxWarnings
     return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
   })
+  const lifecycle = createMemo<ToolLifecycleInput>(() => ({
+    status: props.message.status === "running" ? "running" : props.message.status === "exited" ? "completed" : "error",
+    time: props.message.time,
+    failed: props.message.status === "exited" && props.message.exit !== undefined && props.message.exit !== 0,
+    cancelled: props.message.status === "killed",
+    summary:
+      props.message.status === "exited" && props.message.exit !== undefined
+        ? `exit ${props.message.exit}`
+        : props.message.status === "running"
+          ? undefined
+          : props.message.status,
+  }))
 
   return (
-    <box
-      border={["left"]}
-      paddingTop={1}
-      paddingBottom={1}
-      paddingLeft={2}
-      gap={1}
-      backgroundColor={themeV2.background.default}
-      customBorderChars={SplitBorder.customBorderChars}
-      borderColor={themeV2.background.default}
-    >
-      <text fg={themeV2.text.default}>$ {props.message.command}</text>
+    <box flexDirection="column">
+      <SessionToolActivityRow tool={`$ ${props.message.command}`} detail="" lifecycle={lifecycle()} width={ctx.width} />
       <For each={warnings()}>
-        {(warning) => <text fg={themeV2.text.feedback.warning.default}>△ {warning}</text>}
+        {(warning) => (
+          <text paddingLeft={10} fg={themeV2.text.feedback.warning.default}>
+            △ {warning}
+          </text>
+        )}
       </For>
-      <Show when={output()}>
-        <text fg={themeV2.text.subdued}>{output()}</text>
-      </Show>
+      <ToolOutput
+        output={output()}
+        error={
+          props.message.status === "timeout" ||
+          props.message.status === "memory-limit" ||
+          (props.message.status === "exited" && props.message.exit !== undefined && props.message.exit !== 0)
+        }
+      />
     </box>
   )
 }
@@ -1915,27 +2630,35 @@ function ShellMessage(props: { message: Extract<SessionMessageInfo, { type: "she
 function UserMessage(props: { message: SessionMessageUser }) {
   const ctx = use()
   const data = useData()
-  const local = useLocal()
-  const files = createMemo(() => props.message.files ?? [])
+  const files = createMemo(() =>
+    (projectedPromptInput(props.message).files ?? []).map((file, index) => ({
+      ...file,
+      mime: props.message.files?.[index]?.mime,
+    })),
+  )
+  const subagent = createMemo(() => Boolean(data.session.get(ctx.sessionID)?.parentID))
   const { themeV2, mode } = useTheme().contextual("elevated")
   const [hover, setHover] = createSignal(false)
-  const color = createMemo(() => local.agent.color(data.session.get(ctx.sessionID)?.agent ?? "build"))
-  const queued = createMemo(
-    () => data.session.status(ctx.sessionID) === "running" && data.session.input.has(ctx.sessionID, props.message.id),
-  )
   const dialog = useDialog()
   const renderer = useRenderer()
   const promptRef = usePromptRef()
   const skills = createMemo(() => promptSkillsFromMetadata(props.message.metadata))
-  const content = createMemo(() => segmentPromptSkills(props.message.text, skills()))
+  const maxChars = createMemo(() => 3 * Math.max(20, Math.floor(ctx.width * 0.515) - 2))
+  const content = createMemo(() =>
+    segmentPromptSkills(
+      collapseToolOutput(props.message.text, 1, maxChars()).output,
+      skills(),
+    ),
+  )
+  const receipt = createMemo(() => {
+    if (data.session.input.has(ctx.sessionID, props.message.id)) return { glyph: "◷", read: false }
+    if (props.message.time.consumed !== undefined) return { glyph: "✓✓", read: true }
+    return { glyph: "✓", read: false }
+  })
 
   return (
     <Show when={props.message.text.trim() || files().length}>
-      <box
-        border={["left"]}
-        borderColor={queued() ? themeV2.border.default : color()}
-        customBorderChars={SplitBorder.customBorderChars}
-      >
+      <box width="100%" alignItems="flex-end" flexDirection="column" marginBottom={subagent() ? 0 : 2}>
         <box
           onMouseOver={() => {
             setHover(true)
@@ -1953,20 +2676,29 @@ function UserMessage(props: { message: SessionMessageUser }) {
               />
             ))
           }}
-          paddingTop={1}
-          paddingBottom={1}
-          paddingLeft={2}
-          backgroundColor={hover() ? themeV2.raise(themeV2.background.default) : themeV2.background.default}
+          paddingTop={0}
+          paddingBottom={0}
+          paddingLeft={1}
+          paddingRight={1}
+          maxWidth="51.5%"
+          border
+          borderStyle="rounded"
+          // The rounded border is drawn in the bubble's own fill colour, so it reads as a pill
+          // silhouette rather than an outline around the message.
+          borderColor={hover() ? themeV2.raise(themeV2.background.surface.offset) : themeV2.background.surface.offset}
+          backgroundColor={
+            hover() ? themeV2.raise(themeV2.background.surface.offset) : themeV2.background.surface.offset
+          }
+          flexDirection="column"
           flexShrink={0}
         >
-          <text fg={themeV2.text.default}>
+          <text wrapMode="word" fg={themeV2.text.default}>
             <For each={content()}>
               {(part) => (
-                <Show
-                  when={part.type === "skill"}
-                  fallback={part.value}
-                >
-                  <span style={{ fg: themeV2.hue.accent[mode() === "light" ? 700 : 200], bold: true }}>{part.value}</span>
+                <Show when={part.type === "skill"} fallback={part.value}>
+                  <span style={{ fg: themeV2.hue.accent[mode() === "light" ? 700 : 200], bold: true }}>
+                    {part.value}
+                  </span>
                 </Show>
               )}
             </For>
@@ -1989,7 +2721,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
                       </span>
                       <span style={{ bg: themeV2.raise(themeV2.background.default), fg: themeV2.text.subdued }}>
                         {" "}
-                        {file.name ?? (file.source.type === "uri" ? file.source.uri : "attachment")}{" "}
+                        {file.name ?? file.uri}{" "}
                       </span>
                     </text>
                   )
@@ -1998,132 +2730,15 @@ function UserMessage(props: { message: SessionMessageUser }) {
             </box>
           </Show>
         </box>
+        <text
+          id={`session.user-message.receipt.${props.message.id}`}
+          wrapMode="none"
+          fg={receipt().read ? themeV2.text.feedback.info.default : themeV2.text.subdued}
+        >
+          {receipt().glyph}
+        </text>
       </box>
     </Show>
-  )
-}
-
-function AssistantMessage(props: { message: SessionMessageAssistant; last: boolean }) {
-  const ctx = use()
-  const local = useLocal()
-  const { themeV2 } = useTheme().contextual("elevated")
-  const model = createMemo(
-    () =>
-      ctx
-        .models()
-        .find((model) => model.providerID === props.message.model.providerID && model.id === props.message.model.id)
-        ?.name ?? `${props.message.model.providerID}/${props.message.model.id}`,
-  )
-
-  const final = createMemo(() => {
-    return props.message.finish && !["tool-calls", "unknown"].includes(props.message.finish)
-  })
-
-  const duration = createMemo(() => {
-    if (!final()) return 0
-    if (!props.message.time.completed) return 0
-    return props.message.time.completed - props.message.time.created
-  })
-
-  const exploration = createMemo(() => {
-    const grouped = new Map<string, { first: boolean; parts: SessionMessageAssistantTool[]; active: boolean }>()
-    if (!ctx.groupExploration()) return grouped
-    const runs = props.message.content
-      .map((part) =>
-        part.type === "tool" &&
-        ["read", "glob", "grep"].includes(toolDisplay(part.name)) &&
-        part.state.status !== "streaming"
-          ? part
-          : undefined,
-      )
-      .reduce<SessionMessageAssistantTool[][]>(
-        (runs, part) => {
-          if (part) runs[runs.length - 1].push(part)
-          if (!part && runs[runs.length - 1].length) runs.push([])
-          return runs
-        },
-        [[]],
-      )
-      .filter((run) => run.length > 0)
-    for (const run of runs) {
-      const summary = {
-        parts: run,
-        active: false,
-      }
-      run.forEach((part, index) => grouped.set(part.id, { ...summary, first: index === 0 }))
-    }
-    return grouped
-  })
-
-  return (
-    <>
-      <For each={props.message.content}>
-        {(content, index) => (
-          <Switch>
-            <Match when={content.type === "text"}>
-              <TextPart
-                part={content as SessionMessageAssistantText}
-                last={index() === props.message.content.length - 1}
-              />
-            </Match>
-            <Match when={content.type === "reasoning"}>
-              <ReasoningPart
-                part={content as SessionMessageAssistantReasoning}
-                message={props.message}
-                last={index() === props.message.content.length - 1}
-              />
-            </Match>
-            <Match when={content.type === "tool"}>
-              <Show
-                when={
-                  (content as SessionMessageAssistantTool).name !== "skill" ||
-                  (content as SessionMessageAssistantTool).state.status !== "completed" ||
-                  recordValue(recordValue((content as SessionMessageAssistantTool).state)?.structured)?.alreadyActive !== true
-                }
-              >
-                <Show when={exploration().get((content as SessionMessageAssistantTool).id)?.first !== false}>
-                <Show
-                  when={exploration().get((content as SessionMessageAssistantTool).id)}
-                  fallback={<ToolPart part={content as SessionMessageAssistantTool} />}
-                >
-                  {(summary) => <ExplorationSummary {...summary()} />}
-                </Show>
-                </Show>
-              </Show>
-            </Match>
-          </Switch>
-        )}
-      </For>
-      <Show when={props.message.error}>
-        <box
-          border={["left"]}
-          paddingTop={1}
-          paddingBottom={1}
-          paddingLeft={2}
-          backgroundColor={themeV2.background.default}
-          customBorderChars={SplitBorder.customBorderChars}
-          borderColor={themeV2.text.feedback.error.default}
-        >
-          <text fg={themeV2.text.subdued}>{errorMessage(props.message.error)}</text>
-        </box>
-      </Show>
-      <AssistantRetry retry={props.message.retry} />
-      <Switch>
-        <Match when={props.last || final() || props.message.error}>
-          <box paddingLeft={3}>
-            <text>
-              <span style={{ fg: props.message.error ? themeV2.text.subdued : local.agent.color(props.message.agent) }}>
-                {Locale.titlecase(props.message.agent)}
-              </span>
-              <span style={{ fg: themeV2.text.subdued }}> · {model()}</span>
-              <Show when={duration()}>
-                <span style={{ fg: themeV2.text.subdued }}> · {Locale.duration(duration())}</span>
-              </Show>
-            </text>
-          </box>
-        </Match>
-      </Switch>
-    </>
   )
 }
 
@@ -2134,7 +2749,7 @@ function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
       {(retry) => (
         <box paddingLeft={3} marginTop={1}>
           <text fg={themeV2.text.subdued}>
-            Retry attempt {retry().attempt} scheduled: {retry().error.message} [{retry().error.type}]
+            Retry attempt {retry().attempt} scheduled: {safeProviderErrorMessage(retry().error.message)}
           </text>
         </box>
       )}
@@ -2145,6 +2760,11 @@ function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
 function ExplorationSummary(props: { parts: SessionMessageAssistantTool[]; active: boolean }) {
   const { themeV2 } = useTheme()
   const pathFormatter = usePathFormatter()
+  const lifecycle = createMemo(() => groupedToolLifecycle(props.parts))
+  const lifecyclePresentation = createMemo(() => toolLifecyclePresentation(lifecycle()))
+  const active = createMemo(() => lifecycle().status === "streaming" || lifecycle().status === "running")
+  const summary = () =>
+    `${active() ? "Exploring" : "Explored"} — ${props.parts.length} ${props.parts.length === 1 ? "search" : "searches"}`
   const label = (part: SessionMessageAssistantTool) => {
     const input = typeof part.state.input === "string" ? {} : part.state.input
     const tool = toolDisplay(part.name)
@@ -2157,26 +2777,39 @@ function ExplorationSummary(props: { parts: SessionMessageAssistantTool[]; activ
       <InlineToolRow
         icon="✱"
         color={themeV2.text.subdued}
-        complete={!props.active}
-        pending="Exploring"
-        spinner={props.active}
+        complete={!active()}
+        pending={summary()}
+        spinner={active()}
+        failed={lifecyclePresentation().variant === "error"}
+        warning={lifecyclePresentation().variant === "warning"}
+        status={<ToolLifecycleStatus lifecycle={lifecycle()} />}
       >
-        {props.active ? "Exploring" : "Explored"}
+        {summary()}
       </InlineToolRow>
       <For each={props.parts}>
         {(part, index) => (
-          <box paddingLeft={5} flexDirection="column">
-            <text fg={part.state.status === "error" ? themeV2.text.feedback.error.default : themeV2.text.subdued}>
-              {index() === props.parts.length - 1 ? "└" : "├"} {label(part)}
-            </text>
+          <box paddingLeft={8} flexDirection="column">
+            <box flexDirection="row" width="100%">
+              <text
+                flexShrink={1}
+                truncate
+                fg={part.state.status === "error" ? themeV2.text.feedback.error.default : themeV2.text.subdued}
+              >
+                {index() === props.parts.length - 1 ? "└" : "├"} {label(part)}
+              </text>
+              <box flexGrow={1} />
+              <ToolLifecycleStatus lifecycle={toolLifecycle(part)} />
+            </box>
             <ToolOutput
               output={
                 part.state.status === "streaming"
                   ? undefined
                   : part.state.status === "error"
-                    ? part.state.error.message
+                    ? "Tool failed."
                     : part.state.content
-                        .flatMap((content) => (content.type === "text" ? [content.text] : [content.name ?? content.uri]))
+                        .flatMap((content) =>
+                          content.type === "text" ? [content.text] : [content.name ?? content.uri],
+                        )
                         .join("\n")
               }
               error={part.state.status === "error"}
@@ -2188,12 +2821,11 @@ function ExplorationSummary(props: { parts: SessionMessageAssistantTool[]; activ
   )
 }
 
-const INLINE_TOOL_ICON_WIDTH = 2
-
 function ReasoningPart(props: {
   last: boolean
   part: SessionMessageAssistantReasoning
   message: SessionMessageAssistant
+  subagent?: boolean
 }) {
   const { themeV2, syntax } = useTheme()
   const ctx = use()
@@ -2219,30 +2851,32 @@ function ReasoningPart(props: {
 
   return (
     <Show when={content()}>
-      <box paddingLeft={3} flexDirection="column" flexShrink={0}>
-        <box
-          border={!inMinimal() || expanded() ? ["left"] : undefined}
-          customBorderChars={SplitBorder.customBorderChars}
-          borderColor={themeV2.raise(themeV2.background.default)}
-          paddingLeft={!inMinimal() || expanded() ? 1 : 0}
+      <box flexDirection="column" flexShrink={0}>
+        <InlineToolRow
+          icon={inMinimal() && !expanded() ? "+" : "-"}
+          color={themeV2.text.subdued}
+          complete={isDone()}
+          pending={summary().title ? `Thinking: ${summary().title}` : "Thinking"}
+          spinner={!isDone()}
+          status={
+            isDone() && duration() ? (
+              <text flexShrink={0} fg={themeV2.text.subdued}>
+                {Locale.duration(duration())}
+              </text>
+            ) : undefined
+          }
+          onMouseUp={toggle}
         >
-          <box onMouseUp={toggle}>
-            <ReasoningHeader
-              toggleable={inMinimal()}
-              open={!inMinimal() || expanded()}
-              done={isDone()}
-              title={inMinimal() && !expanded() ? summary().title : null}
-              duration={isDone() ? Locale.duration(duration()) : undefined}
-            />
-          </box>
-        </box>
+          {isDone() ? "Thought" : summary().title ? `Thinking: ${summary().title}` : "Thinking"}
+          <Show when={isDone() && inMinimal() && !expanded() && summary().title}>: {summary().title}</Show>
+        </InlineToolRow>
         <Show when={!inMinimal() || expanded()}>
-          <box marginTop={1}>
+          <box marginTop={1} paddingLeft={8}>
             <box
               border={["left"]}
               customBorderChars={SplitBorder.customBorderChars}
               borderColor={themeV2.raise(themeV2.background.default)}
-              paddingLeft={inMinimal() ? 3 : 1}
+              paddingLeft={1}
             >
               <code
                 filetype="markdown"
@@ -2250,7 +2884,7 @@ function ReasoningPart(props: {
                 streaming={true}
                 syntaxStyle={syntax()}
                 content={content()}
-                conceal={ctx.markdownMode() === "rendered"}
+                conceal={true}
                 fg={themeV2.text.subdued}
               />
             </box>
@@ -2266,70 +2900,47 @@ function reasoningContent(part: SessionMessageAssistantReasoning) {
   return part.text.replace("[REDACTED]", "").trim()
 }
 
-function ReasoningHeader(props: {
-  toggleable: boolean
-  open: boolean
-  done: boolean
-  title: string | null
-  duration?: string
+function TextPart(props: {
+  last: boolean
+  part: SessionMessageAssistantText
+  streaming: boolean
+  identity?: { label: string; subagent: boolean }
+  subagent?: boolean
+  index?: number
 }) {
-  const { themeV2 } = useTheme()
-  const fg = () =>
-    props.open
-      ? RGBA.fromValues(
-          themeV2.text.feedback.warning.default.r,
-          themeV2.text.feedback.warning.default.g,
-          themeV2.text.feedback.warning.default.b,
-          0.6,
-        )
-      : themeV2.text.feedback.warning.default
-
-  return (
-    <Switch>
-      <Match when={!props.done}>
-        <box flexDirection="row">
-          <Spinner color={fg()}>{props.title ? "Thinking: " + props.title : "Thinking"}</Spinner>
-        </box>
-      </Match>
-      <Match when={true}>
-        <text fg={fg()} wrapMode="none">
-          <Show when={props.toggleable}>
-            <span>{props.open ? "- " : "+ "}</span>
-          </Show>
-          <span>Thought</span>
-          <Show when={props.title || props.duration}>
-            <span>: </span>
-          </Show>
-          <Show when={props.title}>
-            <span>{props.title}</span>
-          </Show>
-          <Show when={props.duration}>
-            <span>
-              {props.title ? " · " : ""}
-              {props.duration}
-            </span>
-          </Show>
-        </text>
-      </Match>
-    </Switch>
-  )
-}
-
-function TextPart(props: { last: boolean; part: SessionMessageAssistantText }) {
   const ctx = use()
   const { themeV2, syntax } = useTheme()
-  // The goal-mode completion marker is a control token for the autonomy loop, not prose.
-  const text = createMemo(() => stripGoalCompletionMarker(props.part.text))
+  const text = createMemo(() => props.part.text)
+  const imagePlaceholder = createMemo(() => /\[Image \d+\]/.test(text()))
+  // OpenTUI 0.4.5 drops bare transcript image placeholders when finalized, so wrap only that
+  // model-visible marker as inline code while retaining top-level rendering for its visual shape.
+  const markdown = createMemo(() =>
+    props.streaming ? text() : text().replace(/\[Image (\d+)\]/g, "`[Image $1]`"),
+  )
   return (
     <Show when={text()}>
-      <box paddingLeft={3} flexShrink={0}>
+      <box
+        paddingLeft={props.subagent ? (text().startsWith("$") ? 4 : 1) : 1}
+        paddingTop={props.identity?.subagent ? 1 : 0}
+        marginTop={props.subagent && text().startsWith("$") ? 2 : props.subagent && props.index === 2 ? 4 : 0}
+        flexDirection="column"
+        gap={props.identity?.subagent ? 2 : props.identity ? 1 : 0}
+        flexShrink={0}
+      >
+        <Show when={props.identity}>
+          {(identity) => (
+            <text fg={identity().subagent ? themeV2.text.feedback.info.default : themeV2.text.feedback.success.default}>
+              <b>{identity().label}</b>
+            </text>
+          )}
+        </Show>
         <markdown
           syntaxStyle={syntax()}
-          streaming={true}
-          internalBlockMode="top-level"
-          content={text()}
+          streaming={props.streaming}
+          internalBlockMode={props.streaming || imagePlaceholder() ? "top-level" : "coalesced"}
+          content={markdown()}
           tableOptions={{ style: "grid" }}
-          conceal={ctx.markdownMode() === "rendered"}
+          conceal={true}
           fg={themeV2.markdown.text}
         />
       </box>
@@ -2339,8 +2950,11 @@ function TextPart(props: { last: boolean; part: SessionMessageAssistantText }) {
 
 // Pending messages moved to individual tool pending functions
 
-function ToolPart(props: { part: SessionMessageAssistantTool }) {
+function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean }) {
+  const ctx = use()
+  const data = useData()
   const display = createMemo(() => toolDisplay(props.part.name))
+  const hideParentSubagent = createMemo(() => display() === "subagent" && !data.session.get(ctx.sessionID)?.parentID)
 
   const toolprops = {
     get metadata() {
@@ -2359,65 +2973,295 @@ function ToolPart(props: { part: SessionMessageAssistantTool }) {
     get tool() {
       return props.part.name
     },
+    get structured() {
+      if (props.part.state.status === "streaming") return undefined
+      return props.part.state.structured
+    },
     get part() {
       return props.part
+    },
+    get nested() {
+      return props.nested
     },
   }
 
   const rawOutput = createMemo(
-    () => !["shell", "write", "edit", "patch", "question", "subagent", "skill"].includes(display()),
+    () => !["shell", "write", "edit", "patch", "question", "subagent", "skill", "todowrite"].includes(display()),
   )
+  const presentation = createMemo(() =>
+    props.part.state.status === "error"
+      ? undefined
+      : transcriptToolPresentation({
+          tool: props.part.name,
+          input: props.part.state.input,
+          output: toolprops.output,
+          structured: toolprops.structured,
+        }),
+  )
+  const diffPresentation = createMemo(() => {
+    const item = presentation()
+    if (item?.type === "diff") return { files: [item] }
+    if (item?.type === "diffs") return item
+    return undefined
+  })
+  const commandPresentation = createMemo(() => {
+    const item = presentation()
+    return item?.type === "command" ? item : undefined
+  })
+  const activityPresentation = createMemo(() => {
+    const state = props.part.state
+    if (state.status !== "error" && !["generic", "shell", "subagent"].includes(display())) return
+    const command = commandPresentation()
+    const input = typeof state.input === "string" ? {} : state.input
+    const publicInput = safeToolSummaryInput(input)
+    const running = state.status === "streaming" || state.status === "running"
+    // A command can complete successfully as a tool call while reporting failures in its output, so
+    // the parsed result decides the marker. Board 13 shows `bun typecheck · 2 errors` as an error row.
+    const commandFailed =
+      command !== undefined && ("errors" in command.result ? command.result.errors > 0 : command.result.fail > 0)
+    const shellID = stringValue(toolprops.metadata.shellID)
+    const background =
+      (display() === "subagent" && isBackgroundSubagent(toolprops.metadata, state.status)) ||
+      (display() === "shell" && shellID !== undefined && data.shell.get(shellID) !== undefined)
+    const tool =
+      display() === "shell"
+        ? (command?.command ?? safeToolDetailText(stringValue(input.command) ?? "shell"))
+        : display() === "subagent"
+          ? "subagent"
+          : props.part.name
+    const detail =
+      display() === "shell"
+        ? ""
+        : display() === "subagent"
+          ? [stringValue(input.agent) ?? stringValue(input.subagent_type), stringValue(input.description)]
+              .filter(Boolean)
+              .join(" · ")
+          : primitiveInputSummary(publicInput)
+    const response =
+      state.status === "streaming"
+        ? undefined
+        : {
+            content: state.content,
+            structured: state.structured,
+            ...((state.status === "completed" || state.status === "error") && state.result !== undefined
+              ? { result: state.result }
+              : {}),
+          }
+    return {
+      tool,
+      detail,
+      variant:
+        display() === "subagent" && !background && !running && state.status !== "error"
+          ? ("subagent" as const)
+          : undefined,
+      lifecycle: toolLifecycle(props.part, {
+        status: background ? "running" : state.status,
+        failed: commandFailed,
+        summary: background ? "background" : command ? commandStatus(command.result) : undefined,
+      }),
+      details: {
+        request: boundedToolDetailLines(state.input),
+        response: boundedToolDetailLines(response),
+      },
+    }
+  })
 
   return (
-    <>
+    <Show when={!hideParentSubagent()}>
       <Switch>
-      <Match when={display() === "shell"}>
-        <Shell {...toolprops} />
-      </Match>
-      <Match when={display() === "glob"}>
-        <Glob {...toolprops} />
-      </Match>
-      <Match when={display() === "read"}>
-        <Read {...toolprops} />
-      </Match>
-      <Match when={display() === "grep"}>
-        <Grep {...toolprops} />
-      </Match>
-      <Match when={display() === "webfetch"}>
-        <WebFetch {...toolprops} />
-      </Match>
-      <Match when={display() === "websearch"}>
-        <WebSearch {...toolprops} />
-      </Match>
-      <Match when={display() === "write"}>
-        <Write {...toolprops} />
-      </Match>
-      <Match when={display() === "edit"}>
-        <Edit {...toolprops} />
-      </Match>
-      <Match when={display() === "subagent"}>
-        <Subagent {...toolprops} />
-      </Match>
-      <Match when={display() === "execute"}>
-        <Execute {...toolprops} />
-      </Match>
-      <Match when={display() === "patch"}>
-        <ApplyPatch {...toolprops} />
-      </Match>
-      <Match when={display() === "question"}>
-        <Question {...toolprops} />
-      </Match>
-      <Match when={display() === "skill"}>
-        <Skill {...toolprops} />
-      </Match>
-      <Match when={true}>
-        <GenericTool {...toolprops} />
-      </Match>
+        <Match when={diffPresentation()}>{(item) => <FileChangeBlock files={item().files} />}</Match>
+        <Match when={activityPresentation()}>
+          {(item) => (
+            <SessionToolActivityRow
+              tool={item().tool}
+              detail={item().detail}
+              variant={item().variant}
+              lifecycle={item().lifecycle}
+              details={item().details}
+              width={ctx.width}
+            />
+          )}
+        </Match>
+        <Match when={commandPresentation()}>
+          {(item) => {
+            const result = item().result
+            return (
+              <SessionToolActivityRow
+                tool={item().command}
+                detail=""
+                lifecycle={toolLifecycle(props.part, {
+                  failed: "errors" in result ? result.errors > 0 : result.fail > 0,
+                  summary: commandStatus(result),
+                })}
+                width={ctx.width}
+              />
+            )
+          }}
+        </Match>
+        <Match when={display() === "shell"}>
+          <Shell {...toolprops} />
+        </Match>
+        <Match when={display() === "glob"}>
+          <Glob {...toolprops} />
+        </Match>
+        <Match when={display() === "read"}>
+          <Read {...toolprops} />
+        </Match>
+        <Match when={display() === "grep"}>
+          <Grep {...toolprops} />
+        </Match>
+        <Match when={display() === "webfetch"}>
+          <WebFetch {...toolprops} />
+        </Match>
+        <Match when={display() === "websearch"}>
+          <WebSearch {...toolprops} />
+        </Match>
+        <Match when={display() === "write"}>
+          <Write {...toolprops} />
+        </Match>
+        <Match when={display() === "edit"}>
+          <Edit {...toolprops} />
+        </Match>
+        <Match when={display() === "subagent"}>
+          <Subagent {...toolprops} />
+        </Match>
+        <Match when={display() === "execute"}>
+          <Execute {...toolprops} />
+        </Match>
+        <Match when={display() === "patch"}>
+          <ApplyPatch {...toolprops} />
+        </Match>
+        <Match when={display() === "question"}>
+          <Question {...toolprops} />
+        </Match>
+        <Match when={display() === "skill"}>
+          <Skill {...toolprops} />
+        </Match>
+        <Match when={true}>
+          <GenericTool {...toolprops} />
+        </Match>
       </Switch>
-      <Show when={rawOutput()}>
+      <Show when={rawOutput() && !presentation() && !activityPresentation()}>
         <ToolOutput
           output={display() === "execute" ? stripAnsi(toolprops.output ?? "") : toolprops.output}
           error={props.part.state.status === "error" || (display() === "execute" && toolprops.metadata.error === true)}
+          nested={props.nested}
+        />
+      </Show>
+    </Show>
+  )
+}
+
+/**
+ * File-editing tool results. A transcript is a conversation, so a change lands as a summary the
+ * reader can scan — one header plus one row per file — and only opens into the full diff on the
+ * transcript's usual expand interaction.
+ */
+function FileChangeBlock(props: { files: InlineDiffFile[]; label?: string; collapsed?: boolean }) {
+  const { themeV2 } = useTheme()
+  const renderer = useRenderer()
+  const files = createMemo(() => inlineDiffGroups(props.files))
+  const summary = createMemo(
+    () => `${props.label ?? "Edited"} ${files().length} ${files().length === 1 ? "file" : "files"}`,
+  )
+  const [expanded, setExpanded] = createSignal(!props.collapsed)
+  const counts = createMemo(() => {
+    let created = 0
+    let modified = 0
+    let deleted = 0
+    for (const file of files()) {
+      if (file.status === "created") created++
+      else if (file.status === "deleted") deleted++
+      else modified++
+    }
+    return { created, modified, deleted }
+  })
+  const breakdown = createMemo(() => {
+    const c = counts()
+    const parts: string[] = []
+    if (c.created) parts.push(`${c.created} created`)
+    if (c.modified) parts.push(`${c.modified} modified`)
+    if (c.deleted) parts.push(`${c.deleted} deleted`)
+    return parts.join(" · ")
+  })
+
+  return (
+    <box flexDirection="column">
+      <box
+        width="100%"
+        flexDirection="row"
+        paddingLeft={6}
+        onMouseUp={() => {
+          if (renderer.getSelection()?.getSelectedText()) return
+          setExpanded((value) => !value)
+        }}
+      >
+        <text width={2} flexShrink={0} fg={themeV2.text.subdued}>
+          {expanded() ? "-" : "+"}
+        </text>
+        <text flexShrink={1} wrapMode="none" truncate={true} fg={themeV2.text.subdued}>
+          {summary()}
+        </text>
+        <box flexGrow={1} />
+        <Show when={breakdown()}>
+          {(value) => (
+            <text flexShrink={0} fg={themeV2.text.subdued} wrapMode="none" truncate={true}>
+              {value()}
+            </text>
+          )}
+        </Show>
+      </box>
+      <Show when={expanded()}>
+        <For each={files()}>{(file) => <FileChangeRow file={file} />}</For>
+      </Show>
+    </box>
+  )
+}
+
+function FileChangeRow(props: { file: InlineDiffGroup }) {
+  const ctx = use()
+  const { themeV2 } = useTheme()
+  const pathFormatter = usePathFormatter()
+  const renderer = useRenderer()
+  const [expanded, setExpanded] = createSignal(false)
+  return (
+    <>
+      <box
+        paddingLeft={8}
+        flexDirection="row"
+        width="100%"
+        onMouseUp={() => {
+          if (renderer.getSelection()?.getSelectedText()) return
+          setExpanded((value) => !value)
+        }}
+      >
+        <text width={2} flexShrink={0} fg={themeV2.text.subdued}>
+          {expanded() ? "-" : "+"}
+        </text>
+        <text flexShrink={1} wrapMode="none" truncate={true} fg={themeV2.text.default}>
+          {pathFormatter.format(props.file.path)}
+        </text>
+        <box flexGrow={1} />
+        <Show when={props.file.additions > 0}>
+          <text flexShrink={0} fg={themeV2.diff.text.added} attributes={TextAttributes.BOLD}>
+            +{props.file.additions}
+          </text>
+        </Show>
+        <box width={3} flexShrink={0} />
+        <Show when={props.file.deletions > 0}>
+          <text flexShrink={0} fg={themeV2.diff.text.removed} attributes={TextAttributes.BOLD}>
+            −{props.file.deletions}
+          </text>
+        </Show>
+      </box>
+      <Show when={expanded()}>
+        <InlineDiff
+          path={props.file.path}
+          additions={props.file.additions}
+          deletions={props.file.deletions}
+          files={props.file.files}
+          heading={false}
+          wrapMode={ctx.diffWrapMode()}
         />
       </Show>
     </>
@@ -2430,7 +3274,206 @@ type ToolProps = {
   tool: string
   output?: string
   part: SessionMessageAssistantTool
+  nested?: boolean
 }
+
+function toolLifecycle(
+  part: SessionMessageAssistantTool,
+  options: {
+    status?: ToolLifecycleInput["status"]
+    failed?: boolean
+    cancelled?: boolean
+    summary?: string
+  } = {},
+): ToolLifecycleInput {
+  return {
+    status: options.status ?? part.state.status,
+    time: part.time,
+    ...(part.state.status === "error" ? { error: part.state.error } : {}),
+    ...(options.failed === undefined ? {} : { failed: options.failed }),
+    ...(options.cancelled === undefined ? {} : { cancelled: options.cancelled }),
+    ...(options.summary === undefined ? {} : { summary: options.summary }),
+  }
+}
+
+function groupedToolLifecycle(parts: SessionMessageAssistantTool[]): ToolLifecycleInput {
+  if (parts.length === 0) return { status: "streaming", time: {} }
+  const running = parts.some((part) => part.state.status === "running")
+  const streaming = parts.some((part) => part.state.status === "streaming")
+  const errors = parts.filter((part) => part.state.status === "error")
+  const status = running ? "running" : streaming ? "streaming" : errors.length > 0 ? "error" : "completed"
+  const created = Math.min(...parts.map((part) => part.time.created))
+  const ran = Math.min(...parts.map((part) => part.time.ran ?? part.time.created))
+  const completions = parts.flatMap((part) => (part.time.completed === undefined ? [] : [part.time.completed]))
+  const completed = completions.length === parts.length ? Math.max(...completions) : undefined
+  const firstError = errors[0]
+  return {
+    status,
+    time: { created, ran, ...(completed === undefined ? {} : { completed }) },
+    ...(firstError?.state.status === "error" ? { error: firstError.state.error } : {}),
+  }
+}
+
+type TranscriptToolPresentation =
+  | { type: "diff"; diff: string; path?: string; additions?: number; deletions?: number }
+  | {
+      type: "diffs"
+      files: Array<{ diff: string; path?: string; additions?: number; deletions?: number }>
+    }
+  | { type: "command"; command: string; result: InlineCommandResult }
+
+export function transcriptToolPresentation(input: {
+  tool: string
+  input: unknown
+  output?: string
+  structured?: unknown
+}): TranscriptToolPresentation | undefined {
+  const files = recordValue(input.structured)?.files
+  const diffs = Array.isArray(files)
+    ? files.flatMap((value) => {
+        const file = recordValue(value)
+        const patch = stringValue(file?.patch)
+        if (!patch || !parseInlineDiff(patch)) return []
+        return [
+          {
+            diff: patch,
+            path: stringValue(file?.file),
+            additions: finiteNumber(file?.additions),
+            deletions: finiteNumber(file?.deletions),
+            status: stringValue(file?.status),
+          },
+        ]
+      })
+    : []
+  if (diffs.length === 1) return { type: "diff", ...diffs[0] }
+  if (diffs.length > 1) return { type: "diffs", files: diffs }
+  if (input.output && parseInlineDiff(input.output)) return { type: "diff", diff: input.output }
+  if (toolDisplay(input.tool) !== "shell") return undefined
+  const command = stringValue(recordValue(input.input)?.command)
+  const result = input.output ? parseInlineCommandResult(input.output) : undefined
+  if (!command || !result) return undefined
+  return { type: "command", command, result }
+}
+
+function capturedChangeFiles(messages: SessionMessageInfo[]): InlineDiffFile[] {
+  return messages.flatMap((message) => {
+    if (message.type !== "assistant") return []
+    return message.content.flatMap((part) => {
+      if (part.type !== "tool" || part.state.status !== "completed") return []
+      if (!["edit", "patch"].includes(toolDisplay(part.name))) return []
+      const presentation = transcriptToolPresentation({
+        tool: part.name,
+        input: part.state.input,
+        structured: part.state.structured,
+      })
+      if (presentation?.type === "diff") return [presentation]
+      if (presentation?.type === "diffs") return presentation.files
+      return []
+    })
+  })
+}
+
+function durableCapturedChangeFiles(files: SessionEventFileChangeInfo[]): InlineDiffFile[] {
+  return files.flatMap((file) => {
+    if (!parseInlineDiff(file.patch)) return []
+    return [{ diff: file.patch, path: file.path, additions: file.additions, deletions: file.deletions }]
+  })
+}
+
+function commandStatus(result: InlineCommandResult) {
+  if ("errors" in result) return `${result.errors} ${result.errors === 1 ? "error" : "errors"}`
+  return `${result.pass} pass · ${result.fail} fail`
+}
+
+function safeToolSummaryInput(input: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(input).flatMap(([key, value]) =>
+      omitToolDetailField(key) || secretToolDetailField(key) ? [] : [[key, safeToolDetailText(String(value))]],
+    ),
+  )
+}
+
+function boundedToolDetailLines(value: unknown) {
+  const lines = safeToolDetailLines(value)
+  if (lines.length <= 80) return lines
+  return [...lines.slice(0, 79), "… additional details omitted"]
+}
+
+function safeToolDetailLines(value: unknown, depth = 0): string[] {
+  if (value === undefined || value === null) return []
+  if (depth >= 5) return ["… nested details omitted"]
+  if (typeof value === "string") return safeToolDetailText(value).split("\n").slice(0, 20)
+  if (typeof value === "number" || typeof value === "boolean") return [String(value)]
+  if (Array.isArray(value))
+    return value.slice(0, 20).flatMap((item) => {
+      const lines = safeToolDetailLines(item, depth + 1)
+      if (lines.length === 0) return []
+      if (lines.length === 1) return [`- ${lines[0]}`]
+      return ["-", ...lines.map((line) => `  ${line}`)]
+    })
+  const record = recordValue(value)
+  if (!record) return []
+  return Object.entries(record)
+    .slice(0, 30)
+    .flatMap(([key, item]) => {
+      if (omitToolDetailField(key)) return []
+      if (secretToolDetailField(key)) return ["[sensitive field]: [redacted]"]
+      const lines = safeToolDetailLines(item, depth + 1)
+      if (lines.length === 0) return []
+      if (lines.length === 1) return [`${key}: ${lines[0]}`]
+      return [`${key}:`, ...lines.map((line) => `  ${line}`)]
+    })
+}
+
+function toolDetailWords(key: string) {
+  return key
+    .replace(/([a-z])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+}
+
+function omitToolDetailField(key: string) {
+  const words = toolDetailWords(key)
+  return (
+    words.includes("headers") ||
+    words.includes("header") ||
+    words.includes("raw") ||
+    (words.includes("request") && words.includes("id"))
+  )
+}
+
+function secretToolDetailField(key: string) {
+  const words = toolDetailWords(key)
+  return ["key", "token", "secret", "password", "authorization", "cookie", "credential"].some((word) =>
+    words.includes(word),
+  )
+}
+
+function safeToolDetailText(value: string) {
+  const text = stripAnsi(value).trim()
+  if (!text) return ""
+  if (
+    /request[_ -]?id|invalid\s+x-api-key|bearer\s+\S+|authorization|api[_ -]?key|credential|password|cookie|secret/i.test(
+      text,
+    )
+  )
+    return "Sensitive response detail omitted."
+  if (/^[\[{]/.test(text)) {
+    try {
+      const parsed = JSON.parse(text)
+      const lines = safeToolDetailLines(parsed)
+      if (lines.length > 0) return lines.slice(0, 20).join("\n")
+    } catch {}
+    return text.slice(0, 2000)
+  }
+  return text
+}
+
+function safeProviderErrorMessage(value: string) {
+  return safeToolDetailText(value) || "Provider request failed."
+}
+
 function GenericTool(props: ToolProps) {
   const { themeV2, syntax } = useTheme()
   const args = createMemo(() => JSON.stringify(props.input, null, 2))
@@ -2469,7 +3512,7 @@ function GenericTool(props: ToolProps) {
   )
 }
 
-function ToolOutput(props: { output?: string; error: boolean }) {
+function ToolOutput(props: { output?: string; error: boolean; nested?: boolean }) {
   const ctx = use()
   const { themeV2 } = useTheme()
   const renderer = useRenderer()
@@ -2485,15 +3528,19 @@ function ToolOutput(props: { output?: string; error: boolean }) {
 
   return (
     <Show when={display().visible}>
-      <box paddingLeft={3} flexDirection="column" flexShrink={0} onMouseUp={display().expandable ? toggle : undefined}>
-        <For each={display().output.split("\n")}>
-          {(line, index) => (
-            <text paddingLeft={3} fg={props.error ? themeV2.text.feedback.error.default : themeV2.text.subdued} wrapMode="word">
-              {index() === 0 ? (display().expandable ? (expanded() ? "- " : "+ ") : "↳ ") : "  "}
-              {line}
-            </text>
-          )}
-        </For>
+      <box
+        paddingLeft={props.nested ? 5 : 3}
+        flexDirection="column"
+        flexShrink={0}
+        onMouseUp={display().expandable ? toggle : undefined}
+      >
+        <text
+          paddingLeft={3}
+          fg={props.error ? themeV2.text.feedback.error.default : themeV2.text.subdued}
+          wrapMode="word"
+        >
+          {prefixLines(display().output, display().expandable ? (expanded() ? "- " : "+ ") : "↳ ", "  ")}
+        </text>
       </box>
     </Show>
   )
@@ -2542,10 +3589,14 @@ function SkillContent(props: { content: unknown }) {
       >
         <text fg={themeV2.text.subdued}>{expanded() ? "- Skill content" : "+ Skill content"}</text>
         <Show when={expanded()}>
-          <scrollbox ref={(element: ScrollBoxRenderable) => (scroll = element)} maxHeight={height()} scrollbarOptions={{ visible: false }}>
-            <For each={display().output.split("\n")}>
-              {(line) => <text fg={themeV2.text.subdued} wrapMode="word">  {line}</text>}
-            </For>
+          <scrollbox
+            ref={(element: ScrollBoxRenderable) => (scroll = element)}
+            maxHeight={height()}
+            scrollbarOptions={{ visible: false }}
+          >
+            <text fg={themeV2.text.subdued} wrapMode="word">
+              {prefixLines(display().output, " ", " ")}
+            </text>
           </scrollbox>
         </Show>
       </box>
@@ -2553,8 +3604,16 @@ function SkillContent(props: { content: unknown }) {
   )
 }
 
+function prefixLines(output: string, first: string, rest: string) {
+  return output
+    .split("\n")
+    .map((line, index) => `${index === 0 ? first : rest}${line}`)
+    .join("\n")
+}
+
 function InlineTool(props: {
   icon: string
+  iconWidth?: number
   iconColor?: RGBA
   color?: RGBA
   completeColor?: RGBA
@@ -2563,9 +3622,12 @@ function InlineTool(props: {
   failure?: string
   spinner?: boolean
   status?: JSX.Element
+  lifecycle?: ToolLifecycleInput
+  failed?: boolean
   children: JSX.Element
   part: SessionMessageAssistantTool
   onClick?: () => void
+  paddingLeft?: number
 }) {
   const { themeV2 } = useTheme()
   const ctx = use()
@@ -2580,6 +3642,8 @@ function InlineTool(props: {
   })
 
   const error = createMemo(() => (props.part.state.status === "error" ? props.part.state.error.message : undefined))
+  const lifecycle = createMemo(() => props.lifecycle ?? toolLifecycle(props.part, { failed: props.failed }))
+  const lifecyclePresentation = createMemo(() => toolLifecyclePresentation(lifecycle()))
 
   const denied = createMemo(
     () =>
@@ -2589,8 +3653,9 @@ function InlineTool(props: {
       error()?.includes("user dismissed"),
   )
 
-  const failed = createMemo(() => Boolean(error() && !denied()))
-  const clickable = createMemo(() => Boolean(props.onClick || failed()))
+  const failed = createMemo(() => lifecyclePresentation().variant === "error" && !denied())
+  const warning = createMemo(() => lifecyclePresentation().variant === "warning" && !denied())
+  const clickable = createMemo(() => Boolean(props.onClick || error()))
   const fg = createMemo(() => {
     if (props.color) return props.color
     if (permission()) return themeV2.text.feedback.warning.default
@@ -2607,6 +3672,7 @@ function InlineTool(props: {
       color={fg()}
       errorColor={themeV2.text.feedback.error.default}
       failed={failed()}
+      warning={warning()}
       denied={Boolean(denied())}
       error={error()}
       errorExpanded={errorExpanded()}
@@ -2614,12 +3680,18 @@ function InlineTool(props: {
       pending={props.pending}
       failure={props.failure}
       spinner={props.spinner}
-      status={props.status}
+      status={
+        <box flexDirection="row" gap={1} flexShrink={0}>
+          <Show when={props.status}>{(status) => status()}</Show>
+          <ToolLifecycleStatus lifecycle={lifecycle()} />
+        </box>
+      }
+      paddingLeft={props.paddingLeft}
       onMouseOver={() => clickable() && setHover(true)}
       onMouseOut={() => setHover(false)}
       onMouseUp={() => {
         if (renderer.getSelection()?.getSelectedText()) return
-        if (failed()) {
+        if (failed() && error()) {
           setErrorExpanded((value) => !value)
           return
         }
@@ -2633,10 +3705,12 @@ function InlineTool(props: {
 
 export function InlineToolRow(props: {
   icon: string
+  iconWidth?: number
   iconColor?: RGBA
   color?: RGBA
   errorColor?: RGBA
   failed?: boolean
+  warning?: boolean
   denied?: boolean
   error?: string
   errorExpanded?: boolean
@@ -2649,79 +3723,72 @@ export function InlineToolRow(props: {
   onMouseOver?: () => void
   onMouseOut?: () => void
   onMouseUp?: () => void
+  paddingLeft?: number
 }) {
+  // Read the Session context optionally: this row is also mounted standalone by component tests and
+  // by surfaces that have no Session above them, where a required read would throw.
+  const ctx = useContext(context)
+  // Read the theme optionally as well: this row is mounted standalone by component tests, where a
+  // required read throws before anything renders. Callers already pass explicit colours.
+  const themeV2 = useContext(ThemeContext)?.themeV2
+  const errored = createMemo(() => Boolean(props.failed || props.warning || props.denied || props.error))
+  const running = createMemo(() => Boolean(props.spinner || !props.complete) && !errored())
+  const marker = createMemo(() => {
+    if (errored()) return "!!"
+    if (running()) return ".."
+    if (props.icon === "◦") return "◦"
+    return "ok"
+  })
+  const markerColor = createMemo(() => {
+    if (props.failed) return props.errorColor ?? themeV2?.text.feedback.error.default
+    if (props.warning) return themeV2?.text.feedback.warning.default
+    if (props.denied) return themeV2?.text.feedback.warning.default
+    if (running()) return themeV2?.text.feedback.info.default
+    if (props.icon === "◦") return themeV2?.text.feedback.info.default
+    return themeV2?.text.feedback.success.default
+  })
+  const label = () => {
+    if (running()) return props.pending
+    if (props.failed && !props.complete) return props.failure ?? props.children
+    return props.children
+  }
   return (
-    <box paddingLeft={3} onMouseOver={props.onMouseOver} onMouseOut={props.onMouseOut} onMouseUp={props.onMouseUp}>
-      <Switch>
-        <Match when={props.spinner}>
-          <Show when={props.status} fallback={<Spinner color={props.color} children={props.children} />}>
-            {(status) => (
-              <box flexDirection="row" gap={1}>
-                <Spinner color={props.color} />
-                <InlineToolLabel color={props.color} status={status()}>
-                  {props.children}
-                </InlineToolLabel>
-              </box>
-            )}
-          </Show>
-        </Match>
-        <Match when={true}>
-          <Show fallback={<Spinner color={props.color}>{props.pending}</Spinner>} when={props.complete || props.failed}>
-            <box flexDirection="row">
-              <text
-                width={INLINE_TOOL_ICON_WIDTH}
-                fg={props.failed ? props.errorColor : (props.iconColor ?? props.color)}
-                attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
-              >
-                {props.icon}
-              </text>
-              <Show
-                when={props.status}
-                fallback={
-                  <text
-                    flexGrow={1}
-                    fg={props.failed ? props.errorColor : props.color}
-                    attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
-                  >
-                    {props.failed && !props.complete ? (props.failure ?? props.children) : props.children}
-                  </text>
-                }
-              >
-                {(status) => (
-                  <InlineToolLabel
-                    color={props.failed ? props.errorColor : props.color}
-                    denied={props.denied}
-                    status={status()}
-                  >
-                    {props.failed && !props.complete ? (props.failure ?? props.children) : props.children}
-                  </InlineToolLabel>
-                )}
-              </Show>
-            </box>
-          </Show>
-        </Match>
-      </Switch>
+    <box
+      width={ctx?.width}
+      paddingLeft={props.paddingLeft ?? 1}
+      flexDirection="column"
+      onMouseOver={props.onMouseOver}
+      onMouseOut={props.onMouseOut}
+      onMouseUp={props.onMouseUp}
+    >
+      <box width="100%" border={["top"]} borderColor={themeV2?.border.default} flexDirection="row">
+        <text
+          width={2}
+          flexShrink={0}
+          fg={markerColor()}
+          attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
+        >
+          {marker()}
+        </text>
+        <SessionActivitySpacer running={running()} color={markerColor()} />
+        <text
+          minWidth={0}
+          flexShrink={1}
+          wrapMode="none"
+          truncate={true}
+          fg={props.failed ? props.errorColor : (props.color ?? themeV2?.text.default)}
+          attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
+        >
+          {label()}
+        </text>
+        <box flexGrow={1} />
+        <Show when={props.status}>{(status) => status()}</Show>
+      </box>
       <Show when={props.failed && props.errorExpanded}>
-        <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
-          <text fg={props.errorColor}>{props.error}</text>
+        <box paddingLeft={7} paddingTop={1}>
+          <text fg={props.errorColor}>{safeToolDetailText(props.error ?? "")}</text>
         </box>
       </Show>
-    </box>
-  )
-}
-
-function InlineToolLabel(props: { color?: RGBA; denied?: boolean; status: JSX.Element; children: JSX.Element }) {
-  return (
-    <box flexDirection="row" flexWrap="wrap" columnGap={1} flexGrow={1}>
-      <text
-        maxWidth="100%"
-        flexShrink={0}
-        fg={props.color}
-        attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
-      >
-        {props.children}
-      </text>
-      {props.status}
     </box>
   )
 }
@@ -2755,71 +3822,82 @@ function BlockTool(props: {
     const request = data.session.permission.list(ctx.sessionID)?.[0]
     return request?.source?.type === "tool" && request.source.callID === props.part.id
   })
+  const lifecycle = createMemo(() => (props.part ? toolLifecycle(props.part) : undefined))
+  const lifecycleWidth = createMemo(() => {
+    const item = lifecycle()
+    return item ? stringWidth(toolLifecyclePresentation(item).status) + 1 : 0
+  })
   return (
-    <box
-      border={["left"]}
-      paddingTop={1}
-      paddingBottom={1}
-      paddingLeft={2}
-      gap={1}
-      backgroundColor={hover() ? themeV2.raise(themeV2.background.default) : themeV2.background.default}
-      customBorderChars={SplitBorder.customBorderChars}
-      borderColor={themeV2.background.default}
-      onMouseOver={() => props.onClick && setHover(true)}
-      onMouseOut={() => setHover(false)}
-      onMouseUp={() => {
-        if (renderer.getSelection()?.getSelectedText()) return
-        props.onClick?.()
-      }}
+    <Show
+      when={!props.spinner}
+      fallback={
+        <SessionToolActivityRow
+          tool={(props.title ?? props.path?.label ?? "Working").replace(/^# /, "")}
+          detail={props.path?.value ?? ""}
+          lifecycle={lifecycle()}
+          variant={props.part ? undefined : "running"}
+          status={props.part ? undefined : "running"}
+          width={ctx.width}
+        />
+      }
     >
-      <Show
-        when={props.path}
-        fallback={
-          <Show when={props.title}>
-            {(title) => (
-              <Show
-                when={props.spinner}
-                fallback={
-                  <text fg={permission() ? themeV2.text.feedback.warning.default : themeV2.text.subdued}>
-                    {title()}
-                  </text>
-                }
-              >
-                <Spinner color={permission() ? themeV2.text.feedback.warning.default : themeV2.text.subdued}>
-                  {title().replace(/^# /, "")}
-                </Spinner>
-              </Show>
-            )}
-          </Show>
-        }
+      <box
+        border={["left"]}
+        paddingTop={1}
+        paddingBottom={1}
+        paddingLeft={2}
+        gap={1}
+        backgroundColor={hover() ? themeV2.raise(themeV2.background.default) : themeV2.background.default}
+        customBorderChars={SplitBorder.customBorderChars}
+        borderColor={themeV2.background.default}
+        onMouseOver={() => props.onClick && setHover(true)}
+        onMouseOut={() => setHover(false)}
+        onMouseUp={() => {
+          if (renderer.getSelection()?.getSelectedText()) return
+          props.onClick?.()
+        }}
       >
-        {(path) => (
-          <box flexDirection="row" gap={1} minWidth={0}>
+        <Show when={props.path || props.title || props.part}>
+          <box width="100%" flexDirection="row" gap={1} minWidth={0}>
             <Show
-              when={props.spinner}
+              when={props.path}
               fallback={
-                <text flexShrink={0} fg={permission() ? themeV2.text.feedback.warning.default : themeV2.text.subdued}>
-                  {path().label}
-                </text>
+                <Show when={props.title}>
+                  {(title) => (
+                    <text
+                      flexShrink={1}
+                      truncate
+                      fg={permission() ? themeV2.text.feedback.warning.default : themeV2.text.subdued}
+                    >
+                      {title()}
+                    </text>
+                  )}
+                </Show>
               }
             >
-              <Spinner color={permission() ? themeV2.text.feedback.warning.default : themeV2.text.subdued}>
-                {path().label.replace(/^# /, "")}
-              </Spinner>
+              {(path) => (
+                <box flexDirection="row" gap={1} minWidth={0} flexShrink={1}>
+                  <text flexShrink={0} fg={permission() ? themeV2.text.feedback.warning.default : themeV2.text.subdued}>
+                    {path().label}
+                  </text>
+                  <FilePath
+                    value={path().value}
+                    maxWidth={Math.max(2, ctx.width - 4 - lifecycleWidth() - stringWidth(path().label))}
+                    fg={permission() ? themeV2.text.feedback.warning.default : themeV2.text.subdued}
+                  />
+                </box>
+              )}
             </Show>
-            <FilePath
-              value={path().value}
-              maxWidth={Math.max(2, ctx.width - 4 - stringWidth(path().label) - (props.spinner ? 2 : 0))}
-              fg={permission() ? themeV2.text.feedback.warning.default : themeV2.text.subdued}
-            />
+            <box flexGrow={1} />
+            <Show when={lifecycle()}>{(item) => <ToolLifecycleStatus lifecycle={item()} />}</Show>
           </box>
-        )}
-      </Show>
-      {props.children}
-      <Show when={error()}>
-        <text fg={themeV2.text.feedback.error.default}>{error()}</text>
-      </Show>
-    </box>
+        </Show>
+        {props.children}
+        <Show when={error()}>
+          <text fg={themeV2.text.feedback.error.default}>{safeToolDetailText(error() ?? "")}</text>
+        </Show>
+      </box>
+    </Show>
   )
 }
 
@@ -2959,7 +4037,13 @@ function Write(props: ToolProps) {
 function Glob(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   return (
-    <InlineTool icon="✱" pending="Finding files..." complete={stringValue(props.input.pattern)} part={props.part}>
+    <InlineTool
+      icon="✱"
+      pending="Finding files..."
+      complete={stringValue(props.input.pattern)}
+      part={props.part}
+      paddingLeft={props.nested ? 8 : undefined}
+    >
       Glob "{stringValue(props.input.pattern)}"{" "}
       <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
       <Show when={finiteNumber(props.metadata.count)}>
@@ -2987,12 +4071,13 @@ function Read(props: ToolProps) {
         complete={stringValue(props.input.path)}
         spinner={isRunning()}
         part={props.part}
+        paddingLeft={props.nested ? 8 : undefined}
       >
         Read {pathFormatter.format(stringValue(props.input.path))}
       </InlineTool>
       <For each={loaded()}>
         {(filepath) => (
-          <box paddingLeft={3}>
+          <box paddingLeft={props.nested ? 5 : 3}>
             <text paddingLeft={3} fg={themeV2.text.subdued}>
               ↳ Loaded {pathFormatter.format(filepath)}
             </text>
@@ -3006,7 +4091,13 @@ function Read(props: ToolProps) {
 function Grep(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   return (
-    <InlineTool icon="✱" pending="Searching content..." complete={stringValue(props.input.pattern)} part={props.part}>
+    <InlineTool
+      icon="✱"
+      pending="Searching content..."
+      complete={stringValue(props.input.pattern)}
+      part={props.part}
+      paddingLeft={props.nested ? 8 : undefined}
+    >
       Grep "{stringValue(props.input.pattern)}"{" "}
       <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
       <Show when={finiteNumber(props.metadata.matches)}>
@@ -3099,7 +4190,8 @@ function Execute(props: ToolProps) {
     const lines = ["execute"]
     for (const call of calls()) {
       const args = primitiveInputSummary(call.input ?? {})
-      lines.push(`↳ ${call.tool}${args ? ` ${args}` : ""}${call.status === "error" ? " (failed)" : ""}`)
+      const status = call.status === "running" ? "running" : call.status === "completed" ? "done" : "failed"
+      lines.push(`↳ ${call.tool}${args ? ` ${args}` : ""} · ${status}`)
     }
     return lines.join("\n")
   })
@@ -3109,8 +4201,10 @@ function Execute(props: ToolProps) {
       icon={hasRuntimeError() ? "✗" : props.part.state.status === "completed" ? "✓" : "│"}
       color={hasRuntimeError() ? themeV2.text.feedback.error.default : undefined}
       spinner={isLoading()}
-      pending="execute"
+      pending={content()}
       complete={true}
+      failed={hasRuntimeError()}
+      lifecycle={toolLifecycle(props.part, { failed: hasRuntimeError() })}
       part={props.part}
     >
       {content()}
@@ -3276,20 +4370,11 @@ function ApplyPatch(props: ToolProps) {
         </box>
       </Match>
       <Match when={true}>
-        <BlockTool
-          path={
-            targets().length === 1
-              ? {
-                  label: props.part.state.status === "error" ? "# Patch failed" : "Patching",
-                  value: pathFormatter.format(targets()[0]),
-                }
-              : undefined
-          }
-          title={
-            targets().length === 1 ? undefined : props.part.state.status === "error" ? "# Patch failed" : "Patching"
-          }
-          part={props.part}
-          spinner={props.part.state.status === "streaming" || props.part.state.status === "running"}
+        <SessionToolActivityRow
+          tool={props.part.state.status === "error" ? "# Patch failed" : "Patching"}
+          detail={targets().length === 1 ? pathFormatter.format(targets()[0]) : ""}
+          lifecycle={toolLifecycle(props.part)}
+          width={ctx.width}
         />
       </Match>
     </Switch>
@@ -3343,7 +4428,9 @@ function Skill(props: ToolProps) {
         pending="Loading skill..."
         complete={props.part.state.status === "completed"}
         completeColor={props.part.state.status === "completed" ? themeV2.text.default : undefined}
-        status={props.part.state.status === "completed" ? <StatusBadge color={accent()}>Loaded</StatusBadge> : undefined}
+        status={
+          props.part.state.status === "completed" ? <StatusBadge color={accent()}>Loaded</StatusBadge> : undefined
+        }
         part={props.part}
       >
         Skill "{name()}"
@@ -3398,6 +4485,7 @@ const toolDisplays = new Set([
   "execute",
   "patch",
   "question",
+  "todowrite",
   "skill",
 ])
 
@@ -3409,6 +4497,14 @@ export function toolDisplay(tool: string) {
 function recordValue(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return
   return value as Record<string, unknown>
+}
+
+function transcriptToolPartVisible(part: SessionMessageAssistantTool) {
+  return (
+    part.name !== "skill" ||
+    part.state.status !== "completed" ||
+    recordValue(recordValue(part.state)?.structured)?.alreadyActive !== true
+  )
 }
 
 function formatSessionTranscript(session: SessionInfo, messages: SessionMessageInfo[], thinking: boolean) {

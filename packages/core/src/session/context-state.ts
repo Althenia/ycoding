@@ -63,12 +63,6 @@ export type ModelSummary = ContextManifest.RollingSummary & {
   readonly timeActivated: number
 }
 
-export type ProviderCompaction = ContextManifest.ProviderCompaction & {
-  readonly coveredThrough: ContextManifest.CoveredThrough
-  readonly manifestDigest: string
-  readonly timeActivated: number
-}
-
 export type ActivationErrorCode =
   | "unknown_context"
   | "context_quarantined"
@@ -126,9 +120,9 @@ export function selectEntries<Entry extends { readonly seq?: number; readonly me
   return Effect.gen(function* () {
     const state = yield* findCurrent(db, sessionID)
     if (!state || state.status !== "active" || state.covered_through_seq === null) return { entries }
-    const context = yield* loadModelContext(db, state)
-    const active = context
-      ? entries.filter((entry) => entry.seq === undefined || entry.seq > context.value.coveredThrough.seq)
+    const summary = yield* modelSummary(db, state)
+    const active = summary
+      ? entries.filter((entry) => entry.seq === undefined || entry.seq > summary.coveredThrough.seq)
       : entries
     const exclusions = yield* db
       .select()
@@ -141,12 +135,7 @@ export function selectEntries<Entry extends { readonly seq?: number; readonly me
       )
       .all()
       .pipe(Effect.orDie)
-    if (exclusions.length === 0)
-      return {
-        entries: active,
-        ...(context?.type === "summary" ? { summary: context.value } : {}),
-        ...(context?.type === "provider" ? { providerCompaction: context.value } : {}),
-      }
+    if (exclusions.length === 0) return { entries: active, ...(summary === undefined ? {} : { summary }) }
     const filtered = active.flatMap((entry): ReadonlyArray<Entry> => {
       if (entry.seq === undefined || entry.seq > state.covered_through_seq!) return [entry]
       const messageExclusions = exclusions.flatMap((row) => {
@@ -187,11 +176,7 @@ export function selectEntries<Entry extends { readonly seq?: number; readonly me
         },
       ]
     })
-    return {
-      entries: filtered,
-      ...(context?.type === "summary" ? { summary: context.value } : {}),
-      ...(context?.type === "provider" ? { providerCompaction: context.value } : {}),
-    }
+    return { entries: filtered, ...(summary === undefined ? {} : { summary }) }
   })
 }
 
@@ -203,7 +188,7 @@ export function filterEntries<Entry extends { readonly seq?: number; readonly me
   return selectEntries(db, sessionID, entries).pipe(Effect.map((selection) => selection.entries))
 }
 
-const loadModelContext = Effect.fnUntraced(function* (
+const modelSummary = Effect.fnUntraced(function* (
   db: DatabaseService,
   state: typeof SessionContextStateTable.$inferSelect,
 ) {
@@ -216,34 +201,12 @@ const loadModelContext = Effect.fnUntraced(function* (
     .pipe(Effect.orDie)
   if (!blob || !plainRecord(blob.content)) return undefined
   const summary = Schema.decodeUnknownOption(ContextManifest.RollingSummary)(blob.content.summary)
-  if (Option.isSome(summary))
-    return {
-      type: "summary" as const,
-      value: {
-        ...summary.value,
-        manifestDigest: state.manifest_digest,
-        timeActivated: state.time_activated,
-      } satisfies ModelSummary,
-    }
-  const providerCompaction = Schema.decodeUnknownOption(ContextManifest.ProviderCompaction)(blob.content.providerCompaction)
-  if (
-    Option.isNone(providerCompaction) ||
-    state.covered_through_message_id === null ||
-    state.covered_through_seq === null
-  )
-    return undefined
+  if (Option.isNone(summary)) return undefined
   return {
-    type: "provider" as const,
-    value: {
-      ...providerCompaction.value,
-      coveredThrough: {
-        messageID: state.covered_through_message_id,
-        seq: EventV2.Seq.make(state.covered_through_seq),
-      },
-      manifestDigest: state.manifest_digest,
-      timeActivated: state.time_activated,
-    } satisfies ProviderCompaction,
-  }
+    ...summary.value,
+    manifestDigest: state.manifest_digest,
+    timeActivated: state.time_activated,
+  } satisfies ModelSummary
 })
 
 const layer = Layer.effect(
@@ -532,17 +495,6 @@ const commitActivation = Effect.fnUntraced(function* (
     activation.input.sessionID,
     activation.input.manifest.coveredThrough,
   )
-  if (activation.input.manifest.providerCompaction)
-    yield* SessionProviderState.captureInTransaction(db, {
-      sessionID: activation.input.sessionID,
-      messageID: SessionMessage.ID.make(`msg_compaction_${activation.manifestDigest}`),
-      partOrdinal: 0,
-      partKind: "compaction",
-      provider: activation.input.manifest.providerCompaction.provider,
-      modelID: activation.input.manifest.providerCompaction.modelID,
-      contextRevision: activation.revision,
-      state: { opaqueCompactionOutput: activation.input.manifest.providerCompaction.output },
-    })
   yield* SessionContinuation.invalidateInTransaction(db, activation.input.sessionID, activation.revision)
   yield* InstructionState.advanceEpoch(db, activation.input.sessionID, activation.sequence)
   if (activation.input.jobID) {
@@ -739,20 +691,16 @@ const requireManifest = Effect.fnUntraced(function* (
       if (manifest.summary) {
         const parsed = SessionSummaryToon.parse(manifest.summary.text, {
           throughSequence: manifest.summary.coveredThrough.seq,
+          maxSummaryBytes: Buffer.byteLength(manifest.summary.text, "utf8"),
         })
         if (
           !Schema.is(ContextManifest.RollingSummary)(manifest.summary) ||
           "_tag" in parsed ||
-          SessionSummaryToon.encode(parsed) !== manifest.summary.text ||
+          !SessionSummaryToon.isCanonical(manifest.summary.text) ||
           manifest.summary.coveredThrough.seq > manifest.coveredThrough.seq
         )
           throw new ActivationError({ code: "invalid_manifest", message: "Manifest rolling summary is invalid" })
       }
-      if (
-        manifest.providerCompaction &&
-        (!Schema.is(ContextManifest.ProviderCompaction)(manifest.providerCompaction) || manifest.summary)
-      )
-        throw new ActivationError({ code: "invalid_manifest", message: "Manifest provider compaction is invalid" })
       const targets = new Set<string>()
       for (const exclusion of manifest.exclusions) {
         if (
@@ -779,11 +727,6 @@ function manifestMutation(manifest: ContextManifest.Manifest) {
     return new ActivationError({
       code: "selector_mutation",
       message: "The rolling summary changed after manifest validation",
-    })
-  if (manifest.providerCompaction && !isDeeplyFrozen(manifest.providerCompaction))
-    return new ActivationError({
-      code: "selector_mutation",
-      message: "The provider compaction output changed after manifest validation",
     })
   if (!Object.isFrozen(manifest.protectedState) || manifest.protectedState.some((entry) => !isDeeplyFrozen(entry)))
     return new ActivationError({

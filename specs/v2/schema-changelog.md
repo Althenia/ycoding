@@ -2,6 +2,80 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2026-09-09: Add Session-Owned Selected-Tab Browser Contracts
+
+- Add bounded browser status, pairing, shared-tab, observation, action, capture, and control shapes.
+- Add Session-location HTTP operations for status, tabs, pairing start, observe, action, control, stop, and an extension-origin WebSocket bridge.
+
+Compatibility:
+
+- The operations and Schema exports are additive. Existing Session, tool, and provider contracts are unchanged.
+- Promise and Effect client surfaces are regenerated from the assembled `HttpApi`.
+
+## 2026-08-25: Expose Compaction Admission Pressure
+
+- Add optional `pressure: { estimatedInputTokens, safeInputTokens }` to current `session.compaction.admitted.2` events and projected compaction messages.
+- Capture the exact local estimate and safe input cap for automatic and mandatory admissions. Manual and historical compactions omit pressure because they are threshold-independent or predate the field.
+- While a job is pending or running, the TUI labels and displays this durable estimate instead of the previous provider step's context occupancy; provider cache telemetry remains separate and unchanged.
+
+Compatibility:
+
+- The field is additive and optional. Existing durable events and projected messages decode without pressure.
+- Promise and Effect client surfaces are regenerated for the additive event and Session message field.
+
+## 2026-08-07: Replace Durable Attachment Payloads With Managed References
+
+- Keep prompt inputs URI-shaped while replacing durable `Prompt.FileAttachment.data` and `.source` with `content: { type: "managed", digest, bytes, path }`.
+- Store admitted bytes once below the global data directory by SHA-256. Enforce the exact opaque reference grammar, derived-path containment, regular-file and no-symlink checks, digest and size integrity, and a 20 MiB limit.
+- Materialize supported provider images as transient bytes only during request assembly. Represent every non-provider image, including PDF, XLS, XLSX, and SVG, as model-visible metadata with its internally resolved absolute managed path.
+
+Compatibility:
+
+- This is an approved breaking pre-release Schema and generated-client change. Consumers must stop reading durable base64 payloads and source URIs; Promise and Effect clients are regenerated with the managed content shape.
+- The idempotent `managed-attachments-v1` application migration rewrites `session.input.admitted.1` events, user `session_pending` rows, and user `session_message` rows. It records its marker in the same transaction as all rewrites only after every legacy payload and preexisting managed reference verifies successfully.
+
+## 2026-08-01: Remove The Session Archive Flag
+
+- Remove `time_archived` from the `session` table, `Session.Info.time.archived` from the public schema, and the projection mapping in `packages/core/src/session/info.ts`.
+- `session.list` never exposed an archive filter and continues to return every session; no protocol operation or server handler changes.
+
+Compatibility:
+
+- Migration `20260801114207_drop-session-archived` drops the column. Existing session archive timestamps are permanently deleted; the feature is removed so no consumer reads them. The migration is irreversible and has no `down` step, and it is the intended destructive data change of this removal.
+- Promise and Effect client surfaces are regenerated without `archived`.
+
+## 2026-07-31: Preserve OpenAI Responses Assistant Phase
+
+- Add optional `phase: "commentary" | "final_answer"` to projected `SessionMessage.AssistantText` and durable `session.text.started.1` / `session.text.ended.1` payloads.
+- Persist OpenAI Responses assistant phases and replay them only when the selected provider/model still matches, preserving the GPT-5.3 Codex-and-later follow-up contract without exposing arbitrary provider metadata or leaking phase across model switches.
+
+Compatibility:
+
+- The fields are additive and optional. Existing durable events and projected messages decode without phase.
+- Promise and Effect clients are regenerated for the additive Session message and event fields.
+
+## 2026-08-01: Remove Transcript Archive Paging
+
+- Remove `limit`, `order`, and `cursor` from the public Session message-list operation and remove response cursors and remaining-message counts.
+- The operation returns every current projected message in canonical ascending order. The TUI retains that complete transcript while the Session is resident.
+- Remove `SessionV2.messageRemainder`; it existed only to describe unloaded archive pages.
+
+Compatibility:
+
+- This is an approved breaking removal. Clients must call the message-list operation without pagination inputs and accept the complete message array.
+- Promise and Effect clients are regenerated for the simplified operation.
+
+## 2026-07-30: Add Shell Process-Tree Memory Limits
+
+- Add optional `memoryLimitMb` to public `Shell.CreateInput` and `memory-limit` to `Shell.Status`.
+- Add the `shell_memory_limit_mb` configuration default and `memory_limit_mb` model-tool override. Zero means unlimited, and the per-command value takes precedence.
+- Supply matching Go and Node runtime hints for finite limits. On POSIX, terminate the detached process group after sampled aggregate resident memory exceeds the limit and report the distinct terminal status.
+
+Compatibility:
+
+- Promise and Effect clients are regenerated for the additive create payload and status value.
+- The POSIX sampled ceiling is resource control rather than hard isolation. Windows rejects finite limits until process creation supports race-free Job Object assignment.
+
 ## 2026-07-10: Replace Instruction Checkpoints With Value Deltas
 
 - Replace rendered `session.instructions.updated.1` prose with `session.instructions.updated.2 { delta }`, where values are SHA-256 hashes and the literal `"removed"` means removal.

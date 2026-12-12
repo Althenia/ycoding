@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { CacheHint, LLM, Message, ToolCallPart, ToolResultPart } from "../src"
+import { CacheHint, LLM, Message, Model, ToolCallPart, ToolResultPart } from "../src"
 import { Auth, LLMClient } from "../src/route"
-import { AmazonBedrock, GoogleVertexMessages, OpenRouter } from "../src/providers"
+import { AmazonBedrock, GoogleVertexMessages, OpenAI, OpenRouter } from "../src/providers"
 import * as AnthropicMessages from "../src/protocols/anthropic-messages"
 import * as Gemini from "../src/protocols/gemini"
 import * as OpenAIChat from "../src/protocols/openai-chat"
@@ -36,6 +36,18 @@ const openaiModel = OpenAIChat.route
   })
   .model({ id: "gpt-4o-mini" })
 
+const openai56Model = OpenAIChat.route
+  .with({
+    endpoint: { baseURL: "https://api.openai.test/v1/" },
+    auth: Auth.bearer("test"),
+  })
+  .model({ id: "gpt-5.6" })
+
+const openai56ResponsesModel = OpenAI.configure({
+  baseURL: "https://api.openai.test/v1/",
+  apiKey: "test",
+}).model("gpt-5.6")
+
 const geminiModel = Gemini.route
   .with({
     endpoint: { baseURL: "https://generativelanguage.test/v1beta/" },
@@ -46,7 +58,7 @@ const geminiModel = Gemini.route
 const openrouterModel = OpenRouter.configure({ apiKey: "test" }).model("anthropic/claude-sonnet-4.5")
 
 test("pins the provider-native cache policy revision", () => {
-  expect(CACHE_POLICY_REVISION).toBe("provider-native/v2")
+  expect(CACHE_POLICY_REVISION).toBe("provider-native/v8")
 })
 
 const unknownAnthropicModel = AnthropicMessages.route
@@ -265,6 +277,266 @@ describe("applyCachePolicy", () => {
     }),
   )
 
+  it.effect("GPT-5.6 OpenAI implicit and explicit policies both honor explicit stable-prefix breakpoints", () =>
+    Effect.gen(function* () {
+      const explicit = yield* LLMClient.prepare(
+        LLM.request({
+          model: openai56Model,
+          system: "Stable system",
+          prompt: "hi",
+          cache: { tools: true, system: true, messages: { tail: 2 } },
+          providerOptions: { openai: { promptCacheOptions: { mode: "explicit" } } },
+        }),
+      )
+      expect(JSON.stringify(explicit.body)).toContain("prompt_cache_breakpoint")
+
+      const implicit = yield* LLMClient.prepare(
+        LLM.request({
+          model: openai56Model,
+          system: "Stable system",
+          prompt: "hi",
+          cache: { tools: true, system: true, messages: { tail: 2 } },
+          providerOptions: { openai: { promptCacheOptions: { mode: "implicit" } } },
+        }),
+      )
+      expect(JSON.stringify(implicit.body)).toContain("prompt_cache_breakpoint")
+
+      const unsupported = yield* LLMClient.prepare(
+        LLM.request({
+          model: openaiModel,
+          system: "Stable system",
+          prompt: "hi",
+          cache: { tools: true, system: true, messages: { tail: 2 } },
+          providerOptions: { openai: { promptCacheOptions: { mode: "explicit" } } },
+        }),
+      )
+      expect(JSON.stringify(unsupported.body)).not.toContain("prompt_cache_breakpoint")
+    }),
+  )
+
+  test("does not apply GPT-5.6 inline cache policy to OpenAI-compatible routes", () => {
+    const compatibleModel = Model.update(openai56Model, {
+      route: openai56Model.route.with({ id: "openai-compatible-chat" }),
+    })
+    const request = LLM.request({
+      model: compatibleModel,
+      system: "Stable system",
+      prompt: "hi",
+      cache: "auto",
+      providerOptions: { openai: { promptCacheOptions: { mode: "explicit", ttl: "30m" } } },
+    })
+
+    expect(applyCachePolicy(request)).toBe(request)
+  })
+
+  it.effect("preserves every GPT-5.6 marker selected by an explicit tail policy", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare(
+        LLM.request({
+          model: openai56Model,
+          messages: [Message.user("a"), Message.user("b"), Message.user("c"), Message.user("d"), Message.user("e")],
+          cache: { messages: { tail: 5 } },
+          providerOptions: { openai: { promptCacheOptions: { mode: "implicit", ttl: "30m" } } },
+        }),
+      )
+
+      const body = prepared.body as {
+        messages: ReadonlyArray<{
+          content: string | ReadonlyArray<{ text: string; prompt_cache_breakpoint?: unknown }>
+        }>
+      }
+      expect(
+        body.messages.flatMap((message) =>
+          (Array.isArray(message.content) ? message.content : [])
+            .filter((part) => part.prompt_cache_breakpoint !== undefined)
+            .map((part) => part.text),
+        ),
+      ).toEqual(["a", "b", "c", "d", "e"])
+    }),
+  )
+
+  test("does not inject GPT-5.6 cache hints into tool definitions", () => {
+    const request = LLM.request({
+      model: openai56Model,
+      system: "Stable system",
+      tools: [{ name: "search", description: "Search", inputSchema: { type: "object", properties: {} } }],
+      prompt: "hi",
+      cache: { tools: true, system: true, messages: { tail: 1 } },
+      providerOptions: { openai: { promptCacheOptions: { mode: "implicit", ttl: "30m" } } },
+    })
+
+    const applied = applyCachePolicy(request)
+    expect(applied.tools[0]?.cache).toBeUndefined()
+    expect(applied.system[0]?.cache).toBeDefined()
+    expect(applied.messages[0]?.content[0]).toMatchObject({ cache: { type: "ephemeral" } })
+  })
+
+  test("keeps GPT-5.6 system and message markers despite mixed manual TTLs", () => {
+    const request = LLM.request({
+      model: openai56Model,
+      system: { type: "text", text: "Stable system", cache: new CacheHint({ type: "ephemeral" }) },
+      prompt: "hi",
+      cache: { system: true, messages: { tail: 1 }, ttlSeconds: 3600 },
+      providerOptions: { openai: { promptCacheOptions: { mode: "implicit", ttl: "30m" } } },
+    })
+
+    const applied = applyCachePolicy(request)
+    expect(applied.system[0]?.cache).toEqual(new CacheHint({ type: "ephemeral" }))
+    expect(applied.messages[0]?.content[0]).toMatchObject({ cache: { type: "ephemeral", ttlSeconds: 3600 } })
+  })
+
+  test("marks GPT-5.6 Responses input boundaries without marking assistant output", () => {
+    const request = LLM.request({
+      model: openai56ResponsesModel,
+      messages: [
+        Message.user("older user"),
+        Message.assistant("first assistant"),
+        Message.tool({ id: "call_1", name: "lookup", result: "tool result" }),
+        Message.user("latest user"),
+        Message.assistant("tail assistant"),
+      ],
+      cache: { messages: { tail: Number.MAX_SAFE_INTEGER } },
+      providerOptions: { openai: { promptCacheOptions: { mode: "explicit", ttl: "30m" } } },
+    })
+
+    const applied = applyCachePolicy(request)
+    expect(applied.messages[0]?.content[0]).toMatchObject({ cache: { type: "ephemeral" } })
+    expect(applied.messages[1]?.content[0]).not.toHaveProperty("cache")
+    expect(applied.messages[3]?.content[0]).toMatchObject({ cache: { type: "ephemeral" } })
+    expect(applied.messages[2]?.content[0]).toMatchObject({ cache: { type: "ephemeral" } })
+    expect(applied.messages[4]?.content[0]).not.toHaveProperty("cache")
+  })
+
+  test("bounds GPT-5.6 explicit candidates while retaining the system anchor and recent rolling anchors", () => {
+    const messages = Array.from({ length: 60 }, (_, index) => [
+      Message.user(`user ${index}`),
+      Message.assistant([ToolCallPart.make({ id: `call_${index}`, name: "lookup", input: {} })]),
+      Message.tool({ id: `call_${index}`, name: "lookup", result: `result ${index}` }),
+    ]).flat()
+    const apply = (mode: "implicit" | "explicit") =>
+      applyCachePolicy(
+        LLM.request({
+          model: Model.update(openai56Model, {
+            route: openai56Model.route.with({ id: "openai-responses" }),
+          }),
+          system: "Stable system",
+          messages,
+          cache: { system: true, messages: { tail: 50 } },
+          providerOptions: { openai: { promptCacheOptions: { mode, ttl: "30m" } } },
+        }),
+      )
+    const marked = (request: ReturnType<typeof apply>) => [
+      ...request.system.filter((part) => part.cache !== undefined).map((part) => part.text),
+      ...request.messages.flatMap((message) =>
+        message.content.flatMap((part) => {
+          if (!("cache" in part) || !part.cache) return []
+          if (part.type === "text") return [part.text]
+          if (part.type === "tool-result") return [String(part.result.value)]
+          return []
+        }),
+      ),
+    ]
+
+    const automatic = marked(apply("implicit"))
+    expect(automatic).toHaveLength(49)
+    expect(automatic[0]).toBe("Stable system")
+    expect(automatic).toContain("user 0")
+    expect(automatic).toContain("result 0")
+    expect(automatic).toContain("result 59")
+    expect(automatic).not.toContain("user 1")
+    expect(automatic).not.toContain("result 1")
+
+    const explicit = marked(apply("explicit"))
+    expect(explicit).toHaveLength(50)
+    expect(explicit[0]).toBe("Stable system")
+    expect(explicit).toContain("user 0")
+    expect(explicit).toContain("result 0")
+    expect(explicit).toContain("result 59")
+    expect(explicit).not.toContain("user 1")
+  })
+
+  test("bounds pre-marked GPT-5.6 candidates while retaining the system anchor and newest messages", () => {
+    const cache = new CacheHint({ type: "ephemeral" })
+    const applied = applyCachePolicy(
+      LLM.request({
+        model: Model.update(openai56Model, {
+          route: openai56Model.route.with({ id: "openai-responses" }),
+        }),
+        system: { type: "text", text: "Stable system", cache },
+        messages: Array.from({ length: 60 }, (_, index) =>
+          Message.user([{ type: "text", text: `user ${index}`, cache }]),
+        ),
+        cache: "none",
+        providerOptions: { openai: { promptCacheOptions: { mode: "explicit", ttl: "30m" } } },
+      }),
+    )
+    const marked = [
+      ...applied.system.filter((part) => part.cache !== undefined).map((part) => part.text),
+      ...applied.messages.flatMap((message) =>
+        message.content.flatMap((part) => ("cache" in part && part.cache && part.type === "text" ? [part.text] : [])),
+      ),
+    ]
+
+    expect(marked).toHaveLength(50)
+    expect(marked[0]).toBe("Stable system")
+    expect(marked).toContain("user 0")
+    expect(marked).toContain("user 1")
+    expect(marked).toContain("user 59")
+    expect(marked).not.toContain("user 2")
+  })
+
+  test("retains stable earliest prefix within 50 window for long mainchat history", () => {
+    // Simulate 60 messages (mainchat) vs subagent short history: system + first user must stay cached
+    const longMessages = Array.from({ length: 60 }, (_, i) => Message.user(`user ${i}`))
+    const shortMessages = Array.from({ length: 10 }, (_, i) => Message.user(`user ${i}`))
+    const mk = (msgs: typeof longMessages) =>
+      applyCachePolicy(
+        LLM.request({
+          model: Model.update(openai56Model, { route: openai56Model.route.with({ id: "openai-responses" }) }),
+          system: "Stable system",
+          messages: msgs,
+          cache: { system: true, messages: { tail: 50 } },
+          providerOptions: { openai: { promptCacheOptions: { mode: "explicit", ttl: "30m" } } },
+        }),
+      )
+    const longMarked = [
+      ...mk(longMessages).system.filter((p) => p.cache !== undefined).map((p) => p.text),
+      ...mk(longMessages).messages.flatMap((m) => m.content.flatMap((p) => ("cache" in p && p.cache && p.type === "text" ? [p.text] : []))),
+    ]
+    const shortMarked = [
+      ...mk(shortMessages).system.filter((p) => p.cache !== undefined).map((p) => p.text),
+      ...mk(shortMessages).messages.flatMap((m) => m.content.flatMap((p) => ("cache" in p && p.cache && p.type === "text" ? [p.text] : []))),
+    ]
+    // Long history must still contain system and first two users within 50 window (stable prefix exceeds 1024-token minimum)
+    expect(longMarked).toContain("Stable system")
+    expect(longMarked).toContain("user 0")
+    expect(longMarked).toContain("user 1")
+    expect(longMarked).toContain("user 59")
+    expect(longMarked).not.toContain("user 2")
+    // Short history retains all without eviction
+    expect(shortMarked).toContain("user 0")
+    expect(shortMarked).toContain("user 9")
+    expect(shortMarked).toHaveLength(11)
+  })
+
+  test("marks GPT-5.6 Chat user and assistant text inside the raw tail window", () => {
+    const request = LLM.request({
+      model: openai56Model,
+      messages: [
+        Message.tool({ id: "call_1", name: "lookup", result: "tool result" }),
+        Message.user("latest user"),
+        Message.assistant("tail assistant"),
+      ],
+      cache: { messages: { tail: 2 } },
+      providerOptions: { openai: { promptCacheOptions: { mode: "explicit", ttl: "30m" } } },
+    })
+
+    const applied = applyCachePolicy(request)
+    expect(applied.messages[1]?.content[0]).toMatchObject({ cache: { type: "ephemeral" } })
+    expect(applied.messages[2]?.content[0]).toMatchObject({ cache: { type: "ephemeral" } })
+    expect((applied.messages[0]?.content[0] as { cache?: unknown } | undefined)?.cache).toBeUndefined()
+  })
+
   it.effect("'auto' is a no-op on OpenAI (implicit caching protocol)", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare(
@@ -441,7 +713,7 @@ describe("applyCachePolicy", () => {
     }),
   )
 
-  it.effect("explicit tail policy does not search before trailing media", () =>
+  it.effect("explicit tail policy selects the last cacheable message before trailing media", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare(
         LLM.request({
@@ -458,7 +730,11 @@ describe("applyCachePolicy", () => {
         }),
       )
 
-      expect(JSON.stringify(prepared.body)).not.toContain("cache_control")
+      const body = prepared.body as {
+        messages: Array<{ content: Array<{ cache_control?: unknown }> }>
+      }
+      expect(body.messages[0]?.content[0]?.cache_control).toEqual({ type: "ephemeral" })
+      expect(body.messages[1]?.content[0]?.cache_control).toBeUndefined()
     }),
   )
 
@@ -992,7 +1268,82 @@ describe("volatile messages", () => {
     expect(placement(second.messages).at(-1)).toEqual([undefined])
   })
 
-  test("explicit tail policy skips a volatile tail message", () => {
+  test("managed implicit placement switches to explicit before a trailing volatile suffix", () => {
+    const build = (mode: "implicit" | "explicit") =>
+      applyCachePolicy(
+        LLM.request({
+          model: openai56ResponsesModel,
+          system: "Stable system",
+          messages: [
+            Message.user("stable user history"),
+            Message.make({ role: "system", content: "current live state", volatile: true }),
+            volatileUser("TeamView: child running"),
+          ],
+          cache: "auto",
+          providerOptions: { openai: { promptCacheOptions: { mode, ttl: "30m" } } },
+        }),
+      )
+
+    const applied = build("implicit")
+
+    expect(applied.providerOptions?.openai?.promptCacheOptions).toEqual({ mode: "explicit", ttl: "30m" })
+    expect(applied.messages.map((message) => message.volatile)).toEqual([undefined, true, true])
+    expect(placement(applied.messages)).toEqual([[new CacheHint({ type: "ephemeral" })], [undefined], [undefined]])
+    expect(build("explicit").messages.map((message) => message.volatile)).toEqual([undefined, true, true])
+
+    const stable = applyCachePolicy(
+      LLM.request({
+        model: openai56ResponsesModel,
+        messages: [Message.user("stable")],
+        cache: "auto",
+        providerOptions: { openai: { promptCacheOptions: { mode: "implicit", ttl: "30m" } } },
+      }),
+    )
+    expect(stable.providerOptions?.openai?.promptCacheOptions).toEqual({ mode: "implicit", ttl: "30m" })
+
+    const disabled = applyCachePolicy(
+      LLM.request({
+        model: openai56ResponsesModel,
+        messages: [Message.user("stable"), volatileUser("TeamView")],
+        cache: "none",
+        providerOptions: { openai: { promptCacheOptions: { mode: "implicit", ttl: "30m" } } },
+      }),
+    )
+    expect(disabled.providerOptions?.openai?.promptCacheOptions).toEqual({ mode: "explicit", ttl: "30m" })
+    expect(placement(disabled.messages)).toEqual([[undefined], [undefined]])
+
+    const unconfigured = applyCachePolicy(
+      LLM.request({
+        model: openai56ResponsesModel,
+        messages: [Message.user("stable"), volatileUser("TeamView")],
+        cache: "auto",
+      }),
+    )
+    expect(unconfigured.providerOptions?.openai?.promptCacheOptions).toBeUndefined()
+  })
+
+  it.effect("uses all GPT-5.6 explicit candidates before a volatile TeamView suffix", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare(
+        LLM.request({
+          model: openai56ResponsesModel,
+          system: "Stable system",
+          messages: [
+            ...Array.from({ length: 60 }, (_, index) => Message.user(`user ${index}`)),
+            volatileUser("TeamView: child running"),
+          ],
+          cache: { system: true, messages: { tail: 50 } },
+          providerOptions: { openai: { promptCacheOptions: { mode: "implicit", ttl: "30m" } } },
+        }),
+      )
+
+      expect(prepared.body).toMatchObject({ prompt_cache_options: { mode: "explicit", ttl: "30m" } })
+      expect(JSON.stringify(prepared.body).match(/"prompt_cache_breakpoint"/g)).toHaveLength(50)
+      expect(JSON.stringify(prepared.body.input.at(-1))).not.toContain("prompt_cache_breakpoint")
+    }),
+  )
+
+  test("explicit tail policy anchors the last cacheable message before a volatile tail", () => {
     const applied = applyCachePolicy(
       LLM.request({
         model: anthropicModel,
@@ -1001,7 +1352,31 @@ describe("volatile messages", () => {
       }),
     )
 
-    expect(placement(applied.messages)).toEqual([[undefined], [undefined]])
+    expect(placement(applied.messages)).toEqual([[new CacheHint({ type: "ephemeral" })], [undefined]])
+  })
+
+  test("explicit tail policy preserves two rolling anchors before two volatile messages", () => {
+    const applied = applyCachePolicy(
+      LLM.request({
+        model: anthropicModel,
+        messages: [
+          Message.user("u1"),
+          Message.assistant("a1"),
+          Message.user("u2"),
+          volatileUser("TeamView: child running"),
+          volatileUser("TeamView: approval pending"),
+        ],
+        cache: { messages: { tail: 2 } },
+      }),
+    )
+
+    expect(placement(applied.messages)).toEqual([
+      [undefined],
+      [new CacheHint({ type: "ephemeral" })],
+      [new CacheHint({ type: "ephemeral" })],
+      [undefined],
+      [undefined],
+    ])
   })
 
   test("'latest-user-message' falls back to the newest non-volatile user message", () => {
@@ -1030,5 +1405,30 @@ describe("volatile messages", () => {
       [new CacheHint({ type: "ephemeral" })],
       [new CacheHint({ type: "ephemeral" })],
     ])
+  })
+
+  test("github-copilot GPT-5.6 follows the codex key-only path on a volatile suffix", () => {
+    const copilotModel = Model.update(openai56Model, {
+      route: openai56Model.route.with({ id: "github-copilot-responses" }),
+    })
+    const codexModel = Model.update(openai56Model, {
+      route: openai56Model.route.with({ id: "openai-codex-responses" }),
+    })
+    const build = (model: typeof copilotModel) =>
+      LLM.request({
+        model,
+        system: "Stable system",
+        messages: [Message.user("stable user history"), volatileUser("TeamView: child running")],
+        cache: "auto",
+        providerOptions: { openai: { promptCacheOptions: { mode: "implicit", ttl: "30m" } } },
+      })
+
+    const copilot = applyCachePolicy(build(copilotModel))
+    const codex = applyCachePolicy(build(codexModel))
+
+    expect(copilot.providerOptions?.openai?.promptCacheOptions).toEqual(
+      codex.providerOptions?.openai?.promptCacheOptions,
+    )
+    expect(JSON.stringify(placement(copilot.messages))).toBe(JSON.stringify(placement(codex.messages)))
   })
 })

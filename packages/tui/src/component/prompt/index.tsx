@@ -1,23 +1,20 @@
 import {
   BoxRenderable,
-  RGBA,
   TextareaRenderable,
   MouseEvent,
   PasteEvent,
   decodePasteBytes,
   type KeyEvent,
 } from "@opentui/core"
-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match } from "solid-js"
+import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show } from "solid-js"
 import { registerYCodingSpinner } from "../register-spinner"
-import path from "path"
 import { fileURLToPath } from "url"
 import { useLocal } from "../../context/local"
 import { useTheme } from "../../context/theme"
 import { tint } from "../../theme/color"
-import { EmptyBorder, SplitBorder } from "../../ui/border"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { useClipboard } from "../../context/clipboard"
-import { Spinner } from "../spinner"
+import type { ClipboardReadOptions, ClipboardTemporary } from "../../clipboard"
 import { useClient } from "../../context/client"
 import { useRoute } from "../../context/route"
 import { useEvent } from "../../context/event"
@@ -34,12 +31,12 @@ import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
 import { promptSkillMentions, promptSkillMetadata } from "../../prompt/skill"
 import { usePromptStash } from "../../prompt/stash"
+import { projectedPromptInput } from "../../prompt/codec"
 import { DialogStash } from "../dialog-stash"
 import { type AutocompleteRef, Autocomplete } from "./autocomplete"
-import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
-import { Locale } from "../../util/locale"
+import { useRenderer, type JSX } from "@opentui/solid"
 import { errorMessage } from "../../util/error"
-import { createColors, createFrames } from "../../ui/spinner"
+import { normalizeModelVariant } from "../../model-preference"
 import { useDialog } from "../../ui/dialog"
 import { DialogIntegration } from "../dialog-integration"
 import { DialogModel } from "../dialog-model"
@@ -47,40 +44,46 @@ import { useConnected } from "../use-connected"
 import { useToast } from "../../ui/toast"
 import { createFadeIn } from "../../util/signal"
 import { DialogSkill } from "../dialog-skill"
+import { DialogBtwExport } from "../dialog-btw-export"
 import { useArgs } from "../../context/args"
 import { useConfig } from "../../config"
 import { usePromptMove } from "./move"
 import { readLocalAttachment } from "./local-attachment"
+import { submitPromptWithSkills } from "./skill-submission"
 import { useData } from "../../context/data"
 import { useLocation } from "../../context/location"
 import { Keymap, type KeymapCommand } from "../../context/keymap"
-import { abbreviateHome } from "../../runtime"
-import { activeSubagentSessionIDs } from "../../util/subagent"
 import {
-  activateGoal,
   confirmSessionCreation,
-  parseGoalCommand,
   restoreSessionSubmission,
   retainSessionSubmission,
-  submitSessionPrompt,
+  yoloLevel,
   type SessionSubmissionRetry,
 } from "../../util/session-autonomy"
-import { groupSessionShells, openBtwSession, steerBtwConclusion } from "../../util/session"
-import { DialogSessionGoal } from "../dialog-session-goal"
+import { openBtwSession, steerBtwConclusion } from "../../util/session"
 import type { SessionAutonomyState } from "@ycoding-ai/client"
 
 registerYCodingSpinner()
 
 export type PromptProps = {
   sessionID?: string
+  branch?: string
+  landing?: boolean
+  onOverlayChange?: (open: boolean) => void
   autonomy?: SessionAutonomyState
   onAutonomyUpdated?: (sessionID: string, state: SessionAutonomyState) => void
+  onLandingYoloToggle?: (next: boolean) => void
+  onLandingGoalToggle?: (next: string | null) => void
   visible?: boolean
   disabled?: boolean
   onSubmit?: () => void
   ref?: (ref: PromptRef | undefined) => void
   hint?: JSX.Element
   right?: JSX.Element
+  inset?: {
+    left: number
+    right: number
+  }
   showPlaceholder?: boolean
   placeholders?: {
     normal?: string[]
@@ -88,9 +91,46 @@ export type PromptProps = {
   }
 }
 
+export function PromptFooterIdentity(props: { branch?: string; sessionID?: string }) {
+  const { themeV2 } = useTheme()
+  return (
+    <>
+      <Show when={props.branch}>
+        {(branch) => (
+          <text fg={themeV2.text.subdued} wrapMode="none" truncate flexShrink={1}>
+            {branch()}
+          </text>
+        )}
+      </Show>
+      <Show when={props.sessionID}>
+        {(sessionID) => (
+          <text fg={themeV2.text.subdued} wrapMode="none" truncate flexShrink={1}>
+            {sessionID().length > 13 ? `${sessionID().slice(0, 13)}…` : sessionID()}
+          </text>
+        )}
+      </Show>
+    </>
+  )
+}
+
+export function PromptYoloHint() {
+  const { themeV2 } = useTheme()
+  const interruptShortcut = Keymap.useShortcut("session.interrupt")
+  const disableYoloShortcut = Keymap.useShortcut("session.autonomy.normal")
+  return (
+    <>
+      <Show when={interruptShortcut()}>
+        {(shortcut) => <text fg={themeV2.text.subdued}>{formatShortcut(shortcut())} interrupt</text>}
+      </Show>
+      <Show when={disableYoloShortcut()}>
+        {(shortcut) => <text fg={themeV2.text.subdued}>{formatShortcut(shortcut())} disable YOLO</text>}
+      </Show>
+    </>
+  )
+}
+
 type PromptSubmissionPayload = {
   inputText: string
-  goal: ReturnType<typeof parseGoalCommand>
   files: PromptInfo["files"]
   agents: PromptInfo["agents"]
   metadata: ReturnType<typeof promptSkillMetadata>
@@ -107,6 +147,30 @@ type PromptSubmissionPayload = {
   }
   history: PromptInfo
   cursor: number
+}
+
+type PromptOperation = {
+  id: string
+  kind: "clipboard" | "submit"
+  phase: string
+  startedAt: number
+  controller: AbortController
+}
+
+type PromptFeedback = { message: string; error?: boolean }
+
+function submissionKey(sessionID: string | undefined, payload: PromptSubmissionPayload) {
+  return JSON.stringify({
+    sessionID,
+    text: payload.inputText,
+    files: payload.files ?? [],
+    agents: payload.agents ?? [],
+    skills: payload.metadata?.skills ?? [],
+    mode: payload.mode,
+    agent: payload.agentID,
+    model: payload.model,
+    editor: payload.editor?.key,
+  })
 }
 
 function pastedFilepath(value: string, platform: string) {
@@ -131,14 +195,21 @@ export type PromptRef = {
 }
 
 const DRAFT_RETENTION_MIN_CHARS = 20
+const MAX_VISIBLE_INPUT_ROWS = 6
+const defaultPlaceholders = ["Message YCoding…"]
 
 function randomIndex(count: number) {
   if (count <= 0) return 0
   return Math.floor(Math.random() * count)
 }
 
-function fadeColor(color: RGBA, alpha: number) {
-  return RGBA.fromValues(color.r, color.g, color.b, color.a * alpha)
+function formatShortcut(value: string) {
+  return value
+    .replaceAll("ctrl+", "⌃")
+    .replaceAll("shift+", "Shift+")
+    .replaceAll("return", "Enter")
+    .replaceAll("enter", "Enter")
+    .replaceAll("escape", "Esc")
 }
 
 function hasEditorRangeSelection(selection: EditorSelection["ranges"][number]) {
@@ -167,7 +238,10 @@ function formatEditorContext(selection: EditorSelection) {
   return `<system-reminder>${ranges.join("\n")} This may or may not be relevant to the current task.</system-reminder>\n`
 }
 
-let stashed: { prompt: PromptInfo; cursor: number } | undefined
+const stashed = new WeakMap<
+  object,
+  { prompt: PromptInfo; cursor: number; temporaryAttachments?: Map<string, ClipboardTemporary> }
+>()
 
 function argumentSlash(input: string, commands: readonly KeymapCommand[]) {
   const head = parseSlashHead(input, /\s/)
@@ -203,20 +277,14 @@ export function Prompt(props: PromptProps) {
   const toast = useToast()
   const connected = useConnected()
   const status = createMemo(() => data.session.status(props.sessionID ?? ""))
+  const btwSession = createMemo(() => {
+    const session = data.session.get(props.sessionID ?? "")
+    if (session?.parentID && session.agent === "btw") return session
+  })
   const parentSessionID = createMemo(() => {
     const sessionID = props.sessionID
     if (!sessionID) return
     return data.session.get(sessionID)?.parentID ?? sessionID
-  })
-  const activeSubagents = createMemo(() => {
-    const parentID = parentSessionID()
-    if (!parentID) return 0
-    return activeSubagentSessionIDs(
-      data.session.subagent.list(parentID),
-      data.session.family(parentID),
-      parentID,
-      (sessionID) => data.session.status(sessionID) === "running",
-    ).length
   })
   createEffect(() => {
     const parentID = parentSessionID()
@@ -225,26 +293,19 @@ export function Prompt(props: PromptProps) {
       .sync(parentID)
       .catch((error) => console.error("Failed to load durable subagent tasks", error))
   })
-  const runningShells = createMemo(() => {
-    const sessionID = props.sessionID
-    if (!sessionID) return 0
-    return groupSessionShells(data.shell.list(), data.session.list(), sessionID).reduce(
-      (count, group) => count + group.shells.length,
-      0,
-    )
-  })
   const history = usePromptHistory()
   const stash = usePromptStash()
   const keymap = Keymap.use()
-  const agentShortcut = Keymap.useShortcut("agent.cycle")
-  const paletteShortcut = Keymap.useShortcut("command.palette.show")
-  const liveWorkShortcut = Keymap.useShortcut("session.child.first")
+  const yoloGoalActive = createMemo(
+    () =>
+      yoloLevel(props.autonomy ?? ({ yolo: 0 } as unknown as SessionAutonomyState)) > 0 ||
+      props.autonomy?.goal?.status === "active",
+  )
   const renderer = useRenderer()
   const exit = useExit()
-  const dimensions = useTerminalDimensions()
   const { themeV2, syntax } = useTheme()
   const animationsEnabled = createMemo(() => config.animations ?? true)
-  const list = createMemo(() => props.placeholders?.normal ?? [])
+  const list = createMemo(() => props.placeholders?.normal ?? defaultPlaceholders)
   const shell = createMemo(() => props.placeholders?.shell ?? [])
   const fileContextEnabled = createMemo(() => config.prompt?.editor ?? true)
   const [dismissedEditorSelectionKey, setDismissedEditorSelectionKey] = createSignal<string>()
@@ -253,39 +314,74 @@ export function Prompt(props: PromptProps) {
     if (!selection) return
     return editorSelectionKey(selection) === dismissedEditorSelectionKey() ? undefined : selection
   })
-  const editorPath = createMemo(() => editorContext()?.filePath)
-  const editorSelectionLabel = createMemo(() => {
-    const ranges = editorContext()?.ranges
-    if (!ranges) return
-    const first = ranges.find(hasEditorRangeSelection) ?? ranges[0]
-    if (!first) return
-    return [getEditorRangeLabel(first), ranges.length > 1 ? `+${ranges.length - 1}` : undefined]
-      .filter(Boolean)
-      .join(" ")
-  })
-  const editorFileLabel = createMemo(() => {
-    const value = editorPath()
-    if (!value) return
-    const filename = path.basename(value)
-    const file = /^index\.[^./]+$/.test(filename)
-      ? [path.basename(path.dirname(value)), filename].filter(Boolean).join("/")
-      : filename
-    return `${file.split(path.sep).join("/")}${editorSelectionLabel() ?? ""}`
-  })
-  const editorFileLabelDisplay = createMemo(() => {
-    const file = editorFileLabel()
-    if (!file) return
-    return Locale.truncateMiddle(file, Math.max(12, Math.min(48, Math.floor(dimensions().width / 3))))
-  })
-  const editorContextLabelState = createMemo(() => editor.labelState())
   const [auto, setAuto] = createSignal<AutocompleteRef>()
   const [retry, setRetry] = createSignal<SessionSubmissionRetry<PromptSubmissionPayload>>()
-  const [retryRestored, setRetryRestored] = createSignal(false)
+  const [retryMode, setRetryMode] = createSignal<"exact" | "replaceable">()
+  const [operation, setOperation] = createSignal<PromptOperation>()
+  const [feedback, setFeedback] = createSignal<PromptFeedback>()
+  const [missingTemporaryAttachments, setMissingTemporaryAttachments] = createSignal<string[]>([])
+  const [now, setNow] = createSignal(Date.now())
+  let disposed = false
+  let draftRevision = 0
+
+  createEffect(() => {
+    if (!operation()) return
+    const timer = setInterval(() => setNow(Date.now()), 1_000)
+    onCleanup(() => clearInterval(timer))
+  })
+
+  const operationText = createMemo(() => {
+    const current = operation()
+    if (!current) return feedback()?.message
+    const elapsed = Math.floor((now() - current.startedAt) / 1_000)
+    return elapsed >= 10 ? `${current.phase} · ${elapsed}s` : current.phase
+  })
+
+  function beginOperation(kind: PromptOperation["kind"], phase: string): PromptOperation | undefined {
+    if (operation()) return undefined
+    const next = {
+      id: crypto.randomUUID(),
+      kind,
+      phase,
+      startedAt: Date.now(),
+      controller: new AbortController(),
+    }
+    setNow(next.startedAt)
+    setFeedback(undefined)
+    setOperation(next)
+    return next
+  }
+
+  function updateOperation(id: string, phase: string) {
+    setOperation((current) => (current?.id === id ? { ...current, phase } : current))
+  }
+
+  function finishOperation(id: string, next?: PromptFeedback) {
+    if (operation()?.id !== id) return
+    setOperation(undefined)
+    if (next) setFeedback(next)
+  }
+
+  function cancelOperation() {
+    const current = operation()
+    if (!current) return
+    current.controller.abort(new Error("Cancelled"))
+    finishOperation(current.id, { message: "Cancelled · draft retained" })
+  }
+
+  function requestOptions(current: PromptOperation) {
+    return {
+      signal: AbortSignal.any([current.controller.signal, AbortSignal.timeout(60_000)]),
+    }
+  }
   const move = usePromptMove({
     projectID: () =>
       (props.sessionID ? data.session.get(props.sessionID)?.projectID : undefined) ?? data.location.info()?.project.id,
     sessionID: () => props.sessionID,
   })
+  const overlayOpen = createMemo(() => dialog.stack.length > 0 || Boolean(auto()?.visible))
+  createEffect(() => props.onOverlayChange?.(overlayOpen()))
+  onCleanup(() => props.onOverlayChange?.(false))
   Keymap.createLayer(() => ({
     mode: "global",
     enabled: props.sessionID !== undefined,
@@ -313,8 +409,6 @@ export function Prompt(props: PromptProps) {
     ],
   }))
   const [cursorVersion, setCursorVersion] = createSignal(0)
-  const currentProviderLabel = createMemo(() => local.model.parsed().provider)
-  const hasRightContent = createMemo(() => Boolean(props.right))
 
   function promptModelWarning() {
     toast.show({
@@ -357,18 +451,6 @@ export function Prompt(props: PromptProps) {
     if (!props.disabled) input.cursorColor = themeV2.text.default
   })
 
-  const subagentStatusLabel = createMemo(() => {
-    const agents = activeSubagents()
-    if (!agents) return undefined
-    return `${agents} subagent${agents === 1 ? "" : "s"}`
-  })
-  const shellStatusLabel = createMemo(() => {
-    const shells = runningShells()
-    if (!shells) return undefined
-    return `${shells} shell${shells === 1 ? "" : "s"}`
-  })
-  const liveWorkStatusVisible = createMemo(() => Boolean(subagentStatusLabel() || shellStatusLabel()))
-
   const [store, setStore] = createStore<{
     prompt: PromptInfo
     mode: "normal" | "shell"
@@ -382,6 +464,47 @@ export function Prompt(props: PromptProps) {
     extmarkToPart: new Map(),
     interrupt: 0,
   })
+  const temporaryAttachments = new Map<string, ClipboardTemporary>()
+  let addingAttachment = 0
+
+  async function releaseTemporaryAttachment(uri: string) {
+    const temporary = temporaryAttachments.get(uri)
+    if (!temporary) return
+    temporaryAttachments.delete(uri)
+    setMissingTemporaryAttachments((current) => current.filter((missing) => missing !== uri))
+    await temporary.cleanup().catch(() => {})
+  }
+
+  async function releaseTemporaryAttachments() {
+    for (const uri of temporaryAttachments.keys()) await releaseTemporaryAttachment(uri)
+  }
+
+  async function retainManagedAttachments(
+    submission: SessionSubmissionRetry<PromptSubmissionPayload>,
+    files: PromptInfo["files"],
+  ) {
+    const original = submission.payload.files ?? []
+    const retainedFiles = files?.map((file, index) => ({
+      ...file,
+      mention: original[index]?.mention,
+    }))
+    const replacements = new Map(
+      original.flatMap((file, index) => {
+        const managed = retainedFiles?.[index]
+        return managed ? [[file.uri, managed] as const] : []
+      }),
+    )
+    setStore("prompt", "files", (current) =>
+      current?.map((file) => {
+        const managed = replacements.get(file.uri)
+        return managed ? { ...managed, mention: file.mention } : file
+      }),
+    )
+    submission.payload.files = retainedFiles
+    submission.payload.history.files = retainedFiles
+    submission.key = submissionKey(props.sessionID, submission.payload)
+    for (const uri of replacements.keys()) await releaseTemporaryAttachment(uri)
+  }
 
   createEffect(
     on(
@@ -400,9 +523,12 @@ export function Prompt(props: PromptProps) {
     if (!sessionID || sessionID === syncedSessionID || !local.model.ready) return
     const session = data.session.get(sessionID)
     if (!session) return
-    const agent = session.agent && local.agent.list().find((agent) => agent.id === session.agent)
-    if (agent && !args.agent) local.agent.set(agent.id)
-    if (session.model) {
+    const agents = data.location.agent.list(session.location)
+    const models = data.location.model.list(session.location)
+    if (!agents || !models) return
+    const agent = session.agent && agents.find((agent) => agent!.id === session.agent)
+    if (agent && session.agent !== "btw" && !args.agent) local.agent.set(agent!.id)
+    if (session.model && session.agent !== "btw") {
       local.model.set({
         providerID: session.model.providerID,
         modelID: session.model.id,
@@ -440,6 +566,22 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
+        title: "Send and steer now",
+        name: "prompt.steer",
+        category: "Prompt",
+        palette: true,
+        enabled: status() === "running",
+        run: async (_input: string | undefined, event?: KeyEvent) => {
+          event?.preventDefault()
+          event?.stopPropagation()
+          if (!input.focused) return
+          const handled = await submit({ steerNow: true })
+          if (!handled) return
+
+          dialog.clear()
+        },
+      },
+      {
         title: "Remove editor context",
         name: "prompt.editor_context.clear",
         category: "Prompt",
@@ -457,25 +599,88 @@ export function Prompt(props: PromptProps) {
         run: async (_input: string | undefined, event?: KeyEvent) => {
           event?.preventDefault()
           event?.stopPropagation()
-          const content = await clipboard.read?.()
-          if (content?.mime.startsWith("image/")) {
-            await pasteAttachment({
-              filename: "clipboard",
-              uri: `data:${content.mime};base64,${content.data}`,
-            })
+          const current = beginOperation("clipboard", "Reading clipboard…")
+          if (!current) return
+          const read = clipboard?.read as
+            | ((options?: ClipboardReadOptions) => ReturnType<NonNullable<typeof clipboard.read>>)
+            | undefined
+          const result = await read?.({
+            signal: current.controller.signal,
+            timeoutMs: 60_000,
+          }).then(
+            (content) => ({ content }),
+            (error) => ({ error }),
+          )
+          if (!result || "error" in result) {
+            if (operation()?.id === current.id) {
+              const cancelled = current.controller.signal.aborted
+              finishOperation(current.id, {
+                message: cancelled ? "Cancelled · draft retained" : "Clipboard read failed · draft retained",
+                error: !cancelled,
+              })
+              if (!cancelled)
+                toast.show({
+                  title: "Clipboard unavailable",
+                  message: "Could not read clipboard image or text.",
+                  variant: "error",
+                })
+            }
             return
           }
-          if (content?.mime === "text/plain") {
-            await pasteInputText(content.data)
+          const content = result.content
+          if (disposed || operation()?.id !== current.id) {
+            if (content?.type === "file") await content.temporary.cleanup().catch(() => {})
+            return
           }
+          if (content?.type === "file") {
+            if (missingTemporaryAttachments().length > 0) await removeMissingTemporaryAttachments()
+            const error = await pasteAttachment({
+              filename: content.name,
+              uri: content.uri,
+              mime: content.mime,
+              temporary: content.temporary,
+            }).then(
+              () => undefined,
+              async (error) => {
+                await content.temporary.cleanup()
+                return error
+              },
+            )
+            if (error) {
+              finishOperation(current.id, {
+                message: "Clipboard image preparation failed · draft retained",
+                error: true,
+              })
+              toast.show({
+                title: "Clipboard image unavailable",
+                message: "The clipboard image could not be prepared. Re-copy it and try again.",
+                variant: "error",
+              })
+              return
+            }
+            finishOperation(current.id)
+            return
+          }
+          if (content?.type === "text") {
+            await pasteInputText(content.text)
+          }
+          finishOperation(current.id)
         },
+      },
+      {
+        title: "Cancel pending action",
+        name: "prompt.pending.cancel",
+        category: "Prompt",
+        enabled: Boolean(operation()),
+        palette: true,
+        run: cancelOperation,
       },
       {
         title: "Interrupt session",
         name: "session.interrupt",
         category: "Session",
         palette: undefined,
-        enabled: status() === "running",
+        enabled: status() === "running" || yoloGoalActive(),
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
@@ -599,7 +804,8 @@ export function Prompt(props: PromptProps) {
                   },
                 }).then(
                   (session) => route.navigate({ type: "session", sessionID: session.id }),
-                  (error) => toast.show({ title: "Failed to open BTW", message: errorMessage(error), variant: "error" }),
+                  (error) =>
+                    toast.show({ title: "Failed to open BTW", message: errorMessage(error), variant: "error" }),
                 )
               }}
             />
@@ -607,46 +813,115 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Send to parent",
+        title: "Send to main chat",
         name: "session.btw.send",
         category: "Session",
         enabled: data.session.get(props.sessionID ?? "")?.agent === "btw",
         palette: data.session.get(props.sessionID ?? "")?.agent === "btw",
         slash: { name: "btw-send", arguments: true as const },
-        run: async (text: string | undefined) => {
+        run: (text: string | undefined) => {
           const session = data.session.get(props.sessionID ?? "")
           if (session?.agent !== "btw" || !session.parentID) return
-          if (!text?.trim()) {
-            toast.show({ message: "A conclusion is required", variant: "error" })
+          const parent = data.session.get(session.parentID)
+          if (!parent) {
+            toast.show({ message: "The immediate parent session is unavailable", variant: "error" })
             return
           }
-          const error = await steerBtwConclusion({ api: client.api.session, parentID: session.parentID, text }).then(
-            () => undefined,
-            (error) => error,
-          )
-          if (error) {
-            toast.show({ title: "Failed to send to parent", message: errorMessage(error), variant: "error" })
-            return
-          }
-          toast.show({ message: "Sent to parent session", variant: "success", duration: 3000 })
+          const slashDraft = store.prompt.text.trimStart().startsWith("/btw-send")
+          dialog.replace(() => (
+            <DialogBtwExport
+              parentTitle={parent.title}
+              sourceTitle={session.title}
+              value={text ?? (slashDraft ? "" : store.prompt.text)}
+              send={(exported) =>
+                steerBtwConclusion({
+                  api: client.api.session,
+                  id: exported.id,
+                  parentID: parent.id,
+                  text: exported.text,
+                })
+              }
+            />
+          ))
         },
       },
       {
         title: "Set autonomous goal",
         name: "session.autonomy.goal",
         category: "Session",
-        palette: props.sessionID !== undefined,
-        slash: { name: "goal", arguments: true as const },
-        run: () => {
+        palette: true,
+        slash: { name: "goal" },
+        run: async () => {
+          const isActive = props.autonomy?.goal?.status === "active"
           const sessionID = props.sessionID
-          if (!sessionID) return
-          dialog.replace(() => (
-            <DialogSessionGoal
-              sessionID={sessionID}
-              currentGoal={props.autonomy?.goal?.text}
-              onUpdated={(state) => props.onAutonomyUpdated?.(sessionID, state)}
-            />
-          ))
+          if (sessionID) {
+            try {
+              const newGoal = isActive
+                ? null
+                : store.prompt.text.trim() || props.autonomy?.goal?.text || "Autonomous goal"
+              const result = await client.api.session.autonomy.set({ sessionID, payload: { goal: newGoal } })
+              const state =
+                (result as unknown as { data: SessionAutonomyState }).data ??
+                (result as unknown as SessionAutonomyState)
+              props.onAutonomyUpdated?.(sessionID, state as SessionAutonomyState)
+              toast.show({
+                message: isActive ? "Goal deactivated" : "Goal activated",
+                variant: "success",
+                duration: 3000,
+              })
+            } catch (error) {
+              toast.show({ title: "Failed to toggle goal", message: errorMessage(error), variant: "error" })
+            }
+            return
+          }
+          // landing: goal follows prompt adaptively – do not push goal into composer
+          if (isActive) {
+            props.onLandingGoalToggle?.(null)
+            toast.show({ message: "Goal deactivated (landing)", variant: "success", duration: 2000 })
+          } else {
+            const text = store.prompt.text.trim() || props.autonomy?.goal?.text || "Autonomous goal"
+            props.onLandingGoalToggle?.(text)
+            toast.show({ message: "Goal activated (landing)", variant: "success", duration: 2000 })
+          }
+        },
+      },
+      {
+        title: "Toggle YOLO",
+        name: "session.autonomy.yolo.toggle",
+        category: "Session",
+        palette: true,
+        slash: { name: "yolo" },
+        run: async (input?: string) => {
+          const token = input?.trim().split(/\s+/)[0]
+          const parsed = token ? Number.parseInt(token, 10) : Number.NaN
+          const explicit =
+            Number.isInteger(parsed) && parsed >= 0 && parsed <= 3 ? (parsed as 0 | 1 | 2 | 3) : undefined
+          const currentLevel = yoloLevel(props.autonomy ?? ({ yolo: 0 } as unknown as SessionAutonomyState))
+          const nextLevel = explicit ?? (((currentLevel + 1) % 4) as 0 | 1 | 2 | 3)
+          const sessionID = props.sessionID
+          if (sessionID) {
+            try {
+              const result = await client.api.session.autonomy.set({ sessionID, payload: { yolo: nextLevel } })
+              const state =
+                (result as unknown as { data: SessionAutonomyState }).data ??
+                (result as unknown as SessionAutonomyState)
+              props.onAutonomyUpdated?.(sessionID, state as SessionAutonomyState)
+              toast.show({
+                message: nextLevel > 0 ? `YOLO ${nextLevel} enabled` : "YOLO disabled",
+                variant: "success",
+                duration: 3000,
+              })
+            } catch (error) {
+              toast.show({ title: "Failed to toggle YOLO", message: errorMessage(error), variant: "error" })
+            }
+            return
+          }
+          props.onLandingYoloToggle?.(nextLevel > 0)
+          toast.show({
+            message: nextLevel > 0 ? `YOLO ${nextLevel} enabled (landing)` : "YOLO disabled (landing)",
+            variant: "success",
+            duration: 2000,
+          })
         },
       },
       {
@@ -722,10 +997,11 @@ export function Prompt(props: PromptProps) {
   }
 
   onMount(() => {
-    const saved = stashed
-    stashed = undefined
+    const saved = stashed.get(client)
+    stashed.delete(client)
     if (store.prompt.text) return
-    if (saved && saved.prompt.text) {
+    if (saved && (saved.prompt.text || (saved.prompt.files?.length ?? 0) > 0)) {
+      for (const [uri, temporary] of saved.temporaryAttachments ?? []) temporaryAttachments.set(uri, temporary)
       input.setText(saved.prompt.text)
       setStore("prompt", saved.prompt)
       restoreExtmarksFromPrompt(saved.prompt)
@@ -734,8 +1010,17 @@ export function Prompt(props: PromptProps) {
   })
 
   onCleanup(() => {
-    if (store.prompt.text) {
-      stashed = { prompt: unwrap(store.prompt), cursor: input.cursorOffset }
+    disposed = true
+    operation()?.controller.abort(new Error("Prompt owner disposed"))
+    if (store.prompt.text || (store.prompt.files?.length ?? 0) > 0) {
+      stashed.set(client, {
+        prompt: unwrap(store.prompt),
+        cursor: input.cursorOffset,
+        temporaryAttachments: new Map(temporaryAttachments),
+      })
+      temporaryAttachments.clear()
+    } else {
+      void releaseTemporaryAttachments()
     }
     setInputTarget(undefined)
     props.ref?.(undefined)
@@ -809,7 +1094,18 @@ export function Prompt(props: PromptProps) {
     })
   }
 
-  function syncExtmarksWithPromptParts() {
+  async function syncExtmarksWithPromptParts() {
+    // `TextareaRenderable.insertText` synchronously emits onContentChange. During
+    // clipboard attachment insertion the extmark is created before the prompt
+    // part is registered, so reconciling here would treat the new attachment as
+    // removed and clean up its backing file.
+    if (addingAttachment > 0) return
+    const beforeFiles = new Map(
+      (store.prompt.files ?? [])
+        .filter((file) => temporaryAttachments.has(file.uri) && file.mention?.text)
+        .map((file) => [file.uri, file.mention!.text] as const),
+    )
+    const beforeUris = new Set(beforeFiles.keys())
     const allExtmarks = input.extmarks
       .getAllForTypeId(promptPartTypeId)
       .slice()
@@ -871,6 +1167,83 @@ export function Prompt(props: PromptProps) {
         draft.prompt.pasted = pasted
       }),
     )
+    const retained = new Set(store.prompt.files?.map((file) => file.uri))
+    for (const uri of beforeUris) {
+      if (retained.has(uri)) continue
+      const mentionText = beforeFiles.get(uri)
+      if (mentionText && input.plainText.includes(mentionText)) continue
+      await releaseTemporaryAttachment(uri)
+    }
+  }
+
+  async function discardMissingTemporaryAttachments() {
+    if (missingTemporaryAttachments().length > 0) {
+      await removeMissingTemporaryAttachments()
+      return false
+    }
+    const missing = new Set<string>()
+    for (const [uri, temporary] of temporaryAttachments) {
+      try {
+        const { stat } = await import("node:fs/promises")
+        await stat(temporary.path)
+      } catch {
+        missing.add(uri)
+      }
+    }
+    if (missing.size === 0) return false
+
+    setMissingTemporaryAttachments([...missing])
+    const message = "Attachment unavailable · Re-paste or press Enter again to remove and send"
+    setFeedback({ message, error: true })
+    toast.show({
+      title: "Clipboard attachment unavailable",
+      message: "Re-paste the image, or press Enter again to remove it and send your retained text.",
+      variant: "error",
+      duration: 6000,
+    })
+    return true
+  }
+
+  async function removeMissingTemporaryAttachments() {
+    const removed = new Set(missingTemporaryAttachments())
+    if (removed.size === 0) return
+    const staleRanges = input.extmarks
+      .getAllForTypeId(promptPartTypeId)
+      .flatMap((mark) => {
+        const ref = store.extmarkToPart.get(mark.id)
+        if (ref?.type !== "file" || !removed.has(store.prompt.files?.[ref.index]?.uri ?? "")) return []
+        input.extmarks.delete(mark.id)
+        return [{ start: mark.start, end: mark.end + (input.plainText[mark.end] === " " ? 1 : 0) }]
+      })
+      .sort((left, right) => right.start - left.start)
+    if (staleRanges.length > 0) {
+      addingAttachment++
+      try {
+        let text = input.plainText
+        for (const range of staleRanges) text = text.slice(0, range.start) + text.slice(range.end)
+        input.setText(text)
+      } finally {
+        addingAttachment--
+      }
+    }
+    setStore(
+      produce((draft) => {
+        const oldFiles = draft.prompt.files ?? []
+        const files = oldFiles.filter((file) => !removed.has(file.uri))
+        const fileIndexes = new Map(files.map((file, index) => [file.uri, index]))
+        draft.prompt.files = files
+        draft.extmarkToPart = new Map(
+          [...draft.extmarkToPart].flatMap(([id, ref]) => {
+            if (ref.type !== "file") return [[id, ref] as const]
+            const uri = oldFiles[ref.index]?.uri
+            const index = uri === undefined ? undefined : fileIndexes.get(uri)
+            return index === undefined ? [] : [[id, { type: "file", index }] as const]
+          }),
+        )
+      }),
+    )
+    for (const uri of removed) await releaseTemporaryAttachment(uri)
+    setMissingTemporaryAttachments([])
   }
 
   const stashCommands = createMemo(() =>
@@ -904,8 +1277,34 @@ export function Prompt(props: PromptProps) {
                 setStore("mode", submission.payload.mode)
                 restoreExtmarksFromPrompt(restored.prompt)
                 input.cursorOffset = restored.cursor
-                setRetryRestored(true)
                 dialog.clear()
+              },
+            },
+            {
+              title: "Discard previous submission recovery",
+              name: "prompt.retry.discard",
+              category: "Prompt",
+              enabled: true,
+              run: () => {
+                setRetry(undefined)
+                setRetryMode(undefined)
+                setFeedback({ message: "Previous submission recovery discarded" })
+                dialog.clear()
+              },
+            },
+          ]
+        : []),
+      ...(missingTemporaryAttachments().length > 0
+        ? [
+            {
+              title: "Remove unavailable attachment and send",
+              name: "prompt.attachment.remove-and-send",
+              category: "Prompt",
+              enabled: true,
+              run: async () => {
+                await removeMissingTemporaryAttachments()
+                dialog.clear()
+                await submit()
               },
             },
           ]
@@ -983,6 +1382,20 @@ export function Prompt(props: PromptProps) {
       bindings: ["prompt.paste"],
     }
   })
+
+  Keymap.createLayer(() => ({
+    priority: 2,
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && !props.disabled && Boolean(operation()) && !auto()?.visible,
+    commands: [
+      {
+        bind: "escape",
+        title: "Cancel pending action",
+        group: "Prompt",
+        run: cancelOperation,
+      },
+    ],
+  }))
 
   Keymap.createLayer(() => {
     return {
@@ -1128,34 +1541,47 @@ export function Prompt(props: PromptProps) {
   })
 
   let submitting = false
-  async function submit() {
+  async function submit(options?: { steerNow?: boolean }) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
     // a second call slips past the empty-input check before the first call
     // clears `store.prompt.text`, then awaits its own `session.create` and
     // ultimately reads the now-empty store — sending a phantom empty prompt
     // to a freshly created session.
-    if (submitting) return false
+    if (submitting || operation()) return false
     submitting = true
+    const current = beginOperation("submit", options?.steerNow ? "Preparing steer…" : "Preparing prompt…")
+    if (!current) {
+      submitting = false
+      return false
+    }
     try {
-      return await submitInner()
+      return await submitInner(current, options)
     } finally {
+      finishOperation(current.id)
       submitting = false
     }
   }
 
-  async function submitInner() {
+  async function submitInner(currentOperation: PromptOperation, options?: { steerNow?: boolean }) {
     // IME: double-defer may fire before onContentChange flushes the last
     // composed character (e.g. Korean hangul) to the store, so read
     // plainText directly and sync before any downstream reads.
     if (input && !input.isDestroyed && input.plainText !== store.prompt.text) {
       setStore("prompt", "text", input.plainText)
-      syncExtmarksWithPromptParts()
+      await syncExtmarksWithPromptParts()
     }
-    if (props.disabled) return false
-    if (move.creating()) return false
-    if (auto()?.visible) return false
-    if (!store.prompt.text) return false
+    // Inventory: previous harness blocked prompt when disabled (permissions/forms), during session creation/move, when autocomplete visible, or when empty.
+    // Removed: prompt is now always sendable harness-style; empty is allowed to pass through as no-op downstream.
+    if (
+      !store.prompt.text &&
+      (store.prompt.files?.length ?? 0) === 0 &&
+      store.prompt.pasted.length === 0 &&
+      (store.prompt.agents?.length ?? 0) === 0 &&
+      (store.prompt.skills?.length ?? 0) === 0
+    )
+      return false
+    if (await discardMissingTemporaryAttachments()) return false
     const trimmed = store.prompt.text.trim()
     if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
       void exit()
@@ -1175,35 +1601,115 @@ export function Prompt(props: PromptProps) {
       ...structuredClone(unwrap(store.prompt)),
       mode: store.mode,
     }
-    const retained = retry()
-    if (retained && JSON.stringify(currentHistory) !== JSON.stringify(retained.payload.history)) {
-      toast.show({
-        message: "Run Retry previous submission; current draft will be preserved in stash",
-        variant: "error",
-        duration: 5000,
-      })
-      return false
+    // /goal and /yolo are toggles with no arguments – handle before generic slash dispatch
+    const normalized = inputText.trim()
+    if (normalized === "/goal" || normalized.startsWith("/goal ") || normalized.startsWith("/goal\n")) {
+      clearPrompt()
+      const isActive = props.autonomy?.goal?.status === "active"
+      const sessionID = props.sessionID
+      if (sessionID) {
+        try {
+          const candidate = normalized.slice(5).trim()
+          // Agent owns goal text: candidate is hint for SessionGoal synthesis, not verbatim final text.
+          // Do not echo hint into composer (bug fix) – clearPrompt already called.
+          const hint = candidate || props.autonomy?.goal?.text || "Autonomous goal"
+          const newGoal = isActive ? null : hint
+          const result = await client.api.session.autonomy.set({ sessionID, payload: { goal: newGoal } })
+          const state =
+            (result as unknown as { data: SessionAutonomyState }).data ?? (result as unknown as SessionAutonomyState)
+          props.onAutonomyUpdated?.(sessionID, state as SessionAutonomyState)
+          toast.show({ message: isActive ? "Goal deactivated" : "Goal activated", variant: "success", duration: 3000 })
+        } catch (error) {
+          toast.show({ title: "Failed to toggle goal", message: errorMessage(error), variant: "error" })
+        }
+      } else {
+        if (isActive) {
+          props.onLandingGoalToggle?.(null)
+          toast.show({ message: "Goal deactivated (landing)", variant: "success", duration: 2000 })
+        } else {
+          const text = normalized.slice(5).trim() || props.autonomy?.goal?.text || "Autonomous goal"
+          // Landing has no session; keep hint for next session creation but do not pollute composer.
+          // Store hint via onLandingGoalToggle only; composer stays cleared (bug fix).
+          props.onLandingGoalToggle?.(text)
+          toast.show({ message: "Goal activated (landing)", variant: "success", duration: 2000 })
+        }
+      }
+      return true
     }
-    const goal = parseGoalCommand(inputText)
-    if (goal && !goal.goal) {
-      toast.show({ message: "A goal is required", variant: "error" })
-      return false
+    if (normalized === "/yolo" || normalized.startsWith("/yolo ") || normalized.startsWith("/yolo\n")) {
+      clearPrompt()
+      const arg = normalized.slice(5).trim()
+      const parsed = arg ? Number.parseInt(arg, 10) : NaN
+      const explicit = Number.isInteger(parsed) && parsed >= 0 && parsed <= 3 ? (parsed as 0 | 1 | 2 | 3) : undefined
+      const currentLevel = yoloLevel(props.autonomy ?? ({ yolo: 0 } as unknown as SessionAutonomyState))
+      const nextLevel = explicit ?? (((currentLevel + 1) % 4) as 0 | 1 | 2 | 3)
+      const sessionID = props.sessionID
+      if (sessionID) {
+        try {
+          const result = await client.api.session.autonomy.set({ sessionID, payload: { yolo: nextLevel } })
+          const state =
+            (result as unknown as { data: SessionAutonomyState }).data ?? (result as unknown as SessionAutonomyState)
+          props.onAutonomyUpdated?.(sessionID, state as SessionAutonomyState)
+          toast.show({
+            message: nextLevel > 0 ? `YOLO ${nextLevel} enabled` : "YOLO disabled",
+            variant: "success",
+            duration: 3000,
+          })
+        } catch (error) {
+          toast.show({ title: "Failed to toggle YOLO", message: errorMessage(error), variant: "error" })
+        }
+      } else {
+        props.onLandingYoloToggle?.(nextLevel > 0)
+        toast.show({
+          message: nextLevel > 0 ? `YOLO ${nextLevel} enabled (landing)` : "YOLO disabled (landing)",
+          variant: "success",
+          duration: 2000,
+        })
+      }
+      return true
     }
     const slash = argumentSlash(inputText, keymapCommands())
-    if (slash && !goal) {
-      if (slash.command.id !== "session.btw") clearPrompt()
+    if (slash) {
+      if (slash.command.id !== "session.btw" && slash.command.id !== "session.btw.send") clearPrompt()
       await slash.command.run(slash.input)
       return true
     }
-    const agent = local.agent.current()
-    if (!agent) return false
-    const selectedModel = local.model.current()
+    // Deadlock removal: never block prompt on missing agent/model — fallback to session or first available, warn but still send.
+    let agentID = btwSession()?.agent ?? local.agent.current()?.id
+    if (!agentID) {
+      const sessionAgent = props.sessionID ? data.session.get(props.sessionID)?.agent : undefined
+      const fallbackAgent = sessionAgent
+        ? data.location.agent
+            .list(data.session.get(props.sessionID!)?.location ?? currentLocation.current)
+            ?.find((agent) => agent.id === sessionAgent)?.id
+        : undefined
+      agentID = fallbackAgent ?? data.location.agent.list(currentLocation.current)?.[0]?.id
+      if (!agentID) {
+        void promptModelWarning()
+        // still allow send with fallback; if truly no agent, let server error rather than deadlock
+        agentID = "default"
+      }
+    }
+    const fixedModel = btwSession()?.model
+    let selectedModel = fixedModel
+      ? { providerID: fixedModel.providerID, modelID: fixedModel.id }
+      : local.model.current()
     if (!selectedModel) {
-      void promptModelWarning()
-      return false
+      const sessionModel = props.sessionID ? data.session.get(props.sessionID)?.model : undefined
+      if (sessionModel) {
+        selectedModel = { providerID: sessionModel.providerID, modelID: sessionModel.id }
+        local.model.variant.set(sessionModel.variant)
+      } else {
+        const firstModel = data.location.model.list(currentLocation.current)?.[0]
+        if (firstModel) selectedModel = { providerID: firstModel.providerID, modelID: firstModel.id }
+        else {
+          void promptModelWarning()
+          selectedModel = { providerID: "openai", modelID: "gpt-5-mini" } as unknown as typeof selectedModel
+        }
+      }
     }
 
-    const variant = local.model.variant.current()
+    const variant = fixedModel ? fixedModel.variant : local.model.variant.current()
     const promptFiles = store.prompt.files?.map((file) => ({
       ...file,
       mention: file.mention ? { ...file.mention } : undefined,
@@ -1224,15 +1730,14 @@ export function Prompt(props: PromptProps) {
     const candidateEditorSelection = editorSelection && editor.labelState() === "pending" ? editorSelection : undefined
     const payload: PromptSubmissionPayload = {
       inputText,
-      goal,
       files: promptFiles,
       agents: promptAgents,
       metadata,
       mode: store.mode,
-      agentID: agent.id,
+      agentID,
       model: {
-        providerID: selectedModel.providerID,
-        id: selectedModel.modelID,
+        providerID: selectedModel!.providerID,
+        id: selectedModel!.modelID,
         variant,
       },
       editor: candidateEditorSelection
@@ -1244,51 +1749,68 @@ export function Prompt(props: PromptProps) {
       history: currentHistory,
       cursor: input.cursorOffset,
     }
-    const key = JSON.stringify({
-      sessionID: props.sessionID,
-      text: payload.inputText,
-      files: payload.files ?? [],
-      agents: payload.agents ?? [],
-      skills: payload.metadata?.skills ?? [],
-      mode: payload.mode,
-      agent: payload.agentID,
-      model: payload.model,
-      editor: payload.editor?.key,
-    })
-    const restoredRetry =
-      retryRestored() && retained && JSON.stringify(payload.history) === JSON.stringify(retained.payload.history)
-    const submission = restoredRetry
-      ? retained
-      : retainSessionSubmission(retained, key, metadata?.skills.length ?? 0, payload, props.sessionID)
-    if (!restoredRetry && submission.key !== key) {
-      toast.show({
-        message: "Run Retry previous submission; current draft will be preserved in stash",
-        variant: "error",
-        duration: 5000,
-      })
-      return false
+    const key = submissionKey(props.sessionID, payload)
+    let retained = retry()
+    if (retained && retained.key !== key) {
+      if (retryMode() !== "replaceable") {
+        setFeedback({
+          message: "Previous send is unresolved · Retry or discard it before sending this draft",
+          error: true,
+        })
+        toast.show({
+          message: "Retry the previous submission with its stable ID, or explicitly discard its recovery state.",
+          variant: "error",
+          duration: 5000,
+        })
+        return false
+      }
+      const old = retained.payload.history
+      if (
+        old.text.trim() ||
+        old.pasted.length > 0 ||
+        (old.files?.length ?? 0) > 0 ||
+        (old.agents?.length ?? 0) > 0 ||
+        (old.skills?.length ?? 0) > 0
+      )
+        stash.push({ prompt: old })
+      setRetry(undefined)
+      setRetryMode(undefined)
+      retained = undefined
     }
+    const submission = retainSessionSubmission(retained, key, metadata?.skills.length ?? 0, payload, props.sessionID)
     setRetry(submission)
+    setRetryMode("exact")
+    const submittedRevision = draftRevision
     const sessionID = submission.sessionID
     let session = data.session.get(sessionID)
     let finishMoveProgress = false
     if (!submission.creationConfirmed) {
       const directory = await move.getDirectory()
-      if (move.pending() && !directory) return false
+      if (move.pending() && !directory) {
+        /* deadlock removed: no longer blocks prompt */
+      }
       finishMoveProgress = Boolean(move.progress())
       const location = data.location.default()
 
+      updateOperation(currentOperation.id, "Creating session…")
       const created = await confirmSessionCreation(submission, (id) =>
-        client.api.session.create({
-          id,
-          location: directory ? { directory } : location,
-          agent: submission.payload.agentID,
-          model: submission.payload.model,
-        }),
+        client.api.session.create(
+          {
+            id,
+            location: (directory ? { directory } : location) as never,
+            agent: submission.payload.agentID,
+            model: submission.payload.model,
+          },
+          requestOptions(currentOperation),
+        ),
       ).catch(() => undefined)
 
       if (!created) {
         if (finishMoveProgress) move.finishSubmit()
+        finishOperation(currentOperation.id, {
+          message: "Session creation is unresolved · retry keeps the same session ID",
+          error: true,
+        })
         toast.show({
           message: "Creating a session failed. Open console for more details.",
           variant: "error",
@@ -1303,39 +1825,15 @@ export function Prompt(props: PromptProps) {
     const currentMode = submission.payload.mode
     const pendingEditorSelection = submission.payload.editor
 
-    if (submission.payload.goal) {
+    if (submission.payload.mode === "shell") {
       move.startSubmit()
-      const result = await activateGoal({
-        sessionID,
-        id: submission.promptID,
-        goal: submission.payload.goal.goal,
-        get: () => client.api.session.autonomy.get({ sessionID }),
-        set: (payload) => client.api.session.autonomy.set({ sessionID, payload }),
-        prompt: (input) => client.api.session.prompt(input),
-      }).then(
-        (state) => ({ state }),
-        (error) => ({ error }),
+      await client.api.session.shell(
+        {
+          sessionID,
+          command: submission.payload.inputText,
+        },
+        requestOptions(currentOperation),
       )
-      if ("error" in result) {
-        toast.show({
-          title: "Failed to set goal",
-          message: errorMessage(result.error),
-          variant: "error",
-        })
-        return false
-      }
-      props.onAutonomyUpdated?.(sessionID, result.state)
-      toast.show({
-        message: "Goal mode activated",
-        variant: "success",
-        duration: 3000,
-      })
-    } else if (submission.payload.mode === "shell") {
-      move.startSubmit()
-      void client.api.session.shell({
-        sessionID,
-        command: submission.payload.inputText,
-      })
       setStore("mode", "normal")
     } else if (
       submission.payload.inputText.startsWith("/") &&
@@ -1352,23 +1850,33 @@ export function Prompt(props: PromptProps) {
       const restOfInput = firstLineEnd === -1 ? "" : submission.payload.inputText.slice(firstLineEnd + 1)
       const args = firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : "")
 
-      void client.api.session
-        .command({
-          sessionID,
-          command: command.slice(1),
-          arguments: args,
-          agent: submission.payload.agentID,
-          model: submission.payload.model,
-          files: submission.payload.files,
-          agents: submission.payload.agents,
+      const result = await client.api.session
+        .command(
+          {
+            sessionID,
+            command: command.slice(1),
+            arguments: args,
+            agent: submission.payload.agentID,
+            model: submission.payload.model,
+            files: submission.payload.files,
+            agents: submission.payload.agents,
+          },
+          requestOptions(currentOperation),
+        )
+        .then(
+          (admitted) => ({ admitted }),
+          (error) => ({ error }),
+        )
+      if ("error" in result) {
+        toast.show({
+          title: "Failed to run command",
+          message: errorMessage(result.error),
+          variant: "error",
         })
-        .catch((error) => {
-          toast.show({
-            title: "Failed to run command",
-            message: errorMessage(error),
-            variant: "error",
-          })
-        })
+        return false
+      }
+      const files = projectedPromptInput(result.admitted.data).files
+      await retainManagedAttachments(submission, files)
     } else if (
       submission.payload.inputText.startsWith("/") &&
       (data.location.skill.list(currentLocation.current) ?? []).some(
@@ -1377,10 +1885,14 @@ export function Prompt(props: PromptProps) {
       )
     ) {
       move.startSubmit()
-      void client.api.session.skill({
-        sessionID,
-        skill: submission.payload.inputText.split("\n")[0].split(" ")[0].slice(1),
-      })
+      await client.api.session.skill(
+        {
+          id: submission.skillIDs[0],
+          sessionID,
+          skill: submission.payload.inputText.split("\n")[0].split(" ")[0].slice(1),
+        },
+        requestOptions(currentOperation),
+      )
     } else {
       move.startSubmit()
       if (!session) {
@@ -1388,23 +1900,34 @@ export function Prompt(props: PromptProps) {
         session = data.session.get(sessionID)
       }
       if (session?.agent !== submission.payload.agentID) {
-        await client.api.session.switchAgent({
-          sessionID,
-          agent: submission.payload.agentID,
-        })
+        updateOperation(currentOperation.id, "Selecting agent…")
+        const error = await client.api.session
+          .switchAgent(
+            {
+              sessionID,
+              agent: submission.payload.agentID,
+            },
+            requestOptions(currentOperation),
+          )
+          .then(
+            () => undefined,
+            (error) => error,
+          )
+        if (error) {
+          finishOperation(currentOperation.id, {
+            message: "Agent selection failed · draft retained",
+            error: true,
+          })
+          return false
+        }
       }
-      if (
+      const switchRequired =
         session?.model?.providerID !== submission.payload.model.providerID ||
-        session.model.id !== submission.payload.model.id ||
-        (session.model.variant ?? "default") !== (submission.payload.model.variant ?? "default")
-      ) {
-        await client.api.session.switchModel({
-          sessionID,
-          model: submission.payload.model,
-        })
-      }
+        session?.model?.id !== submission.payload.model.id ||
+        normalizeModelVariant(session?.model?.variant) !== normalizeModelVariant(submission.payload.model.variant)
       if (session?.revert) {
-        const error = await client.api.session.revert.commit({ sessionID }).then(
+        updateOperation(currentOperation.id, "Committing revert…")
+        const error = await client.api.session.revert.commit({ sessionID }, requestOptions(currentOperation)).then(
           () => undefined,
           (error) => error,
         )
@@ -1419,13 +1942,17 @@ export function Prompt(props: PromptProps) {
       }
       if (pendingEditorSelection) {
         // Keep editor context hidden while admitting it before the corresponding user prompt.
+        updateOperation(currentOperation.id, "Sending editor context…")
         const error = await client.api.session
-          .synthetic({
-            id: submission.syntheticID,
-            sessionID,
-            text: pendingEditorSelection.text,
-            resume: false,
-          })
+          .synthetic(
+            {
+              id: submission.syntheticID,
+              sessionID,
+              text: pendingEditorSelection.text,
+              resume: false,
+            },
+            requestOptions(currentOperation),
+          )
           .then(
             () => undefined,
             (error) => error,
@@ -1439,35 +1966,124 @@ export function Prompt(props: PromptProps) {
           return false
         }
       }
-      const prompt = (resume: boolean) =>
-        client.api.session.prompt({
-          id: submission.promptID,
-          sessionID,
-          text: submission.payload.inputText,
-          files: submission.payload.files,
-          agents: submission.payload.agents,
-          metadata: submission.payload.metadata,
-          resume,
-        })
-      const error = await submitSessionPrompt({
-        prompt,
+      let phase: "skill" | "admission" | "wake" = "admission"
+      let switched = false
+      const result = await submitPromptWithSkills({
+        prompt: async (resume) => {
+          if (resume && options?.steerNow && status() === "running") {
+            // End the active step so the admitted steer is promoted at the boundary it reaches now
+            // instead of waiting for a long-running step to finish on its own. An idle or locally
+            // unowned Session is already a no-op for interruption.
+            await client.api.session
+              .interrupt({ sessionID }, requestOptions(currentOperation))
+              .catch((error: unknown) => {
+                toast.show({
+                  title: "Steer needs attention",
+                  message: errorMessage(error),
+                  variant: "warning",
+                })
+              })
+          }
+          if (resume && switchRequired && !switched) {
+            switched = true
+            // A switch waits for the active drain to reach its boundary, and it also publishes the
+            // selection the runner reads at the next request boundary.
+            const switching = client.api.session.switchModel(
+              {
+                sessionID,
+                model: submission.payload.model,
+              },
+              requestOptions(currentOperation),
+            )
+            const warnSwitch = (error: unknown) =>
+              toast.show({
+                title: "Model switch needs attention",
+                message: errorMessage(error),
+                variant: "warning",
+              })
+            if (status() === "running") {
+              // The admitted prompt must not be held behind a switch that is waiting for a running
+              // step to finish; that wait is as long as the step itself and would refuse every
+              // later send. The selection still applies at the following request boundary.
+              void switching.catch(warnSwitch)
+            } else {
+              await switching.then(
+                () => undefined,
+                (error) => warnSwitch(error),
+              )
+            }
+          }
+          return client.api.session.prompt(
+            {
+              id: submission.promptID,
+              sessionID,
+              text: submission.payload.inputText,
+              files: submission.payload.files,
+              agents: submission.payload.agents,
+              metadata: submission.payload.metadata,
+              resume,
+            },
+            requestOptions(currentOperation),
+          )
+        },
         skills: (submission.payload.metadata?.skills ?? []).map(
           (skill, index) => () =>
-            client.api.session.skill({
-              id: submission.skillIDs[index],
-              sessionID,
-              skill: skill.id,
-              resume: false,
-            }),
+            client.api.session.skill(
+              {
+                id: submission.skillIDs[index],
+                sessionID,
+                skill: skill.id,
+                resume: false,
+              },
+              requestOptions(currentOperation),
+            ),
         ),
+        onPhase: (next) => {
+          phase = next.type
+          updateOperation(
+            currentOperation.id,
+            next.type === "skill"
+              ? `Loading skill ${next.index}/${next.total}…`
+              : next.type === "admission"
+                ? "Preparing attachments / sending…"
+                : "Prompt admitted · waking session…",
+          )
+        },
+        onAdmitted: async (admitted) => {
+          await retainManagedAttachments(submission, projectedPromptInput(admitted.data).files)
+        },
       }).then(
-        () => undefined,
-        (error) => error,
+        (result) => ({ result }) as const,
+        (error) => ({ error, phase }) as const,
       )
-      if (error) {
+      if ("error" in result) {
+        setRetryMode(result.phase === "skill" ? "replaceable" : "exact")
+        const hasAttachments = (submission.payload.files?.length ?? 0) > 0
+        const message =
+          result.phase === "skill"
+            ? "Skill activation failed · draft retained"
+            : result.phase === "admission"
+              ? "Checking whether sent · retry keeps the same prompt ID"
+              : "Prompt admitted but the wake failed · retry keeps the same prompt ID"
+        finishOperation(currentOperation.id, { message, error: true })
         toast.show({
           title: "Failed to send prompt or activate skill",
-          message: errorMessage(error),
+          message: hasAttachments
+            ? "An attachment could not be prepared or admitted. Remove it or re-paste, then retry."
+            : errorMessage(result.error),
+          variant: "error",
+        })
+        return false
+      }
+      if (result.result.wakeError !== undefined) {
+        setRetryMode("exact")
+        finishOperation(currentOperation.id, {
+          message: "Prompt admitted but the wake failed · retry keeps the same prompt ID",
+          error: true,
+        })
+        toast.show({
+          title: "Prompt admitted; wake needs attention",
+          message: "Retry uses the same prompt ID and managed attachments.",
           variant: "error",
         })
         return false
@@ -1479,10 +2095,15 @@ export function Prompt(props: PromptProps) {
       mode: currentMode,
     })
     setRetry(undefined)
-    setRetryRestored(false)
-    input.extmarks.clear()
-    setStore("prompt", emptyPrompt())
-    setStore("extmarkToPart", new Map())
+    setRetryMode(undefined)
+    setFeedback(undefined)
+    if (draftRevision === submittedRevision) {
+      input.extmarks.clear()
+      setStore("prompt", emptyPrompt())
+      setStore("extmarkToPart", new Map())
+      await releaseTemporaryAttachments()
+      input.clear()
+    }
     props.onSubmit?.()
 
     // temporary hack to make sure the message is sent
@@ -1495,7 +2116,6 @@ export function Prompt(props: PromptProps) {
         })
       }, 50)
     }
-    input.clear()
     if (finishMoveProgress) move.finishSubmit()
     return true
   }
@@ -1505,7 +2125,7 @@ export function Prompt(props: PromptProps) {
     const extmarkStart = currentOffset
     const extmarkEnd = extmarkStart + promptOffsetWidth(virtualText)
 
-    input.insertText(virtualText + " ")
+    input.insertText(virtualText)
 
     const extmarkId = input.extmarks.create({
       start: extmarkStart,
@@ -1530,21 +2150,41 @@ export function Prompt(props: PromptProps) {
   async function pasteInputText(text: string) {
     const normalizedText = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
     const pastedContent = normalizedText.trim()
-    const filepath = pastedFilepath(pastedContent, terminalEnvironment.platform)
-    const isUrl = /^(https?):\/\//.test(filepath)
-    if (!isUrl) {
-      const attachment = await readLocalAttachment(filepath)
-      const filename = path.basename(filepath)
-      if (attachment?.type === "text") {
-        pasteText(attachment.content, `[SVG: ${filename ?? "image"}]`)
+    // Handle multiple newline-separated file paths (e.g. Finder multi-select copy of several images).
+    // Previously only the first path was considered, causing "several images" paste to attach only one.
+    const candidates = pastedContent
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => pastedFilepath(line, terminalEnvironment.platform))
+    if (candidates.length > 1) {
+      const attachments = await Promise.all(candidates.map((filepath) => readLocalAttachment(filepath)))
+      const valid = attachments.filter(Boolean) as Awaited<ReturnType<typeof readLocalAttachment>>[]
+      if (valid.length > 0 && valid.length === candidates.length) {
+        for (const attachment of valid) {
+          if (!attachment) continue
+          await pasteAttachment({
+            filename: attachment.name,
+            uri: attachment.uri,
+            mime: attachment.mime,
+          })
+        }
         return
       }
-      if (attachment?.type === "binary") {
-        await pasteAttachment({
-          filename,
-          uri: `data:${attachment.mime};base64,${Buffer.from(attachment.content).toString("base64")}`,
-        })
-        return
+      // If not all candidates are valid files, fall through to text handling.
+    } else {
+      const filepath = pastedFilepath(pastedContent, terminalEnvironment.platform)
+      const isUrl = /^(https?):\/\//.test(filepath)
+      if (!isUrl) {
+        const attachment = await readLocalAttachment(filepath)
+        if (attachment) {
+          await pasteAttachment({
+            filename: attachment.name,
+            uri: attachment.uri,
+            mime: attachment.mime,
+          })
+          return
+        }
       }
     }
 
@@ -1563,43 +2203,60 @@ export function Prompt(props: PromptProps) {
     }, 0)
   }
 
-  async function pasteAttachment(file: { filename?: string; uri: string }) {
+  async function pasteAttachment(file: {
+    filename?: string
+    uri: string
+    mime: string
+    temporary?: ClipboardTemporary
+  }) {
     const currentOffset = input.cursorOffset
     const extmarkStart = currentOffset
-    const pdf = file.uri.startsWith("data:application/pdf;")
-    const prefix = pdf ? "data:application/pdf;" : "data:image/"
-    const count = store.prompt.files?.filter((attachment) => attachment.uri.startsWith(prefix)).length ?? 0
-    const virtualText = pdf ? `[PDF ${count + 1}]` : `[Image ${count + 1}]`
+    const label =
+      file.mime === "application/pdf"
+        ? "PDF"
+        : file.mime.includes("excel") || file.mime.includes("spreadsheet")
+          ? "Excel"
+          : "Image"
+    const count =
+      store.prompt.files?.filter((attachment) => attachment.mention?.text.startsWith(`[${label} `)).length ?? 0
+    const virtualText = `[${label} ${count + 1}]`
     const extmarkEnd = extmarkStart + virtualText.length
     const textToInsert = virtualText + " "
 
-    input.insertText(textToInsert)
+    addingAttachment++
+    try {
+      input.insertText(textToInsert)
 
-    const extmarkId = input.extmarks.create({
-      start: extmarkStart,
-      end: extmarkEnd,
-      virtual: true,
-      styleId: pasteStyleId,
-      typeId: promptPartTypeId,
-    })
-
-    const part: NonNullable<PromptInfo["files"]>[number] = {
-      uri: file.uri,
-      name: file.filename,
-      mention: {
+      const extmarkId = input.extmarks.create({
         start: extmarkStart,
         end: extmarkEnd,
-        text: virtualText,
-      },
+        virtual: true,
+        styleId: pasteStyleId,
+        typeId: promptPartTypeId,
+      })
+
+      const part: NonNullable<PromptInfo["files"]>[number] = {
+        uri: file.uri,
+        name: file.filename,
+        mention: {
+          start: extmarkStart,
+          end: extmarkEnd,
+          text: virtualText,
+        },
+      }
+      setStore(
+        produce((draft) => {
+          const files = (draft.prompt.files ??= [])
+          const index = files.length
+          files.push(part)
+          draft.extmarkToPart.set(extmarkId, { type: "file", index })
+        }),
+      )
+      if (file.temporary) temporaryAttachments.set(file.uri, file.temporary)
+    } finally {
+      addingAttachment--
     }
-    setStore(
-      produce((draft) => {
-        const files = (draft.prompt.files ??= [])
-        const index = files.length
-        files.push(part)
-        draft.extmarkToPart.set(extmarkId, { type: "file", index })
-      }),
-    )
+    await syncExtmarksWithPromptParts()
     return
   }
 
@@ -1610,11 +2267,13 @@ export function Prompt(props: PromptProps) {
       (store.prompt.files?.length ?? 0) > 0 ||
       (store.prompt.agents?.length ?? 0) > 0
     ) {
-      history.append({
-        ...store.prompt,
-        mode: store.mode,
-      })
+      if (![...(store.prompt.files ?? [])].some((file) => temporaryAttachments.has(file.uri)))
+        history.append({
+          ...store.prompt,
+          mode: store.mode,
+        })
     }
+    void releaseTemporaryAttachments()
     input.clear()
     input.extmarks.clear()
     setStore("prompt", emptyPrompt())
@@ -1626,22 +2285,10 @@ export function Prompt(props: PromptProps) {
     if (store.mode === "shell") return themeV2.background.action.primary.default
     const agent = local.agent.current()
     if (!agent) return themeV2.border.default
-    return local.agent.color(agent.id)
-  })
-
-  const showVariant = createMemo(() => {
-    const variants = local.model.variant.list()
-    if (variants.length === 0) return false
-    const current = local.model.variant.current()
-    return !!current
+    return local.agent.color(agent!.id)
   })
 
   const agentMetaAlpha = createFadeIn(() => !!local.agent.current(), animationsEnabled)
-  const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
-  const variantMetaAlpha = createFadeIn(
-    () => !!local.agent.current() && store.mode === "normal" && showVariant(),
-    animationsEnabled,
-  )
   const borderHighlight = createMemo(() => tint(themeV2.border.default, highlight(), agentMetaAlpha()))
 
   const placeholderText = createMemo(() => {
@@ -1652,56 +2299,42 @@ export function Prompt(props: PromptProps) {
       return `Run a command... "${example}"`
     }
     if (!list().length) return undefined
-    return `Ask anything... "${list()[store.placeholder % list().length]}"`
+    // The caller's placeholder is the placeholder. Wrapping it produced
+    // `Ask anything... "Message YCoding…"` on the landing screen.
+    return list()[store.placeholder % list().length]
   })
-  const locationLabel = createMemo(() => {
-    if (!props.sessionID || status() !== "idle") return
-    const directory = data.session.get(props.sessionID)?.location.directory
-    return directory ? abbreviateHome(directory, paths.home) : undefined
-  })
-
-  const spinnerDef = createMemo(() => {
-    const agent = status() === "running" ? local.agent.current() : local.agent.current()
-    const color = agent ? local.agent.color(agent.id) : themeV2.border.default
-    return {
-      frames: createFrames({
-        color,
-        style: "blocks",
-        inactiveFactor: 0.6,
-        // enableFading: false,
-        minAlpha: 0.3,
-      }),
-      color: createColors({
-        color,
-        style: "blocks",
-        inactiveFactor: 0.6,
-        // enableFading: false,
-        minAlpha: 0.3,
-      }),
-    }
-  })
-  const maxHeight = createMemo(() => Math.max(6, Math.floor(dimensions().height / 3)))
-
-  const promptBg = createMemo(() => themeV2.raise(themeV2.background.surface.offset))
+  const promptBg = themeV2.background.default
 
   return (
     <>
-      <box ref={(r: BoxRenderable) => (anchor = r)} visible={props.visible !== false} width="100%">
+      <box
+        ref={(r: BoxRenderable) => (anchor = r)}
+        visible={props.visible !== false}
+        width="100%"
+        minHeight={props.landing ? 1 : 2}
+        flexShrink={0}
+      >
         <box
           width="100%"
-          border={["left"]}
-          borderColor={borderHighlight()}
-          customBorderChars={{
-            ...SplitBorder.customBorderChars,
-            bottomLeft: "╹",
-          }}
+          minHeight={props.landing ? 1 : 2}
+          flexShrink={0}
+          flexDirection="column"
+          border={props.landing ? [] : ["top"]}
+          borderColor={
+            props.landing
+              ? borderHighlight()
+              : yoloLevel(props.autonomy ?? ({ yolo: 0 } as unknown as SessionAutonomyState)) > 0
+                ? themeV2.text.feedback.error.default
+                : themeV2.text.feedback.success.default
+          }
         >
           <box
-            paddingLeft={2}
-            paddingRight={2}
-            paddingTop={1}
+            paddingLeft={props.inset?.left ?? (props.landing ? 3 : 1)}
+            paddingRight={props.inset?.right ?? 2}
+            paddingTop={props.landing ? 1 : 2}
+            minHeight={1}
             flexShrink={0}
-            backgroundColor={promptBg()}
+            backgroundColor={promptBg}
             flexGrow={1}
             width="100%"
           >
@@ -1712,12 +2345,13 @@ export function Prompt(props: PromptProps) {
               textColor={leader() ? themeV2.text.subdued : themeV2.text.default}
               focusedTextColor={leader() ? themeV2.text.subdued : themeV2.text.default}
               minHeight={1}
-              maxHeight={maxHeight()}
+              maxHeight={MAX_VISIBLE_INPUT_ROWS}
               onContentChange={() => {
                 const value = input.plainText
+                draftRevision += 1
                 setStore("prompt", "text", value)
                 auto()?.onInput(value)
-                syncExtmarksWithPromptParts()
+                void syncExtmarksWithPromptParts()
                 setCursorVersion((value) => value + 1)
               }}
               onCursorChange={() => {
@@ -1732,7 +2366,7 @@ export function Prompt(props: PromptProps) {
               }}
               onSubmit={() => {
                 // IME: double-defer so the last composed character (e.g. Korean
-                // hangul) is flushed to plainText before we read it for submission.
+                // hangul) is flushed to plainText before we read it for submission!.
                 setTimeout(() => setTimeout(() => submit(), 0), 0)
               }}
               onPaste={async (event: PasteEvent) => {
@@ -1784,182 +2418,24 @@ export function Prompt(props: PromptProps) {
               cursorColor={props.disabled ? themeV2.background.surface.offset : themeV2.text.default}
               syntaxStyle={syntax()}
             />
-            <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between">
-              <box flexDirection="row" gap={1}>
-                <Show when={local.agent.current()} fallback={<box height={1} />}>
-                  {(agent) => (
-                    <>
-                      <text fg={fadeColor(highlight(), agentMetaAlpha())}>
-                        {store.mode === "shell" ? "Shell" : Locale.titlecase(agent().id)}
-                      </text>
-                      <Show when={store.mode === "normal" && local.permission.mode === "auto"}>
-                        <text fg={fadeColor(themeV2.text.subdued, agentMetaAlpha())}>auto</text>
-                      </Show>
-                      <Show when={store.mode === "normal"}>
-                        <box flexDirection="row" gap={1}>
-                          <text fg={fadeColor(themeV2.text.subdued, modelMetaAlpha())}>·</text>
-                          <text
-                            flexShrink={0}
-                            fg={fadeColor(leader() ? themeV2.text.subdued : themeV2.text.default, modelMetaAlpha())}
-                          >
-                            {local.model.parsed().model}
-                          </text>
-                          <text fg={fadeColor(themeV2.text.subdued, modelMetaAlpha())}>{currentProviderLabel()}</text>
-                          <Show when={showVariant()}>
-                            <text fg={fadeColor(themeV2.text.subdued, variantMetaAlpha())}>·</text>
-                            <text>
-                              <span
-                                style={{
-                                  fg: fadeColor(themeV2.text.feedback.warning.default, variantMetaAlpha()),
-                                  bold: true,
-                                }}
-                              >
-                                {local.model.variant.current()}
-                              </span>
-                            </text>
-                          </Show>
-                        </box>
-                      </Show>
-                    </>
-                  )}
-                </Show>
-              </box>
-              <Show when={hasRightContent()}>
-                <box flexDirection="row" gap={1} alignItems="center">
-                  {props.right}
-                </box>
-              </Show>
-            </box>
           </box>
-        </box>
-        <box
-          height={1}
-          border={["left"]}
-          borderColor={borderHighlight()}
-          customBorderChars={{
-            ...EmptyBorder,
-            vertical: promptBg().a !== 0 ? "╹" : " ",
-          }}
-        >
-          <box
-            height={1}
-            border={["bottom"]}
-            borderColor={promptBg()}
-            customBorderChars={
-              promptBg().a !== 0
-                ? {
-                    ...EmptyBorder,
-                    horizontal: "▀",
-                  }
-                : {
-                    ...EmptyBorder,
-                    horizontal: " ",
-                  }
-            }
-          />
-        </box>
-        <box width="100%" flexDirection="row" justifyContent="space-between" gap={2}>
-          <box flexGrow={1} flexShrink={1} minWidth={0}>
-            <Switch>
-              <Match when={status() === "running"}>
-                <box flexDirection="row" gap={1} flexGrow={1} justifyContent="flex-start">
-                  <box marginLeft={1}>
-                    <Show when={config.animations ?? true} fallback={<text fg={themeV2.text.subdued}>[⋯]</text>}>
-                      <spinner color={spinnerDef().color} frames={spinnerDef().frames} interval={40} />
-                    </Show>
-                  </box>
-                  <text
-                    fg={store.interrupt > 0 ? themeV2.background.action.primary.default : themeV2.text.default}
-                    wrapMode="none"
-                    truncate
-                    flexShrink={1}
-                  >
-                    esc{" "}
-                    <span
-                      style={{
-                        fg: store.interrupt > 0 ? themeV2.background.action.primary.default : themeV2.text.subdued,
-                      }}
-                    >
-                      {store.interrupt > 0 ? "again to interrupt" : "interrupt"}
-                    </span>
-                  </text>
-                </box>
-              </Match>
-              <Match when={move.progress()}>
-                {(progress) => (
-                  <box paddingLeft={3} height={1} minHeight={0} flexShrink={1}>
-                    <Spinner color={themeV2.hue.accent[500]}>
-                      {progress()}
-                      <span style={{ fg: themeV2.text.subdued }}>{".".repeat(move.creatingDots())}</span>
-                    </Spinner>
-                  </box>
-                )}
-              </Match>
-              <Match when={move.pendingNew()}>
-                <box paddingLeft={3} height={1} minHeight={0} flexShrink={1}>
-                  <text fg={themeV2.hue.accent[500]} wrapMode="none" truncate>
-                    (new working copy)
-                  </text>
-                </box>
-              </Match>
-              <Match when={true}>
-                <Show when={!props.hint && locationLabel()} fallback={props.hint ?? <text />}>
-                  {(location) => (
-                    <text fg={themeV2.text.subdued} wrapMode="none" truncate flexGrow={1} flexShrink={1}>
-                      {location()}
-                    </text>
-                  )}
-                </Show>
-              </Match>
-            </Switch>
-          </box>
-          <Show when={editorContextLabelState() !== "none" ? editorFileLabelDisplay() : undefined}>
-            {(file) => (
-              <text
-                wrapMode="none"
-                truncate
-                flexShrink={1}
-                fg={editorContextLabelState() === "pending" ? themeV2.hue.accent[500] : themeV2.text.subdued}
+          <Show when={operationText()}>
+            {(message) => (
+              <box
+                paddingLeft={props.inset?.left ?? (props.landing ? 3 : 1)}
+                paddingRight={props.inset?.right ?? 2}
+                flexShrink={0}
               >
-                {file()}
-              </text>
+                <text
+                  fg={feedback()?.error ? themeV2.text.feedback.error.default : themeV2.text.subdued}
+                  wrapMode="none"
+                  truncate
+                >
+                  {message()}
+                </text>
+              </box>
             )}
           </Show>
-          <Switch>
-            <Match when={store.mode === "normal"}>
-              <Switch>
-                <Match when={liveWorkStatusVisible()}>
-                  <text fg={themeV2.text.subdued} wrapMode="none" truncate flexShrink={1}>
-                    <Show when={liveWorkStatusVisible() && liveWorkShortcut()}>
-                      {(shortcut) => <span style={{ fg: themeV2.text.default }}>{shortcut()} </span>}
-                    </Show>
-                    <Show when={subagentStatusLabel()}>
-                      {(label) => <span style={{ fg: themeV2.text.subdued }}>{label()}</span>}
-                    </Show>
-                    <Show when={subagentStatusLabel() && shellStatusLabel()}>
-                      <span style={{ fg: themeV2.text.subdued }}> · </span>
-                    </Show>
-                    <Show when={shellStatusLabel()}>
-                      {(label) => <span style={{ fg: themeV2.text.subdued }}>{label()}</span>}
-                    </Show>
-                  </text>
-                </Match>
-                <Match when={true}>
-                  <text fg={themeV2.text.default} flexShrink={0}>
-                    {agentShortcut()} <span style={{ fg: themeV2.text.subdued }}>agents</span>
-                  </text>
-                </Match>
-              </Switch>
-              <text fg={themeV2.text.default} flexShrink={0}>
-                {paletteShortcut()} <span style={{ fg: themeV2.text.subdued }}>commands</span>
-              </text>
-            </Match>
-            <Match when={store.mode === "shell"}>
-              <text fg={themeV2.text.default} flexShrink={0}>
-                esc <span style={{ fg: themeV2.text.subdued }}>exit shell mode</span>
-              </text>
-            </Match>
-          </Switch>
         </box>
       </box>
       <Autocomplete
