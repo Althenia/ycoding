@@ -131,12 +131,14 @@ impl Arguments {
 #[cfg(unix)]
 pub(crate) use unix::Target;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use unix::service;
+pub(crate) use unix::{service, update};
 
 #[cfg(unix)]
 mod unix {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) mod service;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) mod update;
     use super::{Arguments, Mode, Selection, VERSION};
     use crate::wire;
     use compio::{
@@ -206,7 +208,10 @@ mod unix {
 
     impl Bundle {
         fn resolve() -> io::Result<Self> {
-            let frontend = std::env::current_exe()?.canonicalize()?;
+            Self::beside(std::env::current_exe()?.canonicalize()?)
+        }
+
+        fn beside(frontend: PathBuf) -> io::Result<Self> {
             let runtime = frontend.with_file_name("ycoding-runtime");
             if !std::fs::symlink_metadata(&runtime).is_ok_and(|entry| entry.file_type().is_file()) {
                 return Err(io::Error::other(
@@ -237,6 +242,47 @@ mod unix {
         }
     }
 
+    impl Arguments {
+        /// Resolves the starting Location; a positional that is neither a subcommand nor an
+        /// existing directory is named in the error instead of surfacing a bare OS error.
+        pub(crate) fn location(&self) -> io::Result<Location> {
+            let directory = match &self.directory {
+                Some(argument) => {
+                    let path = Path::new(argument);
+                    let directory = path.canonicalize().map_err(|error| {
+                        let message = if error.kind() == io::ErrorKind::NotFound {
+                            format!(
+                                "\"{}\" is not a ycoding command or an existing directory",
+                                path.display()
+                            )
+                        } else {
+                            format!(
+                                "cannot open the starting directory \"{}\": {error}",
+                                path.display()
+                            )
+                        };
+                        io::Error::new(error.kind(), message)
+                    })?;
+                    if !directory.is_dir() {
+                        return Err(io::Error::other(format!(
+                            "\"{}\" is not a directory",
+                            path.display()
+                        )));
+                    }
+                    directory
+                }
+                None => std::env::current_dir()?.canonicalize()?,
+            };
+            Ok(Location {
+                directory: directory
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| io::Error::other("the starting directory is not valid UTF-8"))?,
+                workspace_id: self.workspace.clone(),
+            })
+        }
+    }
+
     impl Target {
         pub(crate) fn frontend_package_cache(&self) -> Option<PathBuf> {
             if matches!(self, Self::Explicit(_)) {
@@ -255,26 +301,13 @@ mod unix {
 
         pub(crate) async fn prepare(
             options: Arguments,
+            location: Location,
             mut shutdown: Pin<&mut impl Future<Output = ()>>,
         ) -> io::Result<Option<(Self, Location, Selection)>> {
             select_biased! {
                 _ = shutdown.as_mut().fuse() => return Ok(None),
                 () = std::future::ready(()).fuse() => {},
             }
-            let directory = match options.directory {
-                Some(directory) => PathBuf::from(directory).canonicalize()?,
-                None => std::env::current_dir()?.canonicalize()?,
-            };
-            if !directory.is_dir() {
-                return Err(io::Error::other("the starting path is not a directory"));
-            }
-            let location = Location {
-                directory: directory
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| io::Error::other("the starting directory is not valid UTF-8"))?,
-                workspace_id: options.workspace,
-            };
             let target = match options.mode {
                 Mode::Explicit(url) => {
                     Self::Explicit(Endpoint::explicit(&url, explicit_password()).map_err(|_| {
@@ -361,7 +394,10 @@ mod unix {
 
     impl Managed {
         async fn resolve() -> io::Result<Self> {
-            let bundle = Bundle::resolve()?;
+            Self::locate(Bundle::resolve()?).await
+        }
+
+        async fn locate(bundle: Bundle) -> io::Result<Self> {
             let mut command = compio::process::Command::new(&bundle.runtime);
             command
                 .env("YCODING_VERSION", VERSION)
@@ -432,7 +468,18 @@ mod unix {
                             "managed runtime version differs from this terminal",
                         ));
                     }
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Some(current),
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        // A refused endpoint whose owner still holds the
+                        // service lease is retiring; a replacement would only
+                        // wait behind it, so retry once the lease is released.
+                        if lease_held(&lease_path(&self.registration))? {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "the managed runtime is shutting down",
+                            ));
+                        }
+                        Some(current)
+                    }
                     Err(error) => return Err(error),
                 },
                 None => None,
@@ -464,6 +511,13 @@ mod unix {
                     }
                     if let Some(status) = status {
                         if status.success() {
+                            // A yield with a recorded reason (another runtime
+                            // owns the store) cannot succeed on retry.
+                            if let Some(detail) = error_file.detail() {
+                                return Err(io::Error::other(format!(
+                                    "the managed runtime did not start: {detail}"
+                                )));
+                            }
                             return Err(io::Error::new(
                                 io::ErrorKind::WouldBlock,
                                 "managed runtime yielded before registration appeared",
@@ -575,11 +629,8 @@ mod unix {
                         Err(error) if still_starting(&error) => {
                             sleep(Duration::from_millis(100)).await
                         }
-                        Err(Error::Transport("health connection refused")) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ConnectionRefused,
-                                Error::Transport("health request").to_string(),
-                            ));
+                        Err(error @ Error::Transport("health connection refused")) => {
+                            return Err(client_error(error));
                         }
                         Err(Error::EndpointStatus(500)) => {
                             return Err(io::Error::other(MANAGED_STARTUP_FAILED));
@@ -854,9 +905,12 @@ mod unix {
     fn client_error(error: Error) -> io::Error {
         let kind = match error {
             Error::Transport("health connection refused") => io::ErrorKind::ConnectionRefused,
-            Error::Transport("connection timed out" | "MoQ handshake timeout") => {
-                io::ErrorKind::TimedOut
-            }
+            Error::Transport(
+                "connection timed out"
+                | "MoQ handshake timeout"
+                | "health request timed out"
+                | "service response timed out",
+            ) => io::ErrorKind::TimedOut,
             _ => io::ErrorKind::Other,
         };
         io::Error::new(kind, error.to_string())
@@ -1328,6 +1382,103 @@ mod unix {
             });
             assert!(target.connect_operator().await.is_err());
             assert!(marker.is_file());
+        }
+
+        #[compio::test]
+        async fn refused_registration_of_a_live_owner_waits_instead_of_starting() {
+            let root = std::env::temp_dir()
+                .join(format!("ycoding-tui-retiring-{}", random_hex().unwrap()));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let registration = root.join("service.json");
+            let runtime = root.join("ycoding-runtime");
+            let marker = root.join("started");
+            fs::write(
+                &runtime,
+                "#!/bin/sh\n[ \"$1:$2\" = 'serve:--service' ] || exit 2\n: > \"${0%/*}/started\"\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            let socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let origin = format!("http://{}", socket.local_addr().unwrap());
+            drop(socket);
+            fs::write(
+                &registration,
+                serde_json::json!({
+                    "id": "retiring-owner",
+                    "version": VERSION,
+                    "pid": 101,
+                    "url": origin,
+                    "password": "synthetic"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let lease = fs::File::create(lease_path(&registration)).unwrap();
+            lease.lock().unwrap();
+            let managed = Managed {
+                registration: registration.clone(),
+                bundle: Bundle {
+                    runtime,
+                    frontend: root.join("ycoding-tui"),
+                },
+                initial: true,
+            };
+            let error = managed.connect_once().await.err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+            assert!(!marker.exists(), "a live owner's refusal started a runtime");
+
+            drop(lease);
+            assert!(managed.connect_once().await.is_err());
+            assert!(
+                marker.is_file(),
+                "a stale registration did not start a runtime"
+            );
+        }
+
+        #[compio::test]
+        async fn managed_yield_with_a_recorded_reason_fails_without_retrying() {
+            let root =
+                std::env::temp_dir().join(format!("ycoding-tui-yield-{}", random_hex().unwrap()));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let runtime = root.join("ycoding-runtime");
+            fs::write(
+                &runtime,
+                "#!/bin/sh\n\
+                 printf 'Another runtime owns the selected store.' > \"$YCODING_SERVICE_STARTUP_ERROR_FILE\"\n\
+                 exit 0\n",
+            )
+            .unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            let managed = Managed {
+                registration: root.join("service.json"),
+                bundle: Bundle {
+                    runtime,
+                    frontend: root.join("ycoding-tui"),
+                },
+                initial: true,
+            };
+            let error = managed.start(None).await.err().unwrap();
+            assert_ne!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Another runtime owns the selected store"),
+                "{error}"
+            );
         }
 
         #[compio::test]

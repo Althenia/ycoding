@@ -39,6 +39,40 @@ pub struct UsageData {
     pub tasks: BTreeMap<LosslessString, UsageTask>,
     pub projects: BTreeMap<LosslessString, (Option<LosslessString>, LosslessString)>,
     pub representatives: BTreeMap<(LosslessString, LosslessString), UsageRepresentative>,
+    pub cost_scopes: BTreeMap<LosslessString, UsageCostScope>,
+    pub cost_prompts: BTreeMap<(LosslessString, LosslessString), UsageCostPrompt>,
+}
+
+#[derive(Clone, Default)]
+pub struct UsageCost {
+    pub requests: i64,
+    pub tokens: [Decimal; 5],
+    pub known: Decimal,
+    pub priced: i64,
+    pub unpriced: i64,
+    pub catalog: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct UsageCostUnit {
+    pub total: UsageCost,
+    pub main: UsageCost,
+    pub children: UsageCost,
+    pub helpers: BTreeMap<LosslessString, UsageCost>,
+}
+
+pub struct UsageCostScope {
+    pub unit: UsageCostUnit,
+    pub unattributed: UsageCost,
+    pub oldest: i64,
+    pub pruned_through: Option<i64>,
+    pub task_active: bool,
+}
+
+#[derive(Default)]
+pub struct UsageCostPrompt {
+    pub unit: UsageCostUnit,
+    pub holders: Vec<LosslessString>,
 }
 
 impl Default for UsageData {
@@ -56,6 +90,8 @@ impl Default for UsageData {
             tasks: BTreeMap::new(),
             projects: BTreeMap::new(),
             representatives: BTreeMap::new(),
+            cost_scopes: BTreeMap::new(),
+            cost_prompts: BTreeMap::new(),
         }
     }
 }
@@ -69,17 +105,22 @@ pub(super) struct Publication {
 }
 
 impl Publication {
-    pub fn current(&self, store: &Client) -> bool {
+    pub fn epoch_current(&self) -> bool {
         *self
             .fence
             .epoch
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             == self.fence.expected_epoch
-            && self.source_current(store)
+    }
+    pub fn current(&self, store: &Client) -> bool {
+        self.epoch_current() && self.source_current(store)
     }
     pub fn source_current(&self, store: &Client) -> bool {
         store.versions_current(&self.versions) && self.fence.source_current(store)
+    }
+    pub fn privacy_current_in(&self, snapshot: &crate::Snapshot, store: &Client) -> bool {
+        self.fence.privacy_current_in(snapshot, store)
     }
     pub fn verified(&self, value: &UsagePresentation) -> bool {
         let epochs = self
@@ -131,6 +172,13 @@ impl UsageStageFence {
                                 && current.privacy == self.delivery.privacy
                         })
                     })
+            })
+    }
+
+    pub(super) fn privacy_current_in(&self, snapshot: &crate::Snapshot, store: &Client) -> bool {
+        !store.is_fenced()
+            && Self::capture_delivery(snapshot, store).is_ok_and(|delivery| {
+                delivery.is_some_and(|current| current.privacy == self.delivery.privacy)
             })
     }
 
@@ -219,6 +267,8 @@ pub struct UsageStagePage {
     pub projects: Vec<(LosslessString, Option<LosslessString>, LosslessString)>,
     pub corrections: Vec<(Vec<u8>, UsageCorrection)>,
     pub buckets: Vec<(LosslessString, i64, LosslessString, i64)>,
+    pub cost_scopes: Vec<(LosslessString, UsageCostScope)>,
+    pub cost_prompts: Vec<((LosslessString, LosslessString), UsageCostPrompt)>,
     pub range: Option<(i64, i64)>,
 }
 
@@ -383,8 +433,10 @@ pub(super) fn payload(data: &UsageData, value: &UsagePresentation) -> String {
 impl Stage {
     pub(super) fn failed(&mut self) {
         self.failed = true;
-        self.active = None;
         self.candidate = None;
+    }
+    pub(super) fn is_failed(&self) -> bool {
+        self.failed
     }
     pub(super) fn published(&self) -> Result<&Publication, Error> {
         self.active.as_ref().ok_or(if self.failed {
@@ -398,6 +450,13 @@ impl Stage {
             .as_ref()
             .filter(|(id, _, _)| *id == build)
             .map(|(_, fence, _)| fence)
+            .ok_or(Error::Invalid)
+    }
+    pub(super) fn candidate_data(&self, build: UsageBuild) -> Result<&UsageData, Error> {
+        self.candidate
+            .as_ref()
+            .filter(|(id, _, _)| *id == build)
+            .map(|(_, _, data)| data)
             .ok_or(Error::Invalid)
     }
     pub(super) fn begin(&mut self, fence: UsageStageFence) -> Result<UsageBuild, Error> {
@@ -420,6 +479,8 @@ impl Stage {
             page.projects.len(),
             page.corrections.len(),
             page.buckets.len(),
+            page.cost_scopes.len(),
+            page.cost_prompts.len(),
         ]
         .into_iter()
         .any(|length| length > BATCH_SIZE)
@@ -513,6 +574,8 @@ impl Stage {
                 .or_default()
                 .insert(bucket);
         }
+        data.cost_scopes.extend(page.cost_scopes);
+        data.cost_prompts.extend(page.cost_prompts);
         if let Some((first, last)) = page.range {
             data.range = Some(
                 data.range
@@ -561,5 +624,50 @@ impl Stage {
             self.failed();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Metadata, Options, Store, TableSpec, native};
+
+    #[test]
+    fn stage_failed_preserves_last_valid_active_publication() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([71; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let mut stage = Stage::default();
+        assert!(matches!(stage.published(), Err(Error::Unavailable)));
+        stage.failed();
+        assert!(stage.is_failed());
+        assert!(matches!(stage.published(), Err(Error::Preparation)));
+
+        let snapshot = client.snapshot().unwrap();
+        let versions = snapshot
+            .versions(&[crate::session::SessionTable::NAME])
+            .unwrap();
+        let fence = UsageStageFence {
+            delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+                .unwrap()
+                .unwrap(),
+            source_versions: versions.clone(),
+            epoch: Arc::new(Mutex::new(0)),
+            expected_epoch: 0,
+            price_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let build = stage.begin(fence).unwrap();
+        stage.publish(&client, build, versions).unwrap();
+        let published_rev = stage.published().unwrap().revision.clone();
+        assert!(!stage.is_failed());
+
+        stage.failed();
+        assert!(stage.is_failed());
+        assert_eq!(stage.published().unwrap().revision, published_rev);
+        store.shutdown().unwrap();
     }
 }

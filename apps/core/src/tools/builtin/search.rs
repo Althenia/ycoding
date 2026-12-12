@@ -110,20 +110,28 @@ impl Tool for Search {
                 .map_err(|error| self.failure(&pattern, error))?;
             let target =
                 filesystem::normalize(&self.directory.join(path.as_deref().unwrap_or(".")));
-            let info = fs::metadata(&target).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    Failure::message(format!(
-                        "Search path does not exist: {}",
-                        path.as_deref().unwrap_or(".")
-                    ))
-                } else {
-                    self.failure(&pattern, Failure::message(error.to_string()))
-                }
-            })?;
-            let root = fs::canonicalize(&self.directory)
-                .map_err(|error| self.failure(&pattern, Failure::message(error.to_string())))?;
-            let resolved = fs::canonicalize(&target)
-                .map_err(|error| self.failure(&pattern, Failure::message(error.to_string())))?;
+            let directory = self.directory.clone();
+            let data_dir = self.data.clone();
+            let (is_file, root, resolved, data_canonical) =
+                crate::exec::spawn_blocking(move || {
+                    let info = fs::metadata(&target)?;
+                    let root = fs::canonicalize(&directory)?;
+                    let resolved = fs::canonicalize(&target)?;
+                    let data_canonical = fs::canonicalize(&data_dir).ok();
+                    Ok::<_, io::Error>((info.is_file(), root, resolved, data_canonical))
+                })
+                .await
+                .map_err(|error| self.failure(&pattern, Failure::message(error.to_string())))?
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        Failure::message(format!(
+                            "Search path does not exist: {}",
+                            path.as_deref().unwrap_or(".")
+                        ))
+                    } else {
+                        self.failure(&pattern, Failure::message(error.to_string()))
+                    }
+                })?;
             let filename = resolved
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -132,8 +140,8 @@ impl Tool for Search {
                 && path
                     .as_ref()
                     .is_some_and(|path| Path::new(path).is_absolute())
-                && info.is_file()
-                && fs::canonicalize(&self.data).is_ok_and(|data| {
+                && is_file
+                && data_canonical.is_some_and(|data| {
                     resolved.parent() == Some(data.join("tool-output").as_path())
                 })
                 && managed_name(filename);
@@ -172,7 +180,7 @@ impl Tool for Search {
                 });
             }
             let mut authorized = HashSet::new();
-            if info.is_file() {
+            if is_file {
                 self.authorize(
                     &resolved,
                     &root,
@@ -186,12 +194,16 @@ impl Tool for Search {
             }
             let (service, search_path, source) = if managed {
                 let parent = resolved.parent().unwrap();
-                let external = search::Service::new(
-                    parent,
-                    search::Backend::Ripgrep {
-                        binary: self.ripgrep.clone(),
-                    },
-                )
+                let parent_owned = parent.to_path_buf();
+                let ripgrep = self.ripgrep.clone();
+                let external = crate::exec::spawn_blocking(move || {
+                    search::Service::new(
+                        &parent_owned,
+                        search::Backend::Ripgrep { binary: ripgrep },
+                    )
+                })
+                .await
+                .map_err(|error| self.failure(&pattern, Failure::message(error.to_string())))?
                 .map_err(|error| self.failure(&pattern, Failure::message(error.to_string())))?;
                 (Arc::new(external), Some(filename.into()), parent)
             } else {
@@ -296,8 +308,9 @@ impl Search {
         context: &Context,
         authorized: &mut HashSet<PathBuf>,
     ) -> Result<(), Failure> {
-        let canonical =
-            fs::canonicalize(file).map_err(|error| Failure::message(error.to_string()))?;
+        let canonical = crate::exec::fs::canonicalize(file)
+            .await
+            .map_err(|error| Failure::message(error.to_string()))?;
         if !filesystem::contains(root, &canonical) && !(managed && canonical == resolved) {
             return Err(Failure::message(
                 "Search result escapes the active Location",

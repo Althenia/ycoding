@@ -150,7 +150,7 @@ test.each([
     agent.enqueue(body, frameReservation(body), h.now())
     await h.send("agent")
     if (epoch !== source) {
-      expect(h.close).toEqual([{ id: "first", code: 1012, reason: "EPOCH" }])
+      expect(h.close).toEqual([{ id: "first", code: 1012, reason: "EPOCH:source-epoch-changed" }])
       expect(h.relay.connection("second")!.state).toBe("established")
       return
     }

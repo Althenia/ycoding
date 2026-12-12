@@ -74,7 +74,7 @@ async fn models_dev_retries_only_transient_responses_and_preserves_valid_cache_o
     let fixture = Fixture::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         for (status, body) in [(503, "temporary"), (429, "limited"), (200, "{}")] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let BufResult(res, _) = socket.read(Vec::with_capacity(4096)).await;
@@ -98,7 +98,7 @@ async fn models_dev_accepts_api_document_source_without_appending_the_path_twice
     let fixture = Fixture::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let BufResult(res, bytes) = socket.read(Vec::with_capacity(4096)).await;
         let read = res.unwrap();
@@ -132,7 +132,7 @@ async fn refresh_invalidates_memory_but_preserves_explicit_file_priority() {
     let fixture = Fixture::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let BufResult(res, _) = socket.read(Vec::with_capacity(4096)).await;
         let read = res.unwrap();
@@ -167,7 +167,7 @@ async fn retry_exhaustion_and_permanent_status_leave_existing_cache_unchanged() 
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let expected = statuses.len();
         let (done, mut finished) = futures_channel::oneshot::channel();
-        let server = ycoding_core::exec::spawn(async move {
+        let server = ycoding_core::exec::spawn_local(async move {
             let mut count = 0;
             loop {
                 futures_util::select_biased! {
@@ -203,7 +203,7 @@ async fn forced_refresh_writes_atomic_cache_invalidates_snapshot_and_rejects_inv
     let fixture = Fixture::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         for body in ["{}", "invalid"] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let BufResult(res, bytes) = socket.read(Vec::with_capacity(4096)).await;
@@ -251,7 +251,7 @@ async fn background_refresh_publishes_revision_and_has_owned_shutdown() {
     let mut options = fixture.options();
     options.fetch = true;
     options.source = format!("http://{}", listener.local_addr().unwrap());
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let BufResult(res, bytes) = socket.read(Vec::with_capacity(4096)).await;
         let size = res.unwrap();

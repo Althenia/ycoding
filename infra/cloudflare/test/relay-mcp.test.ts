@@ -74,7 +74,7 @@ test("an agent cannot enable the retired MCP relay with a state control", async 
   }
   agent.enqueue(body, frameReservation(body), h.now())
   await h.send("agent")
-  expect(h.close).toEqual([{ id: "agent", code: 1002, reason: "DIRECTION" }])
+  expect(h.close).toEqual([{ id: "agent", code: 1002, reason: "DIRECTION:mcp-state" }])
   expect(h.receive("agent").some(({ frame }) => frame?.body.case === "control" && frame.body.value.kind.case === "mcpStateAck")).toBe(false)
   expect(h.receive("browser")).toEqual([])
   expect(h.relay.agentConnected()).toBe(false)

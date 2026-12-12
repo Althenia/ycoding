@@ -22,6 +22,7 @@ import {
   MutationClass,
   LedgerClass,
   FailureCategory,
+  Settlement,
   PeerRole,
   AttentionNeed,
   Streaming,
@@ -121,6 +122,14 @@ export type RelayDiagnostic =
       readonly outcome: "success" | "error" | "cancelled"
       readonly errorType?: string
       readonly elapsedMs: number
+    }
+  | {
+      readonly event: "request.failed"
+      readonly operation: string
+      readonly client: string
+      readonly clientRequest: string
+      readonly stage: string
+      readonly code: "agent_unavailable" | "outcome_unknown"
     }
 type TracedOperation = "session.create" | "session.get" | "session.list" | "session.snapshot" | "workspace.list"
 const tracedOperations: readonly TracedOperation[] = [
@@ -616,7 +625,8 @@ export function createRelay(deps: RelayDeps) {
       await loadOffline()
       retireStaleAgent()
       const current = agent
-      if (current && current.connection.state === "established") return { agent: current }
+      if (current && current.connection.state === "established" && current.connection.requestSlots > 0)
+        return { agent: current }
       if (!alive(admission.peer) || admission.cancelled) return undefined
       if (!current && !reconnectWindowOpen()) return { offlineAt: window?.closedAt ?? deps.now() }
       window = offline ?? window
@@ -817,22 +827,44 @@ export function createRelay(deps: RelayDeps) {
         decisions(admission.agent, admission.agent.connection.cancel(admission.agentID, deps.monotonic()))
       finish(admission)
     }
+    const untransmitted = new Set(
+      [...forwards].flatMap((forward) => (forward.to === peer && forward.handed === undefined ? [forward.key] : [])),
+    )
     for (const forward of forwards) if (forward.from === peer || forward.to === peer) releaseForward(forward)
-    deps.close(peer.identity.connectionID, code, reason)
+    deps.close(peer.identity.connectionID, code, /^[A-Z][A-Z_]{0,31}$/.test(reason) ? `${reason}:${stage}` : reason)
     if (agent === peer) {
       agent = undefined
       recordOffline({ ownerID: peer.identity.ownerID, deviceID: peer.identity.deviceID, closedAt: deps.now() })
-      for (const admission of agentRequests.values()) drop(admission.peer, 1012, "EPOCH", "agent-lost")
+      const lost = [...agentRequests.values()]
       agentRequests.clear()
+      for (const admission of lost) {
+        if (!alive(admission.peer) || admission.cancelled) continue
+        if (httpReads.has(admission)) {
+          cancelHttp(admission)
+          continue
+        }
+        if (admission.clientTransferID !== undefined) {
+          drop(admission.peer, 1012, "EPOCH", "agent-lost-transfer")
+          continue
+        }
+        failRequest(
+          admission,
+          admission.dispatch.operation.mutation === MutationClass.MUTATION &&
+            !untransmitted.has(`request:${admission.agentID}`)
+            ? Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN
+            : Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE,
+          "agent-lost",
+        )
+      }
       trackAgentRequests.clear()
       for (const liveTrack of [...liveTracks.values()]) {
         for (const [browserID, pending] of liveTrack.pendingBrowsers)
           if (alivePeer(browserID))
-            deps.rejectTrack?.(browserID, pending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent disconnected")
+            deps.rejectTrack?.(browserID, pending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent-lost")
         for (const [browserID, active] of liveTrack.browsers) {
           const browser = peers.get(browserID)
           if (!browser || !alive(browser)) continue
-          deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_GOING_AWAY, "agent disconnected")
+          deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_GOING_AWAY, "agent-lost")
           decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
         }
         deleteLiveTrack(liveTrack.track)
@@ -915,19 +947,61 @@ export function createRelay(deps: RelayDeps) {
     }
     return true
   }
-  function reply(admission: Admission, typeName: string, payload: Uint8Array, error = false) {
+  function reply(
+    admission: Admission,
+    typeName: string,
+    payload: Uint8Array,
+    error = false,
+    settlement = admission.dispatch.operation.settlement,
+  ) {
     const operation = admission.dispatch.operation
     queued(admission.peer, {
       case: "result",
       value: create(ResultSchema, {
         requestId: admission.dispatch.requestID,
         operationId: operation.operationId,
-        settlement: operation.settlement,
+        settlement,
         outcome: { case: error ? "error" : "success", value: create(TypedPayloadSchema, { typeName, payload }) },
       }),
     })
-    consume(admission.peer, LedgerClass.NORMAL, admission.dispatch.ordinal)
+    if (!admission.held && admission.agentID === undefined)
+      consume(admission.peer, LedgerClass.NORMAL, admission.dispatch.ordinal)
     finish(admission)
+  }
+  function failRequest(
+    admission: Admission,
+    code:
+      | Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE
+      | Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN,
+    stage: string,
+  ) {
+    const unknown = code === Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN
+    diagnose({
+      event: "request.failed",
+      operation: admission.dispatch.operation.diagnosticName,
+      client: admission.peer.connection.connectionEpoch,
+      clientRequest: admission.dispatch.requestID,
+      stage,
+      code: unknown ? "outcome_unknown" : "agent_unavailable",
+    })
+    settleTrace(admission, "error", Connector_ErrorSchema.typeName)
+    reply(
+      admission,
+      Connector_ErrorSchema.typeName,
+      encodeStrict(
+        Connector_ErrorSchema,
+        create(Connector_ErrorSchema, {
+          code,
+          message: encodeLossless(
+            `${stage}: ${unknown ? "The machine disconnected after receiving this request" : "The machine could not take this request"}`,
+          ),
+        }),
+      ),
+      true,
+      Settlement.COMPLETED,
+    )
+    if (admission.interest) sendInterestSnapshot(admission.peer)
+    flush(admission.peer)
   }
   function noticeError(admission: Admission) {
     reply(
@@ -943,7 +1017,7 @@ export function createRelay(deps: RelayDeps) {
       true,
     )
   }
-  function inLane(key: string, operation: () => Promise<void>) {
+  function inLane<T>(key: string, operation: () => Promise<T>) {
     const current = (lanes.get(key) ?? Promise.resolve()).then(operation, operation)
     const settled = current.then(
       () => undefined,
@@ -1035,35 +1109,37 @@ export function createRelay(deps: RelayDeps) {
       await answerNotice(admission)
       return
     }
-    const available = await availableAgent(admission)
-    if (!available || !alive(peer) || admission.cancelled) {
-      finish(admission)
-      return
+    for (;;) {
+      const available = await availableAgent(admission)
+      if (!available || !alive(peer) || admission.cancelled) {
+        finish(admission)
+        return
+      }
+      if (!("agent" in available)) {
+        queued(peer, {
+          case: "control",
+          value: create(ControlSchema, {
+            kind: {
+              case: "notice",
+              value: create(NoticeSchema, { kind: { case: "offline", value: { atMs: BigInt(available.offlineAt) } } }),
+            },
+          }),
+        })
+        if (alive(peer)) failRequest(admission, Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, "agent-unavailable")
+        return
+      }
+      const current = available.agent
+      if (!(await authorize(current)) || agent !== current) continue
+      if (!alive(peer) || admission.cancelled) {
+        finish(admission)
+        return
+      }
+      if (forwardRequest(admission, current)) return
     }
-    if (!("agent" in available)) {
-      queued(peer, {
-        case: "control",
-        value: create(ControlSchema, {
-          kind: {
-            case: "notice",
-            value: create(NoticeSchema, { kind: { case: "offline", value: { atMs: BigInt(available.offlineAt) } } }),
-          },
-        }),
-      })
-      flush(peer)
-      drop(peer, 1012, "EPOCH", "agent-unavailable")
-      return
-    }
-    const current = available.agent
-    if (!(await authorize(current)) || agent !== current) {
-      if (alive(peer) && !admission.cancelled) drop(peer, 1012, "EPOCH", "agent-unauthorized")
-      finish(admission)
-      return
-    }
-    if (!alive(peer) || admission.cancelled) {
-      finish(admission)
-      return
-    }
+  }
+  function forwardRequest(admission: Admission, current: Peer) {
+    const peer = admission.peer
+    const operation = admission.dispatch.operation
     if (operation.diagnosticName === "event.unsubscribe") {
       const id = decodeCompatible(event_unsubscribe_RequestSchema, admission.dispatch.request.payload).subscriptionId
       const subscription = peer.subscriptions.get(id)
@@ -1073,7 +1149,7 @@ export function createRelay(deps: RelayDeps) {
           subscription.scope.target.value !== admission.dispatch.request.scope.target.value))
       ) {
         drop(peer, 4403, "DIRECTION", "subscription-scope")
-        return
+        return true
       }
       // StreamEnd can retire this peer's interest while its unsubscribe is in flight.
       if (subscription) {
@@ -1088,28 +1164,29 @@ export function createRelay(deps: RelayDeps) {
         event_unsubscribe_ResultSchema.typeName,
         encodeStrict(event_unsubscribe_ResultSchema, create(event_unsubscribe_ResultSchema, { data: {} })),
       )
-      return
+      return true
     }
+    if (current.connection.requestSlots === 0) return false
     if (operation.streaming === Streaming.EVENTS) {
       const scope = admission.dispatch.request.scope
       if (scope?.target.case !== "session") {
         drop(peer, 4403, "DIRECTION", "subscription-scope")
-        return
+        return true
       }
       if (operation.diagnosticName === "event.subscribe") {
         const target = decodeCompatible(event_subscribe_RequestSchema, admission.dispatch.request.payload).scope
         if (target?.target.case !== "session" || target.target.value !== scope.target.value) {
           drop(peer, 4403, "DIRECTION", "subscription-scope")
-          return
+          return true
         }
       }
       admission.interest = true
       sendInterestSnapshot(peer)
-      if (!alive(peer)) return
+      if (!alive(peer)) return true
     }
     if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
       drop(peer, 1009, "LIMIT", "budget-forward")
-      return
+      return true
     }
     const request = admission.dispatch.request
     const record: Forward = {
@@ -1126,7 +1203,7 @@ export function createRelay(deps: RelayDeps) {
     if (!budget.reserve(copyReservation)) {
       releaseForward(record)
       drop(peer, 1009, "LIMIT", "budget-copy")
-      return
+      return true
     }
     const reserved = frameReservation({ case: "request", value: { ...request, requestId: "18446744073709551615" } })
     budget.release(copyReservation)
@@ -1140,8 +1217,10 @@ export function createRelay(deps: RelayDeps) {
     decisions(current, outgoing.decisions)
     if (!outgoing.requestID || !alive(current)) {
       releaseForward(record)
-      drop(peer, 1012, "EPOCH", "agent-request-refused")
-      return
+      admission.held = true
+      if (!alive(current) || current.connection.state !== "established") return false
+      failRequest(admission, Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, "agent-request-refused")
+      return true
     }
     admission.agentID = outgoing.requestID
     admission.agent = current
@@ -1160,6 +1239,7 @@ export function createRelay(deps: RelayDeps) {
       })
     }
     flushAll()
+    return true
   }
   function rollPushWindow() {
     if (deps.monotonic() - pushWindow >= 60_000) {
@@ -1530,6 +1610,16 @@ export function createRelay(deps: RelayDeps) {
     }
     flushAll()
   }
+  /** The subscription a successful EVENTS Result names; a declined one still ends on the agent leg. */
+  function resultSubscriptionID(result: Extract<Frame["body"], { case: "result" }>["value"]) {
+    const outcome = result.outcome
+    if (outcome.case !== "success") return undefined
+    if (outcome.value.typeName === session_log_ResultSchema.typeName)
+      return decodeLossless(decodeCompatible(session_log_ResultSchema, outcome.value.payload).subscriptionId!)
+    if (outcome.value.typeName === event_subscribe_ResultSchema.typeName)
+      return decodeLossless(decodeCompatible(event_subscribe_ResultSchema, outcome.value.payload).subscriptionId!)
+    return undefined
+  }
   function registerResult(peer: Peer, frame: Frame, admission: Admission) {
     const operation = admission.dispatch.operation
     if (
@@ -1538,26 +1628,22 @@ export function createRelay(deps: RelayDeps) {
       frame.body.value.outcome.case === "success"
     ) {
       const scope = admission.dispatch.request.scope!
+      const id = resultSubscriptionID(frame.body.value)!
       if (scope.target.case !== "session") {
+        peer.connection.abandonSubscription(admission.agentID!, id)
         drop(admission.peer, 4403, "DIRECTION", "subscription-scope")
         return
       }
       const epoch = backendEpochs.get(scope.target.value)?.epoch
       if (!epoch) {
-        drop(admission.peer, 1012, "EPOCH", "backend-epoch-missing")
-        consume(peer, frame.ledger, frame.deliveryOrdinal)
+        peer.connection.abandonSubscription(admission.agentID!, id)
+        failRequest(admission, Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, "backend-epoch-missing")
         return
       }
-      const payload = frame.body.value.outcome.value.payload
-      const id = decodeLossless(
-        operation.diagnosticName === "session.log"
-          ? decodeCompatible(session_log_ResultSchema, payload).subscriptionId!
-          : decodeCompatible(event_subscribe_ResultSchema, payload).subscriptionId!,
-      )
       const charge = acceptedInterests.has(id) ? 0 : RelayLimits.forwardingMetadataBytes
       if (!budget.reserve(charge)) {
+        peer.connection.abandonSubscription(admission.agentID!, id)
         drop(admission.peer, 1009, "LIMIT", "budget-subscription")
-        consume(peer, frame.ledger, frame.deliveryOrdinal)
         return
       }
       decisions(
@@ -1939,11 +2025,20 @@ export function createRelay(deps: RelayDeps) {
     return "pending"
   }
   async function message(role: RelayConnection["role"], connectionID: string, data: string | ArrayBuffer) {
+    const tasks = await inLane(ingressLane(connectionID), () => ingest(role, connectionID, data))
+    await Promise.all(tasks)
+    flushAll()
+  }
+  function ingressLane(connectionID: string) {
+    return `${connectionID}:ingress`
+  }
+  async function ingest(role: RelayConnection["role"], connectionID: string, data: string | ArrayBuffer) {
+    const tasks: Promise<void>[] = []
     const peer = peers.get(connectionID)
-    if (!peer) return
+    if (!peer) return tasks
     if (peer.identity.role !== role) {
       drop(peer, 1002, "DIRECTION", "role-mismatch")
-      return
+      return tasks
     }
     peer.seenAt = deps.monotonic()
     const established = peer.connection.state === "established"
@@ -1986,7 +2081,6 @@ export function createRelay(deps: RelayDeps) {
     }
     if (!established && agent === peer && peer.connection.state === "established") await resumeHeld()
     receipts()
-    const tasks: Promise<void>[] = []
     for (const entry of received.decisions) {
       if (!alive(peer)) break
       if (entry.type === "dispatch") {
@@ -2048,15 +2142,14 @@ export function createRelay(deps: RelayDeps) {
           continue
         }
         const admission = agentRequests.get(entry.requestID)
-        if (!admission || admission.agent !== peer) {
-          consume(peer, received.frame.ledger, received.frame.deliveryOrdinal)
-          continue
-        }
         if (
+          !admission ||
+          admission.agent !== peer ||
           admission.cancelled ||
           !alive(peer) ||
           admission.peer.requests.get(admission.dispatch.requestID) !== admission
         ) {
+          peer.connection.abandonSubscription(entry.requestID, resultSubscriptionID(received.frame.body.value))
           consume(peer, received.frame.ledger, received.frame.deliveryOrdinal)
           continue
         }
@@ -2253,9 +2346,9 @@ export function createRelay(deps: RelayDeps) {
         }
       }
     }
+    if (peer === agent && holding.size && peer.connection.requestSlots > 0) wakeAgentWaiters()
     flushAll()
-    await Promise.all(tasks)
-    flushAll()
+    return tasks
   }
 
   async function handleBrowserSubscribe(peer: Peer, requestID: number, track: string) {
@@ -2276,18 +2369,28 @@ export function createRelay(deps: RelayDeps) {
       pendingAuthSubscribes.delete(authKey)
       return
     }
+    await loadOffline()
+    retireStaleAgent()
     const current = agent
     if (!current || !alive(current) || current.connection.state !== "established") {
-      pendingAuthSubscribes.delete(authKey)
-      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent offline")
+      if (!current && !reconnectWindowOpen()) {
+        pendingAuthSubscribes.delete(authKey)
+        deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent-unavailable")
+        return
+      }
+      void holdTrackSubscribe(peer, requestID, track, authKey)
       return
     }
     const agentAuthorized = await authorize(current)
-    if (!pendingAuthSubscribes.delete(authKey) || !alive(peer)) return
-    if (!agentAuthorized || agent !== current || !alive(current) || current.connection.state !== "established") {
-      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent offline")
+    if (!pendingAuthSubscribes.has(authKey) || !alive(peer)) {
+      pendingAuthSubscribes.delete(authKey)
       return
     }
+    if (!agentAuthorized || agent !== current || !alive(current) || current.connection.state !== "established") {
+      void holdTrackSubscribe(peer, requestID, track, authKey)
+      return
+    }
+    pendingAuthSubscribes.delete(authKey)
     const existing = liveTracks.get(track)
     const alreadyMember = existing !== undefined && (existing.browsers.has(connectionID) || existing.pendingBrowsers.has(connectionID))
     const maxSubscriptions: number = WireLimit.SUBSCRIPTIONS
@@ -2337,7 +2440,7 @@ export function createRelay(deps: RelayDeps) {
       const agentRequestID = deps.subscribeTrack?.(current.identity.connectionID, track)
       if (agentRequestID === undefined) {
         releaseTrackSlot(2)
-        deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent offline")
+        deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent-unavailable")
         return
       }
       const liveTrack: LiveTrack = {
@@ -2397,7 +2500,7 @@ export function createRelay(deps: RelayDeps) {
     const outgoing = current.connection.request(operation.operationId, scope, payload, reserved, deps.monotonic())
     decisions(current, outgoing.decisions)
     if (!outgoing.requestID || !alive(current)) {
-      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent offline")
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent-request-refused")
       deleteLiveTrack(track)
       if (alive(peer)) sendInterestSnapshot(peer)
       return
@@ -2405,6 +2508,171 @@ export function createRelay(deps: RelayDeps) {
     liveTrack.upstream = { mode: "legacy", agentRequestID: outgoing.requestID }
     trackAgentRequests.set(outgoing.requestID, track)
     flushAll()
+  }
+
+  async function holdTrackSubscribe(peer: Peer, requestID: number, track: string, authKey: string) {
+    for (;;) {
+      if (!pendingAuthSubscribes.has(authKey) || !alive(peer)) {
+        pendingAuthSubscribes.delete(authKey)
+        return
+      }
+      retireStaleAgent()
+      const current = agent
+      if (current && alive(current) && current.connection.state === "established") break
+      if (!current && !reconnectWindowOpen()) {
+        pendingAuthSubscribes.delete(authKey)
+        deps.rejectTrack?.(peer.identity.connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent-unavailable")
+        return
+      }
+      await new Promise<void>((resolve) => agentWaiters.add(resolve))
+    }
+    await inLane(ingressLane(peer.identity.connectionID), async () => {
+      if (pendingAuthSubscribes.has(authKey) && alive(peer)) await handleBrowserSubscribe(peer, requestID, track)
+    })
+    flushAll()
+  }
+  async function receiveTrackEvent(connectionID: string, event: MoqTrackEvent) {
+    const peer = peers.get(connectionID)
+    if (!peer) return
+    if (event.type === "unsubscribe") pendingAuthSubscribes.delete(`${connectionID}:${event.requestID}`)
+    if (!alive(peer)) return
+    peer.seenAt = deps.monotonic()
+    if (event.type === "subscribe") {
+      if (peer.identity.role !== "client") {
+        deps.rejectTrack?.(connectionID, event.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "not found")
+        return
+      }
+      await handleBrowserSubscribe(peer, event.requestID, event.track)
+      return
+    }
+    if (event.type === "unsubscribe") {
+      if (peer.identity.role !== "client") return
+      const liveTrack =
+        liveTracks.get(event.track) ??
+        [...liveTracks.values()].find(
+          (entry) =>
+            entry.browsers.get(connectionID)?.requestID === event.requestID ||
+            entry.pendingBrowsers.get(connectionID)?.requestID === event.requestID,
+        )
+      if (!liveTrack) return
+      const wasLegacy = liveTrack.upstream?.mode === "legacy"
+      if (removeBrowserFromLiveTrack(liveTrack, connectionID, event.requestID)) {
+        decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
+        pruneLiveTrackIfEmpty(liveTrack)
+        if (wasLegacy && alive(peer)) sendInterestSnapshot(peer)
+        flushAll()
+      }
+      return
+    }
+    if (peer !== agent) return
+    const trackKey = agentTrackByRequestID.get(event.requestID)
+    const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
+    if (event.type === "subscribeOk") {
+      if (!liveTrack || liveTrack.upstream?.mode !== "tracks" || liveTrack.upstream.agentRequestID !== event.requestID) {
+        deps.unsubscribeTrack?.(connectionID, event.requestID)
+        return
+      }
+      liveTrack.state = "active"
+      for (const [browserID, pending] of [...liveTrack.pendingBrowsers]) {
+        liveTrack.pendingBrowsers.delete(browserID)
+        const browser = peers.get(browserID)
+        if (!browser || !alive(browser)) {
+          releaseTrackSlot(1)
+          continue
+        }
+        liveTrack.browsers.set(browserID, { requestID: pending.requestID })
+        deps.acceptTrack?.(browserID, pending.requestID, 1)
+      }
+      pruneLiveTrackIfEmpty(liveTrack)
+      flushAll()
+      return
+    }
+    if (event.type === "subscribeError") {
+      if (!liveTrack) return
+      for (const [browserID, pending] of liveTrack.pendingBrowsers)
+        if (alivePeer(browserID)) deps.rejectTrack?.(browserID, pending.requestID, event.code, event.reason)
+      for (const [browserID, active] of liveTrack.browsers) {
+        const browser = peers.get(browserID)
+        if (!browser || !alive(browser)) continue
+        deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, event.reason)
+        decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+      }
+      deleteLiveTrack(liveTrack.track)
+      flushAll()
+      return
+    }
+    if (event.type === "publishDone") {
+      if (!liveTrack) return
+      for (const [browserID, pending] of liveTrack.pendingBrowsers)
+        if (alivePeer(browserID))
+          deps.rejectTrack?.(
+            browserID,
+            pending.requestID,
+            event.code === MOQ_PUBLISH_DONE_UNAUTHORIZED
+              ? MOQ_REQUEST_ERROR_UNAUTHORIZED
+              : MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
+            event.reason,
+          )
+      for (const [browserID, active] of liveTrack.browsers) {
+        const browser = peers.get(browserID)
+        if (!browser || !alive(browser)) continue
+        deps.publishDone?.(browserID, active.requestID, event.code, event.reason)
+        decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+      }
+      decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
+      deleteLiveTrack(liveTrack.track)
+      flushAll()
+      return
+    }
+    if (event.type === "subgroupReset" || event.type === "subgroupEnded") {
+      if (event.subgroup < 1 || !liveTrack || liveTrack.state !== "active") return
+      for (const [browserID, active] of liveTrack.browsers) {
+        if (!alivePeer(browserID)) continue
+        if (event.type === "subgroupReset")
+          deps.resetSubgroup?.(browserID, active.requestID, event.subgroup, event.code)
+        else deps.finishSubgroup?.(browserID, active.requestID, event.subgroup)
+      }
+      return
+    }
+    if (event.type === "trackFailed") {
+      if (!liveTrack) return
+      deps.unsubscribeTrack?.(connectionID, event.requestID)
+      for (const [browserID, pending] of liveTrack.pendingBrowsers)
+        if (alivePeer(browserID)) deps.rejectTrack?.(browserID, pending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "track failed")
+      for (const [browserID, active] of liveTrack.browsers) {
+        const browser = peers.get(browserID)
+        if (!browser || !alive(browser)) continue
+        deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "track failed")
+        decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+      }
+      decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
+      deleteLiveTrack(liveTrack.track)
+      flushAll()
+    }
+  }
+  async function receiveTrackFrame(connectionID: string, trackFrame: MoqTrackFrame) {
+    const peer = peers.get(connectionID)
+    if (!peer || peer !== agent || !alive(peer)) return
+    peer.seenAt = deps.monotonic()
+    if (!(await authorize(peer))) return
+    const trackKey = agentTrackByRequestID.get(trackFrame.requestID)
+    const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
+    if (!liveTrack || liveTrack.state !== "active") return
+    if (trackFrame.subgroup === 0) {
+      const ordinal = trackFrameDeliveryOrdinal(trackFrame.bytes)
+      if (ordinal !== undefined)
+        decisions(
+          peer,
+          peer.connection.consumeTrack(
+            liveTrack.track,
+            LedgerClass.EVENT,
+            ordinal,
+            deps.monotonic(),
+            trackFrame.bytes.byteLength,
+          ),
+        )
+    }
+    await fanOutTrackBytes(liveTrack, trackFrame.subgroup, trackFrame.bytes)
   }
 
   return {
@@ -2415,149 +2683,10 @@ export function createRelay(deps: RelayDeps) {
       peer.mode = mode
       peer.connection.setTracks(mode === "tracks")
     },
-    async handleTrackEvent(connectionID: string, event: MoqTrackEvent) {
-      const peer = peers.get(connectionID)
-      if (!peer) return
-      if (event.type === "unsubscribe") pendingAuthSubscribes.delete(`${connectionID}:${event.requestID}`)
-      if (!alive(peer)) return
-      peer.seenAt = deps.monotonic()
-      if (event.type === "subscribe") {
-        if (peer.identity.role !== "client") {
-          deps.rejectTrack?.(connectionID, event.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "not found")
-          return
-        }
-        await handleBrowserSubscribe(peer, event.requestID, event.track)
-        return
-      }
-      if (event.type === "unsubscribe") {
-        if (peer.identity.role !== "client") return
-        const liveTrack =
-          liveTracks.get(event.track) ??
-          [...liveTracks.values()].find(
-            (entry) =>
-              entry.browsers.get(connectionID)?.requestID === event.requestID ||
-              entry.pendingBrowsers.get(connectionID)?.requestID === event.requestID,
-          )
-        if (!liveTrack) return
-        const wasLegacy = liveTrack.upstream?.mode === "legacy"
-        if (removeBrowserFromLiveTrack(liveTrack, connectionID, event.requestID)) {
-          decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
-          pruneLiveTrackIfEmpty(liveTrack)
-          if (wasLegacy && alive(peer)) sendInterestSnapshot(peer)
-          flushAll()
-        }
-        return
-      }
-      if (peer !== agent) return
-      const trackKey = agentTrackByRequestID.get(event.requestID)
-      const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
-      if (event.type === "subscribeOk") {
-        if (!liveTrack || liveTrack.upstream?.mode !== "tracks" || liveTrack.upstream.agentRequestID !== event.requestID) {
-          deps.unsubscribeTrack?.(connectionID, event.requestID)
-          return
-        }
-        liveTrack.state = "active"
-        for (const [browserID, pending] of [...liveTrack.pendingBrowsers]) {
-          liveTrack.pendingBrowsers.delete(browserID)
-          const browser = peers.get(browserID)
-          if (!browser || !alive(browser)) {
-            releaseTrackSlot(1)
-            continue
-          }
-          liveTrack.browsers.set(browserID, { requestID: pending.requestID })
-          deps.acceptTrack?.(browserID, pending.requestID, 1)
-        }
-        pruneLiveTrackIfEmpty(liveTrack)
-        flushAll()
-        return
-      }
-      if (event.type === "subscribeError") {
-        if (!liveTrack) return
-        for (const [browserID, pending] of liveTrack.pendingBrowsers)
-          if (alivePeer(browserID)) deps.rejectTrack?.(browserID, pending.requestID, event.code, event.reason)
-        for (const [browserID, active] of liveTrack.browsers) {
-          const browser = peers.get(browserID)
-          if (!browser || !alive(browser)) continue
-          deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, event.reason)
-          decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
-        }
-        deleteLiveTrack(liveTrack.track)
-        flushAll()
-        return
-      }
-      if (event.type === "publishDone") {
-        if (!liveTrack) return
-        for (const [browserID, pending] of liveTrack.pendingBrowsers)
-          if (alivePeer(browserID))
-            deps.rejectTrack?.(
-              browserID,
-              pending.requestID,
-              event.code === MOQ_PUBLISH_DONE_UNAUTHORIZED
-                ? MOQ_REQUEST_ERROR_UNAUTHORIZED
-                : MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
-              event.reason,
-            )
-        for (const [browserID, active] of liveTrack.browsers) {
-          const browser = peers.get(browserID)
-          if (!browser || !alive(browser)) continue
-          deps.publishDone?.(browserID, active.requestID, event.code, event.reason)
-          decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
-        }
-        decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
-        deleteLiveTrack(liveTrack.track)
-        flushAll()
-        return
-      }
-      if (event.type === "subgroupReset" || event.type === "subgroupEnded") {
-        if (event.subgroup < 1 || !liveTrack || liveTrack.state !== "active") return
-        for (const [browserID, active] of liveTrack.browsers) {
-          if (!alivePeer(browserID)) continue
-          if (event.type === "subgroupReset")
-            deps.resetSubgroup?.(browserID, active.requestID, event.subgroup, event.code)
-          else deps.finishSubgroup?.(browserID, active.requestID, event.subgroup)
-        }
-        return
-      }
-      if (event.type === "trackFailed") {
-        if (!liveTrack) return
-        deps.unsubscribeTrack?.(connectionID, event.requestID)
-        for (const [browserID, pending] of liveTrack.pendingBrowsers)
-          if (alivePeer(browserID)) deps.rejectTrack?.(browserID, pending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "track failed")
-        for (const [browserID, active] of liveTrack.browsers) {
-          const browser = peers.get(browserID)
-          if (!browser || !alive(browser)) continue
-          deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "track failed")
-          decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
-        }
-        decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
-        deleteLiveTrack(liveTrack.track)
-        flushAll()
-      }
-    },
-    async handleTrackFrame(connectionID: string, trackFrame: MoqTrackFrame) {
-      const peer = peers.get(connectionID)
-      if (!peer || peer !== agent || !alive(peer)) return
-      peer.seenAt = deps.monotonic()
-      if (!(await authorize(peer))) return
-      const trackKey = agentTrackByRequestID.get(trackFrame.requestID)
-      const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
-      if (!liveTrack || liveTrack.state !== "active") return
-      if (trackFrame.subgroup === 0) {
-        const ordinal = trackFrameDeliveryOrdinal(trackFrame.bytes)
-        if (ordinal !== undefined)
-          decisions(
-            peer,
-            peer.connection.consumeTrack(
-              liveTrack.track,
-              LedgerClass.EVENT,
-              ordinal,
-              deps.monotonic(),
-              trackFrame.bytes.byteLength,
-            ),
-          )
-      }
-      await fanOutTrackBytes(liveTrack, trackFrame.subgroup, trackFrame.bytes)
-    },
+    handleTrackEvent: (connectionID: string, event: MoqTrackEvent) =>
+      inLane(ingressLane(connectionID), () => receiveTrackEvent(connectionID, event)),
+    handleTrackFrame: (connectionID: string, frame: MoqTrackFrame) =>
+      inLane(ingressLane(connectionID), () => receiveTrackFrame(connectionID, frame)),
     snapshot(): RelaySnapshot | undefined {
       if (
         agentRequests.size ||

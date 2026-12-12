@@ -121,14 +121,8 @@ impl Notifications {
             })
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
         let active = core.execution.active();
-        let work = outstanding::read(
-            &core.sessions,
-            &core.orchestration,
-            core.execution.jobs(),
-            &active,
-            self.failures_dirty,
-        )
-        .map_err(|_| Error::Transport)?;
+        let work =
+            outstanding::read(&core.sessions, self.failures_dirty).map_err(|_| Error::Transport)?;
         if self.failures_dirty {
             self.failed = work.failed;
         }

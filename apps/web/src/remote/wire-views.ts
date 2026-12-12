@@ -237,6 +237,7 @@ export type UsageForecastView = {
 }
 export type UsageSummaryValueView = {
   readonly data: UsageMetricsView & {
+    readonly scope?: "session" | "family" | "backend"
     readonly models?: readonly {
       readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string }
       readonly requests: number

@@ -64,6 +64,30 @@ fn field(value: &JsonValue, name: &str) -> String {
     value.to_utf8().unwrap()
 }
 
+fn number(value: &JsonValue, name: &str) -> f64 {
+    let JsonValue::Object(object) = value else {
+        panic!("expected harness object");
+    };
+    let Some(JsonValue::Number(value)) = object.get(&name.into()) else {
+        panic!("missing harness number {name}");
+    };
+    *value
+}
+
+async fn switch(control: &Control, enabled: bool) {
+    control.set(enabled).await.unwrap();
+    let wanted = if enabled { State::On } else { State::Off };
+    ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(30),
+        control
+            .observe()
+            .wait_for(|(_, status)| status.state == wanted),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
 fn emit(feed: &Feed, owner: &str, index: i64) {
     feed.emit(
         Data::SessionTextDelta(Box::new(Fragment {
@@ -251,6 +275,29 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     emit(&feed, "ses_real_other", 5);
     harness.send("{}");
     harness.phase("oversize-recovered");
+    assert_eq!(control.status().state, State::On);
+    harness.send("{}");
+    harness.phase("restart-ready");
+    switch(&control, false).await;
+    harness.send("{}");
+    harness.phase("burst-held");
+    switch(&control, true).await;
+    harness.send("{}");
+    let recovered = harness.phase("restart-recovered");
+    eprintln!("held_burst_recovery_ms={}", number(&recovered, "burstMs"));
+    switch(&control, false).await;
+    harness.send("{}");
+    let outage = harness.phase("outage-settled");
+    eprintln!(
+        "confirmed_outage_settlement_ms={}",
+        number(&outage, "outageMs")
+    );
+    switch(&control, true).await;
+    harness.send("{}");
+    harness.phase("outage-recovered");
+    emit(&feed, "ses_real_connector", 9);
+    harness.send("{}");
+    harness.phase("resubscribed-delivered");
     assert_eq!(control.status().state, State::On);
     harness.send("{}");
     harness.child.stdin.take();

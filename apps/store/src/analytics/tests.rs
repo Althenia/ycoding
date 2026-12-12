@@ -575,7 +575,7 @@ fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
     let cached = make(revision.clone());
     assert!(
         engine
-            .request_presentation("cached".into(), false, move || Ok(cached))
+            .request_presentation("cached".into(), false, move || Ok(cached.clone()))
             .unwrap()
             .is_none()
     );
@@ -592,7 +592,7 @@ fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
     let fresh = make(revision);
     assert!(
         engine
-            .request_presentation("fresh".into(), false, move || Ok(fresh))
+            .request_presentation("fresh".into(), false, move || Ok(fresh.clone()))
             .unwrap()
             .is_none()
     );

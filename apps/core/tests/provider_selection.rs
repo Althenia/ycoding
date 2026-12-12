@@ -167,14 +167,6 @@ async fn retired_selectors_do_not_change_supported_configured_profile_and_persis
         Arc::new(ClockControl::default()),
     );
     services.compaction.context_safety_margin_tokens = 0;
-    let mut catalog = (*services.models.catalog()).clone();
-    catalog
-        .configure(&[parse_json(
-            r#"{"providers":{"openai":{"models":{"selected":{"limit":{"context":128000,"output":8192}}}}}}"#,
-        )
-        .unwrap()])
-        .unwrap();
-    services.models.replace(catalog).unwrap();
     let local = Arc::new(ycoding_core::session::runner::Local::new(services));
     let coordinator = Coordinator::new(local.clone());
     let id = session::Id::new("ses_one").unwrap();
@@ -1644,11 +1636,12 @@ async fn test_039_derived_catalog_manifest_covers_entrypoints_variants_and_profi
         "new entrypoint requires request/stream/profile assertion membership"
     );
     for (package, route) in ENTRYPOINTS {
+        let provider = support::entrypoint_provider(package);
         for (serial, profile) in ["Work", "Personal"].into_iter().enumerate() {
             credentials
                 .create(
-                    format!("synthetic-local-{serial}").into(),
-                    "local".into(),
+                    format!("synthetic-{provider}-{serial}").into(),
+                    provider.into(),
                     Some(profile.into()),
                     support::key(&format!("synthetic-{profile}")),
                     serial as i64,
@@ -1656,7 +1649,7 @@ async fn test_039_derived_catalog_manifest_covers_entrypoints_variants_and_profi
                 .await
                 .unwrap();
         }
-        let saved = credentials.list(&"local".into()).unwrap();
+        let saved = credentials.list(&provider.into()).unwrap();
         for profile in [None, Some("Work"), Some("Personal")] {
             for variant in [None, Some("high")] {
                 for transport in if *route == "openai-responses" {
@@ -2038,10 +2031,16 @@ async fn runner_does_not_retry_after_partial_chat_output() {
         )
         .await
         .unwrap();
-    let replay = Replay::start(vec![Reply::stream(
-        "/v1/chat/completions",
-        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial answer\"}}]}\n\n",
-    )])
+    let replay = Replay::start(vec![
+        Reply::stream(
+            "/v1/chat/completions",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial answer\"}}]}\n\n",
+        ),
+        Reply::stream(
+            "/v1/chat/completions",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered answer\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ),
+    ])
     .await;
     let clock = Arc::new(ClockControl::default());
     let coordinator = Coordinator::new(Arc::new(support::local(
@@ -2056,26 +2055,65 @@ async fn runner_does_not_retry_after_partial_chat_output() {
         clock.clone(),
     )));
     support::admit(&service, "ses_one", 1, "Return an answer").await;
-    let outcome = coordinator.run(&session::Id::new("ses_one").unwrap()).await;
-    assert_eq!(replay.finish().await.len(), 1);
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let captured = replay.finish().await;
+    assert_eq!(
+        captured.len(),
+        2,
+        "one unsettled Step and one text-only recovery Step"
+    );
+    assert!(captured[1].body.contains("Return an answer"));
     assert!(
-        outcome.is_err(),
-        "partial output cannot settle a successful step"
+        !captured[1].body.contains("partial answer"),
+        "the recovery Step never resends the unsettled output"
     );
     assert!(clock.delays.lock().unwrap().is_empty());
-    let events = support::events(&store, "ses_one");
+    let assistants = service
+        .context(&session::Id::new("ses_one").unwrap())
+        .unwrap()
+        .into_iter()
+        .filter_map(|message| match message {
+            ycoding_schema::session_message::Info::Assistant(assistant) => Some(*assistant),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let text = |assistant: &ycoding_schema::session_message::Assistant| {
+        assistant
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ycoding_schema::session_message::AssistantContent::Text(part) => {
+                    part.text.as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    assert_eq!(assistants.len(), 2);
     assert_eq!(
-        events
-            .iter()
-            .filter(|name| name.as_str() == "session.step.failed.1")
-            .count(),
-        1
+        assistants[0]
+            .error
+            .as_ref()
+            .map(|error| (error.r#type.as_str(), error.message.as_str())),
+        Some((
+            Some("provider.invalid-output"),
+            Some("Provider did not settle the step")
+        )),
+        "partial output cannot settle a successful step"
     );
-    assert!(
-        !events
-            .iter()
-            .any(|name| name.as_str() == "session.retry.scheduled.1")
-    );
+    assert_eq!(text(&assistants[0]), "partial answer");
+    assert!(assistants[1].error.is_none());
+    assert_eq!(text(&assistants[1]), "recovered answer");
+    let events = support::events(&store, "ses_one");
+    let count = |kind: &str| events.iter().filter(|name| name.as_str() == kind).count();
+    assert_eq!(count("session.step.started.1"), 2);
+    assert_eq!(count("session.step.failed.1"), 1);
+    assert_eq!(count("session.step.ended.1"), 1);
+    assert_eq!(count("session.retry.scheduled.1"), 0);
+    assert_eq!(count("session.execution.failed.1"), 0);
     coordinator.shutdown().await.unwrap();
     credentials.shutdown().await.unwrap();
     store.shutdown().unwrap();
@@ -2371,7 +2409,7 @@ async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft
                 assert!(
                     error
                         .to_string()
-                        .contains("Antigravity CLI executable is unavailable")
+                        .contains("this Session uses the former agy provider code")
                 );
                 assert_eq!(service.get(&id).unwrap().unwrap().model, before);
             }
@@ -2401,7 +2439,7 @@ async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft
             assert!(
                 error
                     .to_string()
-                    .contains("Antigravity CLI executable is unavailable")
+                    .contains("this Session uses the former agy provider code")
             );
         }
         assert_eq!(

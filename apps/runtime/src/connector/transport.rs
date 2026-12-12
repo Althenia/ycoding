@@ -404,6 +404,13 @@ struct DispatchTasks {
     pacing: Pacing,
 }
 
+/// Identifies work that settles on the connector thread: a relay request or a Session interest started from a
+/// subscription snapshot.
+enum Done {
+    Request(String),
+    Interest { session: String, token: u64 },
+}
+
 struct Work {
     cancelled: Arc<AtomicBool>,
     read: Option<CancellationToken>,
@@ -503,6 +510,7 @@ fn cause(result: &Result<(), Error>) -> &'static str {
             ConnectionFailure::Credentials => "credentials",
             ConnectionFailure::CredentialRenewal => "credential_renewal",
             ConnectionFailure::UpgradeTimedOut => "upgrade_timeout",
+            ConnectionFailure::HandshakeTimedOut => "handshake_timeout",
             ConnectionFailure::UpgradeRefused(_) => "upgrade_refused",
             ConnectionFailure::Tls => "tls",
             ConnectionFailure::Open => "open",
@@ -540,6 +548,9 @@ impl ConnectionFailure {
             Self::Credentials => "Could not refresh the Remote device credential; retrying.",
             Self::CredentialRenewal => "Refreshing the Remote device credential and reconnecting.",
             Self::UpgradeTimedOut => "Timed out opening the Remote WebSocket; retrying.",
+            Self::HandshakeTimedOut => {
+                "The relay did not complete the Remote handshake in time; retrying."
+            }
             Self::UpgradeRefused(_) => "The relay declined the WebSocket upgrade; retrying.",
             Self::Tls => "Could not establish TLS with the Remote relay; retrying.",
             Self::Open => "Could not open the Remote socket to the relay; retrying.",
@@ -745,8 +756,7 @@ async fn connect(
     let mut quota_published = core.quota_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completed, results) =
-        async_channel::bounded::<(String, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
-    let mut next_send = Instant::now();
+        async_channel::bounded::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
     let mut invalidation_pending = false;
     let mut woken = false;
@@ -766,7 +776,7 @@ async fn connect(
         let now = driver.now();
         for decision in driver.machine.advance(now) {
             match decision {
-                Decision::Closed(close) => return Err(driver.protocol_close(close.category)),
+                Decision::Closed(close) => return Err(driver.timer_close(close.category)),
                 Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
                 _ => {}
             }
@@ -840,9 +850,7 @@ async fn connect(
         driver.feed_transfers()?;
         driver.feed_events()?;
         let mut sent = false;
-        if Instant::now() >= next_send
-            && let Some(prepared) = driver.machine.prepare_handoff(driver.now())
-        {
+        if let Some(prepared) = driver.machine.prepare_handoff(driver.now()) {
             let track_id = prepared.track_id().map(str::to_owned);
             let end_track = matches!(
                 prepared.frame().body,
@@ -899,7 +907,6 @@ async fn connect(
                 if let Some(id) = association {
                     driver.settle_subscription(&id)?;
                 }
-                next_send = Instant::now() + Duration::from_millis(25);
                 sent = true;
             }
         }
@@ -913,8 +920,7 @@ async fn connect(
                 _ => {}
             }
         }
-        let now = Instant::now();
-        if sent && next_send <= now {
+        if sent {
             continue;
         }
         let mut deadline = if driver.established {
@@ -927,9 +933,6 @@ async fn connect(
         } else {
             None
         };
-        if next_send > now {
-            deadline = Some(deadline.map_or(next_send, |value| value.min(next_send)));
-        }
         if let Some(due) = driver.machine.next_deadline() {
             let due = driver.started + Duration::from_millis(due);
             deadline = Some(deadline.map_or(due, |value| value.min(due)));
@@ -942,7 +945,7 @@ async fn connect(
             Track(Result<TrackRequest, async_channel::RecvError>),
             QuotaChanged(bool),
             Timer,
-            Completed(Result<(String, Option<Settled>), async_channel::RecvError>),
+            Completed(Result<(Done, Option<Settled>), async_channel::RecvError>),
             Incoming(Incoming),
         }
         let event = {
@@ -1072,8 +1075,15 @@ async fn connect(
             }
             Event::Timer => {}
             Event::Completed(result) => {
-                let Ok((id, settled)) = result else {
+                let Ok((done, settled)) = result else {
                     return Err(Error::Transport);
+                };
+                let id = match done {
+                    Done::Request(id) => id,
+                    Done::Interest { session, token } => {
+                        driver.interest_settled(session, token, settled)?;
+                        continue;
+                    }
                 };
                 if let Some(work) = driver.work.remove(&id) {
                     if work.cancelled.load(Ordering::Acquire) {
@@ -1082,8 +1092,11 @@ async fn connect(
                     if let Some(trace) = work.trace {
                         trace.settled("remote", &driver.epoch, &id, settled.as_ref());
                     }
-                    let settled = driver.subscription_result(settled, work.scope)?;
-                    driver.complete(settled)?;
+                    if let Some(settled) = driver
+                        .subscription_result(settled.ok_or(Error::Incompatible)?, work.scope)?
+                    {
+                        driver.complete(settled)?;
+                    }
                 }
             }
             Event::Incoming(incoming) => {
@@ -1230,7 +1243,7 @@ async fn connect(
                             };
                             let read_cancel = (!mutation).then(CancellationToken::new);
                             let read_token = read_cancel.clone();
-                            let job = ycoding_core::exec::spawn(async move {
+                            let job = spawn_work(async move {
                                 let _permit = permit;
                                 let _lane = match &lane {
                                     Some(lane) => Some(lane.lock().await),
@@ -1260,7 +1273,7 @@ async fn connect(
                                     }
                                     None => invoke.await,
                                 };
-                                let _ = completed.send((id, settled)).await;
+                                let _ = completed.send((Done::Request(id), settled)).await;
                             });
                             driver.work.insert(
                                 request_id,
@@ -1273,11 +1286,43 @@ async fn connect(
                             );
                             tasks.jobs.push(job);
                         }
-                        Decision::Control(control) => {
-                            match control.kind {
+                        Decision::Control(received) => {
+                            match received.kind {
                                 Some(v5::control::Kind::Priority(_)) => {}
                                 Some(v5::control::Kind::SubscriptionSnapshot(snapshot)) => {
-                                    driver.snapshot(snapshot, &dispatcher).await?
+                                    let operation_id = dispatcher
+                                        .operation_id("event.subscribe")
+                                        .ok_or(Error::Setup)?;
+                                    for start in driver.snapshot(snapshot, operation_id)? {
+                                        let peer = driver.peer.clone();
+                                        let connection_id = driver.epoch.clone();
+                                        let environment = environment.clone();
+                                        let dispatcher = dispatcher.clone();
+                                        let completed = completed.clone();
+                                        let control = control.clone();
+                                        tasks.jobs.push(spawn_work(async move {
+                                            if !control.current(intent.generation) {
+                                                return;
+                                            }
+                                            let settled = dispatcher
+                                                .invoke_remote(
+                                                    environment,
+                                                    connection_id,
+                                                    &peer,
+                                                    start.request,
+                                                )
+                                                .await;
+                                            let _ = completed
+                                                .send((
+                                                    Done::Interest {
+                                                        session: start.session,
+                                                        token: start.token,
+                                                    },
+                                                    settled,
+                                                ))
+                                                .await;
+                                        }));
+                                    }
                                 }
                                 Some(v5::control::Kind::QuotaPaceResult(result)) => {
                                     tasks.pacing.quota.settle(&result)
@@ -1319,6 +1364,21 @@ async fn connect(
     }
 }
 
+/// Starts request handlers and track publishers on the shared `CorePool`. The connector thread drives the
+/// carrier, the v5 heartbeat and credits for the whole relay connection, so handler work, including any
+/// synchronous store read or Location boot, must never hold it. Without an installed pool (embedded use) the
+/// task stays on this thread.
+fn spawn_work<F>(future: F) -> TaskHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match ycoding_core::exec::CorePool::global() {
+        Some(pool) => pool.spawn_round_robin(future),
+        None => ycoding_core::exec::spawn(future),
+    }
+}
+
 fn renewal_delay(expires_at: i64, now: i64) -> Duration {
     let remaining = expires_at.saturating_sub(now).max(0) as u64;
     let lead = (remaining / 4).min(60_000);
@@ -1352,6 +1412,16 @@ impl Driver {
         }
     }
 
+    /// A close raised by the machine's own clock. Before Ready it is the handshake deadline: the relay was slow
+    /// or unreachable, which says nothing about its protocol version, so the connector retries.
+    fn timer_close(&self, category: ProtocolError) -> Error {
+        if self.established {
+            protocol_error(category)
+        } else {
+            ConnectionFailure::HandshakeTimedOut.into()
+        }
+    }
+
     fn now(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -1379,8 +1449,8 @@ impl Driver {
             .map_err(protocol_error)
     }
 
-    fn complete(&mut self, settled: Option<Settled>) -> Result<(), Error> {
-        let (bulk, metadata) = match settled.ok_or(Error::Incompatible)? {
+    fn complete(&mut self, settled: Settled) -> Result<(), Error> {
+        let (bulk, metadata) = match settled {
             Settled::Result(result) => {
                 let reserved = self.reserve(
                     v5::LedgerClass::Normal,
@@ -1429,6 +1499,7 @@ impl Driver {
     fn cancel(&mut self, target: &v5::cancel::Target) {
         if let v5::cancel::Target::RequestId(id) = target {
             self.events.associations.remove(id);
+            self.forget_deferred(id);
         }
         let mut removed = Vec::new();
         self.transfers.retain(|transfer| {
@@ -1496,14 +1567,15 @@ impl Driver {
             .identity
             .source_epoch
             .clone();
+        let epoch = self.epoch.clone();
+        let stop = self.track_stop.subscribe();
+        let core = core.clone();
         match track {
             crate::tracks::TrackName::Index => {
                 let publisher = request.accept(1);
-                let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(crate::tracks::run_index_track(
+                spawn_work(crate::tracks::run_index_track(
                     publisher,
-                    core.clone(),
+                    core,
                     epoch,
                     source_epoch,
                     true,
@@ -1516,25 +1588,23 @@ impl Driver {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
                     return;
                 };
-                let owner = match verify_remote_track_session(core, &id) {
-                    Ok(owner) => owner,
-                    Err((code, reason)) => {
-                        request.reject(code, reason);
-                        return;
+                spawn_work(async move {
+                    match verify_track_owner(&core, &id).await {
+                        Ok(owner) => {
+                            crate::tracks::run_session_live_track(
+                                request,
+                                core,
+                                id,
+                                epoch,
+                                source_epoch,
+                                Some(owner),
+                                stop,
+                            )
+                            .await
+                        }
+                        Err((code, reason)) => request.reject(code, reason),
                     }
-                };
-                let publisher = request.accept(1);
-                let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(crate::tracks::run_session_live_track(
-                    publisher,
-                    core.clone(),
-                    id,
-                    epoch,
-                    source_epoch,
-                    Some(owner),
-                    stop,
-                ))
+                })
                 .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {
@@ -1542,32 +1612,30 @@ impl Driver {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
                     return;
                 };
-                let owner = match verify_remote_track_session(core, &id) {
-                    Ok(owner) => owner,
-                    Err((code, reason)) => {
-                        request.reject(code, reason);
-                        return;
-                    }
-                };
                 let (after, follow) = self
                     .events
                     .take_log_for_track(&id, &sub_id, &self.epoch)
                     .unwrap_or((None, false));
-                let publisher = request.accept(1);
-                let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(crate::tracks::run_session_log_track(
-                    publisher,
-                    core.clone(),
-                    id,
-                    sub_id,
-                    after,
-                    follow,
-                    epoch,
-                    source_epoch,
-                    Some(owner),
-                    stop,
-                ))
+                spawn_work(async move {
+                    match verify_track_owner(&core, &id).await {
+                        Ok(owner) => {
+                            crate::tracks::run_session_log_track(
+                                request.accept(1),
+                                core,
+                                id,
+                                sub_id,
+                                after,
+                                follow,
+                                epoch,
+                                source_epoch,
+                                Some(owner),
+                                stop,
+                            )
+                            .await
+                        }
+                        Err((code, reason)) => request.reject(code, reason),
+                    }
+                })
                 .detach();
             }
             crate::tracks::TrackName::Bulk(transfer_id) => {
@@ -1654,6 +1722,17 @@ impl Driver {
         }
         Ok(())
     }
+}
+
+/// Verifies a remote track's Session placement off the reactor: the check can boot the Session's Location.
+async fn verify_track_owner(
+    core: &crate::Core,
+    id: &session::Id,
+) -> Result<session::Info, (u64, &'static str)> {
+    let (core, id) = (core.clone(), id.clone());
+    ycoding_core::exec::spawn_blocking(move || verify_remote_track_session(&core, &id))
+        .await
+        .unwrap_or(Err((REQUEST_ERROR_DOES_NOT_EXIST, "session not found")))
 }
 
 fn verify_remote_track_session(

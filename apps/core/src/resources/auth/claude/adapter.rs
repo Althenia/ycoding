@@ -118,8 +118,13 @@ impl Adapter {
         })
     }
 
-    fn spawn(&self, binding: &Binding, output_tokens: Option<&str>) -> Result<Spawn, Error> {
-        let workspace = Arc::new(IsolatedWorkspace::new("ycoding-claude-").map_err(|_| FAILED)?);
+    async fn spawn(&self, binding: &Binding, output_tokens: Option<&str>) -> Result<Spawn, Error> {
+        let workspace = crate::exec::spawn_blocking(|| IsolatedWorkspace::new("ycoding-claude-"))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(Arc::new)
+            .ok_or(FAILED)?;
         let cwd = workspace.path().to_path_buf();
         let lifetime: Option<Arc<dyn Send + Sync>> = Some(workspace);
         let mut environment = self.environment.clone();
@@ -174,7 +179,7 @@ impl Adapter {
         binding: &Binding,
         select: impl FnOnce(&Value) -> Vec<String>,
     ) -> Result<Discovery, Error> {
-        let spawn = self.spawn(binding, None)?;
+        let spawn = self.spawn(binding, None).await?;
         let request = session_request(&spawn.cwd, None, None, None, false, false, Vec::new());
         let mut rejection = None;
         let inspected = acp::discover_claude(
@@ -241,7 +246,7 @@ impl Adapter {
         launch: (&Context, LeafPolicy, PathBuf),
     ) -> Result<Session, Error> {
         let (context, policy, runtime) = launch;
-        let spawn = self.spawn(binding, output_tokens)?;
+        let spawn = self.spawn(binding, output_tokens).await?;
         let request = session_request(
             &spawn.cwd,
             Some(model),

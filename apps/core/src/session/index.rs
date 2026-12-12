@@ -1,0 +1,3909 @@
+use super::{
+    completion::{ACTIVE_TASKS, goal_active},
+    cow_btree::{CowBTreeMap, CowBTreeSet},
+    info, key,
+    list::{Background, LikePattern, Order, Parent, Query, Scope},
+    review_fold::{self, Folded},
+};
+use arc_swap::ArcSwapOption;
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Bound,
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+    },
+};
+use ycoding_schema::{LosslessString, session, session_review};
+use ycoding_store::{
+    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, WeakClient,
+    resources::{Shell, ShellTable},
+    session::{
+        Event, EventTable, NotificationTable, PendingTable, Session, SessionTable, Task, TaskTable,
+    },
+    tuple_key,
+};
+
+const PAGE: usize = 128;
+const EXECUTION_STARTED: &str = "session.execution.started.1";
+const EXECUTION_FAILED: &str = "session.execution.failed.1";
+const RESTART_LOST_PREFIX: &str = "evt_task_restart_lost_";
+const PROJECTED_TABLES: [&str; 5] = [
+    SessionTable::NAME,
+    TaskTable::NAME,
+    PendingTable::NAME,
+    NotificationTable::NAME,
+    ShellTable::NAME,
+];
+/// Past this many recorded keys and events, recovery rebuilds again instead
+/// of re-applying the backlog.
+const BACKLOG_LIMIT: usize = 4_096;
+const CATCH_UP_ROUNDS: usize = 8;
+
+/// `Error::Domain` kind for reads that hit a Session index whose projection is
+/// behind committed state and is being rebuilt.
+pub const PROJECTION_RECOVERING: &str = "projection_recovering";
+
+pub fn recovering() -> Error {
+    Error::Domain {
+        kind: PROJECTION_RECOVERING,
+        message: "The Session index is recovering. Retry shortly.",
+    }
+}
+
+pub fn is_recovering(error: &Error) -> bool {
+    matches!(error, Error::Domain { kind, .. } if *kind == PROJECTION_RECOVERING)
+}
+
+fn cause(error: &Error) -> &'static str {
+    match error {
+        Error::SnapshotLimit => "snapshot_limit",
+        Error::Closed => "closed",
+        Error::Record(_) => "record",
+        Error::Storage(_) | Error::Io(_) => "storage",
+        Error::Rejected(_) => "rejected",
+        _ => "other",
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SessionKeyInner {
+    id: LosslessString,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionKey(Arc<SessionKeyInner>);
+
+impl SessionKey {
+    pub fn new(id: LosslessString, text: String) -> Self {
+        Self(Arc::new(SessionKeyInner { id, text }))
+    }
+
+    pub fn id(&self) -> &LosslessString {
+        &self.0.id
+    }
+
+    pub fn text(&self) -> &str {
+        &self.0.text
+    }
+}
+
+impl Ord for SessionKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .text
+            .cmp(&other.0.text)
+            .then_with(|| self.0.id.cmp(&other.0.id))
+    }
+}
+
+impl PartialOrd for SessionKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdatedKey {
+    pub updated: i64,
+    pub key: SessionKey,
+}
+
+impl UpdatedKey {
+    pub fn new(updated: i64, key: SessionKey) -> Self {
+        Self { updated, key }
+    }
+
+    pub fn lower_bound(updated: i64, id_text: &str) -> Self {
+        Self {
+            updated,
+            key: SessionKey::new(LosslessString::default(), id_text.to_owned()),
+        }
+    }
+
+    pub fn id(&self) -> &LosslessString {
+        self.key.id()
+    }
+
+    pub fn id_text(&self) -> &str {
+        self.key.text()
+    }
+}
+
+impl Ord for UpdatedKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.updated
+            .cmp(&other.updated)
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+impl PartialOrd for UpdatedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedKey {
+    pub bucket: u8,
+    pub pinned: i64,
+    pub updated: i64,
+    pub key: SessionKey,
+}
+
+impl PinnedKey {
+    pub fn new(pinned: Option<i64>, updated: i64, key: SessionKey) -> Self {
+        match pinned {
+            Some(pinned) => Self {
+                bucket: 0,
+                pinned,
+                updated,
+                key,
+            },
+            None => Self {
+                bucket: 1,
+                pinned: 0,
+                updated,
+                key,
+            },
+        }
+    }
+
+    pub fn bound(pinned: Option<i64>, updated: i64, id_text: &str) -> Self {
+        Self::new(
+            pinned,
+            updated,
+            SessionKey::new(LosslessString::default(), id_text.to_owned()),
+        )
+    }
+
+    pub fn id(&self) -> &LosslessString {
+        self.key.id()
+    }
+
+    pub fn id_text(&self) -> &str {
+        self.key.text()
+    }
+}
+
+impl Ord for PinnedKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.bucket
+            .cmp(&other.bucket)
+            .then_with(|| self.pinned.cmp(&other.pinned))
+            .then_with(|| other.updated.cmp(&self.updated))
+            .then_with(|| other.key.text().cmp(self.key.text()))
+            .then_with(|| self.key.id().cmp(other.key.id()))
+    }
+}
+
+impl PartialOrd for PinnedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveTimeKey {
+    pub active: i64,
+    pub key: SessionKey,
+}
+
+impl ActiveTimeKey {
+    pub fn new(active: i64, key: SessionKey) -> Self {
+        Self { active, key }
+    }
+
+    pub fn bound(active: i64, id_text: &str) -> Self {
+        Self {
+            active,
+            key: SessionKey::new(LosslessString::default(), id_text.to_owned()),
+        }
+    }
+
+    pub fn id(&self) -> &LosslessString {
+        self.key.id()
+    }
+
+    pub fn id_text(&self) -> &str {
+        self.key.text()
+    }
+}
+
+impl Ord for ActiveTimeKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .active
+            .cmp(&self.active)
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+impl PartialOrd for ActiveTimeKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionEntry {
+    pub info: session::Info,
+    pub key: SessionKey,
+    pub id_text: String,
+    pub goal_active: bool,
+    pub normalized_directory: Option<LosslessString>,
+    pub title_text: String,
+    pub title_lower: String,
+    pub agent_lower: String,
+    pub model_search_lower: Option<String>,
+    pub updated: i64,
+    pub active: i64,
+    pub pinned: Option<i64>,
+    pub archived: bool,
+    pub is_dots_unattributed: bool,
+}
+
+impl SessionEntry {
+    fn from_row(row: &Session) -> Result<Self, Error> {
+        let info = info::from_row(row)?;
+        let id_text = lossless_text(info.id.as_lossless());
+        let key = SessionKey::new(info.id.as_lossless().clone(), id_text.clone());
+        let title_text = lossless_text(&info.title);
+        let title_lower = title_text.to_lowercase();
+        let agent_lower = info
+            .agent
+            .as_ref()
+            .map(lossless_text)
+            .unwrap_or_default()
+            .to_lowercase();
+        let model_search_lower = info.model.as_ref().map(|model| {
+            format!(
+                "{}/{}{}{}",
+                lossless_text(&model.provider_id.0),
+                lossless_text(&model.id),
+                model
+                    .variant
+                    .as_ref()
+                    .map(|variant| format!("#{}", lossless_text(variant)))
+                    .unwrap_or_default(),
+                model
+                    .profile
+                    .as_ref()
+                    .map(|profile| format!(" profile {}", lossless_text(&profile.0)))
+                    .unwrap_or_default(),
+            )
+            .to_lowercase()
+        });
+        let updated = row.time_updated;
+        let active = row.time_active.unwrap_or(updated);
+        let pinned = row.time_pinned;
+        let archived = row.time_archived.is_some();
+        let is_dots_unattributed = info.origin == Some(session::Origin::DotsUnattributed);
+        let normalized_directory =
+            ycoding_store::workspace_view::normalize(info.location.directory.as_lossless());
+        Ok(Self {
+            info,
+            key,
+            id_text,
+            goal_active: goal_active(row.autonomy.as_ref()),
+            normalized_directory,
+            title_text,
+            title_lower,
+            agent_lower,
+            model_search_lower,
+            updated,
+            active,
+            pinned,
+            archived,
+            is_dots_unattributed,
+        })
+    }
+
+    pub fn matches_search(&self, needle_lower: &str, summary: bool) -> bool {
+        if self.title_lower.contains(needle_lower) {
+            return true;
+        }
+        if !summary {
+            return false;
+        }
+        self.agent_lower.contains(needle_lower)
+            || self
+                .model_search_lower
+                .as_deref()
+                .is_some_and(|model| model.contains(needle_lower))
+    }
+
+    pub fn updated_key(&self) -> UpdatedKey {
+        UpdatedKey::new(self.updated, self.key.clone())
+    }
+
+    pub fn pinned_key(&self) -> PinnedKey {
+        PinnedKey::new(self.pinned, self.updated, self.key.clone())
+    }
+
+    pub fn active_time_key(&self) -> ActiveTimeKey {
+        ActiveTimeKey::new(self.active, self.key.clone())
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        self.info == other.info
+            && self.goal_active == other.goal_active
+            && self.updated == other.updated
+            && self.active == other.active
+            && self.pinned == other.pinned
+            && self.archived == other.archived
+            && self.is_dots_unattributed == other.is_dots_unattributed
+            && self.normalized_directory == other.normalized_directory
+    }
+
+    fn order_keys_differ(&self, other: &Self) -> bool {
+        self.updated != other.updated
+            || self.active != other.active
+            || self.pinned != other.pinned
+            || self.info.project_id != other.info.project_id
+            || self.info.location != other.info.location
+            || self.normalized_directory != other.normalized_directory
+            || self.info.parent_id != other.info.parent_id
+    }
+
+    fn active_order_differs(&self, other: &Self) -> bool {
+        self.updated != other.updated
+            || self.active != other.active
+            || self.pinned != other.pinned
+            || self.archived != other.archived
+            || self.is_dots_unattributed != other.is_dots_unattributed
+            || self.info.project_id != other.info.project_id
+            || self.info.location != other.info.location
+            || self.info.parent_id != other.info.parent_id
+            || self.info.title != other.info.title
+            || self.info.agent != other.info.agent
+            || self.info.model != other.info.model
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveTask {
+    pub session_id: LosslessString,
+    pub parent_id: LosslessString,
+    pub state: LosslessString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndeliveredNotification {
+    pub parent_id: LosslessString,
+    pub task_session_id: LosslessString,
+    pub revision: i64,
+}
+
+#[derive(Clone, Debug)]
+struct SessionReviews {
+    items: BTreeMap<session_review::Id, Folded>,
+    last_seq: i64,
+    open_count: usize,
+}
+
+impl SessionReviews {
+    fn from_items(items: BTreeMap<session_review::Id, Folded>, last_seq: i64) -> Self {
+        let open_count = items.values().filter(|item| item.is_open()).count();
+        Self {
+            items,
+            last_seq,
+            open_count,
+        }
+    }
+
+    fn apply_event(&mut self, session_id: &session::Id, event: &Event) {
+        if event.seq <= self.last_seq {
+            return;
+        }
+        review_fold::apply(&mut self.items, session_id, event);
+        self.last_seq = event.seq;
+        self.open_count = self.items.values().filter(|item| item.is_open()).count();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExecutionMarker {
+    seq: i64,
+    created: i64,
+    id: LosslessString,
+    failed: bool,
+    last_started_seq: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LostShellRecord {
+    session_id: LosslessString,
+    start_seq: i64,
+    task_terminal: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct SessionsPartition {
+    pub by_id: CowBTreeMap<LosslessString, Arc<SessionEntry>>,
+    pub root_by_id: CowBTreeMap<LosslessString, LosslessString>,
+    pub children_by_parent: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+}
+
+impl SessionsPartition {
+    fn resolve_root(&self, id: &LosslessString) -> Option<LosslessString> {
+        let mut current = self.by_id.get(id)?;
+        let mut seen = BTreeSet::from([id.clone()]);
+        while let Some(parent) = &current.info.parent_id {
+            let parent_id = parent.as_lossless();
+            if !seen.insert(parent_id.clone()) {
+                return None;
+            }
+            current = self.by_id.get(parent_id)?;
+        }
+        Some(current.info.id.as_lossless().clone())
+    }
+
+    fn rebuild_all_roots(&mut self) {
+        self.root_by_id.clear();
+        let ids: Vec<LosslessString> = self.by_id.keys().cloned().collect();
+        for id in ids {
+            if let Some(root) = self.resolve_root(&id) {
+                self.root_by_id.insert(id, root);
+            }
+        }
+    }
+
+    fn recompute_roots_for_subtree(
+        &mut self,
+        seeds: impl IntoIterator<Item = LosslessString>,
+    ) -> Vec<(
+        LosslessString,
+        Option<LosslessString>,
+        Option<LosslessString>,
+    )> {
+        let mut queue = VecDeque::new();
+        let mut visited = BTreeSet::new();
+        let mut changed = Vec::new();
+        for seed in seeds {
+            if visited.insert(seed.clone()) {
+                queue.push_back(seed);
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if let Some(children) = self.children_by_parent.get(&id) {
+                for child in children {
+                    if visited.insert(child.clone()) {
+                        queue.push_back(child.clone());
+                    }
+                }
+            }
+            let old_root = self.root_by_id.get(&id).cloned();
+            let new_root = self.resolve_root(&id);
+            if old_root != new_root {
+                match &new_root {
+                    Some(root) => {
+                        self.root_by_id.insert(id.clone(), root.clone());
+                    }
+                    None => {
+                        self.root_by_id.remove(&id);
+                    }
+                }
+                changed.push((id, old_root, new_root));
+            }
+        }
+        changed
+    }
+
+    fn family_members(&self, root_id: &LosslessString) -> Vec<LosslessString> {
+        if !self.by_id.contains_key(root_id) {
+            return Vec::new();
+        }
+        let mut members = vec![root_id.clone()];
+        let mut seen = BTreeSet::from([root_id.clone()]);
+        let mut cursor = 0;
+        while cursor < members.len() {
+            let current = members[cursor].clone();
+            cursor += 1;
+            if let Some(children) = self.children_by_parent.get(&current) {
+                for child in children {
+                    if seen.insert(child.clone()) {
+                        members.push(child.clone());
+                    }
+                }
+            }
+        }
+        members
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ScopeOrders {
+    pub by_updated: CowBTreeSet<UpdatedKey>,
+    pub by_pinned: CowBTreeSet<PinnedKey>,
+    pub by_active_time: CowBTreeSet<ActiveTimeKey>,
+}
+
+impl ScopeOrders {
+    pub fn len(&self) -> usize {
+        self.by_updated.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_updated.is_empty()
+    }
+
+    fn insert(&mut self, entry: &SessionEntry) {
+        self.by_updated.insert(entry.updated_key());
+        self.by_pinned.insert(entry.pinned_key());
+        self.by_active_time.insert(entry.active_time_key());
+    }
+
+    fn remove(&mut self, entry: &SessionEntry) {
+        self.by_updated.remove(&entry.updated_key());
+        self.by_pinned.remove(&entry.pinned_key());
+        self.by_active_time.remove(&entry.active_time_key());
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct OrdersPartition {
+    pub global: ScopeOrders,
+    pub by_project: CowBTreeMap<LosslessString, ScopeOrders>,
+    pub by_directory: CowBTreeMap<LosslessString, ScopeOrders>,
+    pub by_normalized_directory: CowBTreeMap<LosslessString, ScopeOrders>,
+    pub by_workspace: CowBTreeMap<LosslessString, ScopeOrders>,
+    pub by_parent: CowBTreeMap<Option<LosslessString>, ScopeOrders>,
+}
+
+impl OrdersPartition {
+    fn insert(&mut self, entry: &SessionEntry) {
+        self.global.insert(entry);
+        insert_scope_order(
+            &mut self.by_project,
+            entry.info.project_id.as_lossless().clone(),
+            entry,
+        );
+        insert_scope_order(
+            &mut self.by_directory,
+            entry.info.location.directory.as_lossless().clone(),
+            entry,
+        );
+        if let Some(normalized) = &entry.normalized_directory {
+            insert_scope_order(&mut self.by_normalized_directory, normalized.clone(), entry);
+        }
+        if let Some(workspace) = &entry.info.location.workspace_id {
+            insert_scope_order(
+                &mut self.by_workspace,
+                workspace.as_lossless().clone(),
+                entry,
+            );
+        }
+        let parent_key = entry
+            .info
+            .parent_id
+            .as_ref()
+            .map(|parent| parent.as_lossless().clone());
+        insert_scope_order(&mut self.by_parent, parent_key, entry);
+    }
+
+    fn remove(&mut self, entry: &SessionEntry) {
+        self.global.remove(entry);
+        remove_scope_order(
+            &mut self.by_project,
+            entry.info.project_id.as_lossless(),
+            entry,
+        );
+        remove_scope_order(
+            &mut self.by_directory,
+            entry.info.location.directory.as_lossless(),
+            entry,
+        );
+        if let Some(normalized) = &entry.normalized_directory {
+            remove_scope_order(&mut self.by_normalized_directory, normalized, entry);
+        }
+        if let Some(workspace) = &entry.info.location.workspace_id {
+            remove_scope_order(&mut self.by_workspace, workspace.as_lossless(), entry);
+        }
+        let parent_key = entry
+            .info
+            .parent_id
+            .as_ref()
+            .map(|parent| parent.as_lossless().clone());
+        remove_scope_order(&mut self.by_parent, &parent_key, entry);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct StatusPartition {
+    pub active_goal_sessions: CowBTreeSet<LosslessString>,
+    pub pending_sessions: CowBTreeSet<LosslessString>,
+    pub active_tasks: CowBTreeMap<LosslessString, ActiveTask>,
+    pub undelivered_notifications: CowBTreeMap<LosslessString, UndeliveredNotification>,
+    pub failed_roots: CowBTreeSet<LosslessString>,
+    pub lost_shells: CowBTreeMap<LosslessString, LosslessString>,
+    pub lost_notifications: CowBTreeMap<LosslessString, LosslessString>,
+    pub lost_sessions: CowBTreeSet<LosslessString>,
+    pub durable_owed: CowBTreeSet<LosslessString>,
+    pub durable_running: CowBTreeSet<LosslessString>,
+    pub durable_waiting: CowBTreeSet<LosslessString>,
+    execution_markers: CowBTreeMap<LosslessString, ExecutionMarker>,
+    pending_by_id: CowBTreeMap<LosslessString, LosslessString>,
+    pending_ids_by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+    lost_shell_records: CowBTreeMap<LosslessString, LostShellRecord>,
+    lost_shells_by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+}
+
+impl StatusPartition {
+    fn has_any_durable_sources(&self) -> bool {
+        !self.active_tasks.is_empty()
+            || !self.undelivered_notifications.is_empty()
+            || !self.active_goal_sessions.is_empty()
+            || !self.pending_sessions.is_empty()
+    }
+
+    fn insert_pending(&mut self, pending_id: LosslessString, session_id: LosslessString) {
+        if let Some(old_sid) = self.pending_by_id.get(&pending_id).cloned()
+            && old_sid != session_id
+        {
+            self.remove_pending_from_session(&old_sid, &pending_id);
+        }
+        self.pending_by_id
+            .insert(pending_id.clone(), session_id.clone());
+        insert_into_cow_set_map(
+            &mut self.pending_ids_by_session,
+            session_id.clone(),
+            pending_id,
+        );
+        self.pending_sessions.insert(session_id);
+    }
+
+    fn remove_pending(&mut self, pending_id: &LosslessString) -> bool {
+        let Some(sid) = self.pending_by_id.remove(pending_id) else {
+            return false;
+        };
+        self.remove_pending_from_session(&sid, pending_id);
+        true
+    }
+
+    fn remove_pending_from_session(&mut self, sid: &LosslessString, pending_id: &LosslessString) {
+        let empty = if let Some(set) = self.pending_ids_by_session.get_mut(sid) {
+            set.remove(pending_id);
+            set.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.pending_ids_by_session.remove(sid);
+            self.pending_sessions.remove(sid);
+        }
+    }
+
+    fn remove_all_pending_for_session(&mut self, sid: &LosslessString) -> bool {
+        let Some(ids) = self.pending_ids_by_session.remove(sid) else {
+            return self.pending_sessions.remove(sid);
+        };
+        for pending_id in &ids {
+            self.pending_by_id.remove(pending_id);
+        }
+        self.pending_sessions.remove(sid);
+        true
+    }
+
+    fn recompute_durable_outstanding(&mut self, sessions: &SessionsPartition) {
+        self.durable_owed.clear();
+        self.durable_running.clear();
+        self.durable_waiting.clear();
+
+        if !self.has_any_durable_sources() {
+            return;
+        }
+
+        let mut owed_seeds = Vec::new();
+        let mut running_seeds = Vec::new();
+        let mut waiting_seeds = Vec::new();
+
+        for task in self.active_tasks.values() {
+            owed_seeds.push(task.session_id.clone());
+            if task.state.as_str() == Some("waiting") {
+                waiting_seeds.push(task.session_id.clone());
+            }
+            if matches!(
+                task.state.as_str(),
+                Some("starting" | "running" | "cancelling")
+            ) {
+                running_seeds.push(task.session_id.clone());
+            }
+        }
+        for notice in self.undelivered_notifications.values() {
+            owed_seeds.push(notice.parent_id.clone());
+        }
+        for sid in &self.active_goal_sessions {
+            owed_seeds.push(sid.clone());
+        }
+        for sid in &self.pending_sessions {
+            owed_seeds.push(sid.clone());
+        }
+
+        for seed in owed_seeds {
+            insert_ancestors_cow(sessions, seed, &mut self.durable_owed);
+        }
+        for seed in running_seeds {
+            insert_ancestors_cow(sessions, seed, &mut self.durable_running);
+        }
+        for seed in waiting_seeds {
+            insert_ancestors_cow(sessions, seed, &mut self.durable_waiting);
+        }
+    }
+
+    fn recompute_failed_root(&mut self, sessions: &SessionsPartition, root_id: &LosslessString) {
+        if !sessions.by_id.contains_key(root_id) {
+            self.failed_roots.remove(root_id);
+            return;
+        }
+        let members = sessions.family_members(root_id);
+        let latest_exec = members
+            .iter()
+            .filter_map(|member| self.execution_markers.get(member))
+            .max_by(|left, right| (left.created, &left.id).cmp(&(right.created, &right.id)));
+        if latest_exec.is_some_and(|marker| marker.failed) {
+            self.failed_roots.insert(root_id.clone());
+        } else {
+            self.failed_roots.remove(root_id);
+        }
+    }
+
+    fn rebuild_all_failed_roots(&mut self, sessions: &SessionsPartition) {
+        self.failed_roots.clear();
+        let mut latest_by_root: BTreeMap<LosslessString, ExecutionMarker> = BTreeMap::new();
+        for (session_id, marker) in &self.execution_markers {
+            let Some(root) = sessions.root_by_id.get(session_id) else {
+                continue;
+            };
+            latest_by_root
+                .entry(root.clone())
+                .and_modify(|current| {
+                    if (marker.created, &marker.id) > (current.created, &current.id) {
+                        *current = marker.clone();
+                    }
+                })
+                .or_insert_with(|| marker.clone());
+        }
+        for (root, marker) in latest_by_root {
+            if marker.failed {
+                self.failed_roots.insert(root);
+            }
+        }
+    }
+
+    fn upsert_lost_shell_record(&mut self, shell_id: LosslessString, record: LostShellRecord) {
+        if let Some(old) = self.lost_shell_records.get(&shell_id).cloned()
+            && old.session_id != record.session_id
+        {
+            remove_from_cow_set_map(&mut self.lost_shells_by_session, &old.session_id, &shell_id);
+        }
+        let sid = record.session_id.clone();
+        self.lost_shell_records.insert(shell_id.clone(), record);
+        insert_into_cow_set_map(&mut self.lost_shells_by_session, sid, shell_id);
+    }
+
+    fn remove_lost_shell_record(&mut self, shell_id: &LosslessString) -> bool {
+        let Some(old) = self.lost_shell_records.remove(shell_id) else {
+            return false;
+        };
+        remove_from_cow_set_map(&mut self.lost_shells_by_session, &old.session_id, shell_id);
+        self.lost_shells.remove(shell_id);
+        true
+    }
+
+    fn reevaluate_lost_shells_for_session(
+        &mut self,
+        sessions: &SessionsPartition,
+        sid: &LosslessString,
+    ) -> bool {
+        let Some(shell_ids) = self.lost_shells_by_session.get(sid) else {
+            return false;
+        };
+        let shell_ids: Vec<LosslessString> = shell_ids.iter().cloned().collect();
+        let exists = sessions.by_id.contains_key(sid);
+        let last_started = self
+            .execution_markers
+            .get(sid)
+            .map_or(-1, |marker| marker.last_started_seq);
+        let mut changed = false;
+        for shell_id in shell_ids {
+            let active = self
+                .lost_shell_records
+                .get(&shell_id)
+                .is_some_and(|rec| exists && !rec.task_terminal && last_started <= rec.start_seq);
+            if active {
+                if self.lost_shells.get(&shell_id) != Some(sid) {
+                    self.lost_shells.insert(shell_id, sid.clone());
+                    changed = true;
+                }
+            } else if self.lost_shells.remove(&shell_id).is_some() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn recompute_lost_sessions(&mut self) {
+        self.lost_sessions.clear();
+        let shell_sids: Vec<LosslessString> = self.lost_shells.values().cloned().collect();
+        for sid in shell_sids {
+            self.lost_sessions.insert(sid);
+        }
+        let notice_sids: Vec<LosslessString> = self.lost_notifications.values().cloned().collect();
+        for sid in notice_sids {
+            self.lost_sessions.insert(sid);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ReviewsPartition {
+    reviews_by_session: CowBTreeMap<LosslessString, Arc<SessionReviews>>,
+    roots_with_any_open_reviews: CowBTreeSet<LosslessString>,
+    pub roots_with_open_reviews: CowBTreeSet<LosslessString>,
+    pub open_reviews_unarchived: CowBTreeMap<session_review::Id, Arc<Folded>>,
+    pub open_reviews_by_root:
+        CowBTreeMap<LosslessString, CowBTreeMap<session_review::Id, Arc<Folded>>>,
+}
+
+impl ReviewsPartition {
+    fn insert_open_item_for_root(
+        &mut self,
+        root: &LosslessString,
+        item_id: session_review::Id,
+        item: Arc<Folded>,
+    ) {
+        if let Some(bucket) = self.open_reviews_by_root.get_mut(root) {
+            bucket.insert(item_id, item);
+        } else {
+            let mut bucket = CowBTreeMap::new();
+            bucket.insert(item_id, item);
+            self.open_reviews_by_root.insert(root.clone(), bucket);
+        }
+        self.roots_with_open_reviews.insert(root.clone());
+    }
+
+    fn remove_open_item_from_root(&mut self, root: &LosslessString, item_id: &session_review::Id) {
+        let empty = if let Some(bucket) = self.open_reviews_by_root.get_mut(root) {
+            bucket.remove(item_id);
+            bucket.is_empty()
+        } else {
+            return;
+        };
+        if empty {
+            self.open_reviews_by_root.remove(root);
+            self.roots_with_open_reviews.remove(root);
+        }
+    }
+
+    fn recompute_root_any_open(&mut self, sessions: &SessionsPartition, root_id: &LosslessString) {
+        if !sessions.by_id.contains_key(root_id) {
+            self.roots_with_any_open_reviews.remove(root_id);
+            return;
+        }
+        if self.roots_with_open_reviews.contains(root_id) {
+            self.roots_with_any_open_reviews.insert(root_id.clone());
+            return;
+        }
+        let has_open = sessions.family_members(root_id).iter().any(|member| {
+            self.reviews_by_session
+                .get(member)
+                .is_some_and(|reviews| reviews.open_count > 0)
+        });
+        if has_open {
+            self.roots_with_any_open_reviews.insert(root_id.clone());
+        } else {
+            self.roots_with_any_open_reviews.remove(root_id);
+        }
+    }
+
+    fn sync_session(
+        &mut self,
+        sessions: &SessionsPartition,
+        sid: &LosslessString,
+        old_root: Option<&LosslessString>,
+        old_reviews: Option<&SessionReviews>,
+    ) {
+        if let Some(old) = old_reviews {
+            for (item_id, item) in &old.items {
+                if item.is_open() {
+                    self.open_reviews_unarchived.remove(item_id);
+                    if let Some(root) = old_root {
+                        self.remove_open_item_from_root(root, item_id);
+                    }
+                }
+            }
+        }
+
+        let new_reviews = self.reviews_by_session.get(sid).cloned();
+        let new_root = sessions.root_by_id.get(sid).cloned();
+        if let (Some(reviews), Some(entry)) = (&new_reviews, sessions.by_id.get(sid))
+            && !entry.archived
+        {
+            for (item_id, item) in &reviews.items {
+                if item.is_open() {
+                    let arc_item = Arc::new(item.clone());
+                    self.open_reviews_unarchived
+                        .insert(item_id.clone(), Arc::clone(&arc_item));
+                    if let Some(root) = &new_root {
+                        self.insert_open_item_for_root(root, item_id.clone(), arc_item);
+                    }
+                }
+            }
+        }
+
+        if let Some(root) = old_root {
+            self.recompute_root_any_open(sessions, root);
+        }
+        if let Some(root) = &new_root
+            && old_root != Some(root)
+        {
+            self.recompute_root_any_open(sessions, root);
+        }
+    }
+
+    fn rebuild_aggregates(&mut self, sessions: &SessionsPartition) {
+        self.roots_with_open_reviews.clear();
+        self.roots_with_any_open_reviews.clear();
+        self.open_reviews_unarchived.clear();
+        self.open_reviews_by_root.clear();
+
+        let entries: Vec<(LosslessString, Arc<SessionReviews>)> = self
+            .reviews_by_session
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (session_id, reviews) in entries {
+            if reviews.open_count == 0 {
+                continue;
+            }
+            let root = sessions.root_by_id.get(&session_id).cloned();
+            if let Some(root) = &root {
+                self.roots_with_any_open_reviews.insert(root.clone());
+            }
+            if sessions
+                .by_id
+                .get(&session_id)
+                .is_none_or(|entry| entry.archived)
+            {
+                continue;
+            }
+            for (item_id, item) in &reviews.items {
+                if item.is_open() {
+                    let arc_item = Arc::new(item.clone());
+                    self.open_reviews_unarchived
+                        .insert(item_id.clone(), Arc::clone(&arc_item));
+                    if let Some(root) = &root {
+                        self.insert_open_item_for_root(root, item_id.clone(), arc_item);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ScopedRevisions {
+    pub project_active_revision: CowBTreeMap<LosslessString, u64>,
+    pub directory_active_revision: CowBTreeMap<LosslessString, u64>,
+    pub normalized_directory_active_revision: CowBTreeMap<LosslessString, u64>,
+}
+
+/// Process-local work that no durable row records. Producers publish their
+/// current Session sets through [`super::activity::Source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Live {
+    /// Running work: an active drain or a live shell. Running work is also owed.
+    Running,
+    /// Owed work that is not running, such as an undelivered shell notice.
+    Owed,
+    /// A pending permission, question, guardrail or Form request.
+    Waiting,
+}
+
+#[derive(Default)]
+struct LiveSources {
+    generation: u64,
+    sets: BTreeMap<(Live, u64), BTreeSet<LosslessString>>,
+}
+
+impl LiveSources {
+    fn replace(&mut self, kind: Live, source: u64, sessions: BTreeSet<LosslessString>) -> bool {
+        let key = (kind, source);
+        let changed = if sessions.is_empty() {
+            self.sets.remove(&key).is_some()
+        } else if self.sets.get(&key) == Some(&sessions) {
+            false
+        } else {
+            self.sets.insert(key, sessions);
+            true
+        };
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn seeds(&self, kind: Live) -> impl Iterator<Item = &LosslessString> {
+        self.sets
+            .iter()
+            .filter(move |((live, _), _)| *live == kind)
+            .flat_map(|(_, sessions)| sessions)
+    }
+}
+
+/// Session classification prepared from committed state and live sources.
+/// It is republished whenever either input changes, so reads never aggregate.
+#[derive(Clone, Default)]
+pub struct ActivityPartition {
+    live_generation: u64,
+    pub running: CowBTreeSet<LosslessString>,
+    pub owed: CowBTreeSet<LosslessString>,
+    pub running_roots: CowBTreeSet<LosslessString>,
+    pub running_roots_by_active: CowBTreeSet<ActiveTimeKey>,
+    pub waiting_roots: CowBTreeSet<LosslessString>,
+    pub waiting_roots_by_active: CowBTreeSet<ActiveTimeKey>,
+    pub owed_roots: CowBTreeSet<LosslessString>,
+    pub lost_roots: CowBTreeSet<LosslessString>,
+}
+
+impl ActivityPartition {
+    fn compute(
+        sessions: &SessionsPartition,
+        status: &StatusPartition,
+        reviews: &ReviewsPartition,
+        live: &LiveSources,
+    ) -> Self {
+        let mut activity = Self {
+            live_generation: live.generation,
+            running: status.durable_running.clone(),
+            owed: status.durable_owed.clone(),
+            ..Self::default()
+        };
+        for id in live.seeds(Live::Running) {
+            insert_ancestors_cow(sessions, id.clone(), &mut activity.running);
+            insert_ancestors_cow(sessions, id.clone(), &mut activity.owed);
+        }
+        for id in live.seeds(Live::Owed) {
+            insert_ancestors_cow(sessions, id.clone(), &mut activity.owed);
+        }
+        let root = |id: &LosslessString| sessions.root_by_id.get(id).cloned();
+        let keyed = |id: &LosslessString| {
+            let root = sessions.root_by_id.get(id)?;
+            Some((root.clone(), sessions.by_id.get(root)?.active_time_key()))
+        };
+        for (id, key) in activity.running.iter().filter_map(keyed) {
+            activity.running_roots.insert(id);
+            activity.running_roots_by_active.insert(key);
+        }
+        for id in activity.owed.iter().filter_map(root) {
+            activity.owed_roots.insert(id);
+        }
+        for (id, key) in reviews
+            .roots_with_open_reviews
+            .iter()
+            .chain(live.seeds(Live::Waiting))
+            .filter_map(keyed)
+        {
+            activity.waiting_roots.insert(id);
+            activity.waiting_roots_by_active.insert(key);
+        }
+        for id in status.lost_sessions.iter().filter_map(root) {
+            activity.lost_roots.insert(id);
+        }
+        activity
+    }
+
+    /// Sessions whose Active-order bucket differs between the two partitions.
+    fn reclassified(&self, next: &Self) -> BTreeSet<LosslessString> {
+        let mut changed = BTreeSet::new();
+        for (left, right) in [
+            (&self.running, &next.running),
+            (&self.running_roots, &next.running_roots),
+            (&self.waiting_roots, &next.waiting_roots),
+        ] {
+            changed.extend(left.iter().filter(|id| !right.contains(*id)).cloned());
+            changed.extend(right.iter().filter(|id| !left.contains(*id)).cloned());
+        }
+        changed
+    }
+}
+
+/// Scopes whose Active order changed in one publication.
+#[derive(Default)]
+struct Touched {
+    changed: bool,
+    projects: BTreeSet<LosslessString>,
+    directories: BTreeSet<LosslessString>,
+    normalized: BTreeSet<LosslessString>,
+}
+
+impl Touched {
+    fn record(&mut self, entry: &SessionEntry) {
+        self.changed = true;
+        self.projects
+            .insert(entry.info.project_id.as_lossless().clone());
+        self.directories
+            .insert(entry.info.location.directory.as_lossless().clone());
+        if let Some(normalized) = &entry.normalized_directory {
+            self.normalized.insert(normalized.clone());
+        }
+    }
+
+    fn apply(self, next: &mut SessionIndexSnapshot) {
+        if !self.changed {
+            return;
+        }
+        next.active_order_revision = next.active_order_revision.saturating_add(1);
+        let rev = next.revision;
+        let revisions = Arc::make_mut(&mut next.revisions);
+        for project in self.projects {
+            if next.orders.by_project.contains_key(&project) {
+                revisions.project_active_revision.insert(project, rev);
+            } else {
+                revisions.project_active_revision.remove(&project);
+            }
+        }
+        for directory in self.directories {
+            if next.orders.by_directory.contains_key(&directory) {
+                revisions.directory_active_revision.insert(directory, rev);
+            } else {
+                revisions.directory_active_revision.remove(&directory);
+            }
+        }
+        for normalized in self.normalized {
+            if next
+                .orders
+                .by_normalized_directory
+                .contains_key(&normalized)
+            {
+                revisions
+                    .normalized_directory_active_revision
+                    .insert(normalized, rev);
+            } else {
+                revisions
+                    .normalized_directory_active_revision
+                    .remove(&normalized);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionIndexSnapshot {
+    pub boot_epoch: u64,
+    pub revision: u64,
+    pub active_order_revision: u64,
+    pub sessions: Arc<SessionsPartition>,
+    pub orders: Arc<OrdersPartition>,
+    pub status: Arc<StatusPartition>,
+    pub reviews: Arc<ReviewsPartition>,
+    pub revisions: Arc<ScopedRevisions>,
+    pub activity: Arc<ActivityPartition>,
+}
+
+impl SessionIndexSnapshot {
+    pub fn len(&self) -> usize {
+        self.sessions.by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.by_id.is_empty()
+    }
+
+    pub fn get(&self, id: &LosslessString) -> Option<&Arc<SessionEntry>> {
+        self.sessions.by_id.get(id)
+    }
+
+    pub fn root_id_of(&self, id: &LosslessString) -> Option<&LosslessString> {
+        self.sessions.root_by_id.get(id)
+    }
+
+    pub fn ancestors_of(
+        &self,
+        ids: impl IntoIterator<Item = LosslessString>,
+    ) -> BTreeSet<LosslessString> {
+        let mut family = BTreeSet::new();
+        self.extend_ancestors_into(ids, &mut family);
+        family
+    }
+
+    pub fn extend_ancestors_into(
+        &self,
+        ids: impl IntoIterator<Item = LosslessString>,
+        out: &mut BTreeSet<LosslessString>,
+    ) {
+        for id in ids {
+            let mut current = id;
+            while out.insert(current.clone()) {
+                match self
+                    .sessions
+                    .by_id
+                    .get(&current)
+                    .and_then(|entry| entry.info.parent_id.as_ref())
+                {
+                    Some(parent) => current = parent.as_lossless().clone(),
+                    None => break,
+                }
+            }
+        }
+    }
+
+    pub fn children_of(&self, parent_id: &LosslessString) -> Vec<Arc<SessionEntry>> {
+        self.sessions
+            .children_by_parent
+            .get(parent_id)
+            .map(|children| {
+                children
+                    .iter()
+                    .filter_map(|child_id| self.sessions.by_id.get(child_id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn open_review_roots(&self) -> &CowBTreeSet<LosslessString> {
+        &self.reviews.roots_with_open_reviews
+    }
+
+    pub fn open_reviews_for_root(&self, root_id: &LosslessString) -> Vec<Folded> {
+        self.reviews
+            .open_reviews_by_root
+            .get(root_id)
+            .map(|items| items.values().map(|item| (**item).clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn open_reviews_for_root_map(
+        &self,
+        root_id: &LosslessString,
+    ) -> Option<&CowBTreeMap<session_review::Id, Arc<Folded>>> {
+        self.reviews.open_reviews_by_root.get(root_id)
+    }
+
+    pub fn has_any_open_review_in_family(&self, root_id: &LosslessString) -> bool {
+        self.reviews.roots_with_any_open_reviews.contains(root_id)
+    }
+
+    pub fn open_reviews_all_unarchived(&self) -> Vec<Folded> {
+        if self.reviews.open_reviews_unarchived.is_empty() {
+            return Vec::new();
+        }
+        self.reviews
+            .open_reviews_unarchived
+            .values()
+            .map(|item| (**item).clone())
+            .collect()
+    }
+
+    pub fn open_reviews_unarchived_map(&self) -> &CowBTreeMap<session_review::Id, Arc<Folded>> {
+        &self.reviews.open_reviews_unarchived
+    }
+
+    pub fn project_active_revision(&self, project: &LosslessString) -> u64 {
+        self.revisions
+            .project_active_revision
+            .get(project)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn directory_active_revision(&self, directory: &LosslessString) -> u64 {
+        self.revisions
+            .directory_active_revision
+            .get(directory)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn normalized_directory_active_revision(&self, directory: &LosslessString) -> u64 {
+        self.revisions
+            .normalized_directory_active_revision
+            .get(directory)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn scope_orders_for_project(&self, project: &LosslessString) -> Option<&ScopeOrders> {
+        self.orders.by_project.get(project)
+    }
+
+    pub fn scope_orders_for_directory(&self, directory: &LosslessString) -> Option<&ScopeOrders> {
+        self.orders.by_directory.get(directory)
+    }
+
+    pub fn scope_orders_for_normalized_directory(
+        &self,
+        directory: &LosslessString,
+    ) -> Option<&ScopeOrders> {
+        self.orders.by_normalized_directory.get(directory)
+    }
+
+    pub fn scope_orders_for_workspace(&self, workspace: &LosslessString) -> Option<&ScopeOrders> {
+        self.orders.by_workspace.get(workspace)
+    }
+
+    pub fn scope_orders_for_parent(&self, parent: Option<&LosslessString>) -> Option<&ScopeOrders> {
+        let key = parent.cloned();
+        self.orders.by_parent.get(&key)
+    }
+
+    pub fn list(&self, query: &Query) -> Vec<session::Info> {
+        let limit = query.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(scope_orders) = self.select_list_scope(query) else {
+            return Vec::new();
+        };
+
+        let backward = query
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.direction.as_str() == Some("previous"));
+        let ascending = (query.order == Order::Ascending) != backward;
+        let pattern = query
+            .search
+            .as_ref()
+            .filter(|search| !search.is_empty())
+            .map(|search| LikePattern::contains_substring(&lossless_text(search)));
+        let anchor_spec = query
+            .anchor
+            .as_ref()
+            .map(|anchor| (anchor.time.get(), lossless_text(anchor.id.as_lossless())));
+
+        let mut results = Vec::with_capacity(limit.min(256));
+        if ascending {
+            let lower = match &anchor_spec {
+                None => Bound::Unbounded,
+                Some((time, _)) => {
+                    if !time.is_finite() {
+                        Bound::Unbounded
+                    } else if *time > i64::MAX as f64 {
+                        return Vec::new();
+                    } else if *time <= i64::MIN as f64 {
+                        Bound::Unbounded
+                    } else {
+                        Bound::Included(UpdatedKey::lower_bound(time.floor() as i64, ""))
+                    }
+                }
+            };
+            for key in scope_orders.by_updated.range((lower, Bound::Unbounded)) {
+                let Some(entry) = self.sessions.by_id.get(key.id()) else {
+                    continue;
+                };
+                if let Some((time, anchor_id)) = &anchor_spec
+                    && compare_entry(entry, *time, anchor_id) != Ordering::Greater
+                {
+                    continue;
+                }
+                if !entry_matches_list_query(entry, query, pattern.as_ref()) {
+                    continue;
+                }
+                results.push(entry.info.clone());
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        } else {
+            let upper = match &anchor_spec {
+                None => Bound::Unbounded,
+                Some((time, _)) => {
+                    if !time.is_finite() {
+                        Bound::Unbounded
+                    } else if *time < i64::MIN as f64 {
+                        return Vec::new();
+                    } else if *time >= i64::MAX as f64 {
+                        Bound::Unbounded
+                    } else {
+                        match (time.ceil() as i64).checked_add(1) {
+                            Some(next) => Bound::Excluded(UpdatedKey::lower_bound(next, "")),
+                            None => Bound::Unbounded,
+                        }
+                    }
+                }
+            };
+            for key in scope_orders
+                .by_updated
+                .range((Bound::Unbounded, upper))
+                .rev()
+            {
+                let Some(entry) = self.sessions.by_id.get(key.id()) else {
+                    continue;
+                };
+                if let Some((time, anchor_id)) = &anchor_spec
+                    && compare_entry(entry, *time, anchor_id) != Ordering::Less
+                {
+                    continue;
+                }
+                if !entry_matches_list_query(entry, query, pattern.as_ref()) {
+                    continue;
+                }
+                results.push(entry.info.clone());
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if backward {
+            results.reverse();
+        }
+        results
+    }
+
+    fn select_list_scope(&self, query: &Query) -> Option<&ScopeOrders> {
+        let mut best: &ScopeOrders = &self.orders.global;
+
+        if let Some(workspace) = query.workspace.as_ref().filter(|w| !w.is_empty()) {
+            let orders = self.orders.by_workspace.get(workspace)?;
+            if orders.len() < best.len() {
+                best = orders;
+            }
+        }
+        match &query.scope {
+            Scope::All => {}
+            Scope::Directory(directory) => {
+                let orders = self.orders.by_directory.get(directory)?;
+                if orders.len() < best.len() {
+                    best = orders;
+                }
+            }
+            Scope::Project(project) => {
+                let orders = self.orders.by_project.get(project)?;
+                if orders.len() < best.len() {
+                    best = orders;
+                }
+            }
+        }
+        match &query.parent {
+            None => {}
+            Some(Parent::Root) => {
+                let orders = self.orders.by_parent.get(&None)?;
+                if orders.len() < best.len() {
+                    best = orders;
+                }
+            }
+            Some(Parent::Child(parent)) => {
+                let key = Some(parent.as_lossless().clone());
+                let orders = self.orders.by_parent.get(&key)?;
+                if orders.len() < best.len() {
+                    best = orders;
+                }
+            }
+        }
+        Some(best)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CatalogSupport {
+    session: bool,
+    task: bool,
+    notification: bool,
+    pending: bool,
+    event: bool,
+    shell: bool,
+}
+
+impl CatalogSupport {
+    fn from_client(client: &Client) -> Self {
+        let has = |name: &str| client.catalog().tables().iter().any(|t| t.name == name);
+        Self {
+            session: has(SessionTable::NAME),
+            task: has(TaskTable::NAME),
+            notification: has(NotificationTable::NAME),
+            pending: has(PendingTable::NAME),
+            event: has(EventTable::NAME),
+            shell: has(ShellTable::NAME),
+        }
+    }
+}
+
+struct RegistryEntry {
+    client: WeakClient,
+    index: Weak<SessionIndex>,
+}
+
+/// Projection inputs committed while the index is degraded. Recovery
+/// re-applies them after its rebuild snapshot, so a commit that lands between
+/// that snapshot and the end of recovery is never lost. Re-applying a change
+/// the snapshot already holds is harmless: rows are re-read by key and event
+/// folds are guarded by sequence.
+#[derive(Default)]
+struct Backlog {
+    keys: Vec<(&'static str, Vec<u8>)>,
+    events: Vec<Event>,
+    overflowed: bool,
+}
+
+impl Backlog {
+    fn record(&mut self, changed_keys: &[(&'static str, Vec<u8>)], events: &[Event]) {
+        if self.overflowed {
+            return;
+        }
+        self.keys.extend(
+            changed_keys
+                .iter()
+                .filter(|(table, _)| PROJECTED_TABLES.contains(table))
+                .cloned(),
+        );
+        self.events.extend(
+            events
+                .iter()
+                .filter(|event| is_indexed_event(event))
+                .cloned(),
+        );
+        if self.keys.len() + self.events.len() > BACKLOG_LIMIT {
+            *self = Self {
+                overflowed: true,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.overflowed && self.keys.is_empty() && self.events.is_empty()
+    }
+}
+
+type DegradedObserver = Box<dyn Fn() -> bool + Send + Sync>;
+
+pub struct SessionIndex {
+    client: WeakClient,
+    support: CatalogSupport,
+    boot_epoch: u64,
+    current: ArcSwapOption<SessionIndexSnapshot>,
+    /// Set while the published snapshot is behind committed state. Only
+    /// changed while `backlog` is locked, so recovery and the commit observer
+    /// agree on which commits the backlog must carry.
+    needs_recovery: AtomicBool,
+    backlog: Mutex<Backlog>,
+    degraded_observers: Mutex<Vec<DegradedObserver>>,
+    state: Mutex<()>,
+    live: Mutex<LiveSources>,
+}
+
+impl SessionIndex {
+    pub fn for_client(client: &Client) -> Arc<Self> {
+        static REGISTRY: OnceLock<Mutex<BTreeMap<usize, RegistryEntry>>> = OnceLock::new();
+        let identity = std::ptr::from_ref(client.metadata()).addr();
+        let existing = {
+            let mut registry = REGISTRY
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            registry.retain(|_, entry| {
+                entry.index.strong_count() > 0 && entry.client.upgrade().is_some()
+            });
+            registry
+                .get(&identity)
+                .filter(|entry| entry.client.refers_to(client))
+                .and_then(|entry| entry.index.upgrade())
+        };
+        if let Some(index) = existing {
+            if index.current.load().is_none() {
+                drop(
+                    index
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
+                );
+            }
+            return index;
+        }
+
+        let support = CatalogSupport::from_client(client);
+        let index = Arc::new(Self {
+            client: client.downgrade(),
+            support,
+            boot_epoch: next_boot_epoch(),
+            current: ArcSwapOption::empty(),
+            needs_recovery: AtomicBool::new(false),
+            backlog: Mutex::default(),
+            degraded_observers: Mutex::default(),
+            state: Mutex::new(()),
+            live: Mutex::default(),
+        });
+        let mut guard = index
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        {
+            let mut registry = REGISTRY
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = registry.get(&identity)
+                && entry.client.refers_to(client)
+                && let Some(other) = entry.index.upgrade()
+            {
+                drop(registry);
+                drop(guard);
+                if other.current.load().is_none() {
+                    drop(
+                        other
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()),
+                    );
+                }
+                return other;
+            }
+            registry.insert(
+                identity,
+                RegistryEntry {
+                    client: client.downgrade(),
+                    index: Arc::downgrade(&index),
+                },
+            );
+        }
+        index.attach_projection_observer(client);
+        if let Err(error) = index.hydrate_locked(&mut guard, client) {
+            index.degrade(&error);
+        }
+        drop(guard);
+        index
+    }
+
+    fn attach_projection_observer(self: &Arc<Self>, client: &Client) {
+        let weak = Arc::downgrade(self);
+        client.observe_projections(move |_changed, changed_keys, events| {
+            let Some(index) = weak.upgrade() else {
+                return false;
+            };
+            if index.needs_recovery.load(AtomicOrdering::Acquire) {
+                let mut backlog = index
+                    .backlog
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if index.needs_recovery.load(AtomicOrdering::Acquire) {
+                    backlog.record(changed_keys, events);
+                    return true;
+                }
+            }
+            let has_indexed_event = events.iter().any(is_indexed_event);
+            if changed_keys.is_empty() && !has_indexed_event {
+                return true;
+            }
+            let Some(client) = index.client.upgrade() else {
+                return false;
+            };
+            let mut guard = index
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // A panic here would unregister this observer and leave the index
+            // stale without marking it degraded, so it is caught and degrades.
+            let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                index.apply_projection_locked(&mut guard, &client, changed_keys, events)
+            }))
+            .unwrap_or(Err(Error::Rejected("session index projection panicked")));
+            drop(guard);
+            if let Err(error) = applied {
+                index.degrade(&error);
+            }
+            true
+        });
+    }
+
+    /// Marks the published snapshot as behind committed state. Readers get
+    /// [`recovering`] until the owned maintenance workflow, woken here,
+    /// rebuilds it with [`SessionIndex::recover_if_needed`].
+    fn degrade(&self, error: &Error) {
+        let first = {
+            let _backlog = self
+                .backlog
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            !self.needs_recovery.swap(true, AtomicOrdering::AcqRel)
+        };
+        if first {
+            tracing::warn!(
+                cause = cause(error),
+                "session index projection degraded; reads report recovering"
+            );
+        }
+        self.degraded_observers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|wake| wake());
+    }
+
+    /// Registers the workflow that recovers this index. `wake` runs on every
+    /// degradation (on the committing thread, so it must not block) and stays
+    /// registered while it returns `true`. It runs at once when the index is
+    /// already degraded.
+    pub fn on_degraded(&self, wake: impl Fn() -> bool + Send + Sync + 'static) {
+        if self.is_degraded() && !wake() {
+            return;
+        }
+        self.degraded_observers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Box::new(wake));
+    }
+
+    /// The current snapshot, or [`recovering`] while it is behind committed
+    /// state. A degraded index never serves its last published snapshot, and
+    /// a closed or fenced store reports its own error rather than absence.
+    pub fn snapshot(&self) -> Result<Arc<SessionIndexSnapshot>, Error> {
+        self.client.ensure_open()?;
+        if self.needs_recovery.load(AtomicOrdering::Acquire) {
+            return Err(recovering());
+        }
+        self.current.load_full().ok_or_else(recovering)
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.needs_recovery.load(AtomicOrdering::Acquire)
+    }
+
+    /// Rebuilds a degraded index from committed rows, then re-applies the
+    /// changes committed while it rebuilt. Commands are never replayed.
+    pub fn recover_if_needed(&self, client: &Client) -> Result<bool, Error> {
+        if !self.needs_recovery.load(AtomicOrdering::Acquire) && self.current.load().is_some() {
+            return Ok(false);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if !self.needs_recovery.load(AtomicOrdering::Acquire) && self.current.load().is_some() {
+            return Ok(false);
+        }
+        // Everything recorded so far committed before the rebuild snapshot.
+        *self
+            .backlog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Backlog::default();
+        self.hydrate_locked(&mut guard, client)?;
+        self.catch_up_locked(&mut guard, client)?;
+        Ok(true)
+    }
+
+    fn catch_up_locked(&self, guard: &mut (), client: &Client) -> Result<(), Error> {
+        for _ in 0..CATCH_UP_ROUNDS {
+            let pending = {
+                let mut backlog = self
+                    .backlog
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if backlog.is_empty() {
+                    self.needs_recovery.store(false, AtomicOrdering::Release);
+                    return Ok(());
+                }
+                std::mem::take(&mut *backlog)
+            };
+            if pending.overflowed {
+                self.hydrate_locked(guard, client)?;
+            } else {
+                self.apply_projection_locked(guard, client, &pending.keys, &pending.events)?;
+            }
+        }
+        Err(Error::Rejected(
+            "session index projection is still catching up with commits",
+        ))
+    }
+
+    /// Point lookup. While the projection recovers, this reads the committed
+    /// row instead, so command paths stay correct without serving a stale
+    /// entry.
+    pub fn get_cached(&self, id: &session::Id) -> Result<Option<Arc<SessionEntry>>, Error> {
+        match self.snapshot() {
+            Ok(snapshot) => Ok(snapshot.get(id.as_lossless()).cloned()),
+            Err(error) if is_recovering(&error) => {
+                if !self.support.session {
+                    return Ok(None);
+                }
+                let client = self.client.upgrade().ok_or(Error::Closed)?;
+                client
+                    .snapshot()?
+                    .get::<SessionTable>(&key(id.as_lossless()))?
+                    .map(|row| SessionEntry::from_row(&row).map(Arc::new))
+                    .transpose()
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn root_id_of(&self, id: &LosslessString) -> Result<Option<LosslessString>, Error> {
+        Ok(self.snapshot()?.root_id_of(id).cloned())
+    }
+
+    pub fn children_of(&self, parent_id: &LosslessString) -> Result<Vec<Arc<SessionEntry>>, Error> {
+        Ok(self.snapshot()?.children_of(parent_id))
+    }
+
+    /// Replaces one live source's Session set and republishes the prepared
+    /// activity when the set changed. It never reads the store, so producers
+    /// may call it while holding their own locks.
+    pub(crate) fn set_live(&self, kind: Live, source: u64, sessions: BTreeSet<LosslessString>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if !live.replace(kind, source, sessions) {
+            return;
+        }
+        let Some(current) = self.current.load_full() else {
+            return;
+        };
+        self.publish(
+            &live,
+            Some(&current),
+            (*current).clone(),
+            Touched::default(),
+            true,
+        );
+    }
+
+    /// Publishes `next`, derived from `base`, with its activity folded in.
+    /// Callers hold `live`, which orders publication with [`Self::set_live`].
+    fn publish(
+        &self,
+        live: &LiveSources,
+        base: Option<&SessionIndexSnapshot>,
+        mut next: SessionIndexSnapshot,
+        mut touched: Touched,
+        recompute: bool,
+    ) {
+        if let Some(current) = self.current.load_full() {
+            next.revision = next.revision.max(current.revision.saturating_add(1));
+        }
+        if recompute || next.activity.live_generation != live.generation {
+            let activity =
+                ActivityPartition::compute(&next.sessions, &next.status, &next.reviews, live);
+            if let Some(base) = base {
+                for id in base.activity.reclassified(&activity) {
+                    if let Some(entry) = next
+                        .sessions
+                        .by_id
+                        .get(&id)
+                        .or_else(|| base.sessions.by_id.get(&id))
+                    {
+                        touched.record(entry);
+                    }
+                }
+            }
+            next.activity = Arc::new(activity);
+        }
+        touched.apply(&mut next);
+        self.current.store(Some(Arc::new(next)));
+    }
+
+    fn hydrate_locked(&self, _guard: &mut (), client: &Client) -> Result<(), Error> {
+        let db_snap = client.snapshot()?;
+        let next_revision = self
+            .current
+            .load_full()
+            .map_or(1, |prev| prev.revision.saturating_add(1));
+        let next_active_order_revision = self.current.load_full().map_or(next_revision, |prev| {
+            prev.active_order_revision.saturating_add(1)
+        });
+
+        let mut sessions = SessionsPartition::default();
+        let mut orders = OrdersPartition::default();
+        let mut status = StatusPartition::default();
+        let mut reviews = ReviewsPartition::default();
+        let mut revisions = ScopedRevisions::default();
+
+        if self.support.session {
+            visit::<SessionTable>(&db_snap, |row| {
+                let entry = Arc::new(SessionEntry::from_row(&row)?);
+                let id = entry.info.id.as_lossless().clone();
+                if let Some(parent) = &entry.info.parent_id {
+                    insert_into_cow_set_map(
+                        &mut sessions.children_by_parent,
+                        parent.as_lossless().clone(),
+                        id.clone(),
+                    );
+                }
+                if entry.goal_active {
+                    status.active_goal_sessions.insert(id.clone());
+                }
+                orders.insert(&entry);
+                revisions
+                    .project_active_revision
+                    .insert(entry.info.project_id.as_lossless().clone(), next_revision);
+                revisions.directory_active_revision.insert(
+                    entry.info.location.directory.as_lossless().clone(),
+                    next_revision,
+                );
+                if let Some(normalized) = &entry.normalized_directory {
+                    revisions
+                        .normalized_directory_active_revision
+                        .insert(normalized.clone(), next_revision);
+                }
+                sessions.by_id.insert(id, entry);
+                Ok(())
+            })?;
+            sessions.rebuild_all_roots();
+        }
+
+        if self.support.task {
+            visit::<TaskTable>(&db_snap, |task| {
+                if is_active_task(&task) {
+                    status.active_tasks.insert(
+                        task.session_id.clone(),
+                        ActiveTask {
+                            session_id: task.session_id,
+                            parent_id: task.parent_id,
+                            state: task.state,
+                        },
+                    );
+                }
+                Ok(())
+            })?;
+        }
+
+        if self.support.pending {
+            visit::<PendingTable>(&db_snap, |row| {
+                status.insert_pending(row.id, row.session_id);
+                Ok(())
+            })?;
+        }
+
+        if self.support.notification {
+            load_undelivered_notifications(
+                &db_snap,
+                self.support.event,
+                &mut status.undelivered_notifications,
+                &mut status.lost_notifications,
+            )?;
+        }
+
+        if self.support.event && self.support.session {
+            let session_ids: Vec<LosslessString> = sessions.by_id.keys().cloned().collect();
+            for sid in &session_ids {
+                let (items, last_seq) = review_fold::fold_session(&db_snap, sid)?;
+                if !items.is_empty() {
+                    reviews.reviews_by_session.insert(
+                        sid.clone(),
+                        Arc::new(SessionReviews::from_items(items, last_seq)),
+                    );
+                }
+                if let Some(marker) = latest_execution_marker(&db_snap, sid)? {
+                    status.execution_markers.insert(sid.clone(), marker);
+                }
+            }
+            reviews.rebuild_aggregates(&sessions);
+            status.rebuild_all_failed_roots(&sessions);
+        }
+
+        if self.support.shell {
+            let mut lost_sids = BTreeSet::new();
+            visit::<ShellTable>(&db_snap, |row| {
+                if row.time_lost.is_none() {
+                    return Ok(());
+                }
+                let Some(sid) = row.session_id else {
+                    return Ok(());
+                };
+                let task_terminal = self.support.task
+                    && is_terminal_task(db_snap.get::<TaskTable>(&key(&sid))?.as_ref());
+                status.upsert_lost_shell_record(
+                    row.id,
+                    LostShellRecord {
+                        session_id: sid.clone(),
+                        start_seq: row.start_seq,
+                        task_terminal,
+                    },
+                );
+                lost_sids.insert(sid);
+                Ok(())
+            })?;
+            for sid in lost_sids {
+                status.reevaluate_lost_shells_for_session(&sessions, &sid);
+            }
+        }
+
+        status.recompute_lost_sessions();
+        status.recompute_durable_outstanding(&sessions);
+        drop(db_snap);
+
+        let snapshot = SessionIndexSnapshot {
+            boot_epoch: self.boot_epoch,
+            revision: next_revision,
+            active_order_revision: next_active_order_revision,
+            sessions: Arc::new(sessions),
+            orders: Arc::new(orders),
+            status: Arc::new(status),
+            reviews: Arc::new(reviews),
+            revisions: Arc::new(revisions),
+            activity: Arc::default(),
+        };
+        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        self.publish(&live, None, snapshot, Touched::default(), true);
+        Ok(())
+    }
+
+    fn apply_projection_locked(
+        &self,
+        guard: &mut (),
+        client: &Client,
+        changed_keys: &[(&'static str, Vec<u8>)],
+        events: &[Event],
+    ) -> Result<(), Error> {
+        let Some(existing) = self.current.load_full() else {
+            return self.hydrate_locked(guard, client);
+        };
+
+        let mut session_keys = BTreeSet::<&[u8]>::new();
+        let mut task_keys = BTreeSet::<&[u8]>::new();
+        let mut pending_keys = BTreeSet::<&[u8]>::new();
+        let mut notification_keys = BTreeSet::<&[u8]>::new();
+        let mut shell_keys = BTreeSet::<&[u8]>::new();
+        for (table, raw_key) in changed_keys {
+            if *table == SessionTable::NAME {
+                session_keys.insert(raw_key.as_slice());
+            } else if *table == TaskTable::NAME {
+                task_keys.insert(raw_key.as_slice());
+            } else if *table == PendingTable::NAME {
+                pending_keys.insert(raw_key.as_slice());
+            } else if *table == NotificationTable::NAME {
+                notification_keys.insert(raw_key.as_slice());
+            } else if *table == ShellTable::NAME {
+                shell_keys.insert(raw_key.as_slice());
+            }
+        }
+
+        let db_snap = if !changed_keys.is_empty() {
+            Some(client.snapshot()?)
+        } else {
+            None
+        };
+
+        let mut next = (*existing).clone();
+        next.revision = existing.revision.saturating_add(1);
+
+        let mut touched = Touched::default();
+        let mut roots_changed = false;
+        let mut durable_outstanding_dirty = false;
+        let mut lost_sessions_dirty = false;
+        let mut roots_for_failed_recompute = BTreeSet::<LosslessString>::new();
+        let mut lost_shell_sids_dirty = BTreeSet::<LosslessString>::new();
+        let mut sids_for_review_sync = Vec::<(
+            LosslessString,
+            Option<LosslessString>,
+            Option<Arc<SessionReviews>>,
+        )>::new();
+        let mut active_time_changed = Vec::<LosslessString>::new();
+
+        if !session_keys.is_empty() && self.support.session {
+            let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
+            let mut root_seeds = Vec::new();
+
+            for raw_key in session_keys {
+                let Some(sid) = decode_string_key(raw_key) else {
+                    continue;
+                };
+                match db_snap.get::<SessionTable>(raw_key)? {
+                    Some(row) => {
+                        let entry = Arc::new(SessionEntry::from_row(&row)?);
+                        let old = next.sessions.by_id.get(&sid).cloned();
+                        if old.as_ref().is_some_and(|o| o.same_content(&entry)) {
+                            continue;
+                        }
+                        let old_root = next.sessions.root_by_id.get(&sid).cloned();
+
+                        let order_keys_changed =
+                            old.as_ref().is_none_or(|o| o.order_keys_differ(&entry));
+                        let order_rev_changed =
+                            old.as_ref().is_none_or(|o| o.active_order_differs(&entry));
+                        let parent_changed = old
+                            .as_ref()
+                            .is_none_or(|o| o.info.parent_id != entry.info.parent_id);
+                        let archived_changed =
+                            old.as_ref().is_none_or(|o| o.archived != entry.archived);
+                        let goal_changed = old
+                            .as_ref()
+                            .is_none_or(|o| o.goal_active != entry.goal_active);
+                        let active_key_changed = old
+                            .as_ref()
+                            .is_some_and(|o| o.active_time_key() != entry.active_time_key());
+
+                        let sessions = Arc::make_mut(&mut next.sessions);
+                        sessions.by_id.insert(sid.clone(), Arc::clone(&entry));
+
+                        if parent_changed {
+                            if let Some(old_parent) =
+                                old.as_ref().and_then(|o| o.info.parent_id.as_ref())
+                            {
+                                remove_from_cow_set_map(
+                                    &mut sessions.children_by_parent,
+                                    old_parent.as_lossless(),
+                                    &sid,
+                                );
+                            }
+                            if let Some(new_parent) = &entry.info.parent_id {
+                                insert_into_cow_set_map(
+                                    &mut sessions.children_by_parent,
+                                    new_parent.as_lossless().clone(),
+                                    sid.clone(),
+                                );
+                            }
+                            root_seeds.push(sid.clone());
+                            if let Some(root) = &old_root {
+                                roots_for_failed_recompute.insert(root.clone());
+                            }
+                        }
+
+                        if order_keys_changed {
+                            let orders = Arc::make_mut(&mut next.orders);
+                            if let Some(o) = &old {
+                                orders.remove(o);
+                            }
+                            orders.insert(&entry);
+                        }
+
+                        if order_rev_changed {
+                            if let Some(o) = &old {
+                                touched.record(o);
+                            }
+                            touched.record(&entry);
+                        }
+
+                        if goal_changed {
+                            let status = Arc::make_mut(&mut next.status);
+                            if entry.goal_active {
+                                status.active_goal_sessions.insert(sid.clone());
+                            } else {
+                                status.active_goal_sessions.remove(&sid);
+                            }
+                            durable_outstanding_dirty = true;
+                        }
+
+                        if active_key_changed {
+                            active_time_changed.push(sid.clone());
+                        }
+
+                        if archived_changed
+                            && let Some(existing_rev) =
+                                next.reviews.reviews_by_session.get(&sid).cloned()
+                        {
+                            sids_for_review_sync.push((sid.clone(), old_root, Some(existing_rev)));
+                        }
+
+                        if old.is_none() && next.status.lost_shells_by_session.contains_key(&sid) {
+                            lost_shell_sids_dirty.insert(sid);
+                        }
+                    }
+                    None => {
+                        let old_root = next.sessions.root_by_id.get(&sid).cloned();
+                        let old = if next.sessions.by_id.contains_key(&sid) {
+                            let sessions = Arc::make_mut(&mut next.sessions);
+                            let removed = sessions.by_id.remove(&sid);
+                            if let Some(o) = &removed
+                                && let Some(parent) = &o.info.parent_id
+                            {
+                                remove_from_cow_set_map(
+                                    &mut sessions.children_by_parent,
+                                    parent.as_lossless(),
+                                    &sid,
+                                );
+                            }
+                            removed
+                        } else {
+                            None
+                        };
+                        if let Some(o) = &old {
+                            Arc::make_mut(&mut next.orders).remove(o);
+                            touched.record(o);
+                            root_seeds.push(sid.clone());
+                            if let Some(root) = &old_root {
+                                roots_for_failed_recompute.insert(root.clone());
+                            }
+                        }
+
+                        let task_keys_to_remove: Vec<LosslessString> = next
+                            .status
+                            .active_tasks
+                            .iter()
+                            .filter(|(k, task)| *k == &sid || task.parent_id == sid)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let notice_keys_to_remove: Vec<LosslessString> = next
+                            .status
+                            .undelivered_notifications
+                            .iter()
+                            .filter(|(_, notice)| {
+                                notice.parent_id == sid || notice.task_session_id == sid
+                            })
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let status_needs_cleanup = next.status.active_goal_sessions.contains(&sid)
+                            || next.status.pending_sessions.contains(&sid)
+                            || next.status.execution_markers.contains_key(&sid)
+                            || next.status.failed_roots.contains(&sid)
+                            || !task_keys_to_remove.is_empty()
+                            || !notice_keys_to_remove.is_empty();
+                        if status_needs_cleanup {
+                            let status = Arc::make_mut(&mut next.status);
+                            if status.active_goal_sessions.remove(&sid) {
+                                durable_outstanding_dirty = true;
+                            }
+                            if status.remove_all_pending_for_session(&sid) {
+                                durable_outstanding_dirty = true;
+                            }
+                            for k in task_keys_to_remove {
+                                status.active_tasks.remove(&k);
+                                durable_outstanding_dirty = true;
+                            }
+                            for k in notice_keys_to_remove {
+                                status.undelivered_notifications.remove(&k);
+                                if status.lost_notifications.remove(&k).is_some() {
+                                    lost_sessions_dirty = true;
+                                }
+                                durable_outstanding_dirty = true;
+                            }
+                            status.execution_markers.remove(&sid);
+                            status.failed_roots.remove(&sid);
+                        }
+                        if next.status.lost_shells_by_session.contains_key(&sid) {
+                            lost_shell_sids_dirty.insert(sid.clone());
+                        }
+
+                        let reviews_needs_cleanup =
+                            next.reviews.reviews_by_session.contains_key(&sid)
+                                || next.reviews.roots_with_open_reviews.contains(&sid)
+                                || next.reviews.roots_with_any_open_reviews.contains(&sid);
+                        if reviews_needs_cleanup {
+                            let reviews = Arc::make_mut(&mut next.reviews);
+                            let old_rev = reviews.reviews_by_session.remove(&sid);
+                            if old_rev.is_some() {
+                                sids_for_review_sync.push((sid.clone(), old_root, old_rev));
+                            }
+                            reviews.roots_with_open_reviews.remove(&sid);
+                            reviews.open_reviews_by_root.remove(&sid);
+                            reviews.roots_with_any_open_reviews.remove(&sid);
+                        }
+                    }
+                }
+            }
+
+            if !root_seeds.is_empty() {
+                roots_changed = true;
+                let sessions = Arc::make_mut(&mut next.sessions);
+                let root_changes = sessions.recompute_roots_for_subtree(root_seeds);
+                for (member_id, old_root, new_root) in root_changes {
+                    if let Some(root) = &old_root {
+                        roots_for_failed_recompute.insert(root.clone());
+                    }
+                    if let Some(root) = &new_root {
+                        roots_for_failed_recompute.insert(root.clone());
+                    }
+                    if let Some(existing_rev) =
+                        next.reviews.reviews_by_session.get(&member_id).cloned()
+                    {
+                        sids_for_review_sync.push((member_id, old_root, Some(existing_rev)));
+                    }
+                    if next.status.has_any_durable_sources() {
+                        durable_outstanding_dirty = true;
+                    }
+                }
+            }
+        }
+
+        if !task_keys.is_empty() && self.support.task {
+            let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
+            for raw_key in task_keys {
+                let Some(sid) = decode_string_key(raw_key) else {
+                    continue;
+                };
+                let row = db_snap.get::<TaskTable>(raw_key)?;
+                let terminal = is_terminal_task(row.as_ref());
+                match row {
+                    Some(task) if is_active_task(&task) => {
+                        Arc::make_mut(&mut next.status).active_tasks.insert(
+                            sid.clone(),
+                            ActiveTask {
+                                session_id: task.session_id,
+                                parent_id: task.parent_id,
+                                state: task.state,
+                            },
+                        );
+                        durable_outstanding_dirty = true;
+                    }
+                    _ => {
+                        if next.status.active_tasks.contains_key(&sid) {
+                            Arc::make_mut(&mut next.status).active_tasks.remove(&sid);
+                            durable_outstanding_dirty = true;
+                        }
+                    }
+                }
+                if let Some(shell_ids) = next.status.lost_shells_by_session.get(&sid) {
+                    let shell_ids: Vec<LosslessString> = shell_ids.iter().cloned().collect();
+                    let status = Arc::make_mut(&mut next.status);
+                    for shell_id in shell_ids {
+                        if let Some(rec) = status.lost_shell_records.get_mut(&shell_id) {
+                            rec.task_terminal = terminal;
+                        }
+                    }
+                    lost_shell_sids_dirty.insert(sid);
+                }
+            }
+        }
+
+        if !pending_keys.is_empty() && self.support.pending {
+            let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
+            for raw_key in pending_keys {
+                let Some(pending_id) = decode_string_key(raw_key) else {
+                    continue;
+                };
+                match db_snap.get::<PendingTable>(raw_key)? {
+                    Some(row) => {
+                        Arc::make_mut(&mut next.status).insert_pending(row.id, row.session_id);
+                        durable_outstanding_dirty = true;
+                    }
+                    None => {
+                        if next.status.pending_by_id.contains_key(&pending_id) {
+                            Arc::make_mut(&mut next.status).remove_pending(&pending_id);
+                            durable_outstanding_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !notification_keys.is_empty() && self.support.notification {
+            let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
+            for raw_key in notification_keys {
+                let Some(notice_id) = decode_string_key(raw_key) else {
+                    continue;
+                };
+                match db_snap.get::<NotificationTable>(raw_key)? {
+                    Some(notice) if notice.delivered == 0 => {
+                        let is_lost = self.support.event
+                            && db_snap
+                                .get::<EventTable>(&key(&restart_lost_id(
+                                    &notice.task_session_id,
+                                    notice.revision,
+                                )))?
+                                .is_some();
+                        let status = Arc::make_mut(&mut next.status);
+                        status.undelivered_notifications.insert(
+                            notice.id.clone(),
+                            UndeliveredNotification {
+                                parent_id: notice.parent_id.clone(),
+                                task_session_id: notice.task_session_id,
+                                revision: notice.revision,
+                            },
+                        );
+                        durable_outstanding_dirty = true;
+                        if is_lost {
+                            status
+                                .lost_notifications
+                                .insert(notice.id, notice.parent_id);
+                            lost_sessions_dirty = true;
+                        } else if status.lost_notifications.remove(&notice.id).is_some() {
+                            lost_sessions_dirty = true;
+                        }
+                    }
+                    _ => {
+                        if next
+                            .status
+                            .undelivered_notifications
+                            .contains_key(&notice_id)
+                            || next.status.lost_notifications.contains_key(&notice_id)
+                        {
+                            let status = Arc::make_mut(&mut next.status);
+                            status.undelivered_notifications.remove(&notice_id);
+                            if status.lost_notifications.remove(&notice_id).is_some() {
+                                lost_sessions_dirty = true;
+                            }
+                            durable_outstanding_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !shell_keys.is_empty() && self.support.shell {
+            let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
+            for raw_key in shell_keys {
+                let Some(shell_id) = decode_string_key(raw_key) else {
+                    continue;
+                };
+                match db_snap.get::<ShellTable>(raw_key)? {
+                    Some(Shell {
+                        id,
+                        session_id: Some(sid),
+                        time_lost: Some(_),
+                        start_seq,
+                        ..
+                    }) => {
+                        let task_terminal = self.support.task
+                            && is_terminal_task(db_snap.get::<TaskTable>(&key(&sid))?.as_ref());
+                        Arc::make_mut(&mut next.status).upsert_lost_shell_record(
+                            id,
+                            LostShellRecord {
+                                session_id: sid.clone(),
+                                start_seq,
+                                task_terminal,
+                            },
+                        );
+                        lost_shell_sids_dirty.insert(sid);
+                    }
+                    _ => {
+                        if next.status.lost_shell_records.contains_key(&shell_id) {
+                            Arc::make_mut(&mut next.status).remove_lost_shell_record(&shell_id);
+                            lost_sessions_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (sid, old_root, old_rev) in sids_for_review_sync {
+            Arc::make_mut(&mut next.reviews).sync_session(
+                &next.sessions,
+                &sid,
+                old_root.as_ref(),
+                old_rev.as_deref(),
+            );
+        }
+
+        for event in events {
+            if is_restart_lost_event(event) {
+                let matched: Vec<(LosslessString, LosslessString)> = next
+                    .status
+                    .undelivered_notifications
+                    .iter()
+                    .filter(|(_, notice)| {
+                        notice.task_session_id == event.aggregate_id
+                            && restart_lost_id(&notice.task_session_id, notice.revision) == event.id
+                    })
+                    .map(|(nid, notice)| (nid.clone(), notice.parent_id.clone()))
+                    .collect();
+                if !matched.is_empty() {
+                    let status = Arc::make_mut(&mut next.status);
+                    for (nid, parent_id) in matched {
+                        status.lost_notifications.insert(nid, parent_id);
+                    }
+                    lost_sessions_dirty = true;
+                }
+            }
+
+            let Some(event_type) = event.type_.as_str() else {
+                continue;
+            };
+            if !next.sessions.by_id.contains_key(&event.aggregate_id) {
+                continue;
+            }
+            if review_fold::is_review_event(event_type)
+                && let Ok(session_id) = session::Id::new(event.aggregate_id.clone())
+            {
+                let reviews = Arc::make_mut(&mut next.reviews);
+                let old_rev = reviews.reviews_by_session.get(&event.aggregate_id).cloned();
+                let mut updated = old_rev
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| SessionReviews {
+                        items: BTreeMap::new(),
+                        last_seq: -1,
+                        open_count: 0,
+                    });
+                updated.apply_event(&session_id, event);
+                if updated.items.is_empty() {
+                    reviews.reviews_by_session.remove(&event.aggregate_id);
+                } else {
+                    reviews
+                        .reviews_by_session
+                        .insert(event.aggregate_id.clone(), Arc::new(updated));
+                }
+                let root = next.sessions.root_by_id.get(&event.aggregate_id);
+                reviews.sync_session(
+                    &next.sessions,
+                    &event.aggregate_id,
+                    root,
+                    old_rev.as_deref(),
+                );
+            } else if event_type == EXECUTION_STARTED || event_type == EXECUTION_FAILED {
+                let existing_marker = next.status.execution_markers.get(&event.aggregate_id);
+                let prev_started = existing_marker.map_or(-1, |m| m.last_started_seq);
+                let new_started = if event_type == EXECUTION_STARTED {
+                    prev_started.max(event.seq)
+                } else {
+                    prev_started
+                };
+                let marker_newer = existing_marker.is_none_or(|current| event.seq > current.seq);
+                if marker_newer || new_started != prev_started {
+                    let updated = if marker_newer {
+                        ExecutionMarker {
+                            seq: event.seq,
+                            created: event.created,
+                            id: event.id.clone(),
+                            failed: event_type == EXECUTION_FAILED,
+                            last_started_seq: new_started,
+                        }
+                    } else {
+                        let mut marker = existing_marker.expect("marker exists").clone();
+                        marker.last_started_seq = new_started;
+                        marker
+                    };
+                    Arc::make_mut(&mut next.status)
+                        .execution_markers
+                        .insert(event.aggregate_id.clone(), updated);
+                    if marker_newer
+                        && let Some(root) = next.sessions.root_by_id.get(&event.aggregate_id)
+                    {
+                        roots_for_failed_recompute.insert(root.clone());
+                    }
+                    if new_started != prev_started
+                        && next
+                            .status
+                            .lost_shells_by_session
+                            .contains_key(&event.aggregate_id)
+                    {
+                        lost_shell_sids_dirty.insert(event.aggregate_id.clone());
+                    }
+                }
+            }
+        }
+
+        if !roots_for_failed_recompute.is_empty() {
+            let status = Arc::make_mut(&mut next.status);
+            for root in &roots_for_failed_recompute {
+                status.recompute_failed_root(&next.sessions, root);
+            }
+        }
+
+        if !lost_shell_sids_dirty.is_empty() {
+            let status = Arc::make_mut(&mut next.status);
+            for sid in &lost_shell_sids_dirty {
+                if status.reevaluate_lost_shells_for_session(&next.sessions, sid) {
+                    lost_sessions_dirty = true;
+                }
+            }
+        }
+
+        if lost_sessions_dirty {
+            Arc::make_mut(&mut next.status).recompute_lost_sessions();
+        }
+
+        if durable_outstanding_dirty {
+            Arc::make_mut(&mut next.status).recompute_durable_outstanding(&next.sessions);
+        }
+
+        drop(db_snap);
+        let recompute = roots_changed
+            || !Arc::ptr_eq(&existing.status, &next.status)
+            || !Arc::ptr_eq(&existing.reviews, &next.reviews)
+            || active_time_changed.iter().any(|sid| {
+                existing.activity.running_roots.contains(sid)
+                    || existing.activity.waiting_roots.contains(sid)
+            });
+        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        self.publish(&live, Some(&existing), next, touched, recompute);
+        Ok(())
+    }
+}
+
+fn next_boot_epoch() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(seq)
+}
+
+fn is_indexed_event(event: &Event) -> bool {
+    if is_restart_lost_event(event) {
+        return true;
+    }
+    let Some(event_type) = event.type_.as_str() else {
+        return false;
+    };
+    review_fold::is_review_event(event_type)
+        || event_type == EXECUTION_STARTED
+        || event_type == EXECUTION_FAILED
+}
+
+fn is_restart_lost_event(event: &Event) -> bool {
+    event
+        .id
+        .as_str()
+        .is_some_and(|id| id.starts_with(RESTART_LOST_PREFIX))
+}
+
+fn restart_lost_id(task_session_id: &LosslessString, revision: i64) -> LosslessString {
+    format!(
+        "{RESTART_LOST_PREFIX}{}_{revision}",
+        lossless_text(task_session_id)
+    )
+    .into()
+}
+
+fn is_active_task(task: &Task) -> bool {
+    ACTIVE_TASKS
+        .iter()
+        .any(|state| task.state.as_str() == Some(*state))
+}
+
+fn is_terminal_task(task: Option<&Task>) -> bool {
+    task.is_some_and(|task| {
+        matches!(
+            task.state.as_str(),
+            Some("completed" | "failed" | "cancelled" | "lost")
+        )
+    })
+}
+
+fn load_undelivered_notifications(
+    snapshot: &Snapshot,
+    check_events: bool,
+    undelivered: &mut CowBTreeMap<LosslessString, UndeliveredNotification>,
+    lost: &mut CowBTreeMap<LosslessString, LosslessString>,
+) -> Result<(), Error> {
+    let prefix = tuple_key(&[KeyPart::I64(0)]);
+    let mut after = None;
+    loop {
+        let page = snapshot.index_range::<NotificationTable>(
+            "session_task_notification_delivery_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: PAGE,
+            },
+        )?;
+        let Some(last) = page.last() else {
+            return Ok(());
+        };
+        after = Some(last.cursor.clone());
+        for entry in page {
+            let notice = entry.record;
+            let is_lost = check_events
+                && snapshot
+                    .get::<EventTable>(&key(&restart_lost_id(
+                        &notice.task_session_id,
+                        notice.revision,
+                    )))?
+                    .is_some();
+            if is_lost {
+                lost.insert(notice.id.clone(), notice.parent_id.clone());
+            }
+            undelivered.insert(
+                notice.id,
+                UndeliveredNotification {
+                    parent_id: notice.parent_id,
+                    task_session_id: notice.task_session_id,
+                    revision: notice.revision,
+                },
+            );
+        }
+    }
+}
+
+fn latest_execution_marker(
+    snapshot: &Snapshot,
+    session_id: &LosslessString,
+) -> Result<Option<ExecutionMarker>, Error> {
+    let started = latest_event(snapshot, session_id, EXECUTION_STARTED)?;
+    let failed = latest_event(snapshot, session_id, EXECUTION_FAILED)?;
+    let last_started_seq = started.as_ref().map_or(-1, |event| event.seq);
+    let newest = match (started, failed) {
+        (Some(started), Some(failed)) => Some(if failed.seq > started.seq {
+            failed
+        } else {
+            started
+        }),
+        (started, failed) => started.or(failed),
+    };
+    Ok(newest.map(|event| ExecutionMarker {
+        seq: event.seq,
+        created: event.created,
+        id: event.id,
+        failed: event.type_.as_str() == Some(EXECUTION_FAILED),
+        last_started_seq,
+    }))
+}
+
+fn latest_event(
+    snapshot: &Snapshot,
+    session_id: &LosslessString,
+    type_: &str,
+) -> Result<Option<Event>, Error> {
+    let prefix = tuple_key(&[KeyPart::String(session_id), KeyPart::String(&type_.into())]);
+    Ok(snapshot
+        .index_range::<EventTable>(
+            "event_aggregate_type_seq_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Descending,
+                after: None,
+                limit: 1,
+            },
+        )?
+        .pop()
+        .map(|entry| entry.record))
+}
+
+fn visit<T: TableSpec>(
+    snapshot: &Snapshot,
+    mut visit: impl FnMut(T::Record) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = snapshot.scan::<T>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            PAGE,
+        )?;
+        let Some(last) = page.last() else {
+            return Ok(());
+        };
+        after = Some(T::primary_key(last));
+        for row in page {
+            visit(row)?;
+        }
+    }
+}
+
+fn decode_string_key(bytes: &[u8]) -> Option<LosslessString> {
+    let mut rest = bytes.strip_prefix(&[4])?;
+    let mut raw = Vec::new();
+    loop {
+        let (&byte, tail) = rest.split_first()?;
+        rest = tail;
+        if byte != 0 {
+            raw.push(byte);
+            continue;
+        }
+        let (&escaped, tail) = rest.split_first()?;
+        rest = tail;
+        match escaped {
+            0 => break,
+            255 => raw.push(0),
+            _ => return None,
+        }
+    }
+    if !rest.is_empty() || !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_be_bytes(*chunk))
+        .collect::<Vec<_>>();
+    Some(LosslessString::from_utf16(units))
+}
+
+fn insert_scope_order<K: Ord + Clone>(
+    map: &mut CowBTreeMap<K, ScopeOrders>,
+    scope: K,
+    entry: &SessionEntry,
+) {
+    if let Some(orders) = map.get_mut(&scope) {
+        orders.insert(entry);
+    } else {
+        let mut orders = ScopeOrders::default();
+        orders.insert(entry);
+        map.insert(scope, orders);
+    }
+}
+
+fn remove_scope_order<K: Ord + Clone>(
+    map: &mut CowBTreeMap<K, ScopeOrders>,
+    scope: &K,
+    entry: &SessionEntry,
+) {
+    let empty = if let Some(orders) = map.get_mut(scope) {
+        orders.remove(entry);
+        orders.is_empty()
+    } else {
+        return;
+    };
+    if empty {
+        map.remove(scope);
+    }
+}
+
+fn insert_into_cow_set_map(
+    map: &mut CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+    bucket: LosslessString,
+    id: LosslessString,
+) {
+    if let Some(set) = map.get_mut(&bucket) {
+        set.insert(id);
+    } else {
+        let mut set = CowBTreeSet::new();
+        set.insert(id);
+        map.insert(bucket, set);
+    }
+}
+
+fn remove_from_cow_set_map(
+    map: &mut CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+    bucket: &LosslessString,
+    id: &LosslessString,
+) {
+    let empty = if let Some(set) = map.get_mut(bucket) {
+        set.remove(id);
+        set.is_empty()
+    } else {
+        return;
+    };
+    if empty {
+        map.remove(bucket);
+    }
+}
+
+fn insert_ancestors_cow(
+    sessions: &SessionsPartition,
+    id: LosslessString,
+    out: &mut CowBTreeSet<LosslessString>,
+) {
+    let mut current = id;
+    while out.insert(current.clone()) {
+        match sessions
+            .by_id
+            .get(&current)
+            .and_then(|entry| entry.info.parent_id.as_ref())
+        {
+            Some(parent) => current = parent.as_lossless().clone(),
+            None => break,
+        }
+    }
+}
+
+fn entry_matches_list_query(
+    entry: &SessionEntry,
+    query: &Query,
+    pattern: Option<&LikePattern>,
+) -> bool {
+    let scoped = match &query.scope {
+        Scope::All => true,
+        Scope::Directory(directory) => entry.info.location.directory.as_lossless() == directory,
+        Scope::Project(project) => entry.info.project_id.as_lossless() == project,
+    };
+    let workspace = query
+        .workspace
+        .as_ref()
+        .filter(|workspace| !workspace.is_empty())
+        .is_none_or(|workspace| {
+            entry
+                .info
+                .location
+                .workspace_id
+                .as_ref()
+                .map(|id| id.as_lossless())
+                == Some(workspace)
+        });
+    let parent = match &query.parent {
+        None => true,
+        Some(Parent::Root) => entry.info.parent_id.is_none(),
+        Some(Parent::Child(parent)) => entry.info.parent_id.as_ref() == Some(parent),
+    };
+    let visible = query.background == Background::Include || !entry.is_dots_unattributed;
+    scoped
+        && workspace
+        && parent
+        && visible
+        && pattern.is_none_or(|pattern| pattern.matches(&entry.title_text))
+}
+
+fn compare_entry(entry: &SessionEntry, time: f64, id: &str) -> Ordering {
+    (entry.updated as f64)
+        .partial_cmp(&time)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| entry.id_text.as_str().cmp(id))
+}
+
+fn lossless_text(value: &LosslessString) -> String {
+    String::from_utf16_lossy(&value.code_units().collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::store::Service;
+    use std::thread;
+    use ycoding_schema::{ObjectEncoder, schema::Finite};
+    use ycoding_store::{
+        Metadata, Options, Store,
+        native::{self, DatabaseKind},
+        project::{Project, ProjectTable},
+        session::{NewEvent, Notification},
+    };
+
+    fn new_store() -> Store {
+        new_store_with_options(Options::core())
+    }
+
+    fn new_store_with_options(options: Options) -> Store {
+        let store = Store::disposable(
+            options,
+            native::catalog(DatabaseKind::Core),
+            Metadata::new([41; 16], 1),
+        )
+        .unwrap();
+        store
+            .submit(|tx| {
+                ProjectTable::insert(
+                    tx,
+                    &Project {
+                        id: "prj_idx".into(),
+                        worktree: "/work/idx".into(),
+                        vcs: None,
+                        name: Some("idx".into()),
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )?;
+                ProjectTable::insert(
+                    tx,
+                    &Project {
+                        id: "prj_other".into(),
+                        worktree: "/work/other".into(),
+                        vcs: None,
+                        name: Some("other".into()),
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store
+    }
+
+    fn create_event_in(
+        id: &str,
+        project: &str,
+        directory: &str,
+        parent: Option<&str>,
+        title: &str,
+        created: i64,
+    ) -> NewEvent {
+        let mut data = ObjectEncoder::new()
+            .field("sessionID", id)
+            .field("projectID", project)
+            .field(
+                "location",
+                &ObjectEncoder::new().field("directory", directory).finish(),
+            )
+            .field("title", title)
+            .field("created", &(created as f64));
+        if let Some(parent) = parent {
+            data = data.field("parentID", parent);
+        }
+        NewEvent {
+            id: format!("evt_create_{id}_{created}").as_str().into(),
+            aggregate_id: id.into(),
+            created,
+            type_: "session.created.2".into(),
+            data: data.finish(),
+        }
+    }
+
+    fn create_event(id: &str, parent: Option<&str>, title: &str, created: i64) -> NewEvent {
+        create_event_in(id, "prj_idx", "/work/idx", parent, title, created)
+    }
+
+    #[test]
+    fn decode_string_key_roundtrips_ascii_empty_null_and_surrogates() {
+        let cases = vec![
+            LosslessString::from(""),
+            LosslessString::from("ses_abc_123"),
+            LosslessString::from("with\0null\0bytes"),
+            LosslessString::from("emoji 🚀 café"),
+            LosslessString::from_utf16(vec![0x0061, 0xD800, 0x0062]),
+        ];
+        for original in cases {
+            let encoded = key(&original);
+            let decoded = decode_string_key(&encoded).expect("valid string key");
+            assert_eq!(decoded, original);
+        }
+        assert!(decode_string_key(&[]).is_none());
+        assert!(decode_string_key(&[2, 0, 0]).is_none());
+    }
+
+    #[compio::test]
+    async fn read_your_writes_and_shared_index_across_services() {
+        let store = new_store();
+        let service_a = Service::new(store.client());
+        let service_b = Service::new(store.client());
+
+        let initial = service_a.index_snapshot().unwrap();
+        assert!(initial.sessions.by_id.is_empty());
+
+        let root_id = session::Id::new("ses_idx_root").unwrap();
+        let child_id = session::Id::new("ses_idx_child").unwrap();
+        service_a
+            .create(create_event("ses_idx_root", None, "Root Alpha", 100))
+            .await
+            .unwrap();
+        assert_eq!(
+            service_b
+                .get_cached(&root_id)
+                .unwrap()
+                .unwrap()
+                .info
+                .title
+                .as_str(),
+            Some("Root Alpha")
+        );
+
+        service_a
+            .create(create_event(
+                "ses_idx_child",
+                Some("ses_idx_root"),
+                "Child Beta",
+                200,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            service_b.root_id_of(child_id.as_lossless()).unwrap(),
+            Some(root_id.as_lossless().clone())
+        );
+        assert_eq!(
+            service_b.children_of(root_id.as_lossless()).unwrap().len(),
+            1
+        );
+
+        // Direct non-event SessionTable update must also be visible immediately.
+        store
+            .submit(|tx| {
+                let mut row = tx
+                    .get::<SessionTable>(&key(&"ses_idx_root".into()))?
+                    .unwrap();
+                row.title = "Root Renamed".into();
+                row.time_updated = 300;
+                SessionTable::put(tx, &row)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(
+            service_b.get(&root_id).unwrap().unwrap().title.as_str(),
+            Some("Root Renamed")
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn indexed_pagination_and_deletion_invalidation() {
+        let store = new_store();
+        let service = Service::new(store.client());
+
+        for i in 1..=25 {
+            let id = format!("ses_page_{i:02}");
+            let title = format!("Session {i:02}");
+            service
+                .create(create_event(&id, None, &title, i * 10))
+                .await
+                .unwrap();
+        }
+
+        let first_page = service
+            .list(&Query {
+                order: Order::Descending,
+                limit: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        let first_ids: Vec<_> = first_page
+            .iter()
+            .map(|s| s.id.as_lossless().to_utf8().unwrap())
+            .collect();
+        assert_eq!(
+            first_ids,
+            [
+                "ses_page_25",
+                "ses_page_24",
+                "ses_page_23",
+                "ses_page_22",
+                "ses_page_21"
+            ]
+        );
+
+        let last = first_page.last().unwrap();
+        let second_page = service
+            .list(&Query {
+                order: Order::Descending,
+                limit: Some(5),
+                anchor: Some(session::ListAnchor {
+                    id: last.id.clone(),
+                    time: Finite::new(last.time.updated.epoch_millis() as f64).unwrap(),
+                    direction: "next".into(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let second_ids: Vec<_> = second_page
+            .iter()
+            .map(|s| s.id.as_lossless().to_utf8().unwrap())
+            .collect();
+        assert_eq!(
+            second_ids,
+            [
+                "ses_page_20",
+                "ses_page_19",
+                "ses_page_18",
+                "ses_page_17",
+                "ses_page_16"
+            ]
+        );
+
+        let prev_anchor = second_page.first().unwrap();
+        let back_page = service
+            .list(&Query {
+                order: Order::Descending,
+                limit: Some(5),
+                anchor: Some(session::ListAnchor {
+                    id: prev_anchor.id.clone(),
+                    time: Finite::new(prev_anchor.time.updated.epoch_millis() as f64).unwrap(),
+                    direction: "previous".into(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let back_ids: Vec<_> = back_page
+            .iter()
+            .map(|s| s.id.as_lossless().to_utf8().unwrap())
+            .collect();
+        assert_eq!(back_ids, first_ids);
+
+        // Open a review on ses_page_25, verify open_review_roots, then delete and verify invalidation.
+        service
+            .publish(NewEvent {
+                id: "evt_rvw_del_1".into(),
+                aggregate_id: "ses_page_25".into(),
+                created: 500,
+                type_: "session.review.deferred.1".into(),
+                data: ycoding_schema::parse_json(
+                    r#"{"sessionID":"ses_page_25","itemID":"rvw_del_1","kind":"question","reason":"defer_entry","origin":{"requestID":"frm_del"},"payload":{"type":"form","title":"Plan","fields":[{"key":"plan","type":"string","required":true}]}}"#,
+                )
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            service
+                .index_snapshot()
+                .unwrap()
+                .open_review_roots()
+                .contains(&"ses_page_25".into())
+        );
+
+        service
+            .remove(&session::Id::new("ses_page_25").unwrap())
+            .await
+            .unwrap();
+        let after_delete = service.index_snapshot().unwrap();
+        assert!(after_delete.get(&"ses_page_25".into()).is_none());
+        assert!(after_delete.root_id_of(&"ses_page_25".into()).is_none());
+        assert!(
+            !after_delete
+                .open_review_roots()
+                .contains(&"ses_page_25".into())
+        );
+        assert!(after_delete.open_reviews_all_unarchived().is_empty());
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn concurrent_lock_free_readers_observe_consistent_snapshots() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        service
+            .create(create_event("ses_conc_0", None, "Seed", 10))
+            .await
+            .unwrap();
+        let _ = service.index_snapshot().unwrap();
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let service = service.clone();
+                thread::spawn(move || {
+                    for _ in 0..64 {
+                        let snap = service.index_snapshot().unwrap();
+                        assert_eq!(
+                            snap.sessions.by_id.len(),
+                            snap.orders.global.by_updated.len()
+                        );
+                        assert_eq!(
+                            snap.sessions.by_id.len(),
+                            snap.orders.global.by_pinned.len()
+                        );
+                        assert_eq!(
+                            snap.sessions.by_id.len(),
+                            snap.orders.global.by_active_time.len()
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for i in 1..=16 {
+            let id = format!("ses_conc_{i}");
+            service
+                .create(create_event(&id, None, &id, 10 + i))
+                .await
+                .unwrap();
+        }
+
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert_eq!(service.index_snapshot().unwrap().sessions.by_id.len(), 17);
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn execution_marker_only_mutates_status_partition_and_preserves_siblings() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        service
+            .create(create_event("ses_part_1", None, "Partitioned", 100))
+            .await
+            .unwrap();
+        let before = service.index_snapshot().unwrap();
+
+        store
+            .submit(|tx| {
+                ycoding_store::session::append(
+                    tx,
+                    &NewEvent {
+                        id: "evt_exec_fail_1".into(),
+                        aggregate_id: "ses_part_1".into(),
+                        created: 110,
+                        type_: EXECUTION_FAILED.into(),
+                        data: ObjectEncoder::new()
+                            .field("sessionID", "ses_part_1")
+                            .field(
+                                "error",
+                                &ObjectEncoder::new()
+                                    .field("type", "interrupted")
+                                    .field("message", "stopped")
+                                    .finish(),
+                            )
+                            .finish(),
+                    },
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let after = service.index_snapshot().unwrap();
+
+        assert!(Arc::ptr_eq(&before.sessions, &after.sessions));
+        assert!(Arc::ptr_eq(&before.orders, &after.orders));
+        assert!(Arc::ptr_eq(&before.reviews, &after.reviews));
+        assert!(Arc::ptr_eq(&before.revisions, &after.revisions));
+        assert!(!Arc::ptr_eq(&before.status, &after.status));
+        assert!(after.status.failed_roots.contains(&"ses_part_1".into()));
+
+        service
+            .publish(NewEvent {
+                id: "evt_exec_start_2".into(),
+                aggregate_id: "ses_part_1".into(),
+                created: 120,
+                type_: EXECUTION_STARTED.into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", "ses_part_1")
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        let cleared = service.index_snapshot().unwrap();
+        assert!(Arc::ptr_eq(&after.sessions, &cleared.sessions));
+        assert!(Arc::ptr_eq(&after.orders, &cleared.orders));
+        assert!(!cleared.status.failed_roots.contains(&"ses_part_1".into()));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn lost_shells_and_notifications_update_incrementally() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        service
+            .create(create_event("ses_lost_root", None, "Lost Root", 100))
+            .await
+            .unwrap();
+        service
+            .create(create_event(
+                "ses_lost_child",
+                Some("ses_lost_root"),
+                "Lost Child",
+                105,
+            ))
+            .await
+            .unwrap();
+
+        store
+            .submit(|tx| {
+                ShellTable::insert(
+                    tx,
+                    &Shell {
+                        id: "shl_lost_1".into(),
+                        session_id: Some("ses_lost_root".into()),
+                        pid: 4242,
+                        process_started: None,
+                        owner_pid: 99,
+                        owner_started: "old".into(),
+                        notice_pending: 1,
+                        time_created: 100,
+                        time_lost: Some(110),
+                        start_seq: 0,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let snap = service.index_snapshot().unwrap();
+        assert!(snap.status.lost_shells.contains_key(&"shl_lost_1".into()));
+        assert!(snap.status.lost_sessions.contains(&"ses_lost_root".into()));
+
+        service
+            .publish(NewEvent {
+                id: "evt_start_after_loss".into(),
+                aggregate_id: "ses_lost_root".into(),
+                created: 130,
+                type_: EXECUTION_STARTED.into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", "ses_lost_root")
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        let snap = service.index_snapshot().unwrap();
+        assert!(!snap.status.lost_shells.contains_key(&"shl_lost_1".into()));
+        assert!(!snap.status.lost_sessions.contains(&"ses_lost_root".into()));
+
+        let model_doc =
+            ycoding_store::session::Document::from_domain(&ycoding_schema::model::Ref {
+                provider_id: ycoding_schema::provider::Id("openai".into()),
+                id: "gpt-5".into(),
+                variant: None,
+                profile: None,
+            })
+            .unwrap();
+        let source_doc = ycoding_store::session::Document::from_domain(
+            &ycoding_schema::tool_invocation::Source::External(
+                ycoding_schema::tool_invocation::ExternalSource {
+                    invocation_id: "inv_1".into(),
+                },
+            ),
+        )
+        .unwrap();
+        store
+            .submit(move |tx| {
+                TaskTable::insert(
+                    tx,
+                    &Task {
+                        session_id: "ses_lost_child".into(),
+                        parent_id: "ses_lost_root".into(),
+                        parent_assistant_message_id: None,
+                        tool_call_id: None,
+                        source: Some(source_doc),
+                        invocation_id: Some("inv_1".into()),
+                        input_id: "msg_child_1".into(),
+                        description: "child".into(),
+                        agent: "explore".into(),
+                        model: model_doc,
+                        prompt_digest: "0".repeat(64).into(),
+                        background: 1,
+                        delivery: "steer".into(),
+                        state: "lost".into(),
+                        progress: None,
+                        progress_time: None,
+                        question_id: None,
+                        question: None,
+                        question_data: None,
+                        question_time: None,
+                        attempt_started: 1,
+                        owner_pid: None,
+                        owner_started: None,
+                        revision: 2,
+                        time_created: 105,
+                        time_updated: 140,
+                        usage_anchor: None,
+                    },
+                )?;
+                ycoding_store::session::append(
+                    tx,
+                    &NewEvent {
+                        id: "evt_task_restart_lost_ses_lost_child_2".into(),
+                        aggregate_id: "ses_lost_child".into(),
+                        created: 140,
+                        type_: "session.task.updated.1".into(),
+                        data: ObjectEncoder::new()
+                            .field("sessionID", "ses_lost_child")
+                            .finish(),
+                    },
+                    None,
+                )?;
+                NotificationTable::insert(
+                    tx,
+                    &Notification {
+                        id: "ntf_lost_1".into(),
+                        task_session_id: "ses_lost_child".into(),
+                        parent_id: "ses_lost_root".into(),
+                        type_: "lost".into(),
+                        revision: 2,
+                        excerpt: None,
+                        delivered: 0,
+                        time_created: 140,
+                        time_delivered: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let snap = service.index_snapshot().unwrap();
+        assert!(
+            snap.status
+                .lost_notifications
+                .contains_key(&"ntf_lost_1".into())
+        );
+        assert!(snap.status.lost_sessions.contains(&"ses_lost_root".into()));
+
+        store
+            .submit(|tx| {
+                let mut notice = tx
+                    .get::<NotificationTable>(&key(&"ntf_lost_1".into()))?
+                    .unwrap();
+                notice.delivered = 1;
+                notice.time_delivered = Some(150);
+                NotificationTable::put(tx, &notice)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let snap = service.index_snapshot().unwrap();
+        assert!(snap.status.lost_notifications.is_empty());
+        assert!(!snap.status.lost_sessions.contains(&"ses_lost_root".into()));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn scoped_list_and_scope_revision_pruning() {
+        let store = new_store();
+        let service = Service::new(store.client());
+
+        service
+            .create(create_event_in(
+                "ses_p1_a",
+                "prj_idx",
+                "/work/idx",
+                None,
+                "Alpha Item",
+                100,
+            ))
+            .await
+            .unwrap();
+        service
+            .create(create_event_in(
+                "ses_p2_a",
+                "prj_other",
+                "/work/other",
+                None,
+                "Other Item",
+                200,
+            ))
+            .await
+            .unwrap();
+
+        let p2_only = service
+            .list(&Query {
+                scope: Scope::Project("prj_other".into()),
+                search: Some("other".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(p2_only.len(), 1);
+        assert_eq!(p2_only[0].id.as_lossless().as_str(), Some("ses_p2_a"));
+
+        let snap = service.index_snapshot().unwrap();
+        let p1_rev = snap.project_active_revision(&"prj_idx".into());
+        assert!(snap.project_active_revision(&"prj_other".into()) > 0);
+
+        service
+            .remove(&session::Id::new("ses_p2_a").unwrap())
+            .await
+            .unwrap();
+        let after = service.index_snapshot().unwrap();
+        assert_eq!(after.project_active_revision(&"prj_idx".into()), p1_rev);
+        assert_eq!(after.project_active_revision(&"prj_other".into()), 0);
+        assert!(
+            !after
+                .revisions
+                .project_active_revision
+                .contains_key(&"prj_other".into())
+        );
+        assert!(!after.orders.by_project.contains_key(&"prj_other".into()));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn degraded_projection_serves_no_stale_reads_and_recovery_keeps_commits() {
+        let store = new_store_with_options(Options {
+            cache_bytes: 1024 * 1024,
+            queue_capacity: 16,
+            max_snapshots: 1,
+        });
+        let service = Service::new(store.client());
+        let a = session::Id::new("ses_fault_a").unwrap();
+        service
+            .create(create_event("ses_fault_a", None, "Before", 100))
+            .await
+            .unwrap();
+        let healthy = service.index_snapshot().unwrap().revision;
+        let retitle = |title: &'static str, time: i64| {
+            store
+                .submit(move |tx| {
+                    let mut row = tx
+                        .get::<SessionTable>(&key(&"ses_fault_a".into()))?
+                        .unwrap();
+                    row.title = title.into();
+                    row.time_updated = time;
+                    SessionTable::put(tx, &row)
+                })
+                .unwrap()
+        };
+
+        // Holding the only snapshot makes applying the next commit fail.
+        let held = store.snapshot().unwrap();
+        retitle("During", 200).await.unwrap();
+        assert!(service.index_is_degraded());
+        assert!(
+            service.index_snapshot().is_err(),
+            "a degraded index served its last published snapshot as current"
+        );
+        assert!(service.list(&Query::default()).is_err());
+        assert!(
+            service
+                .get_cached(&a)
+                .map_or(true, |entry| entry.unwrap().title_text != "Before"),
+            "a point lookup returned the stale entry"
+        );
+        drop(held);
+        assert_eq!(
+            service.get_cached(&a).unwrap().unwrap().title_text,
+            "During"
+        );
+
+        // Commits while degraded stay durable and survive recovery.
+        retitle("Again", 300).await.unwrap();
+        assert!(service.index_is_degraded());
+        assert!(service.recover_index_if_needed().unwrap());
+        assert!(!service.index_is_degraded());
+        let recovered = service.index_snapshot().unwrap();
+        assert!(recovered.revision > healthy);
+        assert_eq!(recovered.get(a.as_lossless()).unwrap().title_text, "Again");
+        drop(recovered);
+        assert!(!service.recover_index_if_needed().unwrap());
+
+        service
+            .create(create_event("ses_fault_c", None, "After", 400))
+            .await
+            .unwrap();
+        assert!(!service.index_is_degraded());
+        assert!(
+            service
+                .index_snapshot()
+                .unwrap()
+                .get(&"ses_fault_c".into())
+                .is_some()
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn degradation_wakes_recovery_and_commits_during_rebuild_are_caught_up() {
+        let store = new_store_with_options(Options {
+            cache_bytes: 1024 * 1024,
+            queue_capacity: 16,
+            max_snapshots: 1,
+        });
+        let service = Service::new(store.client());
+        let index = SessionIndex::for_client(&store.client());
+        let wakes = Arc::new(AtomicU64::new(0));
+        let counter = wakes.clone();
+        index.on_degraded(move || {
+            counter.fetch_add(1, AtomicOrdering::Relaxed);
+            true
+        });
+        service
+            .create(create_event("ses_race_a", None, "Before", 100))
+            .await
+            .unwrap();
+        assert_eq!(wakes.load(AtomicOrdering::Relaxed), 0);
+        let retitle = |title: &'static str, time: i64| {
+            store
+                .submit(move |tx| {
+                    let mut row = tx.get::<SessionTable>(&key(&"ses_race_a".into()))?.unwrap();
+                    row.title = title.into();
+                    row.time_updated = time;
+                    SessionTable::put(tx, &row)
+                })
+                .unwrap()
+        };
+
+        let held = store.snapshot().unwrap();
+        retitle("During", 200).await.unwrap();
+        assert_eq!(
+            wakes.load(AtomicOrdering::Relaxed),
+            1,
+            "degradation must wake the recovery workflow before the write settles"
+        );
+        assert!(matches!(service.index_snapshot(), Err(error) if is_recovering(&error)));
+        assert!(matches!(service.list(&Query::default()), Err(error) if is_recovering(&error)));
+        drop(held);
+        retitle("Degraded", 300).await.unwrap();
+        assert_eq!(wakes.load(AtomicOrdering::Relaxed), 1);
+
+        // Recovery rebuilds from a snapshot; a commit lands before it publishes.
+        let client = store.client();
+        let mut guard = index.state.lock().unwrap();
+        *index.backlog.lock().unwrap() = Backlog::default();
+        index.hydrate_locked(&mut guard, &client).unwrap();
+        retitle("Raced", 400).wait().unwrap();
+        assert!(index.is_degraded());
+        index.catch_up_locked(&mut guard, &client).unwrap();
+        drop(guard);
+
+        assert!(!index.is_degraded());
+        assert_eq!(
+            index
+                .snapshot()
+                .unwrap()
+                .get(&"ses_race_a".into())
+                .unwrap()
+                .title_text,
+            "Raced"
+        );
+        let late = Arc::new(AtomicU64::new(0));
+        let observed = late.clone();
+        index.on_degraded(move || {
+            observed.fetch_add(1, AtomicOrdering::Relaxed);
+            false
+        });
+        assert_eq!(late.load(AtomicOrdering::Relaxed), 0);
+        drop(index);
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn a_closed_or_fenced_store_is_unavailable_not_absent() {
+        for fence in [true, false] {
+            let store = new_store();
+            let service = Service::new(store.client());
+            service
+                .create(create_event("ses_kept", None, "Kept", 100))
+                .await
+                .unwrap();
+            let kept = session::Id::new("ses_kept").unwrap();
+            let unknown = session::Id::new("ses_unknown").unwrap();
+            assert!(service.get(&kept).unwrap().is_some());
+            assert!(service.get(&unknown).unwrap().is_none());
+            let open = if fence {
+                let failure = store
+                    .submit(|_| -> Result<(), Error> { panic!("synthetic writer failure") })
+                    .unwrap()
+                    .wait();
+                assert!(matches!(failure, Err(Error::WriterPanicked)));
+                Some(store)
+            } else {
+                store.shutdown().unwrap();
+                None
+            };
+            let unavailable = |error: &Error| {
+                if fence {
+                    matches!(error, Error::WriterFenced)
+                } else {
+                    matches!(error, Error::Closed)
+                }
+            };
+            for id in [&kept, &unknown] {
+                let read = service.get(id);
+                assert!(read.as_ref().is_err_and(unavailable), "{read:?}");
+            }
+            assert!(
+                service
+                    .index_snapshot()
+                    .is_err_and(|error| unavailable(&error))
+            );
+            assert!(
+                service
+                    .list(&Query::default())
+                    .is_err_and(|error| unavailable(&error))
+            );
+            if let Some(store) = open {
+                store.shutdown().unwrap();
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn live_sources_reclassify_prepared_activity_and_scope_revisions() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        for (id, project, directory, parent, created) in [
+            ("ses_live_root", "prj_idx", "/work/idx", None, 100),
+            (
+                "ses_live_child",
+                "prj_idx",
+                "/work/idx",
+                Some("ses_live_root"),
+                200,
+            ),
+            ("ses_live_other", "prj_other", "/work/other", None, 300),
+        ] {
+            service
+                .create(create_event_in(id, project, directory, parent, id, created))
+                .await
+                .unwrap();
+        }
+        let root = LosslessString::from("ses_live_root");
+        let child = LosslessString::from("ses_live_child");
+        let other = LosslessString::from("ses_live_other");
+        let project = LosslessString::from("prj_idx");
+        let unrelated = LosslessString::from("prj_other");
+        let before = service.index_snapshot().unwrap();
+        assert!(before.activity.running.is_empty());
+
+        let running = service.live_source(Live::Running);
+        running.publish(BTreeSet::from([child.clone()]));
+        let started = service.index_snapshot().unwrap();
+        assert!(started.revision > before.revision);
+        assert!(started.active_order_revision > before.active_order_revision);
+        assert!(
+            started.project_active_revision(&project) > before.project_active_revision(&project)
+        );
+        assert_eq!(
+            started.project_active_revision(&unrelated),
+            before.project_active_revision(&unrelated)
+        );
+        assert!(started.activity.running.contains(&child));
+        assert!(started.activity.running.contains(&root));
+        assert!(started.activity.owed.contains(&root));
+        assert!(started.activity.running_roots.contains(&root));
+        assert_eq!(
+            started
+                .activity
+                .running_roots_by_active
+                .iter()
+                .map(|key| key.id().clone())
+                .collect::<Vec<_>>(),
+            vec![root.clone()]
+        );
+        assert!(started.activity.waiting_roots.is_empty());
+
+        running.publish(BTreeSet::from([child.clone()]));
+        assert_eq!(service.index_snapshot().unwrap().revision, started.revision);
+
+        let waiting = service.live_source(Live::Waiting);
+        waiting.publish(BTreeSet::from([other.clone()]));
+        let asked = service.index_snapshot().unwrap();
+        assert!(asked.activity.waiting_roots.contains(&other));
+        assert!(
+            asked.project_active_revision(&unrelated) > started.project_active_revision(&unrelated)
+        );
+        assert_eq!(
+            asked.project_active_revision(&project),
+            started.project_active_revision(&project)
+        );
+
+        service
+            .create(create_event_in(
+                "ses_live_late",
+                "prj_idx",
+                "/work/idx",
+                None,
+                "late",
+                400,
+            ))
+            .await
+            .unwrap();
+        let committed = service.index_snapshot().unwrap();
+        assert!(committed.activity.running_roots.contains(&root));
+        assert!(committed.activity.waiting_roots.contains(&other));
+
+        drop(running);
+        drop(waiting);
+        let settled = service.index_snapshot().unwrap();
+        assert!(settled.activity.running.is_empty());
+        assert!(settled.activity.owed.is_empty());
+        assert!(settled.activity.waiting_roots.is_empty());
+        assert!(
+            settled.project_active_revision(&project) > committed.project_active_revision(&project)
+        );
+        assert!(
+            settled.project_active_revision(&unrelated)
+                > committed.project_active_revision(&unrelated)
+        );
+        drop((before, started, asked, committed, settled));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn tracked_writes_republish_their_live_set() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        service
+            .create(create_event("ses_tracked", None, "tracked", 100))
+            .await
+            .unwrap();
+        let root = LosslessString::from("ses_tracked");
+        let pending = super::super::activity::Tracked::new(BTreeSet::<LosslessString>::new());
+        let source = service.live_source(Live::Waiting);
+        pending.bind(move |sessions| source.publish(sessions.clone()));
+        pending.lock().unwrap().insert(root.clone());
+        let asked = service.index_snapshot().unwrap();
+        assert!(asked.activity.waiting_roots.contains(&root));
+        assert_eq!(pending.lock().unwrap().len(), 1);
+        assert_eq!(service.index_snapshot().unwrap().revision, asked.revision);
+        pending.lock().unwrap().remove(&root);
+        assert!(
+            service
+                .index_snapshot()
+                .unwrap()
+                .activity
+                .waiting_roots
+                .is_empty()
+        );
+        drop((asked, pending));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn weak_projection_observer_does_not_leak_session_index() {
+        let store = new_store();
+        let index = SessionIndex::for_client(&store.client());
+        let first_epoch = index.snapshot().unwrap().boot_epoch;
+        let weak = Arc::downgrade(&index);
+        drop(index);
+        assert!(weak.upgrade().is_none());
+
+        let recreated = SessionIndex::for_client(&store.client());
+        let second_epoch = recreated.snapshot().unwrap().boot_epoch;
+        assert_ne!(first_epoch, second_epoch);
+        drop(recreated);
+        store.shutdown().unwrap();
+    }
+}

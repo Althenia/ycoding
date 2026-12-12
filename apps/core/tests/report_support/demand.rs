@@ -6,27 +6,9 @@ pub fn prepare(
     inputs: &[ycoding_schema::provider_request::ReportInput],
 ) -> Result<(), ycoding_core::ycoding_store::Error> {
     let sessions = ycoding_core::session::store::Service::new(client.clone());
-    let summary = match scope {
-        Some(scope) => sessions.usage(scope),
-        None => sessions.usage_all(),
-    }
-    .map(|_| ());
-    let reports = inputs.iter().map(|input| {
-        match scope {
-            Some(scope) => sessions.usage_report(scope, input),
-            None => sessions.usage_report_all(input),
-        }
-        .map(|_| ())
-    });
-    for result in std::iter::once(summary).chain(reports) {
-        match result {
-            Ok(())
-            | Err(ycoding_core::ycoding_store::Error::Domain {
-                kind: "Usage.PreparedUnavailable",
-                ..
-            }) => {}
-            Err(error) => return Err(error),
-        }
+    sessions.request_usage(scope, None)?;
+    for input in inputs {
+        sessions.request_usage(scope, Some(input))?;
     }
     client
         .analytics()

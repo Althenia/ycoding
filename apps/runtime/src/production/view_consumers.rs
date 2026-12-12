@@ -9,6 +9,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use ycoding_core::session::index::SessionIndex;
 use ycoding_core::ycoding_store::{
     Client, Error, TableSpec,
     analytics::facts::{self, Consumed, Retirement},
@@ -31,23 +32,46 @@ impl ViewConsumers {
     pub(super) fn start(client: Client, ready: Option<watch::Receiver<bool>>) -> Option<Self> {
         let stopped = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(WaitQueue::new());
+        let cursor_advanced = Arc::new(AtomicBool::new(false));
         let (wake, incoming) = mpsc::sync_channel(1);
         let signal = wake.clone();
         let live = stopped.clone();
+        let cursor_flag = cursor_advanced.clone();
         client.observe_commits(move |tables| {
-            if tables.contains(&facts::FactTable::NAME)
+            let cursor = tables.contains(&facts::CursorTable::NAME);
+            if cursor {
+                cursor_flag.store(true, Ordering::Release);
+            }
+            if cursor
+                || tables.contains(&facts::FactTable::NAME)
                 || tables.contains(&facts::BackfillTable::NAME)
             {
                 let _ = signal.try_send(());
             }
             !live.load(Ordering::Acquire)
         });
+        let session_index = SessionIndex::for_client(&client);
+        let signal = wake.clone();
+        let live = stopped.clone();
+        session_index.on_degraded(move || {
+            let _ = signal.try_send(());
+            !live.load(Ordering::Acquire)
+        });
         let live = stopped.clone();
         let halt = shutdown.clone();
         let task = match std::thread::Builder::new()
             .name("ycoding-view-consumers".into())
-            .spawn(move || run(client, live, halt, incoming, ready))
-        {
+            .spawn(move || {
+                run(
+                    client,
+                    session_index,
+                    live,
+                    halt,
+                    cursor_advanced,
+                    incoming,
+                    ready,
+                )
+            }) {
             Ok(task) => task,
             Err(error) => {
                 stopped.store(true, Ordering::Release);
@@ -82,8 +106,10 @@ impl Drop for ViewConsumers {
 
 fn run(
     client: Client,
+    session_index: Arc<SessionIndex>,
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
+    cursor_advanced: Arc<AtomicBool>,
     incoming: mpsc::Receiver<()>,
     ready: Option<watch::Receiver<bool>>,
 ) {
@@ -116,44 +142,96 @@ fn run(
         (usage_cells::CONSUMER, usage_cells::consume),
     ];
     let mut maintenance = Instant::now();
+    let mut blocked_until: Option<Instant> = None;
     let mut reclaimed_rows = false;
+    let mut retired_since_log = 0usize;
     while !stopped.load(Ordering::Acquire) {
         let mut behind = false;
+        let mut advanced = false;
         let mut failed = false;
         for (name, consume) in &consumers {
             match consume(&client) {
-                Ok(consumed) => behind |= consumed.changed || consumed.position.behind() > 0,
+                Ok(consumed) => {
+                    advanced |= consumed.changed;
+                    behind |= consumed.changed || consumed.position.behind() > 0;
+                }
                 Err(error) => {
                     failed = true;
                     tracing::error!("view consumer {name} failed ({error:?})");
                 }
             }
         }
-        if Instant::now() >= maintenance {
+        if session_index.is_degraded() {
+            match session_index.recover_if_needed(&client) {
+                Ok(true) => {
+                    tracing::info!("session index projection recovered");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    failed = true;
+                    tracing::error!(%error, "session index projection recovery failed");
+                }
+            }
+        }
+        let now = Instant::now();
+        let cursor_moved = cursor_advanced.swap(false, Ordering::AcqRel);
+        let can_retire = blocked_until.is_none_or(|until| now >= until);
+        if can_retire && (advanced || cursor_moved || now >= maintenance) {
+            blocked_until = None;
             match facts::retire_batch(
                 &client,
                 crate::ids::now_millis(),
                 ycoding_core::session::history_pruning::free_bytes,
             ) {
-                Ok(Retirement::Retired(_)) => {
+                Ok(Retirement::Retired(count)) => {
+                    retired_since_log = retired_since_log.saturating_add(count);
                     reclaimed_rows = true;
                     continue;
                 }
                 Ok(Retirement::Idle) => {
+                    if retired_since_log > 0 {
+                        tracing::debug!(
+                            retired = retired_since_log,
+                            "change journal facts retired"
+                        );
+                        retired_since_log = 0;
+                    }
                     if reclaimed_rows {
-                        match client.reclaim().and_then(|receipt| receipt.wait()) {
-                            Ok(()) => reclaimed_rows = false,
+                        match client
+                            .reclaim_compacted()
+                            .and_then(|receipt| receipt.wait())
+                        {
+                            Ok(true) => reclaimed_rows = false,
+                            Ok(false) => {
+                                tracing::debug!(
+                                    "change journal compaction deferred by active snapshot"
+                                );
+                            }
                             Err(error) => tracing::warn!(%error, "change journal reclaim failed"),
                         }
                     }
+                    maintenance = Instant::now() + IDLE;
                 }
                 Ok(Retirement::Blocked {
                     notice: Some(reason),
-                }) => tracing::warn!(%reason, "change journal retirement paused"),
-                Ok(Retirement::Blocked { notice: None }) => {}
-                Err(error) => tracing::error!(%error, "change journal retirement failed"),
+                }) => {
+                    tracing::warn!(%reason, "change journal retirement paused");
+                    let next = Instant::now() + IDLE;
+                    blocked_until = Some(next);
+                    maintenance = next;
+                }
+                Ok(Retirement::Blocked { notice: None }) => {
+                    let next = Instant::now() + IDLE;
+                    blocked_until = Some(next);
+                    maintenance = next;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "change journal retirement failed");
+                    let next = Instant::now() + RETRY;
+                    blocked_until = Some(next);
+                    maintenance = next;
+                }
             }
-            maintenance = Instant::now() + IDLE;
         }
         if behind && !failed {
             continue;

@@ -5,6 +5,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub const MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
@@ -112,7 +116,9 @@ pub async fn provision(root: &Path, pin: &Pin, base: Option<&str>) -> Result<Pat
         return Ok(dir);
     }
     let fail = |e: &dyn std::fmt::Display| Error::Provision(e.to_string());
-    fs::create_dir_all(&dir).map_err(|e| fail(&e))?;
+    crate::exec::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| fail(&e))?;
     let _ = compio::rustls::crypto::ring::default_provider().install_default();
     let client = crate::exec::http_client_builder()
         .use_rustls_default()
@@ -152,33 +158,85 @@ pub async fn provision(root: &Path, pin: &Pin, base: Option<&str>) -> Result<Pat
         }
         let mut stream = std::pin::pin!(response.bytes_stream());
         let part = dir.join(format!("{}.part", artifact.name));
-        let mut file = fs::File::create(&part).map_err(|e| fail(&e))?;
-        let mut context = Context::new(&SHA256);
-        let mut written = 0u64;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| fail(&e))?;
-            written += chunk.len() as u64;
-            if written > artifact.size {
-                let _ = fs::remove_file(&part);
+        let (chunk_tx, chunk_rx) = async_channel::bounded::<compio::bytes::Bytes>(8);
+        let commit = Arc::new(AtomicBool::new(false));
+        let writer_commit = commit.clone();
+        let writer_part = part.clone();
+        let writer_target = target.clone();
+        let artifact_name = artifact.name;
+        let writer = crate::exec::spawn_blocking(move || -> Result<(), Error> {
+            let mut file =
+                fs::File::create(&writer_part).map_err(|e| Error::Provision(e.to_string()))?;
+            let mut context = Context::new(&SHA256);
+            let mut written = 0u64;
+            while let Ok(chunk) = chunk_rx.recv_blocking() {
+                let bytes: &[u8] = chunk.as_ref();
+                written += bytes.len() as u64;
+                if written > expected_size {
+                    drop(file);
+                    let _ = fs::remove_file(&writer_part);
+                    return Err(Error::Provision(format!(
+                        "{artifact_name} exceeds its pinned size"
+                    )));
+                }
+                context.update(bytes);
+                if let Err(error) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = fs::remove_file(&writer_part);
+                    return Err(Error::Provision(error.to_string()));
+                }
+            }
+            if !writer_commit.load(Ordering::Acquire) {
+                drop(file);
+                let _ = fs::remove_file(&writer_part);
+                return Ok(());
+            }
+            if let Err(error) = file.sync_all() {
+                drop(file);
+                let _ = fs::remove_file(&writer_part);
+                return Err(Error::Provision(error.to_string()));
+            }
+            drop(file);
+            if written != expected_size || hex(context.finish().as_ref()) != expected_sha {
+                let _ = fs::remove_file(&writer_part);
                 return Err(Error::Provision(format!(
-                    "{} exceeds its pinned size",
-                    artifact.name
+                    "{artifact_name} failed integrity verification"
                 )));
             }
-            context.update(&chunk);
-            file.write_all(&chunk).map_err(|e| fail(&e))?;
+            if let Err(error) = fs::rename(&writer_part, &writer_target) {
+                let _ = fs::remove_file(&writer_part);
+                return Err(Error::Provision(error.to_string()));
+            }
+            Ok(())
+        });
+        let mut stream_error = None;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(chunk) => {
+                    if chunk_tx.send(chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    stream_error = Some(fail(&error));
+                    break;
+                }
+            }
         }
-        file.sync_all().map_err(|e| fail(&e))?;
-        if written != artifact.size || hex(context.finish().as_ref()) != artifact.sha256 {
-            let _ = fs::remove_file(&part);
-            return Err(Error::Provision(format!(
-                "{} failed integrity verification",
-                artifact.name
-            )));
+        if stream_error.is_none() {
+            commit.store(true, Ordering::Release);
         }
-        fs::rename(&part, &target).map_err(|e| fail(&e))?;
+        drop(chunk_tx);
+        let write_result = writer.await.map_err(|e| fail(&e))?;
+        if let Some(error) = stream_error {
+            let _ = crate::exec::fs::remove_file(&part).await;
+            return Err(error);
+        }
+        write_result?;
     }
-    fs::write(verified_marker(&dir), pin.revision).map_err(|e| fail(&e))?;
+    crate::exec::fs::write(verified_marker(&dir), pin.revision)
+        .await
+        .map_err(|e| fail(&e))?;
     Ok(dir)
 }
 

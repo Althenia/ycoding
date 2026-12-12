@@ -11,13 +11,7 @@ if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
     refs/tags/desktop-v*) target=desktop ;;
     refs/tags/web-v*) target=web ;;
     refs/tags/v*) target=full ;;
-    *)
-      if [[ -n ${RELEASE_DEFAULT_BRANCH:-} && ${GITHUB_REF:-} == "refs/heads/$RELEASE_DEFAULT_BRANCH" ]]; then
-        target=prepare
-      else
-        target=unknown
-      fi
-      ;;
+    *) target=unknown ;;
   esac
   if [[ $target == unknown && ${1:-} != --target ]]; then target=full; fi
 else
@@ -27,14 +21,6 @@ case $target in
   full) tag_prefix=v tag_notes=docs/releases suites='["types","web","cli","tui-project","tui-runtime"]' ;;
   desktop) tag_prefix=desktop-v tag_notes=docs/releases/desktop suites='["types","cli","tui-project","tui-runtime"]' ;;
   web) tag_prefix=web-v tag_notes=docs/releases/web suites='["types","web"]' ;;
-  prepare)
-    if [[ -z ${RELEASE_DEFAULT_BRANCH:-} || ${GITHUB_REF:-} != "refs/heads/$RELEASE_DEFAULT_BRANCH" ]]; then
-      echo 'Release cache preparation requires a run on the default branch' >&2
-      exit 1
-    fi
-    tag_prefix=v tag_notes=docs/releases
-    suites='[]'
-    ;;
   *) echo 'Invalid release target' >&2; exit 1 ;;
 esac
 if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
@@ -72,14 +58,10 @@ if [[ -z $version ]]; then
 fi
 
 [[ $version =~ $pattern ]] || { echo 'Invalid release version' >&2; exit 1; }
-if [[ ${GITHUB_EVENT_NAME:-} == push && $target != prepare && ${GITHUB_REF:-} != "refs/tags/$prefix$version" ]]; then
+if [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} != "refs/tags/$prefix$version" ]]; then
   echo 'Release version does not match the pushed tag' >&2
   exit 1
 fi
 notes="$notes_dir/v$version.md"
-if [[ $target == prepare && -n ${REQUESTED_RELEASE_VERSION:-} ]]; then
-  desktop_notes="docs/releases/desktop/v$version.md"
-  if [[ -f $desktop_notes && -s $desktop_notes ]]; then notes=$desktop_notes; fi
-fi
 [[ -f $notes && -s $notes ]] || { printf 'Missing or empty release notes: %s\n' "$notes" >&2; exit 1; }
 printf 'RELEASE_VERSION=%s\nYCODING_VERSION=%s\n' "$version" "$version" >> "$GITHUB_ENV"

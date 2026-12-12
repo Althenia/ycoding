@@ -217,12 +217,15 @@ impl Launcher for ServiceLaunch {
             let directory = request.parent().unwrap().to_path_buf();
             let first = self.0.launches.lock().unwrap().is_empty();
             self.0.launches.lock().unwrap().push(directory.clone());
-            let listener = compio::net::UnixListener::bind(directory.join("computer-use.sock"))
-                .await
-                .unwrap();
+            let socket_path = directory.join("computer-use.sock");
+            let (bound_tx, bound_rx) = futures_channel::oneshot::channel();
             let fixture = self.0.clone();
-            self.0.tasks.lock().unwrap().push(ycoding_core::exec::spawn(async move {
+            self.0.tasks.lock().unwrap().push(ycoding_core::exec::spawn_local(async move {
                 use compio::{BufResult, io::{AsyncReadExt, AsyncWriteExt}};
+                let listener = compio::net::UnixListener::bind(socket_path)
+                    .await
+                    .unwrap();
+                let _ = bound_tx.send(());
                 let behavior = if first || fixture.behavior == Behavior::InvalidResult { fixture.behavior } else { Behavior::Normal };
                 let mut disconnected = false;
                 let mut rpc_failed = false;
@@ -287,6 +290,7 @@ impl Launcher for ServiceLaunch {
                     }
                 }
             }));
+            bound_rx.await.unwrap();
             Ok(())
         })
     }

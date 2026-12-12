@@ -1106,6 +1106,7 @@ async fn session_exists(
                 && !matches!(
                     operation,
                     "session.archive"
+                        | "session.active"
                         | "session.usage"
                         | "session.usageReport"
                         | "session.promptCosts"
@@ -1148,7 +1149,7 @@ pub(crate) fn storage_read(operation: &str) -> bool {
 }
 
 impl Failure {
-    fn payload(self, descriptor: &v5::OperationDescriptor) -> v5::TypedPayload {
+    pub(crate) fn payload(self, descriptor: &v5::OperationDescriptor) -> v5::TypedPayload {
         if descriptor
             .error_types
             .contains(&v5::ConnectorError::full_name())
@@ -1785,14 +1786,17 @@ mod reserved_context_tests {
         frame
     }
 
-    fn valid(payload: &[u8]) -> bool {
+    fn accepted(payload: &[u8]) -> [bool; 2] {
         let dispatcher = Dispatcher::new(ycoding_protocol::OPERATIONS.clone());
         let entry = dispatcher
             .entries
             .values()
             .find(|entry| entry.descriptor.diagnostic_name == "session.prompt")
             .unwrap();
-        ycoding_protocol::validate_binary(&entry.descriptor.request_type, payload).is_ok()
+        [
+            ycoding_protocol::validate_binary(&entry.descriptor.request_type, payload).is_ok(),
+            ycoding_protocol::validate_compatible(&entry.descriptor.request_type, payload).is_ok(),
+        ]
     }
 
     fn reaches_context(name: &str, seen: &mut BTreeSet<String>) -> bool {
@@ -1813,7 +1817,7 @@ mod reserved_context_tests {
 
     #[test]
     fn the_reserved_prompt_field_rejects_any_supplied_context_and_the_context_free_prompt_passes() {
-        assert!(valid(&prompt(None)));
+        assert_eq!(accepted(&prompt(None)), [true, true]);
         let long = wire(&format!("relay-frame-7-{}", "x".repeat(130)), "epoch-gate");
         assert!(Message::encode_to_vec(&long).len() > 127);
         for forged in [
@@ -1821,7 +1825,7 @@ mod reserved_context_tests {
             wire("relay-frame-8", "epoch-other"),
             long,
         ] {
-            assert!(!valid(&prompt(Some(&forged))));
+            assert_eq!(accepted(&prompt(Some(&forged))), [false, false]);
         }
     }
 

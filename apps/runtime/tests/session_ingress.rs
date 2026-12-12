@@ -1243,7 +1243,7 @@ async fn generate_returns_typed_text_without_admitting_or_mutating_transcript() 
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let provider = ycoding_core::exec::spawn(async move {
+    let provider = ycoding_core::exec::spawn_local(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
         let mut buffer = Vec::with_capacity(4096);

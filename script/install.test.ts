@@ -854,6 +854,32 @@ exec /bin/mv "$@"
     expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
   })
 
+  test("--check prints the verified installed version and the selected release without downloading or installing", async () => {
+    const fresh = await nativeInstallFixture()
+    const none = await runInstaller(fresh, { YCODING_VERSION: "" }, ["--check"])
+    expect(none.exitCode, none.stderr).toBe(0)
+    expect(none.stdout).toBe("- 0.13.1\n")
+    expect(await releaseRequests(fresh)).toEqual([releaseListURL])
+    expect(await readdir(fresh.home)).toEqual([".zshrc"])
+
+    const f = await splitInstallFixture()
+    const install = path.join(f.home, ".local/bin")
+    expect((await f.run()).exitCode).toBe(0)
+    const listing = (await readdir(install)).sort()
+    await writeFile(path.join(f.fixture, "requests"), "")
+    const pinned = await runInstaller(f, { YCODING_VERSION: "0.13.1" }, ["--check"])
+    expect(pinned.exitCode, pinned.stderr).toBe(0)
+    expect(pinned.stdout).toBe("0.14.0 0.13.1\n")
+    expect(await Bun.file(path.join(f.fixture, "requests")).text()).toBe("")
+    expect((await readdir(install)).sort()).toEqual(listing)
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(splitReceipt)
+
+    await writeExecutable(path.join(install, "ycoding"), "#!/bin/sh\nexit 0\n")
+    const tampered = await runInstaller(f, { YCODING_VERSION: "0.14.0" }, ["--check"])
+    expect(tampered.exitCode, tampered.stderr).toBe(0)
+    expect(tampered.stdout).toBe("- 0.14.0\n")
+  })
+
   test("rejects an unsupported argument instead of installing less than asked", async () => {
     const fixture = await setup()
     const result = await runInstaller(fixture, {}, ["--ofice"])

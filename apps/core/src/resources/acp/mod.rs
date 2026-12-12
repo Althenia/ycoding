@@ -114,12 +114,19 @@ pub(crate) struct CapacityInspection {
     pub capacities: BTreeMap<String, i64>,
 }
 
+async fn launchable(spawn: &Spawn) -> bool {
+    spawn.executable.is_absolute()
+        && spawn.cwd.is_absolute()
+        && crate::exec::fs::metadata(&spawn.executable)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        && crate::exec::fs::metadata(&spawn.cwd)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+}
+
 async fn start(spawn: &Spawn) -> Result<(process::Process, client::Client), Error> {
-    if !spawn.executable.is_absolute()
-        || !spawn.executable.is_file()
-        || !spawn.cwd.is_absolute()
-        || !spawn.cwd.is_dir()
-    {
+    if !launchable(spawn).await {
         return Err(Error::Startup);
     }
     let mut command = compio::process::Command::new(&spawn.executable);
@@ -782,11 +789,7 @@ impl Host {
         &self,
         context: &crate::tools::context::Context,
     ) -> Result<Connected, Error> {
-        if !self.spawn.executable.is_absolute()
-            || !self.spawn.executable.is_file()
-            || !self.spawn.cwd.is_absolute()
-            || !self.spawn.cwd.is_dir()
-        {
+        if !launchable(&self.spawn).await {
             return Err(Error::Startup);
         }
         let resources = vec![

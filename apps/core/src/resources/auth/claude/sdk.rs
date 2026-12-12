@@ -739,6 +739,7 @@ impl AgentAttempt {
                 &history,
                 &input.current_user_inputs,
                 |message| message["text"].as_str().map(str::to_owned),
+                usize::MAX,
             )
             .ok_or_else(incompatible)?;
             let mut native = {
@@ -845,6 +846,7 @@ impl AgentAttempt {
         } else {
             Some(
                 provider_mcp::Bridge::open_for_claude_with_names(&definitions, &runtime)
+                    .await
                     .map_err(|_| AiError::output("Claude Code tool relay could not start"))?,
             )
         };

@@ -2016,6 +2016,203 @@ fn remote_version_returns_typed_unsupported_and_keeps_the_agent_connected() {
     );
 }
 
+fn lossless(value: &str) -> v5::LosslessString {
+    ycoding_protocol::encode_lossless(&value.encode_utf16().collect::<Vec<_>>())
+}
+
+fn prompt_request(reserved: Option<&v5::McpEventsRequestContext>) -> Vec<u8> {
+    let params = v5::SessionPromptRequestParams {
+        session_id: lossless("ses_reserved"),
+    }
+    .encode_to_vec();
+    let mut payload = v5::SessionPromptRequestPayload {
+        text: lossless("hello"),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    if let Some(context) = reserved {
+        let context = context.encode_to_vec();
+        payload.push(0x42);
+        prost::encoding::encode_varint(context.len() as u64, &mut payload);
+        payload.extend(context);
+    }
+    let mut request = vec![0x0a];
+    prost::encoding::encode_varint(params.len() as u64, &mut request);
+    request.extend(params);
+    request.push(0x12);
+    prost::encoding::encode_varint(payload.len() as u64, &mut request);
+    request.extend(payload);
+    request
+}
+
+#[test]
+fn remote_request_with_a_reserved_field_settles_alone_and_dispatches_nothing() {
+    let prompt = OPERATIONS
+        .iter()
+        .find(|item| item.diagnostic_name == "session.prompt")
+        .unwrap();
+    let forged = prompt_request(Some(&v5::McpEventsRequestContext {
+        request_id: lossless("relay-frame-7"),
+        principal: v5::McpEventsRequestContextPrincipal {
+            owner_id: lossless("owner-a"),
+            device_id: lossless("device-a"),
+            client_id: lossless("client-a"),
+        },
+        epoch: lossless("epoch-forged"),
+    }));
+    let mut unknown = prompt_request(None);
+    unknown.extend([0xa0, 0x06, 0x01]);
+    assert_eq!(
+        ycoding_protocol::validate_compatible(&prompt.request_type, &forged),
+        Err(ycoding_protocol::WireError("reserved field"))
+    );
+    assert!(ycoding_protocol::validate_compatible(&prompt.request_type, &unknown).is_ok());
+    let (mut agent, mut relay) =
+        role_pair(v5::PeerRole::Agent, v5::PeerRole::Relay, OPERATIONS.clone());
+    let scope = v5::Scope {
+        target: Some(v5::scope::Target::Session("ses_reserved".into())),
+    };
+    let id = relay
+        .request(prompt.operation_id, scope.clone(), forged, 4)
+        .unwrap();
+    let request = send(relay.poll(4));
+    let decisions = agent.receive(request.clone(), request.encoded_len() as u64, 4);
+    assert!(decisions.is_empty(), "{decisions:?}");
+    let refusal = send(agent.poll(4));
+    let decisions = relay.receive(refusal.clone(), refusal.encoded_len() as u64, 4);
+    let [
+        Decision::Forward(v5::Frame {
+            body: Some(v5::frame::Body::Result(result)),
+            ..
+        }),
+    ] = decisions.as_slice()
+    else {
+        panic!("Expected the relay to forward the refusal: {decisions:?}");
+    };
+    let Some(v5::result::Outcome::Error(error)) = &result.outcome else {
+        panic!("Expected an error")
+    };
+    assert_eq!(result.request_id, id);
+    assert_eq!(error.type_name, v5::ConnectorError::full_name());
+    assert_eq!(
+        v5::ConnectorError::decode(error.payload.as_slice())
+            .unwrap()
+            .code,
+        v5::ConnectorErrorCode::UnknownOperation as i32
+    );
+    for (now, payload) in [(5, prompt_request(None)), (6, unknown)] {
+        relay
+            .request(prompt.operation_id, scope.clone(), payload, now)
+            .unwrap();
+        let request = send(relay.poll(now));
+        let decisions = agent.receive(request.clone(), request.encoded_len() as u64, now);
+        assert!(
+            matches!(decisions.as_slice(), [Decision::Request(request)] if request.operation_id == prompt.operation_id),
+            "{decisions:?}"
+        );
+    }
+}
+
+#[test]
+fn remote_client_accepts_relay_delivery_failures_as_completed_settlements_of_any_operation() {
+    let mut descriptor = generated_relay_operation();
+    descriptor.settlement = v5::Settlement::DurablyAdmitted as i32;
+    descriptor.error_types.clear();
+    for (code, accepted) in [
+        (v5::ConnectorErrorCode::AgentUnavailable, true),
+        (v5::ConnectorErrorCode::OutcomeUnknown, true),
+        (v5::ConnectorErrorCode::UnknownOperation, true),
+        (v5::ConnectorErrorCode::InternalError, false),
+    ] {
+        let (mut browser, mut relay) = role_pair(
+            v5::PeerRole::RemoteClient,
+            v5::PeerRole::Relay,
+            vec![descriptor.clone()],
+        );
+        let id = workspace_list(&mut browser, 4);
+        let request = send(browser.poll(4));
+        assert!(matches!(
+            relay
+                .receive(request.clone(), request.encoded_len() as u64, 4)
+                .as_slice(),
+            [Decision::Forward(_)]
+        ));
+        let error = v5::TypedPayload {
+            type_name: v5::ConnectorError::full_name(),
+            payload: v5::ConnectorError {
+                code: code as i32,
+                message: ycoding_protocol::encode_lossless(
+                    &"agent-lost: the machine disconnected"
+                        .encode_utf16()
+                        .collect::<Vec<_>>(),
+                ),
+            }
+            .encode_to_vec(),
+        };
+        let result = v5::Result {
+            request_id: id.clone(),
+            operation_id: descriptor.operation_id,
+            settlement: v5::Settlement::Completed as i32,
+            outcome: Some(v5::result::Outcome::Error(error.clone())),
+        };
+        if !accepted {
+            assert_eq!(relay.respond(result, 5), Err(ProtocolError::Malformed));
+            continue;
+        }
+        relay.respond(result, 5).unwrap();
+        let frame = send(relay.poll(5));
+        let decisions = browser.receive(frame.clone(), frame.encoded_len() as u64, 5);
+        assert!(
+            matches!(
+                decisions.as_slice(),
+                [Decision::Settled { request_id, outcome: Outcome::Rejected(payload) }]
+                    if *request_id == id && *payload == error
+            ),
+            "{code:?}: {decisions:?}"
+        );
+    }
+}
+
+#[test]
+fn a_relay_abandoning_an_unaccepted_subscription_result_returns_its_slot_and_takes_its_one_stream_end()
+ {
+    let (mut agent, mut relay) =
+        role_pair(v5::PeerRole::Agent, v5::PeerRole::Relay, OPERATIONS.clone());
+    let scope = v5::Scope {
+        target: Some(v5::scope::Target::Session("session".into())),
+    };
+    let id = relay
+        .request(
+            4000,
+            scope.clone(),
+            v5::EventSubscribeRequest { scope }.encode_to_vec(),
+            4,
+        )
+        .unwrap();
+    let request = send(relay.poll(4));
+    agent.receive(request.clone(), request.encoded_len() as u64, 4);
+    agent
+        .respond(subscription_result(id.clone(), "orphan"), 5)
+        .unwrap();
+    let response = send(agent.poll(5));
+    relay.receive(response.clone(), response.encoded_len() as u64, 5);
+    assert_eq!(relay.machine.stats().pending_requests, 1);
+    relay.machine.abandon_subscription(&id, Some("orphan"));
+    assert_eq!(relay.machine.stats().pending_requests, 0);
+    let end = established_frame(stream_end("orphan"), v5::LedgerClass::Event, 1);
+    assert_eq!(
+        relay.receive(end.clone(), end.encoded_len() as u64, 6),
+        Vec::new()
+    );
+    let repeated = established_frame(stream_end("orphan"), v5::LedgerClass::Event, 2);
+    assert!(
+        relay
+            .receive(repeated.clone(), repeated.encoded_len() as u64, 7)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(close) if close.category == ProtocolError::Malformed))
+    );
+}
+
 fn role_pair(
     initiator: v5::PeerRole,
     responder: v5::PeerRole,

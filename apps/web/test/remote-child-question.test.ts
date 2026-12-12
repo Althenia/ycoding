@@ -4,12 +4,12 @@ import { createRemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
 import { startRelayDouble, waitFor, type RelayHandlerOutcome } from "./relay-double"
 
-const waiting = { sessionID: "ses_child", parentID: "ses_a", description: "Scoped child", agent: "builder", background: true, state: "waiting", revision: 1, question: { id: "qst_1", text: "Which scope?", time: 2 }, time: { created: 1, updated: 2 } }
+const waiting = { sessionID: "ses_child", parentID: "ses_a", description: "Scoped child", agent: "builder", model: { providerID: "openai", id: "gpt-5" }, background: true, state: "waiting", revision: 1, question: { id: "qst_1", text: "Which scope?", time: 2 }, time: { created: 1, updated: 2 } }
 
 test("Team and Conversation cannot concurrently send two answers for the same owned child question", async () => {
   const held = Promise.withResolvers<RelayHandlerOutcome>()
   const relay = await startRelayDouble({ handler: (request) => request.operation === "session.subagent.list"
-    ? { ok: true, value: { data: [waiting], summary: { total: 1, active: 1 }, cursor: {} } }
+    ? { ok: true, value: { data: [waiting], summary: { total: 1, active: 1, running: 0, waiting: 1 }, cursor: {} } }
     : request.operation === "session.subagent.answer" ? held.promise : "default" })
   const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }), createTransport: (deviceID, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(deviceID), handlers }), batchMs: 1 })
   try {

@@ -3972,7 +3972,7 @@ impl Local {
                         ycoding_ai::route::Transport::Language(_)
                     ) || matches!(
                         current.model.route.id.as_str(),
-                        "antigravity-headless" | "antigravity-acp" | "claude-agent"
+                        "antigravity-acp" | "claude-agent"
                     );
                     let replay_safe = !matches!(
                         failure.transport_kind,
@@ -5347,23 +5347,8 @@ impl Local {
                 sdk.cancel(id.as_lossless()).await;
             }
         };
-        let kv_key = antigravity_headless_kv_key(id);
-        let remove_kv =
-            async {
-                if let Ok(receipt) =
-                    self.0.services.store.client.submit(move |tx| {
-                        ycoding_store::resources::remove_kv(tx, &kv_key).map(|_| ())
-                    })
-                {
-                    let _ = receipt.await;
-                }
-            };
-        futures_util::join!(cancel_acp, cancel_claude, remove_kv);
+        futures_util::join!(cancel_acp, cancel_claude);
     }
-}
-
-pub(crate) fn antigravity_headless_kv_key(session_id: &session::Id) -> LosslessString {
-    ycoding_store::resources::antigravity_headless_key(session_id.as_lossless())
 }
 
 impl execution::Runner for Local {
@@ -6152,11 +6137,7 @@ mod tests {
             r#"{"claude":{"context":{"used":0}},"antigravity":{"context":{"used":15,"size":80}}}"#,
         )
         .unwrap();
-        for (id, used, limit) in [
-            ("claude-agent", 0, 100),
-            ("antigravity-acp", 15, 80),
-            ("antigravity-headless", 15, 80),
-        ] {
+        for (id, used, limit) in [("claude-agent", 0, 100), ("antigravity-acp", 15, 80)] {
             let mut route = Route::openai_responses();
             route.id = id.into();
             let mut model = route.model("fixture");

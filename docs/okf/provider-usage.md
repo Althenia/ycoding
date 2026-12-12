@@ -28,7 +28,7 @@ Provider usage is a read-only Location-scoped service that normalizes quota, cre
 
 Clients read provider usage through the v5 operations `providerUsage.list` and `providerUsage.get`, which take the provider ID for a single read.[^guardrail-ops]
 
-Both operations accept the query field `refresh: true` and an optional Location, and they return normalized snapshots only.[^guardrail-ops]
+Both operations accept the query field `refresh: true` and an optional Location, and they return normalized snapshots only; standard reads without `refresh: true` serve the prepared publication without initiating provider refreshes.[^guardrail-ops]
 
 A provider authentication or refresh failure appears in that provider's snapshot status instead of discarding other providers or failing coding Sessions.[^guardrail-ops]
 
@@ -76,7 +76,13 @@ Percentage windows render ten-cell progress bars with warning styling from 70 to
 
 The quota view hides unsupported snapshots, while unauthorized and failed providers remain visible with their status and safe message.[^guardrail-ops]
 
-Displayed report costs are estimates and not provider bills.[^spec-v2]
+Displayed report costs are estimates and not provider bills, and missing prices remain unreported; a partial cost shows its known subtotal qualified `incomplete`, `$0.00 · incomplete` when nothing is priced, never a bare `$0.00`.[^spec-v2][^guardrail-ops]
+
+Every usage summary names what it aggregates in `scope` (`session`, `family` or `backend`), and the terminal labels cumulative cost and cache totals with that scope while latest-Step cache values carry a separate `Step` label.[^spec-v2][^runtime-doc]
+
+Usage publication stages prompt and task costs per Session subtree and prompt anchor, and `session.promptCosts` and `session.taskCosts` serve those entries from the current or last good revision by keyed lookup, returning `unavailable` with the preparation state until a publication covers the Session.[^runtime-doc]
+
+Usage reads never register, queue, or refresh a prepared presentation: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`.[^runtime-doc]
 
 ## Related Concepts
 

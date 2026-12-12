@@ -2006,11 +2006,11 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 ),
             ];
             for (label, key, reported) in [
-                ("Input", "uncachedInput", None),
-                ("Output", "output", None),
-                ("Reasoning", "reasoning", None),
-                ("Cache read", "cacheRead", Some("readReported")),
-                ("Cache write", "cacheWrite", Some("writeReported")),
+                ("Step input", "uncachedInput", None),
+                ("Step output", "output", None),
+                ("Step reasoning", "reasoning", None),
+                ("Step cache read", "cacheRead", Some("readReported")),
+                ("Step cache write", "cacheWrite", Some("writeReported")),
             ] {
                 let value = if reported.is_none_or(|field| diagnostics["cache"][field] == true) {
                     &diagnostics["tokens"][key]
@@ -2035,10 +2035,16 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     }
                 ));
             }
-            let cost = app.usage_summary().and_then(|value| value["cost"].as_f64());
+            let summary = app.usage_summary();
+            let label = summary.and_then(crate::rail::usage_scope).map_or_else(
+                || "Estimated total cost".to_owned(),
+                |scope| format!("{scope} estimated cost"),
+            );
             rows.push(format!(
-                "Estimated total cost    {}",
-                cost.map_or("—".into(), |n| format!("${n:.2}"))
+                "{label:23} {}",
+                summary
+                    .and_then(|value| value["cost"].as_f64())
+                    .map_or("—".into(), crate::rail::money)
             ));
             for (label, key) in [
                 ("Created (Unix ms)", "created"),

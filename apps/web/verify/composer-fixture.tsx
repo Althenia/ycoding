@@ -68,7 +68,7 @@ const seed: RemoteStoreState = {
   ...base.state(),
   connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" }, activeDeviceID: "dev_fixture",
   selectedSessionInfo: { id: "ses_fixture", title: "Fixture", agent: "gsd", model: modelScenario === "picker-width" ? widthModel : modelScenario === "spectrum" ? { providerID: "openai", id: "effort-spectrum", variant: "medium" } : { providerID: "openai", id: modelScenario === "fast" ? "gpt-6-sol-fast" : "gpt-6-sol", variant: "high" }, updatedAt: 1, archived: false },
-  activeSessionID: "ses_fixture", drafts: {}, mutations: [], mutationToasts: [], catalogs: { [catalogKey({ sessionID: "ses_fixture" })]: catalog, [catalogKey({ workspaceID: "work_one" })]: catalog, [catalogKey({ workspaceID: "work_two" })]: catalog },
+  activeSessionID: "ses_fixture", live: { sessionID: "ses_fixture", status: "live", verified: true }, drafts: {}, mutations: [], mutationToasts: [], catalogs: { [catalogKey({ sessionID: "ses_fixture" })]: catalog, [catalogKey({ workspaceID: "work_one" })]: catalog, [catalogKey({ workspaceID: "work_two" })]: catalog },
   view: { ...createSessionView("ses_fixture"), autonomy: fixtureAutonomy(modesManual) },
   devices: [], advertised: [], sessions: [], sessionGroups: [], sessionQuery: "", sessionFilter: "all", sessionListStatus: "ready", sessionPageLoading: false, sessionHasNext: false, sessionHasPrevious: false,
   teamCues: [], notifications: [], noticeSync: { status: "ready", total: 0, loaded: 0, hidden: 0, loadingMore: false, message: undefined }, unhandledEvents: 0,
@@ -92,7 +92,7 @@ Object.assign(window, {
   composerPredictionEvent: (text: string, sourceMessageID: string) => update({ ...state(), view: applySessionEvent(state().view!, { type: "session.prediction.updated", data: { sessionID: state().view!.id, sourceMessageID, text } }, 3) }),
   composerPredictionTransport: (open: boolean) => update({ ...state(), transport: open ? { kind: "open" } : { kind: "closed", code: 1000, reason: "Fixture disconnected", retryable: false } }),
   composerPredictionConnection: (deviceID = state().activeDeviceID) => update({ ...state(), activeDeviceID: deviceID, generation: state().generation + 1, view: { ...state().view!, prediction: undefined } }),
-  composerPredictionSession: (sessionID: string) => update({ ...state(), activeSessionID: sessionID, selectedSessionInfo: { ...state().selectedSessionInfo!, id: sessionID }, view: { ...createSessionView(sessionID), autonomy: fixtureAutonomy(modesManual) } }),
+  composerPredictionSession: (sessionID: string) => update({ ...state(), activeSessionID: sessionID, live: { sessionID, status: "live", verified: true }, selectedSessionInfo: { ...state().selectedSessionInfo!, id: sessionID }, view: { ...createSessionView(sessionID), autonomy: fixtureAutonomy(modesManual) } }),
 })
 let workspaceGate: Promise<void> | undefined
 let releaseWorkspaces: (() => void) | undefined
@@ -159,7 +159,7 @@ Object.assign(window, { composerRequests: () => requests, composerState: () => s
 Object.assign(window, { composerSetMessages: (messages: NonNullable<RemoteStoreState["view"]>["messages"]) => update({ ...state(), view: { ...state().view!, messages } }) })
 Object.assign(window, { composerClearCatalogs: () => update({ ...state(), catalogs: {} }) })
 Object.assign(window, { composerFailCatalogs: () => update({ ...state(), catalogs: Object.fromEntries(Object.keys(state().catalogs).map((key) => [key, { ...catalog, status: "error", message: "Catalog could not be loaded" }])) }) })
-Object.assign(window, { composerSwitchSession: () => update({ ...state(), activeSessionID: "ses_other", view: createSessionView("ses_other") }) })
+Object.assign(window, { composerSwitchSession: () => update({ ...state(), activeSessionID: "ses_other", live: { sessionID: "ses_other", status: "live", verified: true }, view: createSessionView("ses_other") }) })
 Object.assign(window, { composerResolveCompact: (accepted = true) => resolveCompact?.(accepted), composerSetDraft: store.setDraft })
 Object.assign(window, { composerSetEffective: (change: Record<string, unknown>) => update({ ...state(), view: { ...state().view!, autonomy: { ...state().view!.autonomy!, effective: { ...state().view!.autonomy!.effective!, ...change } } } }) })
 Object.assign(window, { composerClearAutonomy: () => update({ ...state(), view: { ...state().view!, autonomy: undefined } }) })

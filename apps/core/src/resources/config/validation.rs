@@ -230,7 +230,7 @@ const PROVIDER: Shape = Shape::Object(&[
     optional("name", Shape::String),
     optional("env", STRINGS),
     optional("package", Shape::String),
-    optional("route", Shape::Enum(&["acp", "headless", "oauth"])),
+    optional("route", Shape::Enum(&["acp", "oauth"])),
     optional("settings", JSON_RECORD),
     optional("headers", HEADERS),
     optional("body", JSON_RECORD),
@@ -1283,8 +1283,8 @@ mod tests {
     use ycoding_schema::{JsonValue, LosslessString};
 
     #[test]
-    fn provider_route_accepts_acp_headless_and_oauth() {
-        for route in ["acp", "headless", "oauth"] {
+    fn provider_route_accepts_acp_and_oauth() {
+        for route in ["acp", "oauth"] {
             let text = format!(r#"{{"providers":{{"antigravity":{{"route":"{route}"}}}}}}"#);
             let decoded = decode_document(&text, "ycoding.json");
             assert!(

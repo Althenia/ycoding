@@ -1013,17 +1013,27 @@ fn iana_reports_match_intl_dst_days_repeated_hours_and_fractional_offset_boundar
         ),
         ["2026-03-08", "2026-03-09"]
     );
+    let backend = {
+        demand_support::prepare(&store.client(), None, &[]).unwrap();
+        service.usage_all()
+    }
+    .unwrap();
+    let session = {
+        demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
+        service.usage(&id("ses_one"))
+    }
+    .unwrap();
+    assert_eq!(string(&backend.encode(), "scope"), "backend");
+    assert_eq!(string(&session.encode(), "scope"), "session");
     assert_eq!(
-        {
-            demand_support::prepare(&store.client(), None, &[]).unwrap();
-            service.usage_all()
+        provider_request::Summary {
+            scope: None,
+            ..backend
+        },
+        provider_request::Summary {
+            scope: None,
+            ..session
         }
-        .unwrap(),
-        {
-            demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-            service.usage(&id("ses_one"))
-        }
-        .unwrap()
     );
 }
 
@@ -1787,7 +1797,9 @@ fn unrepresentable_price_identities_never_alias_native_text_projection() {
         == ycoding_store::analytics::Maintenance::Pending
     {}
     assert!(store.views.publish().is_err());
-    assert!(service.usage_all().is_err());
+    let last_good = service.usage_all().unwrap();
+    assert_eq!(last_good.logical.get(), 0);
+    assert!(last_good.cost.is_none());
     assert!(
         service
             .usage_report_all(&report_input(r#"{"group":"model"}"#))
@@ -1826,6 +1838,7 @@ fn summaries_rank_models_by_cost_and_describe_the_latest_request_and_family_scop
     }
     .unwrap()
     .encode();
+    assert_eq!(string(&summary, "scope"), "family");
     assert_eq!(number(&summary, "logical"), 4.0);
     assert_eq!(number(&summary, "cost"), 8.0);
     assert_eq!(at(&summary, "cacheReadReported"), &JsonValue::Bool(false));
@@ -1849,6 +1862,7 @@ fn summaries_rank_models_by_cost_and_describe_the_latest_request_and_family_scop
     }
     .unwrap()
     .encode();
+    assert_eq!(string(&child, "scope"), "session");
     assert_eq!(number(&child, "logical"), 1.0);
     assert_eq!(number(&child, "cost"), 2.0);
     let empty = {
@@ -1860,9 +1874,16 @@ fn summaries_rank_models_by_cost_and_describe_the_latest_request_and_family_scop
     assert_eq!(
         empty,
         json(
-            r#"{"logical":0,"physical":0,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#
+            r#"{"scope":"session","logical":0,"physical":0,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#
         )
     );
+    let backend = {
+        demand_support::prepare(&store.client(), None, &[]).unwrap();
+        service.usage_all()
+    }
+    .unwrap()
+    .encode();
+    assert_eq!(string(&backend, "scope"), "backend");
 }
 
 #[test]
@@ -1885,6 +1906,93 @@ fn a_missing_session_is_not_found_and_invalid_inputs_do_not_decode() {
     let rejected: Result<provider_request::ReportInput, DecodeError> =
         provider_request::ReportInput::decode(&json(r#"{"group":"day","from":5,"to":5}"#));
     assert!(rejected.is_err());
+}
+
+fn unprepared<T>(result: Result<T, Error>) -> bool {
+    matches!(
+        result,
+        Err(Error::Domain {
+            kind: "Usage.PreparedUnavailable",
+            ..
+        })
+    )
+}
+
+#[test]
+fn ordinary_reads_never_schedule_preparation_and_publication_refreshes_requested_views() {
+    use ycoding_store::analytics::{Maintenance, PresentationChange};
+
+    let (store, service) = setup();
+    insert(&store, vec![Spec::new("ses_one", "prq_first", 1)]);
+    let client = store.client();
+    let handle = client.analytics().unwrap();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let observed = queued.clone();
+    handle.observe_presentations(move |change| {
+        if matches!(change, PresentationChange::Queued) {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let session = id("ses_one");
+    let input = report_input(r#"{"group":"model"}"#);
+
+    for _ in 0..3 {
+        assert!(unprepared(service.usage(&session)));
+        assert!(unprepared(service.usage_report(&session, &input)));
+        assert!(unprepared(service.usage_report_all(&input)));
+    }
+    handle.prepare_presentations().unwrap();
+    assert!(unprepared(service.usage(&session)));
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+
+    service.request_usage(Some(&session), None).unwrap();
+    service.request_usage(Some(&session), Some(&input)).unwrap();
+    service.request_usage(None, None).unwrap();
+    assert_eq!(queued.load(Ordering::SeqCst), 2);
+    handle.prepare_presentations().unwrap();
+    assert_eq!(service.usage(&session).unwrap().logical.get(), 1);
+    let first = service.usage_report(&session, &input).unwrap();
+    assert_eq!(first.total.logical.get(), 1);
+
+    write_rows(&client, vec![Spec::new("ses_one", "prq_second", 2).row()]);
+    while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+    while ycoding_store::usage_cells::consume(&client)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    while handle.maintain().unwrap() == Maintenance::Pending {}
+    assert!(store.views.publish().unwrap());
+    let published = queued.load(Ordering::SeqCst);
+    assert!(published > 2, "publication queues the requested views");
+
+    for _ in 0..3 {
+        assert_eq!(service.usage(&session).unwrap().logical.get(), 1);
+        assert_eq!(
+            service
+                .usage_report(&session, &input)
+                .unwrap()
+                .total
+                .logical
+                .get(),
+            1
+        );
+    }
+    assert_eq!(queued.load(Ordering::SeqCst), published);
+
+    handle.prepare_presentations().unwrap();
+    assert_eq!(service.usage(&session).unwrap().logical.get(), 2);
+    assert_eq!(
+        service
+            .usage_report(&session, &input)
+            .unwrap()
+            .total
+            .logical
+            .get(),
+        2
+    );
+    assert_eq!(queued.load(Ordering::SeqCst), published);
 }
 
 fn recorded(

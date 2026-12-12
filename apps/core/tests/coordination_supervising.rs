@@ -15,7 +15,7 @@ use ycoding_core::{
     event_feed::{Feed, Payload},
     job,
     session::{
-        execution::Execution, orchestration, outstanding, run_coordinator::RunFuture,
+        execution::Execution, index::Live, orchestration, outstanding, run_coordinator::RunFuture,
         store::Service as SessionStore,
     },
 };
@@ -449,26 +449,16 @@ fn u5_effective_denies_drop_only_denies_shadowed_by_a_later_nondenial_rule() {
     );
 }
 
-struct Recorder;
-impl orchestration::Execution for Recorder {
-    fn wake(&self, _: &session::Id) -> ycoding_core::session::run_coordinator::Outcome {
-        Ok(())
-    }
-    fn resume(&self, _: &session::Id) -> RunFuture {
-        Box::pin(async { Ok(()) })
-    }
-    fn interrupt(&self, _: &session::Id) -> RunFuture {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 #[compio::test]
 async fn u5_outstanding_propagates_running_to_ancestors_and_supervising_is_unfinished_not_running()
 {
     let (store, _service, _feed) = fixture();
     let sessions = SessionStore::new(store.client());
-    let orchestration = orchestration::Service::new(sessions.clone(), Arc::new(Recorder));
     let jobs = job::Jobs::new();
+    jobs.bind_live(
+        sessions.live_source(Live::Running),
+        sessions.live_source(Live::Owed),
+    );
     put_task(&store, task("ses_leaf", "ses_mid", "waiting"));
     for state in [
         "starting",
@@ -478,7 +468,7 @@ async fn u5_outstanding_propagates_running_to_ancestors_and_supervising_is_unfin
         "supervising",
     ] {
         set_task_state(&store, "ses_leaf", state);
-        let work = outstanding::read(&sessions, &orchestration, &jobs, &[], false).unwrap();
+        let work = outstanding::read(&sessions, false).unwrap();
         for id in ["ses_root", "ses_mid", "ses_leaf"] {
             assert!(
                 work.sessions
@@ -516,7 +506,7 @@ async fn u5_outstanding_propagates_running_to_ancestors_and_supervising_is_unfin
         })
         .unwrap();
     jobs.background(&info.id);
-    let work = outstanding::read(&sessions, &orchestration, &jobs, &[], false).unwrap();
+    let work = outstanding::read(&sessions, false).unwrap();
     for id in ["ses_root", "ses_mid", "ses_leaf"] {
         assert!(
             work.running
@@ -526,7 +516,7 @@ async fn u5_outstanding_propagates_running_to_ancestors_and_supervising_is_unfin
     }
     release.send(Ok("done".into())).unwrap();
     jobs.wait(&info.id, None).await;
-    let work = outstanding::read(&sessions, &orchestration, &jobs, &[], false).unwrap();
+    let work = outstanding::read(&sessions, false).unwrap();
     assert!(
         work.running.is_empty(),
         "settled shell is not running: {work:?}"

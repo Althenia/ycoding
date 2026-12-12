@@ -503,43 +503,52 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
                 .map(|value| format!(" · {value}%"))
                 .unwrap_or_default();
             values.push((
-                "Context",
+                "Context".to_owned(),
                 format!("{} / {}{percent}", count(total), count(limit)),
             ));
         }
         if let Some(speed) = worker_speed(app) {
-            values.push(("Speed", speed));
+            values.push(("Speed".to_owned(), speed));
         }
         if let Some(hit) = diagnostics["cache"]["hitRatio"]
             .as_f64()
             .filter(|value| value.is_finite())
         {
-            values.push(("Cache hit", format!("{:.0}%", hit * 100.0)));
-        }
-        for (label, reported, key) in [
-            ("Reads", "readReported", "cacheRead"),
-            ("Writes", "writeReported", "cacheWrite"),
-        ] {
-            if diagnostics["cache"][reported] == true
-                && let Some(value) = diagnostics["tokens"][key].as_u64()
-            {
-                values.push((label, count(value)));
-            }
+            values.push(("Step hit".to_owned(), format!("{:.0}%", hit * 100.0)));
         }
     }
-    if let Some(cost) = app
-        .usage_summary()
-        .and_then(|summary| summary["cost"].as_f64())
-    {
-        values.push(("Est. cost", format!("${cost:.2}")));
+    if let Some(summary) = app.usage_summary() {
+        let label = |name: &str| {
+            crate::rail::usage_scope(summary).map_or_else(
+                || format!("{}{}", name[..1].to_uppercase(), &name[1..]),
+                |scope| format!("{scope} {name}"),
+            )
+        };
+        let cache = crate::rail::cache_totals(summary);
+        if let Some(hit) = cache.hit {
+            values.push((label("hit"), format!("{:.0}%", hit * 100.0)));
+        }
+        if let Some((read, exact)) = cache.read {
+            let prefix = if exact { "" } else { "≥" };
+            values.push((
+                label("reads"),
+                format!("{prefix}{}", count(read.round() as u64)),
+            ));
+        }
+        if let Some(write) = cache.write {
+            values.push((label("writes"), count(write.round() as u64)));
+        }
+        if let Some(cost) = summary["cost"].as_f64() {
+            values.push((label("est. cost"), crate::rail::money(cost)));
+        }
     }
     if values.is_empty() {
         return Vec::new();
     }
     let width = width.max(1);
-    let mut groups: Vec<Vec<(&str, String, usize)>> = Vec::new();
+    let mut groups: Vec<Vec<(String, String, usize)>> = Vec::new();
     for (label, value) in values {
-        let column = terminal::cell_width(label)
+        let column = terminal::cell_width(&label)
             .max(terminal::cell_width(&value))
             .min(width);
         let occupied = groups.last().map_or(0, |group| {
@@ -2075,7 +2084,7 @@ fn metadata(app: &App, entry: &Entry, width: usize, now: u64) -> String {
         });
     let cache = app.composer.cache.get(entry.id).map_or_else(
         || "—".to_owned(),
-        |ratio| format!("{}% hit", (ratio * 100.0).round() as i64),
+        |ratio| format!("{}% step hit", (ratio * 100.0).round() as i64),
     );
     let created = entry.task["time"]["created"].as_u64();
     let end = if active(entry.state) {
@@ -2488,7 +2497,7 @@ mod tests {
         let labels = &rows[1].text;
         let values = &rows[2].text;
         let context = labels.find("Context").unwrap();
-        let cache = labels.find("Cache hit").unwrap();
+        let cache = labels.find("Step hit").unwrap();
         assert_eq!(context, values.find("500k / 1M").unwrap());
         assert_eq!(cache, values.find("50%").unwrap());
         let spent = labels.find("Est. cost").unwrap();
@@ -2594,12 +2603,33 @@ mod tests {
     }
 
     #[test]
+    fn child_economics_reads_session_usage_cache_totals_as_floats() {
+        let mut app = app();
+        app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
+        app.usage = Some(json!({"cost":1.25,"tokens":{"cache":{"read":145000.0,"write":32000.0}}}));
+        app.diagnostics = Some(
+            json!({"context":{"total":500000,"limit":1500000,"percent":33},"cache":{"readReported":true,"writeReported":false},"tokens":{"cacheRead":12500,"cacheWrite":0}}),
+        );
+        let text = economics(&app, 189)
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for value in ["145k", "32k"] {
+            assert!(text.contains(value), "missing {value}: {text}");
+        }
+        assert!(!text.contains("12.5k"), "unexpected step count: {text}");
+    }
+
+    #[test]
     fn child_economics_compacts_large_token_counts() {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
-        app.usage = Some(json!({"cost":1.25}));
+        app.usage = Some(
+            json!({"cost":1.25,"cacheReadReported":true,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":12500,"write":999}}}),
+        );
         app.diagnostics = Some(
-            json!({"context":{"total":500000,"limit":1500000,"percent":33},"cache":{"readReported":true,"writeReported":true},"tokens":{"cacheRead":12500,"cacheWrite":999}}),
+            json!({"context":{"total":500000,"limit":1500000,"percent":33},"cache":{"readReported":true,"writeReported":true},"tokens":{"cacheRead":40,"cacheWrite":2}}),
         );
         let text = economics(&app, 189)
             .iter()
@@ -2656,9 +2686,11 @@ mod tests {
     fn worker_view_displays_reported_economics() {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
-        app.usage = Some(json!({"cost":1.25}));
+        app.usage = Some(
+            json!({"scope":"session","cost":1.25,"cacheReadReported":true,"tokens":{"input":20,"output":5,"reasoning":0,"cache":{"read":60,"write":20}}}),
+        );
         app.diagnostics = Some(
-            json!({"context":{"total":120,"limit":1000,"percent":12},"cache":{"hitRatio":0.5,"readReported":true,"writeReported":true},"tokens":{"cacheRead":60,"cacheWrite":10}}),
+            json!({"context":{"total":120,"limit":1000,"percent":12},"cache":{"hitRatio":0.5,"readReported":true,"writeReported":true},"tokens":{"cacheRead":987654,"cacheWrite":10}}),
         );
         let text = view::frame(&app, SIZE)
             .lines
@@ -2670,17 +2702,23 @@ mod tests {
             "SUBAGENT ECONOMICS",
             "Context",
             "120 / 1k",
-            "Cache hit",
+            "Step hit",
             "50%",
-            "Reads",
+            "Session hit",
+            "60%",
+            "Session reads",
             "60",
-            "Writes",
-            "10",
-            "Est. cost",
+            "Session writes",
+            "20",
+            "Session est. cost",
             "$1.25",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
+        assert!(
+            !text.contains("987.7k"),
+            "step reads must not replace Session totals: {text}"
+        );
     }
 
     #[test]
@@ -3817,110 +3855,13 @@ mod tests {
             ),
         );
         let rendered = text(&app, WIDE).join("\n");
-        assert!(rendered.contains("75% hit"), "{rendered}");
+        assert!(rendered.contains("75% step hit"), "{rendered}");
     }
 
     #[compio::test]
     async fn perform_tasks_returns_without_calling_session_diagnostics() {
-        use compio::{
-            BufResult,
-            io::{AsyncReadExt as _, AsyncWriteExt as _},
-            net::TcpListener,
-        };
-        use prost::Message as _;
-        use std::collections::BTreeSet;
-        use ycoding_client::{Client, Endpoint};
-        use ycoding_moq::{Incoming, Listener, Mapping, Options};
-        use ycoding_protocol::{
-            OPERATIONS,
-            connection::{Budgets, Config, Connection, Decision},
-            decode_strict, domain_json, limits, v5,
-        };
-
-        let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
-        let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://127.0.0.1:{}/", health.local_addr().unwrap().port());
-        let document = json!({
-            "healthy": true,
-            "version": "fixture",
-            "pid": 4242,
-            "sourceEpoch": "epoch_composer",
-            "moq": {"port": listener.port(), "certificateSha256": listener.certificate_sha256()},
-        })
-        .to_string();
-        let health_task = compio::runtime::spawn(async move {
-            let (mut socket, _) = health.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                let BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
-                res.unwrap();
-                request.push(byte[0]);
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
-                document.len()
-            );
-            socket.write_all(response.into_bytes()).await.0.unwrap();
-        });
-
-        let flush = |socket: &mut ycoding_moq::Carrier, connection: &mut Connection| {
-            while let Some(prepared) = connection.prepare_handoff(0) {
-                let bytes = prepared.frame().encode_to_vec();
-                assert!(matches!(
-                    connection
-                        .handoff(prepared, bytes.len() as u64, 0)
-                        .unwrap()
-                        .as_slice(),
-                    [Decision::Send(_)]
-                ));
-                assert!(socket.send(bytes));
-            }
-        };
-
-        let options = Options::new(limits::CLIENT_FRAME_BYTES);
-        let (client, server) = futures_util::join!(
-            Client::connect(Endpoint::explicit(&origin, None).unwrap()),
-            async {
-                let request = listener.accept().await.unwrap();
-                let mut socket = request.accept_with_options(options).await.unwrap();
-                let tracks = socket.mapping() == Mapping::Tracks;
-                let mut connection = Connection::new(
-                    Config {
-                        local_role: v5::PeerRole::Server,
-                        peer_role: v5::PeerRole::LocalClient,
-                        source_epoch: "epoch_composer".into(),
-                        connection_epoch: "conn_composer".into(),
-                        budgets: Budgets::default(),
-                        authorized_sessions: BTreeSet::new(),
-                        authorized_workspaces: BTreeSet::new(),
-                        reservation: None,
-                        event_types: BTreeSet::new(),
-                        tracks,
-                    },
-                    OPERATIONS.clone(),
-                    0,
-                )
-                .unwrap();
-                let Incoming::Frame(bytes) = socket.recv().await else {
-                    panic!("expected open frame");
-                };
-                let token = connection.admit_incoming(bytes.len() as u64).unwrap();
-                let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
-                assert!(
-                    connection
-                        .accept_incoming(&token, frame, 0)
-                        .unwrap()
-                        .is_empty()
-                );
-                flush(&mut socket, &mut connection);
-                (socket, connection)
-            }
-        );
-        health_task.await.unwrap();
-        let client = client.unwrap();
-        let (mut socket, mut connection) = server;
-
-        let (outcome, seen) = futures_util::join!(
+        let (client, mut peer) = crate::testing::peer().await;
+        let (outcome, (seen, _)) = futures_util::join!(
             perform(
                 &client,
                 Op::Tasks {
@@ -3930,83 +3871,25 @@ mod tests {
                     generation: 3,
                 },
             ),
-            async {
-                let subagent_list = OPERATIONS
-                    .iter()
-                    .find(|op| op.diagnostic_name == "session.subagent.list")
-                    .unwrap();
-                let mut seen_operations = Vec::new();
-                loop {
-                    let Incoming::Frame(bytes) = socket.recv().await else {
-                        panic!("unexpected close before subagent list reply");
-                    };
-                    let token = connection.admit_incoming(bytes.len() as u64).unwrap();
-                    let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
-                    let is_request = matches!(frame.body, Some(v5::frame::Body::Request(_)));
-                    let ordinal = frame.delivery_ordinal;
-                    let decisions = connection.accept_incoming(&token, frame, 0).unwrap();
-                    if is_request {
-                        connection
-                            .consume(v5::LedgerClass::Normal, ordinal.unwrap(), 0)
-                            .unwrap();
-                    }
-                    for decision in decisions {
-                        if let Decision::Request(request) = decision {
-                            let op = OPERATIONS
-                                .iter()
-                                .find(|op| op.operation_id == request.operation_id)
-                                .unwrap();
-                            seen_operations.push(op.diagnostic_name.clone());
-                            assert_eq!(request.operation_id, subagent_list.operation_id);
-                            let body = v5::frame::Body::Result(v5::Result {
-                                request_id: request.request_id,
-                                operation_id: request.operation_id,
-                                settlement: subagent_list.settlement,
-                                outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
-                                    type_name: subagent_list.result_type.clone(),
-                                    payload: domain_json::encode(
-                                        &subagent_list.result_type,
-                                        &wire::encode(json!({
-                                            "data": {
-                                                "data": [{
-                                                    "sessionID": "ses_child_1",
-                                                    "parentID": "ses_parent",
-                                                    "description": "Inspect code",
-                                                    "agent": "explore",
-                                                    "model": {"providerID": "test", "id": "m1"},
-                                                    "background": true,
-                                                    "state": "running",
-                                                    "revision": 1,
-                                                    "time": {"created": 1, "updated": 1}
-                                                }],
-                                                "summary": {"total": 1, "active": 1, "running": 1, "waiting": 0},
-                                                "cursor": {},
-                                            }
-                                        })),
-                                        limits::INLINE_BODY_BYTES as usize,
-                                    )
-                                    .unwrap(),
-                                })),
-                            });
-                            let reserved = v5::Frame {
-                                revision: limits::REVISION as u32,
-                                connection_epoch: Some("conn_composer".into()),
-                                ledger: Some(v5::LedgerClass::Normal as i32),
-                                delivery_ordinal: Some(u64::MAX),
-                                tiny_consumed_through: Some(u64::MAX),
-                                body: Some(body.clone()),
-                            }
-                            .encoded_len() as u64;
-                            connection.enqueue(body, reserved, 0).unwrap();
-                            flush(&mut socket, &mut connection);
-                            return seen_operations;
-                        }
-                    }
-                    flush(&mut socket, &mut connection);
+            peer.answer(json!({
+                "data": {
+                    "data": [{
+                        "sessionID": "ses_child_1",
+                        "parentID": "ses_parent",
+                        "description": "Inspect code",
+                        "agent": "explore",
+                        "model": {"providerID": "test", "id": "m1"},
+                        "background": true,
+                        "state": "running",
+                        "revision": 1,
+                        "time": {"created": 1, "updated": 1}
+                    }],
+                    "summary": {"total": 1, "active": 1, "running": 1, "waiting": 0},
+                    "cursor": {},
                 }
-            }
+            }))
         );
-        assert_eq!(seen, vec!["session.subagent.list".to_owned()]);
+        assert_eq!(seen, "session.subagent.list");
         match outcome {
             Outcome::Tasks(parent, top, generation, Ok((page, cache))) => {
                 assert_eq!(parent, "ses_parent");

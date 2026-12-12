@@ -113,7 +113,7 @@ test.each(["status", "inventoryInvalidated", "resyncRequired", "streamEnd"] as c
     agent.enqueue(body, frameReservation(body), h.now())
     await h.send("agent")
     expect(checks.sort()).toEqual(["denied", "valid"])
-    expect(h.close).toEqual([{ id: "denied", code: 4401, reason: "DIRECTION" }])
+    expect(h.close).toEqual([{ id: "denied", code: 4401, reason: "DIRECTION:authority-refused" }])
     for (const id of ["denied", "valid"]) {
       const delivered = h
         .receive(id)
@@ -155,7 +155,7 @@ test.each(["valid", "revoked"] as const)("cached status replay rechecks a %s joi
         : [],
     )
   expect(statuses).toEqual(authority === "valid" ? [["ses_private"]] : [])
-  expect(h.close).toEqual(authority === "valid" ? [] : [{ id: "joining", code: 4401, reason: "DIRECTION" }])
+  expect(h.close).toEqual(authority === "valid" ? [] : [{ id: "joining", code: 4401, reason: "DIRECTION:authority-refused" }])
   h.relay.closeDevice()
   expect(h.relay.reservation.used).toBe(0)
 })

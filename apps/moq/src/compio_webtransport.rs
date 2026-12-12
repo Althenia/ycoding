@@ -16,7 +16,10 @@ use rustls::{
 };
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use url::{Host, Url};
@@ -35,6 +38,9 @@ const MAX_FRAME_SIZE: u64 = 65_536;
 const MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
 const MAX_CAPSULE_BUFFER: usize = (MAX_FRAME_SIZE as usize) * 2;
 const PENDING_INCOMING: usize = 16;
+const MAX_PENDING_HANDSHAKES: usize = 64;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEMUX_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_QUEUE_CAP: usize = 128;
 const REJECT_ACK_TIMEOUT: Duration = Duration::from_millis(200);
 const MIN_CLOSE_GRACE: Duration = Duration::from_millis(100);
@@ -227,6 +233,14 @@ struct H3Control {
     qpack_decoder: Option<RecvStream>,
 }
 
+struct HandshakeGuard(Arc<AtomicUsize>);
+
+impl Drop for HandshakeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct WtListener {
     requests: async_channel::Receiver<WtIncoming>,
     port: u16,
@@ -264,15 +278,30 @@ impl WtListener {
             .map_err(|error| WtError::Io(error.kind()))?
             .port();
         let (pending, requests) = async_channel::bounded(PENDING_INCOMING);
+        let pending_handshakes = Arc::new(AtomicUsize::new(0));
         let task = compio::runtime::spawn(async move {
             while let Some(incoming) = endpoint.wait_incoming().await {
+                if pending_handshakes
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count < MAX_PENDING_HANDSHAKES).then_some(count + 1)
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
                 let pending = pending.clone();
+                let guard = HandshakeGuard(pending_handshakes.clone());
                 compio::runtime::spawn(async move {
-                    if let Ok(conn) = incoming.await
-                        && let Ok(request) = accept_incoming(conn).await
-                    {
-                        let _ = pending.send(request).await;
-                    }
+                    let _guard = guard;
+                    let Ok(Ok(request)) = compio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                        let conn = incoming.await?;
+                        accept_incoming(conn).await
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    let _ = pending.send(request).await;
                 })
                 .detach();
             }
@@ -1106,12 +1135,16 @@ async fn run_uni_demux(
         let close = close.clone();
         let uni_tx = uni_tx.clone();
         compio::runtime::spawn(async move {
-            let Ok(typ) = read_varint(&mut recv).await else {
+            let Ok(Ok(typ)) =
+                compio::time::timeout(DEMUX_HEADER_TIMEOUT, read_varint(&mut recv)).await
+            else {
                 return;
             };
             match StreamUni(typ) {
                 StreamUni::WEBTRANSPORT => {
-                    let Ok(actual_session) = read_varint(&mut recv).await else {
+                    let Ok(Ok(actual_session)) =
+                        compio::time::timeout(DEMUX_HEADER_TIMEOUT, read_varint(&mut recv)).await
+                    else {
                         return;
                     };
                     if actual_session == session_id {
@@ -1139,13 +1172,17 @@ async fn run_bi_demux(
         let close = close.clone();
         let bi_tx = bi_tx.clone();
         compio::runtime::spawn(async move {
-            let Ok(typ) = read_varint(&mut recv).await else {
+            let Ok(Ok(typ)) =
+                compio::time::timeout(DEMUX_HEADER_TIMEOUT, read_varint(&mut recv)).await
+            else {
                 return;
             };
             if Frame(typ) != Frame::WEBTRANSPORT {
                 return;
             }
-            let Ok(actual_session) = read_varint(&mut recv).await else {
+            let Ok(Ok(actual_session)) =
+                compio::time::timeout(DEMUX_HEADER_TIMEOUT, read_varint(&mut recv)).await
+            else {
                 return;
             };
             if actual_session == session_id {

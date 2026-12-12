@@ -431,6 +431,22 @@ fn server_response_id(message: &ServerJsonRpcMessage) -> Option<&RequestId> {
     }
 }
 
+struct SendCancelGuard {
+    map: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
+    id: Option<RequestId>,
+}
+
+impl Drop for SendCancelGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+    }
+}
+
 impl<C: StreamableHttpClient> Transport for StreamableHttpTransport<C> {
     type Error = StreamableHttpError;
 
@@ -454,16 +470,23 @@ impl<C: StreamableHttpClient> Transport for StreamableHttpTransport<C> {
                 token.cancel();
             }
         }
-        let cancel_token = if let JsonRpcMessage::Request(ref request) = message {
-            let token = CancellationToken::new();
-            self.request_cancellations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(request.id.clone(), token.clone());
-            Some(token)
-        } else {
-            None
-        };
+        let (cancel_token, mut cleanup_guard) =
+            if let JsonRpcMessage::Request(ref request) = message {
+                let token = CancellationToken::new();
+                self.request_cancellations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(request.id.clone(), token.clone());
+                (
+                    Some(token),
+                    Some(SendCancelGuard {
+                        map: self.request_cancellations.clone(),
+                        id: Some(request.id.clone()),
+                    }),
+                )
+            } else {
+                (None, None)
+            };
         let generation = self.control_generation.load(Ordering::Acquire);
         let tx = if is_control_message(&message) {
             self.control_tx.clone()
@@ -480,6 +503,9 @@ impl<C: StreamableHttpClient> Transport for StreamableHttpTransport<C> {
             })
             .await
             .map_err(|_| StreamableHttpError::TransportChannelClosed)?;
+            if let Some(guard) = cleanup_guard.as_mut() {
+                guard.id = None;
+            }
             rx.await
                 .map_err(|_| StreamableHttpError::TransportChannelClosed)?
         }
@@ -881,6 +907,7 @@ async fn run_http_worker<C: StreamableHttpClient>(
             &empty_tool_cache,
         )
     };
+    let startup_req_id = client_request_id(&startup_request.message);
     let startup_response = client
         .post_message_with_max_sse_event_size(
             config.uri.clone(),
@@ -891,6 +918,12 @@ async fn run_http_worker<C: StreamableHttpClient>(
             config.max_sse_event_size,
         )
         .await;
+    if let Some(id) = startup_req_id {
+        request_cancellations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
     let (startup_msg, resp_session_id) = match startup_response {
         Ok(response) => {
             let _ = startup_request.responder.send(Ok(()));
@@ -1057,6 +1090,7 @@ async fn run_http_worker<C: StreamableHttpClient>(
                 &transport_ct,
                 &mut pending_stream_ids,
                 &mut posts,
+                &request_cancellations,
                 true,
             );
             continue;
@@ -1168,7 +1202,14 @@ async fn run_http_worker<C: StreamableHttpClient>(
                         while streams.join_next().await.is_some() {}
                         stream_cancellations.clear();
                         while let Ok(msg) = sse_rx.try_recv() {
-                            clear_pending_response(&mut pending_stream_ids, &msg);
+                            if let Some(done_id) =
+                                clear_pending_response(&mut pending_stream_ids, &msg)
+                            {
+                                request_cancellations
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&done_id);
+                            }
                             if to_handler_tx.send(msg).await.is_err() {
                                 break;
                             }
@@ -1179,6 +1220,10 @@ async fn run_http_worker<C: StreamableHttpClient>(
                             .filter(|id| pending_stream_ids.remove(id))
                             .collect();
                         for lost_id in pending_stream_ids.drain() {
+                            request_cancellations
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&lost_id);
                             let _ = to_handler_tx
                                 .send(JsonRpcMessage::error(
                                     ErrorData::internal_error(
@@ -1218,8 +1263,15 @@ async fn run_http_worker<C: StreamableHttpClient>(
                         session_ct = CancellationToken::new();
                         let mut first_error = Some(error);
                         for req in recovery_posts.drain(..) {
-                            let still_pending = client_request_id(&req.message)
-                                .is_none_or(|id| pending_stream_ids.remove(&id));
+                            let req_id = client_request_id(&req.message);
+                            if let Some(id) = &req_id {
+                                request_cancellations
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(id);
+                            }
+                            let still_pending =
+                                req_id.is_none_or(|id| pending_stream_ids.remove(&id));
                             let result = if still_pending {
                                 Err(first_error
                                     .take()
@@ -1317,6 +1369,7 @@ async fn run_http_worker<C: StreamableHttpClient>(
                     &transport_ct,
                     &mut pending_stream_ids,
                     &mut posts,
+                    &request_cancellations,
                     false,
                 );
             }
@@ -1400,6 +1453,10 @@ async fn run_http_worker<C: StreamableHttpClient>(
                         if let Some(done_id) = clear_pending_response(&mut pending_stream_ids, &msg)
                         {
                             stream_cancellations.remove(&done_id);
+                            request_cancellations
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&done_id);
                         }
                         cache_tools_from_response(
                             &mut tool_header_cache,
@@ -1413,6 +1470,10 @@ async fn run_http_worker<C: StreamableHttpClient>(
                     let cancelled = stream_cancellations
                         .remove(&req_id)
                         .is_some_and(|token| token.is_cancelled());
+                    request_cancellations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&req_id);
                     if pending_stream_ids.remove(&req_id) && !cancelled {
                         let _ = to_handler_tx
                             .send(JsonRpcMessage::error(
@@ -1439,6 +1500,10 @@ async fn run_http_worker<C: StreamableHttpClient>(
     posts.abort_all();
     control_posts.abort_all();
     streams.abort_all();
+    request_cancellations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     cleanup_session(session_cleanup).await;
 }
 
@@ -1455,6 +1520,7 @@ fn start_ordinary_post<C: StreamableHttpClient>(
     transport_ct: &CancellationToken,
     pending_stream_ids: &mut HashSet<RequestId>,
     posts: &mut JoinSet<PostOutcome>,
+    request_cancellations: &Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
     retrying_recovery: bool,
 ) {
     let req_id = client_request_id(&request.message);
@@ -1468,8 +1534,14 @@ fn start_ordinary_post<C: StreamableHttpClient>(
             .as_ref()
             .is_some_and(|id| !pending_stream_ids.contains(id));
     if cancelled || already_answered {
-        if retrying_recovery && let Some(id) = &req_id {
-            pending_stream_ids.remove(id);
+        if let Some(id) = &req_id {
+            if retrying_recovery {
+                pending_stream_ids.remove(id);
+            }
+            request_cancellations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
         }
         let _ = request.responder.send(Ok(()));
         return;
@@ -1550,6 +1622,12 @@ async fn handle_post_outcome<C: StreamableHttpClient>(
             .as_ref()
             .is_some_and(|id| !pending_stream_ids.contains(id))
     {
+        if let Some(id) = &req_id {
+            request_cancellations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
         let _ = outcome.request.responder.send(Ok(()));
         return Ok(());
     }

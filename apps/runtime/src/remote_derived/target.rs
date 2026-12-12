@@ -3,7 +3,10 @@ use crate::{
     dispatch::{Failure, Invocation},
     locations::LocationServices,
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
 use ycoding_core::ycoding_schema::{
     LosslessString, location, schema::AbsolutePath, session, workspace_id::WorkspaceId,
 };
@@ -279,6 +282,13 @@ fn normalized(directory: &LosslessString) -> Result<LosslessString, Failure> {
         .ok_or_else(|| error(1, "Invalid recorded directory"))
 }
 
+fn canonical_temp_dir() -> &'static PathBuf {
+    static TEMP: OnceLock<PathBuf> = OnceLock::new();
+    TEMP.get_or_init(|| {
+        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+    })
+}
+
 fn permitted(state: &Path, directory: &LosslessString) -> bool {
     if crate::session_placement::bound(state, directory).is_err() {
         return false;
@@ -289,8 +299,7 @@ fn permitted(state: &Path, directory: &LosslessString) -> bool {
     if !path.is_dir() {
         return false;
     }
-    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-    if path.starts_with(temp)
+    if path.starts_with(canonical_temp_dir())
         || ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
             .iter()
             .any(|root| path.starts_with(root))
@@ -326,23 +335,21 @@ fn wire(view: ycoding_core::ycoding_store::workspace_view::View) -> Workspace {
     }
 }
 
-fn materialized(core: &Core) -> Result<(), Failure> {
-    let readiness = core
-        .sessions
-        .workspace_readiness()
-        .map_err(|_| error(10, "Workspace view unavailable"))?;
-    match readiness.reason() {
-        Some(reason) => Err(Failure::Unavailable(reason)),
-        None => Ok(()),
-    }
+fn readiness_failure(readiness: ycoding_core::session::workspace_view::Readiness) -> Failure {
+    Failure::Unavailable(
+        readiness
+            .reason()
+            .unwrap_or_else(|| "Workspace view unavailable".into()),
+    )
 }
 
 pub fn inventory(core: &Core, sessions_only: bool) -> Result<Vec<Workspace>, Failure> {
-    materialized(core)?;
-    let mut entries = core
+    let views = core
         .sessions
-        .workspaces(sessions_only)
+        .workspaces_when_ready(sessions_only)
         .map_err(|_| error(10, "Workspace view unavailable"))?
+        .map_err(readiness_failure)?;
+    let mut entries = views
         .into_iter()
         .filter(|view| permitted(&core.state, &view.directory))
         .map(wire)
@@ -358,6 +365,30 @@ pub fn inventory(core: &Core, sessions_only: bool) -> Result<Vec<Workspace>, Fai
             })
     });
     Ok(entries)
+}
+
+pub(crate) async fn workspace_lookup_async(
+    core: &Core,
+    id: &LosslessString,
+    sessions_only: bool,
+) -> Result<Option<Workspace>, Failure> {
+    let Some(view) = core
+        .sessions
+        .workspace_when_ready(id)
+        .map_err(|_| error(10, "Workspace view unavailable"))?
+        .map_err(readiness_failure)?
+    else {
+        return Ok(None);
+    };
+    if sessions_only && view.sessions <= 0 {
+        return Ok(None);
+    }
+    let state = core.state.clone();
+    let directory = view.directory.clone();
+    let allowed = ycoding_core::exec::spawn_blocking(move || permitted(&state, &directory))
+        .await
+        .map_err(|_| error(10, "Workspace placement check failed"))?;
+    Ok(allowed.then(|| wire(view)))
 }
 
 fn compare(a: &LosslessString, b: &LosslessString) -> std::cmp::Ordering {
@@ -414,10 +445,10 @@ pub(crate) fn prepare_workspace_usage(
 }
 
 fn workspace_reference(core: &Core, id: &LosslessString) -> Result<Workspace, Failure> {
-    materialized(core)?;
     core.sessions
-        .workspace(id)
+        .workspace_when_ready(id)
         .map_err(|_| error(10, "Workspace view unavailable"))?
+        .map_err(readiness_failure)?
         .filter(|view| permitted(&core.state, &view.directory))
         .map(wire)
         .ok_or_else(|| error(1, "Workspace is unavailable"))
@@ -488,15 +519,14 @@ pub async fn list(
     invocation: Invocation,
     request: v5::WorkspaceListRequest,
 ) -> Result<v5::WorkspaceListResult, Failure> {
+    let core = invocation.core()?.clone();
+    let sessions_only = request.payload.sessions_only.unwrap_or(false);
+    let entries = ycoding_core::exec::spawn_blocking(move || inventory(&core, sessions_only))
+        .await
+        .map_err(|_| error(10, "Workspace view unavailable"))??;
     Ok(v5::WorkspaceListResult {
         data: v5::WorkspaceListResultData {
-            items: inventory(
-                invocation.core()?,
-                request.payload.sessions_only.unwrap_or(false),
-            )?
-            .into_iter()
-            .map(|entry| entry.wire)
-            .collect(),
+            items: entries.into_iter().map(|entry| entry.wire).collect(),
         },
     })
 }

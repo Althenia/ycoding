@@ -31,7 +31,7 @@ import {
   subagentQuestionHeader,
   withQueuePosition,
 } from "../decision-dock"
-import type { SessionInfoView } from "../store"
+import type { RemoteStoreState, SessionInfoView } from "../store"
 import {
   standalonePlacement,
   accountReadState,
@@ -48,7 +48,9 @@ import {
   workspaceLabels,
   workspaceDestination,
   telemetryConsentNoticeView,
+  transcriptPresentation,
   type DeviceAvailabilityView,
+  type TranscriptPresentation,
 } from "../view-model"
 import { officeInputFromRemote } from "../office/adapter"
 import { projectOffice } from "../office/model"
@@ -264,7 +266,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const activeSession = () => state().selectedSessionInfo ?? state().sessions.find((session) => session.id === state().activeSessionID)
   const selected = () => activeSession() !== undefined
   const selectedLoading = () => selected() && state().history === undefined && state().notice === undefined &&
-    state().connection.kind === "connected" && state().transport.kind === "open"
+    state().connection.kind === "connected" && state().transport.kind === "open" && selectedTranscript(state()).state === "loading"
   const managedChild = () => isManagedSubagent(activeSession())
   const warmable = remote.select((current) => current.transport.kind === "open" && current.connection.kind === "connected" && current.sessionListStatus === "ready" ? current.generation : undefined)
   let warmup: { readonly generation: number; readonly timer: ReturnType<typeof setTimeout> } | undefined
@@ -1429,6 +1431,35 @@ function NoSessionsState(): JSX.Element {
   )
 }
 
+function selectedTranscript(state: RemoteStoreState) {
+  return transcriptPresentation({
+    sessionID: state.activeSessionID,
+    live: state.live,
+    transport: state.transport.kind,
+    connection: state.connection.kind,
+    messages: state.view?.id === state.activeSessionID ? state.view?.messages.length ?? 0 : 0,
+  })
+}
+
+/** The transcript area of a selected Session with no resident messages: only a verified transcript is empty. */
+function TranscriptState(props: { readonly presentation: TranscriptPresentation }): JSX.Element {
+  const copy = () => {
+    const presentation = props.presentation
+    if (presentation.state === "unavailable") return { title: "Conversation unavailable", body: presentation.detail }
+    if (presentation.state === "recovering" && !presentation.verified)
+      return { title: "Reconnecting to this session", body: presentation.detail ?? "Waiting for the machine to send this session's history." }
+    if (presentation.state === "disconnected" && !presentation.verified)
+      return { title: "History not loaded", body: "This session's history loads when the connection to the machine returns." }
+    return { title: "No messages yet", body: "Send a prompt below to start work in this session." }
+  }
+  return <Show when={props.presentation.state !== "loading"} fallback={<LoadingPlaceholder kind="conversation" label="Loading conversation…" />}>
+    <div class="empty" role="status" data-transcript-state={props.presentation.state}>
+      <p class="empty__title">{copy().title}</p>
+      <p>{copy().body}</p>
+    </div>
+  </Show>
+}
+
 function ConversationView(props: {
   readonly active: boolean
   readonly position?: TranscriptPosition
@@ -1518,15 +1549,7 @@ function ConversationView(props: {
       }
     >
       <div class="pane conversation-pane">
-        <Show
-          when={messages().length > 0}
-          fallback={
-            <div class="empty">
-              <p class="empty__title">No messages yet</p>
-              <p>Send a prompt below to start work in this session.</p>
-            </div>
-          }
-        >
+        <Show when={messages().length > 0} fallback={<TranscriptState presentation={selectedTranscript(state())} />}>
           <TranscriptNavigation messages={messages} decisions={view()?.guardrailDecisions} active={props.active} position={props.position} onPositioned={props.onPositioned} />
         </Show>
         <div id="pending-requests" class="requests" tabindex="-1" aria-label="Pending requests">

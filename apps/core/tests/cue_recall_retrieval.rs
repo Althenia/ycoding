@@ -688,7 +688,7 @@ async fn serve() -> (String, ycoding_core::exec::TaskHandle<()>) {
     };
     let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = ycoding_core::exec::spawn(async move {
+    let task = ycoding_core::exec::spawn_local(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let BufResult(res, buffer) = socket.read(Vec::with_capacity(2048)).await;

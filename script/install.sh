@@ -208,11 +208,13 @@ command -v curl >/dev/null 2>&1 || fail "curl is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
 replace_bun=${YCODING_REPLACE_BUN:-}
+check=false
 # An unknown argument fails rather than being ignored, because silently accepting
 # a misspelled flag would install less than the user asked for.
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --replace-bun) replace_bun=1 ;;
+    --check) check=true ;;
     *) fail "Unknown argument: $1" ;;
   esac
   shift
@@ -410,6 +412,16 @@ managed_runtime=false
 if installed_native; then
   recognized_native=true
   if uses_split_layout "$installed_version"; then managed_runtime=true; fi
+fi
+# `ycoding update` runs this embedded installer with --check to compare the verified
+# installed release with the selected one before it installs anything.
+if [ "$check" = true ]; then
+  if [ "$recognized_native" = true ]; then
+    printf '%s %s\n' "$installed_version" "$version"
+  else
+    printf '%s %s\n' - "$version"
+  fi
+  exit 0
 fi
 if [ "$runtime_required" = true ] && [ "$managed_runtime" = false ] &&
   { [ -e "$install_dir/ycoding-runtime" ] || [ -L "$install_dir/ycoding-runtime" ]; }; then

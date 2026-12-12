@@ -14,20 +14,14 @@ use futures_util::io::AsyncReadExt as _;
 use serde::Deserialize;
 use ycoding_schema::{model, provider, session_event::ProfileBinding};
 
-use crate::resources::credential;
-
 pub(crate) mod acp;
-pub(crate) mod headless;
 pub const PROVIDER_ID: &str = "antigravity";
 pub const PACKAGE: &str = "antigravity-acp";
-pub const HEADLESS_PACKAGE: &str = "antigravity-headless";
-pub const HEADLESS_ROUTE_ID: &str = "antigravity-headless";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]
     Acp,
-    Headless,
     OAuth,
 }
 
@@ -35,7 +29,6 @@ impl Route {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "acp" => Some(Self::Acp),
-            "headless" => Some(Self::Headless),
             "oauth" => Some(Self::OAuth),
             _ => None,
         }
@@ -44,19 +37,17 @@ impl Route {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Acp => "acp",
-            Self::Headless => "headless",
             Self::OAuth => "oauth",
         }
     }
 
     pub fn uses_cli(self) -> bool {
-        matches!(self, Self::Acp | Self::Headless)
+        self == Self::Acp
     }
 
     pub fn package(self) -> Option<&'static str> {
         match self {
             Self::Acp => Some(PACKAGE),
-            Self::Headless => Some(HEADLESS_PACKAGE),
             Self::OAuth => None,
         }
     }
@@ -66,8 +57,7 @@ impl Route {
 pub(crate) enum Run {
     #[default]
     Empty,
-    Acp(acp::Run),
-    Headless(headless::Run),
+    Acp(Box<acp::Run>),
 }
 
 impl Run {
@@ -75,28 +65,16 @@ impl Run {
         match std::mem::take(self) {
             Self::Empty => {}
             Self::Acp(mut run) => run.cancel().await,
-            Self::Headless(mut run) => run.cancel().await,
         }
     }
 
     pub(crate) async fn acp(&mut self) -> &mut acp::Run {
         if !matches!(self, Self::Acp(_)) {
             self.cancel().await;
-            *self = Self::Acp(acp::Run::default());
+            *self = Self::Acp(Box::default());
         }
         let Self::Acp(run) = self else {
             unreachable!("Run::Acp initialized")
-        };
-        run
-    }
-
-    pub(crate) async fn headless(&mut self) -> &mut headless::Run {
-        if !matches!(self, Self::Headless(_)) {
-            self.cancel().await;
-            *self = Self::Headless(headless::Run::default());
-        }
-        let Self::Headless(run) = self else {
-            unreachable!("Run::Headless initialized")
         };
         run
     }
@@ -183,8 +161,6 @@ const CATALOG_FAILURE_FRESHNESS: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("Antigravity headless requires an explicit saved profile.")]
-    ProfileRequired,
     #[error("The selected Antigravity profile is unavailable.")]
     ProfileUnavailable,
     #[error("No verified official Antigravity CLI route is available for the selected profile.")]
@@ -464,8 +440,16 @@ impl CatalogSource {
         catalog.provider_policy_allows(&provider::Id(PROVIDER_ID.into()))
     }
 
-    fn executable(&self) -> Option<Executable> {
-        let path = match &self.executable {
+    async fn executable(&self) -> Option<Executable> {
+        let source = self.executable.clone();
+        crate::exec::spawn_blocking(move || Self::stat_executable(&source))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn stat_executable(source: &ExecutableSource) -> Option<Executable> {
+        let path = match source {
             ExecutableSource::Fixed(path) => path.clone()?,
             ExecutableSource::Search(path) => executable(path)?,
         };
@@ -530,16 +514,17 @@ impl CatalogSource {
         let requested = self.observation().clone();
         let refresh = match self.state.refresh.clone().try_lock_owned() {
             Ok(refresh) => refresh,
-            Err(_)
+            Err(_) => {
                 if !force
                     && requested.inventory.is_some()
-                    && requested.executable == self.executable() =>
-            {
-                return requested;
+                    && requested.executable == self.executable().await
+                {
+                    return requested;
+                }
+                self.state.refresh.clone().lock_owned().await
             }
-            Err(_) => self.state.refresh.clone().lock_owned().await,
         };
-        let executable = self.executable();
+        let executable = self.executable().await;
         let previous = self.observation().clone();
         if previous.executable == executable
             && previous.checked.is_some_and(|checked| {
@@ -554,19 +539,29 @@ impl CatalogSource {
         {
             return previous;
         }
-        let cached = (!force && previous.executable == executable && previous.inventory.is_some())
-            .then(|| previous.clone());
-        if !background {
-            let _refresh = refresh;
-            return self.refresh(executable, previous).await;
-        }
+        let cached = (background
+            && !force
+            && previous.executable == executable
+            && previous.inventory.is_some())
+        .then(|| previous.clone());
         let source = self.clone();
         let (tx, rx) = futures_channel::oneshot::channel();
-        crate::exec::spawn(async move {
+        let discovery = async move {
             let _refresh = refresh;
             let _ = tx.send(source.refresh(executable, previous).await);
-        })
-        .detach();
+        };
+        // Catalog reads arrive on the thread serving the client connection. Discovery starts
+        // `agy` processes and an ACP probe whose I/O tasks stay on the thread that spawns them,
+        // so it runs on a pool worker and outlives the reader that asked for it. A refused
+        // dispatch drops the discovery, which settles this read as unavailable below.
+        match crate::exec::CorePool::global() {
+            Some(pool) => {
+                if let Ok(task) = pool.try_spawn_round_robin(discovery) {
+                    task.detach();
+                }
+            }
+            None => crate::exec::spawn(discovery).detach(),
+        }
         if let Some(cached) = cached {
             return cached;
         }
@@ -598,11 +593,11 @@ impl CatalogSource {
             Ok((catalog, tier, capacities, executable.path.clone()))
         }
         .await;
+        let executable_now = self.executable().await;
         let mut current = self.observation();
         if current.checked != previous.checked && current.executable == executable {
             return current.clone();
         }
-        let executable_now = self.executable();
         let checked = Some(Instant::now());
         let inventory = previous
             .inventory
@@ -657,7 +652,7 @@ impl CatalogSource {
             return Err(Error::InvalidSelection);
         }
         let current = self.observation().clone();
-        if current.executable != self.executable() {
+        if current.executable != self.executable().await {
             return Err(Error::CatalogUnavailable);
         }
         current
@@ -665,8 +660,9 @@ impl CatalogSource {
             .ok_or_else(|| current.failure.unwrap_or(Error::CatalogUnavailable))
     }
 
-    pub(crate) fn executable_path(&self) -> Result<PathBuf, Error> {
+    pub(crate) async fn executable_path(&self) -> Result<PathBuf, Error> {
         self.executable()
+            .await
             .map(|executable| executable.path)
             .ok_or(Error::MissingExecutable)
     }
@@ -679,7 +675,7 @@ impl CatalogSource {
         if !selected(selection) || selection.profile.is_some() {
             return Err(Error::InvalidSelection);
         }
-        if self.executable_path()? != executable {
+        if self.executable_path().await? != executable {
             return Err(Error::MissingExecutable);
         }
         let current = self.check(false, false).await;
@@ -770,10 +766,6 @@ impl LinkedCatalog {
                 });
         }
         Ok(models.into_values().collect())
-    }
-
-    pub(crate) fn capacity(&self, id: &str) -> Option<i64> {
-        self.capacities.get(id).copied()
     }
 
     pub(crate) fn resolve(&self, selection: &model::Ref) -> Result<CatalogChoice<'_>, Error> {
@@ -878,30 +870,6 @@ fn parse_catalog(stdout: &[u8]) -> Result<AmbientModelCatalog, Error> {
         });
     }
     Ok(AmbientModelCatalog { models })
-}
-
-pub(crate) fn unavailable_reason(
-    credentials: &credential::Service,
-    selection: &model::Ref,
-) -> Error {
-    let Some(profile) = &selection.profile else {
-        return Error::ProfileRequired;
-    };
-    let provider = &selection.provider_id.0;
-    let Ok(binding) = credentials
-        .bind(provider.clone(), provider.clone(), profile.0.clone())
-        .and_then(|binding| {
-            credentials.resolve_selection(provider, provider, &profile.0, &binding)?;
-            binding.domain()
-        })
-    else {
-        return Error::ProfileUnavailable;
-    };
-    match resolve_profile(&binding) {
-        Err(error) => error,
-        // A verified process would still need a dedicated advisory execution path.
-        Ok(_) => Error::Unavailable,
-    }
 }
 
 struct VerifiedProcess {
@@ -1147,38 +1115,32 @@ mod tests {
     }
 
     #[test]
-    fn route_selection_switches_between_acp_headless_and_oauth() {
+    fn route_selection_switches_between_acp_and_oauth() {
         assert_eq!(Route::default(), Route::Acp);
         assert_eq!(Route::parse("acp"), Some(Route::Acp));
-        assert_eq!(Route::parse("headless"), Some(Route::Headless));
+        assert_eq!(Route::parse("headless"), None);
         assert_eq!(Route::parse("oauth"), Some(Route::OAuth));
         assert_eq!(Route::parse("other"), None);
         assert_eq!(Route::Acp.as_str(), "acp");
-        assert_eq!(Route::Headless.as_str(), "headless");
         assert_eq!(Route::OAuth.as_str(), "oauth");
         assert!(Route::Acp.uses_cli());
-        assert!(Route::Headless.uses_cli());
         assert!(!Route::OAuth.uses_cli());
         assert_eq!(Route::Acp.package(), Some(PACKAGE));
-        assert_eq!(Route::Headless.package(), Some(HEADLESS_PACKAGE));
         assert_eq!(Route::OAuth.package(), None);
 
         let model = model_ref("gemini-4-neon", Some("high"));
         assert!(selected_for(&model, Route::Acp));
-        assert!(selected_for(&model, Route::Headless));
         assert!(!selected_for(&model, Route::OAuth));
         assert!(selected(&model));
 
         let headless = model_ref("headless", None);
         assert!(!selected_for(&headless, Route::Acp));
-        assert!(!selected_for(&headless, Route::Headless));
         assert!(!selected_for(&headless, Route::OAuth));
         assert!(!selected(&headless));
 
         let mut legacy = model_ref("gemini-4-neon", Some("high"));
         legacy.provider_id = provider::Id("agy".into());
         assert!(selected_for(&legacy, Route::Acp));
-        assert!(selected_for(&legacy, Route::Headless));
         assert!(!selected_for(&legacy, Route::OAuth));
         assert!(selected(&legacy));
     }

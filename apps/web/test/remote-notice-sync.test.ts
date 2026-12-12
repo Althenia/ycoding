@@ -1,16 +1,18 @@
 import { Database } from "bun:sqlite"
 import { beforeAll, describe, expect, test } from "bun:test"
-import { parseClientMessage, parseRelayToAgentMessage, serializeResponse, serializeStatus, type RemoteNotice, type RemoteRequest, type RemoteStatus } from "@ycoding-ai/remote"
+import type { RemoteNotice } from "@ycoding-ai/remote"
 import type { PushEvent, PushOutcome } from "../../../infra/cloudflare/src/push/send"
-import { createRelay } from "../../../infra/cloudflare/src/relay/core"
 import { createNoticeStore } from "../../../infra/cloudflare/src/relay/notice-store"
 import { createNoticeStorage } from "../../../infra/cloudflare/test/notice-storage"
 import { createRemoteHttp } from "../src/remote/http"
 import { createNotificationDelivery, type DesktopAlert } from "../src/remote/notifications"
 import { normalizeNotificationPreferences } from "../src/remote/preferences"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
-import { createRemoteTransport } from "../src/remote/transport"
+import { createRemoteTransport, type NoticeFrame } from "../src/remote/transport"
+import type { RelayRequestView } from "../src/remote/wire-views"
+import { startRelayCore } from "./core-peer"
 import { waitFor } from "./relay-double"
+import { noResend } from "./transport-fence"
 
 type PushServiceAnswer = "accepted" | "rejected" | "expired" | "unreachable"
 type BrowserSession = { readonly token: string; readonly sessionID: string }
@@ -36,7 +38,6 @@ beforeAll(async () => {
 })
 
 async function relayHarness() {
-  const sockets = new Map<string, Bun.ServerWebSocket<{ id: string; browser: string }>>()
   const endpoints = new Map<string, { answer: PushServiceAnswer; readonly shown: string[] }>()
   let pushGate: Promise<void> | undefined
   const serverModule = "../../../infra/cloudflare/test/support/push-server"
@@ -53,8 +54,6 @@ async function relayHarness() {
     }
     return target.answer === "accepted" ? 201 : target.answer === "rejected" ? 403 : 410
   })
-  const agentRequests: RemoteRequest[] = []
-  let storedStatus: RemoteStatus | undefined
   const database = new Database(":memory:")
   const baseNotices = createNoticeStore(createNoticeStorage(database))
   let appendFailure = false
@@ -65,111 +64,58 @@ async function relayHarness() {
     if (appendFailure) throw new Error("database or disk is full: SQLITE_FULL")
     return baseNotices.complete(...input)
   } }
-  const holds: { readonly match: (operation: string) => boolean; readonly release: Promise<void> }[] = []
-  const subscribed = new Set<string>()
-  const relay = createRelay({
-    now: Date.now,
-    newID: () => crypto.randomUUID().replaceAll("-", ""),
-    send: (connectionID, raw) => {
-      if (connectionID !== "agent") {
-        sockets.get(connectionID)?.send(raw)
-        return
-      }
-      const parsed = parseRelayToAgentMessage(raw)
-      if (!parsed.ok) throw new Error(parsed.error.message)
-      if (parsed.value.type !== "request") return
-      const request = parsed.value
-      agentRequests.push(request)
-      const value = request.operation === "session.status" ? { running: [], attention: [] }
-        : request.operation === "workspace.list" ? { data: [{ id: "wsp_a", projectID: "prj_a", directory: "/work/a" }] }
-        : request.operation === "session.list" ? { data: [{ id: "ses_a", title: "Alpha session", time: { created: 1, updated: 2 } }] }
-        : request.operation === "session.get" ? { data: { id: request.sessionID, title: `Detail of ${request.sessionID}`, time: { created: 1, updated: 2 } } }
-        : { data: [] }
-      void relay.handleAgentMessage("agent", serializeResponse({ type: "response", id: request.id, ok: true, value }))
-    },
-    close: (connectionID, code, reason) => sockets.get(connectionID)?.close(code, reason),
-    saveSubscriptions: () => {},
-    savePending: () => {},
-    loadStatus: async () => storedStatus,
-    saveStatus: async (status) => { storedStatus = status },
-    loadOfflineCheck: async () => undefined,
-    saveOfflineCheck: async () => undefined,
+  const answer = (request: RelayRequestView): unknown => {
+    if (request.operation === "session.status") return { running: [], attention: [] }
+    if (request.operation === "workspace.list") return { data: [{ id: "wsp_a", projectID: "prj_a", directory: "/work/a" }] }
+    if (request.operation === "session.list") return { data: [{ id: "ses_a", title: "Alpha session", time: { created: 1, updated: 2 } }], cursor: {} }
+    if (request.operation === "session.get") return { data: { id: request.sessionID, title: `Detail of ${request.sessionID}`, time: { created: 1, updated: 2 } } }
+    if (request.operation === "telemetry.consent.get")
+      return { data: { noticeVersion: 1, consent: { enabled: false, noticeVersion: 1, decidedAt: 1 } } }
+    throw new Error(`Unexpected agent operation ${request.operation}`)
+  }
+  const core = await startRelayCore({
+    answer,
+    ownerID: pushServer.accountID,
     notices,
-    saveNoticeSubscription: (connectionID, value) => { if (value) subscribed.add(connectionID) },
-    savePriority: () => {},
-    authorizeClientCommand: async () => ({ ok: true }),
-    authorizeAgentCommand: async () => ({ ok: true }),
-    authorityTtlMs: 5_000,
     notifyPush: async (accountID, event) => {
       await pushGate
       return pushServer.notify(accountID, event)
     },
   })
-  const connection = { ownerID: pushServer.accountID, deviceID: "dev_test", browserSessionID: "browser_test", credentialExpiresAt: Date.now() + 600_000, subscriptions: [], noticesSubscribed: false, pending: [] }
-  await relay.attach({ ...connection, connectionID: "agent", role: "agent" })
-  await relay.handleAgentMessage("agent", JSON.stringify({ type: "completions", data: [], more: false }))
-  const server = Bun.serve<{ id: string; browser: string }>({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request, server) {
-      if (new URL(request.url).pathname === "/api/me") return Response.json({
-        user: { id: connection.ownerID },
-        session: { expiresAt: connection.credentialExpiresAt },
-        devices: [{ id: connection.deviceID, name: "Test machine", status: "active", online: true, createdAt: 1 }],
-      })
-      if (server.upgrade(request, { data: { id: crypto.randomUUID(), browser: new URL(request.url).searchParams.get("browser") ?? "browser_test" } })) return undefined
-      return new Response("WebSocket required", { status: 426 })
-    },
-    websocket: {
-      async open(socket) {
-        sockets.set(socket.data.id, socket)
-        await relay.attach({ ...connection, browserSessionID: socket.data.browser, connectionID: socket.data.id, role: "client" })
-      },
-      async message(socket, raw) {
-        const parsed = parseClientMessage(String(raw))
-        const held = parsed.ok && parsed.value.type === "request" ? holds.find((hold) => hold.match(parsed.value.type === "request" ? parsed.value.operation : "")) : undefined
-        if (held !== undefined) await held.release
-        return relay.handleClientMessage(socket.data.id, String(raw))
-      },
-      close(socket) {
-        sockets.delete(socket.data.id)
-        relay.detach(socket.data.id)
-      },
-    },
-  })
+  await core.control({ case: "completions", value: { items: [], more: false } })
+  const subscribed = (store: RemoteStore) => store.state().noticeSync.status === "ready" || store.state().noticeSync.status === "error"
   const browser = async (waitForSubscription = true, options: { readonly session?: BrowserSession; readonly created?: (store: RemoteStore) => void } = {}) => {
     const alerts: DesktopAlert[] = []
     const session = options.session ?? await pushServer.signIn()
     const store = createRemoteStore({
-      http: createRemoteHttp({ baseURL: `http://127.0.0.1:${server.port}` }),
-      createTransport: (_deviceID, handlers, fence) => createRemoteTransport({ ...fence, url: `ws://127.0.0.1:${server.port}/?browser=${session.sessionID}`, handlers }),
+      http: createRemoteHttp({ baseURL: core.httpURL }),
+      createTransport: (_deviceID, handlers, fence) => createRemoteTransport({ ...fence, url: core.wsURL(session.sessionID), handlers }),
       notificationDelivery: createNotificationDelivery({
         preferences: () => normalizeNotificationPreferences(undefined),
         desktop: { show: (alert) => { alerts.push(alert) }, dispose: () => {} },
       }),
     })
     options.created?.(store)
-    const before = subscribed.size
     await store.load()
-    await waitFor(() => store.state().transport.kind === "open" && (!waitForSubscription || subscribed.size > before), 5_000)
+    await waitFor(() => store.state().transport.kind === "open" && (!waitForSubscription || subscribed(store)), 5_000)
     if (waitForSubscription) await waitFor(() => store.state().sessionStatus !== undefined, 5_000)
     return { store, alerts, session }
   }
-  const register = async (session: BrowserSession, name: string, answer: PushServiceAnswer) => {
+  const register = async (name: string, answer: PushServiceAnswer) => {
     const receiver = await pushServer.receiver(endpointFor(name))
     const shown: string[] = []
     endpoints.set(receiver.endpoint, { answer, shown })
     return { receiver, shown }
   }
   const enablePush = async (session: BrowserSession, name: string, answer: PushServiceAnswer = "accepted") => {
-    const registered = await register(session, name, answer)
+    const registered = await register(name, answer)
     const response = await pushServer.route(session.token, "/api/push/subscriptions", { method: "POST", body: JSON.stringify({ endpoint: registered.receiver.endpoint,
       keys: { p256dh: encode(registered.receiver.p256dh), auth: encode(registered.receiver.auth) }, categories: allOn }) })
     if (!response.ok) throw new Error(`Push registration failed with ${response.status}`)
     return registered.shown
   }
   const renewPush = async (session: BrowserSession, replaced: string, name: string, options: { readonly windows?: number; readonly during?: () => Promise<void> } = {}) => {
-    const next = await register(session, name, "accepted")
+    const next = await register(name, "accepted")
     const posted: unknown[] = []
     const statuses: number[] = []
     Reflect.set(globalThis, "clients", { matchAll: async () => Array.from({ length: options.windows ?? 0 }, () => ({
@@ -197,45 +143,47 @@ async function relayHarness() {
     if (old !== undefined) old.answer = "expired"
     return { shown: next.shown, posted, statuses }
   }
-  const status = (running: readonly string[], attention: readonly string[]) =>
-    relay.handleAgentMessage("agent", serializeStatus({ type: "status", running, attention }))
   let completionSeq = 0
-  const complete = (sessionIDs: readonly string[]) => relay.handleAgentMessage("agent", JSON.stringify({ type: "completions", data: sessionIDs.map((sessionID) => ({ id: `evt_fixture_${++completionSeq}`, seq: completionSeq, created: Date.now(), sessionID })), more: false }))
+  const complete = (sessionIDs: readonly string[]) => core.control({
+    case: "completions",
+    value: {
+      items: sessionIDs.map((sessionId) => {
+        completionSeq += 1
+        return { id: `evt_fixture_${completionSeq}`, sequence: BigInt(completionSeq), createdMs: BigInt(Date.now()), sessionId }
+      }),
+      more: false,
+    },
+  })
+  const transport = async (handlers: Parameters<typeof createRemoteTransport>[0]["handlers"] = {}) => {
+    const opened = createRemoteTransport({ ...noResend, url: core.wsURL("browser_raw"), handlers })
+    opened.connect()
+    await waitFor(() => opened.status().kind === "open", 5_000)
+    return opened
+  }
   return {
-    browser, status, complete, agentRequests,
-    settleDeliveries: relay.settleDeliveries,
-    signIn: () => pushServer.signIn(), enablePush, renewPush, owners: () => pushServer.owners(),
+    browser, status: core.status, complete, agentRequests: core.agentRequests,
+    settleDeliveries: core.relay.settleDeliveries,
+    enablePush, renewPush, owners: () => pushServer.owners(),
     answerPush: (name: string, answer: PushServiceAnswer) => { const target = endpoints.get(endpointFor(name)); if (target) target.answer = answer },
     holdPush: () => {
-      let release: () => void = () => {}
-      pushGate = new Promise<void>((resolve) => { release = resolve })
-      return () => { pushGate = undefined; release() }
+      const gate = Promise.withResolvers<void>()
+      pushGate = gate.promise
+      return () => { pushGate = undefined; gate.resolve() }
     },
     stored: () => (database.query("SELECT seq, category, session_id, created_at FROM notice ORDER BY seq").all() as { seq: number; category: RemoteNotice["category"]; session_id: string; created_at: number }[])
       .map((row) => ({ id: `ntc_${row.seq}`, category: row.category, sessionID: row.session_id, createdAt: row.created_at })),
     failAppends: (value: boolean) => { appendFailure = value },
-    rawRequest: async (operation: string, input?: unknown) => {
-      const socket = new WebSocket(`ws://127.0.0.1:${server.port}`)
-      const replies: string[] = []
-      socket.addEventListener("message", (message) => { replies.push(String(message.data)) })
-      await waitFor(() => socket.readyState === WebSocket.OPEN, 5_000)
-      socket.send(JSON.stringify({ type: "request", id: "raw", operation, ...(input === undefined ? {} : { input }) }))
-      await waitFor(() => replies.some((reply) => reply.includes('"id":"raw"')), 5_000)
-      socket.close()
-      return JSON.parse(replies.find((reply) => reply.includes('"id":"raw"')) ?? "null") as { ok: boolean }
+    transport,
+    /** A notice read or read-all from another browser connection that never subscribes to notices. */
+    rawRequest: async (operation: "notice.read" | "notice.readAll", input?: { readonly ids: readonly string[] }) => {
+      const other = await transport()
+      const outcome = await other.request(operation, input === undefined ? {} : { input })
+      other.close()
+      return outcome
     },
-    hold: (operation: string) => {
-      let release: () => void = () => {}
-      const promise = new Promise<void>((resolve) => { release = resolve })
-      holds.push({ match: (candidate) => candidate === operation, release: promise })
-      return () => {
-        holds.length = 0
-        release()
-      }
-    },
-    wsURL: `ws://127.0.0.1:${server.port}`,
+    hold: core.hold,
     stop: async () => {
-      await server.stop(true)
+      await core.stop()
       pushServer.close()
     },
   }
@@ -292,7 +240,8 @@ describe("device-synced notices through the real relay core", () => {
     try {
       const browser = await harness.browser()
       await harness.status(["ses_a"], [])
-      await harness.status([], [])
+      await harness.status(["ses_marker"], [])
+      await waitFor(() => browser.store.state().sessionStatus?.running.has("ses_marker") === true)
       expect(browser.store.state().notifications).toHaveLength(0)
       await harness.complete(["ses_a"])
       await waitFor(() => browser.store.state().notifications.length === 1)
@@ -398,17 +347,19 @@ describe("device-synced notices through the real relay core", () => {
   test("a browser that never opts in receives no notice frame from the relay", async () => {
     const harness = await relayHarness()
     try {
-      const frames: string[] = []
-      const socket = new WebSocket(harness.wsURL)
-      socket.addEventListener("message", (message) => { frames.push(String(message.data)) })
-      await waitFor(() => frames.length > 0)
+      const frames: NoticeFrame[] = []
+      const running: (readonly string[])[] = []
+      const watcher = await harness.browser()
+      const raw = await harness.transport({ onNotices: (frame) => { frames.push(frame) }, onSessionStatus: (status) => { running.push(status.running) } })
       await harness.status(["ses_a"], [])
       await harness.complete(["ses_a"])
-      await harness.status([], [])
-      await waitFor(() => harness.stored().length === 1)
+      await harness.status(["ses_marker"], [])
+      await waitFor(() => running.some((ids) => ids.includes("ses_marker")) && watcher.store.state().notifications.length === 1)
       await Bun.sleep(50)
-      expect(frames.some((frame) => frame.includes("notice."))).toBe(false)
-      socket.close()
+      expect(harness.stored()).toHaveLength(1)
+      expect(frames).toEqual([])
+      raw.close()
+      watcher.store.dispose()
     } finally { await harness.stop() }
   })
 

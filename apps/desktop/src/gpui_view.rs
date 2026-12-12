@@ -1809,11 +1809,12 @@ fn transcript_rows(
                 for block in crate::view::transcript_blocks(message, presentation) {
                     if let crate::view::TranscriptBlock::Text { index, text } = block {
                         let id = format!("transcript-{}-{}-{index}", messages.revision, message.id);
+                        let (markdown, links) = crate::reasoning_markdown::plain_text_links(&text);
                         bubble = bubble.child(TranscriptText {
                             id: id.into(),
                             text: text.into(),
-                            markdown: Vec::new(),
-                            links: Vec::new(),
+                            markdown,
+                            links,
                         });
                     }
                 }
@@ -1999,11 +2000,13 @@ fn transcript_rows(
         }
         let selector = format!("transcript-outbox-{}", item.id);
         let text_id = format!("transcript-outbox-{}-0", item.id);
+        let safe = crate::view::safe_text(&item.text);
+        let (markdown, links) = crate::reasoning_markdown::plain_text_links(&safe);
         let bubble = user_bubble_shell(&item.id, palette).child(TranscriptText {
             id: text_id.into(),
-            text: crate::view::safe_text(&item.text).into(),
-            markdown: Vec::new(),
-            links: Vec::new(),
+            text: safe.into(),
+            markdown,
+            links,
         });
         panel = panel.child(
             div()
@@ -2107,11 +2110,13 @@ impl RenderOnce for TranscriptDisclosure {
                             markdown_evidence(&id, &text, self.theme, "Reasoning table")
                                 .into_any_element()
                         } else {
+                            let (markdown, links) =
+                                crate::reasoning_markdown::plain_text_links(&text);
                             TranscriptText {
                                 id: id.into(),
                                 text: text.into(),
-                                markdown: Vec::new(),
-                                links: Vec::new(),
+                                markdown,
+                                links,
                             }
                             .into_any_element()
                         }

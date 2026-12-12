@@ -346,9 +346,7 @@ impl Fixture {
                 models,
                 credentials: credentials.clone(),
                 integrations: registry.clone(),
-                executor: Arc::new(generate::Executor::new(
-                    generate::Executor::http_client().unwrap(),
-                )),
+                executor: Arc::new(generate::Executor::default_http()),
             }),
         };
         let mcp = Arc::new(

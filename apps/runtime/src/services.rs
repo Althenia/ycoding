@@ -138,8 +138,8 @@ impl Core {
                 .as_ref()
                 .map(|id| {
                     source_sessions
-                        .get(id)
-                        .map(|session| session.map(|session| session.location))
+                        .get_cached(id)
+                        .map(|session| session.map(|session| session.info.location.clone()))
                 })
                 .transpose()
                 .map_err(|error| error.to_string())?

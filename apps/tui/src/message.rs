@@ -7,7 +7,7 @@ use crate::{
 };
 use crossterm::style::Color;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -46,18 +46,25 @@ pub(crate) fn activity_border(width: usize) -> Line {
 }
 
 type Glyph = (String, Color, bool);
+type LinkedGlyph = (Glyph, Option<Arc<str>>);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MarkdownRow {
+    pub glyphs: Vec<Glyph>,
+    pub links: Vec<terminal::LinkSpan>,
+}
 
 #[derive(Default)]
 pub(crate) struct MarkdownCache {
     width: usize,
     theme: String,
-    parts: Vec<Option<(String, Vec<Vec<Glyph>>)>>,
+    parts: Vec<Option<(String, Vec<MarkdownRow>)>>,
     #[cfg(test)]
     rebuilds: usize,
 }
 
 impl MarkdownCache {
-    fn rows(&mut self, index: usize, text: &str, width: usize, theme: &str) -> &[Vec<Glyph>] {
+    fn rows(&mut self, index: usize, text: &str, width: usize, theme: &str) -> &[MarkdownRow] {
         if self.width != width || self.theme != theme {
             self.parts.clear();
             self.width = width;
@@ -70,7 +77,7 @@ impl MarkdownCache {
             .as_ref()
             .is_none_or(|(source, _)| source != text)
         {
-            self.parts[index] = Some((text.to_owned(), markdown(text, width, theme)));
+            self.parts[index] = Some((text.to_owned(), markdown_rows(text, width, theme)));
             #[cfg(test)]
             {
                 self.rebuilds += 1;
@@ -98,12 +105,14 @@ const REMOVED_GUTTER: Color = rgb(45, 31, 38);
 
 struct Canvas {
     cells: Vec<(String, Color, Color, bool)>,
+    links: Vec<terminal::LinkSpan>,
 }
 
 impl Canvas {
     fn new(width: usize) -> Self {
         Self {
             cells: vec![(" ".into(), TEXT, BACKGROUND, false); width],
+            links: Vec::new(),
         }
     }
 
@@ -145,7 +154,28 @@ impl Canvas {
         x
     }
 
+    fn add_links(&mut self, x: usize, links: &[terminal::LinkSpan]) {
+        for link in links {
+            let start = (link.cols.start + x + ORIGIN).min(self.cells.len());
+            let end = (link.cols.end + x + ORIGIN).min(self.cells.len());
+            if start < end {
+                self.links.push(terminal::LinkSpan {
+                    cols: start..end,
+                    url: link.url.clone(),
+                });
+            }
+        }
+    }
+
     fn line(self) -> Line {
+        let mut cell_bytes = Vec::with_capacity(self.cells.len());
+        let mut byte_offset = 0;
+        for (text, _, _, _) in &self.cells {
+            let start = byte_offset;
+            byte_offset += text.len();
+            cell_bytes.push(start..byte_offset);
+        }
+        let mut links = self.links;
         let mut spans: Vec<(crossterm::style::ContentStyle, String)> = Vec::new();
         let mut last = None;
         for (text, fg, bg, bold) in self.cells {
@@ -158,14 +188,34 @@ impl Canvas {
                 }
             }
         }
-        let mut line = Line::new(
-            spans
+        let text = spans
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<String>();
+        for (range, url) in terminal::scan_uris(&text) {
+            let Some(col_start) = cell_bytes
                 .iter()
-                .map(|(_, text)| text.as_str())
-                .collect::<String>(),
-            Ink::Normal,
-        );
+                .position(|bytes| bytes.end > range.start && bytes.start < bytes.end)
+            else {
+                continue;
+            };
+            let col_end = cell_bytes
+                .iter()
+                .rposition(|bytes| bytes.start < range.end && bytes.start < bytes.end)
+                .map_or(col_start + 1, |col| col + 1);
+            let overlaps = links
+                .iter()
+                .any(|existing| existing.cols.start < col_end && col_start < existing.cols.end);
+            if !overlaps && col_start < col_end {
+                links.push(terminal::LinkSpan {
+                    cols: col_start..col_end,
+                    url,
+                });
+            }
+        }
+        let mut line = Line::new(text, Ink::Normal);
         line.spans = spans;
+        line.links = links;
         line
     }
 }
@@ -229,70 +279,239 @@ fn wrap(glyphs: &[Glyph], width: usize) -> Vec<Vec<Glyph>> {
     lines
 }
 
+fn plain_linked(glyphs: Vec<Glyph>) -> Vec<LinkedGlyph> {
+    glyphs.into_iter().map(|glyph| (glyph, None)).collect()
+}
+
+fn text_linked(text: &str, fg: Color, bold: bool) -> Vec<LinkedGlyph> {
+    let uris = terminal::scan_uris(text);
+    if uris.is_empty() {
+        return plain_linked(glyphs(text, fg, bold));
+    }
+    let mut result = Vec::new();
+    let mut cursor = 0;
+    for (range, url) in uris {
+        if cursor < range.start {
+            result.extend(plain_linked(glyphs(&text[cursor..range.start], fg, bold)));
+        }
+        let target: Arc<str> = Arc::from(url);
+        for glyph in glyphs(&text[range.start..range.end], fg, bold) {
+            result.push((glyph, Some(target.clone())));
+        }
+        cursor = range.end;
+    }
+    if cursor < text.len() {
+        result.extend(plain_linked(glyphs(&text[cursor..], fg, bold)));
+    }
+    result
+}
+
+fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
+    let width = width.max(1);
+    let mut lines: Vec<Vec<LinkedGlyph>> = Vec::new();
+    let mut current: Vec<LinkedGlyph> = Vec::new();
+    let mut words: Vec<(usize, Vec<LinkedGlyph>)> = Vec::new();
+    let mut gap = 0;
+    let mut word = Vec::new();
+    for item in glyphs {
+        if item.0.0 == " " {
+            if !word.is_empty() {
+                words.push((gap, std::mem::take(&mut word)));
+                gap = 0;
+            }
+            gap += 1;
+        } else {
+            word.push(item.clone());
+        }
+    }
+    if !word.is_empty() {
+        words.push((gap, word));
+    }
+    for (gap, word) in words {
+        let used: usize = current.iter().map(|(g, _)| g.0.width()).sum();
+        let size: usize = word.iter().map(|(g, _)| g.0.width()).sum();
+        if !current.is_empty() && used + gap + size <= width {
+            let space = ((" ".to_owned(), word[0].0.1, false), None);
+            current.extend(std::iter::repeat_n(space, gap));
+            current.extend(word);
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        } else if lines.is_empty() && gap + size <= width {
+            current.extend(std::iter::repeat_n(
+                ((" ".to_owned(), word[0].0.1, false), None),
+                gap,
+            ));
+        }
+        for item in word {
+            let used: usize = current.iter().map(|(g, _)| g.0.width()).sum();
+            if used + item.0.0.width() > width {
+                lines.push(std::mem::take(&mut current));
+            }
+            current.push(item);
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+        .into_iter()
+        .map(|row| {
+            let mut row_glyphs = Vec::with_capacity(row.len());
+            let mut links: Vec<terminal::LinkSpan> = Vec::new();
+            let mut col = 0;
+            let mut active: Option<(usize, Arc<str>)> = None;
+            for (glyph, link) in row {
+                let w = glyph.0.width();
+                row_glyphs.push(glyph);
+                if w == 0 {
+                    continue;
+                }
+                match (&active, link) {
+                    (Some((start, current_url)), Some(url))
+                        if Arc::ptr_eq(current_url, &url)
+                            || current_url.as_ref() == url.as_ref() => {}
+                    (Some((start, current_url)), next) => {
+                        if *start < col {
+                            links.push(terminal::LinkSpan {
+                                cols: *start..col,
+                                url: current_url.to_string(),
+                            });
+                        }
+                        active = next.map(|url| (col, url));
+                    }
+                    (None, Some(url)) => {
+                        active = Some((col, url));
+                    }
+                    (None, None) => {}
+                }
+                col += w;
+            }
+            if let Some((start, url)) = active
+                && start < col
+            {
+                links.push(terminal::LinkSpan {
+                    cols: start..col,
+                    url: url.to_string(),
+                });
+            }
+            MarkdownRow {
+                glyphs: row_glyphs,
+                links,
+            }
+        })
+        .collect()
+}
+
+fn wrap_text_linked(text: &str, fg: Color, bold: bool, width: usize) -> Vec<MarkdownRow> {
+    text.split('\n')
+        .flat_map(|line| wrap_linked(&text_linked(line, fg, bold), width))
+        .collect()
+}
+
 fn wrap_text(text: &str, fg: Color, bold: bool, width: usize) -> Vec<Vec<Glyph>> {
     text.split('\n')
         .flat_map(|line| wrap(&glyphs(line, fg, bold), width))
         .collect()
 }
 
-fn inline(text: &str, base: Color) -> Vec<Glyph> {
+fn inline_linked(text: &str, base: Color) -> Vec<LinkedGlyph> {
     let mut result = Vec::new();
-    for (index, row) in inline_rows(text, base).into_iter().enumerate() {
+    for (index, row) in inline_rows_linked(text, base).into_iter().enumerate() {
         if index > 0 {
-            result.extend(glyphs(" ", base, false));
+            result.push(((" ".to_owned(), base, false), None));
         }
         result.extend(row);
     }
     result
 }
 
-fn inline_rows(text: &str, base: Color) -> Vec<Vec<Glyph>> {
-    inline_events(pulldown_cmark::Parser::new(text), base)
+fn inline_rows_linked(text: &str, base: Color) -> Vec<Vec<LinkedGlyph>> {
+    inline_events_linked(pulldown_cmark::Parser::new(text), base)
 }
 
-fn inline_events<'a>(
+fn attach_bare_links(row: &mut [LinkedGlyph]) {
+    let mut text = String::new();
+    let mut glyph_bytes = Vec::with_capacity(row.len());
+    for ((part, _, _), _) in row.iter() {
+        let start = text.len();
+        text.push_str(part);
+        glyph_bytes.push(start..text.len());
+    }
+    for (range, url) in terminal::scan_uris(&text) {
+        let target: Arc<str> = Arc::from(url);
+        let mut indices = Vec::new();
+        let mut blocked = false;
+        for (index, bytes) in glyph_bytes.iter().enumerate() {
+            if bytes.end > range.start && bytes.start < range.end {
+                if row[index].1.is_some() || row[index].0.1 == CODE {
+                    blocked = true;
+                    break;
+                }
+                indices.push(index);
+            }
+        }
+        if !blocked {
+            for index in indices {
+                row[index].1 = Some(target.clone());
+            }
+        }
+    }
+}
+
+fn inline_events_linked<'a>(
     events: impl IntoIterator<Item = pulldown_cmark::Event<'a>>,
     base: Color,
-) -> Vec<Vec<Glyph>> {
+) -> Vec<Vec<LinkedGlyph>> {
     use pulldown_cmark::{Event, Tag, TagEnd};
     let mut result = vec![Vec::new()];
     let mut styles = Vec::new();
-    let mut links = Vec::new();
+    let mut links: Vec<(String, Option<Arc<str>>)> = Vec::new();
     for event in events {
         match event {
             Event::Start(Tag::Strong) => styles.push((STRONG, true)),
             Event::Start(Tag::Emphasis) => styles.push((EMPHASIS, false)),
             Event::Start(Tag::Link { dest_url, .. }) => {
                 styles.push((LINK, false));
-                links.push(dest_url.into_string());
+                let raw = dest_url.into_string();
+                let target = terminal::allowed_uri(&raw).map(Arc::<str>::from);
+                links.push((raw, target));
             }
             Event::End(TagEnd::Strong | TagEnd::Emphasis) => {
                 styles.pop();
             }
             Event::End(TagEnd::Link) => {
                 styles.pop();
-                if let Some(url) = links.pop() {
-                    result
-                        .last_mut()
-                        .unwrap()
-                        .extend(glyphs(&format!(" ({url})"), URL, false));
+                if let Some((raw, target)) = links.pop() {
+                    let row = result.last_mut().unwrap();
+                    for glyph in glyphs(&format!(" ({raw})"), URL, false) {
+                        row.push((glyph, target.clone()));
+                    }
                 }
             }
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 let (fg, bold) = styles.last().copied().unwrap_or((base, false));
-                result.last_mut().unwrap().extend(glyphs(
-                    &text,
-                    fg,
-                    bold || styles.iter().any(|(_, bold)| *bold),
-                ));
+                let bold = bold || styles.iter().any(|(_, bold)| *bold);
+                let row = result.last_mut().unwrap();
+                let target = links.last().and_then(|(_, target)| target.clone());
+                for glyph in glyphs(&text, fg, bold) {
+                    row.push((glyph, target.clone()));
+                }
             }
-            Event::Code(text) => result
-                .last_mut()
-                .unwrap()
-                .extend(glyphs(&text, CODE, false)),
+            Event::Code(text) => {
+                let row = result.last_mut().unwrap();
+                let target = links.last().and_then(|(_, target)| target.clone());
+                for glyph in glyphs(&text, CODE, false) {
+                    row.push((glyph, target.clone()));
+                }
+            }
             Event::SoftBreak | Event::HardBreak => result.push(Vec::new()),
             _ => {}
         }
+    }
+    for row in &mut result {
+        attach_bare_links(row);
     }
     result
 }
@@ -421,10 +640,10 @@ fn table_rows<'a>(
                     .map(|(event, _)| event)
                     .take_while(|event| !matches!(event, Event::End(TagEnd::TableCell)));
                 rows.last_mut().unwrap().push(
-                    inline_events(content, TEXT)
+                    inline_events_linked(content, TEXT)
                         .into_iter()
                         .flatten()
-                        .map(|(text, color, bold)| (text, color, bold || header))
+                        .map(|((text, color, bold), _)| (text, color, bold || header))
                         .collect(),
                 );
             }
@@ -663,36 +882,44 @@ fn blocks(text: &str) -> Vec<Block> {
     blocks
 }
 
-fn markdown(text: &str, width: usize, theme: &str) -> Vec<Vec<Glyph>> {
+fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
     let mut rows = Vec::new();
+    let plain_row = |glyphs| MarkdownRow {
+        glyphs,
+        links: Vec::new(),
+    };
     for (index, block) in blocks(text).into_iter().enumerate() {
         if index > 0 {
-            rows.push(Vec::new());
+            rows.push(plain_row(Vec::new()));
         }
         match block {
-            Block::Heading(text) => rows.extend(wrap(
-                &inline(&text, HEADING)
+            Block::Heading(text) => rows.extend(wrap_linked(
+                &inline_linked(&text, HEADING)
                     .into_iter()
-                    .map(|(text, fg, _)| (text, fg, true))
+                    .map(|((text, fg, _), link)| ((text, fg, true), link))
                     .collect::<Vec<_>>(),
                 width,
             )),
             Block::Paragraph(text) => {
-                for line in inline_rows(&text, TEXT) {
-                    rows.extend(wrap(&line, width));
+                for line in inline_rows_linked(&text, TEXT) {
+                    rows.extend(wrap_linked(&line, width));
                 }
             }
-            Block::Quote(quote) => rows.extend(render_quote(&quote, width)),
-            Block::Rule => rows.push(glyphs(&"─".repeat(width), RULE, false)),
-            Block::Table(alignments, table) => {
-                rows.extend(render_table(&alignments, &table, width))
+            Block::Quote(quote) => {
+                rows.extend(render_quote(&quote, width).into_iter().map(plain_row))
             }
+            Block::Rule => rows.push(plain_row(glyphs(&"─".repeat(width), RULE, false))),
+            Block::Table(alignments, table) => rows.extend(
+                render_table(&alignments, &table, width)
+                    .into_iter()
+                    .map(plain_row),
+            ),
             Block::List(items) => {
                 for (marker, text) in items {
-                    let mut item = glyphs(&marker, LIST, false);
-                    item.push((" ".into(), TEXT, false));
-                    item.extend(inline(&text, TEXT));
-                    rows.extend(wrap(&item, width));
+                    let mut item = plain_linked(glyphs(&marker, LIST, false));
+                    item.push(((" ".into(), TEXT, false), None));
+                    item.extend(inline_linked(&text, TEXT));
+                    rows.extend(wrap_linked(&item, width));
                 }
             }
             Block::Code(info, lines) => {
@@ -715,10 +942,10 @@ fn markdown(text: &str, width: usize, theme: &str) -> Vec<Vec<Glyph>> {
                 };
                 for code in lines {
                     if code.is_empty() {
-                        rows.push(Vec::new());
+                        rows.push(plain_row(Vec::new()));
                     }
                     for chunk in code.chunks(width.max(1)) {
-                        rows.push(chunk.to_vec());
+                        rows.push(plain_row(chunk.to_vec()));
                     }
                 }
             }
@@ -727,9 +954,17 @@ fn markdown(text: &str, width: usize, theme: &str) -> Vec<Vec<Glyph>> {
     rows
 }
 
-fn concealed(text: &str, width: usize) -> Vec<Vec<Glyph>> {
+#[cfg(test)]
+fn markdown(text: &str, width: usize, theme: &str) -> Vec<Vec<Glyph>> {
+    markdown_rows(text, width, theme)
+        .into_iter()
+        .map(|row| row.glyphs)
+        .collect()
+}
+
+fn concealed(text: &str, width: usize) -> Vec<MarkdownRow> {
     text.split('\n')
-        .flat_map(|line| wrap(&inline(line, TEXT), width))
+        .flat_map(|line| wrap_linked(&inline_linked(line, TEXT), width))
         .collect()
 }
 
@@ -789,9 +1024,16 @@ impl Frame<'_> {
         self.lines.push(canvas.line());
     }
 
+    fn linked_row(&mut self, x: usize, row: &MarkdownRow) {
+        let mut canvas = self.canvas();
+        canvas.glyphs(x, &row.glyphs);
+        canvas.add_links(x, &row.links);
+        self.lines.push(canvas.line());
+    }
+
     fn text(&mut self, x: usize, text: &str, fg: Color) {
-        for row in wrap_text(text, fg, false, self.span().saturating_sub(x)) {
-            self.row(x, &row);
+        for row in wrap_text_linked(text, fg, false, self.span().saturating_sub(x)) {
+            self.linked_row(x, &row);
         }
     }
 
@@ -940,8 +1182,8 @@ pub(crate) fn dot_assistant(
     frame.blank();
     frame.row(0, &glyphs("DOT", SUCCESS, true));
     frame.blank();
-    for row in markdown(text, frame.span(), theme) {
-        frame.row(0, &row);
+    for row in markdown_rows(text, frame.span(), theme) {
+        frame.linked_row(0, &row);
     }
     if let Some(meta) = footer.filter(|meta| !meta.trim().is_empty()) {
         frame.blank();
@@ -1096,29 +1338,43 @@ pub(crate) fn user(
         source.replace_range(start..end, &marker.to_string());
         markers.push((marker, label, skill));
     }
-    let rows = markdown(&source, inner, theme)
+    let rows = markdown_rows(&source, inner, theme)
         .into_iter()
         .flat_map(|row| {
-            let expanded = row
-                .into_iter()
-                .flat_map(|glyph| {
-                    markers
-                        .iter()
-                        .find(|(marker, _, _)| glyph.0 == marker.to_string())
-                        .map_or_else(
-                            || vec![glyph],
-                            |(_, label, skill)| {
-                                let mut glyphs = glyphs(label, INFO, false);
-                                if *skill {
-                                    glyphs.insert(0, ("\u{200b}\u{200b}".into(), INFO, false));
-                                    glyphs.push(("\u{200b}\u{200b}\u{200b}".into(), INFO, false));
-                                }
-                                glyphs
-                            },
-                        )
-                })
-                .collect::<Vec<_>>();
-            wrap(&expanded, inner)
+            if markers.is_empty() {
+                return vec![row];
+            }
+            let mut per_col: Vec<Option<Arc<str>>> = vec![None; glyph_width(&row.glyphs)];
+            for link in &row.links {
+                let target: Arc<str> = Arc::from(link.url.as_str());
+                for slot in per_col.iter_mut().take(link.cols.end).skip(link.cols.start) {
+                    *slot = Some(target.clone());
+                }
+            }
+            let mut expanded = Vec::new();
+            let mut col = 0;
+            for glyph in row.glyphs {
+                let w = glyph.0.width();
+                let link = per_col.get(col).cloned().flatten();
+                col += w;
+                if let Some((_, label, skill)) = markers
+                    .iter()
+                    .find(|(marker, _, _)| glyph.0 == marker.to_string())
+                {
+                    if *skill {
+                        expanded.push((("\u{200b}\u{200b}".into(), INFO, false), None));
+                    }
+                    for part in glyphs(label, INFO, false) {
+                        expanded.push((part, None));
+                    }
+                    if *skill {
+                        expanded.push((("\u{200b}\u{200b}\u{200b}".into(), INFO, false), None));
+                    }
+                } else {
+                    expanded.push((glyph, link));
+                }
+            }
+            wrap_linked(&expanded, inner)
         })
         .collect::<Vec<_>>();
     let right = frame.span().saturating_sub(1);
@@ -1141,7 +1397,7 @@ pub(crate) fn user(
         let mut x = left + 2 + ORIGIN;
         let mut ranges = Vec::new();
         let mut visible = Vec::new();
-        for (text, color, bold) in row {
+        for (text, color, bold) in row.glyphs {
             if text == "\u{200b}\u{200b}" {
                 in_skill = true;
                 continue;
@@ -1161,6 +1417,7 @@ pub(crate) fn user(
             visible.push((text, color, bold));
         }
         canvas.glyphs(left + 2, &visible);
+        canvas.add_links(left + 2, &row.links);
         let mut line = canvas.line();
         let start = left + 2 + ORIGIN;
         line.selectable = terminal::SelectionArea::Text(start..start + glyph_width(&visible));
@@ -2490,14 +2747,15 @@ fn tool_output(frame: &mut Frame, output: &str, error: bool, part: &str) {
             (0, false, _) => "↳ ",
             _ => "  ",
         };
-        for row in wrap_text(
+        for row in wrap_text_linked(
             &format!("{prefix}{line}"),
             color,
             false,
             frame.span().saturating_sub(2),
         ) {
             let mut canvas = frame.canvas();
-            canvas.glyphs(2, &row);
+            canvas.glyphs(2, &row.glyphs);
+            canvas.add_links(2, &row.links);
             frame.push(canvas, hit.clone());
         }
     }
@@ -3019,7 +3277,8 @@ fn reasoning(frame: &mut Frame, part: &Value, message: &Value) {
     for row in concealed(content, frame.span().saturating_sub(9)) {
         let mut canvas = frame.canvas();
         canvas.put(7, "┃", SURFACE, false);
-        canvas.glyphs(9, &row);
+        canvas.glyphs(9, &row.glyphs);
+        canvas.add_links(9, &row.links);
         frame.lines.push(canvas.line());
     }
 }
@@ -3104,7 +3363,7 @@ fn thought(frame: &mut Frame, parts: &[&Value], message: &Value, key: &str) {
             for content in contents {
                 frame.blank();
                 for row in concealed(&content, frame.span().saturating_sub(9)) {
-                    frame.row(9, &row);
+                    frame.linked_row(9, &row);
                 }
             }
         }
@@ -3411,7 +3670,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                     frame.span(),
                     crate::history::theme(context.app),
                 ) {
-                    frame.row(0, row);
+                    frame.linked_row(0, row);
                 }
                 frame.fill = None;
             }
@@ -3704,12 +3963,12 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                 let body = field(message, "text").unwrap_or_default();
                 if !body.trim().is_empty() && body != label {
                     frame.blank();
-                    for row in markdown(
+                    for row in markdown_rows(
                         body,
                         frame.span().saturating_sub(2),
                         crate::history::theme(context.app),
                     ) {
-                        frame.row(2, &row);
+                        frame.linked_row(2, &row);
                     }
                 }
                 return frame.lines;
@@ -3760,12 +4019,12 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
             }
             frame.activity(("ok", SUCCESS), &glyphs("Notice", SUBDUED, false), &[]);
             frame.blank();
-            for row in markdown(
+            for row in markdown_rows(
                 text,
                 frame.span().saturating_sub(2),
                 crate::history::theme(context.app),
             ) {
-                frame.row(2, &row);
+                frame.linked_row(2, &row);
             }
         }
         "skill" => {
@@ -4354,17 +4613,17 @@ mod tests {
         assert_eq!(cache.rebuilds(), 2);
         assert_eq!(
             cache.rows(1, "streaming", 80, "ycoding"),
-            super::markdown("streaming", 80, "ycoding")
+            super::markdown_rows("streaming", 80, "ycoding")
         );
         assert_eq!(cache.rebuilds(), 3);
         assert_eq!(
             cache.rows(0, "**settled**", 40, "ycoding"),
-            super::markdown("**settled**", 40, "ycoding")
+            super::markdown_rows("**settled**", 40, "ycoding")
         );
         assert_eq!(cache.rebuilds(), 4);
         assert_eq!(
             cache.rows(0, "**settled**", 40, "github"),
-            super::markdown("**settled**", 40, "github")
+            super::markdown_rows("**settled**", 40, "github")
         );
         assert_eq!(cache.rebuilds(), 5);
     }

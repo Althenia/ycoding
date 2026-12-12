@@ -220,18 +220,26 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
                 .unwrap(),
             "session.usage" | "session.usageReport" => {
                 let id = ycoding_core::ycoding_schema::session::Id::new("ses_get").unwrap();
-                let queued = if name == "session.usage" {
-                    world().core.sessions.usage(&id).map(|_| ())
+                let (read, requested) = if name == "session.usage" {
+                    (world().core.sessions.usage(&id).map(|_| ()), None)
                 } else {
-                    world().core.sessions.usage_report(&id, &input).map(|_| ())
+                    (
+                        world().core.sessions.usage_report(&id, &input).map(|_| ()),
+                        Some(&input),
+                    )
                 };
                 assert!(matches!(
-                    queued,
+                    read,
                     Err(ycoding_core::ycoding_store::Error::Domain {
                         kind: "Usage.PreparedUnavailable",
                         ..
                     })
                 ));
+                world()
+                    .core
+                    .sessions
+                    .request_usage(Some(&id), requested)
+                    .unwrap();
             }
             _ => {}
         }

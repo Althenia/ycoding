@@ -5,7 +5,14 @@ mod connector_support {
 }
 
 use prost::{Message, Name};
-use std::{sync::Arc, time::Duration};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use support::{machine, operation, start, units};
 use ycoding_client::{Client, Domain, Endpoint, Scope, from_json, to_json};
 use ycoding_core::exec::timeout;
@@ -19,6 +26,56 @@ use ycoding_runtime::{
     connector::{Credential, Enrolled, Peer},
     standard,
 };
+
+struct CountingAllocator;
+static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static DEALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let next = unsafe { System.realloc(ptr, layout, new_size) };
+        if !next.is_null() {
+            DEALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        next
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        DEALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn alloc_snapshot() -> (u64, u64, u64) {
+    let alloc = ALLOC_BYTES.load(Ordering::Relaxed);
+    let dealloc = DEALLOC_BYTES.load(Ordering::Relaxed);
+    let count = ALLOC_COUNT.load(Ordering::Relaxed);
+    (alloc, alloc.saturating_sub(dealloc), count)
+}
 
 const BURST: usize = 48;
 
@@ -629,6 +686,1773 @@ async fn local_client_reconnect_recovery_reestablishes_session_snapshot_and_inde
         recovered.shutdown().await.unwrap();
         server.shutdown().await.unwrap();
         fixture.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+fn summarize_us(label: &str, mut samples: Vec<u128>) {
+    if samples.is_empty() {
+        println!("bench_us metric={label} count=0");
+        return;
+    }
+    samples.sort_unstable();
+    let p = |pct: usize| samples[(samples.len() * pct).div_ceil(100) - 1];
+    println!(
+        "bench_us metric={label} count={} p50={} p95={} p99={} max={}",
+        samples.len(),
+        p(50),
+        p(95),
+        p(99),
+        samples[samples.len() - 1]
+    );
+}
+
+fn summarize_us_alloc(label: &str, mut samples: Vec<u128>, alloc_bytes: u64, alloc_count: u64) {
+    if samples.is_empty() {
+        println!("bench_us metric={label} count=0");
+        return;
+    }
+    let n = samples.len() as u64;
+    samples.sort_unstable();
+    let p = |pct: usize| samples[(samples.len() * pct).div_ceil(100) - 1];
+    println!(
+        "bench_us metric={label} count={} p50={} p95={} p99={} max={} alloc_bytes_per_op={} allocs_per_op={}",
+        samples.len(),
+        p(50),
+        p(95),
+        p(99),
+        samples[samples.len() - 1],
+        alloc_bytes / n,
+        alloc_count / n,
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn process_memory() -> (u64, u64) {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            std::process::id() as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast(),
+        )
+    };
+    assert_eq!(status, 0, "proc_pid_rusage failed");
+    let info = unsafe { info.assume_init() };
+    (info.ri_resident_size, info.ri_lifetime_max_phys_footprint)
+}
+
+#[cfg(target_os = "linux")]
+fn process_memory() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| {
+                value
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+            * 1024
+    };
+    (field("VmRSS:"), field("VmHWM:"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_memory() -> (u64, u64) {
+    (0, 0)
+}
+
+fn open_descriptors() -> usize {
+    std::fs::read_dir(if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    })
+    .map_or(0, Iterator::count)
+}
+
+fn print_resources(label: &str) {
+    let (rss, peak) = process_memory();
+    let (_, live, _) = alloc_snapshot();
+    println!(
+        "resources label={label} rss_bytes={rss} peak_bytes={peak} live_heap_bytes={live} open_fds={}",
+        open_descriptors()
+    );
+}
+
+fn print_storage(label: &str, metrics: &ycoding_core::ycoding_store::StorageMetrics) {
+    println!(
+        "storage label={label} physical_bytes={} live_bytes={} index_bytes={} reclaimable_bytes={} active_snapshots={} committed_writes={}",
+        metrics.physical_bytes,
+        metrics.logical_live_bytes,
+        metrics.index_bytes,
+        metrics.estimated_reclaimable_bytes,
+        metrics.active_snapshots,
+        metrics.committed_writes,
+    );
+}
+
+fn scale_tiers() -> Vec<usize> {
+    std::env::var("YCODING_SCALE_TIERS")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .map(|tier| tier.trim().parse::<usize>().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| vec![250, 1_000, 10_000, 100_000])
+}
+
+fn demand_session_usage(
+    sessions: &ycoding_core::session::store::Service,
+    id: &ycoding_core::ycoding_schema::session::Id,
+) {
+    sessions.request_usage(Some(id), None).unwrap();
+}
+
+async fn health_request(origin: &str) -> u128 {
+    let address = origin.strip_prefix("http://").unwrap().to_owned();
+    ycoding_core::exec::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let started = std::time::Instant::now();
+        let mut stream = std::net::TcpStream::connect(&address).unwrap();
+        write!(
+            stream,
+            "GET /api/health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        started.elapsed().as_micros()
+    })
+    .await
+    .unwrap()
+}
+
+#[compio::test]
+async fn storage_bounded_growth_snapshot_retention_and_reclamation() {
+    use ycoding_core::ycoding_store::{
+        KeyPart, Metadata, Options, Store, native,
+        project::{Project, ProjectTable},
+        session::{Session, SessionTable},
+        tuple_key,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "ycoding-storage-bound-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("core.redb");
+    let store = Store::initialize(
+        &db_path,
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([42; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let sessions = ycoding_core::session::store::Service::new(client.clone());
+
+    client
+        .submit(|tx| {
+            tx.put::<ProjectTable>(&Project {
+                id: "proj_bound".into(),
+                worktree: "/tmp/bound".into(),
+                vcs: None,
+                name: Some("bound".into()),
+                icon_url: None,
+                icon_url_override: None,
+                icon_color: None,
+                commands: None,
+                sandboxes: Vec::new(),
+                time_created: 1,
+                time_updated: 1,
+                time_initialized: None,
+            })?;
+            for idx in 0..20_i64 {
+                tx.put::<SessionTable>(&Session {
+                    id: format!("ses_bound_{idx:02}").into(),
+                    project_id: "proj_bound".into(),
+                    workspace_id: None,
+                    parent_id: None,
+                    fork_session_id: None,
+                    fork_message_id: None,
+                    fork_seq: None,
+                    directory: "/tmp/bound".into(),
+                    path: None,
+                    title: format!("Initial title {idx}").into(),
+                    cost: 0.0,
+                    tokens_input: 0,
+                    tokens_output: 0,
+                    tokens_reasoning: 0,
+                    tokens_cache_read: 0,
+                    tokens_cache_write: 0,
+                    revert: None,
+                    permission: None,
+                    autonomy: None,
+                    autonomy_revision: 0,
+                    orchestration_revision: 0,
+                    agent: Some("build".into()),
+                    model: None,
+                    profile_binding: None,
+                    daybreak: None,
+                    time_created: 100 + idx,
+                    time_updated: 100 + idx,
+                    time_archived: None,
+                    time_active: Some(100 + idx),
+                    time_pinned: None,
+                    time_suspended: None,
+                    usage_pruned_through: None,
+                    origin: None,
+                    scope: "bound".into(),
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+
+    let baseline = client.storage_metrics().unwrap();
+    assert_eq!(client.active_snapshots(), 0);
+    assert!(baseline.physical_bytes > 0);
+    assert!(baseline.logical_live_bytes > 0);
+
+    let rounds = 200_i64;
+    for round in 0..rounds {
+        let idx = round % 20;
+        let id: LosslessString = format!("ses_bound_{idx:02}").into();
+        let title: LosslessString = format!("Updated title {idx} round {round}").into();
+        let ts = 1_000 + round;
+        client
+            .submit(move |tx| {
+                let mut row = tx
+                    .get::<SessionTable>(&tuple_key(&[KeyPart::String(&id)]))?
+                    .unwrap();
+                row.title = title;
+                row.time_updated = ts;
+                row.time_active = Some(ts);
+                tx.put::<SessionTable>(&row)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let listed = sessions
+            .list(&ycoding_core::session::list::Query {
+                limit: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(listed.len(), 5);
+    }
+
+    assert_eq!(
+        client.active_snapshots(),
+        0,
+        "reads must not leak long-lived snapshots"
+    );
+    let after_churn = client.storage_metrics().unwrap();
+    let held_snap = client.snapshot().unwrap();
+    assert_eq!(client.active_snapshots(), 1);
+    assert!(
+        !client.reclaim_compacted().unwrap().await.unwrap(),
+        "reclaim_compacted must report false when an active snapshot prevents compaction"
+    );
+    drop(held_snap);
+    assert_eq!(client.active_snapshots(), 0);
+
+    let _ = client.reclaim_compacted().unwrap().await.unwrap();
+    let after_reclaim_1 = client.storage_metrics().unwrap();
+
+    for round in rounds..(rounds * 2) {
+        let idx = round % 20;
+        let id: LosslessString = format!("ses_bound_{idx:02}").into();
+        let title: LosslessString = format!("Updated title {idx} round {round}").into();
+        let ts = 1_000 + round;
+        client
+            .submit(move |tx| {
+                let mut row = tx
+                    .get::<SessionTable>(&tuple_key(&[KeyPart::String(&id)]))?
+                    .unwrap();
+                row.title = title;
+                row.time_updated = ts;
+                row.time_active = Some(ts);
+                tx.put::<SessionTable>(&row)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let _ = client.reclaim_compacted().unwrap().await.unwrap();
+    let after_reclaim_2 = client.storage_metrics().unwrap();
+
+    let delta_bytes = after_churn
+        .physical_bytes
+        .saturating_sub(baseline.physical_bytes);
+    let bytes_per_mutation = delta_bytes as f64 / rounds as f64;
+    let amp_ratio =
+        after_reclaim_2.physical_bytes as f64 / after_reclaim_2.logical_live_bytes.max(1) as f64;
+    println!(
+        "storage_metrics baseline_phys={} baseline_live={} after_churn_phys={} reclaimable={} after_reclaim1_phys={} after_reclaim2_phys={} live_final={} index_bytes={} amp_ratio={:.2} bytes_per_mut={:.1} writes={}",
+        baseline.physical_bytes,
+        baseline.logical_live_bytes,
+        after_churn.physical_bytes,
+        after_churn.estimated_reclaimable_bytes,
+        after_reclaim_1.physical_bytes,
+        after_reclaim_2.physical_bytes,
+        after_reclaim_2.logical_live_bytes,
+        after_reclaim_2.index_bytes,
+        amp_ratio,
+        bytes_per_mutation,
+        after_reclaim_2.committed_writes,
+    );
+    assert!(
+        after_reclaim_2.physical_bytes <= after_reclaim_1.physical_bytes.saturating_mul(2),
+        "repeated bounded-state mutations must stabilize after reclamation: r1={} r2={}",
+        after_reclaim_1.physical_bytes,
+        after_reclaim_2.physical_bytes
+    );
+
+    store.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[compio::test]
+#[ignore = "cqrs performance and storage benchmark"]
+async fn cqrs_read_event_and_storage_benchmark() {
+    use std::time::Instant;
+    use ycoding_core::session::list::{Order, Query};
+
+    let fixture = remote_derived_support::Fixture::new().await;
+    let total_sessions = 250_usize;
+    let mut created_ids = Vec::with_capacity(total_sessions);
+    for idx in 0..total_sessions {
+        let id = format!("ses_bench_{idx:04}");
+        let parent = if idx >= 220 {
+            Some(format!("ses_bench_{:04}", idx - 220))
+        } else {
+            None
+        };
+        remote_derived_support::create(
+            &id,
+            &fixture.project,
+            &fixture.directory,
+            parent.as_deref(),
+            "build",
+        )
+        .await;
+        created_ids.push(id);
+    }
+    remote_derived_support::activate(&created_ids[0]).await;
+    remote_derived_support::activate(&created_ids[1]).await;
+    remote_derived_support::settle_views().await;
+
+    let env = fixture.environment(true);
+    let core = env.services.core.as_ref().unwrap();
+    let _ = core.sessions.index_snapshot().unwrap();
+
+    let mut idx_lookup = Vec::with_capacity(200);
+    for i in 0..200 {
+        let id = ycoding_core::ycoding_schema::session::Id::new(
+            created_ids[i % total_sessions].as_str(),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let found = core.sessions.get_cached(&id).unwrap();
+        assert!(found.is_some());
+        idx_lookup.push(t0.elapsed().as_micros());
+    }
+    summarize_us("hot_index_lookup", idx_lookup);
+
+    let mut local_list = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let page = core
+            .sessions
+            .list(&Query {
+                order: Order::Descending,
+                limit: Some(25),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.len(), 25);
+        local_list.push(t0.elapsed().as_micros());
+    }
+    summarize_us("local_session_list_25", local_list);
+
+    let mut remote_active = Vec::with_capacity(200);
+    let (a0, _, c0) = alloc_snapshot();
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let res: v5::SessionListResult = invoke_remote(
+            &env,
+            "session.list",
+            machine(),
+            v5::SessionListRequest {
+                query: v5::SessionsQuery {
+                    order: Some(v5::SessionsQueryOrder::SessionsqueryOrderActive as i32),
+                    limit: Some(25),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+        assert_eq!(res.data.data.items.len(), 25);
+        remote_active.push(t0.elapsed().as_micros());
+    }
+    let (a1, _, c1) = alloc_snapshot();
+    summarize_us_alloc(
+        "remote_session_list_active_25",
+        remote_active,
+        a1.saturating_sub(a0),
+        c1.saturating_sub(c0),
+    );
+
+    let mut remote_pinned = Vec::with_capacity(200);
+    let (a0, _, c0) = alloc_snapshot();
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let res: v5::SessionListResult = invoke_remote(
+            &env,
+            "session.list",
+            machine(),
+            v5::SessionListRequest {
+                query: v5::SessionsQuery {
+                    order: Some(v5::SessionsQueryOrder::SessionsqueryOrderPinned as i32),
+                    limit: Some(25),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+        assert_eq!(res.data.data.items.len(), 25);
+        remote_pinned.push(t0.elapsed().as_micros());
+    }
+    let (a1, _, c1) = alloc_snapshot();
+    summarize_us_alloc(
+        "remote_session_list_pinned_25",
+        remote_pinned,
+        a1.saturating_sub(a0),
+        c1.saturating_sub(c0),
+    );
+
+    let mut remote_status = Vec::with_capacity(200);
+    let (a0, _, c0) = alloc_snapshot();
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let _res: v5::SessionStatusResult = invoke_remote(
+            &env,
+            "session.status",
+            machine(),
+            v5::SessionStatusRequest {},
+        )
+        .await;
+        remote_status.push(t0.elapsed().as_micros());
+    }
+    let (a1, _, c1) = alloc_snapshot();
+    summarize_us_alloc(
+        "remote_session_status",
+        remote_status,
+        a1.saturating_sub(a0),
+        c1.saturating_sub(c0),
+    );
+
+    let pool = ycoding_core::exec::CorePool::new(4).unwrap();
+    let diag = pool.diagnostics();
+    println!(
+        "core_pool_info cores={} driver={}",
+        diag.cores, diag.driver_name
+    );
+    let mut dispatch_samples = Vec::with_capacity(400);
+    for i in 0..400 {
+        let t0 = Instant::now();
+        let out = pool
+            .spawn_on_core(i % 4, async move { i + 1 })
+            .await
+            .unwrap();
+        assert_eq!(out, i + 1);
+        dispatch_samples.push(t0.elapsed().as_micros());
+    }
+    summarize_us("core_pool_cross_core_dispatch", dispatch_samples);
+    pool.shutdown();
+
+    let server = start(env.services.clone(), standard().unwrap()).await;
+    let origin = format!("http://{}", server.address());
+    let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+        .await
+        .unwrap();
+    let mut decision_list = Vec::with_capacity(200);
+    let (a0, _, c0) = alloc_snapshot();
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let _res = client
+            .call("decision.list", Scope::Machine, domain_json("{}"))
+            .await
+            .unwrap();
+        decision_list.push(t0.elapsed().as_micros());
+    }
+    let (a1, _, c1) = alloc_snapshot();
+    summarize_us_alloc(
+        "local_decision_list_e2e",
+        decision_list,
+        a1.saturating_sub(a0),
+        c1.saturating_sub(c0),
+    );
+    let mut index_sub = client.subscribe_index().await.unwrap();
+    let mut commit_to_client = Vec::with_capacity(200);
+    for i in 0..200 {
+        let sid = created_ids[i % 10].clone();
+        let eid = format!("evt_bench_c2c_{i}");
+        let t0 = Instant::now();
+        append_execution_event(&sid, &eid, "session.execution.started.1").await;
+        let delivered = timeout(Duration::from_secs(5), async {
+            while let Some(event) = index_sub.next().await.unwrap() {
+                let value = to_json(event).unwrap();
+                if json_text(&value, &["session_id"]).as_deref() == Some(sid.as_str()) {
+                    return t0.elapsed().as_micros();
+                }
+            }
+            panic!("index subscription closed");
+        })
+        .await
+        .unwrap();
+        commit_to_client.push(delivered);
+    }
+    summarize_us("local_commit_to_client_index", commit_to_client);
+    drop(index_sub);
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    remote_derived_support::stop(&created_ids[0]).await;
+    remote_derived_support::stop(&created_ids[1]).await;
+    fixture.close().await;
+}
+
+#[compio::test]
+#[ignore = "cqrs inventory scale benchmark across 250, 1000, 10000 and 100000 sessions"]
+async fn cqrs_scale_inventory_benchmark() {
+    use std::time::Instant;
+    use ycoding_core::{
+        session::{
+            list::{Order, Query, Scope as ListScope},
+            store::Service as SessionStore,
+        },
+        ycoding_schema::session as session_schema,
+        ycoding_store::{
+            KeyPart, Metadata, Options, Store,
+            analytics::Maintenance,
+            native,
+            project::{Project, ProjectTable},
+            session::{Session, SessionTable},
+            tuple_key, usage_cells,
+        },
+    };
+
+    let tiers = scale_tiers();
+    println!(
+        "cqrs_scale profile={}",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    );
+    let project_count = 20_usize;
+
+    for &tier in &tiers {
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-cqrs-scale-{tier}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("core.redb");
+        let store = Store::initialize(
+            &db_path,
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([77; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+
+        let seed_t0 = Instant::now();
+        client
+            .submit(move |tx| {
+                for p in 0..project_count {
+                    tx.put::<ProjectTable>(&Project {
+                        id: format!("proj_{p:02}").into(),
+                        worktree: format!("/tmp/scale/proj_{p:02}").into(),
+                        vcs: None,
+                        name: Some(format!("proj_{p:02}").into()),
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        commands: None,
+                        sandboxes: Vec::new(),
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                    })?;
+                }
+                tx.put::<ProjectTable>(&Project {
+                    id: "proj_rare".into(),
+                    worktree: "/tmp/scale/proj_rare".into(),
+                    vcs: None,
+                    name: Some("proj_rare".into()),
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    commands: None,
+                    sandboxes: Vec::new(),
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                })?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let batch_size = 1_000_usize;
+        let mut seeded = 0_usize;
+        while seeded < tier {
+            let start_idx = seeded;
+            let end_idx = (seeded + batch_size).min(tier);
+            client
+                .submit(move |tx| {
+                    for idx in start_idx..end_idx {
+                        let (project_id, directory) = if idx < 50 {
+                            (
+                                LosslessString::from("proj_rare"),
+                                LosslessString::from("/tmp/scale/proj_rare"),
+                            )
+                        } else {
+                            let p = idx % project_count;
+                            (
+                                format!("proj_{p:02}").into(),
+                                format!("/tmp/scale/proj_{p:02}").into(),
+                            )
+                        };
+                        let parent_id = if idx >= 100 && idx % 10 == 9 {
+                            Some(format!("ses_s_{:06}", idx % 100).into())
+                        } else {
+                            None
+                        };
+                        let ts = 10_000 + idx as i64;
+                        tx.put::<SessionTable>(&Session {
+                            id: format!("ses_s_{idx:06}").into(),
+                            project_id,
+                            workspace_id: None,
+                            parent_id,
+                            fork_session_id: None,
+                            fork_message_id: None,
+                            fork_seq: None,
+                            directory,
+                            path: None,
+                            title: format!("Scale session {idx}").into(),
+                            cost: 0.0,
+                            tokens_input: 0,
+                            tokens_output: 0,
+                            tokens_reasoning: 0,
+                            tokens_cache_read: 0,
+                            tokens_cache_write: 0,
+                            revert: None,
+                            permission: None,
+                            autonomy: None,
+                            autonomy_revision: 0,
+                            orchestration_revision: 0,
+                            agent: Some("build".into()),
+                            model: None,
+                            profile_binding: None,
+                            daybreak: None,
+                            time_created: ts,
+                            time_updated: ts,
+                            time_archived: None,
+                            time_active: Some(ts),
+                            time_pinned: if idx < 10 { Some(ts) } else { None },
+                            time_suspended: None,
+                            usage_pruned_through: None,
+                            origin: None,
+                            scope: "bound".into(),
+                        })?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            seeded = end_idx;
+        }
+        let seed_ms = seed_t0.elapsed().as_millis();
+
+        let (ha0, live0, hc0) = alloc_snapshot();
+        let h_t0 = Instant::now();
+        let sessions = SessionStore::new(client.clone());
+        let initial_snap = sessions.index_snapshot().unwrap();
+        let hydrate_us = h_t0.elapsed().as_micros();
+        let (ha1, live1, hc1) = alloc_snapshot();
+        assert_eq!(initial_snap.len(), tier);
+        drop(initial_snap);
+        println!(
+            "scale_tier={tier} seed_ms={seed_ms} hydrate_us={hydrate_us} hydrate_alloc_bytes={} hydrate_allocs={} retained_live_bytes={}",
+            ha1.saturating_sub(ha0),
+            hc1.saturating_sub(hc0),
+            live1.saturating_sub(live0),
+        );
+        print_storage(
+            &format!("t{tier}_seeded"),
+            &client.storage_metrics().unwrap(),
+        );
+        print_resources(&format!("t{tier}_hydrated"));
+
+        let read_iters = 300_usize;
+
+        let analytics_dir = dir.join("analytics");
+        let engine =
+            ycoding_core::ycoding_store::analytics::reports::start(client.clone(), &analytics_dir)
+                .unwrap();
+        let cells_t0 = Instant::now();
+        while !usage_cells::maintain(&client).unwrap() {}
+        while usage_cells::consume(&client).unwrap().position.behind() > 0 {}
+        while engine.maintain().unwrap() == Maintenance::Pending {}
+        let cells_us = cells_t0.elapsed().as_micros();
+        let views = ycoding_core::usage_view::Service::new(sessions.clone(), None);
+        let (pa0, _, pc0) = alloc_snapshot();
+        let publish_t0 = Instant::now();
+        assert!(views.publish().unwrap());
+        let publish_us = publish_t0.elapsed().as_micros();
+        let (pa1, _, pc1) = alloc_snapshot();
+        let standard_t0 = Instant::now();
+        views.register_standard(now_ms()).unwrap();
+        engine.prepare_presentations().unwrap();
+        let standard_us = standard_t0.elapsed().as_micros();
+        println!(
+            "scale_tier={tier} usage_cells_us={cells_us} usage_publish_us={publish_us} usage_publish_alloc_bytes={} usage_publish_allocs={} usage_standard_prepare_us={standard_us}",
+            pa1.saturating_sub(pa0),
+            pc1.saturating_sub(pc0),
+        );
+
+        let mut summary_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            assert!(views.read_prepared(&[]).unwrap().is_some());
+            summary_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_usage_prepared_summary_read"),
+            summary_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let family = session_schema::Id::new("ses_s_000009").unwrap();
+        let prepare_t0 = Instant::now();
+        demand_session_usage(&sessions, &family);
+        engine.prepare_presentations().unwrap();
+        println!(
+            "scale_tier={tier} usage_session_prepare_us={}",
+            prepare_t0.elapsed().as_micros()
+        );
+        let mut session_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            sessions.usage(&family).unwrap();
+            session_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_usage_prepared_session_read"),
+            session_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut republish_samples = Vec::with_capacity(5);
+        let mut refresh_samples = Vec::with_capacity(5);
+        let (a0, _, c0) = alloc_snapshot();
+        for round in 0..5_i64 {
+            let ts = 500_000 + round;
+            client
+                .submit(move |tx| {
+                    let key = tuple_key(&[KeyPart::String(&LosslessString::from("ses_s_000019"))]);
+                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                    row.title = format!("Republished {round}").into();
+                    row.time_updated = ts;
+                    tx.put::<SessionTable>(&row)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            while !usage_cells::maintain(&client).unwrap() {}
+            while usage_cells::consume(&client).unwrap().position.behind() > 0 {}
+            while engine.maintain().unwrap() == Maintenance::Pending {}
+            let t0 = Instant::now();
+            assert!(views.publish().unwrap());
+            republish_samples.push(t0.elapsed().as_micros());
+            sessions.usage(&family).unwrap();
+            let t0 = Instant::now();
+            engine.prepare_presentations().unwrap();
+            refresh_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_usage_republish"),
+            republish_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+        summarize_us(
+            &format!("t{tier}_usage_publication_refresh"),
+            refresh_samples,
+        );
+        print_resources(&format!("t{tier}_usage_prepared"));
+
+        let mut lookup_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for i in 0..read_iters {
+            let sid = session_schema::Id::new(format!("ses_s_{:06}", (i * 997) % tier)).unwrap();
+            let t0 = Instant::now();
+            let found = sessions.get_cached(&sid).unwrap();
+            assert!(found.is_some());
+            lookup_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_hot_lookup"),
+            lookup_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut list_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            let page = sessions
+                .list(&Query {
+                    order: Order::Descending,
+                    limit: Some(25),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.len(), 25);
+            list_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_list_desc_25"),
+            list_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let scoped_project: LosslessString = "proj_19".into();
+        let mut scoped_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            let page = sessions
+                .list(&Query {
+                    scope: ListScope::Project(scoped_project.clone()),
+                    order: Order::Descending,
+                    limit: Some(25),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(!page.is_empty());
+            scoped_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_list_project_25"),
+            scoped_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let rare_project: LosslessString = "proj_rare".into();
+        let mut rare_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            let page = sessions
+                .list(&Query {
+                    scope: ListScope::Project(rare_project.clone()),
+                    order: Order::Descending,
+                    limit: Some(25),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.len(), 25);
+            rare_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_list_rare_project_25"),
+            rare_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut out_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            let snap = sessions.index_snapshot().unwrap();
+            let work = ycoding_core::session::outstanding::read_from_snapshot(&snap, true);
+            let reviews = snap.open_reviews_all_unarchived();
+            assert!(work.running.is_empty());
+            assert!(reviews.is_empty());
+            out_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_outstanding_and_reviews"),
+            out_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let live = sessions.live_source(ycoding_core::session::index::Live::Running);
+        let mut live_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for i in 0..read_iters {
+            let child = LosslessString::from(format!("ses_s_{:06}", 109 + (i % 10) * 10));
+            let t0 = Instant::now();
+            live.publish(std::collections::BTreeSet::from([child.clone()]));
+            let snap = sessions.index_snapshot().unwrap();
+            assert!(snap.activity.running.contains(&child));
+            assert_eq!(snap.activity.running_roots.len(), 1);
+            live.publish(std::collections::BTreeSet::new());
+            live_samples.push(t0.elapsed().as_micros());
+        }
+        drop(live);
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_live_running_publish_and_withdraw"),
+            live_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut publish_samples = Vec::with_capacity(200);
+        let (a0, _, c0) = alloc_snapshot();
+        let max_pub_iters = 200_usize;
+        let pub_budget = Duration::from_secs(12);
+        let pub_start = Instant::now();
+        for i in 0..max_pub_iters {
+            if i >= 20 && pub_start.elapsed() > pub_budget {
+                break;
+            }
+            let sid = format!("ses_s_{:06}", i % 50);
+            let eid = format!("evt_scale_pub_{tier}_{i}");
+            let ts = 1_000_000 + i as i64;
+            let t0 = Instant::now();
+            client
+                .submit(move |tx| {
+                    let key = tuple_key(&[KeyPart::String(&LosslessString::from(sid.as_str()))]);
+                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                    row.title = format!("Mutated {i}").into();
+                    row.time_updated = ts;
+                    row.time_active = Some(ts);
+                    tx.put::<SessionTable>(&row)?;
+                    append(
+                        tx,
+                        &NewEvent {
+                            id: eid.into(),
+                            aggregate_id: sid.clone().into(),
+                            created: ts,
+                            type_: "session.updated.1".into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &LosslessString::from(sid.as_str()))
+                                .finish(),
+                        },
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let _ = sessions.index_snapshot().unwrap();
+            publish_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_single_entity_publish"),
+            publish_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut suspend_samples = Vec::with_capacity(200);
+        let (a0, _, c0) = alloc_snapshot();
+        let suspend_start = Instant::now();
+        for i in 0..200_usize {
+            if i >= 20 && suspend_start.elapsed() > pub_budget {
+                break;
+            }
+            let sid = format!("ses_s_{:06}", i % 50);
+            let sid_check = LosslessString::from(sid.as_str());
+            let ts = 1_500_000 + i as i64;
+            let rev_before = sessions.index_snapshot().unwrap().revision;
+            let t0 = Instant::now();
+            client
+                .submit(move |tx| {
+                    let key = tuple_key(&[KeyPart::String(&LosslessString::from(sid.as_str()))]);
+                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                    row.time_suspended = Some(ts);
+                    row.time_updated = ts;
+                    tx.put::<SessionTable>(&row)?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let snap = sessions.index_snapshot().unwrap();
+            assert!(snap.revision > rev_before);
+            assert_eq!(snap.get(&sid_check).unwrap().updated, ts);
+            suspend_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_eventless_suspend_publish"),
+            suspend_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut exec_samples = Vec::with_capacity(200);
+        let (a0, _, c0) = alloc_snapshot();
+        let exec_start = Instant::now();
+        for i in 0..200_usize {
+            if i >= 20 && exec_start.elapsed() > pub_budget {
+                break;
+            }
+            let sid = format!("ses_s_{:06}", i % 10);
+            let eid = format!("evt_scale_exec_{tier}_{i}");
+            let kind = if i.is_multiple_of(2) {
+                "session.execution.started.1"
+            } else {
+                "session.execution.interrupted.1"
+            };
+            let ts = 2_000_000 + i as i64;
+            let t0 = Instant::now();
+            client
+                .submit(move |tx| {
+                    append(
+                        tx,
+                        &NewEvent {
+                            id: eid.into(),
+                            aggregate_id: sid.clone().into(),
+                            created: ts,
+                            type_: kind.into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &LosslessString::from(sid.as_str()))
+                                .finish(),
+                        },
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let _ = sessions.index_snapshot().unwrap();
+            exec_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_execution_marker_publish"),
+            exec_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reader_tasks = Vec::new();
+        for r in 0..4_usize {
+            let stop = Arc::clone(&stop);
+            let sessions = sessions.clone();
+            let scoped: LosslessString = format!("proj_{:02}", r % project_count).into();
+            reader_tasks.push(ycoding_core::exec::spawn(async move {
+                let mut lat = Vec::new();
+                let mut step = 0_usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    if step.is_multiple_of(2) {
+                        let page = sessions
+                            .list(&Query {
+                                scope: ListScope::Project(scoped.clone()),
+                                order: Order::Descending,
+                                limit: Some(25),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        assert!(!page.is_empty());
+                    } else {
+                        let snap = sessions.index_snapshot().unwrap();
+                        let _ =
+                            ycoding_core::session::outstanding::read_from_snapshot(&snap, false);
+                    }
+                    lat.push(t0.elapsed().as_micros());
+                    step += 1;
+                    ycoding_core::exec::yield_now().await;
+                }
+                lat
+            }));
+        }
+
+        let mut conc_write_samples = Vec::with_capacity(100);
+        let cw_start = Instant::now();
+        let (_, base_live, _) = alloc_snapshot();
+        let mut peak_live = base_live;
+        for i in 0..100_usize {
+            if i >= 15 && cw_start.elapsed() > pub_budget {
+                break;
+            }
+            let sid = format!("ses_s_{:06}", i % 25);
+            let eid = format!("evt_scale_cw_{tier}_{i}");
+            let ts = 3_000_000 + i as i64;
+            let t0 = Instant::now();
+            client
+                .submit(move |tx| {
+                    let key = tuple_key(&[KeyPart::String(&LosslessString::from(sid.as_str()))]);
+                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                    row.title = format!("Conc {i}").into();
+                    row.time_updated = ts;
+                    row.time_active = Some(ts);
+                    tx.put::<SessionTable>(&row)?;
+                    append(
+                        tx,
+                        &NewEvent {
+                            id: eid.into(),
+                            aggregate_id: sid.clone().into(),
+                            created: ts,
+                            type_: "session.updated.1".into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &LosslessString::from(sid.as_str()))
+                                .finish(),
+                        },
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            conc_write_samples.push(t0.elapsed().as_micros());
+            let (_, now_live, _) = alloc_snapshot();
+            peak_live = peak_live.max(now_live);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let mut conc_read_samples = Vec::new();
+        for task in reader_tasks {
+            conc_read_samples.extend(task.await.unwrap());
+        }
+        summarize_us(&format!("t{tier}_concurrent_write"), conc_write_samples);
+        summarize_us(&format!("t{tier}_concurrent_read"), conc_read_samples);
+        let metrics = client.storage_metrics().unwrap();
+        assert_eq!(client.active_snapshots(), 0);
+        println!(
+            "scale_tier={tier} peak_concurrent_live_delta_bytes={} physical_bytes={} live_bytes={} active_snapshots={}",
+            peak_live.saturating_sub(base_live),
+            metrics.physical_bytes,
+            metrics.logical_live_bytes,
+            client.active_snapshots(),
+        );
+        print_storage(&format!("t{tier}_churned"), &metrics);
+        let reclaimed = client.reclaim_compacted().unwrap().await.unwrap();
+        println!("scale_tier={tier} reclaim_compacted={reclaimed}");
+        print_storage(
+            &format!("t{tier}_reclaimed"),
+            &client.storage_metrics().unwrap(),
+        );
+        print_resources(&format!("t{tier}_end"));
+
+        drop(views);
+        engine.shutdown().unwrap();
+        drop(sessions);
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+struct Pacer {
+    window: Duration,
+    cap: usize,
+    sent: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl Pacer {
+    fn new() -> Self {
+        let budgets = ycoding_protocol::connection::Budgets::default();
+        Self {
+            window: Duration::from_millis(budgets.rate_window_ms * 2),
+            cap: budgets.client_rate,
+            sent: Default::default(),
+        }
+    }
+
+    async fn admit(&mut self, count: usize) {
+        loop {
+            let now = std::time::Instant::now();
+            while self
+                .sent
+                .front()
+                .is_some_and(|sent| now.duration_since(*sent) >= self.window)
+            {
+                self.sent.pop_front();
+            }
+            let Some(oldest) = self.sent.front().copied() else {
+                break;
+            };
+            if self.sent.len() + count <= self.cap {
+                break;
+            }
+            ycoding_core::exec::sleep(self.window - now.duration_since(oldest)).await;
+        }
+        let now = std::time::Instant::now();
+        self.sent.extend(std::iter::repeat_n(now, count));
+    }
+}
+
+const WIRE_PROJECTS: usize = 20;
+const WIRE_NAVIGATION: [&str; 11] = [
+    "session.get",
+    "session.snapshot",
+    "session.pending.list",
+    "session.active",
+    "session.autonomy.get",
+    "session.todo.list",
+    "session.permission.list",
+    "session.question.list",
+    "session.guardrail.request.list",
+    "session.review.list",
+    "session.subagent.list",
+];
+
+async fn seed_wire_projects() {
+    use ycoding_core::ycoding_store::project::{Project, ProjectTable};
+    remote_derived_support::world()
+        .store
+        .submit(move |tx| {
+            for p in 0..WIRE_PROJECTS {
+                tx.put::<ProjectTable>(&Project {
+                    id: format!("proj_{p:02}").into(),
+                    worktree: format!("/tmp/scale/proj_{p:02}").into(),
+                    vcs: None,
+                    name: Some(format!("proj_{p:02}").into()),
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    commands: None,
+                    sandboxes: Vec::new(),
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+async fn seed_wire_sessions(range: std::ops::Range<usize>) {
+    use ycoding_core::ycoding_store::session::{Session, SessionTable};
+    let batch = 1_000_usize;
+    let mut next = range.start;
+    while next < range.end {
+        let (from, to) = (next, (next + batch).min(range.end));
+        remote_derived_support::world()
+            .store
+            .submit(move |tx| {
+                for idx in from..to {
+                    let p = idx % WIRE_PROJECTS;
+                    let parent_id = if idx >= 100 && idx % 10 == 9 {
+                        Some(format!("ses_s_{:06}", idx % 100).into())
+                    } else {
+                        None
+                    };
+                    let ts = 10_000 + idx as i64;
+                    tx.put::<SessionTable>(&Session {
+                        id: format!("ses_s_{idx:06}").into(),
+                        project_id: format!("proj_{p:02}").into(),
+                        workspace_id: None,
+                        parent_id,
+                        fork_session_id: None,
+                        fork_message_id: None,
+                        fork_seq: None,
+                        directory: format!("/tmp/scale/proj_{p:02}").into(),
+                        path: None,
+                        title: format!("Scale session {idx}").into(),
+                        cost: 0.0,
+                        tokens_input: 0,
+                        tokens_output: 0,
+                        tokens_reasoning: 0,
+                        tokens_cache_read: 0,
+                        tokens_cache_write: 0,
+                        revert: None,
+                        permission: None,
+                        autonomy: None,
+                        autonomy_revision: 0,
+                        orchestration_revision: 0,
+                        agent: Some("build".into()),
+                        model: None,
+                        profile_binding: None,
+                        daybreak: None,
+                        time_created: ts,
+                        time_updated: ts,
+                        time_archived: None,
+                        time_active: Some(ts),
+                        time_pinned: if idx < 10 { Some(ts) } else { None },
+                        time_suspended: None,
+                        usage_pruned_through: None,
+                        origin: None,
+                        scope: "bound".into(),
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        next = to;
+    }
+}
+
+async fn timed_call(
+    client: &Client,
+    operation: &str,
+    scope: Scope,
+    request: &str,
+) -> (JsonValue, u128) {
+    let started = std::time::Instant::now();
+    let result = client
+        .call(operation, scope, domain_json(request))
+        .await
+        .unwrap_or_else(|error| panic!("{operation}: {error}"));
+    let elapsed = started.elapsed().as_micros();
+    (to_json(result).unwrap(), elapsed)
+}
+
+fn page_len(value: &JsonValue) -> usize {
+    let JsonValue::Object(map) = value else {
+        return 0;
+    };
+    let Some(JsonValue::Object(data)) = map.get(&"data".into()) else {
+        return 0;
+    };
+    match data.get(&"data".into()) {
+        Some(JsonValue::Array(items)) => items.len(),
+        _ => 0,
+    }
+}
+
+#[compio::test]
+#[ignore = "runtime wire benchmark: session.list, navigation and reconnect at 250, 1000, 10000 and 100000 sessions"]
+async fn runtime_wire_scale_benchmark() {
+    use std::time::Instant;
+
+    let tiers = scale_tiers();
+    println!(
+        "wire_scale profile={} client_rate={} rate_window_ms={}",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        ycoding_protocol::connection::Budgets::default().client_rate,
+        ycoding_protocol::connection::Budgets::default().rate_window_ms,
+    );
+
+    let fixture = remote_derived_support::Fixture::new().await;
+    let mut targets = vec![
+        fixture.child.clone(),
+        fixture.other.clone(),
+        fixture.root.clone(),
+    ];
+    for index in 0..3 {
+        let id = format!("ses_scale_child_{index}");
+        remote_derived_support::create(
+            &id,
+            &fixture.project,
+            &fixture.child_directory,
+            Some(&fixture.root),
+            "build",
+        )
+        .await;
+        targets.push(id);
+    }
+    remote_derived_support::settle_views().await;
+    let parent = fixture.root.clone();
+    let environment = fixture.environment(true);
+    let sessions = environment.services.core.as_ref().unwrap().sessions.clone();
+    let server = start(environment.services.clone(), standard().unwrap()).await;
+    let origin = format!("http://{}", server.address());
+    seed_wire_projects().await;
+
+    let mut seeded = 0_usize;
+    for &tier in &tiers {
+        let seed_started = Instant::now();
+        seed_wire_sessions(seeded..tier).await;
+        seeded = tier;
+        let seed_ms = seed_started.elapsed().as_millis();
+        let indexed_started = Instant::now();
+        let indexed = sessions.index_snapshot().unwrap().len();
+        println!(
+            "wire_scale tier={tier} seed_ms={seed_ms} indexed={indexed} index_read_us={}",
+            indexed_started.elapsed().as_micros()
+        );
+        assert!(indexed >= tier);
+
+        let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+            .await
+            .unwrap();
+        assert!(client.supports_tracks());
+        let mut pacer = Pacer::new();
+
+        pacer.admit(1).await;
+        let (first, first_us) = timed_call(
+            &client,
+            "session.list",
+            Scope::Machine,
+            r#"{"query":{"limit":25}}"#,
+        )
+        .await;
+        assert_eq!(page_len(&first), 25);
+        println!(
+            "bench_us metric=t{tier}_wire_session_list_first count=1 p50={first_us} p95={first_us} p99={first_us} max={first_us}"
+        );
+
+        let lists: [(&str, &str, usize); 4] = [
+            ("session_list_desc_25", r#"{"query":{"limit":25}}"#, 25),
+            (
+                "session_list_asc_25",
+                r#"{"query":{"order":"asc","limit":25}}"#,
+                25,
+            ),
+            (
+                "session_list_roots_50",
+                r#"{"query":{"parentID":null,"background":"exclude","limit":50}}"#,
+                50,
+            ),
+            (
+                "session_list_picker_directory_50",
+                r#"{"query":{"directory":"/tmp/scale/proj_05","parentID":null,"background":"exclude","limit":50}}"#,
+                if tier >= 1_000 { 50 } else { 1 },
+            ),
+        ];
+        for (label, request, at_least) in lists {
+            let mut samples = Vec::new();
+            for _ in 0..30 {
+                pacer.admit(1).await;
+                let (page, us) = timed_call(&client, "session.list", Scope::Machine, request).await;
+                assert!(page_len(&page) >= at_least, "{label}: {}", page_len(&page));
+                samples.push(us);
+            }
+            summarize_us(&format!("t{tier}_wire_{label}"), samples);
+        }
+
+        let mut health = Vec::with_capacity(30);
+        for _ in 0..30 {
+            health.push(health_request(&origin).await);
+        }
+        summarize_us(&format!("t{tier}_wire_health"), health);
+
+        let mut subscription = None;
+        let mut switches = Vec::new();
+        let mut per_operation = vec![Vec::new(); WIRE_NAVIGATION.len()];
+        let mut requests = Vec::new();
+        let mut first_snapshots = Vec::new();
+        let (na0, _, nc0) = alloc_snapshot();
+        for round in 0..4 {
+            for target in &targets {
+                pacer.admit(WIRE_NAVIGATION.len()).await;
+                let started = Instant::now();
+                let next = client
+                    .subscribe_session(target.clone())
+                    .await
+                    .unwrap_or_else(|error| panic!("round {round}: subscribe {target}: {error}"));
+                drop(subscription.replace(next));
+                let params = format!(r#"{{"params":{{"sessionID":"{target}"}}}}"#);
+                let session = Scope::Session(target.clone());
+                let read = |index: usize, scope: Scope, request: String| {
+                    let client = client.clone();
+                    async move {
+                        let (_, us) =
+                            timed_call(&client, WIRE_NAVIGATION[index], scope, &request).await;
+                        (index, us)
+                    }
+                };
+                let reads = futures_util::future::join_all([
+                    read(0, session.clone(), params.clone()),
+                    read(
+                        1,
+                        session.clone(),
+                        format!(
+                            r#"{{"params":{{"sessionID":"{target}"}},"query":{{"limit":100}}}}"#
+                        ),
+                    ),
+                    read(2, session.clone(), params.clone()),
+                    read(3, Scope::Machine, "{}".into()),
+                    read(4, session.clone(), params.clone()),
+                    read(5, session.clone(), params.clone()),
+                    read(6, session.clone(), params.clone()),
+                    read(7, session.clone(), params.clone()),
+                    read(8, session.clone(), params.clone()),
+                    read(9, session.clone(), params.clone()),
+                    read(
+                        10,
+                        Scope::Session(parent.clone()),
+                        format!(r#"{{"params":{{"parentID":"{parent}"}},"query":{{}}}}"#),
+                    ),
+                ])
+                .await;
+                switches.push(started.elapsed().as_micros());
+                for (index, us) in reads {
+                    if round == 0 && index == 1 {
+                        first_snapshots.push(us);
+                    }
+                    per_operation[index].push(us);
+                    requests.push(us);
+                }
+            }
+        }
+        drop(subscription);
+        let (na1, _, nc1) = alloc_snapshot();
+        summarize_us(&format!("t{tier}_wire_first_snapshot"), first_snapshots);
+        summarize_us_alloc(
+            &format!("t{tier}_wire_navigation_switch"),
+            switches,
+            na1.saturating_sub(na0),
+            nc1.saturating_sub(nc0),
+        );
+        summarize_us(&format!("t{tier}_wire_navigation_request"), requests);
+        for (index, samples) in per_operation.into_iter().enumerate() {
+            summarize_us(
+                &format!("t{tier}_wire_navigation_{}", WIRE_NAVIGATION[index]),
+                samples,
+            );
+        }
+        client.shutdown().await.unwrap();
+
+        let (mut connects, mut resubscribes, mut snapshots, mut totals) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (ra0, _, rc0) = alloc_snapshot();
+        for _ in 0..15 {
+            let started = Instant::now();
+            let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+                .await
+                .unwrap();
+            let connected = started.elapsed().as_micros();
+            let index = client.subscribe_index().await.unwrap();
+            let session = client.subscribe_session(parent.clone()).await.unwrap();
+            let resubscribed = started.elapsed().as_micros();
+            let (snapshot, _) = timed_call(
+                &client,
+                "session.snapshot",
+                Scope::Session(parent.clone()),
+                &format!(r#"{{"params":{{"sessionID":"{parent}"}},"query":{{"limit":100}}}}"#),
+            )
+            .await;
+            let total = started.elapsed().as_micros();
+            assert_eq!(
+                json_text(&snapshot, &["data", "session", "id"]).as_deref(),
+                Some(parent.as_str())
+            );
+            connects.push(connected);
+            resubscribes.push(resubscribed - connected);
+            snapshots.push(total - resubscribed);
+            totals.push(total);
+            drop((index, session));
+            client.shutdown().await.unwrap();
+        }
+        summarize_us(&format!("t{tier}_wire_reconnect_connect"), connects);
+        summarize_us(&format!("t{tier}_wire_reconnect_resubscribe"), resubscribes);
+        summarize_us(&format!("t{tier}_wire_reconnect_snapshot"), snapshots);
+        let (ra1, _, rc1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_wire_reconnect_total"),
+            totals,
+            ra1.saturating_sub(ra0),
+            rc1.saturating_sub(rc0),
+        );
+        let store = &remote_derived_support::world().store;
+        print_storage(&format!("t{tier}_wire"), &store.storage_metrics().unwrap());
+        print_resources(&format!("t{tier}_wire"));
+    }
+
+    let cycles = std::env::var("YCODING_SUSTAINED_CYCLES")
+        .ok()
+        .map_or(2_000, |value| value.parse::<usize>().unwrap());
+    let store = remote_derived_support::world().store.clone();
+    let mut window = Vec::new();
+    let mut checkpoint = alloc_snapshot();
+    let checkpoint_every = (cycles / 8).max(1);
+    print_storage("sustained_start", &store.storage_metrics().unwrap());
+    print_resources("sustained_start");
+    for cycle in 0..cycles {
+        let target = targets[cycle % targets.len()].clone();
+        let started = Instant::now();
+        let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+            .await
+            .unwrap();
+        let index = client.subscribe_index().await.unwrap();
+        let session_track = client.subscribe_session(target.clone()).await.unwrap();
+        let params = format!(r#"{{"params":{{"sessionID":"{target}"}}}}"#);
+        let session = Scope::Session(target.clone());
+        let reads = WIRE_NAVIGATION
+            .iter()
+            .enumerate()
+            .map(|(index, operation)| {
+                let client = client.clone();
+                let (scope, request) = match index {
+                    1 => (
+                        session.clone(),
+                        format!(
+                            r#"{{"params":{{"sessionID":"{target}"}},"query":{{"limit":100}}}}"#
+                        ),
+                    ),
+                    3 => (Scope::Machine, "{}".into()),
+                    10 => (
+                        Scope::Session(parent.clone()),
+                        format!(r#"{{"params":{{"parentID":"{parent}"}},"query":{{}}}}"#),
+                    ),
+                    _ => (session.clone(), params.clone()),
+                };
+                async move { timed_call(&client, operation, scope, &request).await }
+            });
+        futures_util::future::join_all(reads).await;
+        drop((index, session_track));
+        client.shutdown().await.unwrap();
+        window.push(started.elapsed().as_micros());
+        if (cycle + 1) % checkpoint_every == 0 || cycle + 1 == cycles {
+            let next = alloc_snapshot();
+            summarize_us_alloc(
+                &format!("sustained_cycles_{}", cycle + 1),
+                std::mem::take(&mut window),
+                next.0.saturating_sub(checkpoint.0),
+                next.2.saturating_sub(checkpoint.2),
+            );
+            checkpoint = next;
+            let metrics = store.storage_metrics().unwrap();
+            print_storage(&format!("sustained_cycles_{}", cycle + 1), &metrics);
+            print_resources(&format!("sustained_cycles_{}", cycle + 1));
+        }
+    }
+    let reclaimed = store.reclaim_compacted().unwrap().await.unwrap();
+    println!("sustained reclaim_compacted={reclaimed}");
+    print_storage("sustained_reclaimed", &store.storage_metrics().unwrap());
+
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn core_pool_saturation_and_deferred_wake_benchmark() {
+    use std::time::Instant;
+    use ycoding_core::exec::{CORE_JOB_QUEUE_CAPACITY, CorePool, DispatchError, TaskError};
+
+    timeout(Duration::from_secs(30), async {
+        let pool = CorePool::new(1).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (gate_tx, gate_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let blocker = pool.spawn_on_core(0, async move {
+            let _ = entered_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        ycoding_core::exec::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("core 0 worker did not enter saturation gate")
+        })
+        .await
+        .unwrap();
+
+        let mut queued = Vec::with_capacity(CORE_JOB_QUEUE_CAPACITY);
+        let mut saw_full = false;
+        for idx in 0..(CORE_JOB_QUEUE_CAPACITY + 32) {
+            match pool.try_spawn_on_core(0, async move { idx }) {
+                Ok(handle) => queued.push(handle),
+                Err(DispatchError::Full) => {
+                    saw_full = true;
+                    break;
+                }
+                Err(DispatchError::Closed) => panic!("core pool closed unexpectedly"),
+            }
+        }
+        assert!(saw_full, "core 0 queue must saturate at bounded capacity");
+        assert!(
+            queued.len() >= CORE_JOB_QUEUE_CAPACITY.saturating_sub(1),
+            "expected near-capacity queued jobs, got {}",
+            queued.len()
+        );
+
+        let overload_t0 = Instant::now();
+        let overloaded = pool.spawn_on_core(0, async { 99_usize }).await;
+        let overload_detect_us = overload_t0.elapsed().as_micros();
+        assert_eq!(overloaded, Err(TaskError::Overloaded));
+        assert!(overloaded.unwrap_err().is_overloaded());
+
+        let mut cancelled_handle = queued.pop().unwrap();
+        cancelled_handle.abort();
+
+        let diag_saturated = pool.diagnostics();
+        assert!(
+            diag_saturated.rejected_jobs >= 2,
+            "expected rejected_jobs >= 2 under saturation, got {}",
+            diag_saturated.rejected_jobs
+        );
+
+        let pool_for_wake = Arc::clone(&pool);
+        let deferred_wake = ycoding_core::exec::spawn(async move {
+            let handle = pool_for_wake
+                .spawn_on_core_bounded(0, async { 42_usize })
+                .await;
+            handle.await.unwrap()
+        });
+        ycoding_core::exec::yield_now().await;
+
+        let recover_t0 = Instant::now();
+        gate_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        assert_eq!(deferred_wake.await.unwrap(), 42);
+        let recovery_us = recover_t0.elapsed().as_micros();
+
+        let cancelled = cancelled_handle.await;
+        assert_eq!(cancelled, Err(TaskError::Cancelled));
+        assert!(cancelled.unwrap_err().is_cancelled());
+
+        for handle in queued {
+            let _ = handle.await.unwrap();
+        }
+        println!(
+            "core_pool_saturation capacity={} rejected_jobs={} overload_detect_us={} recovery_us={}",
+            CORE_JOB_QUEUE_CAPACITY,
+            diag_saturated.rejected_jobs,
+            overload_detect_us,
+            recovery_us,
+        );
+        pool.shutdown();
     })
     .await
     .unwrap();

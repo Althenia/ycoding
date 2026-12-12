@@ -247,6 +247,7 @@ pub(crate) struct App {
     saved: BTreeMap<String, Editor>,
     saved_composers: BTreeMap<String, crate::composer::State>,
     saved_previews: BTreeMap<String, Value>,
+    views: Views,
     selection: Selection,
     pub actions: crate::actions::State,
     pub composer: crate::composer::State,
@@ -1011,6 +1012,50 @@ async fn accounting(client: &Client, session_gen: u64, id: String, revision: u64
 struct SessionControls {
     pending: Vec<Value>,
     running: bool,
+}
+
+/// Recently visited Sessions whose last view is shown again while a switch back synchronizes.
+const VIEW_CACHE: usize = 8;
+
+struct SessionView {
+    id: String,
+    location: Location,
+    epoch: String,
+    transcript: Transcript,
+    autonomy: Value,
+    todos: Vec<Value>,
+    shells: Vec<shell::Shell>,
+    subagents: usize,
+}
+
+/// Least recently visited first; bounded by `VIEW_CACHE`.
+#[derive(Default)]
+struct Views(VecDeque<SessionView>);
+
+impl Views {
+    fn park(&mut self, view: SessionView) {
+        self.0.retain(|cached| cached.id != view.id);
+        if self.0.len() == VIEW_CACHE {
+            self.0.pop_front();
+        }
+        self.0.push_back(view);
+    }
+
+    fn take(&mut self, id: &str, location: &Location, epoch: &str) -> Option<SessionView> {
+        let index = self.0.iter().position(|view| view.id == id)?;
+        self.0
+            .remove(index)
+            .filter(|view| view.location == *location && view.epoch == epoch)
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 fn is_ephemeral_delta(event: &Value) -> bool {
@@ -2281,6 +2326,7 @@ impl App {
             saved: BTreeMap::new(),
             saved_composers: BTreeMap::new(),
             saved_previews: BTreeMap::new(),
+            views: Views::default(),
             selection,
             actions: crate::actions::State::default(),
             composer: crate::composer::State::default(),
@@ -2688,7 +2734,8 @@ impl App {
                 std::mem::replace(&mut self.draft, Editor::tracked()),
             );
             self.saved_composers
-                .insert(previous, std::mem::take(&mut self.composer));
+                .insert(previous.clone(), std::mem::take(&mut self.composer));
+            self.park_view(previous);
         }
         self.composer = self.saved_composers.remove(&id).unwrap_or_default();
         if let Some((page, cache)) = warm_composer {
@@ -2699,6 +2746,7 @@ impl App {
             self.draft = draft;
         }
         self.reset();
+        self.restore_view(&id);
         if let Some(active) = self
             .composer
             .page
@@ -2759,10 +2807,45 @@ impl App {
                 std::mem::replace(&mut self.draft, Editor::tracked()),
             );
             self.saved_composers
-                .insert(previous, std::mem::take(&mut self.composer));
+                .insert(previous.clone(), std::mem::take(&mut self.composer));
+            self.park_view(previous);
         }
         self.reset();
         self.selection = Selection::Home;
+    }
+
+    /// Keeps the last view of the Session being left so a switch back shows it at once while
+    /// the normal snapshot and control reads reconcile it.
+    fn park_view(&mut self, id: String) {
+        if wire::field(&self.transcript.info, "id") != Some(id.as_str()) {
+            return;
+        }
+        let Some(location) = session_location(&self.transcript.info) else {
+            return;
+        };
+        let mut transcript = std::mem::take(&mut self.transcript);
+        transcript.park();
+        self.views.park(SessionView {
+            id,
+            location,
+            epoch: self.epoch.clone(),
+            transcript,
+            autonomy: std::mem::take(&mut self.autonomy),
+            todos: std::mem::take(&mut self.todos),
+            shells: std::mem::take(&mut self.shells),
+            subagents: self.subagents,
+        });
+    }
+
+    fn restore_view(&mut self, id: &str) {
+        let Some(view) = self.views.take(id, &self.location, &self.epoch) else {
+            return;
+        };
+        self.transcript = view.transcript;
+        self.autonomy = view.autonomy;
+        self.todos = view.todos;
+        self.shells = view.shells;
+        self.subagents = view.subagents;
     }
 
     fn park_upload(&mut self) {
@@ -3879,6 +3962,9 @@ impl App {
                         self.collapsed_decision = None;
                         self.open_decision(request);
                         return Action::None;
+                    }
+                    if let Some(url) = frame.lines.get(row).and_then(|line| line.link_at(col)) {
+                        return Action::OpenUrl(url.to_owned());
                     }
                     if let Some(hit) = frame.lines.get(row).and_then(|line| line.hit.clone()) {
                         match hit {
@@ -6712,6 +6798,7 @@ impl App {
 
     fn bind_connection(&mut self, location: Location, epoch: &str) {
         if self.epoch != epoch {
+            self.views.clear();
             self.inline_projects = None;
             crate::browse::settle_owner(self, None);
             self.rail_swarm = None;
@@ -11986,6 +12073,152 @@ mod tests {
     }
 
     #[test]
+    fn clicking_transcript_markdown_link_or_bare_uri_opens_the_url() {
+        let size = (100, 36);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_links".into()),
+        );
+        app.id = Some("ses_links".into());
+        app.online = true;
+        app.transcript.messages = vec![
+            json!({
+                "id": "msg_u1",
+                "type": "user",
+                "text": "Check https://example.test/user-link and file:///etc/hosts",
+                "time": {"created": 1}
+            }),
+            json!({
+                "id": "msg_a1",
+                "type": "assistant",
+                "content": [{
+                    "type": "text",
+                    "text": "Read [the docs](https://example.test/docs) or visit https://example.test/bare?x=1."
+                }],
+                "time": {"created": 2, "completed": 3}
+            }),
+        ];
+        let frame = view::frame(&app, size);
+        let col_of = |needle: &str| {
+            frame
+                .lines
+                .iter()
+                .enumerate()
+                .find_map(|(row, line)| {
+                    let byte = line.text.find(needle)?;
+                    let col = unicode_width::UnicodeWidthStr::width(&line.text[..byte]);
+                    Some((row, col))
+                })
+                .unwrap_or_else(|| panic!("missing {needle:?} in frame"))
+        };
+
+        let (docs_row, docs_col) = col_of("the docs");
+        app.edit(
+            Key::MouseDown {
+                row: docs_row,
+                col: docs_col,
+            },
+            size,
+        );
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: docs_row,
+                    col: docs_col,
+                },
+                size,
+            ),
+            Action::OpenUrl(url) if url == "https://example.test/docs"
+        ));
+
+        let (bare_row, bare_col) = col_of("https://example.test/bare?x=1");
+        app.edit(
+            Key::MouseDown {
+                row: bare_row,
+                col: bare_col,
+            },
+            size,
+        );
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: bare_row,
+                    col: bare_col,
+                },
+                size,
+            ),
+            Action::OpenUrl(url) if url == "https://example.test/bare?x=1"
+        ));
+
+        let (user_row, user_col) = col_of("https://example.test/user-link");
+        app.edit(
+            Key::MouseDown {
+                row: user_row,
+                col: user_col,
+            },
+            size,
+        );
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: user_row,
+                    col: user_col,
+                },
+                size,
+            ),
+            Action::OpenUrl(url) if url == "https://example.test/user-link"
+        ));
+
+        let (file_row, file_col) = col_of("file:///etc/hosts");
+        app.edit(
+            Key::MouseDown {
+                row: file_row,
+                col: file_col,
+            },
+            size,
+        );
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: file_row,
+                    col: file_col,
+                },
+                size,
+            ),
+            Action::None
+        ));
+
+        // Dragging across a link selects text instead of opening the link.
+        app.edit(
+            Key::MouseDown {
+                row: docs_row,
+                col: docs_col,
+            },
+            size,
+        );
+        app.edit(
+            Key::MouseDrag {
+                row: docs_row,
+                col: docs_col + 3,
+            },
+            size,
+        );
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: docs_row,
+                    col: docs_col + 3,
+                },
+                size,
+            ),
+            Action::None
+        ));
+    }
+
+    #[test]
     fn decoded_btw_parent_shortcut_switches_and_restores_both_drafts() {
         let size = (110, 30);
         let mut app = App::new(
@@ -13415,7 +13648,7 @@ mod tests {
                     .find(|row| frame.lines[*row].text.contains(text))
                     .unwrap_or_else(|| panic!("missing {text} in the sidebar"))
             };
-            let (first, last) = (find("CONTEXT"), find("Cache"));
+            let (first, last) = (find("CONTEXT"), find("Step cache"));
             assert!(
                 (first + 1..last).any(|row| terminal::cells(&frame.lines[row], size.0)
                     [divider + 1..]
@@ -13472,7 +13705,7 @@ mod tests {
                 "{copy:?}"
             );
             assert!(copy.starts_with("− CONTEXT"), "{copy:?}");
-            assert!(copy.contains("Cache"), "{copy:?}");
+            assert!(copy.contains("Step cache"), "{copy:?}");
             assert!(copy.contains("unreported"), "{copy:?}");
         }
     }
@@ -15961,12 +16194,12 @@ mod tests {
         let text = render(&app);
         assert!(
             text.lines()
-                .any(|row| row.contains("Cache read") && row.contains(" 0")),
+                .any(|row| row.contains("Step cache read") && row.contains(" 0")),
             "{text}"
         );
         assert!(
             text.lines()
-                .any(|row| row.contains("Cache write") && row.contains("—")),
+                .any(|row| row.contains("Step cache write") && row.contains("—")),
             "{text}"
         );
         assert!(
@@ -15979,6 +16212,13 @@ mod tests {
             render(&app)
                 .lines()
                 .any(|row| row.contains("Estimated total cost") && row.contains("$0.00"))
+        );
+        app.usage.as_mut().unwrap()["scope"] = json!("family");
+        app.usage.as_mut().unwrap()["cost"] = json!(0.004);
+        assert!(
+            render(&app)
+                .lines()
+                .any(|row| row.contains("Family estimated cost") && row.contains("<$0.01"))
         );
         app.diagnostics.as_mut().unwrap()["model"]["providerID"] = json!("anthropic");
         app.diagnostics.as_mut().unwrap()["cache"]["mechanism"] = json!("provider-reported");
@@ -19671,6 +19911,146 @@ mod tests {
         assert!(app.can_write());
         let recovered_frame = image_frame(&app);
         assert!(recovered_frame.contains("ready"), "{recovered_frame}");
+    }
+
+    #[test]
+    fn returning_to_a_recent_session_shows_its_last_view_while_it_synchronizes() {
+        let snapshot = |id: &str, title: &str, texts: &[&str], seq: u64| {
+            json!({
+                "sourceEpoch": "epoch_live",
+                "session": {"id": id, "title": title, "location": {"directory": "/synthetic"}},
+                "watermark": {"aggregateID": id, "seq": seq},
+                "messages": texts.iter().enumerate().map(|(at, text)| json!({
+                    "id": format!("msg_{id}_{at}"),
+                    "type": "user",
+                    "text": text,
+                    "time": {"created": 1000 + at as u64, "consumed": 1001 + at as u64}
+                })).collect::<Vec<_>>()
+            })
+        };
+        let footer = |app: &App| {
+            crate::view::frame(app, (110, 50))
+                .lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let location = Location {
+            directory: "/synthetic".into(),
+            workspace_id: None,
+        };
+        let mut app = App::new(location.clone(), Selection::Home);
+        app.online = true;
+        app.epoch = "epoch_live".into();
+        app.switch("ses_main".into());
+        app.establish_snapshot(
+            snapshot("ses_main", "Main session", &["Hello from main"], 4),
+            "epoch_live",
+            "ses_main",
+        )
+        .unwrap();
+        app.establish_autonomy(json!({
+            "revision": 3,
+            "effective": {
+                "permissions": "approve_for_me",
+                "guardrails": "approve_for_me",
+                "answers": "approve_for_me",
+                "deferred": false
+            }
+        }));
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: false,
+        });
+        app.subagents = 2;
+        app.shells = vec![shell::Shell {
+            id: "sh_main".into(),
+            owner: "ses_main".into(),
+            label: "Main chat".into(),
+            location: location.clone(),
+            info: json!({"id": "sh_main", "command": "sleep 60", "status": "running"}),
+        }];
+        app.todos = vec![json!({"content": "Ship the fix", "status": "in_progress"})];
+        let main = footer(&app);
+        assert!(main.contains("Approve for me"), "{main}");
+        assert!(main.contains("subagents 2"), "{main}");
+        assert!(main.contains("shells 1"), "{main}");
+
+        app.switch("ses_child".into());
+        let child = footer(&app);
+        assert!(child.contains("Loading session…"), "{child}");
+        assert!(!child.contains("Hello from main"), "{child}");
+        app.establish_snapshot(
+            snapshot("ses_child", "Child session", &["Hello from child"], 2),
+            "epoch_live",
+            "ses_child",
+        )
+        .unwrap();
+
+        app.switch("ses_main".into());
+        let returned = footer(&app);
+        assert!(returned.contains("Hello from main"), "{returned}");
+        assert!(!returned.contains("Hello from child"), "{returned}");
+        assert!(returned.contains("Approve for me"), "{returned}");
+        assert!(!returned.contains("Unknown"), "{returned}");
+        assert!(returned.contains("subagents 2"), "{returned}");
+        assert!(returned.contains("shells 1"), "{returned}");
+        assert!(returned.contains("Synchronizing session…"), "{returned}");
+        assert!(!returned.contains("Loading session…"), "{returned}");
+        assert_eq!(app.todos.len(), 1);
+        assert!(!app.fresh);
+        assert!(!app.can_write());
+
+        app.establish_snapshot(
+            snapshot(
+                "ses_main",
+                "Main session",
+                &["Hello from main", "Newer main prompt"],
+                6,
+            ),
+            "epoch_live",
+            "ses_main",
+        )
+        .unwrap();
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: false,
+        });
+        let synced = footer(&app);
+        assert!(synced.contains("Hello from main"), "{synced}");
+        assert!(synced.contains("Newer main prompt"), "{synced}");
+        assert!(synced.contains("ready"), "{synced}");
+
+        app.disconnected("Connection lost · retaining this view and draft");
+        let offline = footer(&app);
+        assert!(offline.contains("Reconnecting…"), "{offline}");
+        assert!(offline.contains("Newer main prompt"), "{offline}");
+        assert!(offline.contains("Approve for me"), "{offline}");
+        assert!(offline.contains("subagents 2"), "{offline}");
+        assert!(offline.contains("shells 1"), "{offline}");
+        app.online = true;
+
+        for at in 0..VIEW_CACHE + 1 {
+            app.switch(format!("ses_other_{at}"));
+            app.establish_snapshot(
+                snapshot(&format!("ses_other_{at}"), "Other", &["Other text"], 1),
+                "epoch_live",
+                &format!("ses_other_{at}"),
+            )
+            .unwrap();
+        }
+        assert!(app.views.len() <= VIEW_CACHE);
+        app.switch("ses_main".into());
+        let evicted = footer(&app);
+        assert!(evicted.contains("Loading session…"), "{evicted}");
+        assert!(!evicted.contains("Hello from main"), "{evicted}");
+
+        app.switch("ses_other_8".into());
+        app.bind_connection(location, "epoch_restarted");
+        app.switch("ses_other_7".into());
+        let restarted = footer(&app);
+        assert!(restarted.contains("Loading session…"), "{restarted}");
     }
 
     #[test]

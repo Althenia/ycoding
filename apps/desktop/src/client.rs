@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt as _;
 use maitake_sync::Mutex;
@@ -28,7 +28,17 @@ use crate::resources::VerifiedRuntime;
 const PATHS_BYTES: u64 = 65_536;
 const MANAGED_POLL: Duration = Duration::from_millis(100);
 const MANAGED_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const INITIAL_RESUBSCRIBE_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_RESUBSCRIBE_BACKOFF: Duration = Duration::from_secs(5);
 pub type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+fn resubscribe_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    let millis = INITIAL_RESUBSCRIBE_BACKOFF
+        .as_millis()
+        .saturating_mul(1u128 << shift);
+    Duration::from_millis(millis.min(MAX_RESUBSCRIBE_BACKOFF.as_millis()) as u64)
+}
 
 #[derive(Clone, Debug)]
 pub struct Cancellation(watch::Sender<bool>);
@@ -100,6 +110,14 @@ pub enum ClientError {
     Authentication,
     #[error("Could not reach the backend. Check that it is running.")]
     Unavailable,
+    #[error("Could not reach the backend: {0}. Check that it is running.")]
+    Refused(&'static str),
+    #[error("The backend returned HTTP {0}.")]
+    EndpointStatus(u16),
+    #[error("Backend transport failed: {0}.")]
+    Transport(&'static str),
+    #[error("The backend event stream was interrupted.")]
+    StreamInterrupted,
     #[error(
         "The local managed backend did not become ready. Check the local configuration and data store before retrying in Settings."
     )]
@@ -504,12 +522,15 @@ async fn wait_for_managed_start(cancellation: &Cancellation) -> Result<(), Clien
 fn connect_error(error: SharedError) -> ClientError {
     match error {
         SharedError::Authentication => ClientError::Authentication,
-        SharedError::EndpointStatus(_)
-        | SharedError::Transport(_)
-        | SharedError::RegistrationIo(ErrorKind::NotFound)
+        SharedError::EndpointStatus(code) => ClientError::EndpointStatus(code),
+        SharedError::Transport(reason @ "health connection refused") => {
+            ClientError::Refused(reason)
+        }
+        SharedError::RegistrationIo(ErrorKind::NotFound)
         | SharedError::Unsent
-        | SharedError::Unknown
-        | SharedError::StreamInterrupted => ClientError::Unavailable,
+        | SharedError::Unknown => ClientError::Unavailable,
+        SharedError::Transport(reason) => ClientError::Transport(reason),
+        SharedError::StreamInterrupted => ClientError::StreamInterrupted,
         SharedError::InvalidEndpoint
         | SharedError::InvalidHealth
         | SharedError::Redirect
@@ -526,9 +547,31 @@ fn connect_error(error: SharedError) -> ClientError {
     }
 }
 
+enum IndexState {
+    Live {
+        stream: Subscription,
+        consecutive_resyncs: u32,
+    },
+    Backoff {
+        until: Instant,
+        attempt: u32,
+    },
+}
+
+enum SessionState {
+    Live {
+        stream: Subscription,
+        consecutive_resyncs: u32,
+    },
+    Backoff {
+        until: Instant,
+        attempt: u32,
+    },
+}
+
 struct ActiveEvents {
-    index: Subscription,
-    sessions: BTreeMap<String, Subscription>,
+    index: IndexState,
+    sessions: BTreeMap<String, SessionState>,
     stopped: BTreeSet<String>,
     desired: watch::Receiver<BTreeSet<String>>,
     identity: ClientEvent,
@@ -542,8 +585,17 @@ enum Events {
     Ended,
 }
 
-type SessionFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<Domain>, SharedError>> + Send + 'a>>;
+enum IndexPoll {
+    Item(Result<Option<Domain>, SharedError>),
+    RetryDue,
+}
+
+enum SessionPoll {
+    Item(Result<Option<Domain>, SharedError>),
+    RetryDue,
+}
+
+type SessionFuture<'a> = Pin<Box<dyn Future<Output = SessionPoll> + Send + 'a>>;
 
 struct NativeClient {
     client: SharedClient,
@@ -587,7 +639,10 @@ impl NativeClient {
                         .await?;
                 }
                 *events = Events::Active(Box::new(ActiveEvents {
-                    index,
+                    index: IndexState::Live {
+                        stream: index,
+                        consecutive_resyncs: 0,
+                    },
                     sessions,
                     stopped,
                     desired,
@@ -626,8 +681,8 @@ impl NativeClient {
                     }
                     enum Ready {
                         Desired(Result<(), see::error::RecvError>),
-                        Index(Result<Option<Domain>, SharedError>),
-                        Session(String, Result<Option<Domain>, SharedError>),
+                        Index(IndexPoll),
+                        Session(String, SessionPoll),
                     }
                     let start = *poll_cursor;
                     let next = {
@@ -641,7 +696,7 @@ impl NativeClient {
                             }
                             .fuse()
                         );
-                        let mut index_fut = std::pin::pin!(index.next().fuse());
+                        let mut index_fut = std::pin::pin!(next_index_event(index).fuse());
                         let mut session_fut =
                             std::pin::pin!(next_session_event(sessions, start).fuse());
                         futures_util::select_biased! {
@@ -664,7 +719,14 @@ impl NativeClient {
                             }
                         }
                         Ready::Desired(Err(_)) => break ActiveOutcome::End(Ok(None)),
-                        Ready::Index(Ok(Some(event))) => {
+                        Ready::Index(IndexPoll::Item(Ok(Some(event)))) => {
+                            if let IndexState::Live {
+                                consecutive_resyncs,
+                                ..
+                            } = index
+                            {
+                                *consecutive_resyncs = 0;
+                            }
                             break ActiveOutcome::Event(
                                 ycoding_client::to_json(event)
                                     .map(|event| {
@@ -675,15 +737,63 @@ impl NativeClient {
                                     .map_err(|_| ClientError::Protocol),
                             );
                         }
-                        Ready::Index(Ok(None)) => break ActiveOutcome::End(Ok(None)),
-                        Ready::Index(item) if is_track_resync(&item) => {
+                        Ready::Index(IndexPoll::Item(Ok(None))) => {
+                            break ActiveOutcome::End(Ok(None));
+                        }
+                        Ready::Index(IndexPoll::Item(item)) if is_track_resync(&item) => {
+                            let consecutive = match index {
+                                IndexState::Live {
+                                    consecutive_resyncs,
+                                    ..
+                                } => *consecutive_resyncs,
+                                IndexState::Backoff { attempt, .. } => *attempt,
+                            };
+                            let next_attempt = consecutive.saturating_add(1);
+                            if consecutive == 0 {
+                                let established = identity.clone();
+                                match self.subscribe_index(ClientError::Unavailable).await {
+                                    Ok(Some((stream, new_identity))) => {
+                                        if !tracks && new_identity != established {
+                                            break ActiveOutcome::End(Err(
+                                                ClientError::Unavailable,
+                                            ));
+                                        }
+                                        *index = IndexState::Live {
+                                            stream,
+                                            consecutive_resyncs: next_attempt,
+                                        };
+                                        *identity = new_identity;
+                                        break ActiveOutcome::Event(Ok(Some(if tracks {
+                                            ClientEvent::IndexResync
+                                        } else {
+                                            ClientEvent::Resync
+                                        })));
+                                    }
+                                    Ok(None) => break ActiveOutcome::End(Ok(None)),
+                                    Err(error) => break ActiveOutcome::End(Err(error)),
+                                }
+                            } else {
+                                *index = IndexState::Backoff {
+                                    until: Instant::now() + resubscribe_backoff(consecutive),
+                                    attempt: next_attempt,
+                                };
+                            }
+                        }
+                        Ready::Index(IndexPoll::RetryDue) => {
+                            let attempt = match index {
+                                IndexState::Backoff { attempt, .. } => *attempt,
+                                IndexState::Live { .. } => 1,
+                            };
                             let established = identity.clone();
                             match self.subscribe_index(ClientError::Unavailable).await {
                                 Ok(Some((stream, new_identity))) => {
                                     if !tracks && new_identity != established {
                                         break ActiveOutcome::End(Err(ClientError::Unavailable));
                                     }
-                                    *index = stream;
+                                    *index = IndexState::Live {
+                                        stream,
+                                        consecutive_resyncs: attempt,
+                                    };
                                     *identity = new_identity;
                                     break ActiveOutcome::Event(Ok(Some(if tracks {
                                         ClientEvent::IndexResync
@@ -695,8 +805,17 @@ impl NativeClient {
                                 Err(error) => break ActiveOutcome::End(Err(error)),
                             }
                         }
-                        Ready::Index(_) => break ActiveOutcome::End(Err(ClientError::Unavailable)),
-                        Ready::Session(_, Ok(Some(event))) => {
+                        Ready::Index(IndexPoll::Item(_)) => {
+                            break ActiveOutcome::End(Err(ClientError::Unavailable));
+                        }
+                        Ready::Session(session_id, SessionPoll::Item(Ok(Some(event)))) => {
+                            if let Some(SessionState::Live {
+                                consecutive_resyncs,
+                                ..
+                            }) = sessions.get_mut(&session_id)
+                            {
+                                *consecutive_resyncs = 0;
+                            }
                             break ActiveOutcome::Event(
                                 ycoding_client::to_json(event)
                                     .map(|event| {
@@ -707,16 +826,90 @@ impl NativeClient {
                                     .map_err(|_| ClientError::Protocol),
                             );
                         }
-                        Ready::Session(session_id, item) if is_track_terminal(&item) => {
+                        Ready::Session(session_id, SessionPoll::Item(item))
+                            if is_track_terminal(&item) =>
+                        {
                             sessions.remove(&session_id);
                             stopped.insert(session_id);
                         }
-                        Ready::Session(session_id, item) if is_track_resync(&item) => {
-                            sessions.remove(&session_id);
+                        Ready::Session(session_id, SessionPoll::Item(item))
+                            if is_track_resync(&item) =>
+                        {
+                            let consecutive = match sessions.remove(&session_id) {
+                                Some(SessionState::Live {
+                                    consecutive_resyncs,
+                                    ..
+                                }) => consecutive_resyncs,
+                                Some(SessionState::Backoff { attempt, .. }) => attempt,
+                                None => 0,
+                            };
+                            if desired.borrow().contains(&session_id) {
+                                let next_attempt = consecutive.saturating_add(1);
+                                if consecutive == 0 {
+                                    match self.client.subscribe_session(session_id.clone()).await {
+                                        Ok(stream) => {
+                                            sessions.insert(
+                                                session_id.clone(),
+                                                SessionState::Live {
+                                                    stream,
+                                                    consecutive_resyncs: next_attempt,
+                                                },
+                                            );
+                                            break ActiveOutcome::Event(Ok(Some(
+                                                ClientEvent::SessionResync(session_id),
+                                            )));
+                                        }
+                                        Err(error @ SharedError::ResyncRequired(_))
+                                            if error.track_terminal() =>
+                                        {
+                                            stopped.insert(session_id);
+                                        }
+                                        Err(error) if session_subscribe_retryable(&error) => {
+                                            sessions.insert(
+                                                session_id.clone(),
+                                                SessionState::Backoff {
+                                                    until: Instant::now()
+                                                        + resubscribe_backoff(next_attempt),
+                                                    attempt: next_attempt,
+                                                },
+                                            );
+                                            break ActiveOutcome::Event(Ok(Some(
+                                                ClientEvent::SessionResync(session_id),
+                                            )));
+                                        }
+                                        Err(_) => {
+                                            break ActiveOutcome::End(Err(
+                                                ClientError::Unavailable,
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    sessions.insert(
+                                        session_id,
+                                        SessionState::Backoff {
+                                            until: Instant::now()
+                                                + resubscribe_backoff(consecutive),
+                                            attempt: next_attempt,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Ready::Session(session_id, SessionPoll::RetryDue) => {
+                            let attempt = match sessions.remove(&session_id) {
+                                Some(SessionState::Backoff { attempt, .. }) => attempt,
+                                _ => 1,
+                            };
                             if desired.borrow().contains(&session_id) {
                                 match self.client.subscribe_session(session_id.clone()).await {
                                     Ok(stream) => {
-                                        sessions.insert(session_id.clone(), stream);
+                                        sessions.insert(
+                                            session_id.clone(),
+                                            SessionState::Live {
+                                                stream,
+                                                consecutive_resyncs: attempt,
+                                            },
+                                        );
                                         break ActiveOutcome::Event(Ok(Some(
                                             ClientEvent::SessionResync(session_id),
                                         )));
@@ -726,19 +919,16 @@ impl NativeClient {
                                     {
                                         stopped.insert(session_id);
                                     }
-                                    Err(error @ SharedError::ResyncRequired(_))
-                                        if !error.source_changed() =>
-                                    {
-                                        break ActiveOutcome::Event(Ok(Some(
-                                            ClientEvent::SessionResync(session_id),
-                                        )));
-                                    }
-                                    Err(SharedError::RequestRejected(
-                                        ycoding_protocol::connection::ProtocolError::Limit,
-                                    )) => {
-                                        break ActiveOutcome::Event(Ok(Some(
-                                            ClientEvent::SessionResync(session_id),
-                                        )));
+                                    Err(error) if session_subscribe_retryable(&error) => {
+                                        let next_attempt = attempt.saturating_add(1);
+                                        sessions.insert(
+                                            session_id,
+                                            SessionState::Backoff {
+                                                until: Instant::now()
+                                                    + resubscribe_backoff(next_attempt),
+                                                attempt: next_attempt,
+                                            },
+                                        );
                                     }
                                     Err(_) => {
                                         break ActiveOutcome::End(Err(ClientError::Unavailable));
@@ -746,7 +936,7 @@ impl NativeClient {
                                 }
                             }
                         }
-                        Ready::Session(_, _) => {
+                        Ready::Session(_, SessionPoll::Item(_)) => {
                             break ActiveOutcome::End(Err(ClientError::Unavailable));
                         }
                     }
@@ -786,7 +976,7 @@ impl NativeClient {
     async fn reconcile_sessions(
         &self,
         wanted: &BTreeSet<String>,
-        sessions: &mut BTreeMap<String, Subscription>,
+        sessions: &mut BTreeMap<String, SessionState>,
         stopped: &mut BTreeSet<String>,
         pending: &mut VecDeque<ClientEvent>,
     ) -> Result<(), ClientError> {
@@ -798,23 +988,60 @@ impl NativeClient {
             }
             match self.client.subscribe_session(id.clone()).await {
                 Ok(stream) => {
-                    sessions.insert(id.clone(), stream);
+                    sessions.insert(
+                        id.clone(),
+                        SessionState::Live {
+                            stream,
+                            consecutive_resyncs: 0,
+                        },
+                    );
                 }
                 Err(error @ SharedError::ResyncRequired(_)) if error.track_terminal() => {
                     stopped.insert(id.clone());
                 }
-                Err(error @ SharedError::ResyncRequired(_)) if !error.source_changed() => {
-                    pending.push_back(ClientEvent::SessionResync(id.clone()));
-                }
-                Err(SharedError::RequestRejected(
-                    ycoding_protocol::connection::ProtocolError::Limit,
-                )) => {
+                Err(error) if session_subscribe_retryable(&error) => {
+                    sessions.insert(
+                        id.clone(),
+                        SessionState::Backoff {
+                            until: Instant::now() + resubscribe_backoff(1),
+                            attempt: 1,
+                        },
+                    );
                     pending.push_back(ClientEvent::SessionResync(id.clone()));
                 }
                 Err(_) => return Err(ClientError::Unavailable),
             }
         }
         Ok(())
+    }
+}
+
+async fn next_index_event(index: &mut IndexState) -> IndexPoll {
+    match index {
+        IndexState::Live { stream, .. } => IndexPoll::Item(stream.next().await),
+        IndexState::Backoff { until, .. } => {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                crate::runtime::sleep(remaining).await;
+            }
+            IndexPoll::RetryDue
+        }
+    }
+}
+
+/// A failure confined to one Session track. The track resubscribes with backoff and
+/// the shared event stream, its index track and sibling Session tracks keep running.
+fn session_subscribe_retryable(error: &SharedError) -> bool {
+    match error {
+        SharedError::ResyncRequired(_) => !error.source_changed() && !error.track_terminal(),
+        SharedError::RequestRejected(ycoding_protocol::connection::ProtocolError::Limit) => true,
+        SharedError::Transport(reason) => {
+            matches!(
+                *reason,
+                "MoQ track subscribe timed out" | "MoQ track subscribe failed"
+            )
+        }
+        _ => false,
     }
 }
 
@@ -836,16 +1063,30 @@ fn is_track_resync(result: &Result<Option<Domain>, SharedError>) -> bool {
 }
 
 async fn next_session_event(
-    sessions: &mut BTreeMap<String, Subscription>,
+    sessions: &mut BTreeMap<String, SessionState>,
     start: usize,
-) -> (String, Result<Option<Domain>, SharedError>) {
+) -> (String, SessionPoll) {
     if sessions.is_empty() {
         return std::future::pending().await;
     }
     let mut futures: Vec<(String, SessionFuture<'_>)> = sessions
         .iter_mut()
-        .map(|(id, sub)| {
-            let future: SessionFuture<'_> = Box::pin(sub.next());
+        .map(|(id, state)| {
+            let future: SessionFuture<'_> = match state {
+                SessionState::Live { stream, .. } => {
+                    Box::pin(async move { SessionPoll::Item(stream.next().await) })
+                }
+                SessionState::Backoff { until, .. } => {
+                    let until = *until;
+                    Box::pin(async move {
+                        let remaining = until.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            crate::runtime::sleep(remaining).await;
+                        }
+                        SessionPoll::RetryDue
+                    })
+                }
+            };
             (id.clone(), future)
         })
         .collect();
@@ -1451,18 +1692,48 @@ mod tests {
             connect_error(SharedError::Authentication),
             ClientError::Authentication
         );
+        assert_eq!(
+            connect_error(SharedError::EndpointStatus(503)),
+            ClientError::EndpointStatus(503)
+        );
+        assert_eq!(
+            connect_error(SharedError::StreamInterrupted),
+            ClientError::StreamInterrupted
+        );
+        for reason in [
+            "health request timed out",
+            "service response interrupted",
+            "MoQ session closed (1012 epoch/restart)",
+            "MoQ send",
+            "protocol owner closed during handshake",
+            "MoQ session closed before Ready",
+        ] {
+            assert_eq!(
+                connect_error(SharedError::Transport(reason)),
+                ClientError::Transport(reason)
+            );
+        }
+        assert_eq!(
+            connect_error(SharedError::Transport("health connection refused")),
+            ClientError::Refused("health connection refused")
+        );
+        assert_eq!(
+            ClientError::Refused("health connection refused").to_string(),
+            "Could not reach the backend: health connection refused. Check that it is running."
+        );
         for unavailable in [
-            SharedError::EndpointStatus(503),
-            SharedError::Transport("health request"),
-            SharedError::Transport("service response"),
-            SharedError::Transport("MoQ session closed"),
-            SharedError::Transport("MoQ send"),
-            SharedError::Transport("protocol owner closed during handshake"),
-            SharedError::Transport("MoQ session closed before Ready"),
             SharedError::RegistrationIo(ErrorKind::NotFound),
+            SharedError::Unsent,
+            SharedError::Unknown,
         ] {
             assert_eq!(connect_error(unavailable), ClientError::Unavailable);
         }
+        assert_eq!(resubscribe_backoff(1), Duration::from_millis(100));
+        assert_eq!(resubscribe_backoff(2), Duration::from_millis(200));
+        assert_eq!(resubscribe_backoff(3), Duration::from_millis(400));
+        assert_eq!(resubscribe_backoff(6), Duration::from_millis(3200));
+        assert_eq!(resubscribe_backoff(7), Duration::from_secs(5));
+        assert_eq!(resubscribe_backoff(20), Duration::from_secs(5));
         for protocol in [
             SharedError::InvalidEndpoint,
             SharedError::InvalidHealth,
@@ -1594,6 +1865,31 @@ mod tests {
         trigger.await.unwrap();
         server.await.unwrap();
         assert!(matches!(result, Ok(Err(ClientError::Cancelled))));
+    }
+
+    #[test]
+    fn only_track_local_subscribe_failures_retry_a_single_session_track() {
+        for retryable in [
+            SharedError::ResyncRequired("event buffer is full"),
+            SharedError::RequestRejected(ycoding_protocol::connection::ProtocolError::Limit),
+            SharedError::Transport("MoQ track subscribe timed out"),
+            SharedError::Transport("MoQ track subscribe failed"),
+        ] {
+            assert!(session_subscribe_retryable(&retryable), "{retryable:?}");
+        }
+        for connection_wide in [
+            SharedError::ResyncRequired("event source changed"),
+            SharedError::ResyncRequired("track unauthorized"),
+            SharedError::Unsent,
+            SharedError::StreamInterrupted,
+            SharedError::Transport("MoQ send"),
+            SharedError::Protocol(ycoding_protocol::connection::ProtocolError::Malformed),
+        ] {
+            assert!(
+                !session_subscribe_retryable(&connection_wide),
+                "{connection_wide:?}"
+            );
+        }
     }
 
     #[compio::test]

@@ -861,12 +861,15 @@ async fn consume_inner<S: Events>(
                                 )
                                 .finish(),
                         );
-                        if let Some(priced) = usage::estimated_cost(
-                            &input.resolved.info.cost,
-                            &normalized,
-                            usage::one_hour_cache_writes(reported),
-                        )
-                        .filter(|priced| input.source != "title" || *priced != 0.0)
+                        if let Some(report) = reported
+                            && let Some(priced) = usage::estimated_cost_from_llm(
+                                &input.resolved.info.cost,
+                                report,
+                                &normalized,
+                                &input.request.model.route.id,
+                                None,
+                            )
+                            .filter(|priced| input.source != "title" || *priced != 0.0)
                         {
                             settlement.cost = Some(settlement.cost.unwrap_or(0.0) + priced);
                         }

@@ -7,13 +7,18 @@ import {
   create,
   decodeStrict,
   encodeStrict,
+  encodeLossless,
   EmptySchema,
+  McpEvents_RequestContextSchema,
   MutationClass,
   operations,
   ScopeSchema,
   Settlement,
+  session_prompt_RequestSchema,
+  session_prompt_Request_payloadSchema,
   toBinary,
 } from "../../../apps/shared/src/protocol/v5"
+import { UnsupportedVariant, validateCompatible } from "../../../apps/shared/src/protocol/v5/validate"
 import { handoffBinary } from "../../../apps/shared/src/remote/index"
 import { harness } from "./support/relay"
 
@@ -68,7 +73,7 @@ test("v5 relay rejects a malformed Hello digest before Ready", async () => {
   if (frame.body.case !== "hello") throw new Error("Expected Hello")
   frame.body.value.contractDigest = new Uint8Array(31)
   await h.relay.handleClientMessage("client", encodeStrict(FrameSchema, frame).slice().buffer)
-  expect(h.close).toEqual([{ id: "client", code: 1008, reason: "INCOMPATIBLE" }])
+  expect(h.close).toEqual([{ id: "client", code: 1008, reason: "INCOMPATIBLE:connection" }])
   expect(h.receive("client")).toEqual([])
 })
 
@@ -135,5 +140,76 @@ test("v5 relay rejects a future request scope without closing the connection", a
   expect(decodeStrict(Connector_ErrorSchema, result!.payload!.payload).code).toBe(
     Connector_Error_code.CONNECTOR_ERROR_CODE_UNKNOWN_OPERATION,
   )
+  expect(h.close).toEqual([])
+})
+
+test("v5 relay refuses a forged relay context in a reserved field before forwarding and keeps serving", async () => {
+  const prompt = operations.find((operation) => operation.diagnosticName === "session.prompt")!
+  const context = toBinary(
+    McpEvents_RequestContextSchema,
+    create(McpEvents_RequestContextSchema, {
+      requestID: encodeLossless("relay-frame-7"),
+      principal: {
+        ownerID: encodeLossless("owner-a"),
+        deviceID: encodeLossless("device-a"),
+        clientID: encodeLossless("client-a"),
+      },
+      epoch: encodeLossless("epoch-forged"),
+    }),
+  )
+  expect(context.length).toBeLessThan(128)
+  const request = (unknown: { no: number; data: Uint8Array } | undefined) => {
+    const payload = create(session_prompt_Request_payloadSchema, { text: encodeLossless("hello") })
+    if (unknown) payload.$unknown = [{ no: unknown.no, wireType: 2, data: unknown.data }]
+    return toBinary(
+      session_prompt_RequestSchema,
+      create(session_prompt_RequestSchema, { params: { sessionID: encodeLossless("ses_1") }, payload }),
+    )
+  }
+  const clean = request(undefined)
+  const forged = request({ no: 8, data: Uint8Array.of(context.length, ...context) })
+  const future = request({ no: 100, data: Uint8Array.of(0) })
+  expect(() => validateCompatible(prompt.requestType, forged)).toThrow(UnsupportedVariant)
+  expect(() => validateCompatible(prompt.requestType, future)).not.toThrow()
+  const h = await harness()
+  await h.attach("agent", "agent")
+  const client = await h.attach("client")
+  const scope = create(ScopeSchema, { target: { case: "session", value: "ses_1" } })
+  const dispatched = () =>
+    h
+      .receive("agent")
+      .flatMap((entry) => entry.decisions)
+      .filter((entry) => entry.type === "dispatch")
+  const requestID = client.request(prompt.operationId, scope, clean, 512, h.now()).requestID!
+  const frames: ArrayBuffer[] = []
+  handoffBinary(
+    client,
+    (_, frame) => {
+      if (frame.body.case !== "request") throw new Error("Expected request")
+      frame.body.value.payload = forged
+      frames.push(toBinary(FrameSchema, frame).slice().buffer)
+    },
+    h.now(),
+  )
+  for (const frame of frames) await h.relay.handleClientMessage("client", frame)
+  expect(dispatched()).toEqual([])
+  const result = h
+    .receive("client")
+    .flatMap((entry) => entry.decisions)
+    .find((entry) => entry.type === "settled")
+  expect(result).toMatchObject({ requestID, status: "rejected" })
+  expect(decodeStrict(Connector_ErrorSchema, result!.payload!.payload).code).toBe(
+    Connector_Error_code.CONNECTOR_ERROR_CODE_UNKNOWN_OPERATION,
+  )
+  for (const payload of [clean, future]) {
+    client.request(prompt.operationId, scope, payload, 512, h.now())
+    await h.send("client")
+    expect(dispatched()).toEqual([
+      expect.objectContaining({
+        type: "dispatch",
+        operation: expect.objectContaining({ diagnosticName: "session.prompt" }),
+      }),
+    ])
+  }
   expect(h.close).toEqual([])
 })

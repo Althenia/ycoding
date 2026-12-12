@@ -309,6 +309,15 @@ impl Fixture {
     }
 }
 
+async fn accept(
+    requests: &async_channel::Receiver<ycoding_moq::TrackRequest>,
+    track: &str,
+) -> ycoding_moq::TrackPublisher {
+    let request = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(request.track(), track);
+    request.accept(1)
+}
+
 async fn next(native: &NativeClient) -> Result<Option<ClientEvent>, ClientError> {
     timeout(GUARD, native.next_event(Cancellation::default()))
         .await
@@ -464,7 +473,7 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
     assert!(native.client.supports_tracks());
     let requests = runtime.socket.take_track_requests().unwrap();
 
-    let (first, index_req) = futures_util::join!(next(&native), timeout(GUARD, requests.recv()));
+    let (first, index_pub) = futures_util::join!(next(&native), accept(&requests, "index"));
     assert_eq!(
         first,
         Ok(Some(ClientEvent::Connected {
@@ -472,9 +481,6 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
             source_epoch: SOURCE.into(),
         }))
     );
-    let index_req = index_req.unwrap().unwrap();
-    assert_eq!(index_req.track(), "index");
-    let index_pub = index_req.accept(1);
 
     native.set_live_sessions(vec!["ses_a".into(), "ses_b".into()]);
     let notice = v5::EventRecord {
@@ -502,10 +508,13 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
         vec![notice],
     )));
 
-    let (delivered, ses_reqs) = futures_util::join!(next(&native), async {
+    let (delivered, ses_pubs) = futures_util::join!(next(&native), async {
         let first = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        let first_track = first.track().to_owned();
+        let first_pub = first.accept(1);
         let second = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-        (first, second)
+        let tracks = [first_track, second.track().to_owned()];
+        (tracks, first_pub, second.accept(1))
     });
     let Ok(Some(ClientEvent::Event(raw))) = delivered else {
         panic!("expected IndexNotice event, got {delivered:?}");
@@ -514,26 +523,23 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
     assert_eq!(parsed["kind"], "INDEX_NOTICE_SESSION_STATE");
     assert_eq!(parsed["session_id"], "ses_a");
 
-    let (req_a, req_b) = if ses_reqs.0.track() == "session/ses_a/live" {
-        (ses_reqs.0, ses_reqs.1)
+    let (tracks, first_pub, second_pub) = ses_pubs;
+    let (ses_a_pub, ses_b_pub) = if tracks[0] == "session/ses_a/live" {
+        (first_pub, second_pub)
     } else {
-        (ses_reqs.1, ses_reqs.0)
+        (second_pub, first_pub)
     };
-    assert_eq!(req_a.track(), "session/ses_a/live");
-    assert_eq!(req_b.track(), "session/ses_b/live");
-    let ses_a_pub = req_a.accept(1);
-    let ses_b_pub = req_b.accept(1);
+    let mut sorted = tracks.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["session/ses_a/live", "session/ses_b/live"]);
 
     ses_a_pub.end(PublishDoneCode::InternalError, "encode failed");
-    let (resync_a, retry_a_req) =
-        futures_util::join!(next(&native), timeout(GUARD, requests.recv()));
+    let (resync_a, ses_a_retry_pub) =
+        futures_util::join!(next(&native), accept(&requests, "session/ses_a/live"));
     assert_eq!(
         resync_a,
         Ok(Some(ClientEvent::SessionResync("ses_a".into())))
     );
-    let retry_a_req = retry_a_req.unwrap().unwrap();
-    assert_eq!(retry_a_req.track(), "session/ses_a/live");
-    let ses_a_retry_pub = retry_a_req.accept(1);
 
     let ses_b_event = v5::EventRecord {
         event_id: "evt-b-1".into(),
@@ -555,12 +561,9 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
     assert_eq!(event_id(next(&native).await), "evt-b-1");
 
     index_pub.end(PublishDoneCode::TooFarBehind, "slow");
-    let (resync_idx, retry_idx_req) =
-        futures_util::join!(next(&native), timeout(GUARD, requests.recv()));
+    let (resync_idx, _index_retry_pub) =
+        futures_util::join!(next(&native), accept(&requests, "index"));
     assert_eq!(resync_idx, Ok(Some(ClientEvent::IndexResync)));
-    let retry_idx_req = retry_idx_req.unwrap().unwrap();
-    assert_eq!(retry_idx_req.track(), "index");
-    let _index_retry_pub = retry_idx_req.accept(1);
 
     native.set_live_sessions(vec!["ses_b".into()]);
     let ses_b_event_2 = v5::EventRecord {

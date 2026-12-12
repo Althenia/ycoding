@@ -111,7 +111,7 @@ test("losing the agent connection ends orphaned browser streams so the browser c
     browserSessionID: "agent",
     credentialExpiresAt: 600_000,
   })
-  expect(h.close).toEqual([{ id: "agent", code: 1012, reason: "EPOCH" }])
+  expect(h.close).toEqual([{ id: "agent", code: 1012, reason: "EPOCH:peer-closed" }])
   expect(client.state).toBe("established")
   const ended = drain(h, "client", client).flatMap((entry) => entry.decisions)
   expect(ended).toContainEqual({ type: "streamEnded", subscriptionID: "live-1" })

@@ -409,6 +409,91 @@ async fn idle_delta_subgroup_stays_open_past_delivery_timeout_and_closes_at_dura
 }
 
 #[compio::test]
+async fn permission_family_approval_stays_off_live_and_log_tracks_without_ending_them() {
+    let _serial = SERIAL.lock().await;
+    let session = "ses_tracks_permission_approved";
+    insert_session(session, "/project", None).await;
+    let feed = Feed::attach(&world().store);
+    let mut configured = services(LocalAuth::disabled(), true);
+    configured.core.as_mut().unwrap().events = feed;
+    let server = start(configured, standard().unwrap()).await;
+    let client = Client::open(server.address(), &[]).await.unwrap();
+
+    let mut live = client
+        .socket
+        .carrier
+        .subscribe_track(format!("session/{session}/live"))
+        .unwrap();
+    append_rename(session, "evt_perm_before", "before").await;
+    let TrackEvent::Frame { payload, .. } = next_track_event(&mut live).await else {
+        panic!("expected the first live event");
+    };
+    assert_eq!(
+        decode_batch(&payload).1.events[0].event_id,
+        "evt_perm_before"
+    );
+
+    // `Permissions::approve_family` records this durable fact on the root Session.
+    let sid = session::Id::new(session).unwrap();
+    world()
+        .store
+        .submit(move |tx| {
+            append(
+                tx,
+                &NewEvent {
+                    id: "evt_perm_approved".into(),
+                    aggregate_id: sid.as_lossless().clone(),
+                    created: 1_000,
+                    type_: "session.permission.approved.1".into(),
+                    data: ObjectEncoder::new()
+                        .field("sessionID", &sid)
+                        .field("action", &LosslessString::from("bash"))
+                        .field("resources", &vec![LosslessString::from("git status")])
+                        .field("execution", "sandboxed")
+                        .finish(),
+                },
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    append_rename(session, "evt_perm_after", "after").await;
+    let event = next_track_event(&mut live).await;
+    let TrackEvent::Frame { payload, .. } = event else {
+        panic!("live track ended at the approval instead of skipping it: {event:?}");
+    };
+    assert_eq!(
+        decode_batch(&payload).1.events[0].event_id,
+        "evt_perm_after"
+    );
+
+    let mut log = client
+        .socket
+        .carrier
+        .subscribe_track(format!("session/{session}/log/sub_perm"))
+        .unwrap();
+    let mut delivered = Vec::new();
+    loop {
+        let event = next_track_event(&mut log).await;
+        let TrackEvent::Frame { payload, .. } = event else {
+            panic!("log track ended before log.synced: {event:?}");
+        };
+        let (_, batch) = decode_batch(&payload);
+        let item = v5::SessionLogItem::decode(batch.events[0].event.payload.as_slice()).unwrap();
+        if matches!(item.kind, Some(v5::session_log_item::Kind::Value52(_))) {
+            break;
+        }
+        delivered.push(batch.events[0].event_id.clone());
+    }
+    assert_eq!(delivered, ["evt_perm_before", "evt_perm_after"]);
+
+    drop((live, log, client));
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn session_log_track_follow_emits_synced_once_across_wakes() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_log_follow", "/project", None).await;

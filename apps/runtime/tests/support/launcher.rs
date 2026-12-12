@@ -31,6 +31,15 @@ const INHERITED: [&str; 17] = [
 
 pub struct Directory(pub PathBuf);
 
+/// The runtime under test: this build's binary, or an installed release named by
+/// `YCODING_TEST_RUNTIME_BINARY` for stability runs against a packaged product.
+pub fn runtime_binary() -> PathBuf {
+    std::env::var_os("YCODING_TEST_RUNTIME_BINARY").map_or_else(
+        || env!("CARGO_BIN_EXE_ycoding-runtime").into(),
+        PathBuf::from,
+    )
+}
+
 impl Default for Directory {
     fn default() -> Self {
         Self::new()
@@ -49,7 +58,7 @@ impl Directory {
     }
 
     pub fn command(&self, version: &str, channel: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"));
+        let mut command = Command::new(runtime_binary());
         for (key, _) in std::env::vars_os() {
             if !INHERITED.iter().any(|name| key.eq_ignore_ascii_case(name)) {
                 command.env_remove(key);

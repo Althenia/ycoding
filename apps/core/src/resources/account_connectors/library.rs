@@ -10,7 +10,7 @@ pub(super) const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const ORIGIN: &str = "https://chatgpt.com";
 
 pub(super) enum ExchangeResponse {
-    Live(cyper::Response),
+    Live(Box<cyper::Response>),
     #[cfg(test)]
     Mock {
         status: http::StatusCode,
@@ -71,7 +71,7 @@ impl Transport {
                         .await
                         .map_err(|_| ())?
                         .map_err(|_| ())?;
-                Ok(ExchangeResponse::Live(response))
+                Ok(ExchangeResponse::Live(Box::new(response)))
             })
         });
         Ok(Self { client, exchange })

@@ -997,4 +997,48 @@ mod tests {
         ];
         assert_eq!(slots(&sessions), ["ses_dots_exec", "ses_plain_titled"]);
     }
+
+    #[compio::test]
+    async fn quick_switch_resolves_its_slot_from_the_pinned_session_list() {
+        let session = |id: &str, pinned: Option<u64>| {
+            let mut info = json!({
+                "id": id,
+                "projectID": "prj_quick",
+                "scope": "bound",
+                "cost": 0,
+                "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "time": {"created": 1, "updated": 1},
+                "title": id,
+                "location": {"directory": "/tmp/ycoding/quick"},
+            });
+            if let Some(pinned) = pinned {
+                info["time"]["pinned"] = json!(pinned);
+            }
+            info
+        };
+        let (client, mut peer) = crate::testing::peer().await;
+        let (outcome, (operation, request)) = futures_util::join!(
+            perform(&client, Op::QuickSwitch(2)),
+            peer.answer(json!({
+                "data": {
+                    "data": [
+                        session("ses_quick_first", Some(10)),
+                        session("ses_quick_second", Some(20)),
+                        session("ses_quick_unpinned", None),
+                    ],
+                    "cursor": {},
+                }
+            }))
+        );
+        assert_eq!(operation, "session.list");
+        assert_eq!(
+            request,
+            json!({"query":{"parentID":null,"background":"exclude","order":"pinned","limit":50}})
+        );
+        assert!(
+            matches!(outcome, Outcome::Switch(Some(ref id)) if id == "ses_quick_second"),
+            "quick slot 2 did not resolve to the second pinned Session"
+        );
+        let _ = client.shutdown().await;
+    }
 }

@@ -85,6 +85,12 @@ pub(crate) enum Hit {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LinkSpan {
+    pub cols: std::ops::Range<usize>,
+    pub url: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum SelectionArea {
     #[default]
@@ -98,6 +104,7 @@ pub(crate) struct Line {
     pub text: String,
     pub ink: Ink,
     pub hit: Option<Hit>,
+    pub links: Vec<LinkSpan>,
     pub spans: Vec<(crossterm::style::ContentStyle, String)>,
     pub skill_dollars: Vec<usize>,
     pub selectable: SelectionArea,
@@ -109,6 +116,7 @@ impl Line {
             text: text.into(),
             ink,
             hit: None,
+            links: Vec::new(),
             spans: Vec::new(),
             skill_dollars: Vec::new(),
             selectable: SelectionArea::All,
@@ -118,6 +126,82 @@ impl Line {
         self.hit = Some(hit);
         self
     }
+
+    pub fn link_at(&self, col: usize) -> Option<&str> {
+        self.links
+            .iter()
+            .find(|link| link.cols.contains(&col))
+            .map(|link| link.url.as_str())
+    }
+}
+
+pub(crate) fn allowed_uri(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
+        return None;
+    }
+    if matches!(parsed.scheme(), "http" | "https") && !parsed.has_host() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+pub(crate) fn scan_uris(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    const PREFIXES: [&str; 3] = ["https://", "http://", "mailto:"];
+    let mut found = Vec::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some((offset, prefix)) = PREFIXES
+            .iter()
+            .filter_map(|prefix| text[cursor..].find(prefix).map(|at| (at, *prefix)))
+            .min_by_key(|(at, _)| *at)
+        else {
+            break;
+        };
+        let start = cursor + offset;
+        let preceded_by_word = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric());
+        if preceded_by_word {
+            cursor = start + prefix.len();
+            continue;
+        }
+        let mut end = start + prefix.len();
+        for (rel, ch) in text[end..].char_indices() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '[' | ']')
+            {
+                break;
+            }
+            end = start + prefix.len() + rel + ch.len_utf8();
+        }
+        while end > start + prefix.len() {
+            let candidate = &text[start..end];
+            let Some(last) = candidate.chars().next_back() else {
+                break;
+            };
+            let strip = if last == ')' {
+                let opens = candidate.bytes().filter(|&b| b == b'(').count();
+                let closes = candidate.bytes().filter(|&b| b == b')').count();
+                closes > opens
+            } else {
+                matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
+            };
+            if !strip {
+                break;
+            }
+            end -= last.len_utf8();
+        }
+        if let Some(url) = allowed_uri(&text[start..end]) {
+            found.push((start..end, url));
+            cursor = end;
+        } else {
+            cursor = start + prefix.len();
+        }
+    }
+    found
 }
 
 pub(crate) fn highlight_skills(

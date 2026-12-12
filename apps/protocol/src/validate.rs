@@ -29,6 +29,7 @@ struct MessageRule {
     name: &'static str,
     oneofs: usize,
     fields: Vec<FieldRule>,
+    reserved: Vec<std::ops::Range<i32>>,
 }
 struct Rules {
     messages: Vec<MessageRule>,
@@ -67,10 +68,14 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
                 constraints,
             });
         }
+        let reserved = (0..reader.u32())
+            .map(|_| reader.i32()..reader.i32())
+            .collect();
         messages.push(MessageRule {
             name,
             oneofs,
             fields,
+            reserved,
         });
     }
     let enum_count = reader.u32() as usize;
@@ -237,6 +242,9 @@ fn scan<'a>(
         let Some(field) = rule.fields.iter().find(|field| field.tag == tag) else {
             if !work.compatible {
                 return Err(WireError("unknown field"));
+            }
+            if rule.reserved.iter().any(|range| range.contains(&tag)) {
+                return Err(WireError("reserved field"));
             }
             unknown = true;
             let length = match wire {

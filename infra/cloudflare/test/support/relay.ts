@@ -11,6 +11,9 @@ import {
   session_todo_list_ResultSchema,
   ResultSchema,
   EmptySchema,
+  Connector_ErrorSchema,
+  decodeCompatible,
+  decodeLossless,
 } from "../../../../apps/shared/src/protocol/v5"
 import type { Frame } from "../../../../apps/shared/src/protocol/v5"
 import { receiveBinary, handoffBinary, remoteEventTypes } from "../../../../apps/shared/src/remote/index"
@@ -19,6 +22,17 @@ import type { RelayConnection, RelayAuthority, RelayDeps, RelayDiagnostic } from
 import { createNoticeStore } from "../../src/relay/notice-store"
 import type { NoticeStorage } from "../../src/relay/notice-store"
 import { createNoticeStorage } from "../notice-storage"
+
+export function relayFailures(received: readonly { readonly decisions: readonly Decision[] }[]) {
+  return received
+    .flatMap((entry) => entry.decisions)
+    .flatMap((entry) =>
+      entry.type === "settled" && entry.status === "rejected" && entry.payload?.typeName === Connector_ErrorSchema.typeName
+        ? [{ requestID: entry.requestID, error: decodeCompatible(Connector_ErrorSchema, entry.payload.payload) }]
+        : [],
+    )
+    .map((entry) => ({ requestID: entry.requestID, code: entry.error.code, message: decodeLossless(entry.error.message!) }))
+}
 
 export async function harness(
   options: {

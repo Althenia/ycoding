@@ -205,7 +205,7 @@ pub(super) async fn list<R: Runtime>(
             .as_array_mut()
             .map(std::mem::take)
             .ok_or_else(|| Fault::internal("Runtime returned invalid Session inventory"))?;
-        let complete = batch.len() < PAGE;
+        let complete = batch.len() < PAGE || result["cursor"]["next"].is_null();
         for mut info in batch {
             let id = native_string(&info, "id")?;
             if info["location"]["directory"] != directory

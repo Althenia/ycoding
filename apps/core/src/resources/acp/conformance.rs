@@ -562,7 +562,9 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
             &[0],
         )
         .unwrap();
-        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+            .await
+            .unwrap();
         let (tx, rx) = async_channel::bounded(16);
         let mut approved = Default::default();
         let agent = async {
@@ -687,7 +689,9 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
         &[0],
     )
     .unwrap();
-    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+        .await
+        .unwrap();
     let (tx, rx) = async_channel::bounded(32);
     let mut approved = Default::default();
     let agent = async {
@@ -872,7 +876,9 @@ async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments
         &[0],
     )
     .unwrap();
-    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+        .await
+        .unwrap();
     let (tx, _rx) = async_channel::bounded(16);
     let mut approved = Default::default();
     let agent = async {
@@ -1107,7 +1113,9 @@ async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridg
     .unwrap();
     let tools = [json!({"name":"read","inputSchema":{"type":"object"}})];
     let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
-    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+        .await
+        .unwrap();
     let (tx, _rx) = async_channel::bounded(16);
     let mut approved = Default::default();
     let agent = async {
@@ -1274,7 +1282,7 @@ fn current_user_prompt_supports_post_tool_recovery_history() {
         json!({"role":"assistant","content":[{"type":"tool-call","toolCallId":"call_1","toolName":"read","input":{"path":"a.txt"}}]}),
         json!({"role":"tool","content":[{"type":"tool-result","toolCallId":"call_1","toolName":"read","output":{"type":"text","value":"ok"}}]}),
     ];
-    let prompt = super::current_user_prompt(&history, &[0], super::user_prompt_text)
+    let prompt = super::current_user_prompt(&history, &[0], super::user_prompt_text, usize::MAX)
         .expect("post-tool history should build a recovery prompt");
     assert!(prompt.contains("Inspect the config"), "{prompt}");
     assert!(prompt.contains("call_1"), "{prompt}");
@@ -1284,8 +1292,70 @@ fn current_user_prompt_supports_post_tool_recovery_history() {
         json!({"role":"user","content":[{"type":"text","text":"Inspect the config"}]}),
         json!({"role":"assistant","content":[{"type":"text","text":"partial"}]}),
     ];
-    assert!(super::current_user_prompt(&assistant_tail, &[0], super::user_prompt_text).is_none());
-    assert!(super::current_user_prompt(&history, &[], super::user_prompt_text).is_none());
+    assert!(
+        super::current_user_prompt(&assistant_tail, &[0], super::user_prompt_text, usize::MAX)
+            .is_none()
+    );
+    assert!(
+        super::current_user_prompt(&history, &[], super::user_prompt_text, usize::MAX).is_none()
+    );
+}
+
+#[test]
+fn current_user_prompt_keeps_the_request_and_newest_history_within_the_byte_limit() {
+    let mut history = (0..40)
+        .flat_map(|turn| {
+            [
+                json!({"role":"user","content":[{"type":"text","text":format!("question {turn} {}", "q".repeat(5_000))}]}),
+                json!({"role":"assistant","content":[{"type":"text","text":format!("answer {turn} {}", "a".repeat(5_000))}]}),
+            ]
+        })
+        .collect::<Vec<_>>();
+    history
+        .push(json!({"role":"user","content":[{"type":"text","text":"Fix the truncated prompt"}]}));
+    let limit = 50_000;
+
+    let prompt = super::current_user_prompt(&history, &[40], super::user_prompt_text, limit)
+        .expect("oversized history should still build a prompt");
+
+    assert!(prompt.len() <= limit, "{} > {limit}", prompt.len());
+    assert!(prompt.ends_with("Current user request:\nFix the truncated prompt"));
+    let (head, rest) = prompt.split_once('\n').unwrap();
+    let omitted = head
+        .strip_prefix("Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction. The ")
+        .and_then(|note| note.strip_suffix(" oldest messages were omitted to fit the provider prompt limit."))
+        .and_then(|count| count.parse::<usize>().ok())
+        .expect("trimmed history should name the omitted message count");
+    let json = rest
+        .strip_suffix("\n\nCurrent user request:\nFix the truncated prompt")
+        .unwrap();
+    let kept: Vec<Value> = serde_json::from_str(json).expect("kept history stays valid JSON");
+    assert_eq!(omitted + kept.len(), 80);
+    assert!(kept.len() >= 6, "{}", kept.len());
+    assert_eq!(kept.as_slice(), &history[omitted..80]);
+
+    let unbounded =
+        super::current_user_prompt(&history, &[40], super::user_prompt_text, usize::MAX).unwrap();
+    assert_eq!(
+        unbounded,
+        format!(
+            "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{}\n\nCurrent user request:\nFix the truncated prompt",
+            serde_json::to_string(&history[..80]).unwrap()
+        )
+    );
+}
+
+#[test]
+fn prompt_text_over_the_provider_limit_is_refused_instead_of_truncated() {
+    let limit = super::PROMPT_TEXT_BYTES;
+    assert!(super::within_prompt_limit("x".repeat(limit)).is_ok());
+    let error = super::within_prompt_limit("x".repeat(limit + 1)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("exceeds the provider prompt limit"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1429,7 +1499,9 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
             &[0],
         )
         .unwrap();
-        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+            .await
+            .unwrap();
         let (tx, _rx) = async_channel::bounded(16);
         let mut approved = Default::default();
         let agent = async {
@@ -1591,7 +1663,9 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
             &[0],
         )
         .unwrap();
-        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+            .await
+            .unwrap();
         let (tx, _rx) = async_channel::bounded(16);
         let mut approved = Default::default();
         let empty_map = NameMap::default();
@@ -1732,8 +1806,9 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
             native: None,
         },
     )];
-    let mut bridge =
-        Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
+    let mut bridge = Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false)
+        .await
+        .unwrap();
     let mut stream = compio::net::UnixStream::connect(&bridge.relay().env[0].1)
         .await
         .unwrap();
@@ -1836,7 +1911,9 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
         &[0],
     )
     .unwrap();
-    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+        .await
+        .unwrap();
     let (tx, rx) = async_channel::bounded(16);
     let mut approved = Default::default();
     let agent = async {
@@ -2010,8 +2087,9 @@ async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
             },
         ),
     ];
-    let mut bridge =
-        Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
+    let mut bridge = Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false)
+        .await
+        .unwrap();
     let socket = bridge.relay().env[0].1.clone();
     let capability = bridge.relay().env[1].1.clone();
     let mut stream = compio::net::UnixStream::connect(&socket).await.unwrap();
@@ -2311,8 +2389,9 @@ async fn v1_output_schema_and_multimodal_tool_results_pass_through_end_to_end() 
             native: None,
         },
     )];
-    let bridge =
-        Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
+    let bridge = Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false)
+        .await
+        .unwrap();
     let mut stream = compio::net::UnixStream::connect(&bridge.relay().env[0].1)
         .await
         .unwrap();

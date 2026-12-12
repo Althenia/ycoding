@@ -52,21 +52,23 @@ fn execute(args: &clap::ArgMatches) -> Result<u8> {
         _ => None,
     };
     let following = watch.as_ref().is_some_and(|(_, follow)| follow.is_some());
+    let (notify, triggered) = async_channel::bounded::<()>(1);
+    let _handlers = ycoding_crash::signals::install(&[libc::SIGINT, libc::SIGTERM], move || {
+        let _ = notify.try_send(());
+    })?;
     let runtime = compio::runtime::Runtime::new()?;
     runtime.block_on(async {
-        use futures_util::{FutureExt as _, select, select_biased};
-        let stop = async {
-            select! {
-                _ = compio::signal::unix::signal(libc::SIGINT).fuse() => {},
-                _ = compio::signal::unix::signal(libc::SIGTERM).fuse() => {},
-            }
+        use futures_util::{FutureExt as _, select_biased};
+        let stop = async move {
+            let _ = triggered.recv().await;
         }
         .fuse();
         let mut stop = std::pin::pin!(stop);
         let resolution = |failure| if following { follow_state::failure("observer-failed") } else { failure };
         let explicit = server.clone();
         let args = crate::launch::Arguments::operator(server, standalone);
-        let Some((mut target, location, _)) = crate::launch::Target::prepare(args, stop.as_mut()).await.map_err(resolution)? else { return Ok(0); };
+        let location = args.location().map_err(resolution)?;
+        let Some((mut target, location, _)) = crate::launch::Target::prepare(args, location, stop.as_mut()).await.map_err(resolution)? else { return Ok(0); };
         let result = async {
             let mut client = select_biased! {
                 _ = stop.as_mut() => return Ok(0),

@@ -26,7 +26,7 @@ pub use catalog::{Catalog, IndexDefinition, TableDeclaration, TableSpec};
 pub use decimal::Decimal;
 pub use engine::{
     Client, IndexCursor, IndexEntry, IndexOrder, IndexQuery, Options, ReadStatement, ReadUsage,
-    Receipt, Snapshot, SnapshotStatement, Store, Versions, WeakClient, Write,
+    Receipt, Snapshot, SnapshotStatement, StorageMetrics, Store, Versions, WeakClient, Write,
 };
 pub use error::Error;
 pub use key::{KeyPart, tuple_key};

@@ -1075,6 +1075,18 @@ async fn stalled_consumer_overflows_only_its_subscription() {
     assert_eq!(fast.cursor(), Some(42));
 }
 
+async fn accepted<T>(
+    subscribe: impl Future<Output = Result<T, Error>>,
+    requests: &async_channel::Receiver<ycoding_moq::TrackRequest>,
+) -> (T, String, ycoding_moq::TrackPublisher) {
+    let (subscription, (track, publisher)) = futures_util::join!(subscribe, async {
+        let request = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        let track = request.track().to_owned();
+        (track, request.accept(1))
+    });
+    (subscription.unwrap(), track, publisher)
+}
+
 fn track_event_frame(
     subscription_id: &str,
     scope: v5::Scope,
@@ -1167,15 +1179,13 @@ async fn stalled_subscription_exhausts_only_its_own_byte_slice() {
     assert!(client.supports_tracks());
     let requests = peer.socket.take_track_requests().unwrap();
 
-    let mut slow = client.subscribe_session("ses_slow").await.unwrap();
-    let slow_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(slow_req.track(), "session/ses_slow/live");
-    let slow_pub = slow_req.accept(1);
+    let (mut slow, track, slow_pub) =
+        accepted(client.subscribe_session("ses_slow"), &requests).await;
+    assert_eq!(track, "session/ses_slow/live");
 
-    let mut fast = client.subscribe_session("ses_fast").await.unwrap();
-    let fast_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(fast_req.track(), "session/ses_fast/live");
-    let fast_pub = fast_req.accept(1);
+    let (mut fast, track, fast_pub) =
+        accepted(client.subscribe_session("ses_fast"), &requests).await;
+    assert_eq!(track, "session/ses_fast/live");
 
     let slow_scope = wire::scope(v5::scope::Target::Session("ses_slow".into()));
     let fast_scope = wire::scope(v5::scope::Target::Session("ses_fast".into()));
@@ -1222,20 +1232,16 @@ async fn tracks_publish_done_ends_only_affected_track_while_rpc_and_sibling_deli
     assert!(client.supports_tracks());
     let requests = peer.socket.take_track_requests().unwrap();
 
-    let mut index = client.subscribe_index().await.unwrap();
-    let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(index_req.track(), "index");
-    let index_pub = index_req.accept(1);
+    let (mut index, track, index_pub) = accepted(client.subscribe_index(), &requests).await;
+    assert_eq!(track, "index");
 
-    let mut ses_a = client.subscribe_session("ses_a").await.unwrap();
-    let ses_a_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(ses_a_req.track(), "session/ses_a/live");
-    let ses_a_pub = ses_a_req.accept(1);
+    let (mut ses_a, track, ses_a_pub) =
+        accepted(client.subscribe_session("ses_a"), &requests).await;
+    assert_eq!(track, "session/ses_a/live");
 
-    let mut ses_b = client.subscribe_session("ses_b").await.unwrap();
-    let ses_b_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(ses_b_req.track(), "session/ses_b/live");
-    let ses_b_pub = ses_b_req.accept(1);
+    let (mut ses_b, track, ses_b_pub) =
+        accepted(client.subscribe_session("ses_b"), &requests).await;
+    assert_eq!(track, "session/ses_b/live");
 
     let notice = v5::EventRecord {
         event_id: "idx-1".into(),
@@ -1280,10 +1286,9 @@ async fn tracks_publish_done_ends_only_affected_track_while_rpc_and_sibling_deli
         Err(Error::ResyncRequired("track internal error"))
     ));
 
-    let mut ses_a_retry = client.subscribe_session("ses_a").await.unwrap();
-    let retry_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(retry_req.track(), "session/ses_a/live");
-    let retry_pub = retry_req.accept(1);
+    let (mut ses_a_retry, track, retry_pub) =
+        accepted(client.subscribe_session("ses_a"), &requests).await;
+    assert_eq!(track, "session/ses_a/live");
     retry_pub.end(PublishDoneCode::TooFarBehind, "slow");
     assert!(matches!(
         timeout(GUARD, ses_a_retry.next()).await.unwrap(),
@@ -1333,10 +1338,9 @@ async fn tracks_delta_subgroup_reset_and_backpressure_preserve_durable_subgroup(
     let client = client.unwrap();
     let requests = peer.socket.take_track_requests().unwrap();
 
-    let mut ses = client.subscribe_session("ses_delta").await.unwrap();
-    let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(req.track(), "session/ses_delta/live");
-    let publisher = req.accept(1);
+    let (mut ses, track, publisher) =
+        accepted(client.subscribe_session("ses_delta"), &requests).await;
+    assert_eq!(track, "session/ses_delta/live");
     let scope = wire::scope(v5::scope::Target::Session("ses_delta".into()));
 
     let delta_sub_1 = publisher.open_subgroup(2).unwrap();
@@ -1514,9 +1518,8 @@ async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_trans
     assert!(client.supports_tracks());
     let requests = peer.socket.take_track_requests().unwrap();
 
-    let mut ended = client.subscribe_session("ses_ended").await.unwrap();
-    let ended_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    let ended_pub = ended_req.accept(1);
+    let (mut ended, _, ended_pub) =
+        accepted(client.subscribe_session("ses_ended"), &requests).await;
     let ended_scope = wire::scope(v5::scope::Target::Session("ses_ended".into()));
     assert!(ended_pub.send(track_event_frame(
         "track-ended",
@@ -1544,9 +1547,8 @@ async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_trans
         "PublishDoneCode::TrackEnded must end cleanly with Ok(None)"
     );
 
-    let mut unauth = client.subscribe_session("ses_unauth").await.unwrap();
-    let unauth_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    let unauth_pub = unauth_req.accept(1);
+    let (mut unauth, _, unauth_pub) =
+        accepted(client.subscribe_session("ses_unauth"), &requests).await;
     unauth_pub.end(PublishDoneCode::Unauthorized, "revoked");
     let unauth_err = timeout(GUARD, unauth.next()).await.unwrap().unwrap_err();
     assert!(unauth_err.track_terminal());
@@ -1555,19 +1557,21 @@ async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_trans
         Error::ResyncRequired("track unauthorized")
     ));
 
-    let mut missing = client.subscribe_session("ses_missing").await.unwrap();
-    let missing_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    missing_req.reject(ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST, "missing");
-    let missing_err = timeout(GUARD, missing.next()).await.unwrap().unwrap_err();
+    let (missing, ()) = futures_util::join!(client.subscribe_session("ses_missing"), async {
+        let request = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        request.reject(ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST, "missing");
+    });
+    let Err(missing_err) = missing else {
+        panic!("a rejected track subscription must fail");
+    };
     assert!(missing_err.track_terminal());
     assert!(matches!(
         missing_err,
         Error::ResyncRequired("track does not exist")
     ));
 
-    let mut transient = client.subscribe_session("ses_transient").await.unwrap();
-    let transient_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    let transient_pub = transient_req.accept(1);
+    let (mut transient, _, transient_pub) =
+        accepted(client.subscribe_session("ses_transient"), &requests).await;
     transient_pub.end(PublishDoneCode::TooFarBehind, "slow");
     let transient_err = timeout(GUARD, transient.next()).await.unwrap().unwrap_err();
     assert!(!transient_err.track_terminal());
@@ -1932,25 +1936,106 @@ async fn yield_now() {
 }
 
 #[compio::test]
+async fn slow_log_track_consumer_backpressures_without_resync_while_siblings_and_rpc_deliver() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    assert!(client.supports_tracks());
+    let requests = peer.socket.take_track_requests().unwrap();
+
+    let (mut log, track, log_pub) =
+        accepted(client.subscribe_session_log(SESSION), &requests).await;
+    let sub_id = track
+        .strip_prefix(&format!("session/{SESSION}/log/"))
+        .unwrap()
+        .to_owned();
+
+    let (mut sibling, track, sibling_pub) =
+        accepted(client.subscribe_session("ses_sibling"), &requests).await;
+    assert_eq!(track, "session/ses_sibling/live");
+
+    let total = 3 * limits::EVENT_BATCH_COUNT;
+    for seq in 1..=total {
+        assert!(log_pub.send(track_event_frame(
+            &sub_id,
+            session_scope(),
+            Some(seq),
+            vec![log_track_record(seq, false)],
+        )));
+    }
+    assert!(log_pub.send(track_event_frame(
+        &sub_id,
+        session_scope(),
+        Some(total + 1),
+        vec![log_track_record(total, true)],
+    )));
+    log_pub.end(PublishDoneCode::TrackEnded, "log complete");
+
+    assert!(sibling_pub.send(track_event_frame(
+        "track-sibling",
+        wire::scope(v5::scope::Target::Session("ses_sibling".into())),
+        Some(1),
+        vec![durable_text_ended_record("ses_sibling", 1, 16)],
+    )));
+    let delivered = timeout(GUARD, sibling.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wire::field(&delivered, "id"),
+        Some(&wire::text("evt-ses_sibling-1"))
+    );
+
+    let stop = value(r#"{"payload":{"instanceID":"source-current"}}"#);
+    let (rpc_result, ()) =
+        futures_util::join!(client.call("health.stop", Scope::Machine, stop), async {
+            let call = peer.request("health.stop").await;
+            peer.reply(
+                call,
+                "health.stop",
+                v5::result::Outcome::Success(payload(
+                    &operation("health.stop").result_type,
+                    &value(r#"{"data":{"accepted":true}}"#),
+                )),
+            )
+            .await;
+        });
+    assert_eq!(rpc_result.unwrap(), value(r#"{"data":{"accepted":true}}"#));
+    compio::time::sleep(Duration::from_millis(200)).await;
+
+    for seq in 1..=total {
+        let event = timeout(GUARD, log.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(
+            wire::field(&event, "id"),
+            Some(&wire::text(&format!("evt-{seq}")))
+        );
+        assert_eq!(log.cursor(), Some(seq));
+    }
+    let synced = timeout(GUARD, log.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        wire::field(&synced, "type"),
+        Some(&wire::text("log.synced"))
+    );
+    assert!(timeout(GUARD, log.next()).await.unwrap().unwrap().is_none());
+}
+
+#[compio::test]
 async fn subscribe_session_log_uses_dedicated_track_and_falls_back_on_legacy_peer() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     assert!(client.supports_tracks());
     let requests = peer.socket.take_track_requests().unwrap();
 
-    let mut log = client.subscribe_session_log(SESSION).await.unwrap();
-    let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+    let (mut log, track, publisher) =
+        accepted(client.subscribe_session_log(SESSION), &requests).await;
     assert!(
-        req.track().starts_with(&format!("session/{SESSION}/log/")),
-        "unexpected track: {}",
-        req.track()
+        track.starts_with(&format!("session/{SESSION}/log/")),
+        "unexpected track: {track}"
     );
-    let sub_id = req
-        .track()
+    let sub_id = track
         .strip_prefix(&format!("session/{SESSION}/log/"))
         .unwrap()
         .to_owned();
-    let publisher = req.accept(1);
 
     assert!(publisher.send(track_event_frame(
         &sub_id,
@@ -1978,9 +2063,8 @@ async fn subscribe_session_log_uses_dedicated_track_and_falls_back_on_legacy_pee
     assert!(timeout(GUARD, log.next()).await.unwrap().unwrap().is_none());
 
     // Ending a finite log track before log.synced must surface ResyncRequired.
-    let mut incomplete = client.subscribe_session_log(SESSION).await.unwrap();
-    let inc_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-    let inc_pub = inc_req.accept(1);
+    let (mut incomplete, _, inc_pub) =
+        accepted(client.subscribe_session_log(SESSION), &requests).await;
     inc_pub.end(PublishDoneCode::TrackEnded, "session disappeared");
     assert!(matches!(
         timeout(GUARD, incomplete.next()).await.unwrap(),

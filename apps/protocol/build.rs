@@ -277,6 +277,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     push_constraints(&mut msg_buf, &values);
                 }
             }
+            push_u32(&mut msg_buf, message.reserved_range.len() as u32);
+            for range in &message.reserved_range {
+                push_u32(&mut msg_buf, range.start() as u32);
+                push_u32(&mut msg_buf, range.end() as u32);
+            }
             rule_messages.push((full_name, msg_buf));
         }
     }

@@ -1,3 +1,6 @@
+#[cfg(unix)]
+pub mod signals;
+
 use std::{
     collections::hash_map::RandomState,
     ffi::OsStr,

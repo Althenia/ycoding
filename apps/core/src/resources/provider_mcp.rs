@@ -174,7 +174,6 @@ impl Catalog {
         let style_tag = match style {
             skills::ProviderStyle::Acp => 0u8,
             skills::ProviderStyle::Claude => 1u8,
-            skills::ProviderStyle::AntigravityHeadless => 2u8,
         };
         hasher.update(&[style_tag]);
         for (name, tool) in &tools {
@@ -1258,45 +1257,36 @@ async fn serve_connection(
 
 impl Bridge {
     #[cfg(unix)]
-    pub fn open(definitions: &[ToolDefinition], runtime: &Path) -> io::Result<Self> {
+    pub async fn open(definitions: &[ToolDefinition], runtime: &Path) -> io::Result<Self> {
         let named = definitions
             .iter()
             .map(|definition| (None, definition))
             .collect::<Vec<_>>();
-        Self::open_with_options(&named, runtime, skills::ProviderStyle::Acp)
+        Self::open_with_options(&named, runtime, skills::ProviderStyle::Acp).await
     }
 
     #[cfg(unix)]
-    pub fn open_for_claude(definitions: &[ToolDefinition], runtime: &Path) -> io::Result<Self> {
+    pub async fn open_for_claude(
+        definitions: &[ToolDefinition],
+        runtime: &Path,
+    ) -> io::Result<Self> {
         let named = definitions
             .iter()
             .map(|definition| (None, definition))
             .collect::<Vec<_>>();
-        Self::open_with_options(&named, runtime, skills::ProviderStyle::Claude)
+        Self::open_with_options(&named, runtime, skills::ProviderStyle::Claude).await
     }
 
     #[cfg(unix)]
-    pub fn open_for_claude_with_names(
+    pub async fn open_for_claude_with_names(
         definitions: &[(String, ToolDefinition)],
         runtime: &Path,
     ) -> io::Result<Self> {
-        Self::open_with_names(definitions, runtime, true)
+        Self::open_with_names(definitions, runtime, true).await
     }
 
     #[cfg(unix)]
-    pub fn open_for_antigravity_headless_with_names(
-        definitions: &[(String, ToolDefinition)],
-        runtime: &Path,
-    ) -> io::Result<Self> {
-        let named = definitions
-            .iter()
-            .map(|(logical_name, definition)| (Some(logical_name.as_str()), definition))
-            .collect::<Vec<_>>();
-        Self::open_with_options(&named, runtime, skills::ProviderStyle::AntigravityHeadless)
-    }
-
-    #[cfg(unix)]
-    pub fn open_with_names(
+    pub async fn open_with_names(
         definitions: &[(String, ToolDefinition)],
         runtime: &Path,
         claude_hints: bool,
@@ -1310,7 +1300,7 @@ impl Bridge {
         } else {
             skills::ProviderStyle::Acp
         };
-        Self::open_with_options(&named, runtime, style)
+        Self::open_with_options(&named, runtime, style).await
     }
 
     #[cfg(unix)]
@@ -1345,7 +1335,7 @@ impl Bridge {
     }
 
     #[cfg(unix)]
-    fn open_with_options(
+    async fn open_with_options(
         definitions: &[(Option<&str>, &ToolDefinition)],
         runtime: &Path,
         style: skills::ProviderStyle,
@@ -1377,14 +1367,18 @@ impl Bridge {
             }
         };
         let directory = base_dir.join(format!("yc-mcp-{directory_id}"));
-        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
         let socket = directory.join("bridge.sock");
-        let std_listener = match std::os::unix::net::UnixListener::bind(&socket) {
-            Ok(listener) => listener,
-            Err(error) => {
-                let _ = std::fs::remove_dir(&directory);
-                return Err(error);
-            }
+        let std_listener = {
+            let directory = directory.clone();
+            let socket = socket.clone();
+            crate::exec::spawn_blocking(move || {
+                std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+                std::os::unix::net::UnixListener::bind(&socket).inspect_err(|_| {
+                    let _ = std::fs::remove_dir(&directory);
+                })
+            })
+            .await
+            .map_err(io::Error::other)??
         };
         let (sender, proposals) = async_channel::bounded(64);
         let peers = Arc::new(Mutex::new(BTreeMap::new()));
@@ -1401,29 +1395,47 @@ impl Bridge {
                 let Ok(listener) = UnixListener::from_std(std_listener) else {
                     return;
                 };
+                // A provider may hold several relays open at once (a restarted MCP client
+                // or concurrent provider subagents), so no connection's handshake or
+                // service may delay accepting the next one. The connections live inside
+                // this task, so aborting the bridge task ends all of them.
+                let mut connections = futures_util::stream::FuturesUnordered::new();
+                let mut accept = std::pin::pin!(listener.accept().fuse());
                 let mut next_peer_id = 0u64;
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    let Ok(BufResult(Ok(()), supplied)) =
-                        timeout(Duration::from_secs(5), stream.read_exact([0u8; 64])).await
-                    else {
-                        continue;
+                loop {
+                    let accepted = futures_util::select_biased! {
+                        accepted = accept.as_mut() => accepted,
+                        () = futures_util::StreamExt::select_next_some(&mut connections) => continue,
                     };
-                    if supplied
-                        .iter()
-                        .zip(secret.as_bytes())
-                        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-                        != 0
-                    {
-                        continue;
-                    }
-                    let (read, write) = stream.into_split();
-                    let read = LimitedRead {
-                        reader: read,
-                        line_bytes: 0,
+                    accept.set(listener.accept().fuse());
+                    let Ok((mut stream, _)) = accepted else {
+                        break;
                     };
                     let peer_id = next_peer_id;
                     next_peer_id = next_peer_id.wrapping_add(1);
-                    serve_connection(handler.clone(), read, write, peer_id).await;
+                    let handler = handler.clone();
+                    let secret = secret.clone();
+                    connections.push(async move {
+                        let Ok(BufResult(Ok(()), supplied)) =
+                            timeout(Duration::from_secs(5), stream.read_exact([0u8; 64])).await
+                        else {
+                            return;
+                        };
+                        if supplied
+                            .iter()
+                            .zip(secret.as_bytes())
+                            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+                            != 0
+                        {
+                            return;
+                        }
+                        let (read, write) = stream.into_split();
+                        let read = LimitedRead {
+                            reader: read,
+                            line_bytes: 0,
+                        };
+                        serve_connection(handler, read, write, peer_id).await;
+                    });
                 }
             })
             .await;
@@ -1450,15 +1462,7 @@ impl Bridge {
     }
 
     #[cfg(not(unix))]
-    pub fn open_for_antigravity_headless_with_names(
-        _: &[(String, ToolDefinition)],
-        runtime: &Path,
-    ) -> io::Result<Self> {
-        Self::open(&[], runtime)
-    }
-
-    #[cfg(not(unix))]
-    pub fn open(_: &[ToolDefinition], _: &Path) -> io::Result<Self> {
+    pub async fn open(_: &[ToolDefinition], _: &Path) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "The provider MCP relay requires Unix sockets",
@@ -1466,25 +1470,28 @@ impl Bridge {
     }
 
     #[cfg(not(unix))]
-    pub fn open_for_claude(definitions: &[ToolDefinition], runtime: &Path) -> io::Result<Self> {
-        Self::open(definitions, runtime)
+    pub async fn open_for_claude(
+        definitions: &[ToolDefinition],
+        runtime: &Path,
+    ) -> io::Result<Self> {
+        Self::open(definitions, runtime).await
     }
 
     #[cfg(not(unix))]
-    pub fn open_for_claude_with_names(
+    pub async fn open_for_claude_with_names(
         _: &[(String, ToolDefinition)],
         runtime: &Path,
     ) -> io::Result<Self> {
-        Self::open(&[], runtime)
+        Self::open(&[], runtime).await
     }
 
     #[cfg(not(unix))]
-    pub fn open_with_names(
+    pub async fn open_with_names(
         _: &[(String, ToolDefinition)],
         runtime: &Path,
         _: bool,
     ) -> io::Result<Self> {
-        Self::open(&[], runtime)
+        Self::open(&[], runtime).await
     }
 
     #[cfg(not(unix))]
@@ -1512,16 +1519,24 @@ impl Bridge {
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.task.abort();
-        let _ = std::fs::remove_file(self.directory.join("bridge.sock"));
-        let _ = std::fs::remove_dir(&self.directory);
+        let directory = std::mem::take(&mut self.directory);
+        let cleanup = move || {
+            let _ = std::fs::remove_file(directory.join("bridge.sock"));
+            let _ = std::fs::remove_dir(&directory);
+        };
+        if compio::runtime::Runtime::try_current().is_some() {
+            crate::exec::spawn_blocking(cleanup).detach();
+        } else {
+            cleanup();
+        }
     }
 }
 
 #[cfg(all(test, not(unix)))]
-#[test]
-fn provider_relay_requires_unix_sockets() {
+#[compio::test]
+async fn provider_relay_requires_unix_sockets() {
     assert!(matches!(
-        Bridge::open(&[], Path::new("ycoding-runtime")),
+        Bridge::open(&[], Path::new("ycoding-runtime")).await,
         Err(error) if error.kind() == io::ErrorKind::Unsupported
     ));
 }
@@ -1554,6 +1569,7 @@ mod tests {
                 &[tool("read"), tool("read")],
                 std::path::Path::new("/synthetic/runtime")
             )
+            .await
             .is_err()
         );
     }
@@ -1573,7 +1589,9 @@ mod tests {
 
     #[compio::test]
     async fn relay_reconnects_to_the_same_bridge_after_stdio_eof() {
-        let bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime")).unwrap();
+        let bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime"))
+            .await
+            .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
         for _ in 0..2 {
@@ -1605,11 +1623,49 @@ mod tests {
     }
 
     #[compio::test]
+    async fn bridge_serves_concurrent_relays_while_an_earlier_relay_stays_open() {
+        let bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime"))
+            .await
+            .unwrap();
+        let socket = &bridge.relay.env[0].1;
+        let capability = &bridge.relay.env[1].1;
+        let _unauthenticated = UnixStream::connect(socket).await.unwrap();
+        let mut open = Vec::new();
+        for relay in 0..3 {
+            let mut stream = UnixStream::connect(socket).await.unwrap();
+            stream
+                .write_all(capability.as_bytes().to_vec())
+                .await
+                .0
+                .unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = LineReader::new(read);
+            write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n".as_slice()).await.0.unwrap();
+            let mut line = String::new();
+            let answered = timeout(Duration::from_secs(2), read.read_line(&mut line))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("relay {relay} was not served while earlier relays stayed open")
+                })
+                .unwrap();
+            assert_ne!(answered, 0, "relay {relay} closed before initialization");
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&line)
+                    .unwrap()
+                    .get("result")
+                    .is_some()
+            );
+            open.push((read, write));
+        }
+    }
+
+    #[compio::test]
     async fn bridge_authenticates_lists_and_correlates_calls() {
         let mut plain = tool("plain");
         plain.output_schema = None;
-        let mut bridge =
-            Bridge::open(&[tool("read"), plain], Path::new("/synthetic/runtime")).unwrap();
+        let mut bridge = Bridge::open(&[tool("read"), plain], Path::new("/synthetic/runtime"))
+            .await
+            .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
         let mut rejected = UnixStream::connect(socket).await.unwrap();
@@ -1779,6 +1835,7 @@ mod tests {
             &[tool("read"), tool("subagent"), no_args],
             Path::new("/synthetic/runtime"),
         )
+        .await
         .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
@@ -1949,6 +2006,7 @@ mod tests {
             &[tool("read"), execute, subagent],
             Path::new("/synthetic/runtime"),
         )
+        .await
         .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
@@ -2184,7 +2242,9 @@ mod tests {
 
     #[compio::test]
     async fn bridge_with_no_tools_publishes_empty_skill_catalog() {
-        let bridge = Bridge::open(&[], Path::new("/synthetic/runtime")).unwrap();
+        let bridge = Bridge::open(&[], Path::new("/synthetic/runtime"))
+            .await
+            .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
         let mut stream = UnixStream::connect(socket).await.unwrap();
@@ -2247,6 +2307,7 @@ mod tests {
             &[("read".to_owned(), first), ("subagent".to_owned(), second)],
             Path::new("/synthetic/runtime"),
         )
+        .await
         .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
@@ -2358,6 +2419,7 @@ mod tests {
             Path::new("/synthetic/runtime"),
             false,
         )
+        .await
         .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
@@ -2503,7 +2565,9 @@ mod tests {
 
     #[compio::test]
     async fn bridge_output_schema_returns_structured_content_and_json_text() {
-        let mut bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime")).unwrap();
+        let mut bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime"))
+            .await
+            .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
         let mut stream = UnixStream::connect(socket).await.unwrap();
@@ -2562,8 +2626,9 @@ mod tests {
         let mut plain = tool("browser");
         plain.output_schema = None;
         let structured = tool("structured");
-        let mut bridge =
-            Bridge::open(&[plain, structured], Path::new("/synthetic/runtime")).unwrap();
+        let mut bridge = Bridge::open(&[plain, structured], Path::new("/synthetic/runtime"))
+            .await
+            .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
         let mut stream = UnixStream::connect(socket).await.unwrap();
@@ -2713,6 +2778,7 @@ mod tests {
                 Path::new("/synthetic/runtime"),
                 claude_hints,
             )
+            .await
             .unwrap();
             let socket = &bridge.relay.env[0].1;
             let capability = &bridge.relay.env[1].1;
@@ -2771,7 +2837,9 @@ mod tests {
     async fn bridge_settles_parallel_concurrent_tool_calls_simultaneously() {
         let mut plain = tool("read");
         plain.output_schema = None;
-        let mut bridge = Bridge::open(&[plain], Path::new("/synthetic/runtime")).unwrap();
+        let mut bridge = Bridge::open(&[plain], Path::new("/synthetic/runtime"))
+            .await
+            .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
         let mut stream = UnixStream::connect(socket).await.unwrap();

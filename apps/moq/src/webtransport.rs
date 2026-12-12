@@ -4,10 +4,27 @@ use crate::{
     session::{self, Control},
 };
 use compio::runtime::JoinHandle;
-use std::net::IpAddr;
+use std::{
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use url::Url;
 
 const PENDING: usize = 16;
+const MAX_PENDING_HANDSHAKES: usize = 64;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct HandshakeGuard(Arc<AtomicUsize>);
+
+impl Drop for HandshakeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub struct Listener {
     requests: async_channel::Receiver<Request>,
@@ -28,11 +45,24 @@ impl Listener {
         let port = wt.port();
         let certificates = wt.certificate_sha256().to_vec();
         let (pending, requests) = async_channel::bounded(PENDING);
+        let pending_handshakes = Arc::new(AtomicUsize::new(0));
         let task = compio::runtime::spawn(async move {
             while let Some(incoming) = wt.accept().await {
+                if pending_handshakes
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count < MAX_PENDING_HANDSHAKES).then_some(count + 1)
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
                 let pending = pending.clone();
+                let guard = HandshakeGuard(pending_handshakes.clone());
                 compio::runtime::spawn(async move {
-                    if let Ok(request) = handshake(incoming).await {
+                    let _guard = guard;
+                    if let Ok(Ok(request)) =
+                        compio::time::timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await
+                    {
                         let _ = pending.send(request).await;
                     }
                 })

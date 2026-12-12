@@ -41,7 +41,7 @@ test("a device replaces its own half-open connection once that connection missed
   h.at(29_000 + defaultBudgets.deliveryTimeoutMs + 1_500)
   const replacement = await h.attach("agent-2", "agent")
 
-  expect(h.close).toEqual([{ id: "agent", code: 1012, reason: "EPOCH" }])
+  expect(h.close).toEqual([{ id: "agent", code: 1012, reason: "EPOCH:agent-replaced" }])
   expect(replacement.state).toBe("established")
   expect(h.relay.agentConnected()).toBe(true)
   expect(await readThrough(h, "browser", "agent-2", replacement)).toBe(true)
@@ -55,7 +55,7 @@ test("a live duplicate connector for the same device is still rejected with 4409
   h.at(20_000 + defaultBudgets.pingIntervalMs - 1)
   await h.attach("agent-2", "agent")
 
-  expect(h.close).toEqual([{ id: "agent-2", code: 4409, reason: "DIRECTION" }])
+  expect(h.close).toEqual([{ id: "agent-2", code: 4409, reason: "DIRECTION:agent-conflict" }])
   expect(h.relay.agentConnected()).toBe(true)
   expect(await readThrough(h, "browser", "agent", agent)).toBe(true)
 })
@@ -89,7 +89,7 @@ test("a resumed relay judges a restored agent by its last frame, not by the rest
   expect(resumed.relay.agentConnected()).toBe(false)
   const replacement = await resumed.attach("agent-2", "agent")
 
-  expect(resumed.close).toEqual([{ id: "agent", code: 1012, reason: "EPOCH" }])
+  expect(resumed.close).toEqual([{ id: "agent", code: 1012, reason: "EPOCH:agent-replaced" }])
   expect(replacement.state).toBe("established")
   expect(resumed.relay.agentConnected()).toBe(true)
 })

@@ -13,8 +13,8 @@ use ycoding_store::{
     project::{Project, ProjectTable},
     resources::{Request, RequestTable, UsageAnalyticsRequest, UsageAnalyticsRequestTable},
     session::{
-        Document, Event, EventTable, Message, MessageTable, Sequence, SequenceTable, SessionTable,
-        Task, TaskTable,
+        AdmissionReceipt, AdmissionReceiptTable, Document, Event, EventTable, Message,
+        MessageTable, Sequence, SequenceTable, SessionTable, Task, TaskTable,
     },
 };
 
@@ -1731,13 +1731,17 @@ fn diagnostics_mark_received_samples_estimated_and_ignore_other_timing_sources()
     );
 }
 
-fn admitted(
+fn admit(
     store: &Store,
-    session: &'static str,
+    event: String,
     seq: i64,
-    input: &'static str,
-    caused_by: Option<(&'static str, &'static str)>,
+    session: &'static str,
+    input: LosslessString,
+    caused_by: Option<usage_anchor::Ref>,
 ) {
+    let cause = caused_by
+        .as_ref()
+        .map(|cause| Document::from_domain(cause).unwrap());
     store
         .submit(move |tx| {
             SequenceTable::put(
@@ -1751,23 +1755,66 @@ fn admitted(
             EventTable::put(
                 tx,
                 &Event {
-                    id: format!("evt_{input}").as_str().into(),
+                    id: event.as_str().into(),
                     aggregate_id: session.into(),
                     seq,
                     created: 1,
                     type_: "session.input.admitted.1".into(),
-                    data: json(&format!(
-                        r#"{{"inputID":"{input}","sessionID":"{session}",{}"input":{{"type":"user","data":{{"text":"go"}},"delivery":"steer"}}}}"#,
-                        caused_by.map_or(String::new(), |(cause_session, cause_input)| format!(
-                            r#""causedBy":{{"sessionID":"{cause_session}","inputID":"{cause_input}"}},"#
-                        ))
-                    )),
+                    data: ycoding_schema::ObjectEncoder::new()
+                        .field("inputID", &input)
+                        .field("sessionID", &LosslessString::from(session))
+                        .optional("causedBy", &caused_by)
+                        .field(
+                            "input",
+                            &json(r#"{"type":"user","data":{"text":"go"},"delivery":"steer"}"#),
+                        )
+                        .finish(),
+                },
+            )?;
+            AdmissionReceiptTable::insert(
+                tx,
+                &AdmissionReceipt {
+                    id: input.clone(),
+                    session_id: session.into(),
+                    type_: "user".into(),
+                    delivery: Some("steer".into()),
+                    admitted_seq: seq,
+                    time_created: 1,
+                    text_digest: None,
+                    input_origin: None,
+                    coordination_group_id: None,
+                    notice_source: None,
+                    notice_group_id: None,
+                    notice_member_session_id: None,
+                    notice_member_sequence: None,
+                    caused_by: cause.clone(),
+                    goal_decision: None,
                 },
             )
         })
         .unwrap()
         .wait()
         .unwrap();
+}
+
+fn admitted(
+    store: &Store,
+    session: &'static str,
+    seq: i64,
+    input: &'static str,
+    caused_by: Option<(&'static str, &'static str)>,
+) {
+    admit(
+        store,
+        format!("evt_{input}"),
+        seq,
+        session,
+        input.into(),
+        caused_by.map(|(session, input)| usage_anchor::Ref {
+            session_id: SessionId::new(session).unwrap(),
+            input_id: session_message_id::Id::new(input).unwrap(),
+        }),
+    );
 }
 
 #[test]
@@ -1997,39 +2044,14 @@ fn prompt_units(suffix: u16) -> Vec<u16> {
 }
 
 fn admitted_units(store: &Store, event: &'static str, seq: i64, input: Vec<u16>) {
-    let input = LosslessString::from_utf16(input);
-    store
-        .submit(move |tx| {
-            SequenceTable::put(
-                tx,
-                &Sequence {
-                    aggregate_id: "ses_one".into(),
-                    seq: 100,
-                    owner_id: None,
-                },
-            )?;
-            EventTable::put(
-                tx,
-                &Event {
-                    id: event.into(),
-                    aggregate_id: "ses_one".into(),
-                    seq,
-                    created: 1,
-                    type_: "session.input.admitted.1".into(),
-                    data: ycoding_schema::ObjectEncoder::new()
-                        .field("inputID", &input)
-                        .field("sessionID", &LosslessString::from("ses_one"))
-                        .field(
-                            "input",
-                            &json(r#"{"type":"user","data":{"text":"go"},"delivery":"steer"}"#),
-                        )
-                        .finish(),
-                },
-            )
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
+    admit(
+        store,
+        event.into(),
+        seq,
+        "ses_one",
+        LosslessString::from_utf16(input),
+        None,
+    );
 }
 
 #[test]
@@ -2072,9 +2094,12 @@ fn prompt_hints_reject_unrepresentable_input_ids_without_aliasing_replacement_ch
         store.views.publish().is_err(),
         "an unrepresentable anchor must fail closed, not alias the replacement character"
     );
+    let served = service
+        .usage_report(&id("ses_one"), &report_input(r#"{"group":"prompt"}"#))
+        .unwrap()
+        .encode();
     assert!(
-        service
-            .usage_report(&id("ses_one"), &report_input(r#"{"group":"prompt"}"#))
-            .is_err()
+        same(&served, &family),
+        "the read keeps serving the last good revision without the unrepresentable request: {served:?}"
     );
 }

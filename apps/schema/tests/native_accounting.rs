@@ -41,3 +41,33 @@ fn speed_keeps_the_tail_percentiles_and_mean() {
         assert_eq!(field(&encoded, key), field(&value, key));
     }
 }
+
+#[test]
+fn usage_summary_scope_round_trips_and_rejects_unknown_scopes() {
+    let tokens = r#""tokens":{"input":1,"output":2,"reasoning":0,"cache":{"read":3,"write":4}}"#;
+    for scope in ["session", "family", "backend"] {
+        let value = parse_json(&format!(
+            r#"{{"scope":"{scope}","logical":1,"physical":1,"helpers":0,"continued":0,"fallback":0,{tokens}}}"#
+        ))
+        .unwrap();
+        let summary = provider_request::Summary::decode(&value).unwrap();
+        assert_eq!(
+            summary.scope.as_ref().map(|scope| scope.0.clone()),
+            Some(scope.into())
+        );
+        assert_eq!(summary.encode(), value);
+    }
+    let unscoped = parse_json(&format!(
+        r#"{{"logical":0,"physical":0,"helpers":0,"continued":0,"fallback":0,{tokens}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        provider_request::Summary::decode(&unscoped).unwrap().scope,
+        None
+    );
+    let unknown = parse_json(&format!(
+        r#"{{"scope":"location","logical":0,"physical":0,"helpers":0,"continued":0,"fallback":0,{tokens}}}"#
+    ))
+    .unwrap();
+    assert!(provider_request::Summary::decode(&unknown).is_err());
+}

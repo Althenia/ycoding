@@ -5,6 +5,7 @@ mod plugin_admission_tests;
 use super::{
     autonomy,
     completion::Completion,
+    index::Live,
     orchestration,
     pending::Request,
     review_fold,
@@ -107,7 +108,15 @@ impl Execution {
                 successors,
             })
             .map_err(|_| Error::AlreadyInstalled)?;
-        Ok(EXECUTION.get().expect("installed process-global execution"))
+        let installed = EXECUTION.get().expect("installed process-global execution");
+        installed
+            .coordinator
+            .bind_live(installed.store.live_source(Live::Running));
+        installed.jobs.bind_live(
+            installed.store.live_source(Live::Running),
+            installed.store.live_source(Live::Owed),
+        );
+        Ok(installed)
     }
 
     pub fn global() -> Option<&'static Self> {

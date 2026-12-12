@@ -149,6 +149,15 @@ fn main() -> ExitCode {
         },
     );
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "update") {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return launch::update::run(&args[1..]);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            eprintln!("ycoding: update requires macOS or Linux");
+            return ExitCode::FAILURE;
+        }
+    }
     if args.first().is_some_and(|arg| arg == "service") {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         return launch::service::run(&args[1..]);
@@ -235,7 +244,10 @@ fn main() -> ExitCode {
                 println!("\nDecision commands: ycoding decision <list|watch> --help");
                 println!("MCP stdio bridge: ycoding mcp --help");
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
-                println!("Service commands: ycoding service <start|stop|restart|status>");
+                {
+                    println!("Service commands: ycoding service <start|stop|restart|status>");
+                    println!("Update: ycoding update [--version <version>] [--force]");
+                }
             }
             return ExitCode::SUCCESS;
         }
@@ -258,21 +270,23 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn run(options: launch::Arguments) -> io::Result<()> {
-    use futures_util::{FutureExt as _, select, select_biased};
+    use futures_util::{FutureExt as _, select_biased};
 
+    let location = options.location()?;
     terminal::Terminal::require_tty()?;
+    let (notify, triggered) = async_channel::bounded::<()>(1);
+    let _handlers =
+        ycoding_crash::signals::install(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP], move || {
+            let _ = notify.try_send(());
+        })?;
     compio::runtime::Runtime::new()?.block_on(async {
-        let shutdown = async {
-            select! {
-                _ = compio::signal::unix::signal(libc::SIGTERM).fuse() => {},
-                _ = compio::signal::unix::signal(libc::SIGINT).fuse() => {},
-                _ = compio::signal::unix::signal(libc::SIGHUP).fuse() => {},
-            }
+        let shutdown = async move {
+            let _ = triggered.recv().await;
         }
         .fuse();
         let mut shutdown = std::pin::pin!(shutdown);
         let Some((mut target, location, selection)) =
-            launch::Target::prepare(options, shutdown.as_mut()).await?
+            launch::Target::prepare(options, location, shutdown.as_mut()).await?
         else {
             return Ok(());
         };

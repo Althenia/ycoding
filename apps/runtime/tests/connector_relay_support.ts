@@ -26,6 +26,7 @@ import {
   session_message_ResultSchema,
   PublicEventSchema,
   Connector_ErrorSchema,
+  Connector_Error_code,
   FrameSchema,
   toBinary,
   clearField,
@@ -58,6 +59,7 @@ const receiver = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-
 const pushAuth = crypto.getRandomValues(new Uint8Array(16))
 const pushReceiver = new Uint8Array(await crypto.subtle.exportKey("raw", receiver.publicKey))
 const pushes: { category: string; sessionID: string }[] = []
+const offlinePushes: string[] = []
 const pushStub = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
@@ -77,14 +79,21 @@ const pushStub = Bun.serve({
     expect(clear.at(-1) === 2, "Push record is not final")
     const payload: unknown = JSON.parse(new TextDecoder().decode(clear.slice(0, -1)))
     expect(
-      typeof payload === "object" &&
-        payload !== null &&
-        "category" in payload &&
-        typeof payload.category === "string" &&
-        "sessionID" in payload &&
-        typeof payload.sessionID === "string",
-      "Push payload is not a Session notification",
+      typeof payload === "object" && payload !== null && "category" in payload && typeof payload.category === "string",
+      "Push payload has no category",
     )
+    if (payload.category === "machine-offline") {
+      expect(
+        "deviceID" in payload &&
+          typeof payload.deviceID === "string" &&
+          "offlineAt" in payload &&
+          typeof payload.offlineAt === "number",
+        "Machine offline push is incomplete",
+      )
+      offlinePushes.push(payload.deviceID)
+      return new Response(null, { status: 201 })
+    }
+    expect("sessionID" in payload && typeof payload.sessionID === "string", "Push payload is not a Session notification")
     pushes.push({ category: payload.category, sessionID: payload.sessionID })
     return new Response(null, { status: 201 })
   },
@@ -114,7 +123,7 @@ const input = (async function* () {
 const deadline = setTimeout(() => {
   worker?.kill()
   throw new Error("Rust connector real-relay deadline exceeded")
-}, 180_000)
+}, 300_000)
 
 function expect(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message)
@@ -134,8 +143,11 @@ function peerRequest(peer: MoqPeer, operation: string, scope: typeof session, pa
   peer.flush()
   return admitted.requestID
 }
-async function peerSettled(peer: MoqPeer, requestID: string) {
-  await peer.wait(() => peer.queue.some(({ decision }) => decision.type === "settled" && decision.requestID === requestID))
+async function peerSettled(peer: MoqPeer, requestID: string, timeout?: number) {
+  await peer.wait(
+    () => peer.queue.some(({ decision }) => decision.type === "settled" && decision.requestID === requestID),
+    timeout,
+  )
   const index = peer.queue.findIndex(({ decision }) => decision.type === "settled" && decision.requestID === requestID)
   const decision = peer.queue.splice(index, 1)[0]!.decision
   if (decision.type !== "settled") throw new Error("Expected settlement")
@@ -334,7 +346,7 @@ async function relayBoundaryMatrix() {
       for (const data of peer.carrier.send(new Uint8Array(size))) peer.socket.send(data)
       const closed = await peer.closed
       expect(
-        closed.code === 1002 && closed.reason === "LIMIT",
+        closed.code === 1002 && closed.reason === "LIMIT:carrier",
         `${role} application-overlimit native receipt: ${JSON.stringify(closed)}`,
       )
       expect(
@@ -421,10 +433,17 @@ async function relayBoundaryMatrix() {
     )
     predecessor.stop()
     await predecessor.closed
-    expect((await oldClient.closed).code === 1012, "Agent disconnection did not fence old browser work")
+    const lost = await peerSettled(oldClient, pending)
     expect(
-      (await peerSettled(oldClient, pending)).status === "unknown",
-      "Sent predecessor read was not classified unknown",
+      lost.status === "rejected" &&
+        lost.payload?.typeName === Connector_ErrorSchema.typeName &&
+        decodeStrict(Connector_ErrorSchema, lost.payload.payload).code ===
+          Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE,
+      `Agent loss did not settle the forwarded read as agent_unavailable: ${lost.status}`,
+    )
+    expect(
+      oldClient.socket.readyState === 1 && oldClient.connection.state === "established",
+      "Agent loss closed the browser connection",
     )
     const successor = new MoqPeer(agentURL, agentHeaders, PeerRole.AGENT)
     replacementPeers.push(successor)
@@ -454,6 +473,15 @@ async function relayBoundaryMatrix() {
     expect(
       results.every((result) => result.status === "success"),
       "Successor result correlation failed after reconnect",
+    )
+    const resumed = peerRequest(oldClient, "session.todo.list", scope, request)
+    successor.result(
+      await successor.next("dispatch"),
+      encodeStrict(session_todo_list_ResultSchema, create(session_todo_list_ResultSchema, { data: { items: [] } })),
+    )
+    expect(
+      (await peerSettled(oldClient, resumed)).status === "success",
+      "The browser that saw the agent leave did not continue on the replacement",
     )
     expect(!successor.queue.some((item) => item.decision.type === "dispatch"), "Replacement replayed predecessor work")
   } finally {
@@ -820,12 +848,102 @@ try {
   )
   console.log(JSON.stringify({ phase: "oversize-recovered" }))
   await command()
+  const closes: { code: number; reason: string }[] = []
+  peers.forEach((peer, index) => void peer.closed.then((closed) => (closes[index] = closed)))
+  const stable = () =>
+    peers.every(
+      (peer, index) =>
+        peer.socket.readyState === 1 &&
+        peer.connection.state === "established" &&
+        peer.connection.connectionEpoch === epochs[index],
+    )
+  const unstable = () =>
+    JSON.stringify(
+      peers.map((peer, index) => ({
+        socket: peer.socket.readyState,
+        state: peer.connection.state,
+        epoch: peer.connection.connectionEpoch === epochs[index],
+        closed: closes[index],
+        moq: peer.moqCloses,
+      })),
+    )
+  const todo = encodeStrict(
+    session_todo_list_RequestSchema,
+    create(session_todo_list_RequestSchema, { params: { sessionID: encodeLossless("ses_real_connector") } }),
+  )
+  const isSettled = (peer: MoqPeer, requestID: string) =>
+    peer.queue.some(({ decision }) => decision.type === "settled" && decision.requestID === requestID)
+  console.log(JSON.stringify({ phase: "restart-ready" }))
+  await command()
+  const burst = peers.flatMap((peer) =>
+    Array.from({ length: 8 }, () => ({ peer, id: peerRequest(peer, "session.todo.list", session, todo) })),
+  )
+  await Bun.sleep(500)
+  expect(!burst.some(({ peer, id }) => isSettled(peer, id)), "A request settled while the agent was away")
+  console.log(JSON.stringify({ phase: "burst-held", held: burst.length }))
+  await command()
+  const returned = performance.now()
+  const burstResults = await Promise.all(burst.map(({ peer, id }) => peerSettled(peer, id, 30_000)))
+  const burstMs = Math.round(performance.now() - returned)
+  expect(
+    burstResults.every((result) => result.status === "success"),
+    `A held request did not complete on the replacement agent: ${burstResults.map((result) => result.status).join(",")}`,
+  )
+  expect(stable(), `An agent restart closed a browser connection: ${unstable()}`)
+  console.log(JSON.stringify({ phase: "restart-recovered", burst: burst.length, burstMs }))
+  await command()
+  const outageStarted = performance.now()
+  const stranded = peerRequest(peers[0]!, "session.todo.list", session, todo)
+  const outage = await peerSettled(peers[0]!, stranded, 75_000)
+  const outageMs = Math.round(performance.now() - outageStarted)
+  const outageError =
+    outage.payload?.typeName === Connector_ErrorSchema.typeName
+      ? decodeStrict(Connector_ErrorSchema, outage.payload.payload)
+      : undefined
+  expect(
+    outage.status === "rejected" &&
+      outageError?.code === Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE &&
+      decodeLossless(outageError.message!).startsWith("agent-unavailable:"),
+    `A request during a confirmed outage did not settle agent_unavailable: ${outage.status}`,
+  )
+  expect(
+    peers[0]!.raw.some(
+      (frame) =>
+        frame.body.case === "control" &&
+        frame.body.value.kind.case === "notice" &&
+        frame.body.value.kind.value.kind.case === "offline",
+    ),
+    "The confirmed outage sent no offline notice",
+  )
+  const offlineDeadline = Date.now() + 30_000
+  while (!offlinePushes.includes(owner.deviceID)) {
+    expect(Date.now() < offlineDeadline, "The confirmed outage sent no decrypted machine-offline push")
+    await Bun.sleep(25)
+  }
+  expect(stable(), `A confirmed outage closed a browser connection: ${unstable()}`)
+  console.log(JSON.stringify({ phase: "outage-settled", outageMs }))
+  await command()
+  const reads = await Promise.all(
+    peers.map(async (peer) => (await peerSettled(peer, peerRequest(peer, "session.todo.list", session, todo), 30_000)).status),
+  )
+  expect(reads.every((status) => status === "success"), `Reads after the outage failed: ${reads.join(",")}`)
+  const resubscribed = await subscribe(peers[0]!, owner.sourceEpoch)
+  expect(stable(), `Recovery recycled a browser connection: ${unstable()}`)
+  console.log(JSON.stringify({ phase: "outage-recovered" }))
+  await command()
+  const [after] = await events(peers[0]!, 1, owner.sourceEpoch, resubscribed)
+  expect(
+    after!.kind.case === "sessionTextDelta" && after!.kind.value.data!.ordinal === 9n,
+    "The resubscribed Session did not deliver events after the outage",
+  )
+  console.log(JSON.stringify({ phase: "resubscribed-delivered" }))
+  await command()
   expect(
     peers.every((peer) => peer.failures.length === 0),
     "Remote client protocol failure",
   )
   console.error(
-    "PASS: real workerd enrollment, Rust AGENT connect, snapshot union, canonical epoch, ordered live/durable EVENTS, shared release, decrypted attention/completion pushes, oversized scoped resync, exact typed-bulk and HTTP recovery with one owning-socket terminal and stable peer epochs",
+    "PASS: real workerd enrollment, Rust AGENT connect, snapshot union, canonical epoch, ordered live/durable EVENTS, shared release, decrypted attention/completion pushes, oversized scoped resync, exact typed-bulk and HTTP recovery with one owning-socket terminal, held requests across an agent restart, typed agent_unavailable and a machine-offline push after a confirmed outage, and stable peer epochs",
   )
 } finally {
   clearTimeout(deadline)

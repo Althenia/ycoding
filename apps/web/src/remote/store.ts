@@ -2,7 +2,13 @@ import { replaceEqualDeep } from "@tanstack/solid-query"
 import { RemoteLimits, isRemoteLatencySample, isRemoteReviewItemID, noticeSequence, type CreateEnrollmentResponse, type RemoteDeviceInfo, type RemoteFamilyActivity, type RemoteTelemetryConsent, type RemoteTelemetryConsentState, parseNoticePage, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import type { OperationName as RemoteOperation } from "./wire-views"
 import durableVersions from "../../../shared/src/protocol/public-durable-versions.json"
-import { MOQ_PUBLISH_DONE_TOO_FAR_BEHIND } from "../../../shared/src/protocol/v5/moq"
+import {
+  MOQ_PUBLISH_DONE_GOING_AWAY,
+  MOQ_PUBLISH_DONE_INTERNAL_ERROR,
+  MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
+  MOQ_PUBLISH_DONE_TRACK_ENDED,
+  MOQ_PUBLISH_DONE_UNAUTHORIZED,
+} from "../../../shared/src/protocol/v5/moq"
 import { isAppView, type AppView } from "./mcp-app"
 import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
 import type { DeviceAliasResponse } from "@ycoding-ai/remote"
@@ -81,7 +87,7 @@ import type {
   RemoteTransportStatus,
 } from "./transport"
 import { createLatencyDiagnostics, outcomeCause } from "./latency"
-import { boundPlacement, childQuestionBlocked, hasWaitingSession, sessionActivityGroup, sessionListRefreshNotice, standalonePlacement, type RemoteConnectionState } from "./view-model"
+import { boundPlacement, childQuestionBlocked, hasWaitingSession, liveCauseText, relayCloseText, sessionActivityGroup, sessionListRefreshNotice, standalonePlacement, type RemoteConnectionState } from "./view-model"
 import { createInteractionControl, interactionEventGeneration, readInteractionStatus, type InteractionView } from "./interaction-control"
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
@@ -186,6 +192,20 @@ export type PendingMutation = {
   readonly created?: number
 }
 
+/** An observed reason the selected Session is not live: the step that failed, its typed code and its message. */
+export type LiveCause = { readonly stage: string; readonly code: string; readonly message: string }
+
+/**
+ * Live state of the selected Session. `verified` records that a snapshot of its history was applied in this
+ * page, so its transcript can be kept and shown while live updates recover.
+ */
+export type SessionLive = {
+  readonly sessionID: string
+  readonly status: "loading" | "live" | "recovering" | "unavailable"
+  readonly verified: boolean
+  readonly cause?: LiveCause
+}
+
 export type MutationToast = { readonly id: string; readonly label: string; readonly state: "failed" | "unknown"; readonly detail?: string; readonly sessionID: string }
 
 type SessionCreation = {
@@ -237,6 +257,7 @@ export type RemoteStoreState = {
   readonly sessionCreation?: SessionCreation
   readonly activeSessionID?: string
   readonly view?: SessionView
+  readonly live?: SessionLive
   readonly interaction?: InteractionView
   readonly history?: { readonly status: "idle" | "loading" | "error" | "stale"; readonly before?: string; readonly error?: string }
   readonly todos?: readonly TodoView[]
@@ -465,6 +486,28 @@ function textDelta(event: unknown) {
 
 const offlineProbeMs = 2_000
 const offlineProbeCapMs = 60_000
+const publishDoneNames: Readonly<Record<number, string>> = {
+  [MOQ_PUBLISH_DONE_INTERNAL_ERROR]: "INTERNAL_ERROR",
+  [MOQ_PUBLISH_DONE_UNAUTHORIZED]: "UNAUTHORIZED",
+  [MOQ_PUBLISH_DONE_TRACK_ENDED]: "TRACK_ENDED",
+  [MOQ_PUBLISH_DONE_GOING_AWAY]: "GOING_AWAY",
+  [MOQ_PUBLISH_DONE_TOO_FAR_BEHIND]: "TOO_FAR_BEHIND",
+}
+/** Refusals that name the Session itself; they are retried only when the machine reconnects or its inventory changes. */
+const sessionRefusals: ReadonlySet<string> = new Set(["not_found", "unauthorized", "forbidden", "session_not_allowed", "invalid_message", "subagent_read_only"])
+type LiveRecovery = {
+  readonly connection: Map<string, string>
+  readonly token: number
+  mode: "reconnect" | "interrupted" | "catch-up"
+  again: boolean
+  subscribed: boolean
+  run: Promise<void>
+}
+const unreadableSnapshot: LiveCause = { stage: "snapshot", code: "unreadable", message: "The session snapshot was not readable." }
+const refusalCause = (stage: string, outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>): LiveCause =>
+  outcome.status === "unavailable"
+    ? { stage, code: outcome.reason, message: describeOutcome(outcome, "Live updates") }
+    : { stage, code: outcome.error.code, message: outcome.error.message }
 const sendRetryBaseMs = 200
 const sendRetryCapMs = 10_000
 const tooFarBehindBackoffsMs = [0, 500, 1_000, 2_000, 5_000] as const
@@ -608,6 +651,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let resyncRead: Promise<void> | undefined
   let resyncTarget: { readonly owner: RemoteTransport; readonly sessionID: string; readonly token: number } | undefined
   let resyncAgain = false
+  let liveRecovery: LiveRecovery | undefined
   /**
    * Live file changes that arrive while a ledger read is pending. The read describes
    * the device's ledger at one instant; a record this client applied after the read was
@@ -1089,6 +1133,20 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     ownedSubscriptions.get(owner)?.delete(sessionID)
     void owner.request("event.unsubscribe", { sessionID, input: { subscription_id: id } })
   }
+  const liveOf = (sessionID: string, status: SessionLive["status"], cause?: LiveCause): SessionLive => ({
+    sessionID,
+    status,
+    verified: container.state.live?.sessionID === sessionID && container.state.live.verified,
+    ...(cause === undefined ? {} : { cause }),
+  })
+  const refusedLive = (sessionID: string, cause: LiveCause) => liveOf(sessionID, sessionRefusals.has(cause.code) ? "unavailable" : "recovering", cause)
+  /** A refusal for a Session whose transcript is already shown; an unverified Session states it in the transcript area instead. */
+  const refusalNotice = (live: SessionLive): Partial<RemoteStoreState> =>
+    !live.verified || live.cause === undefined ? {} : {
+      notice: live.status === "unavailable"
+        ? `Live updates refused: ${liveCauseText(live.cause)}. The last confirmed history stays visible.`
+        : `Live updates paused: ${liveCauseText(live.cause)}. They resume when the machine is back; the last confirmed history stays visible.`,
+    }
 
   const recordCovered = (before: SessionView, after: SessionView) => {
     const retained = new Set(after.messages.map((message) => message.id))
@@ -1479,6 +1537,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const ids = sessionIDs.slice(offset, offset + 100)
       const outcome = await owner.request("session.taskCosts", { sessionID: rootID, input: { sessionIDs: ids }, timeoutMs: 30_000 })
       if (!current() || !container.state.team) return
+      if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
+        setState({ team: { ...container.state.team, accountingUnsupported: true } })
+        return
+      }
       const data = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? readTaskCosts(Reflect.get(outcome.value, "data")) : undefined
       if (!data) {
         const unread = new Set(sessionIDs.slice(offset))
@@ -1550,7 +1612,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (status.kind === "connecting" || status.kind === "reconnecting") return { kind: "connecting" }
     if (status.kind === "closed") {
       if (!status.retryable && (status.code === 4401 || status.code === 4403)) return { kind: "signed-out" }
-      return { kind: "error", message: status.reason }
+      return { kind: "error", message: relayCloseText(status.reason) }
     }
     return deviceConnection(container.state.devices.length)
   }
@@ -1649,6 +1711,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       ownedSubscriptions.delete(owner)
       subscribedSessionID = undefined
       reviewRead = undefined
+      const live = container.state.live
+      if (live !== undefined && live.sessionID === container.state.activeSessionID && live.status === "live")
+        setState({ live: liveOf(live.sessionID, "recovering", { stage: "relay", code: String(status.code), message: relayCloseText(status.reason) }) })
       cancelFamilyRefresh?.()
       cancelFamilyRefresh = undefined
       setState({ teamCues: [],
@@ -1696,6 +1761,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         sessionCreation: undefined,
         activeSessionID: undefined,
         view: undefined,
+        live: undefined,
         notice: status.reason,
       })
       endAlerts()
@@ -1717,7 +1783,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (status.kind === "open" && container.state.activeSessionID !== undefined) {
       void readSessionStatus(owner)
       if (opened && !reopened && subscribedSessionID !== container.state.activeSessionID)
-        void resumeSession(owner, container.state.activeSessionID, "reconnect")
+        void recoverLive(owner, "reconnect")
     }
     if (reopened) {
       cancelSessionsFrameWindow?.()
@@ -1765,10 +1831,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return settleCompaction(jobID, "failed", typeof failure === "string" ? `Compaction failed: ${failure}` : undefined)
       }
     }
-    const uncertain: RemoteRequestOutcome = settled.status === "failed" && settled.error.code === "outcome_unknown"
-      ? { status: "unknown", error: settled.error } : settled
     const outcome = operation === "session.switchModel"
-      ? await confirmModelSwitch(active, token, options.sessionID, readModelRef(input.model), priorModel, uncertain) : uncertain
+      ? await confirmModelSwitch(active, token, options.sessionID, readModelRef(input.model), priorModel, settled) : settled
     if (outcome.status === "ok") {
       if (jobID !== undefined) compactionWaiters.delete(jobID)
       setState({ ...(options.retain ? {} : { mutations: container.state.mutations.filter((entry) => entry.id !== mutation.id) }),
@@ -1972,7 +2036,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (admitted !== undefined && !await admitted) return
       if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID || pendingRead !== read || !container.state.view) return
       if (outcome.status === "failed") {
-        setState({ notice: describeOutcome(outcome, "Pending prompts") })
+        setState({ notice: outcome.error.code === "unknown_operation"
+          ? "Update the connected device to restore pending prompts."
+          : describeOutcome(outcome, "Pending prompts") })
         return
       }
       const pending = outcome.status === "ok" ? readPendingInputs(outcome.value, sessionID) : undefined
@@ -2248,7 +2314,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const historyFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>) =>
-    outcome.status === "failed" && outcome.error.code === "invalid_message"
+    outcome.status === "failed" && (outcome.error.code === "invalid_message" || outcome.error.code === "unknown_operation")
       ? "Update the connected device to read windowed Session history."
       : describeOutcome(outcome, "Session history")
 
@@ -2336,19 +2402,19 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return "unavailable"
       }
       if (outcome.status !== "ok") {
-        setState({ notice: historyFailure(outcome) })
+        setState({ notice: historyFailure(outcome), ...liveCause(sessionID, refusalCause("snapshot", outcome)) })
         return "unavailable"
       }
       const applied = applySnapshot(owned, outcome.value, container.state.view)
       if (applied === "invalid") {
-        setState({ notice: "The session snapshot was not readable, so the current history is kept." })
+        setState({ notice: "The session snapshot was not readable, so the current history is kept.", ...liveCause(sessionID, unreadableSnapshot) })
         return "refused"
       }
       if (applied === "stale") {
         return "refused"
       }
       const view = applied.view
-      setState({ view, history: { status: "idle", ...(hasCompactionCheckpoint(view.messages) || applied.before === undefined ? {} : { before: applied.before }) } })
+      setState({ view, ...(container.state.live?.sessionID === sessionID ? { live: { sessionID, status: container.state.live.status, verified: true } } : {}), history: { status: "idle", ...(hasCompactionCheckpoint(view.messages) || applied.before === undefined ? {} : { before: applied.before }) } })
       settleConfirmedSends(sessionID, view.messages)
       if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => requestAnimationFrame(() => {
         if (container.state.activeSessionID === sessionID && container.state.activeDeviceID === transcriptDeviceID && container.state.generation === transcriptGeneration)
@@ -2367,6 +2433,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
     }
   }
+
+  const liveCause = (sessionID: string, cause: LiveCause): Partial<RemoteStoreState> =>
+    container.state.live?.sessionID === sessionID ? { live: { ...container.state.live, cause } } : {}
 
   const listFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>, label: string): Pick<RemoteStoreState, "connection"> => {
     if (outcome.status === "failed" && outcome.error.code === "agent_unavailable") {
@@ -2478,6 +2547,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (runningChanged && teamWatching && container.state.team !== undefined && container.state.team.shellStatus !== "unsupported") void loadTeamShells(owner, selectionToken, container.state.team.rootID)
     if (changed) statusReloadLocal = true
     if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
+    resumeLive(owner, "status")
   }
 
   const reloadStatusFirstPage = async (owner: RemoteTransport) => {
@@ -2783,10 +2853,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (openRootInfo?.id !== rootID) openRootInfo = (rootID === sessionID ? known : container.state.sessions.find((item) => item.id === rootID) ?? container.state.carouselSessions?.find((item) => item.id === rootID))
     const sameFamily = previousRootID === rootID && container.state.team !== undefined
     const retainedTeam = teamWatching ? sameFamily ? container.state.team : emptyTeam(rootID, "loading") : undefined
+    // Reopening the Session already shown keeps its verified transcript until the new snapshot replaces it.
+    const reopening = container.state.view?.id === sessionID && container.state.live?.sessionID === sessionID && container.state.live.verified
     setState({ activeSessionID: sessionID, selectedSessionInfo: info,
-      view: withUnsyncedSendMessages(sessionID, createSessionView(sessionID)), team: retainedTeam,
+      view: reopening ? container.state.view : withUnsyncedSendMessages(sessionID, createSessionView(sessionID)), team: retainedTeam,
       familyActivity: activityWatching ? sameFamily ? container.state.familyActivity : { rootID, status: "loading", members: [] } : undefined,
-      teamCues: sameFamily ? container.state.teamCues : [], todos: undefined, history: undefined, notice: undefined })
+      teamCues: sameFamily ? container.state.teamCues : [], todos: reopening ? container.state.todos : undefined,
+      history: reopening ? container.state.history : undefined, notice: undefined, live: { sessionID, status: "loading", verified: reopening } })
     if (!active) {
       selectionFailedToken = token
       if (teamWatching) setState({ team: emptyTeam(rootID, "error") })
@@ -2846,9 +2919,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (subscribedSessionID !== undefined && subscribedSessionID !== sessionID) {
         releaseSubscription(active, subscribedSessionID)
       }
-      if (token !== selectionToken || container.state.activeSessionID !== sessionID) return
+      // A recovery on a replacement connection can already own this Session's stream.
+      if (token !== selectionToken || container.state.activeSessionID !== sessionID || subscribed.status === "ok" || ownedSubscriptions.get(active)?.has(sessionID)) return
       selectionFailedToken = token
-      setState({ notice: "This session is not available from the connected device.",
+      const refused = refusedLive(sessionID, refusalCause("subscribe", subscribed))
+      setState({ live: refused, ...refusalNotice(refused),
         ...(teamWatching ? { team: sameFamily && container.state.team?.rootID === rootID
           ? { ...container.state.team, status: "error", pageLoading: false, refreshing: false }
           : emptyTeam(rootID, "error") } : {}) })
@@ -2860,12 +2935,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     interactionToken = token
     syncInteraction()
     if (previous !== undefined && previous !== sessionID) releaseSubscription(active, previous)
+    setState({ live: liveOf(sessionID, "live") })
     const owned: HydrationWindow = { sessionID, events: [], streamed: streamedPartText(container.state.view?.id === sessionID ? container.state.view.messages : []) }
     hydration = owned
-    const continueWithoutHistory = async (notice?: string) => {
+    const continueWithoutHistory = async (notice?: string, cause?: LiveCause) => {
       if (hydration === owned) hydration = undefined
       selectionReadyToken = token
       setState({ ...(notice === undefined ? { history: { status: "stale" } as const } : { notice }),
+        ...(cause === undefined ? {} : { live: liveOf(sessionID, "live", cause) }),
         ...(teamWatching && !sameFamily ? { team: emptyTeam(rootID, "loading") } : {}) })
       if (teamWatching && (!sameFamily || container.state.team?.status !== "ready")) void loadTeam(active, token, rootID)
       if (sameFamily && activityWatching) void loadFamilyActivity(active, rootID)
@@ -2880,11 +2957,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const outcome = await snapshotRead
       if (token !== selectionToken || container.state.activeSessionID !== sessionID || outcome === undefined) return
       if (outcome.status !== "ok") {
-        return await continueWithoutHistory(historyFailure(outcome))
+        return await continueWithoutHistory(historyFailure(outcome), refusalCause("snapshot", outcome))
       }
       const applied = applySnapshot(owned, outcome.value, container.state.view)
       if (applied === "invalid") {
-        return await continueWithoutHistory("The session snapshot was not readable, so the current history is kept.")
+        return await continueWithoutHistory("The session snapshot was not readable, so the current history is kept.", unreadableSnapshot)
       }
       if (applied === "stale") {
         await continueWithoutHistory()
@@ -2896,7 +2973,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       selectionReadyToken = token
       const teamRootID = applied.parentID ?? container.state.selectedSessionInfo?.parentID ?? sessionID
       const retained = sameFamily && teamRootID === container.state.team?.rootID
-      setState({ view, history: { status: "idle", ...(hasCompactionCheckpoint(view.messages) || applied.before === undefined ? {} : { before: applied.before }) }, team: teamWatching ? retained ? container.state.team : emptyTeam(teamRootID, "loading") : undefined,
+      setState({ view, live: { sessionID, status: "live", verified: true },
+        history: { status: "idle", ...(hasCompactionCheckpoint(view.messages) || applied.before === undefined ? {} : { before: applied.before }) }, team: teamWatching ? retained ? container.state.team : emptyTeam(teamRootID, "loading") : undefined,
         familyActivity: activityWatching ? retained ? container.state.familyActivity : { rootID: teamRootID, status: "loading", members: [] } : undefined,
         teamCues: retained ? container.state.teamCues : [],
         selectedSessionInfo: container.state.selectedSessionInfo?.id === sessionID
@@ -2926,6 +3004,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (asked === undefined) return
     const outcome = await owner.request("session.log", { sessionID, input: { after: asked, follow: false } })
     if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
+    if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return
     if (outcome.status !== "ok") {
       void resyncSelected()
       return
@@ -3380,6 +3459,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         sessionCreation: undefined,
         activeSessionID: undefined,
         view: undefined,
+        live: undefined,
         team: undefined, familyActivity: undefined, todos: undefined,
         teamCues: [],
         lastRelayDrop: undefined,
@@ -3422,6 +3502,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         activeSessionID: container.state.activeSessionID,
         selectedSessionInfo: container.state.selectedSessionInfo,
         view: container.state.view,
+        live: container.state.live,
         history: container.state.history,
         todos: container.state.todos,
         team: retainedTeam,
@@ -3832,6 +3913,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           advertised: sameDevice ? container.state.advertised : [],
           activeSessionID: sameDevice ? container.state.activeSessionID : undefined,
           view: sameDevice ? container.state.view : undefined,
+          live: sameDevice ? container.state.live : undefined,
           history: sameDevice ? container.state.history : undefined,
           notice: undefined,
           drafts,
@@ -3909,7 +3991,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
                 return
               }
               setState({ notice: "Live updates fell behind. Catching up with this session." })
-              void resumeSession(created, sessionID, "catch-up")
+              void recoverLive(created, "catch-up")
             }
             if (delayMs <= 0) {
               launch()
@@ -3937,8 +4019,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
               deferUntilVisible(() => runTooFarBehind(delayMs))
               return
             }
-            setState({ notice: "Live updates were interrupted. Resuming this session. Some streamed text may be missing." })
-            void resumeSession(created, sessionID, "interrupted")
+            const cause: LiveCause = {
+              stage: "live-track",
+              code: detail?.code === undefined ? "stream_end" : publishDoneNames[detail.code] ?? String(detail.code),
+              message: detail?.reason || "The live stream ended",
+            }
+            setState({ notice: `Live updates were interrupted: ${liveCauseText(cause)}. Resuming this session. Some streamed text may be missing.`,
+              live: liveOf(sessionID, "recovering", cause) })
+            void recoverLive(created, "interrupted")
           }
           // A co-delivered admission can still be settling through the async request API.
           if (owned.get(sessionID) === id) {
@@ -3973,6 +4061,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           setState({ inventoryRevision: (container.state.inventoryRevision ?? 0) + 1 })
           invalidateCoordination(created)
           applySessionsFrame(created)
+          resumeLive(created, "inventory")
         },
         onEvents: (sessionID, events) => {
           if (!isCurrentConnection(created)) return
@@ -4305,6 +4394,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         const outcome = await owner.request("catalog.get",
           "sessionID" in target ? { sessionID: target.sessionID } : { workspaceID: target.workspaceID })
         if (generation !== catalogGeneration || !isCurrentConnection(owner)) return
+        // A read cut off by a connection loss says nothing about the catalog; the reopen refresh reads it again.
+        if (outcome.status !== "ok" && container.state.transport.kind !== "open") return
         const value = outcome.status === "ok" ? readCatalog(outcome.value) : undefined
         const previous = container.state.catalogs[key]
         if (previous === undefined || (!keepReady && previous.status !== "loading")) return
@@ -5100,21 +5191,62 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       void queryClient.invalidateQueries({ queryKey: swarmLedgerKey(scope), exact: true })
       void queryClient.invalidateQueries({ queryKey: [...remoteKeys.scope(scope), "swarm-board"] })
     }
-    const sessionID = container.state.activeSessionID
-    if (sessionID === undefined) {
+    if (container.state.activeSessionID === undefined) {
       setState({ notice: "Reconnected." })
       return
     }
-    await resumeSession(owner, sessionID, "reconnect")
+    await recoverLive(owner, "reconnect")
   }
 
-  async function resumeSession(owner: RemoteTransport, sessionID: string, mode: "reconnect" | "interrupted" | "catch-up") {
+  /**
+   * A recovery signal on the connection (the machine's status or inventory frame, which the relay forwards
+   * when the machine's agent returns) resumes a selected Session that is waiting to recover. A refusal that
+   * names the Session itself waits for an inventory change.
+   */
+  function resumeLive(owner: RemoteTransport, signal: "status" | "inventory") {
+    const live = container.state.live
+    if (!isCurrentConnection(owner) || owner.status().kind !== "open" || live === undefined ||
+      live.sessionID !== container.state.activeSessionID || subscribedSessionID === live.sessionID) return
+    if (live.status === "recovering" || signal === "inventory" && live.status === "unavailable") void recoverLive(owner, "interrupted")
+  }
+
+  /**
+   * Runs one subscription attempt for the selected Session per connection and selection. A request that
+   * arrives while the attempt is still subscribing asks for one more attempt if that one is refused, so an
+   * agent that returns mid-attempt is not missed and a burst of signals sends one subscription. Once the
+   * attempt holds a stream, a new request means that stream ended, so a fresh attempt starts at once.
+   */
+  function recoverLive(owner: RemoteTransport, mode: "reconnect" | "interrupted" | "catch-up"): Promise<void> {
+    const connection = ownedSubscriptions.get(owner)
+    const token = selectionToken
+    const sessionID = container.state.activeSessionID
+    if (sessionID === undefined || connection === undefined) return Promise.resolve()
+    const current = liveRecovery
+    if (current !== undefined && current.connection === connection && current.token === token && !current.subscribed) {
+      current.again = true
+      current.mode = mode
+      return current.run
+    }
+    const attempt: LiveRecovery = { connection, token, mode, again: false, subscribed: false, run: Promise.resolve() }
+    liveRecovery = attempt
+    const owns = () => isCurrentConnection(owner) && ownedSubscriptions.get(owner) === connection && selectionToken === token
+    attempt.run = (async () => {
+      for (;;) {
+        attempt.again = false
+        const result = await resumeSession(owner, sessionID, attempt.mode, () => { attempt.subscribed = true })
+        if (result !== "refused" || !attempt.again || !owns()) return
+      }
+    })().finally(() => { if (liveRecovery === attempt) liveRecovery = undefined })
+    return attempt.run
+  }
+
+  async function resumeSession(owner: RemoteTransport, sessionID: string, mode: "reconnect" | "interrupted" | "catch-up", onSubscribed: () => void): Promise<"refused" | "settled"> {
     const token = selectionToken
     reconcilingSessionToken = token
     const socketSubscriptions = ownedSubscriptions.get(owner)
     if (!socketSubscriptions) {
       if (reconcilingSessionToken === token) reconcilingSessionToken = undefined
-      return
+      return "settled"
     }
     const ownsSocket = () => isCurrentConnection(owner) && ownedSubscriptions.get(owner) === socketSubscriptions
     const ownsSelection = () => ownsSocket() && token === selectionToken && container.state.activeSessionID === sessionID
@@ -5125,32 +5257,38 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       // A superseded reload registered a subscription this store no longer shows, so
       // release exactly what this connection just registered.
       if (id && ownsSocket()) void owner.request("event.unsubscribe", { sessionID, input: { subscription_id: id } })
-      return
+      return "settled"
     }
     if (!id) {
       subscribedSessionID = undefined
       syncInteraction()
-      setState({
-        notice:
-          mode === "catch-up"
-            ? "Live updates fell behind and could not be resumed for this session."
-            : "Live updates were interrupted. This session could not be reopened.",
-      })
-      return
+      if (resubscribed.status !== "ok") {
+        const refused = refusedLive(sessionID, refusalCause("subscribe", resubscribed))
+        setState({ live: refused, notice: undefined, ...refusalNotice(refused) })
+      }
+      return "refused"
     }
     // The fresh admission belongs to this socket and selection.
     registerSubscription(owner, sessionID, id)
+    onSubscribed()
     subscribedSessionID = sessionID
     interactionToken = token
+    selectionReadyToken = token
+    if (selectionFailedToken === token) {
+      selectionFailedToken = undefined
+      // The first open was refused, so the family view never loaded; it loads with the recovered stream.
+      if (teamWatching && container.state.team?.status === "error") void loadTeam(owner, token, container.state.team.rootID)
+    }
     syncInteraction()
+    setState({ live: liveOf(sessionID, "live") })
     compactionAttemptedToken = undefined
     const missedAfter = container.state.view?.id === sessionID ? container.state.view.watermark : undefined
     const ownsStream = () => ownsSelection() && socketSubscriptions.get(sessionID) === id
     const reloaded = await reloadSnapshot(sessionID, token)
-    if (!ownsStream()) return
+    if (!ownsStream()) return "settled"
     await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(owner, sessionID, token),
       ...(missedAfter === undefined ? [] : [reconcileLogAfter(owner, sessionID, token, missedAfter)])])
-    if (!ownsStream()) return
+    if (!ownsStream()) return "settled"
     if (reconcilingSessionToken === token) reconcilingSessionToken = undefined
     void loadCapturedChanges(owner, sessionID, token)
     void loadReview(owner, sessionID, token)
@@ -5162,7 +5300,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             ? "Caught up with live updates."
             : "Live updates resumed, but session history could not be refreshed.",
       })
-      return
+      return "settled"
     }
     if (mode === "interrupted") {
       if (reloaded === "applied") resetSubscriptionLossRetries(owner, sessionID)
@@ -5172,12 +5310,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             ? "Live updates were interrupted and have resumed. Streamed text may be incomplete until the final output arrives."
             : "Live updates have resumed after an interruption. Session history could not be refreshed.",
       })
-      return
+      return "settled"
     }
     if (reloaded === "applied") {
       resetSubscriptionLossRetries(owner, sessionID)
       setState({ notice: "Reconnected. Session history reloaded read-only." })
-      return
+      return "settled"
     }
     const remaining = container.state.notice
     setState({
@@ -5186,6 +5324,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           ? "Reconnected. The connection is live again."
           : `Reconnected. ${remaining}`,
     })
+    return "settled"
     } finally {
       if (reconcilingSessionToken === token) reconcilingSessionToken = undefined
     }

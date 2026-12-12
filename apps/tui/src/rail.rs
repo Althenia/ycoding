@@ -733,7 +733,7 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
             ));
         }
         if let Some(hit) = hit {
-            parts.push(format!("{}% hit", number(hit)));
+            parts.push(format!("{}% step hit", number(hit)));
         }
         parts.join(" · ")
     });
@@ -789,8 +789,8 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         );
     }
     match hit {
-        Some(hit) => builder.row("Cache", &format!("{}%", number(hit)), SUCCESS),
-        None => builder.row("Cache", "unreported", SUBDUED),
+        Some(hit) => builder.row("Step cache", &format!("{}%", number(hit)), SUCCESS),
+        None => builder.row("Step cache", "unreported", SUBDUED),
     }
     if let Some(value) = diagnostics
         && let Some((label, trend)) =
@@ -806,40 +806,97 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         };
         builder.row("Speed", &text, TEXT);
     }
-    if let Some(usage) = app.usage_summary()
-        && let Some(total) = usage["cost"].as_f64()
-    {
+    let Some(usage) = app.usage_summary() else {
         builder.blank();
-        builder.subheading("ESTIMATED COST");
-        let models = usage["models"].as_array().map_or(&[][..], Vec::as_slice);
+        return;
+    };
+    let heading = |name: &str| {
+        usage_scope(usage).map_or_else(
+            || name.to_owned(),
+            |scope| format!("{} {name}", scope.to_uppercase()),
+        )
+    };
+    let models = usage["models"].as_array().map_or(&[][..], Vec::as_slice);
+    let total = usage["cost"].as_f64();
+    if total.is_some() || !models.is_empty() {
+        builder.blank();
+        builder.subheading(&heading("ESTIMATED COST"));
+        let mut unpriced = false;
         for entry in models {
-            let Some(cost) = entry["cost"].as_f64() else {
-                continue;
+            let (value, ink) = match entry["cost"].as_f64() {
+                Some(cost) => (money(cost), TEXT),
+                None => {
+                    unpriced = true;
+                    ("unpriced".to_owned(), SUBDUED)
+                }
             };
-            let value = money(cost);
             let label = fit(&spend_label(&entry["model"]), value.width());
-            builder.row(&label, &value, TEXT);
+            builder.row(&label, &value, ink);
         }
-        builder.row("Total", &money(total), TEXT);
+        match total {
+            Some(total) if unpriced => builder.row("Total", &format!("≥{}", money(total)), TEXT),
+            Some(total) => builder.row("Total", &money(total), TEXT),
+            None => builder.row("Total", "unpriced", SUBDUED),
+        }
     }
-    if let Some(value) = diagnostics {
-        let cache = &value["cache"];
-        let read = cache["readReported"] == true;
-        let write = cache["writeReported"] == true;
-        if read || write {
-            builder.blank();
-            builder.subheading("CACHE");
+    let cache = cache_totals(usage);
+    if cache.hit.is_some() || cache.read.is_some() || cache.write.is_some() {
+        builder.blank();
+        builder.subheading(&heading("CACHE"));
+        if let Some(hit) = cache.hit {
+            builder.row(
+                "Hit",
+                &format!("{}%", number((hit * 100.0).round())),
+                SUCCESS,
+            );
         }
-        if read {
-            let reads = grouped(value["tokens"]["cacheRead"].as_f64().unwrap_or(0.0));
-            builder.row("Reads", &reads, TEXT);
+        if let Some((read, exact)) = cache.read {
+            let prefix = if exact { "" } else { "≥" };
+            builder.row("Reads", &format!("{prefix}{}", grouped(read)), TEXT);
         }
-        if write {
-            let writes = grouped(value["tokens"]["cacheWrite"].as_f64().unwrap_or(0.0));
-            builder.row("Writes", &writes, TEXT);
+        if let Some(write) = cache.write {
+            builder.row("Writes", &grouped(write), TEXT);
         }
     }
     builder.blank();
+}
+
+pub(crate) fn usage_scope(summary: &Value) -> Option<&'static str> {
+    match summary["scope"].as_str() {
+        Some("session") => Some("Session"),
+        Some("family") => Some("Family"),
+        Some("backend") => Some("Backend"),
+        _ => None,
+    }
+}
+
+pub(crate) struct CacheTotals {
+    pub(crate) hit: Option<f64>,
+    pub(crate) read: Option<(f64, bool)>,
+    pub(crate) write: Option<f64>,
+}
+
+pub(crate) fn cache_totals(summary: &Value) -> CacheTotals {
+    let tokens = &summary["tokens"];
+    let count = |value: &Value| {
+        value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let input = count(&tokens["input"]);
+    let read = count(&tokens["cache"]["read"]);
+    let write = count(&tokens["cache"]["write"]);
+    let exact = summary["cacheReadReported"] == true;
+    let eligible = input.unwrap_or(0.0) + read.unwrap_or(0.0) + write.unwrap_or(0.0);
+    CacheTotals {
+        hit: read
+            .filter(|_| exact && eligible > 0.0)
+            .map(|read| read / eligible),
+        read: read
+            .filter(|read| exact || *read > 0.0)
+            .map(|read| (read, exact)),
+        write: write.filter(|write| *write > 0.0),
+    }
 }
 
 fn todo(builder: &mut Builder, todos: &[Value], expanded: bool) {
@@ -1099,6 +1156,82 @@ fn antigravity_rail_labels_last_reported_context_and_hides_an_incompatible_sampl
     assert!(!text.contains("57,000"), "{text}");
 }
 
+#[cfg(test)]
+#[test]
+fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
+    let mut app = App::new(
+        ycoding_client::Location {
+            directory: "/synthetic".into(),
+            workspace_id: None,
+        },
+        crate::launch::Selection::Exact("ses_test".into()),
+    );
+    app.diagnostics = Some(serde_json::json!({
+        "model": {"providerID": "anthropic", "id": "claude-synthetic"},
+        "context": {"total": 68_000, "limit": 100_000, "percent": 68},
+        "cache": {"hitRatio": 1.0, "readReported": true, "writeReported": true},
+        "tokens": {"cacheRead": 400_000, "cacheWrite": 9_000}
+    }));
+    let render_text = |app: &App| {
+        render(app, 50, 50.0, 50)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let row = |text: &str, label: &str, value: &str| {
+        text.lines()
+            .any(|line| line.contains(label) && line.trim_end().ends_with(value))
+    };
+    let text = render_text(&app);
+    assert!(text.contains("68% · 100% step hit"), "{text}");
+    assert!(row(&text, "Step cache", "100%"), "{text}");
+    assert!(
+        !text.contains("Reads") && !text.contains("400,000"),
+        "{text}"
+    );
+
+    app.usage = Some(serde_json::json!({
+        "scope": "family",
+        "cost": 12.93,
+        "cacheReadReported": true,
+        "models": [
+            {"model": {"providerID": "anthropic", "id": "claude-synthetic"}, "cost": 12.926},
+            {"model": {"providerID": "openai", "id": "helper-synthetic"}, "cost": 0.00004}
+        ],
+        "tokens": {"input": 600, "output": 10, "reasoning": 0, "cache": {"read": 32_749_750, "write": 645_724}}
+    }));
+    let text = render_text(&app);
+    assert!(text.contains("FAMILY ESTIMATED COST"), "{text}");
+    assert!(text.contains("FAMILY CACHE"), "{text}");
+    assert!(row(&text, "helper-synthetic", "<$0.01"), "{text}");
+    assert!(row(&text, "Total", "$12.93"), "{text}");
+    assert!(row(&text, "Hit", "98%"), "{text}");
+    assert!(row(&text, "Reads", "32,749,750"), "{text}");
+    assert!(row(&text, "Writes", "645,724"), "{text}");
+    assert!(row(&text, "Step cache", "100%"), "{text}");
+
+    app.usage = Some(serde_json::json!({
+        "scope": "session",
+        "cost": 1.25,
+        "cacheReadReported": false,
+        "models": [
+            {"model": {"providerID": "anthropic", "id": "claude-synthetic"}, "cost": 1.25},
+            {"model": {"providerID": "local", "id": "unpriced-synthetic"}}
+        ],
+        "tokens": {"input": 10, "output": 1, "reasoning": 0, "cache": {"read": 145_000, "write": 0}}
+    }));
+    let text = render_text(&app);
+    assert!(text.contains("SESSION ESTIMATED COST"), "{text}");
+    assert!(text.contains("SESSION CACHE"), "{text}");
+    assert!(row(&text, "unpriced-synthetic", "unpriced"), "{text}");
+    assert!(row(&text, "Total", "≥$1.25"), "{text}");
+    assert!(row(&text, "Reads", "≥145,000"), "{text}");
+    assert!(!text.lines().any(|line| line.contains("Hit ")), "{text}");
+    assert!(!text.contains("Writes"), "{text}");
+}
+
 pub(crate) fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {
     if !history.is_object() {
         return None;
@@ -1213,6 +1346,9 @@ fn grouped(value: f64) -> String {
 
 pub(crate) fn money(value: f64) -> String {
     let cents = (value.abs() * 100.0).round() as u64;
+    if value > 0.0 && cents == 0 {
+        return "<$0.01".into();
+    }
     let sign = if value < 0.0 && cents > 0 { "-" } else { "" };
     format!(
         "{sign}${}.{:02}",
@@ -1330,6 +1466,10 @@ pub(crate) fn join(mut left: Line, right: Line, main: usize) -> Line {
     left.spans = terminal::cells(&left, main);
     left.spans.extend(right.spans);
     left.text = left.spans.iter().map(|(_, text)| text.as_str()).collect();
+    left.links.retain_mut(|link| {
+        link.cols.end = link.cols.end.min(main);
+        link.cols.start < link.cols.end
+    });
     left
 }
 
@@ -1352,6 +1492,18 @@ pub(crate) fn cover(base: &Line, width: usize, rail: Line, cols: usize) -> Line 
     );
     line.spans = spans;
     line.hit = base.hit.clone();
+    let visible = width.saturating_sub(cols);
+    line.links = base
+        .links
+        .iter()
+        .filter_map(|link| {
+            let end = link.cols.end.min(visible);
+            (link.cols.start < end).then(|| terminal::LinkSpan {
+                cols: link.cols.start..end,
+                url: link.url.clone(),
+            })
+        })
+        .collect();
     line.selectable = match &base.selectable {
         terminal::SelectionArea::Text(range) => {
             let end = range.end.min(width.saturating_sub(cols));
@@ -1488,6 +1640,8 @@ mod tests {
     #[test]
     fn money_and_grouping_follow_intl_en_us() {
         assert_eq!(money(0.0), "$0.00");
+        assert_eq!(money(0.004), "<$0.01");
+        assert_eq!(money(0.005), "$0.01");
         assert_eq!(money(1234.567), "$1,234.57");
         assert_eq!(grouped(1234567.0), "1,234,567");
         assert_eq!(precision(0.5), "0.50");

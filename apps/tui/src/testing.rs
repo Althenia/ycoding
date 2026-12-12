@@ -162,3 +162,178 @@ pub(crate) fn localize(frame: &mut Frame) {
     }
     line.text = line.spans.iter().map(|(_, text)| text.as_str()).collect();
 }
+
+pub(crate) struct Peer {
+    socket: ycoding_moq::Carrier,
+    connection: ycoding_protocol::connection::Connection,
+}
+
+const PEER_SOURCE: &str = "epoch_fixture";
+const PEER_CONNECTION: &str = "conn_fixture";
+
+pub(crate) async fn peer() -> (ycoding_client::Client, Peer) {
+    use compio::{
+        BufResult,
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+    use std::collections::BTreeSet;
+    use ycoding_client::{Client, Endpoint};
+    use ycoding_moq::{Incoming, Listener, Mapping, Options};
+    use ycoding_protocol::{
+        OPERATIONS,
+        connection::{Budgets, Config, Connection},
+        decode_strict, limits, v5,
+    };
+
+    let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
+    let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}/", health.local_addr().unwrap().port());
+    let document = serde_json::json!({
+        "healthy": true,
+        "version": "fixture",
+        "pid": 4242,
+        "sourceEpoch": PEER_SOURCE,
+        "moq": {"port": listener.port(), "certificateSha256": listener.certificate_sha256()},
+    })
+    .to_string();
+    let health_task = compio::runtime::spawn(async move {
+        let (mut socket, _) = health.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+            res.unwrap();
+            request.push(byte[0]);
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
+            document.len()
+        );
+        socket.write_all(response.into_bytes()).await.0.unwrap();
+    });
+    let options = Options::new(limits::CLIENT_FRAME_BYTES);
+    let (client, peer) = futures_util::join!(
+        Client::connect(Endpoint::explicit(&origin, None).unwrap()),
+        async {
+            let request = listener.accept().await.unwrap();
+            let socket = request.accept_with_options(options).await.unwrap();
+            let tracks = socket.mapping() == Mapping::Tracks;
+            let connection = Connection::new(
+                Config {
+                    local_role: v5::PeerRole::Server,
+                    peer_role: v5::PeerRole::LocalClient,
+                    source_epoch: PEER_SOURCE.into(),
+                    connection_epoch: PEER_CONNECTION.into(),
+                    budgets: Budgets::default(),
+                    authorized_sessions: BTreeSet::new(),
+                    authorized_workspaces: BTreeSet::new(),
+                    reservation: None,
+                    event_types: BTreeSet::new(),
+                    tracks,
+                },
+                OPERATIONS.clone(),
+                0,
+            )
+            .unwrap();
+            let mut peer = Peer { socket, connection };
+            let Incoming::Frame(bytes) = peer.socket.recv().await else {
+                panic!("expected open frame");
+            };
+            let token = peer.connection.admit_incoming(bytes.len() as u64).unwrap();
+            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+            assert!(
+                peer.connection
+                    .accept_incoming(&token, frame, 0)
+                    .unwrap()
+                    .is_empty()
+            );
+            peer.flush();
+            peer
+        }
+    );
+    health_task.await.unwrap();
+    (client.unwrap(), peer)
+}
+
+impl Peer {
+    fn flush(&mut self) {
+        use prost::Message as _;
+        use ycoding_protocol::connection::Decision;
+        while let Some(prepared) = self.connection.prepare_handoff(0) {
+            let bytes = prepared.frame().encode_to_vec();
+            assert!(matches!(
+                self.connection
+                    .handoff(prepared, bytes.len() as u64, 0)
+                    .unwrap()
+                    .as_slice(),
+                [Decision::Send(_)]
+            ));
+            assert!(self.socket.send(bytes));
+        }
+    }
+
+    /// Answers the next request with `data` as its successful result and
+    /// returns the request's operation name and body.
+    pub(crate) async fn answer(&mut self, data: serde_json::Value) -> (String, serde_json::Value) {
+        use prost::Message as _;
+        use ycoding_moq::Incoming;
+        use ycoding_protocol::{
+            OPERATIONS, connection::Decision, decode_strict, domain_json, limits, v5,
+        };
+        loop {
+            let Incoming::Frame(bytes) = self.socket.recv().await else {
+                panic!("unexpected close before a request");
+            };
+            let token = self.connection.admit_incoming(bytes.len() as u64).unwrap();
+            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+            let is_request = matches!(frame.body, Some(v5::frame::Body::Request(_)));
+            let ordinal = frame.delivery_ordinal;
+            let decisions = self.connection.accept_incoming(&token, frame, 0).unwrap();
+            if is_request {
+                self.connection
+                    .consume(v5::LedgerClass::Normal, ordinal.unwrap(), 0)
+                    .unwrap();
+            }
+            for decision in decisions {
+                let Decision::Request(request) = decision else {
+                    continue;
+                };
+                let operation = OPERATIONS
+                    .iter()
+                    .find(|op| op.operation_id == request.operation_id)
+                    .unwrap();
+                let body = crate::wire::decode(
+                    domain_json::decode(&operation.request_type, &request.payload).unwrap(),
+                )
+                .unwrap();
+                let result = v5::frame::Body::Result(v5::Result {
+                    request_id: request.request_id,
+                    operation_id: request.operation_id,
+                    settlement: operation.settlement,
+                    outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                        type_name: operation.result_type.clone(),
+                        payload: domain_json::encode(
+                            &operation.result_type,
+                            &crate::wire::encode(data),
+                            limits::INLINE_BODY_BYTES as usize,
+                        )
+                        .unwrap(),
+                    })),
+                });
+                let reserved = v5::Frame {
+                    revision: limits::REVISION as u32,
+                    connection_epoch: Some(PEER_CONNECTION.into()),
+                    ledger: Some(v5::LedgerClass::Normal as i32),
+                    delivery_ordinal: Some(u64::MAX),
+                    tiny_consumed_through: Some(u64::MAX),
+                    body: Some(result.clone()),
+                }
+                .encoded_len() as u64;
+                self.connection.enqueue(result, reserved, 0).unwrap();
+                self.flush();
+                return (operation.diagnostic_name.clone(), body);
+            }
+            self.flush();
+        }
+    }
+}

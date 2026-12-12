@@ -7,6 +7,7 @@ use crate::coordination::{
     Error as CoordError,
     runtime::{Decision, DecisionOutcome},
 };
+use crate::session::activity::{self, Tracked};
 use crate::session::{
     autonomy::ExecutionMode,
     review::{self, FingerprintInput, GrantKind},
@@ -198,7 +199,7 @@ struct Inner {
     saved: SavedPermissions,
     project: ProjectId,
     publish: Publisher,
-    pending: Mutex<BTreeMap<permission::Id, Pending>>,
+    pending: Tracked<BTreeMap<permission::Id, Pending>>,
     reconsidering: Arc<Mutex<BTreeSet<permission::Id>>>,
     context: OnceLock<Arc<crate::coordination::decision_context::Service>>,
     reviews: OnceLock<(Reviews, LosslessString)>,
@@ -287,7 +288,7 @@ impl Permissions {
             authority,
             project,
             publish,
-            pending: Mutex::new(BTreeMap::new()),
+            pending: Tracked::new(BTreeMap::new()),
             reconsidering: Arc::new(Mutex::new(BTreeSet::new())),
             context: OnceLock::new(),
             reviews: OnceLock::new(),
@@ -374,7 +375,9 @@ impl Permissions {
                 let service = self.clone();
                 let reviewer = reviewer.clone();
                 let session = session.clone();
-                crate::exec::spawn(async move {
+                let rollback_id = id.clone();
+                let rollback_session = session.clone();
+                let task = async move {
                     let Some(_claim) = Claim::acquire(&service.0.reconsidering, id.clone()) else {
                         return;
                     };
@@ -392,87 +395,166 @@ impl Permissions {
                         &invocation_key,
                     )
                     .await;
-                    let mut pending = service
-                        .0
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if !pending.contains_key(&id) {
-                        return;
+                    enum Decision {
+                        Done,
+                        Deny {
+                            event: Result<ycoding_store::session::NewEvent, Error>,
+                            item: Option<Box<Pending>>,
+                            blocked: Error,
+                        },
+                        Approve {
+                            event: ycoding_store::session::NewEvent,
+                        },
+                        Escalate {
+                            event: Result<ycoding_store::session::NewEvent, Error>,
+                        },
                     }
-                    let Ok(authority) = service.configured(&request, agent.as_ref()) else {
-                        return;
-                    };
-                    let Ok(effect) = service.rule_effect(&request, &authority) else {
-                        return;
-                    };
-                    if effect == Effect::Deny {
-                        let coordinator = service.coordinator_denied(&request).unwrap_or(false);
-                        let blocked = Error::Blocked {
-                            rules: authority
-                                .configured
-                                .iter()
-                                .filter(|rule| super::wildcard(&request.action, &rule.action))
-                                .cloned()
-                                .collect(),
-                            permission: request.action.clone(),
-                            resources: request.resources.clone(),
-                            coordinator,
-                        };
-                        let _ = service.assessed(
-                            &request,
-                            Assessment {
-                                outcome: "deny",
-                                via: if coordinator {
-                                    "coordination"
-                                } else {
-                                    "baseline"
-                                },
-                                reply: Some("reject"),
-                                escalation: None,
-                                coordination: None,
-                            },
-                        );
-                        let _ = state::emit::<permission::Replied>(
-                            &service.0.publish,
-                            &permission::RepliedData {
-                                session_id: session.clone(),
-                                request_id: id.clone(),
-                                reply: permission::Reply("reject".into()),
-                            },
-                        );
-                        if let Some(item) = pending.remove(&id) {
-                            let _ = item.sender.send(Err(blocked));
-                        }
-                        return;
-                    }
-                    let unchanged = initial_fence.is_some()
-                        && service.autonomy_fence(&session) == initial_fence
-                        && authority.autonomy.can_review_permission();
-                    match outcome {
-                        super::reviewer::ApprovalOutcome::Approve { confidence, grades }
-                            if unchanged =>
+                    let decision = {
+                        let mut pending = service
+                            .0
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if !pending.contains_key(&id) {
+                            Decision::Done
+                        } else if let Ok(authority) = service.configured(&request, agent.as_ref())
+                            && let Ok(effect) = service.rule_effect(&request, &authority)
                         {
-                            let provenance = guardrail::Escalation {
-                                authority: None,
-                                reason: None,
-                                choice: Some(guardrail::DecisionChoice::Approve),
-                                confidence: Some(confidence),
-                                grades: Some(grades),
-                            };
-                            if service
-                                .assessed(
+                            if effect == Effect::Deny {
+                                let coordinator =
+                                    service.coordinator_denied(&request).unwrap_or(false);
+                                let blocked = Error::Blocked {
+                                    rules: authority
+                                        .configured
+                                        .iter()
+                                        .filter(|rule| {
+                                            super::wildcard(&request.action, &rule.action)
+                                        })
+                                        .cloned()
+                                        .collect(),
+                                    permission: request.action.clone(),
+                                    resources: request.resources.clone(),
+                                    coordinator,
+                                };
+                                let event = Self::assessed_event(
                                     &request,
                                     Assessment {
-                                        outcome: "allow",
-                                        via: super::reviewer::APPROVE_FOR_ME_VIA,
-                                        reply: Some("once"),
-                                        escalation: Some(&provenance),
+                                        outcome: "deny",
+                                        via: if coordinator {
+                                            "coordination"
+                                        } else {
+                                            "baseline"
+                                        },
+                                        reply: Some("reject"),
+                                        escalation: None,
                                         coordination: None,
                                     },
-                                )
-                                .is_err()
-                            {
+                                );
+                                let item = pending.remove(&id).map(Box::new);
+                                Decision::Deny {
+                                    event,
+                                    item,
+                                    blocked,
+                                }
+                            } else {
+                                let unchanged = initial_fence.is_some()
+                                    && service.autonomy_fence(&session) == initial_fence
+                                    && authority.autonomy.can_review_permission();
+                                match outcome {
+                                    super::reviewer::ApprovalOutcome::Approve {
+                                        confidence,
+                                        grades,
+                                    } if unchanged => {
+                                        let provenance = guardrail::Escalation {
+                                            authority: None,
+                                            reason: None,
+                                            choice: Some(guardrail::DecisionChoice::Approve),
+                                            confidence: Some(confidence),
+                                            grades: Some(grades),
+                                        };
+                                        match Self::assessed_event(
+                                            &request,
+                                            Assessment {
+                                                outcome: "allow",
+                                                via: super::reviewer::APPROVE_FOR_ME_VIA,
+                                                reply: Some("once"),
+                                                escalation: Some(&provenance),
+                                                coordination: None,
+                                            },
+                                        ) {
+                                            Ok(event) => Decision::Approve { event },
+                                            Err(_) => Decision::Done,
+                                        }
+                                    }
+                                    other => {
+                                        let escalation = match other {
+                                            super::reviewer::ApprovalOutcome::Escalate {
+                                                escalation,
+                                                ..
+                                            } => escalation,
+                                            super::reviewer::ApprovalOutcome::Approve {
+                                                ..
+                                            } => {
+                                                let super::reviewer::ApprovalOutcome::Escalate {
+                                                    escalation,
+                                                    ..
+                                                } = super::reviewer::ApprovalOutcome::unavailable()
+                                                else {
+                                                    unreachable!()
+                                                };
+                                                escalation
+                                            }
+                                        };
+                                        let event = Self::assessed_event(
+                                            &request,
+                                            Assessment {
+                                                outcome: "escalate",
+                                                via: super::reviewer::APPROVE_FOR_ME_VIA,
+                                                reply: None,
+                                                escalation: Some(&escalation),
+                                                coordination: None,
+                                            },
+                                        );
+                                        Decision::Escalate { event }
+                                    }
+                                }
+                            }
+                        } else {
+                            Decision::Done
+                        }
+                    };
+                    match decision {
+                        Decision::Done => (),
+                        Decision::Deny {
+                            event,
+                            item,
+                            blocked,
+                        } => {
+                            if let Ok(event) = event {
+                                let _ = service.append_assessed_event(event).await;
+                            }
+                            let _ = state::emit::<permission::Replied>(
+                                &service.0.publish,
+                                &permission::RepliedData {
+                                    session_id: session.clone(),
+                                    request_id: id.clone(),
+                                    reply: permission::Reply("reject".into()),
+                                },
+                            );
+                            if let Some(item) = item {
+                                let _ = item.sender.send(Err(blocked));
+                            }
+                        }
+                        Decision::Approve { event } => {
+                            if service.append_assessed_event(event).await.is_err() {
+                                return;
+                            }
+                            let mut pending = service
+                                .0
+                                .pending
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if !pending.contains_key(&id) {
                                 return;
                             }
                             if state::emit::<permission::Replied>(
@@ -491,36 +573,32 @@ impl Permissions {
                                 let _ = item.sender.send(Ok(()));
                             }
                         }
-                        other => {
-                            let escalation = match other {
-                                super::reviewer::ApprovalOutcome::Escalate {
-                                    escalation, ..
-                                } => escalation,
-                                super::reviewer::ApprovalOutcome::Approve { .. } => {
-                                    let super::reviewer::ApprovalOutcome::Escalate {
-                                        escalation,
-                                        ..
-                                    } = super::reviewer::ApprovalOutcome::unavailable()
-                                    else {
-                                        unreachable!()
-                                    };
-                                    escalation
-                                }
-                            };
-                            let _ = service.assessed(
-                                &request,
-                                Assessment {
-                                    outcome: "escalate",
-                                    via: super::reviewer::APPROVE_FOR_ME_VIA,
-                                    reply: None,
-                                    escalation: Some(&escalation),
-                                    coordination: None,
-                                },
-                            );
+                        Decision::Escalate { event } => {
+                            if let Ok(event) = event {
+                                let _ = service.append_assessed_event(event).await;
+                            }
                         }
                     }
-                })
-                .detach();
+                };
+                match crate::exec::try_spawn(task) {
+                    Ok(handle) => handle.detach(),
+                    Err(error) => {
+                        let mut pending = self
+                            .0
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if let Some(item) = pending.get_mut(&rollback_id) {
+                            item.reviewed = false;
+                        }
+                        tracing::warn!(
+                            session_id = rollback_session.as_lossless().to_utf8().unwrap_or_default(),
+                            request_id = rollback_id.as_lossless().to_utf8().unwrap_or_default(),
+                            error = %error,
+                            "permission autonomy review dispatch rejected; reverted reviewed flag"
+                        );
+                    }
+                }
             }
             return Ok(());
         }
@@ -993,7 +1071,7 @@ impl Permissions {
                             resources: req.resources.clone(),
                             coordinator,
                         };
-                        let _ = service.assessed(
+                        if let Ok(event) = Self::assessed_event(
                             &req,
                             Assessment {
                                 outcome: "deny",
@@ -1006,7 +1084,9 @@ impl Permissions {
                                 escalation: None,
                                 coordination: None,
                             },
-                        );
+                        ) {
+                            let _ = service.append_assessed_event(event).await;
+                        }
                         let _ = sender.send(Err(blocked));
                         return;
                     }
@@ -1024,7 +1104,7 @@ impl Permissions {
                                 confidence: Some(confidence),
                                 grades: Some(grades),
                             };
-                            let result = service.assessed(
+                            let result = match Self::assessed_event(
                                 &req,
                                 Assessment {
                                     outcome: "allow",
@@ -1033,7 +1113,10 @@ impl Permissions {
                                     escalation: Some(&provenance),
                                     coordination: None,
                                 },
-                            );
+                            ) {
+                                Ok(event) => service.append_assessed_event(event).await,
+                                Err(error) => Err(error),
+                            };
                             let _ = sender.send(result);
                         }
                         other => {
@@ -1053,7 +1136,7 @@ impl Permissions {
                                     (reason, escalation)
                                 }
                             };
-                            let _ = service.assessed(
+                            if let Ok(event) = Self::assessed_event(
                                 &req,
                                 Assessment {
                                     outcome: "escalate",
@@ -1062,7 +1145,9 @@ impl Permissions {
                                     escalation: Some(&escalation),
                                     coordination: None,
                                 },
-                            );
+                            ) {
+                                let _ = service.append_assessed_event(event).await;
+                            }
                             let mut escalated_req = req;
                             escalated_req.escalation = Some(escalation);
                             if fresh_authority.autonomy.deferred
@@ -1262,11 +1347,10 @@ impl Permissions {
         self.recheck(&request, agent.as_ref())
     }
 
-    fn assessed(
-        &self,
+    fn assessed_event(
         request: &permission::Request,
         assessment: Assessment<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<ycoding_store::session::NewEvent, Error> {
         let mut data = ObjectEncoder::new()
             .field("sessionID", &request.session_id)
             .field("requestID", &request.id)
@@ -1327,7 +1411,7 @@ impl Permissions {
                     .map(|source| source.rationale.clone()),
             )
             .finish();
-        let event = ycoding_store::session::NewEvent {
+        Ok(ycoding_store::session::NewEvent {
             id: crate::session::projector::random_event_id()?
                 .as_lossless()
                 .clone(),
@@ -1335,7 +1419,28 @@ impl Permissions {
             created: now(),
             type_: "session.permission.assessed.1".into(),
             data,
-        };
+        })
+    }
+
+    async fn append_assessed_event(
+        &self,
+        event: ycoding_store::session::NewEvent,
+    ) -> Result<(), Error> {
+        let receipt = self
+            .0
+            .authority
+            .store
+            .submit(move |tx| crate::session::projector::append(tx, &event).map(|_| ()))?;
+        receipt.await?;
+        Ok(())
+    }
+
+    fn assessed(
+        &self,
+        request: &permission::Request,
+        assessment: Assessment<'_>,
+    ) -> Result<(), Error> {
+        let event = Self::assessed_event(request, assessment)?;
         self.0
             .authority
             .store
@@ -1669,51 +1774,70 @@ impl Permissions {
         if !(input.gate.validate)(candidate.request).await {
             return Ok(Reconsidered::escalated(fingerprint, "delegation-invalid"));
         }
+        let (request, outcome, via, reply, error, event) = {
+            let pending = self
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(item) = pending.get(id).filter(|item| {
+                item.order == order && &self.fingerprint_of(&item.request) == fingerprint
+            }) else {
+                return Ok(Reconsidered::stale(fingerprint));
+            };
+            if !(input.gate.current)() {
+                return Ok(Reconsidered::escalated(fingerprint, "delegation-invalid"));
+            }
+            let request = item.request.clone();
+            let authority = self
+                .configured(&request, item.agent.as_ref())
+                .map_err(coordination_error)?;
+            let effect = self
+                .rule_effect(&request, &authority)
+                .map_err(coordination_error)?;
+            let (outcome, via, assessed_via, reply, error, provenance) =
+                match decide(effect, &request, &authority)? {
+                    Verdict::Escalate(reason) => {
+                        return Ok(Reconsidered::escalated(fingerprint, reason));
+                    }
+                    Verdict::Settle {
+                        outcome,
+                        via,
+                        assessed_via,
+                        reply,
+                        error,
+                        provenance,
+                    } => (outcome, via, assessed_via, reply, error, provenance),
+                };
+            let event = Self::assessed_event(
+                &request,
+                Assessment {
+                    outcome: if reply == "once" { "allow" } else { "deny" },
+                    via: assessed_via,
+                    reply: Some(reply),
+                    escalation: provenance.as_ref(),
+                    coordination: Some(&input.source),
+                },
+            )
+            .map_err(coordination_error)?;
+            (request, outcome, via, reply, error, event)
+        };
+        self.append_assessed_event(event)
+            .await
+            .map_err(coordination_error)?;
         let mut pending = self
             .0
             .pending
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let Some(item) = pending.get(id).filter(|item| {
+        if !pending.get(id).is_some_and(|item| {
             item.order == order && &self.fingerprint_of(&item.request) == fingerprint
-        }) else {
+        }) {
             return Ok(Reconsidered::stale(fingerprint));
-        };
+        }
         if !(input.gate.current)() {
             return Ok(Reconsidered::escalated(fingerprint, "delegation-invalid"));
         }
-        let request = item.request.clone();
-        let authority = self
-            .configured(&request, item.agent.as_ref())
-            .map_err(coordination_error)?;
-        let effect = self
-            .rule_effect(&request, &authority)
-            .map_err(coordination_error)?;
-        let (outcome, via, assessed_via, reply, error, provenance) =
-            match decide(effect, &request, &authority)? {
-                Verdict::Escalate(reason) => {
-                    return Ok(Reconsidered::escalated(fingerprint, reason));
-                }
-                Verdict::Settle {
-                    outcome,
-                    via,
-                    assessed_via,
-                    reply,
-                    error,
-                    provenance,
-                } => (outcome, via, assessed_via, reply, error, provenance),
-            };
-        self.assessed(
-            &request,
-            Assessment {
-                outcome: if reply == "once" { "allow" } else { "deny" },
-                via: assessed_via,
-                reply: Some(reply),
-                escalation: provenance.as_ref(),
-                coordination: Some(&input.source),
-            },
-        )
-        .map_err(coordination_error)?;
         state::emit::<permission::Replied>(
             &self.0.publish,
             &permission::RepliedData {
@@ -1804,6 +1928,18 @@ impl Permissions {
             .map_err(coordination_error)?;
         }
         Ok(Escalated::appended(appended))
+    }
+
+    /// Publishes the Sessions with a pending request whenever the set changes.
+    pub fn bind_live(&self, source: activity::Source) {
+        self.0.pending.bind(move |pending| {
+            source.publish(
+                pending
+                    .values()
+                    .map(|item| item.request.session_id.as_lossless().clone())
+                    .collect(),
+            )
+        });
     }
 
     pub fn list(&self) -> Vec<permission::Request> {

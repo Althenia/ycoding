@@ -479,11 +479,6 @@ pub(crate) fn apply_committed(
     apply_cleared(&mut row, created);
     SessionTable::put(tx, &row)?;
     tx.delete::<InstructionStateTable>(&key(session))?;
-    if let Ok(id) = session::Id::new(session.clone()) {
-        tx.delete::<ycoding_store::resources::KvTable>(&key(
-            &super::runner::antigravity_headless_kv_key(&id),
-        ))?;
-    }
     Ok(())
 }
 

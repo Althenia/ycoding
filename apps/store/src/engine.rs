@@ -58,6 +58,13 @@ impl Options {
 
 type Request = Box<dyn FnOnce(&mut Arc<Database>, &AtomicBool, &Metadata) + Send>;
 const TRANSACTION_WORK: usize = 65_536;
+const PROJECTION_KEY_TABLES: &[&str] = &[
+    crate::session::SessionTable::NAME,
+    crate::session::TaskTable::NAME,
+    crate::session::NotificationTable::NAME,
+    crate::session::PendingTable::NAME,
+    crate::resources::ShellTable::NAME,
+];
 
 pub struct Store {
     client: Client,
@@ -67,6 +74,18 @@ pub struct Store {
 
 #[derive(Clone)]
 pub struct Client(Arc<Shared>, Option<Arc<ReadBudget>>);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageMetrics {
+    pub physical_bytes: u64,
+    pub logical_live_bytes: u64,
+    pub index_bytes: u64,
+    pub table_bytes: BTreeMap<&'static str, u64>,
+    pub active_snapshots: usize,
+    pub max_snapshots: usize,
+    pub committed_writes: u64,
+    pub estimated_reclaimable_bytes: u64,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadUsage {
@@ -152,15 +171,47 @@ impl WeakClient {
     pub fn refers_to(&self, client: &Client) -> bool {
         std::ptr::eq(Weak::as_ptr(&self.0), Arc::as_ptr(&client.0))
     }
+
+    pub fn ensure_open(&self) -> Result<(), Error> {
+        self.0.upgrade().ok_or(Error::Closed)?.ensure_open()
+    }
 }
 
 type EventObserver = Box<dyn Fn(&[Event]) -> bool + Send + Sync>;
 type CommitObserver = Box<dyn Fn(&[&'static str]) -> bool + Send + Sync>;
+type ProjectionObserver =
+    Box<dyn Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event]) -> bool + Send + Sync>;
 
 #[derive(Default)]
-struct Observers(Mutex<Vec<EventObserver>>, Mutex<Vec<CommitObserver>>);
+struct Observers(
+    Mutex<Vec<EventObserver>>,
+    Mutex<Vec<CommitObserver>>,
+    Mutex<Vec<ProjectionObserver>>,
+);
 
 impl Observers {
+    fn project(
+        &self,
+        changed: &[&'static str],
+        changed_keys: &[(&'static str, Vec<u8>)],
+        events: &[Event],
+    ) {
+        if changed.is_empty() && events.is_empty() {
+            return;
+        }
+        let mut observers = {
+            let mut registered = self.2.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *registered)
+        };
+        observers.retain(|observer| {
+            catch_unwind(AssertUnwindSafe(|| observer(changed, changed_keys, events)))
+                .unwrap_or(false)
+        });
+        let mut registered = self.2.lock().unwrap_or_else(|error| error.into_inner());
+        observers.append(&mut registered);
+        *registered = observers;
+    }
+
     fn committed(&self, changed: &[&'static str]) {
         if changed.is_empty() {
             return;
@@ -197,6 +248,7 @@ impl Observers {
 struct Shared {
     usage_validation: Arc<crate::usage_cells::Validation>,
     storage_budget: Option<Budget>,
+    path: Option<std::path::PathBuf>,
     backup: Mutex<crate::backup::State>,
     analytics: Mutex<crate::analytics::Link>,
     observers: Arc<Observers>,
@@ -207,9 +259,22 @@ struct Shared {
     fenced: Arc<AtomicBool>,
     stamp: Arc<Stamp>,
     snapshots: Arc<AtomicUsize>,
+    committed_writes: Arc<AtomicU64>,
     options: Options,
     catalog: Catalog,
     metadata: Metadata,
+}
+
+impl Shared {
+    fn ensure_open(&self) -> Result<(), Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::WriterFenced);
+        }
+        Ok(())
+    }
 }
 
 impl Store {
@@ -336,6 +401,7 @@ impl Store {
                 Arc::new(Shared {
                     usage_validation,
                     storage_budget,
+                    path: path.clone(),
                     backup: Mutex::new(crate::backup::State::new(path)),
                     analytics: Mutex::default(),
                     observers: Arc::default(),
@@ -349,6 +415,7 @@ impl Store {
                         tables: TableVersions::new(catalog),
                     }),
                     snapshots: Arc::new(AtomicUsize::new(0)),
+                    committed_writes: Arc::new(AtomicU64::new(0)),
                     options,
                     catalog,
                     metadata,
@@ -405,6 +472,7 @@ impl Store {
             self.client.0.catalog,
             &self.client.0.fenced,
             &self.client.0.stamp,
+            &self.client.0.committed_writes,
             &self.client.0.metadata,
             &self.client.0.observers,
             operation,
@@ -497,6 +565,106 @@ impl Client {
             |_| {},
         )
     }
+
+    pub fn reclaim_compacted(&self) -> Result<Receipt<bool>, Error> {
+        let shared = Arc::downgrade(&self.0);
+        self.submit_operation(
+            false,
+            move |database, fenced, _| {
+                let shared = shared.upgrade().ok_or(Error::Closed)?;
+                try_compact(&shared, database, fenced)
+            },
+            true,
+            |_| {},
+        )
+    }
+
+    pub fn active_snapshots(&self) -> usize {
+        self.0.snapshots.load(Ordering::Acquire)
+    }
+
+    pub fn storage_metrics(&self) -> Result<StorageMetrics, Error> {
+        self.0.ensure_open()?;
+        let active_snapshots = self.active_snapshots();
+        let max_snapshots = self.0.options.max_snapshots;
+        let committed_writes = self.0.committed_writes.load(Ordering::Relaxed);
+        let database = {
+            let guard = self
+                .0
+                .database
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().cloned().ok_or(Error::Closed)?
+        };
+        let read = database.begin_read()?;
+        let mut logical_live_bytes = 0_u64;
+        let mut index_bytes = 0_u64;
+        let mut total_live_and_meta = 0_u64;
+        let mut fragmented_bytes = 0_u64;
+        let mut table_bytes = BTreeMap::new();
+        for table in self.0.catalog.tables() {
+            match read.open_table(definition(table.name)) {
+                Ok(opened) => {
+                    let stats = opened.stats()?;
+                    let stored = stats.stored_bytes();
+                    logical_live_bytes = logical_live_bytes.saturating_add(stored);
+                    table_bytes.insert(table.name, stored);
+                    total_live_and_meta = total_live_and_meta
+                        .saturating_add(stored)
+                        .saturating_add(stats.metadata_bytes());
+                    fragmented_bytes = fragmented_bytes.saturating_add(stats.fragmented_bytes());
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+            for index in table.indexes {
+                match read.open_table(definition(index.name)) {
+                    Ok(opened) => {
+                        let stats = opened.stats()?;
+                        let stored = stats.stored_bytes();
+                        index_bytes = index_bytes.saturating_add(stored);
+                        total_live_and_meta = total_live_and_meta
+                            .saturating_add(stored)
+                            .saturating_add(stats.metadata_bytes());
+                        fragmented_bytes =
+                            fragmented_bytes.saturating_add(stats.fragmented_bytes());
+                    }
+                    Err(redb::TableError::TableDoesNotExist(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        match read.open_table(definition("storage_metadata")) {
+            Ok(opened) => {
+                let stats = opened.stats()?;
+                total_live_and_meta = total_live_and_meta
+                    .saturating_add(stats.stored_bytes())
+                    .saturating_add(stats.metadata_bytes());
+                fragmented_bytes = fragmented_bytes.saturating_add(stats.fragmented_bytes());
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        drop(read);
+        let physical_bytes = match &self.0.path {
+            Some(path) => std::fs::metadata(path)?.len(),
+            None => total_live_and_meta.saturating_add(fragmented_bytes),
+        };
+        let estimated_reclaimable_bytes = physical_bytes
+            .saturating_sub(total_live_and_meta)
+            .max(fragmented_bytes)
+            .min(physical_bytes);
+        Ok(StorageMetrics {
+            physical_bytes,
+            logical_live_bytes,
+            index_bytes,
+            table_bytes,
+            active_snapshots,
+            max_snapshots,
+            committed_writes,
+            estimated_reclaimable_bytes,
+        })
+    }
     pub(crate) fn attach_analytics(&self, link: crate::analytics::Link) {
         *self
             .0
@@ -538,12 +706,22 @@ impl Client {
         let catalog = self.0.catalog;
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
+        let committed_writes = Arc::clone(&self.0.committed_writes);
         let budget = self.1.clone();
         let validation = self.0.usage_validation.clone();
         self.submit_operation(
             true,
             move |db, fenced, metadata| {
-                let value = transact(db, catalog, fenced, &stamp, metadata, &observers, operation)?;
+                let value = transact(
+                    db,
+                    catalog,
+                    fenced,
+                    &stamp,
+                    &committed_writes,
+                    metadata,
+                    &observers,
+                    operation,
+                )?;
                 let usage_validated = validation.complete();
                 let (read, view) = stamped(&database, &stamp)?;
                 Ok((
@@ -601,11 +779,19 @@ impl Client {
         let catalog = self.0.catalog;
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
+        let committed_writes = Arc::clone(&self.0.committed_writes);
         self.submit_operation(
             true,
             move |database, fenced, metadata| {
                 transact(
-                    database, catalog, fenced, &stamp, metadata, &observers, operation,
+                    database,
+                    catalog,
+                    fenced,
+                    &stamp,
+                    &committed_writes,
+                    metadata,
+                    &observers,
+                    operation,
                 )
             },
             true,
@@ -622,11 +808,19 @@ impl Client {
         let catalog = self.0.catalog;
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
+        let committed_writes = Arc::clone(&self.0.committed_writes);
         self.submit_operation(
             true,
             move |database, fenced, metadata| {
                 transact(
-                    database, catalog, fenced, &stamp, metadata, &observers, operation,
+                    database,
+                    catalog,
+                    fenced,
+                    &stamp,
+                    &committed_writes,
+                    metadata,
+                    &observers,
+                    operation,
                 )
             },
             false,
@@ -655,6 +849,21 @@ impl Client {
             .push(Box::new(observer));
     }
 
+    pub fn observe_projections(
+        &self,
+        observer: impl Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event]) -> bool
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.0
+            .observers
+            .2
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Box::new(observer));
+    }
+
     fn submit_operation<R: Send + 'static>(
         &self,
         admission: bool,
@@ -664,12 +873,7 @@ impl Client {
         cancel_on_drop: bool,
         observe: impl FnOnce(&Result<R, Error>) + Send + 'static,
     ) -> Result<Receipt<R>, Error> {
-        if self.0.closed.load(Ordering::Acquire) {
-            return Err(Error::Closed);
-        }
-        if self.is_fenced() {
-            return Err(Error::WriterFenced);
-        }
+        self.0.ensure_open()?;
         let writer = self.0.writer;
         if writer == thread::current().id() {
             return Err(Error::Reentrant);
@@ -735,12 +939,7 @@ impl Client {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
-        if self.0.closed.load(Ordering::Acquire) {
-            return Err(Error::Closed);
-        }
-        if self.is_fenced() {
-            return Err(Error::WriterFenced);
-        }
+        self.0.ensure_open()?;
         let database = self
             .0
             .database
@@ -860,10 +1059,16 @@ fn try_compact(
     database: &mut Arc<Database>,
     fenced: &AtomicBool,
 ) -> Result<bool, Error> {
+    if shared.snapshots.load(Ordering::Acquire) > 0 {
+        return Ok(false);
+    }
     let mut slot = shared
         .database
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    if shared.snapshots.load(Ordering::Acquire) > 0 {
+        return Ok(false);
+    }
     slot.take();
     let compacted = Arc::get_mut(database).map(|exclusive| exclusive.compact().map(drop));
     *slot = Some(Arc::clone(database));
@@ -963,11 +1168,13 @@ fn stamped(
     Ok((read, view))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transact<R>(
     database: &Database,
     catalog: Catalog,
     fenced: &AtomicBool,
     stamp: &Stamp,
+    committed_writes: &AtomicU64,
     metadata: &Metadata,
     observers: &Observers,
     operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
@@ -982,6 +1189,7 @@ fn transact<R>(
         catalog,
         dirty: false,
         changed: Vec::new(),
+        changed_keys: Vec::new(),
         failed: false,
         rejection: None,
         events: Vec::new(),
@@ -992,6 +1200,7 @@ fn transact<R>(
     let rejection = write.rejection.take();
     let events = std::mem::take(&mut write.events);
     let changed = std::mem::take(&mut write.changed);
+    let changed_keys = std::mem::take(&mut write.changed_keys);
     let dirty = write.dirty || !events.is_empty();
     match result {
         Ok(Ok(value)) if !failed => {
@@ -1006,6 +1215,10 @@ fn transact<R>(
             }
             match committed {
                 Ok(()) => {
+                    if dirty {
+                        committed_writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    observers.project(&changed, &changed_keys, &events);
                     observers.committed(&changed);
                     observers.notify(&events);
                     Ok(value)
@@ -1049,6 +1262,7 @@ pub struct Write<'a> {
     catalog: Catalog,
     dirty: bool,
     changed: Vec<&'static str>,
+    changed_keys: Vec<(&'static str, Vec<u8>)>,
     failed: bool,
     rejection: Option<Error>,
     events: Vec<Event>,
@@ -1302,6 +1516,9 @@ impl Write<'_> {
         self.transaction
             .open_table(definition(T::NAME))?
             .insert(key.as_slice(), encoded.as_slice())?;
+        if PROJECTION_KEY_TABLES.contains(&T::NAME) {
+            self.changed_keys.push((T::NAME, key));
+        }
         Ok(())
     }
 
@@ -1328,8 +1545,13 @@ impl Write<'_> {
             Ok(true)
         })();
         self.dirty |= matches!(result, Ok(true));
-        if matches!(result, Ok(true)) && !self.changed.contains(&T::NAME) {
-            self.changed.push(T::NAME);
+        if matches!(result, Ok(true)) {
+            if !self.changed.contains(&T::NAME) {
+                self.changed.push(T::NAME);
+            }
+            if PROJECTION_KEY_TABLES.contains(&T::NAME) {
+                self.changed_keys.push((T::NAME, key.to_vec()));
+            }
         }
         self.failed |= result.is_err();
         result
@@ -3170,11 +3392,21 @@ mod tests {
             .unwrap();
 
         let held = store.snapshot().unwrap();
-        store.reclaim().unwrap().wait().unwrap();
+        assert_eq!(store.active_snapshots(), 1);
+        assert!(!store.reclaim_compacted().unwrap().wait().unwrap());
         let after_skipped_reclaim = std::fs::metadata(&path).unwrap().len();
         assert!(after_skipped_reclaim >= high_water);
 
+        let metrics_before = store.storage_metrics().unwrap();
+        assert_eq!(metrics_before.active_snapshots, 1);
+        assert_eq!(metrics_before.max_snapshots, Options::core().max_snapshots);
+        assert!(metrics_before.committed_writes >= 2);
+        assert_eq!(metrics_before.physical_bytes, after_skipped_reclaim);
+        assert!(metrics_before.estimated_reclaimable_bytes > 0);
+        assert!(metrics_before.table_bytes.contains_key(Blob::NAME));
+
         drop(held);
+        assert_eq!(store.active_snapshots(), 0);
 
         store
             .submit(|tx| tx.put::<Blob>(&(34, b"after-snapshot".to_vec())))
@@ -3184,9 +3416,13 @@ mod tests {
         let after_ordinary_write = std::fs::metadata(&path).unwrap().len();
         assert!(after_ordinary_write > high_water / 2);
 
-        store.reclaim().unwrap().wait().unwrap();
+        assert!(store.reclaim_compacted().unwrap().wait().unwrap());
         let after_explicit_reclaim = std::fs::metadata(&path).unwrap().len();
         assert!(after_explicit_reclaim < after_ordinary_write / 2);
+        let metrics_after = store.storage_metrics().unwrap();
+        assert_eq!(metrics_after.active_snapshots, 0);
+        assert_eq!(metrics_after.physical_bytes, after_explicit_reclaim);
+        assert!(metrics_after.physical_bytes < metrics_before.physical_bytes);
         assert_eq!(
             store
                 .snapshot()
@@ -3200,5 +3436,123 @@ mod tests {
 
         store.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn projection_observer_runs_before_commit_and_event_observers_with_scoped_keys() {
+        const PROJ_CATALOG: Catalog = Catalog::new(
+            1,
+            &[
+                TableDeclaration::of::<crate::resources::ShellTable>(),
+                TableDeclaration::of::<Other>(),
+            ],
+        );
+        let store = Store::disposable(
+            Options {
+                cache_bytes: 1024 * 1024,
+                queue_capacity: 4,
+                max_snapshots: 8,
+            },
+            PROJ_CATALOG,
+            Metadata::new([8; 16], 1),
+        )
+        .unwrap();
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let observed_keys = Arc::new(std::sync::Mutex::new(Vec::<(
+            Vec<&'static str>,
+            Vec<(&'static str, Vec<u8>)>,
+            usize,
+        )>::new()));
+
+        let order_proj = Arc::clone(&order);
+        let keys_proj = Arc::clone(&observed_keys);
+        store.observe_projections(move |changed, changed_keys, events| {
+            order_proj.lock().unwrap().push("project");
+            keys_proj
+                .lock()
+                .unwrap()
+                .push((changed.to_vec(), changed_keys.to_vec(), events.len()));
+            true
+        });
+        let order_commit = Arc::clone(&order);
+        store.observe_commits(move |_| {
+            order_commit.lock().unwrap().push("committed");
+            true
+        });
+        let order_event = Arc::clone(&order);
+        store.observe_events(move |_| {
+            order_event.lock().unwrap().push("notify");
+            true
+        });
+
+        let shell = crate::resources::Shell {
+            id: "shl_proj_1".into(),
+            session_id: None,
+            pid: 1234,
+            process_started: None,
+            owner_pid: 1,
+            owner_started: "now".into(),
+            notice_pending: 0,
+            time_created: 10,
+            time_lost: None,
+            start_seq: -1,
+        };
+        let expected_shell_key = crate::resources::ShellTable::primary_key(&shell);
+        let shell_for_put = shell.clone();
+        store
+            .submit(move |tx| {
+                tx.put::<crate::resources::ShellTable>(&shell_for_put)?;
+                tx.put::<Other>(&42)?;
+                tx.record_event(crate::session::Event {
+                    id: "evt_proj_1".into(),
+                    aggregate_id: "ses_1".into(),
+                    seq: 1,
+                    created: 10,
+                    type_: "session.updated.1".into(),
+                    data: ycoding_schema::JsonValue::Null,
+                });
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["project", "committed", "notify"]
+        );
+
+        let delete_key = expected_shell_key.clone();
+        store
+            .submit(move |tx| {
+                assert!(tx.delete::<crate::resources::ShellTable>(&delete_key)?);
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["project", "committed", "notify", "project", "committed"]
+        );
+
+        let recorded = observed_keys.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].1,
+            vec![(
+                crate::resources::ShellTable::NAME,
+                expected_shell_key.clone()
+            )]
+        );
+        assert_eq!(recorded[0].2, 1);
+        assert_eq!(
+            recorded[1].1,
+            vec![(crate::resources::ShellTable::NAME, expected_shell_key)]
+        );
+        assert_eq!(recorded[1].2, 0);
+        drop(recorded);
+
+        store.shutdown().unwrap();
     }
 }

@@ -157,6 +157,34 @@ async fn list_is_workspace_scoped_and_filters_archived_threads() {
 }
 
 #[compio::test]
+async fn list_ends_on_a_full_page_without_a_next_cursor() {
+    let roots = (0..50)
+        .map(|index| {
+            let mut root = info();
+            root["id"] = json!(format!("ses_full_page_{index:02}"));
+            root
+        })
+        .collect::<Vec<_>>();
+    let runtime = Script::new(vec![
+        (
+            "session.list",
+            Scope::Machine,
+            json!({"query":{"directory":CWD,"parentID":null,"background":"exclude","order":"desc","limit":50}}),
+            Ok(json!({"data":roots,"cursor":{}})),
+        ),
+        ("session.active", Scope::Machine, json!({}), Ok(json!({}))),
+    ]);
+    let value = runtime
+        .run("thread/list", json!({"limit":100}))
+        .await
+        .unwrap();
+    assert_eq!(value["data"].as_array().unwrap().len(), 50);
+    assert_eq!(value["data"][49]["id"], "ses_full_page_49");
+    assert_eq!(value["nextCursor"], Value::Null);
+    assert!(runtime.0.lock().unwrap().is_empty());
+}
+
+#[compio::test]
 async fn read_and_resume_reconcile_the_same_persisted_thread_without_waking() {
     let mut snapshot = session(
         "session.snapshot",

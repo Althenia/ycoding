@@ -156,6 +156,7 @@ pub(crate) fn summary_in(
     let last = last_step.as_ref().or(last_any.as_ref());
     provider_request::Summary::decode(
         &ObjectEncoder::new()
+            .field("scope", &JsonValue::String("session".into()))
             .field("logical", &sum(|row| row.logical))
             .field("physical", &sum(|row| row.physical))
             .field("helpers", &sum(|row| row.helpers))

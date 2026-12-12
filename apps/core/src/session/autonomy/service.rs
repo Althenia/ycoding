@@ -188,9 +188,13 @@ impl Service {
     }
 
     pub fn get(&self, id: &session::Id) -> Result<State, Error> {
-        let mut state = self.snapshot(id)?.state;
-        state.defer = self.family_deferred(id)?;
-        state.execution = self.family_execution(id)?;
+        let snapshot = self.client.snapshot()?;
+        let row = snapshot
+            .get::<SessionTable>(&key(id.as_lossless()))?
+            .ok_or_else(|| Error::NotFound(id.clone()))?;
+        let mut state = State::read(row.autonomy.as_ref());
+        state.defer = super::defer::deferred_in(&snapshot, id)?;
+        state.execution = super::defer::execution_in(&snapshot, id)?;
         Ok(state)
     }
 

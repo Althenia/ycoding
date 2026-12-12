@@ -30,12 +30,15 @@ impl Read {
         path: &str,
         context: &Context,
     ) -> Result<(Target, bool), Failure> {
-        let target = self
-            .paths
-            .resolve(path, true)
+        let paths = self.paths.clone();
+        let path_owned = path.to_owned();
+        let target = crate::exec::spawn_blocking(move || paths.resolve(&path_owned, true))
+            .await
+            .map_err(|error| Failure::message(error.to_string()))?
             .map_err(|error| Failure::message(error.to_string()))?;
         target.authorize_external(&self.policy, context).await?;
-        let info = fs::metadata(&target.mutation.canonical)
+        let info = crate::exec::fs::stat(&target.mutation.canonical)
+            .await
             .map_err(|error| Failure::message(error.to_string()))?;
         if !info.is_file() && !info.is_dir() {
             return Err(Failure::message(format!(
@@ -80,11 +83,18 @@ impl Tool for Read {
                         Failure::Cancelled | Failure::Defect(_) => error,
                         _ => Failure::message(format!("Unable to read {path}")),
                     })?;
-            let output = if directory {
-                read_filesystem::list(&target.mutation.canonical, page, self.collator.as_ref())
-            } else {
-                read_filesystem::read(&target.mutation.canonical, &target.mutation.resource, page)
-            }
+            let canonical = target.mutation.canonical.clone();
+            let resource = target.mutation.resource.clone();
+            let collator = self.collator.clone();
+            let output = crate::exec::spawn_blocking(move || {
+                if directory {
+                    read_filesystem::list(&canonical, page, collator.as_ref())
+                } else {
+                    read_filesystem::read(&canonical, &resource, page)
+                }
+            })
+            .await
+            .map_err(|_| Failure::message(format!("Unable to read {path}")))?
             .map_err(|error| match error {
                 ReadError::Binary(_) | ReadError::MediaLimit(_) => {
                     Failure::message(error.to_string())
@@ -93,31 +103,33 @@ impl Tool for Read {
             })?;
             if target.external.is_none() {
                 let start = if directory {
-                    target.mutation.canonical.as_path()
+                    target.mutation.canonical.clone()
                 } else {
-                    target.mutation.canonical.parent().unwrap()
+                    target.mutation.canonical.parent().unwrap().to_path_buf()
                 };
-                if let Ok(paths) =
-                    filesystem::util::up(&["AGENTS.md"], start, Some(&self.paths.directory))
-                {
-                    let paths = paths
-                        .into_iter()
-                        .map(fs::canonicalize)
-                        .collect::<Result<Vec<_>, _>>();
-                    let paths = paths
+                let directory_root = self.paths.directory.clone();
+                let paths = crate::exec::spawn_blocking(move || {
+                    filesystem::util::up(&["AGENTS.md"], &start, Some(&directory_root))
                         .ok()
+                        .and_then(|paths| {
+                            paths
+                                .into_iter()
+                                .map(fs::canonicalize)
+                                .collect::<Result<Vec<_>, _>>()
+                                .ok()
+                        })
                         .map(|paths| {
                             paths
                                 .into_iter()
-                                .filter(|path| {
-                                    path.parent() != Some(self.paths.directory.as_path())
-                                })
+                                .filter(|path| path.parent() != Some(directory_root.as_path()))
                                 .collect::<Vec<_>>()
                         })
-                        .unwrap_or_default();
-                    if !paths.is_empty() {
-                        let _ = self.instructions.load(context.clone(), paths).await;
-                    }
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+                if !paths.is_empty() {
+                    let _ = self.instructions.load(context.clone(), paths).await;
                 }
             }
             let mut content = vec![];

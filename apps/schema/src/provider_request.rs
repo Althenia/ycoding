@@ -18,6 +18,7 @@ crate::schema::record_type!(ReceivedOutput { estimated_tokens: PositiveInt => "e
 literal_type!(Invalidation["first-request","compaction-reset","model-switched","model-variant-switched","stable-hit","prefix-changed","system-prefix-changed","tool-prefix-changed","below-minimum","provider-not-reported","cache-disabled","retry-fallback"]);
 literal_type!(Continuation["full","continued","fallback"]);
 literal_type!(CostProvenance["recorded","current_catalog"]);
+literal_type!(Scope["session","family","backend"]);
 literal_type!(ReportGroup["model","hour","day","month","session","project","agent","provider","provider-profile-model","provider-model","model-id","profile","prompt","task"]);
 mod dimensions;
 pub use dimensions::{Attribution, ReportDimensions};
@@ -143,6 +144,7 @@ pub struct ReportMetrics {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
+    pub scope: Option<Scope>,
     pub logical: NonNegativeInt,
     pub physical: NonNegativeInt,
     pub helpers: NonNegativeInt,
@@ -556,6 +558,7 @@ impl DomainDecode for Summary {
             domain::bounded_string(&x.encode(), 8, 8, &p.key("latestNamespace"))?;
         }
         Ok(Self {
+            scope: o.optional("scope")?,
             logical: o.field("logical")?,
             physical: o.field("physical")?,
             helpers: o.field("helpers")?,
@@ -577,6 +580,7 @@ impl DomainDecode for Summary {
 impl DomainEncode for Summary {
     fn encode(&self) -> JsonValue {
         ObjectEncoder::new()
+            .optional("scope", &self.scope)
             .field("logical", &self.logical)
             .field("physical", &self.physical)
             .field("helpers", &self.helpers)

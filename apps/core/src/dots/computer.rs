@@ -931,8 +931,37 @@ impl Control {
             }
         };
         if let Some((id, started, sender)) = spawned {
+            struct RefreshCleanup {
+                control: Control,
+                id: u64,
+                sender: watch::Sender<Option<ComputerStatus>>,
+                settled: bool,
+            }
+            impl Drop for RefreshCleanup {
+                fn drop(&mut self) {
+                    if !self.settled {
+                        {
+                            let mut state = self.control.lock();
+                            if state
+                                .refreshing
+                                .as_ref()
+                                .is_some_and(|refresh| refresh.id == self.id)
+                            {
+                                state.refreshing = None;
+                            }
+                        }
+                        let _ = self.sender.send_replace(Some(ComputerStatus::failure()));
+                    }
+                }
+            }
             let this = self.clone();
-            crate::exec::spawn(async move {
+            let mut guard = RefreshCleanup {
+                control: this.clone(),
+                id,
+                sender,
+                settled: false,
+            };
+            let task = async move {
                 let observation = this.observe(&owner).await;
                 let current = this.lock().generation;
                 let status = if started == current {
@@ -940,17 +969,25 @@ impl Control {
                 } else {
                     observation.status
                 };
-                let _ = sender.send_replace(Some(status));
-                let mut state = this.lock();
-                if state
-                    .refreshing
-                    .as_ref()
-                    .is_some_and(|refresh| refresh.id == id)
                 {
-                    state.refreshing = None;
+                    let mut state = this.lock();
+                    if state
+                        .refreshing
+                        .as_ref()
+                        .is_some_and(|refresh| refresh.id == id)
+                    {
+                        state.refreshing = None;
+                    }
                 }
-            })
-            .detach();
+                guard.settled = true;
+                let _ = guard.sender.send_replace(Some(status));
+            };
+            match crate::exec::try_spawn(task) {
+                Ok(handle) => handle.detach(),
+                Err(error) => {
+                    tracing::warn!(error = %error, "computer refresh dispatch rejected");
+                }
+            }
         }
         wait(flight).await
     }
@@ -1287,16 +1324,42 @@ impl Control {
             }
         };
         if let Some(sender) = spawned {
+            struct ChangeCleanup {
+                control: Control,
+                key: String,
+                sender: watch::Sender<Option<ComputerStatus>>,
+                settled: bool,
+            }
+            impl Drop for ChangeCleanup {
+                fn drop(&mut self) {
+                    if !self.settled {
+                        self.control.lock().changing.remove(&self.key);
+                        let _ = self.sender.send_replace(Some(ComputerStatus::failure()));
+                    }
+                }
+            }
             let this = self.clone();
-            crate::exec::spawn(async move {
+            let mut guard = ChangeCleanup {
+                control: this.clone(),
+                key: key.clone(),
+                sender,
+                settled: false,
+            };
+            let task = async move {
                 let status = this
                     .run(&owner, operation)
                     .await
                     .unwrap_or_else(unavailable);
                 this.lock().changing.remove(&key);
-                let _ = sender.send_replace(Some(status));
-            })
-            .detach();
+                guard.settled = true;
+                let _ = guard.sender.send_replace(Some(status));
+            };
+            match crate::exec::try_spawn(task) {
+                Ok(handle) => handle.detach(),
+                Err(error) => {
+                    tracing::warn!(error = %error, "computer change dispatch rejected");
+                }
+            }
         }
         wait(flight).await
     }

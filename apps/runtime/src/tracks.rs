@@ -1,15 +1,12 @@
 use crate::{
     Core,
-    connection::event_streams::{event_record, item_type},
+    connection::event_streams::{event_record_async, item_type},
     convert, log,
 };
 use maitake_sync::WaitQueue;
 use prost::{Message, Name};
 use see::sync as watch;
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 use ycoding_core::{
     event_feed::{Data, Item, Payload, Scope},
     ycoding_schema::{
@@ -362,9 +359,13 @@ fn populate_session_context(
     let Ok(id) = session::Id::new(session_id) else {
         return;
     };
-    let Ok(Some(info)) = core.sessions.get(&id) else {
+    let Ok(snapshot) = core.sessions.index_snapshot() else {
         return;
     };
+    let Some(entry) = snapshot.get(id.as_lossless()) else {
+        return;
+    };
+    let info = &entry.info;
     if notice.title.is_none() {
         notice.title = sanitize_title(&convert::readable(&info.title)).map(|t| convert::text(&t));
     }
@@ -387,37 +388,28 @@ fn populate_session_context(
             notice.parent_id = bounded_string(&parent_str, 128);
         }
         if notice.root_session_id.is_none() {
-            notice.root_session_id = resolve_root_id(core, parent);
+            notice.root_session_id = resolve_root_id(&snapshot, parent);
         }
     } else if notice.root_session_id.is_none() {
         notice.root_session_id = bounded_string(session_id, 128);
     }
 }
 
-fn resolve_root_id(core: &Core, start: &session::Id) -> Option<String> {
-    let mut current = start.clone();
-    let mut seen = BTreeSet::new();
-    for _ in 0..32 {
-        let current_str = convert::readable(current.as_lossless());
-        if !seen.insert(current_str.clone()) {
-            return None;
-        }
-        match core.sessions.get(&current) {
-            Ok(Some(info)) => match info.parent_id {
-                Some(parent) => current = parent,
-                None => return bounded_string(&current_str, 128),
-            },
-            _ => return bounded_string(&current_str, 128),
-        }
+fn resolve_root_id(
+    snapshot: &ycoding_core::session::index::SessionIndexSnapshot,
+    start: &session::Id,
+) -> Option<String> {
+    if let Some(root) = snapshot.root_id_of(start.as_lossless()) {
+        return bounded_string(&convert::readable(root), 128);
     }
-    None
+    bounded_string(&convert::readable(start.as_lossless()), 128)
 }
 
-pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5::EventRecord> {
+fn build_index_notice(item: &Item) -> Option<(String, i64, v5::IndexNotice, Option<String>)> {
     use v5::IndexNoticeKind as Kind;
     use v5::IndexSessionState as State;
 
-    let (event_id, created_ms, notice) = match &item.payload {
+    let (event_id, created_ms, notice, session_id) = match &item.payload {
         Payload::Durable(event) => {
             let type_ = event.type_.as_str()?;
             let session_id = convert::readable(&event.aggregate_id);
@@ -519,8 +511,12 @@ pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5:
                 }
                 _ => return None,
             }
-            populate_session_context(&mut notice, core, &session_id, remote);
-            (convert::readable(&event.id), event.created, notice)
+            (
+                convert::readable(&event.id),
+                event.created,
+                notice,
+                Some(session_id),
+            )
         }
         Payload::Ephemeral(event) => {
             let type_ = event.data.name();
@@ -841,14 +837,23 @@ pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5:
                 }
                 _ => return None,
             }
-            if let Some(session_id) = session_id {
-                populate_session_context(&mut notice, core, &session_id, remote);
-            }
-            (convert::readable(&event.id), event.created, notice)
+            (
+                convert::readable(&event.id),
+                event.created,
+                notice,
+                session_id,
+            )
         }
     };
+    Some((event_id, created_ms, notice, session_id))
+}
 
-    Some(v5::EventRecord {
+fn encode_index_notice(
+    event_id: String,
+    created_ms: i64,
+    notice: v5::IndexNotice,
+) -> v5::EventRecord {
+    v5::EventRecord {
         event_id,
         created_ms,
         durable: None,
@@ -856,7 +861,15 @@ pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5:
             type_name: v5::IndexNotice::full_name(),
             payload: notice.encode_to_vec(),
         },
-    })
+    }
+}
+
+pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5::EventRecord> {
+    let (event_id, created_ms, mut notice, session_id) = build_index_notice(item)?;
+    if let Some(session_id) = session_id {
+        populate_session_context(&mut notice, core, &session_id, remote);
+    }
+    Some(encode_index_notice(event_id, created_ms, notice))
 }
 
 fn event_batch_frame(
@@ -931,7 +944,7 @@ async fn owner_matches(core: &Core, session_id: &session::Id, owner: &session::I
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_session_live_track(
-    publisher: TrackPublisher,
+    request: ycoding_moq::TrackRequest,
     core: Core,
     session_id: session::Id,
     connection_epoch: String,
@@ -948,15 +961,20 @@ pub(crate) async fn run_session_live_track(
     let source_epoch_lossless = LosslessString::from(source_epoch.as_str());
     let wake = Arc::new(WaitQueue::new());
     let notify = wake.clone();
-    let Ok((subscriber, _)) =
-        core.events
-            .subscribe_with_watermark(Scope::Session(session_id.clone()), None, move || {
-                notify.wake()
-            })
-    else {
-        publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
+    let Ok((subscriber, _)) = core.events.subscribe_with_watermark_lossy(
+        Scope::Session(session_id.clone()),
+        None,
+        move || notify.wake(),
+    ) else {
+        request.reject(
+            ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST,
+            "subscriber unavailable",
+        );
         return;
     };
+    // The feed subscription exists before SUBSCRIBE_OK, so a snapshot read after the client sees
+    // the track accepted covers every event the track does not deliver.
+    let publisher = request.accept(1);
     let mut next_ordinal = 1u64;
     let mut subgroups: HashMap<LiveLane, SubgroupPublisher> = HashMap::new();
 
@@ -988,7 +1006,13 @@ pub(crate) async fn run_session_live_track(
                     let Some(lane) = classify_live(&item) else {
                         continue;
                     };
-                    let record = match event_record(&item, &source_epoch_lossless, Some(&core)) {
+                    let record = match event_record_async(
+                        item.clone(),
+                        source_epoch_lossless.clone(),
+                        Some(core.clone()),
+                    )
+                    .await
+                    {
                         Ok(Some(record)) => record,
                         Ok(None) => continue,
                         Err(error) => {
@@ -1021,6 +1045,16 @@ pub(crate) async fn run_session_live_track(
                                 record,
                             );
                             if !publisher.send(bytes) {
+                                tracing::info!(
+                                    connection = %connection_epoch,
+                                    track = %track_name,
+                                    cause = "track_backpressure",
+                                    "session live track ended because outbound queue rejected a durable frame"
+                                );
+                                for (_, delta) in subgroups.drain() {
+                                    delta.finish();
+                                }
+                                publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
                                 return;
                             }
                             if let Some(reason) = terminal_lifecycle(&item) {
@@ -1045,8 +1079,15 @@ pub(crate) async fn run_session_live_track(
                                     entry.into_mut()
                                 }
                                 std::collections::hash_map::Entry::Vacant(entry) => {
+                                    // A full command queue drops only this droppable delta; the
+                                    // next durable send reports the backpressure as
+                                    // TOO_FAR_BEHIND. Returning here would end the track with a
+                                    // graceful TRACK_ENDED and the client would never resync.
                                     let Ok(sub_pub) = publisher.open_subgroup(2) else {
-                                        return;
+                                        if publisher.is_closed() {
+                                            return;
+                                        }
+                                        continue;
                                     };
                                     entry.insert(sub_pub)
                                 }
@@ -1151,6 +1192,13 @@ pub(crate) async fn run_index_track(
                         record,
                     );
                     if !publisher.send(bytes) {
+                        tracing::info!(
+                            connection = %connection_epoch,
+                            track = "index",
+                            cause = "track_backpressure",
+                            "index track ended because outbound queue rejected a frame"
+                        );
+                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
                         return;
                     }
                 }
@@ -1218,11 +1266,11 @@ pub(crate) async fn run_session_log_track(
         remote_owner,
         stop,
         |core, session_id, notify| {
-            core.events
-                .subscribe_with_watermark(Scope::Session(session_id.clone()), None, move || {
-                    notify.wake()
-                })
-                .map(|(sub, _)| sub)
+            core.events.subscribe_durable_only(
+                Scope::Session(session_id.clone()),
+                None,
+                move || notify.wake(),
+            )
         },
     )
     .await;
@@ -1364,6 +1412,13 @@ async fn run_session_log_track_with_subscribe<S>(
                         event_record,
                     );
                     if !publisher.send(bytes) {
+                        tracing::info!(
+                            connection = %connection_epoch,
+                            track = %track_name,
+                            cause = "track_backpressure",
+                            "session log track ended because outbound queue rejected a frame"
+                        );
+                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
                         return;
                     }
                     next = Some(entry.seq);
@@ -1399,6 +1454,13 @@ async fn run_session_log_track_with_subscribe<S>(
                         synced_record,
                     );
                     if !publisher.send(bytes) {
+                        tracing::info!(
+                            connection = %connection_epoch,
+                            track = %track_name,
+                            cause = "track_backpressure",
+                            "session log track ended because outbound queue rejected a synced frame"
+                        );
+                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
                         return;
                     }
                     hydrated = true;
@@ -1789,6 +1851,145 @@ mod tests {
                 "status={status}"
             );
         }
+    }
+
+    #[compio::test]
+    async fn index_notice_enriches_root_and_child_from_session_index_snapshot() {
+        use ycoding_core::{
+            ycoding_schema::{location, project, schema::AbsolutePath},
+            ycoding_store::{project as store_project, session::NewEvent},
+        };
+
+        let (core, store) = test_core();
+        store
+            .submit(|tx| {
+                store_project::ProjectTable::insert(
+                    tx,
+                    &store_project::Project {
+                        id: "prj_test".into(),
+                        worktree: "/synthetic".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let project = project::Id::new("prj_test").unwrap();
+        let location = location::Ref {
+            directory: AbsolutePath::new("/synthetic").unwrap(),
+            workspace_id: None,
+        };
+        let root_id = session::Id::new("ses_root_idx").unwrap();
+        let child_id = session::Id::new("ses_child_idx").unwrap();
+        core.sessions
+            .create(NewEvent {
+                id: "evt_root_create".into(),
+                aggregate_id: root_id.as_lossless().clone(),
+                created: 1_000,
+                type_: "session.created.2".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", &root_id)
+                    .field("projectID", &project)
+                    .field("scope", &session::Scope::Bound)
+                    .field("location", &location)
+                    .field("title", &LosslessString::from("Root Title"))
+                    .field("created", &1_000.0)
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        core.sessions
+            .create(NewEvent {
+                id: "evt_child_create".into(),
+                aggregate_id: child_id.as_lossless().clone(),
+                created: 2_000,
+                type_: "session.created.2".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", &child_id)
+                    .field("projectID", &project)
+                    .field("scope", &session::Scope::Bound)
+                    .field("location", &location)
+                    .field("parentID", &root_id)
+                    .field("title", &LosslessString::from("Child Title"))
+                    .field("created", &2_000.0)
+                    .finish(),
+            })
+            .await
+            .unwrap();
+
+        let child_started = Item {
+            position: 10,
+            payload: Payload::Durable(Event {
+                id: "evt_child_started".into(),
+                aggregate_id: child_id.as_lossless().clone(),
+                seq: 2,
+                created: 3_000,
+                type_: "session.execution.started.1".into(),
+                data: JsonValue::Null,
+            }),
+        };
+        let local_record = index_notice(&child_started, &core, false).unwrap();
+        assert!(validate_binary("ycoding.v5.IndexNotice", &local_record.event.payload).is_ok());
+        let local = v5::IndexNotice::decode(local_record.event.payload.as_slice()).unwrap();
+        assert_eq!(local.session_id.as_deref(), Some("ses_child_idx"));
+        assert_eq!(local.title, Some(convert::text("Child Title")));
+        assert_eq!(local.directory, Some(convert::text("/synthetic")));
+        assert_eq!(local.parent_id.as_deref(), Some("ses_root_idx"));
+        assert_eq!(local.root_session_id.as_deref(), Some("ses_root_idx"));
+
+        let remote_record = index_notice(&child_started, &core, true).unwrap();
+        let remote = v5::IndexNotice::decode(remote_record.event.payload.as_slice()).unwrap();
+        assert!(remote.directory.is_none());
+        assert_eq!(remote.root_session_id.as_deref(), Some("ses_root_idx"));
+
+        let root_started = Item {
+            position: 11,
+            payload: Payload::Durable(Event {
+                id: "evt_root_started".into(),
+                aggregate_id: root_id.as_lossless().clone(),
+                seq: 2,
+                created: 3_100,
+                type_: "session.execution.started.1".into(),
+                data: JsonValue::Null,
+            }),
+        };
+        let root_record = index_notice(&root_started, &core, false).unwrap();
+        let root = v5::IndexNotice::decode(root_record.event.payload.as_slice()).unwrap();
+        assert!(root.parent_id.is_none());
+        assert_eq!(root.root_session_id.as_deref(), Some("ses_root_idx"));
+
+        let missing = Item {
+            position: 12,
+            payload: Payload::Durable(Event {
+                id: "evt_missing_del".into(),
+                aggregate_id: "ses_missing_idx".into(),
+                seq: 9,
+                created: 3_200,
+                type_: "session.deleted.2".into(),
+                data: JsonValue::Null,
+            }),
+        };
+        let missing_record = index_notice(&missing, &core, false).unwrap();
+        let missing_notice =
+            v5::IndexNotice::decode(missing_record.event.payload.as_slice()).unwrap();
+        assert_eq!(
+            missing_notice.session_id.as_deref(),
+            Some("ses_missing_idx")
+        );
+        assert!(missing_notice.title.is_none());
+        assert!(missing_notice.root_session_id.is_none());
+
+        store.shutdown().unwrap();
     }
 
     #[compio::test]

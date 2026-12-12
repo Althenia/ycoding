@@ -250,7 +250,7 @@ fn async_primitives_baseline() {
                             assert_eq!(broadcast_rx.try_recv().unwrap(), value);
                         }
                         "watch" => {
-                            watch_tx.send_replace(value);
+                            let _ = watch_tx.send_replace(value);
                             assert_eq!(*watch_rx.borrow_and_update(), value);
                         }
                         "notify" => {

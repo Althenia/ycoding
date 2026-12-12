@@ -68,7 +68,7 @@ export function subagentMetrics(modelLabel: string | undefined, economics: Subag
     { key: "model", label: "Model", value: modelLabel },
     { key: "speed", label: "Speed", value: economics?.speed?.label },
     { key: "tokens", label: "Tokens (inclusive)", value: economics?.accounting === undefined ? undefined : count(tokenCount(economics.accounting.total.tokens)) },
-    { key: "cache", label: "Cache", value: cache },
+    { key: "cache", label: "Step cache", value: cache },
     { key: "cost", label: "Cost (inclusive)", value: economics?.accounting === undefined ? undefined : inclusiveCostText(economics.accounting, economics.accountingUnavailable) },
     { key: "context", label: "Context", value: economics?.contextTotal === undefined ? undefined : `${count(economics.contextTotal)} / ${economics.contextLimit === undefined ? "unreported" : count(economics.contextLimit)}` },
   ].flatMap((metric) => metric.value === undefined ? [] : [{ key: metric.key, label: metric.label, value: metric.value }])

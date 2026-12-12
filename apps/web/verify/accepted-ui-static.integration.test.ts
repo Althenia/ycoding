@@ -280,7 +280,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await h.wait(`document.querySelector('.team-view__usage .team-view__meter')`)
       expect(h.relay.requests.find((request) => request.operation === "session.subagent.list")?.sessionID).toBe("ses_a")
       expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view [role="region"] .team-view__group-heading h3')].map(item => item.textContent)`)).toEqual(["Shell processes", "Subagent tasks", "Side chats"])
-      expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view__usage dt')].map(item => item.textContent)`)).toEqual(["Tokens (inclusive)", "Cost (inclusive)", "Context", "Cache"])
+      expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view__usage dt')].map(item => item.textContent)`)).toEqual(["Tokens (inclusive)", "Cost (inclusive)", "Context", "Step cache"])
       if (width < 768) await h.page.pressEscape()
       else await h.page.evaluate(`document.querySelector('[aria-label="Close Session companion"]').click()`)
       const nav = width < 768 ? ".bottom-nav" : ".activity-bar"

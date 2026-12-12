@@ -144,8 +144,32 @@ struct WatcherOwner {
     _native: Option<Mutex<Box<dyn Watcher + Send>>>,
     _directory: Option<DirectoryWatcher>,
 }
+enum DirectoryEvent {
+    Notify(notify::Result<notify::Event>),
+    Disconnected,
+    Stop,
+}
+
+struct BackendSender(std::sync::mpsc::Sender<DirectoryEvent>);
+
+impl BackendSender {
+    fn send(
+        &self,
+        event: notify::Result<notify::Event>,
+    ) -> Result<(), std::sync::mpsc::SendError<DirectoryEvent>> {
+        self.0.send(DirectoryEvent::Notify(event))
+    }
+}
+
+impl Drop for BackendSender {
+    fn drop(&mut self) {
+        let _ = self.0.send(DirectoryEvent::Disconnected);
+    }
+}
+
 struct DirectoryWatcher {
     stop: std::sync::mpsc::Sender<()>,
+    wake_stop: std::sync::mpsc::Sender<DirectoryEvent>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 const KERNEL_RECURSIVE_WATCH: bool = cfg!(any(target_os = "macos", windows));
@@ -320,7 +344,8 @@ fn initialize(input: &Input) -> io::Result<Arc<Entry>> {
 
 struct DirectorySetup {
     watcher: Box<dyn Watcher + Send>,
-    events: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    sender: std::sync::mpsc::Sender<DirectoryEvent>,
+    events: std::sync::mpsc::Receiver<DirectoryEvent>,
     known: HashSet<PathBuf>,
     watched: HashSet<PathBuf>,
     recursive: bool,
@@ -335,9 +360,10 @@ fn setup_directory<W: Watcher + Send + 'static>(
     recursive: bool,
 ) -> io::Result<DirectorySetup> {
     let (sender, events) = std::sync::mpsc::channel();
+    let backend = BackendSender(sender.clone());
     let mut watcher = W::new(
         move |event| {
-            let _ = sender.send(event);
+            let _ = backend.send(event);
         },
         config,
     )
@@ -372,6 +398,7 @@ fn setup_directory<W: Watcher + Send + 'static>(
     };
     Ok(DirectorySetup {
         watcher: Box::new(watcher),
+        sender,
         events,
         known,
         watched,
@@ -416,6 +443,7 @@ fn spawn_directory_watcher(
     mut setup: DirectorySetup,
 ) -> DirectoryWatcher {
     let (stop, stopping) = std::sync::mpsc::channel();
+    let wake_stop = setup.sender.clone();
     let input = input.clone();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let worker = std::thread::spawn(move || {
@@ -447,19 +475,21 @@ fn spawn_directory_watcher(
                 if stop_requested(&stopping) {
                     break;
                 }
-                let error = match setup.events.recv_timeout(Duration::from_millis(100)) {
-                    Ok(Ok(event)) => {
+                let error = match setup.events.recv() {
+                    Ok(DirectoryEvent::Stop) => break,
+                    Ok(DirectoryEvent::Notify(Ok(event))) => {
                         match process_directory_event(&input, &mut setup, &subscribers, event) {
                             Ok(()) => continue,
                             Err(error) => error,
                         }
                     }
-                    Ok(Err(error)) => backend_error(error),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "Watcher backend event channel closed",
-                    ),
+                    Ok(DirectoryEvent::Notify(Err(error))) => backend_error(error),
+                    Ok(DirectoryEvent::Disconnected) | Err(std::sync::mpsc::RecvError) => {
+                        io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "Watcher backend event channel closed",
+                        )
+                    }
                 };
                 if !stop_requested(&stopping) {
                     subscribers
@@ -473,6 +503,7 @@ fn spawn_directory_watcher(
     });
     DirectoryWatcher {
         stop,
+        wake_stop,
         worker: Some(worker),
     }
 }
@@ -480,6 +511,7 @@ fn spawn_directory_watcher(
 impl Drop for DirectoryWatcher {
     fn drop(&mut self) {
         let _ = self.stop.send(());
+        let _ = self.wake_stop.send(DirectoryEvent::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -979,17 +1011,28 @@ mod tests {
         }
     }
 
+    fn controlled_channel() -> (
+        super::BackendSender,
+        mpsc::Sender<super::DirectoryEvent>,
+        mpsc::Receiver<super::DirectoryEvent>,
+    ) {
+        let (sender, events) = mpsc::channel();
+        (super::BackendSender(sender.clone()), sender, events)
+    }
+
     fn controlled_directory(
         input: &Input,
         inventory_pending: bool,
         recursive: bool,
-        events: mpsc::Receiver<notify::Result<notify::Event>>,
+        sender: mpsc::Sender<super::DirectoryEvent>,
+        events: mpsc::Receiver<super::DirectoryEvent>,
     ) -> Arc<super::Entry> {
         let subscribers = Arc::new(Mutex::new(Subscribers::default()));
         let setup = super::DirectorySetup {
             watcher: Box::new(
                 PollWatcher::new(|_: notify::Result<notify::Event>| {}, Config::default()).unwrap(),
             ),
+            sender,
             events,
             known: Default::default(),
             watched: Default::default(),
@@ -1027,11 +1070,11 @@ mod tests {
             ignore: vec![],
         };
         assert!(!input.path.exists());
-        let (backend, events) = mpsc::channel();
+        let (backend, sender, events) = controlled_channel();
         let mut subscription = tracing::subscriber::with_default(subscriber, || {
             service
                 .subscribe_with(input.clone(), |input| {
-                    Ok(controlled_directory(input, true, true, events))
+                    Ok(controlled_directory(input, true, true, sender, events))
                 })
                 .unwrap()
         });
@@ -1135,10 +1178,10 @@ mod tests {
             ignore: vec![],
         };
         let service = Service::new(true);
-        let (backend, events) = mpsc::channel();
+        let (backend, sender, events) = controlled_channel();
         let mut subscription = service
             .subscribe_with(input, |input| {
-                Ok(controlled_directory(input, false, false, events))
+                Ok(controlled_directory(input, false, false, sender, events))
             })
             .unwrap();
         let missing = root.join("missing");
@@ -1234,10 +1277,16 @@ mod tests {
                 ignore: vec![],
             };
             let service = Service::new(true);
-            let (backend, events) = mpsc::channel();
+            let (backend, sender, events) = controlled_channel();
             let mut subscription = service
                 .subscribe_with(input, |input| {
-                    Ok(controlled_directory(input, inventory_pending, true, events))
+                    Ok(controlled_directory(
+                        input,
+                        inventory_pending,
+                        true,
+                        sender,
+                        events,
+                    ))
                 })
                 .unwrap();
             drop(backend);
@@ -1268,10 +1317,10 @@ mod tests {
             ignore: vec![],
         };
         let service = Service::new(true);
-        let (backend, events) = mpsc::channel();
+        let (backend, sender, events) = controlled_channel();
         let mut first = service
             .subscribe_with(input.clone(), |input| {
-                Ok(controlled_directory(input, false, true, events))
+                Ok(controlled_directory(input, false, true, sender, events))
             })
             .unwrap();
         let mut second = service

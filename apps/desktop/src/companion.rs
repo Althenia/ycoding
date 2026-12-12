@@ -1101,6 +1101,25 @@ mod tests {
     }
 
     #[test]
+    fn context_usage_section_names_the_summary_scope() {
+        use serde_json::json;
+
+        assert_eq!(
+            reads::usage_label(&Ok(json!({"scope":"family"}))),
+            "Family usage"
+        );
+        assert_eq!(
+            reads::usage_label(&Ok(json!({"scope":"session"}))),
+            "Session usage"
+        );
+        assert_eq!(reads::usage_label(&Ok(json!({}))), "Session usage");
+        assert_eq!(
+            reads::usage_label(&Err(crate::workspace::INVALID_DATA)),
+            "Session usage"
+        );
+    }
+
+    #[test]
     fn step_cache_reports_only_the_latest_response_and_preserves_missing_ratios() {
         use serde_json::{Value, json};
 

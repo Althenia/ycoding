@@ -182,6 +182,7 @@ pub struct Connection {
     next_request: u64,
     subscriptions: BTreeMap<String, Subscription>,
     awaiting_subscription: BTreeMap<String, Pending>,
+    abandoned: VecDeque<Abandoned>,
     sending_subscriptions: BTreeMap<String, Subscription>,
     relay_clients: BTreeMap<String, (v5::SubscriptionSnapshot, u64)>,
     relay_identities: BTreeMap<String, (String, u64)>,
@@ -263,6 +264,13 @@ struct Pending {
     asset_count: Option<u64>,
     asset_metadata: Option<Rc<v5::AssetMetadataResult>>,
     asset_charge: u64,
+}
+
+/// A successful EVENTS Result the receiver declined; the producer still ends it with one StreamEnd.
+struct Abandoned {
+    subscription_id: String,
+    scope: v5::Scope,
+    is_log: bool,
 }
 
 struct Subscription {
@@ -1009,6 +1017,37 @@ impl Connection {
         Ok(decisions)
     }
 
+    /// Releases a successful EVENTS Result this receiver will not register. The producer still owns
+    /// `subscription_id`, so its later batches are dropped and its one StreamEnd retires the identity
+    /// instead of failing the connection.
+    pub fn abandon_subscription(&mut self, request_id: &str, subscription_id: Option<&str>) {
+        let Some(pending) = self.awaiting_subscription.remove(request_id) else {
+            return;
+        };
+        let Some(subscription_id) =
+            subscription_id.filter(|id| !self.subscriptions.contains_key(*id))
+        else {
+            return;
+        };
+        let is_log = self
+            .descriptor(pending.operation_id)
+            .is_ok_and(|descriptor| descriptor.diagnostic_name == "session.log");
+        self.abandoned.push_back(Abandoned {
+            subscription_id: subscription_id.to_owned(),
+            scope: pending.scope,
+            is_log,
+        });
+        if self.abandoned.len() > limits::SUBSCRIPTIONS as usize {
+            self.abandoned.pop_front();
+        }
+    }
+
+    fn abandoned(&self, subscription_id: &str) -> Option<&Abandoned> {
+        self.abandoned
+            .iter()
+            .find(|entry| entry.subscription_id == subscription_id)
+    }
+
     pub fn release_subscription(
         &mut self,
         subscription_id: &str,
@@ -1374,6 +1413,7 @@ impl Connection {
             next_request: 1,
             subscriptions: BTreeMap::new(),
             awaiting_subscription: BTreeMap::new(),
+            abandoned: VecDeque::new(),
             sending_subscriptions: BTreeMap::new(),
             relay_clients: BTreeMap::new(),
             relay_identities: BTreeMap::new(),
@@ -1878,10 +1918,21 @@ impl Connection {
         let forwarded = self.config.local_role == v5::PeerRole::Relay;
         match frame.body.take().ok_or(ProtocolError::Malformed)? {
             v5::frame::Body::StreamEnd(end) => {
-                let subscription = self
-                    .subscriptions
-                    .get(&end.subscription_id)
-                    .ok_or(ProtocolError::Malformed)?;
+                let Some(subscription) = self.subscriptions.get(&end.subscription_id) else {
+                    let index = self
+                        .abandoned
+                        .iter()
+                        .position(|entry| entry.subscription_id == end.subscription_id)
+                        .ok_or(ProtocolError::Malformed)?;
+                    self.abandoned.remove(index);
+                    self.consume_for(
+                        track_id,
+                        v5::LedgerClass::Event,
+                        frame.delivery_ordinal.ok_or(ProtocolError::Malformed)?,
+                        self.now,
+                    )?;
+                    return Ok(Vec::new());
+                };
                 if subscription.hydration.is_some()
                     || subscription.invalidated
                     || subscription.resync_required
@@ -2028,10 +2079,18 @@ impl Connection {
             }
             v5::frame::Body::EventBatch(batch) => {
                 self.valid_events(&batch, Direction::Receive)?;
-                let subscription = self
-                    .subscriptions
-                    .get(&batch.subscription_id)
-                    .ok_or(ProtocolError::Malformed)?;
+                let Some(subscription) = self.subscriptions.get(&batch.subscription_id) else {
+                    if self.abandoned(&batch.subscription_id).is_none() {
+                        return Err(ProtocolError::Malformed);
+                    }
+                    self.consume_for(
+                        track_id,
+                        v5::LedgerClass::Event,
+                        frame.delivery_ordinal.ok_or(ProtocolError::Malformed)?,
+                        self.now,
+                    )?;
+                    return Ok(Vec::new());
+                };
                 if subscription.scope != batch.scope {
                     return Err(ProtocolError::Direction);
                 }
@@ -2809,27 +2868,28 @@ impl Connection {
             v5::frame::Body::BulkPiece(piece) => Some(format!("bulk/{}", piece.transfer_id)),
             v5::frame::Body::BulkEnd(end) => Some(format!("bulk/{}", end.transfer_id)),
             v5::frame::Body::EventBatch(batch) => {
-                let is_log = self
-                    .subscriptions
-                    .get(&batch.subscription_id)
-                    .is_some_and(|subscription| subscription.is_log);
+                let is_log = match self.subscriptions.get(&batch.subscription_id) {
+                    Some(subscription) => subscription.is_log,
+                    None => self
+                        .abandoned(&batch.subscription_id)
+                        .is_some_and(|entry| entry.is_log),
+                };
                 Some(subscription_track_id(
                     &batch.scope,
                     &batch.subscription_id,
                     is_log,
                 ))
             }
-            v5::frame::Body::StreamEnd(end) => {
-                self.subscriptions
-                    .get(&end.subscription_id)
-                    .map(|subscription| {
-                        subscription_track_id(
-                            &subscription.scope,
-                            &end.subscription_id,
-                            subscription.is_log,
-                        )
-                    })
-            }
+            v5::frame::Body::StreamEnd(end) => match self.subscriptions.get(&end.subscription_id) {
+                Some(subscription) => Some(subscription_track_id(
+                    &subscription.scope,
+                    &end.subscription_id,
+                    subscription.is_log,
+                )),
+                None => self.abandoned(&end.subscription_id).map(|entry| {
+                    subscription_track_id(&entry.scope, &end.subscription_id, entry.is_log)
+                }),
+            },
             _ => None,
         }
     }
@@ -3709,8 +3769,15 @@ impl Connection {
             && result.settlement == v5::Settlement::Completed as i32
             && let Some(v5::result::Outcome::Error(payload)) = &result.outcome
             && payload.type_name == v5::ConnectorError::full_name()
-            && crate::decode_compatible::<v5::ConnectorError>(&payload.payload)
-                .is_ok_and(|error| error.code == v5::ConnectorErrorCode::UnknownOperation as i32)
+            && crate::decode_compatible::<v5::ConnectorError>(&payload.payload).is_ok_and(|error| {
+                [
+                    v5::ConnectorErrorCode::UnknownOperation,
+                    v5::ConnectorErrorCode::AgentUnavailable,
+                    v5::ConnectorErrorCode::OutcomeUnknown,
+                ]
+                .iter()
+                .any(|code| error.code == *code as i32)
+            })
         {
             return Ok(());
         }
@@ -4157,7 +4224,7 @@ fn class_index(class: i32) -> Result<usize, ProtocolError> {
 
 fn wire_error(error: crate::WireError) -> ProtocolError {
     match error.0 {
-        "unsupported variant" => ProtocolError::UnsupportedVariant,
+        "unsupported variant" | "reserved field" => ProtocolError::UnsupportedVariant,
         "connection epoch" | "Ready epoch" | "Hello epoch" => ProtocolError::Epoch,
         "revision" | "handshake identity" | "handshake timeout" | "handshake order"
         | "Ready confirmation" => ProtocolError::Incompatible,

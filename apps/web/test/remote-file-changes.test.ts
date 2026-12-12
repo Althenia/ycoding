@@ -159,7 +159,7 @@ describe("captured file changes", () => {
       revision = 1
       clock += 10_000
       test.relay.pushEvent("ses_a", { id: "evt_step", type: "session.step.ended", data: { sessionID: "ses_a", assistantMessageID: "msg_reply" } })
-      test.relay.pushEvent("ses_a", { id: "evt_child", type: "session.synthetic", durable: { aggregateID: "ses_a", seq: 2 }, data: { sessionID: "ses_a", metadata: { source: "subagent_notification", childID: "ses_child", type: "completed", revision: 1 }, text: "Child completed" } })
+      test.relay.pushEvent("ses_a", { id: "evt_child", type: "session.synthetic", durable: { aggregateID: "ses_a", seq: 2, version: 1 }, data: { sessionID: "ses_a", metadata: { source: "subagent_notification", childID: "ses_child", type: "completed", revision: 1 }, text: "Child completed" } })
       await test.runUntil(() => test.store.state().view?.capturedChanges?.length === 1)
       expect(test.relay.requests.filter((request) => request.operation === "session.capturedChanges.list")).toHaveLength(2)
     } finally { await test.stop() }

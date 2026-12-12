@@ -106,6 +106,7 @@ async fn read<T: Send + 'static>(
     .map_err(|_| Failure::Unavailable("Usage read worker unavailable".into()))?
     .map_err(|error| match error {
         Error::SessionNotFound(id) => Failure::SessionNotFound(convert::readable(id.as_lossless())),
+        Error::Unavailable(reason) => Failure::Unavailable(reason),
         Error::Store(_) => Failure::Unavailable("Session store unavailable".into()),
     })
 }

@@ -25,7 +25,7 @@ const imageStore = createRemoteStore({ http: createRemoteHttp({ fetch: Object.as
 Object.defineProperty(imageStore, "loadImageSource", { value: () => new Promise<string>((resolve) => { finishImage = resolve }) })
 const historyStore = createRemoteStore({ http: createRemoteHttp({ fetch: Object.assign(async () => new Response(null, { status: 401 }), { preconnect: () => {} }) }), createTransport: () => { throw new Error("History fixture transport must not connect") } })
 const [shellReady, setShellReady] = createSignal(false)
-historyStore.container.setState((state) => ({ ...state, activeSessionID: "ses_root", history: { status: "idle", before: "older" } }))
+historyStore.container.setState((state) => ({ ...state, activeSessionID: "ses_root", live: { sessionID: "ses_root", status: "live", verified: true }, history: { status: "idle", before: "older" } }))
 Object.defineProperty(historyStore, "load", { value: async () => {} })
 const transcript = (): readonly RemoteMessageView[] => [{ kind: "user", id: "prompt_1", text: "Check the session", state: "consumed", created: 1 }, { kind: "shell", id: "shell_1", shellID: "sh_1", command: "bun test", status: "running", created: 2, outputFetch: shellReady() ? { state: "idle" } : { state: "loading" }, ...(shellReady() ? { output: { text: "Tests passed", cursor: 12, size: 12, truncated: false } } : {}) }]
 const data = (): TeamPanelData => ({

@@ -106,7 +106,7 @@ async fn provider_mcp_stdio_relay_speaks_2026_07_28_and_sep_2640_skills_end_to_e
             ),
         ],
         runtime,
-    )
+    ).await
     .unwrap();
 
     let config = relay_config(&bridge);
@@ -231,6 +231,7 @@ async fn claude_provider_mcp_stdio_relay_exposes_aliased_tool_skill_over_2026_07
         )],
         runtime,
     )
+    .await
     .unwrap();
 
     let config = relay_config(&bridge);

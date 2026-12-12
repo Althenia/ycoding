@@ -184,14 +184,16 @@ async fn outstanding_ancestry_ignores_idle_families_and_preserves_cycles_and_mis
             assert_eq!(selected(&result.lost.items), selected(&baseline.lost.items));
             assert!(names(&result.failed.items).is_disjoint(&expected));
         }
-        let work = ycoding_core::session::outstanding::read(
-            &world().core.sessions,
-            &world().core.orchestration,
-            world().core.execution.jobs(),
-            &[id("ses_bounds_unstored_active"), id("ses_bounds_child")],
-            false,
-        )
-        .unwrap();
+        let active = world()
+            .core
+            .sessions
+            .live_source(ycoding_core::session::index::Live::Running);
+        active.publish(BTreeSet::from([
+            "ses_bounds_unstored_active".into(),
+            "ses_bounds_child".into(),
+        ]));
+        let work = ycoding_core::session::outstanding::read(&world().core.sessions, false).unwrap();
+        drop(active);
         assert!(work.sessions.contains(&"ses_bounds_unstored_active".into()));
         assert!(work.running.contains(&"ses_bounds_unstored_active".into()));
         assert!(work.running.contains(&"ses_bounds_root".into()));

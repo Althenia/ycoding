@@ -205,6 +205,7 @@ struct FakeFactory {
     health: Mutex<VecDeque<(Health, &'static str)>>,
     acquisitions: Mutex<VecDeque<(Arc<FakeClient>, Option<AcquireGate>)>>,
     acquire_error: Mutex<Option<ClientError>>,
+    acquire_errors: Mutex<VecDeque<ClientError>>,
     ensured: AtomicUsize,
 }
 
@@ -243,6 +244,9 @@ impl ClientFactory for FakeFactory {
                 }
             }
             if let Some(error) = self.acquire_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            if let Some(error) = self.acquire_errors.lock().unwrap().pop_front() {
                 return Err(error);
             }
             let (client, gate) = self.acquisitions.lock().unwrap().pop_front().unwrap();
@@ -397,7 +401,14 @@ async fn lifecycle_reconnect_stops_when_the_replacement_managed_service_cannot_s
 
     *factory.acquire_error.lock().unwrap() = Some(ClientError::Unavailable);
     send_event(&events, None);
-    state(&observe, State::Reconnecting { mode: Mode::Shared }).await;
+    state(
+        &observe,
+        State::Reconnecting {
+            mode: Mode::Shared,
+            cause: LifecycleError::Stream,
+        },
+    )
+    .await;
     state(
         &observe,
         State::Failed {
@@ -449,7 +460,14 @@ async fn lifecycle_managed_ensure_then_rediscover_on_reconnect_without_owning_th
         }
     ));
     send_event(&first_send, None);
-    state(&observe, State::Reconnecting { mode: Mode::Shared }).await;
+    state(
+        &observe,
+        State::Reconnecting {
+            mode: Mode::Shared,
+            cause: LifecycleError::Stream,
+        },
+    )
+    .await;
     let (replacement, replacement_client) = ready(&observe).await;
     assert_eq!(
         (
@@ -467,6 +485,112 @@ async fn lifecycle_managed_ensure_then_rediscover_on_reconnect_without_owning_th
     assert_eq!(lifecycle.disconnect().await, Ok(()));
     assert_eq!(new_client.closes.load(Ordering::SeqCst), 1);
     assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[compio::test]
+async fn lifecycle_reconnect_retries_transient_transport_and_stops_on_authentication() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .extend((0..3).map(|_| (health(90, "explicit"), "synthetic-explicit")));
+    let (client, send) = FakeClient::new(None);
+    send_event(&send, Some(first("explicit")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client.clone(), None));
+    let (lifecycle, observe) = fixture(backend, factory.clone());
+    let explicit = Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+    lifecycle.connect(explicit).await.unwrap();
+    ready(&observe).await;
+    factory.acquire_errors.lock().unwrap().extend([
+        ClientError::Transport("health request timed out"),
+        ClientError::Authentication,
+    ]);
+    send.try_send(Script {
+        event: None,
+        same_turn_loss: None,
+        error: Some(ClientError::StreamInterrupted),
+    })
+    .unwrap_or_else(|_| panic!("event receiver closed"));
+    let mut observed = Vec::new();
+    loop {
+        match notice(&observe).await {
+            Notice::State(state @ State::Failed { .. }) => {
+                observed.push(state);
+                break;
+            }
+            Notice::State(state) => observed.push(state),
+            _ => panic!("readiness or an event while reconnect attempts fail"),
+        }
+    }
+    assert_eq!(
+        observed,
+        [
+            State::Reconnecting {
+                mode: Mode::Shared,
+                cause: ClientError::StreamInterrupted.into(),
+            },
+            State::Reconnecting {
+                mode: Mode::Shared,
+                cause: ClientError::Transport("health request timed out").into(),
+            },
+            State::Failed {
+                mode: Mode::Shared,
+                error: ClientError::Authentication.into(),
+            },
+        ]
+    );
+    assert!(factory.acquire_errors.lock().unwrap().is_empty());
+    assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+    lifecycle.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn lifecycle_connections_that_drop_right_after_ready_keep_backing_off() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .extend((0..3).map(|_| (health(90, "explicit"), "synthetic-explicit")));
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        let (client, send) = FakeClient::new(None);
+        send_event(&send, Some(first("explicit")));
+        factory
+            .acquisitions
+            .lock()
+            .unwrap()
+            .push_back((client, None));
+        clients.push(send);
+    }
+    let (lifecycle, observe) = fixture(backend, factory);
+    let explicit = Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+    lifecycle.connect(explicit).await.unwrap();
+    let mut gaps = Vec::new();
+    let mut previous = None;
+    for (index, send) in clients.iter().enumerate() {
+        ready(&observe).await;
+        let now = std::time::Instant::now();
+        if let Some(previous) = previous {
+            gaps.push(now - previous);
+        }
+        previous = Some(now);
+        if index + 1 < clients.len() {
+            send_event(send, None);
+        }
+    }
+    assert!(
+        gaps[1] >= gaps[0] + Duration::from_millis(400),
+        "an unstable connection reset the reconnect backoff: {gaps:?}"
+    );
+    lifecycle.shutdown().await.unwrap();
 }
 
 #[compio::test]
@@ -490,7 +614,14 @@ async fn lifecycle_disconnect_cancels_reconnect_without_discovery_or_stale_event
     assert_eq!(lifecycle.connect(Selection::default()).await, Ok(()));
     assert_eq!(ready(&observe).await.0.revision, 1);
     send_event(&send, None);
-    state(&observe, State::Reconnecting { mode: Mode::Shared }).await;
+    state(
+        &observe,
+        State::Reconnecting {
+            mode: Mode::Shared,
+            cause: LifecycleError::Stream,
+        },
+    )
+    .await;
     send_event(&send, Some(ClientEvent::Event("stale".into())));
     assert_eq!(lifecycle.disconnect().await, Ok(()));
     state(&observe, State::Idle).await;
@@ -574,7 +705,14 @@ async fn lifecycle_live_child_reconnects_in_place_and_explicit_restart_after_exi
     assert_eq!(lifecycle.connect(Selection::Own).await, Ok(()));
     assert_eq!(ready(&observe).await.0.revision, 1);
     send_event(&first_send, None);
-    state(&observe, State::Reconnecting { mode: Mode::Own }).await;
+    state(
+        &observe,
+        State::Reconnecting {
+            mode: Mode::Own,
+            cause: LifecycleError::Stream,
+        },
+    )
+    .await;
     assert_eq!(ready(&observe).await.0.revision, 2);
     assert_eq!(retired.load(Ordering::SeqCst), 0);
     assert_eq!(backend.launch_count.load(Ordering::SeqCst), 1);

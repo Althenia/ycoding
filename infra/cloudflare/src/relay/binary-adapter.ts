@@ -41,6 +41,9 @@ export class BinaryRelayAdapter {
   readonly #saved = new Map<string, RelayState>()
   readonly #closing = new WeakSet<WebSocket>()
   readonly #attachments = new Map<string, { wire: ReturnType<typeof createMoqAttachmentWire>; abort: AbortController }>()
+  readonly #dirty = new Set<string>()
+  #deferPersist = 0
+  #settlePending = false
   #protocolTimer?: ReturnType<typeof setTimeout>
   #protocolDeadline?: number
   #alarmAt?: number | null
@@ -58,9 +61,9 @@ export class BinaryRelayAdapter {
     const restored = this.#resume()
     const sockets = new Set(restored.values())
     for (const socket of this.ctx.getWebSockets())
-      if (!sockets.has(socket)) closeSocket(socket, 1012, "EPOCH")
+      if (!sockets.has(socket)) closeSocket(socket, 1012, "EPOCH:relay-restarted")
     for (const [connectionID, socket] of restored)
-      if (!this.#carriers.has(connectionID)) this.#failSocket(socket, connectionID)
+      if (!this.#carriers.has(connectionID)) this.#failSocket(socket, connectionID, "carrier-restore-failed")
     this.#armProtocolTimer()
   }
 
@@ -76,7 +79,10 @@ export class BinaryRelayAdapter {
       send: (connectionID, bytes) => {
         const socket = this.#socketFor(connectionID)
         const carrier = this.#carriers.get(connectionID)
-        if (socket?.readyState !== WebSocket.OPEN || !carrier) throw new Error("Socket handoff unavailable")
+        if (socket?.readyState !== WebSocket.OPEN || !carrier) {
+          this.#lost(connectionID)
+          return
+        }
         // The carrier queues Frames until its subscription is accepted; handing a Frame to it is not consumption.
         this.#transmit(socket, connectionID, carrier.send(bytes))
       },
@@ -204,14 +210,17 @@ export class BinaryRelayAdapter {
     this.#attached.set(identity.connectionID, identity)
     this.#carriers.set(identity.connectionID, carrier)
     this.#saved.set(identity.connectionID, { identity })
+    this.#beginBatch()
     try {
       this.#transmit(pair[1], identity.connectionID, carrier.start())
       await this.#relay.attach(identity)
       this.#settle()
       await this.#armAlarm()
     } catch (error) {
-      this.#failSocket(pair[1], identity.connectionID)
+      this.#failSocket(pair[1], identity.connectionID, "attach-failed")
       throw error
+    } finally {
+      this.#endBatch()
     }
     return new Response(null, { status: 101, webSocket: pair[0], headers: { "sec-websocket-protocol": MOQ_SUBPROTOCOL } })
   }
@@ -221,47 +230,47 @@ export class BinaryRelayAdapter {
     if (attachment !== undefined) {
       const transfer = this.#attachments.get(attachment)
       if (transfer) transfer.wire.receive(message)
-      else closeSocket(socket, 1012, "EPOCH")
+      else closeSocket(socket, 1012, "EPOCH:transfer-missing")
       return
     }
     if (this.#closing.has(socket)) return
     const identity = this.#identity(socket)
     const carrier = identity && this.#carriers.get(identity.connectionID)
     if (!identity || !carrier) {
-      closeSocket(socket, 1012, "EPOCH")
+      closeSocket(socket, 1012, "EPOCH:carrier-missing")
       return
     }
     const connectionID = identity.connectionID
+    this.#beginBatch()
     try {
       const received: MoqReceiveResult = typeof message === "string"
         ? { send: [], frames: [], trackFrames: [], events: [], ready: carrier.ready, failure: "protocol" }
         : carrier.receive(new Uint8Array(message))
       this.#transmit(socket, connectionID, received.send)
       if (received.ready && received.mode) this.#relay.setPeerMode(connectionID, received.mode)
-      for (const frame of received.frames) {
-        if (!this.#attached.has(connectionID)) break
-        const data = frame.slice().buffer
-        if (identity.role === "agent") await this.#relay.handleAgentMessage(connectionID, data)
-        else await this.#relay.handleClientMessage(connectionID, data)
-      }
       const cancelledSubscribes = new Set(
         received.events.filter((event) => event.type === "unsubscribe").map((event) => event.requestID),
       )
-      for (const event of received.events) {
-        if (!this.#attached.has(connectionID)) break
-        if (event.type === "subscribeOk" || event.type === "subscribeError")
-          await this.#relay.handleTrackEvent(connectionID, event)
-      }
-      for (const trackFrame of received.trackFrames) {
-        if (!this.#attached.has(connectionID)) break
-        await this.#relay.handleTrackFrame(connectionID, trackFrame)
-      }
-      for (const event of received.events) {
-        if (!this.#attached.has(connectionID)) break
-        if (event.type === "subscribeOk" || event.type === "subscribeError") continue
-        if (event.type === "subscribe" && cancelledSubscribes.has(event.requestID)) continue
-        await this.#relay.handleTrackEvent(connectionID, event)
-      }
+      const replies = received.events.filter((event) => event.type === "subscribeOk" || event.type === "subscribeError")
+      const others = received.events.filter(
+        (event) =>
+          event.type !== "subscribeOk" &&
+          event.type !== "subscribeError" &&
+          !(event.type === "subscribe" && cancelledSubscribes.has(event.requestID)),
+      )
+      const handled = this.#attached.has(connectionID)
+        ? [
+            ...received.frames.map((frame) =>
+              identity.role === "agent"
+                ? this.#relay.handleAgentMessage(connectionID, frame.slice().buffer)
+                : this.#relay.handleClientMessage(connectionID, frame.slice().buffer),
+            ),
+            ...replies.map((event) => this.#relay.handleTrackEvent(connectionID, event)),
+            ...received.trackFrames.map((trackFrame) => this.#relay.handleTrackFrame(connectionID, trackFrame)),
+            ...others.map((event) => this.#relay.handleTrackEvent(connectionID, event)),
+          ]
+        : []
+      await Promise.all(handled)
       if (received.failure)
         this.#relay.fail(connectionID, received.failure === "limit" ? FailureCategory.LIMIT : FailureCategory.MALFORMED)
       else if (received.close) {
@@ -270,11 +279,13 @@ export class BinaryRelayAdapter {
         await this.#closed(identity, received.close.code ?? 1005)
       }
     } catch {
-      this.#failSocket(socket, connectionID)
+      this.#failSocket(socket, connectionID, "message-failed")
+    } finally {
+      await this.#armAlarm()
+      await this.#relay.settleDeliveries()
+      this.#settle()
+      this.#endBatch()
     }
-    await this.#armAlarm()
-    await this.#relay.settleDeliveries()
-    this.#settle()
   }
 
   async webSocketClose(socket: WebSocket, code = 1005): Promise<void> {
@@ -301,17 +312,23 @@ export class BinaryRelayAdapter {
     if (!this.#attached.delete(identity.connectionID)) return
     this.#carriers.delete(identity.connectionID)
     this.#saved.delete(identity.connectionID)
+    this.#dirty.delete(identity.connectionID)
     if (identity.role === "agent") await this.#relay.agentClosed(identity, code)
     else this.#relay.detach(identity.connectionID, code)
   }
 
   async alarm(): Promise<void> {
     this.#alarmAt = undefined
-    this.#relay.sweep()
-    await this.#relay.confirmOffline()
-    await this.#armAlarm()
-    await this.#relay.settleDeliveries()
-    this.#settle()
+    this.#beginBatch()
+    try {
+      this.#relay.sweep()
+      await this.#relay.confirmOffline()
+      await this.#armAlarm()
+      await this.#relay.settleDeliveries()
+      this.#settle()
+    } finally {
+      this.#endBatch()
+    }
   }
 
   async #internal(pathname: string, request: Request): Promise<Response> {
@@ -392,7 +409,7 @@ export class BinaryRelayAdapter {
     const pair = new WebSocketPair()
     const abort = new AbortController()
     const response = await this.#relay.readContent(new Request(request, { signal: abort.signal }), false,
-      () => closeSocket(pair[1], 1012, "TRANSFER"))
+      () => closeSocket(pair[1], 1012, "TRANSFER:read-failed"))
     if (response.status !== 200) return response
     const body = response.body!
     const id = crypto.randomUUID()
@@ -408,7 +425,7 @@ export class BinaryRelayAdapter {
       this.#attachments.delete(id)
       abort.abort()
       wire.close()
-      closeSocket(pair[1], 1012, "TRANSFER")
+      closeSocket(pair[1], 1012, "TRANSFER:open-failed")
       throw error
     }
   }
@@ -427,11 +444,28 @@ export class BinaryRelayAdapter {
     return this.ctx.getWebSockets(connectionID)[0]
   }
 
-  #failSocket(socket: WebSocket, connectionID: string): void {
-    this.#close(socket, connectionID, 1012, "EPOCH")
+  /**
+   * A socket leaves `getWebSockets` before Workerd runs its close event. A Frame for that peer settles it as a
+   * lost transport on its own turn; it never faults the handler whose message produced the Frame.
+   */
+  #lost(connectionID: string): void {
+    const identity = this.#attached.get(connectionID)
+    if (!identity) return
+    this.ctx.waitUntil(
+      Promise.resolve().then(async () => {
+        await this.#closed(identity, 1006)
+        this.#settle()
+        await this.#armAlarm()
+      }),
+    )
+  }
+
+  #failSocket(socket: WebSocket, connectionID: string, stage: string): void {
+    this.#close(socket, connectionID, 1012, `EPOCH:${stage}`)
     this.#attached.delete(connectionID)
     this.#carriers.delete(connectionID)
     this.#saved.delete(connectionID)
+    this.#dirty.delete(connectionID)
     this.#relay.detach(connectionID)
   }
 
@@ -451,7 +485,30 @@ export class BinaryRelayAdapter {
 
   #transmit(socket: WebSocket, connectionID: string, messages: readonly Uint8Array[]): void {
     for (const message of messages) socket.send(message)
-    if (messages.length) this.#store(socket, connectionID)
+    if (!messages.length || this.#closing.has(socket)) return
+    if (this.#deferPersist > 0) this.#dirty.add(connectionID)
+    else this.#store(socket, connectionID)
+  }
+
+  #beginBatch(): void {
+    this.#deferPersist += 1
+  }
+
+  #endBatch(): void {
+    this.#deferPersist = Math.max(0, this.#deferPersist - 1)
+    if (this.#deferPersist > 0) return
+    if (this.#settlePending) {
+      this.#settlePending = false
+      this.#settle()
+      return
+    }
+    if (!this.#dirty.size) return
+    const dirty = [...this.#dirty]
+    this.#dirty.clear()
+    for (const connectionID of dirty) {
+      const socket = this.#socketFor(connectionID)
+      if (socket?.readyState === WebSocket.OPEN) this.#store(socket, connectionID)
+    }
   }
 
   /**
@@ -476,7 +533,7 @@ export class BinaryRelayAdapter {
     }
     console.error("v5 carrier state exceeds the WebSocket attachment limit")
     this.#carriers.delete(connectionID)
-    closeSocket(socket, 1012, "LIMIT")
+    closeSocket(socket, 1012, "LIMIT:carrier-state")
     return false
   }
 
@@ -495,11 +552,16 @@ export class BinaryRelayAdapter {
   }
 
   #settle(): void {
+    if (this.#deferPersist > 0) {
+      this.#settlePending = true
+      return
+    }
     this.#persist()
     this.#armProtocolTimer()
   }
 
   #persist(): void {
+    this.#dirty.clear()
     const sockets = this.ctx
       .getWebSockets(binaryRelaySocketTag)
       .filter((socket) => socket.readyState === WebSocket.OPEN)

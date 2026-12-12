@@ -36,6 +36,8 @@ pub struct Connection {
     pub generation: u64,
     pub mode: Option<Mode>,
     pub phase: ConnectionPhase,
+    /// The latest observed failure while `phase` is `Reconnecting`.
+    pub cause: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

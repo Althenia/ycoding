@@ -1021,7 +1021,7 @@ function createFixtureStore(): Fixture {
    * which the device reports as an empty page at the unchanged cursor.
    */
   const shellOutputPage = async (input?: Readonly<Record<string, unknown>>): Promise<RemoteRequestOutcome> => {
-    const shellID = typeof input?.shellID === "string" ? input.shellID : ""
+    const shellID = typeof input?.id === "string" ? input.id : ""
     const cursor = typeof input?.cursor === "number" ? input.cursor : 0
     if (shellID === "sh_bg") {
       if (accountParams.has("backgroundShellLifecycle")) {
@@ -1544,7 +1544,7 @@ function createFixtureStore(): Fixture {
     if (operation === "session.prompt") return promptOutcome === "unknown"
       ? { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown prompt outcome" } }
       : { status: "ok", value: { data: { id: input?.id, sessionID: targetSessionID, type: "user", delivery: input?.delivery ?? "steer", admittedSeq: 43, timeCreated: Date.now() } } }
-    if (operation === "session.shell.output") return shellOutputPage(input)
+    if (operation === "shell.output") return shellOutputPage(input)
     if (operation === "session.autonomy.set") {
       currentModes = { permissions: readMode(input?.permissions, currentModes.permissions), guardrails: readMode(input?.guardrails, currentModes.guardrails), answers: readMode(input?.answers, currentModes.answers) }
       if (input?.defer === true) defer = {}
@@ -1736,7 +1736,7 @@ function createFixtureStore(): Fixture {
               if (operation === "session.list") inventoryInputs.push(request?.input ?? {})
               return wire.request(operation, request)
             }
-            if (operation !== "session.guardrail.reply" && operation !== "session.shell.output") return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
+            if (operation !== "session.guardrail.reply" && operation !== "shell.output") return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
             const result = await wire.request(operation, request)
             if (result.status === "ok" && typeof request?.input?.requestID === "string") answered.add(request.input.requestID)
             return result
@@ -1844,6 +1844,7 @@ function createFixtureStore(): Fixture {
       store.container.setState((state) => ({
         ...state,
         activeSessionID: id,
+        live: { sessionID: id, status: "live", verified: true },
         selectedSessionInfo: { id, title: created.title, directory: created.location.directory, updatedAt: created.time.updated, archived: false, ...(input.agent ? { agent: input.agent } : {}), ...(input.model ? { model: input.model } : {}) },
         view: { ...createSessionView(id), messages: promptText ? [{ kind: "user", id: "msg_standalone", text: promptText, state: "pending", created: Date.now() }] : [] },
         sessions: [{ id, title: created.title, directory: created.location.directory, updatedAt: created.time.updated, archived: false }, ...state.sessions],
@@ -1948,7 +1949,7 @@ if (paletteAcceptance) Object.assign(window, { remoteAcceptance: {
   },
   scope: (kind: "session" | "device" | "generation") => fixture.store.container.setState((state) => ({
     ...state,
-    ...(kind === "session" ? { activeSessionID: "ses_child", selectedSessionInfo: state.selectedSessionInfo ? { ...state.selectedSessionInfo, id: "ses_child", title: "Child: fix flaky suite" } : undefined, view: state.view ? { ...state.view, id: "ses_child" } : undefined } : {}),
+    ...(kind === "session" ? { activeSessionID: "ses_child", live: { sessionID: "ses_child", status: "live", verified: true } as const, selectedSessionInfo: state.selectedSessionInfo ? { ...state.selectedSessionInfo, id: "ses_child", title: "Child: fix flaky suite" } : undefined, view: state.view ? { ...state.view, id: "ses_child" } : undefined } : {}),
     ...(kind === "device" ? { activeDeviceID: "dev_laptop" } : {}),
     ...(kind === "generation" ? { generation: state.generation + 1 } : {}),
   })),

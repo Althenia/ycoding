@@ -106,12 +106,14 @@ async fn socket(path: &Path, registration: &Path, workspace: &Path, home: &Path)
     use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
     let mut incoming = listener.incoming();
     let mut clients = FuturesUnordered::new();
-    let mut ctrl_c = std::pin::pin!(compio::signal::ctrl_c().fuse());
-    let mut terminate = std::pin::pin!(compio::signal::unix::signal(libc::SIGTERM).fuse());
+    let (notify, triggered) = async_channel::bounded::<()>(1);
+    let _handlers = ycoding_crash::signals::install(&[libc::SIGINT, libc::SIGTERM], move || {
+        let _ = notify.try_send(());
+    })?;
+    let mut stopped = std::pin::pin!(triggered.recv().fuse());
     loop {
         futures_util::select! {
-            _ = ctrl_c => return Ok(()),
-            _ = terminate => return Ok(()),
+            _ = stopped => return Ok(()),
             _ = clients.select_next_some() => {},
             next = incoming.select_next_some() => {
                 let stream = next?;

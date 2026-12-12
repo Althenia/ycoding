@@ -91,7 +91,7 @@ export function unitCostLines(unit: Omit<UnitCostPresentation, "inputID">, label
   const named = (name: string, cost: CostPresentation) => costText(cost) === "" ? undefined : `${name} ${costText(cost)}`
   const split = joinParts([named("Main", unit.main), named("Children", unit.children)])
   return [
-    joinParts([named(label, unit.cost) ?? label, unit.settled ? undefined : "so far", unit.complete ? undefined : "incomplete"]),
+    joinParts([`${label} ${costText(unit.cost) || currency(0)}`, unit.settled ? undefined : "so far", unit.complete ? undefined : "incomplete"]),
     ...(split === "" ? [] : [split]),
     ...unit.helpers.flatMap((helper) => named(helper.label, helper.cost) ?? []),
     costCoverage(unit.cost),

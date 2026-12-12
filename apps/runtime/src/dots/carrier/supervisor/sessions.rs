@@ -16,7 +16,7 @@ use std::{
     },
 };
 use ycoding_core::{
-    exec::{CancellationToken, JoinSet},
+    exec::{CancellationToken, DispatchError, JoinSet},
     ycoding_schema::LosslessString,
 };
 
@@ -116,10 +116,17 @@ struct Entry {
     attachment: Mutex<Attachment>,
 }
 
+struct PendingTimer {
+    entry: Arc<Entry>,
+    connection: u64,
+    expires_at: u64,
+}
+
 #[derive(Default)]
 struct State {
     sessions: HashMap<String, Arc<Entry>>,
     shut: bool,
+    pending_timers: Vec<PendingTimer>,
 }
 
 type Shutdown = Shared<Boxed<Result<(), CleanupError>>>;
@@ -152,11 +159,75 @@ impl Registry {
     }
 
     pub(crate) fn connect(self: &Arc<Self>, open: Opener) -> Connection {
+        self.sweep_pending_timers();
         Connection {
             registry: self.clone(),
             open,
             id: self.next.fetch_add(1, Ordering::SeqCst),
             entry: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn spawn_expiry_timer(
+        self: &Arc<Self>,
+        entry: Arc<Entry>,
+        connection: u64,
+        expires_at: u64,
+        cancel: CancellationToken,
+    ) -> Result<(), DispatchError> {
+        let registry = self.clone();
+        locked(&self.timers).try_spawn(async move {
+            let mut sleep = std::pin::pin!(registry.clock.sleep_until(expires_at).fuse());
+            let mut cancelled = std::pin::pin!(cancel.cancelled().fuse());
+            futures_util::select_biased! {
+                _ = cancelled => {}
+                _ = sleep => registry.expire(&entry, connection),
+            }
+        })
+    }
+
+    fn sweep_pending_timers(self: &Arc<Self>) {
+        let now = self.clock.now();
+        let pending = {
+            let mut state = locked(&self.state);
+            if state.shut || state.pending_timers.is_empty() {
+                return;
+            }
+            std::mem::take(&mut state.pending_timers)
+        };
+        let mut retry = Vec::new();
+        let mut expired = Vec::new();
+        for item in pending {
+            let timer = {
+                let attachment = locked(&item.entry.attachment);
+                attachment
+                    .detached
+                    .as_ref()
+                    .filter(|detached| detached.connection == item.connection)
+                    .map(|detached| detached.timer.clone())
+            };
+            let Some(timer) = timer else {
+                continue;
+            };
+            if now >= item.expires_at {
+                expired.push((item.entry, item.connection));
+                continue;
+            }
+            if self
+                .spawn_expiry_timer(item.entry.clone(), item.connection, item.expires_at, timer)
+                .is_err()
+            {
+                retry.push(item);
+            }
+        }
+        if !retry.is_empty() {
+            let mut state = locked(&self.state);
+            if !state.shut {
+                state.pending_timers.extend(retry);
+            }
+        }
+        for (entry, connection) in expired {
+            self.expire(&entry, connection);
         }
     }
 
@@ -228,6 +299,7 @@ impl Registry {
         let entries = {
             let mut state = locked(&self.state);
             state.shut = true;
+            state.pending_timers.clear();
             let _ = self.stop.send_replace(true);
             state.sessions.values().cloned().collect::<Vec<_>>()
         };
@@ -247,13 +319,29 @@ impl Registry {
                         let mut failures = Vec::new();
                         let mut timers = std::mem::take(&mut *locked(&timers));
                         while let Some(result) = timers.try_join_next() {
-                            if result.is_err_and(|error| !error.is_cancelled()) {
+                            if let Err(error) = result
+                                && !error.is_cancelled()
+                            {
+                                if error.is_overloaded() {
+                                    tracing::warn!(
+                                        error = %error,
+                                        "detached session expiry timer failed due to core overload"
+                                    );
+                                }
                                 failures.push(CleanupFailure::TimerJoin);
                             }
                         }
                         timers.abort_all();
                         while let Some(result) = timers.join_next().await {
-                            if result.is_err_and(|error| !error.is_cancelled()) {
+                            if let Err(error) = result
+                                && !error.is_cancelled()
+                            {
+                                if error.is_overloaded() {
+                                    tracing::warn!(
+                                        error = %error,
+                                        "detached session expiry timer failed due to core overload"
+                                    );
+                                }
                                 failures.push(CleanupFailure::TimerJoin);
                             }
                         }
@@ -297,6 +385,7 @@ impl Connection {
         peer: Peer,
     ) -> Result<String, Rejection> {
         let registry = self.registry.clone();
+        registry.sweep_pending_timers();
         let (respond, response) = oneshot::channel();
         let (cancel, cancelled) = watch::channel(false);
         let request = Request(cancel);
@@ -430,6 +519,7 @@ impl Connection {
 
     pub(crate) async fn resume(&self, session_id: &str, peer: Peer) -> Result<String, Rejection> {
         let registry = &self.registry;
+        registry.sweep_pending_timers();
         if registry.is_shut() {
             return Err(Rejection::shut_down());
         }
@@ -468,6 +558,7 @@ impl Connection {
     }
 
     pub(crate) fn attached(&self) -> Result<Arc<dyn Resources>, Rejection> {
+        self.registry.sweep_pending_timers();
         let entry = locked(&self.entry).clone();
         match entry {
             Some(entry) if locked(&entry.attachment).connection == Some(self.id) => {
@@ -478,10 +569,11 @@ impl Connection {
     }
 
     pub(crate) fn detach(&self) {
+        self.registry.sweep_pending_timers();
         let Some(entry) = locked(&self.entry).clone() else {
             return;
         };
-        let state = locked(&self.registry.state);
+        let mut state = locked(&self.registry.state);
         if state.shut {
             return;
         }
@@ -492,23 +584,28 @@ impl Connection {
         attachment.connection = None;
         let peer = locked(&entry.slot).take();
         let expires_at = self.registry.clock.now() + self.registry.ttl_ms;
-        let (registry, expiring, connection) = (self.registry.clone(), entry.clone(), self.id);
         let timer = CancellationToken::new();
-        let cancel = timer.clone();
-        locked(&self.registry.timers).spawn(async move {
-            let mut sleep = std::pin::pin!(registry.clock.sleep_until(expires_at).fuse());
-            let mut cancelled = std::pin::pin!(cancel.cancelled().fuse());
-            futures_util::select_biased! {
-                _ = cancelled => {}
-                _ = sleep => registry.expire(&expiring, connection),
-            }
-        });
         attachment.detached = Some(Detached {
             connection: self.id,
             expires_at,
-            timer,
+            timer: timer.clone(),
         });
         drop(attachment);
+        if let Err(error) =
+            self.registry
+                .spawn_expiry_timer(entry.clone(), self.id, expires_at, timer)
+        {
+            tracing::warn!(
+                session_id = %entry.session_id,
+                error = %error,
+                "detached session expiry timer dispatch rejected; queued for sweep"
+            );
+            state.pending_timers.push(PendingTimer {
+                entry,
+                connection: self.id,
+                expires_at,
+            });
+        }
         drop(state);
         drop(peer);
     }

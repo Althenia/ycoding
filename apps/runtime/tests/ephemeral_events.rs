@@ -583,7 +583,7 @@ async fn native_platform_and_models_producers_cross_global_and_session_subscript
         loop { if watched.recv().await.unwrap().file.as_str() == path.to_str() { break; } }
         let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let provider = ycoding_core::exec::spawn(async move {
+        let provider = ycoding_core::exec::spawn_local(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let BufResult(read, _) = stream.read(Vec::with_capacity(4096)).await;
             assert!(read.unwrap() > 0);

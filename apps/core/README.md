@@ -3772,21 +3772,28 @@ a cursor beyond `watermark()`. Positions do not survive a process restart.
 
 `Scope::Global` receives everything; `Scope::Session(id)` receives that Session's
 durable events and ephemeral events tagged with it. A `Subscriber` holds at most
-`SUBSCRIBER_CAPACITY` items; a subscriber that falls further behind is removed and
-`next()` reports `Overflow`, without blocking publishers or other subscribers. `wake`
-runs outside the feed lock after each matching enqueue and on overflow. Dropping the
-`Subscriber` unsubscribes.
+`SUBSCRIBER_CAPACITY` items and 32 MiB of buffered bytes (the feed ring is likewise
+bounded by `RETAINED_ITEMS` and 32 MiB); a subscriber that falls further behind is
+removed and `next()` reports `Overflow`, without blocking publishers or other
+subscribers. `subscribe_with_watermark_lossy` drops streaming deltas under pressure to
+protect durable events; `subscribe_durable_only` delivers durable items only; and
+`UsagePublisher` recovers from overflow via bounded batched `SessionTable` rescan rather
+than silently dropping updates. `wake` runs outside the feed lock after each matching
+enqueue and on overflow. Dropping the `Subscriber` unsubscribes.
 
-The runtime serves `event.subscribe` (Global or one Session) from this feed. The v5
-wire carries only `SessionLogItem`, so events without a v5 representation (ephemeral
-events and unrepresentable durable types) are skipped, and a subscriber overflow
-closes the connection with the `Limit` category. `session.log` with `follow` re-reads
-the durable log only when the feed reports a new event for its Session. The runtime's
-`Core` wraps the injected Location `Publisher` so every event the Location services
-emit through it (such as `permission.asked`) and the `todo.updated` that
-`session.todo.update` publishes after `Service::update_todos` are also published to the feed as an ephemeral event tagged with the payload's `sessionID`.
-Feed subscribers receive them; wire subscribers do not, for the reason above. Boundary
-checks:
+The runtime serves `event.subscribe` (Global or one Session) and dynamic MoQ tracks from
+this feed. The v5 wire carries only `SessionLogItem`, so events without a v5
+representation (ephemeral events and unrepresentable durable types) are skipped on
+`event.subscribe` or end only that track/stream (`PUBLISH_DONE INTERNAL_ERROR` /
+`StreamEnd`), and a subscriber overflow ends only the overflowing track (`PUBLISH_DONE
+TOO_FAR_BEHIND`) or legacy stream (`StreamEnd`) without closing the connection.
+`session.log` with `follow` uses `subscribe_durable_only` and re-reads the durable log
+only when the feed reports a new durable event for its Session. The runtime's `Core`
+wraps the injected Location `Publisher` so every event the Location services emit through
+it (such as `permission.asked`) and the `todo.updated` that `session.todo.update`
+publishes after `Service::update_todos` are also published to the feed as an ephemeral
+event tagged with the payload's `sessionID`. Feed subscribers receive them; wire
+subscribers do not, for the reason above. Boundary checks:
 
 ```sh
 cargo test --locked -p ycoding-core --test event_feed

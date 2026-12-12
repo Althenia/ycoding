@@ -3,7 +3,7 @@ import { createRemoteQueries, createRemoteQueryClient, remoteKeys, type QuerySco
 import type { RemoteRequestOutcome } from "./transport"
 
 const scope: QueryScope = { deviceID: "device_fixture", generation: 1 }
-const response = (id: string): RemoteRequestOutcome => ({ status: "ok", value: { session: { id }, messages: [{ id: `message_${id}`, type: "user", text: `Reported message for ${id}`, time: { created: 1, consumed: 1 } }] } })
+const response = (id: string): RemoteRequestOutcome => ({ status: "ok", value: { data: { session: { id }, messages: [{ id: `message_${id}`, type: "user", text: `Reported message for ${id}`, time: { created: 1, consumed: 1 } }] } } })
 const link = (request: RemoteLink["request"]): RemoteLink => ({ request, recoveries: () => 0, recovered: async () => false })
 
 test("child inspection reads its bounded snapshot through the supplied connection scope", async () => {
@@ -77,9 +77,9 @@ test("child inspection keeps separate account query clients isolated", async () 
   const first = createRemoteQueryClient()
   const second = createRemoteQueryClient()
   const firstQueries = createRemoteQueries(link(async () => response("ses_child")), first)
-  const secondQueries = createRemoteQueries(link(async () => ({ status: "ok", value: { session: { id: "ses_child" }, messages: [
+  const secondQueries = createRemoteQueries(link(async () => ({ status: "ok", value: { data: { session: { id: "ses_child" }, messages: [
     { id: "message_second_account", type: "user", text: "The second account's child transcript.", time: { created: 1, consumed: 1 } },
-  ] } })), second)
+  ] } } })), second)
   try {
     await first.fetchQuery(firstQueries.childSnapshot(scope, true, "ses_child", 1))
     expect(second.getQueryData(remoteKeys.childSnapshot(scope, "ses_child", 1))).toBeUndefined()
@@ -91,7 +91,7 @@ test("child inspection keeps separate account query clients isolated", async () 
 
 test("child inspection rejects a watermark belonging to another Session", async () => {
   const client = createRemoteQueryClient()
-  const queries = createRemoteQueries(link(async () => ({ status: "ok", value: { session: { id: "ses_child" }, messages: [], watermark: { aggregateID: "ses_other", seq: 1 } } })), client)
+  const queries = createRemoteQueries(link(async () => ({ status: "ok", value: { data: { session: { id: "ses_child" }, messages: [], watermark: { aggregateID: "ses_other", seq: 1 } } } })), client)
   try {
     const request = client.fetchQuery(queries.childSnapshot(scope, true, "ses_child", 1))
     await Promise.allSettled([request])

@@ -37,6 +37,7 @@ import {
   MOQ_PUBLISH_DONE_INTERNAL_ERROR,
   MOQ_RESET_DELIVERY_TIMEOUT,
   type MoqMode,
+  type MoqSide,
   type MoqTrackEvent,
 } from "../../shared/src/protocol/v5/moq"
 import { readWireMessage, writeWireMessage } from "../src/remote/wire"
@@ -109,6 +110,8 @@ export function requestView(dispatch: Extract<Decision, { type: "dispatch" }>): 
 
 export type BinarySocketOptions = {
   readonly mode?: MoqMode
+  /** An initiator dials the relay the way a runtime connector does and opens the v5 handshake once MoQ is ready. */
+  readonly side?: MoqSide
   readonly trackSubscribe?: (requestID: number, track: string, socket: BinarySocket) => void
 }
 
@@ -183,7 +186,7 @@ export class BinarySocket extends EventTarget {
   ) {
     super()
     this.carrier = MoqCarrier.create({
-      side: "responder",
+      side: options?.side ?? "responder",
       maxIncomingFrameBytes: WireLimit.CLIENT_FRAME_BYTES,
       mode: options?.mode ?? "auto",
     })
@@ -344,6 +347,11 @@ export class BinarySocket extends EventTarget {
     ) {
       this.tracksConfigured = true
       this.connection.setTracks(this.carrier.mode === "tracks")
+      if (this.carrier.side === "initiator") {
+        const closed = this.connection.start(this.now()).find((decision) => decision.type === "closed")
+        if (closed) this.failures.push(new Error(`Fixture handshake closed: ${closed.category}`))
+        this.flush()
+      }
     }
     for (const frame of received.frames) this.receive(frame.slice().buffer)
     for (const event of received.events) this.handleTrackEvent(event)
@@ -750,8 +758,10 @@ export class BinarySocket extends EventTarget {
   }
   log(sessionID: string, subscriptionID: string, events: readonly unknown[], after: number, end = true) {
     if (this.connection.state === "closed") return
+    const marker = (event: object) => Reflect.get(event, "type") === "log.synced"
     const records = events.map((event, index) => {
       if (typeof event !== "object" || event === null) throw new Error("Expected a log event object")
+      if (marker(event)) return { sourceEpoch: this.backendEpoch, ...event }
       return {
         id: `log-${index}`,
         created: 1,
@@ -759,19 +769,24 @@ export class BinarySocket extends EventTarget {
         ...event,
       }
     })
-    const watermark = Math.max(after, ...records.map((event) => Reflect.get(event, "durable")?.seq ?? 0))
-    for (const event of [
-      ...records,
-      { type: "log.synced", aggregateID: sessionID, sourceEpoch: this.backendEpoch, seq: watermark },
-    ]) {
+    const watermark = Math.max(
+      after,
+      ...records.map((event) => (marker(event) ? Reflect.get(event, "seq") : Reflect.get(event, "durable")?.seq) ?? 0),
+    )
+    // A log the fixture already closes with its own synchronized marker ends there.
+    const closed = records.length > 0 && marker(records.at(-1)!)
+    for (const event of closed
+      ? records
+      : [...records, { type: "log.synced", aggregateID: sessionID, sourceEpoch: this.backendEpoch, seq: watermark }]) {
       const durable = Reflect.get(event, "durable")
+      const seq = marker(event) ? (Reflect.get(event, "seq") ?? watermark) : (durable?.seq ?? watermark)
       this.connection.enqueueEvent(
         create(EventRecordSchema, {
-          eventId: Reflect.get(event, "id") ?? `log-synced-${watermark}`,
+          eventId: Reflect.get(event, "id") ?? `log-synced-${seq}`,
           createdMs: BigInt(Reflect.get(event, "created") ?? 1),
           durable: {
             aggregateId: sessionID,
-            sequence: BigInt(durable?.seq ?? watermark),
+            sequence: BigInt(seq),
             version: durable?.version ?? 1,
           },
           event: {

@@ -14,6 +14,8 @@ import {
   NoticeCategory,
   AttentionNeed,
   quotaToWire,
+  Connector_ErrorSchema,
+  Settlement,
   type RemoteErrorCode,
   type Decision,
   type Notice,
@@ -25,6 +27,7 @@ import {
   type NoticeRequestView,
   type RelayRequestView,
 } from "../src/remote/wire-views"
+import { writeWireMessage } from "../src/remote/wire"
 import { BinarySocket, fixtureSession, requestView } from "./wire-peer"
 import type { MoqMode } from "../../shared/src/protocol/v5/moq"
 
@@ -762,9 +765,9 @@ export function fixtureResult(operation: string, value: unknown, sessionID?: str
     typeof value === "object" && value !== null && !Array.isArray(value)
       ? (value as Record<string, unknown>)
       : undefined
-  const info = (value: unknown) =>
+  const info = (value: unknown, fallbackID?: string) =>
     typeof value === "object" && value !== null
-      ? { ...fixtureSession(String(Reflect.get(value, "id"))), scope: "bound", ...value }
+      ? { ...fixtureSession(String(Reflect.get(value, "id") ?? fallbackID)), scope: "bound", ...value }
       : value
   const message = (value: unknown) =>
     typeof value === "object" && value !== null && Reflect.get(value, "type") === "assistant"
@@ -774,7 +777,7 @@ export function fixtureResult(operation: string, value: unknown, sessionID?: str
     return {
       data: {
         ...record,
-        session: info(record?.session),
+        session: info(record?.session, sessionID),
         messages: Array.isArray(record?.messages) ? record.messages.map(message) : record?.messages,
         watermark: {
           type: "log.synced",
@@ -782,15 +785,14 @@ export function fixtureResult(operation: string, value: unknown, sessionID?: str
             typeof record?.session === "object" && record.session !== null
               ? String(Reflect.get(record.session, "id"))
               : (sessionID ?? ""),
-          seq: 0,
-          ...(typeof record?.watermark === "object" && record.watermark !== null ? record.watermark : {}),
+          ...(typeof record?.watermark === "object" && record.watermark !== null ? record.watermark : { seq: 0 }),
         },
       },
     }
   if (operation === "session.list")
     return {
       data: {
-        data: Array.isArray(record?.data) ? record.data.map(info) : record?.data,
+        data: Array.isArray(record?.data) ? record.data.map((item) => info(item)) : record?.data,
         cursor: record?.cursor ?? {},
         ...(record?.status === undefined ? {} : { status: record.status }),
         ...(record?.stale === undefined ? {} : { stale: record.stale }),
@@ -875,6 +877,29 @@ function respond(peer: BinarySocket, dispatch: Extract<Decision, { type: "dispat
     }
     if (result.code === "outcome_unknown") {
       peer.close(1012, "EPOCH")
+      return
+    }
+    // A connector settles an operation it cannot serve with a typed Connector_Error,
+    // whatever error types the operation declares.
+    if (result.code === "unknown_operation" || result.code === "agent_unavailable") {
+      peer.body({
+        case: "result",
+        value: create(ResultSchema, {
+          requestId: dispatch.requestID,
+          operationId: dispatch.operation.operationId,
+          settlement: Settlement.COMPLETED,
+          outcome: {
+            case: "error",
+            value: create(TypedPayloadSchema, {
+              typeName: Connector_ErrorSchema.typeName,
+              payload: encodeStrict(
+                Connector_ErrorSchema,
+                writeWireMessage(Connector_ErrorSchema, { code: result.code, message: result.message }),
+              ),
+            }),
+          },
+        }),
+      })
       return
     }
     const tag =

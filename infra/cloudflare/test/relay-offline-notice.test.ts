@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test"
-import { LedgerClass } from "../../../apps/shared/src/protocol/v5"
+import { Connector_Error_code, LedgerClass } from "../../../apps/shared/src/protocol/v5"
 import type { Frame } from "../../../apps/shared/src/protocol/v5"
 import type { Connection } from "../../../apps/shared/src/protocol/v5/connection"
 import { defaultBudgets } from "../../../apps/shared/src/protocol/v5/connection"
 import { RemoteLimits } from "../../../apps/shared/src/remote/index"
-import { harness } from "./support/relay"
+import { harness, relayFailures } from "./support/relay"
 
 function offlineNotices(frames: readonly { frame?: Frame }[]) {
   return frames.flatMap(({ frame }) => {
@@ -15,22 +15,27 @@ function offlineNotices(frames: readonly { frame?: Frame }[]) {
   })
 }
 
-test("a request that finds no agent gets the offline notice, then the 1012 close, in that order", async () => {
-  const order: string[] = []
-  let closes = () => 0
-  const h = await harness({
-    start: 7_000,
-    send: (id) => order.push(`send:${id}:closes=${closes()}`),
-  })
-  closes = () => h.close.length
+test("a request that finds no agent gets the offline notice, then a typed agent_unavailable result, on an open connection", async () => {
+  const h = await harness({ start: 7_000 })
   const client = await h.attach("client")
-  h.request(client)
-  order.length = 0
+  const requestID = h.request(client)
   await h.send("client")
 
-  expect(h.close).toEqual([{ id: "client", code: 1012, reason: "EPOCH" }])
-  expect(order).toEqual(["send:client:closes=0"])
-  expect(offlineNotices(h.receive("client"))).toEqual([7_000n])
+  const received = h.receive("client")
+  const kinds = received.flatMap(({ frame }) =>
+    frame?.body.case === "result" ? ["result"] : frame?.body.case === "control" && frame.body.value.kind.case === "notice" ? ["notice"] : [])
+  expect(kinds).toEqual(["notice", "result"])
+  expect(offlineNotices(received)).toEqual([7_000n])
+  expect(relayFailures(received)).toEqual([
+    { requestID, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "agent-unavailable: The machine could not take this request" },
+  ])
+  expect(h.close).toEqual([])
+  expect(client.state).toBe("established")
+
+  const retry = h.request(client)
+  await h.send("client")
+  expect(relayFailures(h.receive("client")).map((entry) => entry.requestID)).toEqual([retry])
+  expect(client.state).toBe("established")
 })
 
 test("the offline notice carries the relay clock at the moment it saw no agent", async () => {
@@ -41,7 +46,7 @@ test("the offline notice carries the relay clock at the moment it saw no agent",
   await h.send("client")
 
   expect(offlineNotices(h.receive("client"))).toEqual([41_234n])
-  expect(h.close.map((entry) => entry.code)).toEqual([1012])
+  expect(h.close).toEqual([])
 })
 
 test("the immediate offline notice raises no push or page alert and reaches only the requesting peer", async () => {
@@ -61,7 +66,7 @@ test("the immediate offline notice raises no push or page alert and reaches only
   expect(presented).toEqual([])
   expect(pushes).toEqual([])
   expect(offlineNotices(h.receive("bystander"))).toEqual([])
-  expect(h.close.map((entry) => entry.id)).toEqual(["client"])
+  expect(h.close).toEqual([])
   expect(bystander.state).toBe("established")
 })
 
@@ -135,7 +140,7 @@ test("the agent's credential expiry opens the reconnect window instead of an off
   const client = await h.attach("client", "client", { credentialExpiresAt: 2_000_000 })
   h.at(expiresAt)
   h.relay.sweep()
-  expect(h.close).toEqual([{ id: "agent", code: 4401, reason: "DIRECTION" }])
+  expect(h.close).toEqual([{ id: "agent", code: 4401, reason: "DIRECTION:credential-expired" }])
 
   h.at(expiresAt + 400)
   h.request(client)
@@ -149,30 +154,37 @@ test("the agent's credential expiry opens the reconnect window instead of an off
   expect(await answer(h, "agent-2", replacement, "client")).toBe(true)
 })
 
-test("a held request receives the offline notice and the 1012 close only when the outage is confirmed", async () => {
+test("a held request receives the offline notice and a typed agent_unavailable result only when the outage is confirmed", async () => {
   const h = await harness({ start: 1_000 })
   await h.attach("agent", "agent")
   const client = await h.attach("client")
   h.at(10_000)
   await h.relay.agentClosed(agentIdentity("agent"))
   h.at(10_400)
-  h.request(client)
+  const requestID = h.request(client)
   await h.send("client")
   h.at(10_400 + defaultBudgets.creditDelayMs)
   h.relay.sweep()
-  h.receive("client")
+  expect(relayFailures(h.receive("client"))).toEqual([])
 
   h.at(10_000 + RemoteLimits.agentOfflineConfirmMs - 1)
   client.advance(h.now())
   await h.send("client")
   h.relay.sweep()
   expect(client.state).toBe("established")
-  expect(h.close).toEqual([{ id: "agent", code: 1012, reason: "EPOCH" }])
+  expect(h.close).toEqual([{ id: "agent", code: 1012, reason: "EPOCH:peer-closed" }])
 
   h.at(10_000 + RemoteLimits.agentOfflineConfirmMs)
   await h.relay.confirmOffline()
-  expect(offlineNotices(h.receive("client"))).toEqual([10_000n])
-  expect(h.close.filter((entry) => entry.id === "client")).toEqual([{ id: "client", code: 1012, reason: "EPOCH" }])
+  const received = h.receive("client")
+  expect(offlineNotices(received)).toEqual([10_000n])
+  expect(relayFailures(received)).toEqual([
+    { requestID, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "agent-unavailable: The machine could not take this request" },
+  ])
+  expect(h.close.filter((entry) => entry.id === "client")).toEqual([])
+  client.advance(h.now())
+  await h.send("client")
+  expect(client.state).toBe("established")
   expect(await h.relay.online()).toBe(false)
 })
 

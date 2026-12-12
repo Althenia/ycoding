@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { WireLimit } from "@ycoding-ai/remote"
+import { MOQ_REQUEST_ERROR_DOES_NOT_EXIST } from "../../../shared/src/protocol/v5/moq"
 import { fillWindow, transportFixture } from "../../test/wire-peer"
 import { describeOutcome } from "./outcome"
 import type { RemoteRequestOutcome, RemoteResendRequest } from "./transport"
@@ -97,6 +98,64 @@ test("REQ-WIRE-009 resendUnsent never resends a cancelled request or a transmitt
     await reopen(f)
     expect(f.sockets[1]!.requests()).toEqual([])
     expect(admitted).toEqual([])
+  } finally {
+    f.transport.close()
+  }
+})
+
+test.each([
+  ["read", "workspace.list", {}],
+  ["mutation", "notice.read", { ids: ["notice_1"] }],
+] as const)("a typed AGENT_UNAVAILABLE %s settles at once, so the machine reads as offline, and is not re-issued", async (_kind, operation, input) => {
+  const { f, admitted } = resendFixture(true)
+  try {
+    const request = f.transport.request(operation, { input, timeoutMs: 0 })
+    const socket = f.sockets[0]!
+    socket.error(socket.dispatches[0]!, "ycoding.v5.Connector_Error", { code: "agent_unavailable", message: "agent-unavailable: no machine connection" })
+    expect(await request).toEqual({ status: "failed", error: { code: "agent_unavailable", message: "agent-unavailable: no machine connection" } })
+    socket.control({ case: "inventoryInvalidated", value: {} })
+    await settle()
+    expect(socket.requests()).toHaveLength(1)
+    expect(admitted).toEqual([])
+  } finally {
+    f.transport.close()
+  }
+})
+
+test("a typed OUTCOME_UNKNOWN settles as unknown and is never replayed", async () => {
+  const { f, admitted } = resendFixture(true)
+  try {
+    const write = f.transport.request("notice.read", { input: { ids: ["notice_1"] }, timeoutMs: 0 })
+    const socket = f.sockets[0]!
+    socket.error(socket.dispatches[0]!, "ycoding.v5.Connector_Error", { code: "outcome_unknown", message: "agent-lost: the machine disconnected after the request was forwarded" })
+    expect(await write).toEqual({
+      status: "unknown",
+      error: { code: "outcome_unknown", message: "agent-lost: the machine disconnected after the request was forwarded" },
+    })
+    socket.control({ case: "inventoryInvalidated", value: {} })
+    await settle()
+    expect(socket.requests()).toHaveLength(1)
+    expect(admitted).toEqual([])
+  } finally {
+    f.transport.close()
+  }
+})
+
+test.each([
+  ["agent-unavailable", "agent_unavailable"],
+  ["agent-lost", "agent_unavailable"],
+  ["source-epoch-changed", "agent_unavailable"],
+  ["agent offline", "agent_unavailable"],
+  ["agent disconnected", "agent_unavailable"],
+  ["not found", "not_found"],
+] as const)("a track rejected with %p settles the subscribe as %p", async (reason, code) => {
+  const f = transportFixture({
+    mode: "tracks",
+    trackSubscribe: (requestID, _track, socket) => socket.rejectTrackSubscribe(requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, reason),
+  })
+  try {
+    expect(await f.transport.request("event.subscribe", { sessionID: "ses_a" })).toEqual({ status: "failed", error: { code, message: reason } })
+    expect(f.transport.status().kind).toBe("open")
   } finally {
     f.transport.close()
   }

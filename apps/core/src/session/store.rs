@@ -1,19 +1,81 @@
-use super::{info, key};
+use super::{
+    index::{SessionEntry, SessionIndex, SessionIndexSnapshot},
+    key,
+    workspace_view::{BEHIND_LIMIT, Readiness},
+};
+use std::sync::Arc;
 use ycoding_schema::{LosslessString, ObjectEncoder, session, session_message};
 use ycoding_store::{
     Client, Error,
     resources::{ExternalInvocation, ExternalInvocationTable},
     session::{MessageTable, NewEvent, SessionTable},
+    workspace_view::{self, View},
 };
 
 #[derive(Clone)]
 pub struct Service {
     pub(crate) client: Client,
+    index: Arc<SessionIndex>,
 }
 
 impl Service {
     pub fn new(client: Client) -> Self {
-        Self { client }
+        let index = SessionIndex::for_client(&client);
+        Self { client, index }
+    }
+
+    /// A live source that folds a producer's Session set into the prepared
+    /// activity of this store's index.
+    pub fn live_source(&self, kind: super::index::Live) -> super::activity::Source {
+        super::activity::Source::new(Arc::clone(&self.index), kind)
+    }
+
+    pub fn index_snapshot(&self) -> Result<Arc<SessionIndexSnapshot>, Error> {
+        self.index.snapshot()
+    }
+
+    pub fn recover_index_if_needed(&self) -> Result<bool, Error> {
+        self.index.recover_if_needed(&self.client)
+    }
+
+    pub fn index_is_degraded(&self) -> bool {
+        self.index.is_degraded()
+    }
+
+    pub fn get_cached(&self, id: &session::Id) -> Result<Option<Arc<SessionEntry>>, Error> {
+        self.index.get_cached(id)
+    }
+
+    pub fn root_id_of(&self, id: &LosslessString) -> Result<Option<LosslessString>, Error> {
+        self.index.root_id_of(id)
+    }
+
+    pub fn children_of(&self, parent_id: &LosslessString) -> Result<Vec<Arc<SessionEntry>>, Error> {
+        self.index.children_of(parent_id)
+    }
+
+    pub fn workspaces_when_ready(
+        &self,
+        sessions_only: bool,
+    ) -> Result<Result<Vec<View>, Readiness>, Error> {
+        let snapshot = self.client.snapshot()?;
+        let readiness = workspace_readiness_in(&snapshot)?;
+        if readiness != Readiness::Ready {
+            return Ok(Err(readiness));
+        }
+        Ok(Ok(workspace_view::list(&snapshot, sessions_only)?))
+    }
+
+    pub fn workspace_when_ready(
+        &self,
+        id: &LosslessString,
+    ) -> Result<Result<Option<View>, Readiness>, Error> {
+        let snapshot = self.client.snapshot()?;
+        let readiness = workspace_readiness_in(&snapshot)?;
+        if readiness != Readiness::Ready {
+            return Ok(Err(readiness));
+        }
+        Ok(Ok(workspace_view::get(&snapshot, id)?))
     }
 
     pub fn external_invocation(
@@ -133,12 +195,7 @@ impl Service {
     }
 
     pub fn get(&self, id: &session::Id) -> Result<Option<session::Info>, Error> {
-        self.client
-            .snapshot()?
-            .get::<SessionTable>(&key(id.as_lossless()))?
-            .as_ref()
-            .map(info::from_row)
-            .transpose()
+        Ok(self.get_cached(id)?.map(|entry| entry.info.clone()))
     }
 
     pub fn message(
@@ -260,4 +317,19 @@ impl Service {
             })?
             .await
     }
+}
+
+fn workspace_readiness_in(snapshot: &ycoding_store::Snapshot) -> Result<Readiness, Error> {
+    let position = workspace_view::position(snapshot)?;
+    Ok(
+        if workspace_view::rebuilding(snapshot)?
+            || (position.cursor == 0 && position.high_water > 0)
+        {
+            Readiness::NotMaterialized
+        } else if position.behind() > BEHIND_LIMIT {
+            Readiness::Behind(position.behind())
+        } else {
+            Readiness::Ready
+        },
+    )
 }

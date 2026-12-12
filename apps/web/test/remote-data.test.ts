@@ -80,7 +80,7 @@ describe("remote data", () => {
       expect(test.relay.requests.some((request) => request.operation === "session.list" && request.input?.status === "idle" && request.input.workspace === undefined)).toBe(true)
       await test.store.selectSession("ses_r2")
       expect(test.store.state().activeSessionID).toBe("ses_r2")
-      expect(test.relay.requests.some((request) => request.operation === "session.subscribe" && request.sessionID === "ses_r2")).toBe(true)
+      expect(test.relay.requests.some((request) => request.operation === "event.subscribe" && request.sessionID === "ses_r2")).toBe(true)
     } finally { await test.stop() }
   })
   test("coalesces running-set changes until the shared status refresh boundary", async () => {
@@ -172,17 +172,19 @@ describe("remote data", () => {
     } finally { await test.stop() }
   })
 
-  test("failed or cancelled upload never admits a prompt and surfaces its reason", async () => {
+  test("a rejected upload never admits a prompt and keeps the send retrying under its message ID", async () => {
     const test = await setup((request) => request.operation === "session.attachment.upload"
       ? { ok: false, code: "message_too_large", message: "Attachment rejected" } : "default")
+    const uploads = () => test.relay.requests.filter((request) => request.operation === "session.attachment.upload")
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length === 2)
       await test.store.selectSession("ses_a")
-      await test.store.sendPrompt({ text: "Review", delivery: "steer", files: [{ uri: "data:image/png;base64,AAAA", name: "capture.png" }] })
-      await waitFor(() => test.store.state().mutations.some((mutation) => mutation.state === "failed"))
+      expect(await test.store.sendPrompt({ text: "Review", delivery: "steer", files: [{ uri: "data:image/png;base64,AAAA", name: "capture.png" }] })).toBe(true)
+      await waitFor(() => uploads().length >= 2)
       expect(test.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
-      expect(test.store.state().uploadError).toContain("Attachment rejected")
+      expect(test.store.state().mutations).toMatchObject([{ id: "msg_local_1", kind: "prompt", state: "sending" }])
+      expect(test.store.state().mutationToasts ?? []).toEqual([])
     } finally { await test.stop() }
   })
   test("rejects a message exceeding the relay frame before uploading any file", async () => {
@@ -191,7 +193,11 @@ describe("remote data", () => {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length === 2)
       await test.store.selectSession("ses_a")
-      expect(await test.store.sendPrompt({ text: "x".repeat(32_768), delivery: "steer", files: [{ uri: "data:image/png;base64,AAAA", name: "capture.png" }] })).toBe(false)
+      // Long prompt text is staged as an upload, so only inline references can exceed the frame.
+      expect(await test.store.sendPrompt({ text: "Review", delivery: "steer", files: [
+        { uri: "data:image/png;base64,AAAA", name: "capture.png" },
+        { uri: `file:///work/${"a".repeat(32_768)}.ts`, name: "a.ts" },
+      ] })).toBe(false)
       expect(test.store.state().uploadError).toContain("32,768")
       expect(test.relay.requests.some((request) => request.operation === "session.attachment.upload" || request.operation === "session.prompt")).toBe(false)
     } finally { await test.stop() }
@@ -207,12 +213,16 @@ describe("remote data", () => {
       await test.store.selectSession("ses_a")
       const unsubscribe = test.store.subscribe(() => { if (test.store.state().upload?.percent) test.store.cancelUpload() })
       const sent = await test.store.sendPrompt({ text: "Review", delivery: "steer", files: [{ uri: `data:image/png;base64,${Buffer.alloc(100_000, 42).toString("base64")}` }] })
-      await waitFor(() => test.store.state().mutations.some((mutation) => mutation.state === "failed"))
-      unsubscribe()
       expect(sent).toBe(true)
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.attachment.upload") && test.store.state().mutations.length === 0)
+      unsubscribe()
+      // A user cancel withdraws the send, so no backoff retry uploads it again.
+      await Bun.sleep(300)
       expect(test.relay.requests.filter((request) => request.operation === "session.attachment.upload")).toHaveLength(1)
       expect(test.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
-      expect(test.store.state().uploadError).toContain("cancelled")
+      expect(test.store.state().upload).toBeUndefined()
+      expect(test.store.state().uploadError).toBeUndefined()
+      expect(test.store.state().view?.messages.some((message) => message.id === "msg_local_1")).toBe(false)
     } finally { await test.stop() }
   })
   test("a frame before the initial list remains the status baseline after the later read", async () => {
@@ -236,7 +246,7 @@ describe("remote data", () => {
       expect(test.store.state().notifications).toEqual([])
     } finally { release?.(); await test.stop() }
   })
-  test("keeps an uncertain command visible and resends only on explicit retry with its original ID", async () => {
+  test("keeps an uncertain command sending and resends it automatically with its original ID", async () => {
     let commands = 0
     const test = await setup((request) => {
       if (request.operation !== "session.command") return "default"
@@ -247,17 +257,14 @@ describe("remote data", () => {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length === 2)
       await test.store.selectSession("ses_a")
-      await test.store.runCommand({ command: "build", delivery: "steer" })
-      await waitFor(() => test.store.state().mutations.some((mutation) => mutation.kind === "command" && mutation.state === "unknown"))
-      expect(commands).toBe(1)
+      expect(await test.store.runCommand({ command: "build", delivery: "steer" })).toBe(true)
+      await waitFor(() => commands === 1)
       const mutation = test.store.state().mutations.find((entry) => entry.kind === "command")
-      expect(mutation).toMatchObject({ state: "unknown", operation: "session.command", input: { command: "build" } })
-      await Bun.sleep(40)
-      expect(commands).toBe(1)
+      expect(mutation).toMatchObject({ state: "sending", operation: "session.command", input: { command: "build" } })
       if (!mutation) throw new Error("missing uncertain command")
-      await test.store.retryMutation(mutation.id)
-      expect(commands).toBe(2)
+      await waitFor(() => commands === 2 && test.store.state().mutations.length === 0)
       expect(test.relay.requests.filter((request) => request.operation === "session.command").map((request) => request.input?.id)).toEqual([mutation.input.id, mutation.input.id])
+      expect(test.store.state().mutationToasts ?? []).toEqual([])
     } finally { await test.stop() }
   })
   test("a frame arriving before the status read cannot be overwritten by that read", async () => {
@@ -350,7 +357,7 @@ describe("remote data", () => {
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
     const test = await setup(async (request) => {
-      if (request.operation !== "session.file.find") return "default"
+      if (request.operation !== "fs.find") return "default"
       if (request.input?.query === "first") await gate
       return { ok: true, value: { files: [{ path: String(request.input?.query), uri: "file:///work/a.ts", kind: "file" }] } }
     })
@@ -359,15 +366,15 @@ describe("remote data", () => {
       await waitFor(() => test.store.state().sessions.length === 2)
       const target = { sessionID: "ses_a" }
       const first = test.store.findFiles(target, "first")
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.file.find"))
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "fs.find"))
       const second = test.store.findFiles(target, "second")
       const third = test.store.findFiles(target, "third")
-      expect(test.relay.requests.filter((request) => request.operation === "session.file.find")).toHaveLength(1)
+      expect(test.relay.requests.filter((request) => request.operation === "fs.find")).toHaveLength(1)
       release?.()
       expect((await first).status).toBe("failed")
       expect((await second).status).toBe("failed")
       expect(await third).toMatchObject({ status: "ok", files: [{ path: "third" }] })
-      expect(test.relay.requests.filter((request) => request.operation === "session.file.find").map((request) => request.input?.query)).toEqual(["first", "third"])
+      expect(test.relay.requests.filter((request) => request.operation === "fs.find").map((request) => request.input?.query)).toEqual(["first", "third"])
     } finally { release?.(); await test.stop() }
   })
 
@@ -375,17 +382,17 @@ describe("remote data", () => {
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
     const test = await setup(async (request) => {
-      if (request.operation === "session.catalog" || request.operation === "session.file.find") await gate
-      return request.operation === "session.catalog"
+      if (request.operation === "catalog.get" || request.operation === "fs.find") await gate
+      return request.operation === "catalog.get"
         ? { ok: true, value: { agents: [], models: [], commands: [], skills: [], references: [], resources: [] } }
-        : request.operation === "session.file.find" ? { ok: true, value: { files: [] } } : "default"
+        : request.operation === "fs.find" ? { ok: true, value: { files: [] } } : "default"
     })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length === 2)
       const catalog = test.store.loadCatalog({ sessionID: "ses_a" })
       const files = test.store.findFiles({ sessionID: "ses_a" }, "a")
-      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.file.find"))
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "fs.find"))
       test.store.connect("dev_other")
       release?.()
       await catalog
@@ -456,7 +463,7 @@ describe("remote data", () => {
     } finally { await test.stop() }
   })
 
-  test("failed skill activation and goal setup report failure without admitting a prompt", async () => {
+  test("a failed skill activation keeps retrying while a failed goal setup reports failure, without admitting a prompt", async () => {
     const test = await setup((request) => request.operation === "session.skill" || (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")
       ? { ok: false, code: "invalid_message", message: "Unavailable" } : "default")
     try {
@@ -464,10 +471,11 @@ describe("remote data", () => {
       await waitFor(() => test.store.state().sessions.length === 2)
       await test.store.selectSession("ses_a")
       expect(await test.store.activateSkill("audit")).toBe(true)
-      await waitFor(() => test.store.state().mutations.some((mutation) => mutation.kind === "skill" && mutation.state === "failed"))
+      await waitFor(() => test.relay.requests.filter((request) => request.operation === "session.skill").length >= 2)
+      expect(test.store.state().mutations).toMatchObject([{ kind: "skill", state: "sending" }])
       expect(await test.store.setGoal("Finish safely")).toBe(true)
       await waitFor(() => test.store.state().mutations.some((item) => item.kind === "goal" && item.state === "failed"))
-      expect(test.store.state().mutationToasts?.at(-1)).toMatchObject({ label: "Set goal", state: "failed", detail: "Unavailable" })
+      expect(test.store.state().mutationToasts).toMatchObject([{ label: "Set goal", state: "failed", detail: "Unavailable" }])
       expect(test.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(0)
     } finally { await test.stop() }
   })
@@ -480,9 +488,9 @@ describe("remote data", () => {
       await waitFor(() => test.store.state().sessions.length === 2)
       await test.store.selectSession("ses_a")
       await test.store.sendPrompt({ text: "Do not send", delivery: "steer", model: { providerID: "openai", id: "unavailable" } })
-      await waitFor(() => test.store.state().mutations.some((mutation) => mutation.state === "failed"))
+      await waitFor(() => test.relay.requests.filter((request) => request.operation === "session.switchModel").length >= 2)
       expect(test.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(0)
-      expect(test.store.state().mutations.some((item) => item.kind === "prompt" && item.phase === "preparing" && item.state === "failed")).toBe(true)
+      expect(test.store.state().mutations.some((item) => item.kind === "prompt" && item.phase === "preparing" && item.state === "sending")).toBe(true)
       await test.store.runCommand({ command: "build", arguments: "--fast", delivery: "queue", files: [{ uri: "file:///work/a.ts" }] })
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.command"))
       expect(test.relay.requests.find((request) => request.operation === "session.command")?.input).toMatchObject({
@@ -493,7 +501,7 @@ describe("remote data", () => {
   test("re-reads a catalog whose first read failed instead of caching the failure", async () => {
     let failing = true
     const test = await setup((request) => {
-      if (request.operation !== "session.catalog") return "default"
+      if (request.operation !== "catalog.get") return "default"
       if (failing) return { ok: false, code: "internal_error", message: "Catalog read failed" }
       return { ok: true, value: { agents: [], models: [], commands: [], skills: [], references: [], resources: [] } }
     })
@@ -509,11 +517,11 @@ describe("remote data", () => {
       failing = false
       await test.store.loadCatalog(target)
       expect(test.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready" })
-      expect(test.relay.requests.filter((request) => request.operation === "session.catalog")).toHaveLength(2)
+      expect(test.relay.requests.filter((request) => request.operation === "catalog.get")).toHaveLength(2)
     } finally { await test.stop() }
   })
   test("keeps a read catalog when a heartbeat round trip is sampled", async () => {
-    const test = await setup((request) => request.operation === "session.catalog"
+    const test = await setup((request) => request.operation === "catalog.get"
       ? { ok: true, value: { agents: [], models: [], commands: [], skills: [], references: [], resources: [] } } : "default", 30_000, 50)
     try {
       await test.store.load()
@@ -525,7 +533,7 @@ describe("remote data", () => {
         return transport.kind === "open" && transport.rttMs !== undefined
       })
       expect(test.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready" })
-      expect(test.relay.requests.filter((request) => request.operation === "session.catalog")).toHaveLength(1)
+      expect(test.relay.requests.filter((request) => request.operation === "catalog.get")).toHaveLength(1)
     } finally { await test.stop() }
   })
   test("keeps the status dots and carousel when a heartbeat round trip is sampled, and rebuilds them on reopen without flashing empty or loading", async () => {
@@ -602,10 +610,10 @@ describe("remote data", () => {
   })
   test("caches catalogs per target and connection, refreshes explicitly, and reads bounded file matches", async () => {
     const test = await setup((request) => {
-      if (request.operation === "workspace.catalog" || request.operation === "session.catalog") return { ok: true, value: {
+      if (request.operation === "catalog.get") return { ok: true, value: {
         agents: [], models: [], commands: [], skills: [], references: [], resources: [],
       } }
-      if (request.operation === "session.file.find" || request.operation === "workspace.file.find") return {
+      if (request.operation === "fs.find") return {
         ok: true, value: { files: [{ path: "src/a.ts", uri: "file:///work/src/a.ts", kind: "file" }] },
       }
       return "default"
@@ -618,11 +626,11 @@ describe("remote data", () => {
       await test.store.loadCatalog(target)
       await test.store.loadCatalog(target)
       expect(test.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready" })
-      expect(test.relay.requests.filter((request) => request.operation === "session.catalog")).toHaveLength(1)
+      expect(test.relay.requests.filter((request) => request.operation === "catalog.get")).toHaveLength(1)
       await test.store.loadCatalog(target, { refresh: true })
-      expect(test.relay.requests.filter((request) => request.operation === "session.catalog")).toHaveLength(2)
+      expect(test.relay.requests.filter((request) => request.operation === "catalog.get")).toHaveLength(2)
       expect(await test.store.findFiles(target, "a", 12)).toEqual({ status: "ok", files: [{ path: "src/a.ts", uri: "file:///work/src/a.ts", kind: "file" }] })
-      expect(test.relay.requests.find((request) => request.operation === "session.file.find")?.input).toEqual({ query: "a", limit: 12 })
+      expect(test.relay.requests.find((request) => request.operation === "fs.find")?.input).toEqual({ query: "a", limit: 12 })
       test.store.disconnect()
       expect(test.store.state().catalogs).toEqual({})
     } finally { await test.stop() }

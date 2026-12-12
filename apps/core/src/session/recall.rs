@@ -134,7 +134,10 @@ impl Context {
         mut input: RecallAssessmentInput,
         cancellation: &crate::tools::code_mode::Cancellation,
     ) -> RecallAssessmentOutcome {
-        let Ok(state) = self.memory.status(Scope::Repository) else {
+        let memory = self.memory.clone();
+        let Ok(Ok(state)) =
+            crate::exec::spawn_blocking(move || memory.status(Scope::Repository)).await
+        else {
             input.memory_allowed = false;
             input.memory_read_allowed = false;
             return assess_recall_candidates(engine, session, input, cancellation).await;
@@ -206,7 +209,12 @@ impl Context {
         if remaining == 0 {
             return Ok(Appended::none());
         }
-        let state = self.memory.status(Scope::Repository).ok();
+        let memory_for_status = self.memory.clone();
+        let state =
+            crate::exec::spawn_blocking(move || memory_for_status.status(Scope::Repository))
+                .await
+                .ok()
+                .and_then(Result::ok);
         let allowed = |action: &str, resource: &LosslessString| {
             self.allowed(&child.id, agent, action, resource)
         };
@@ -237,24 +245,34 @@ impl Context {
                         continue;
                     }
                     let Some(id) = item.id.as_str() else { continue };
-                    let Ok(read) = self.memory.read_at(state, id) else {
-                        continue;
-                    };
-                    if item.source.revision.as_str()
-                        != Some(format!("sha256:{}", read.digest).as_str())
-                    {
-                        continue;
-                    }
-                    let Ok(concept) = memory::format::parse(id, &read.content, self.memory.now())
+                    let memory = self.memory.clone();
+                    let state_owned = state.clone();
+                    let id_owned = id.to_owned();
+                    let expected_revision = item.source.revision.clone();
+                    let Ok(Some(read)) = crate::exec::spawn_blocking(move || {
+                        let read = memory.read_at(&state_owned, &id_owned).ok()?;
+                        if expected_revision.as_str()
+                            != Some(format!("sha256:{}", read.digest).as_str())
+                        {
+                            return None;
+                        }
+                        let concept =
+                            memory::format::parse(&id_owned, &read.content, memory.now()).ok()?;
+                        if concept.summary.signals.stale
+                            || matches!(
+                                concept.summary.meta.status,
+                                memory::okf::Status::Deprecated
+                            )
+                            || concept.summary.meta.superseded_by.is_some()
+                        {
+                            return None;
+                        }
+                        Some(read)
+                    })
+                    .await
                     else {
                         continue;
                     };
-                    if concept.summary.signals.stale
-                        || matches!(concept.summary.meta.status, memory::okf::Status::Deprecated)
-                        || concept.summary.meta.superseded_by.is_some()
-                    {
-                        continue;
-                    }
                     checks.push(("memory", resource.clone()));
                     checks.push(("memory_read", resource));
                     memory_revisions.push((id.to_owned(), read.digest.clone()));
@@ -319,20 +337,25 @@ impl Context {
                 selection: None,
             });
         }
+        let memory_recheck_failed = if let Some(state) = state {
+            let memory = self.memory.clone();
+            crate::exec::spawn_blocking(move || {
+                memory.status(Scope::Repository).as_ref() != Ok(&state)
+                    || memory_revisions.iter().any(|(id, digest)| {
+                        !memory
+                            .read_at(&state, id)
+                            .is_ok_and(|read| read.digest == *digest)
+                    })
+            })
+            .await
+            .unwrap_or(true)
+        } else {
+            false
+        };
         if checks
             .iter()
             .any(|(action, resource)| !allowed(action, resource))
-            || state
-                .as_ref()
-                .is_some_and(|state| self.memory.status(Scope::Repository).as_ref() != Ok(state))
-            || state.as_ref().is_some_and(|state| {
-                memory_revisions.iter().any(|(id, digest)| {
-                    !self
-                        .memory
-                        .read_at(state, id)
-                        .is_ok_and(|read| read.digest == *digest)
-                })
-            })
+            || memory_recheck_failed
         {
             return Ok(Appended::none());
         }
@@ -384,7 +407,10 @@ impl Context {
         if remaining == 0 {
             return Appended::none();
         }
-        let Ok(state) = self.memory.status(Scope::Repository) else {
+        let memory_for_status = self.memory.clone();
+        let Ok(Ok(state)) =
+            crate::exec::spawn_blocking(move || memory_for_status.status(Scope::Repository)).await
+        else {
             return Appended::none();
         };
         let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
@@ -405,12 +431,16 @@ impl Context {
         let Ok(Some((items, candidates))) = gathered else {
             return Appended::none();
         };
-        if !allowed()
-            || !self
-                .memory
+        let memory_recheck = self.memory.clone();
+        let state_recheck = state.clone();
+        let state_unchanged = crate::exec::spawn_blocking(move || {
+            memory_recheck
                 .status(Scope::Repository)
-                .is_ok_and(|current| current == state)
-        {
+                .is_ok_and(|current| current == state_recheck)
+        })
+        .await
+        .unwrap_or(false);
+        if !allowed() || !state_unchanged {
             return Appended::none();
         }
         let (selection, items) = suffix(items, candidates, remaining);

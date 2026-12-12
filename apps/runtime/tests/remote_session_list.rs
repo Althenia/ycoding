@@ -83,6 +83,40 @@ async fn list(environment: Arc<Environment>, query: v5::SessionsQuery) -> v5::Se
     decode_strict(&payload.payload).unwrap()
 }
 
+async fn local_list(
+    environment: Arc<Environment>,
+    query: v5::SessionsQuery,
+) -> v5::SessionListResult {
+    let Some(Settled::Result(result)) = standard()
+        .unwrap()
+        .invoke(
+            environment,
+            "local-list-connection".into(),
+            v5::Request {
+                request_id: "local-list-request".into(),
+                operation_id: operation("session.list").operation_id,
+                scope: machine(),
+                payload: v5::SessionListRequest { query }.encode_to_vec(),
+            },
+        )
+        .await
+    else {
+        panic!("missing local result")
+    };
+    let Some(v5::result::Outcome::Success(payload) | v5::result::Outcome::Error(payload)) =
+        result.outcome
+    else {
+        panic!("unexpected local list asset")
+    };
+    assert_eq!(
+        payload.type_name,
+        v5::SessionListResult::full_name(),
+        "{}",
+        String::from_utf8_lossy(&payload.payload)
+    );
+    decode_strict(&payload.payload).unwrap()
+}
+
 async fn workspace(fixture: &Fixture) -> v5::LosslessString {
     let payload = request(
         fixture.environment(true),
@@ -262,9 +296,10 @@ async fn remote_pinned_list_orders_pinned_first_then_newest() {
 }
 
 #[compio::test]
-async fn identical_local_and_remote_queries_keep_their_distinct_cursor_boundaries() {
+async fn identical_local_and_remote_queries_return_the_same_page() {
     let fixture = Fixture::new().await;
     let query = v5::SessionsQuery {
+        directory: Some(text(&fixture.directory)),
         search: Some(text(&fixture.root)),
         limit: Some(50),
         ..Default::default()
@@ -273,29 +308,87 @@ async fn identical_local_and_remote_queries_keep_their_distinct_cursor_boundarie
     assert_eq!(ids(&remote), std::slice::from_ref(&fixture.root));
     assert!(remote.data.cursor.previous.is_none());
     assert!(remote.data.cursor.next.is_none());
-    let Some(Settled::Result(local)) = standard()
+    let local = local_list(fixture.environment(true), query).await;
+    assert_eq!(local, remote);
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn local_connections_list_pinned_and_active_orders() {
+    let fixture = Fixture::new().await;
+    let third = format!("{}_third", fixture.root);
+    create(&third, &fixture.project, &fixture.directory, None, "build").await;
+    update(&fixture.root, 100, Some(500), "build", false, false).await;
+    update(&fixture.other, 900, Some(100), "build", false, false).await;
+    update(&third, 500, Some(900), "build", false, false).await;
+    let id = LosslessString::from(fixture.root.as_str());
+    world()
+        .store
+        .submit(move |tx| {
+            let mut row = tx
+                .get::<SessionTable>(&tuple_key(&[KeyPart::String(&id)]))?
+                .unwrap();
+            row.time_pinned = Some(50);
+            SessionTable::put(tx, &row)
+        })
         .unwrap()
-        .invoke(
+        .await
+        .unwrap();
+    remote_derived_support::settle_views().await;
+    let ordered = |order: v5::SessionsQueryOrder| v5::SessionsQuery {
+        directory: Some(text(&fixture.directory)),
+        limit: Some(2),
+        order: Some(order as i32),
+        parent_id: Some(v5::SessionsQueryParentId {
+            kind: Some(v5::sessions_query_parent_id::Kind::Clear(v5::Empty {})),
+        }),
+        background: Some(v5::SessionsQueryBackground::SessionsqueryBackgroundExclude as i32),
+        ..Default::default()
+    };
+    for (order, expected) in [
+        (
+            v5::SessionsQueryOrder::SessionsqueryOrderDesc,
+            [fixture.other.clone(), third.clone(), fixture.root.clone()],
+        ),
+        (
+            v5::SessionsQueryOrder::SessionsqueryOrderPinned,
+            [fixture.root.clone(), fixture.other.clone(), third.clone()],
+        ),
+        (
+            v5::SessionsQueryOrder::SessionsqueryOrderActive,
+            [third.clone(), fixture.root.clone(), fixture.other.clone()],
+        ),
+    ] {
+        let query = ordered(order);
+        let first = local_list(fixture.environment(true), query.clone()).await;
+        assert_eq!(ids(&first), expected[..2], "{order:?}");
+        assert_eq!(
+            first.data.status.is_some(),
+            order == v5::SessionsQueryOrder::SessionsqueryOrderActive,
+            "{order:?}"
+        );
+        let second = local_list(
             fixture.environment(true),
-            "local-list-connection".into(),
-            v5::Request {
-                request_id: "local-list-request".into(),
-                operation_id: operation("session.list").operation_id,
-                scope: machine(),
-                payload: v5::SessionListRequest { query }.encode_to_vec(),
+            v5::SessionsQuery {
+                cursor: first.data.cursor.next.clone(),
+                limit: Some(2),
+                ..Default::default()
             },
         )
-        .await
-    else {
-        panic!("missing local result")
-    };
-    let Some(v5::result::Outcome::Success(payload)) = local.outcome else {
-        panic!("local list failed")
-    };
-    let local = decode_strict::<v5::SessionListResult>(&payload.payload).unwrap();
-    assert_eq!(ids(&local), ids(&remote));
-    assert!(local.data.cursor.previous.is_some());
-    assert!(local.data.cursor.next.is_some());
+        .await;
+        assert_eq!(ids(&second), expected[2..], "{order:?}");
+        assert!(second.data.cursor.next.is_none(), "{order:?}");
+        let back = local_list(
+            fixture.environment(true),
+            v5::SessionsQuery {
+                cursor: second.data.cursor.previous.clone(),
+                ..query
+            },
+        )
+        .await;
+        assert_eq!(ids(&back), expected[..2], "{order:?}");
+        assert_ne!(back.data.stale, Some(true), "{order:?}");
+    }
     fixture.close().await;
 }
 

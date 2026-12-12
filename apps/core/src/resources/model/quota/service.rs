@@ -61,10 +61,21 @@ struct PublicationState {
     revision: u64,
     closed: bool,
     values: BTreeMap<(LosslessString, Option<LosslessString>), Published>,
+    last_good: BTreeMap<(LosslessString, Option<LosslessString>), GoodPublication>,
     refresh: BTreeSet<(LosslessString, Option<LosslessString>, u64)>,
     requests: u64,
     polled: BTreeMap<(LosslessString, Option<LosslessString>), Polled>,
     demands: BTreeMap<(LosslessString, Option<LosslessString>), Demand>,
+}
+
+#[derive(Clone)]
+struct GoodPublication {
+    generation: u64,
+    epoch: Arc<Mutex<u64>>,
+    expected_epoch: u64,
+    credentials: Option<ycoding_store::Versions>,
+    accounting: Accounting,
+    publication: Arc<Publication>,
 }
 
 struct Demand {
@@ -99,21 +110,45 @@ struct Accounting {
     revision: Option<LosslessString>,
 }
 
+fn accounting_tables(store: &ycoding_store::Client) -> Vec<&'static str> {
+    use ycoding_store::TableSpec;
+    let relevant = [
+        ycoding_store::resources::CredentialTable::NAME,
+        ycoding_store::resources::RequestTable::NAME,
+        ycoding_store::resources::UsageAnalyticsRequestTable::NAME,
+        ycoding_store::usage_cells::CellTable::NAME,
+        ycoding_store::usage_cells::SampleTable::NAME,
+        ycoding_store::usage_cells::UnpricedTable::NAME,
+        ycoding_store::usage_cells::BackfillTable::NAME,
+        ycoding_store::project::ProjectTable::NAME,
+        ycoding_store::session::SessionTable::NAME,
+        ycoding_store::session::TaskTable::NAME,
+    ];
+    store
+        .catalog()
+        .tables()
+        .iter()
+        .map(|table| table.name)
+        .filter(|name| relevant.contains(name))
+        .collect()
+}
+
 impl Accounting {
     fn capture(store: Option<&ycoding_store::Client>) -> Self {
         Self {
             versions: store.and_then(|store| {
                 let snapshot = store.snapshot().ok()?;
-                let tables = store
-                    .catalog()
-                    .tables()
-                    .iter()
-                    .map(|table| table.name)
-                    .collect::<Vec<_>>();
+                let tables = accounting_tables(store);
                 snapshot.versions(&tables)
             }),
-            revision: store
-                .and_then(|store| store.analytics().ok()?.prepared_revision().ok().flatten()),
+            revision: store.and_then(|store| {
+                store
+                    .analytics()
+                    .ok()?
+                    .prepared_revision_latest()
+                    .ok()
+                    .flatten()
+            }),
         }
     }
 
@@ -126,8 +161,14 @@ impl Accounting {
         };
         versions
             && self.revision
-                == store
-                    .and_then(|store| store.analytics().ok()?.prepared_revision().ok().flatten())
+                == store.and_then(|store| {
+                    store
+                        .analytics()
+                        .ok()?
+                        .prepared_revision_latest()
+                        .ok()
+                        .flatten()
+                })
     }
 }
 
@@ -393,6 +434,7 @@ impl Service {
             .unwrap_or_else(|error| error.into_inner());
         state.closed = true;
         state.values.clear();
+        state.last_good.clear();
         state.refresh.clear();
         state.polled.clear();
         state.demands.clear();
@@ -405,6 +447,11 @@ impl Service {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.values.retain(|key, value| {
+            locations.iter().any(|(location, generation)| {
+                publication_key(location) == *key && *generation == value.generation
+            })
+        });
+        state.last_good.retain(|key, value| {
             locations.iter().any(|(location, generation)| {
                 publication_key(location) == *key && *generation == value.generation
             })
@@ -467,7 +514,6 @@ impl Service {
                 .insert((key.0.clone(), key.1.clone(), generation));
         if refresh {
             state.requests = state.requests.wrapping_add(1);
-            state.values.remove(&key);
         }
         state.demands.insert(
             key,
@@ -497,12 +543,15 @@ impl Service {
         {
             return false;
         }
-        if state.closed
-            || state.demands.get(&key).is_none_or(|owner| {
-                owner.generation != generation || owner.used.elapsed() >= Duration::from_secs(300)
-            })
-        {
+        if state.closed {
+            return false;
+        }
+        let Some(owner) = state.demands.get(&key) else {
+            return false;
+        };
+        if owner.generation != generation || owner.used.elapsed() >= Duration::from_secs(300) {
             state.values.remove(&key);
+            state.last_good.remove(&key);
             state.polled.remove(&key);
             state.demands.remove(&key);
             return false;
@@ -510,8 +559,207 @@ impl Service {
         true
     }
 
+    pub fn ensure_loaded_demand(
+        &self,
+        location: &location::Ref,
+        generation: u64,
+    ) -> Result<(), Error> {
+        let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        let key = publication_key(location);
+        let demand = state.demands.get(&key);
+        if demand.is_some_and(|owner| owner.generation > generation) {
+            return Ok(());
+        }
+        let fresh = demand.is_none_or(|owner| {
+            owner.generation != generation || owner.used.elapsed() >= Duration::from_secs(300)
+        });
+        let pending = demand.is_some_and(|owner| owner.pending);
+        let expired = state
+            .values
+            .get(&key)
+            .is_some_and(|value| value.generation == generation && Instant::now() >= value.expires);
+        if expired {
+            state.values.remove(&key);
+        }
+        state.demands.insert(
+            key,
+            Demand {
+                generation,
+                used: Instant::now(),
+                pending: pending || fresh || expired,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn needs_publish(&self, location: &location::Ref, generation: u64) -> Result<bool, Error> {
+        let key = publication_key(location);
+        let candidate = {
+            let state = self.publication.lock().map_err(|_| Error::Worker)?;
+            if state.closed {
+                return Err(Error::Closed);
+            }
+            if state
+                .demands
+                .get(&key)
+                .is_some_and(|owner| owner.generation > generation)
+            {
+                return Ok(false);
+            }
+            if state
+                .refresh
+                .contains(&(key.0.clone(), key.1.clone(), generation))
+                || state
+                    .demands
+                    .get(&key)
+                    .is_some_and(|owner| owner.generation == generation && owner.pending)
+            {
+                return Ok(true);
+            }
+            let Some(stored) = state.values.get(&key) else {
+                return Ok(true);
+            };
+            if stored.generation != generation
+                || stored.observation != state.revision
+                || Instant::now() >= stored.expires
+                || stored
+                    .value
+                    .as_ref()
+                    .is_ok_and(|value| value.accounting_revision.is_none())
+            {
+                return Ok(true);
+            }
+            stored.clone()
+        };
+        let current = *candidate.epoch.lock().map_err(|_| Error::Worker)?
+            == candidate.expected_epoch
+            && candidate
+                .credentials
+                .as_ref()
+                .is_none_or(|versions| self.credentials.versions_current(versions))
+            && candidate.accounting.current(self.store.as_ref());
+        Ok(!current)
+    }
+
+    fn good_coherent(&self, good: &GoodPublication) -> Result<bool, Error> {
+        Ok(
+            *good.epoch.lock().map_err(|_| Error::Worker)? == good.expected_epoch
+                && good
+                    .credentials
+                    .as_ref()
+                    .is_none_or(|versions| self.credentials.versions_current(versions))
+                && good.accounting.current(self.store.as_ref()),
+        )
+    }
+
     pub fn request_refresh(&self, location: &location::Ref, generation: u64) -> Result<(), Error> {
         self.request_publication(location, generation, true)
+    }
+
+    pub fn read_prepared(
+        &self,
+        location: &location::Ref,
+        generation: u64,
+    ) -> Result<Option<Arc<Publication>>, Error> {
+        let key = publication_key(location);
+        let (candidate, fallback, observation) = {
+            let state = self.publication.lock().map_err(|_| Error::Worker)?;
+            if state.closed {
+                return Err(Error::Closed);
+            }
+            if state
+                .demands
+                .get(&key)
+                .is_some_and(|owner| owner.generation > generation)
+            {
+                return Ok(None);
+            }
+            let value = state
+                .values
+                .get(&key)
+                .filter(|value| {
+                    value.generation == generation
+                        && value.observation == state.revision
+                        && Instant::now() < value.expires
+                })
+                .cloned();
+            let fallback = state
+                .last_good
+                .get(&key)
+                .filter(|value| value.generation == generation)
+                .cloned();
+            (value, fallback, state.revision)
+        };
+        if let Some(value) = candidate {
+            let current = *value.epoch.lock().map_err(|_| Error::Worker)? == value.expected_epoch
+                && value
+                    .credentials
+                    .as_ref()
+                    .is_none_or(|versions| self.credentials.versions_current(versions))
+                && value.accounting.current(self.store.as_ref());
+            if current {
+                let fallback_ready = if value.value.is_err() {
+                    match &fallback {
+                        Some(good) if self.good_coherent(good)? => Some(good.publication.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let state = self.publication.lock().map_err(|_| Error::Worker)?;
+                if state.closed {
+                    return Err(Error::Closed);
+                }
+                if state.revision == observation
+                    && Instant::now() < value.expires
+                    && state.values.get(&key).is_some_and(|stored| {
+                        stored.generation == generation
+                            && stored.observation == value.observation
+                            && stored.expected_epoch == value.expected_epoch
+                            && stored.expires == value.expires
+                    })
+                {
+                    return match &value.value {
+                        Ok(published) => Ok(Some(published.clone())),
+                        Err(error) => {
+                            if let Some(publication) = fallback_ready
+                                && state.last_good.get(&key).is_some_and(|stored| {
+                                    stored.generation == generation
+                                        && Arc::ptr_eq(&stored.publication, &publication)
+                                })
+                            {
+                                Ok(Some(publication))
+                            } else {
+                                Err(*error)
+                            }
+                        }
+                    };
+                }
+            }
+        }
+        if let Some(good) = fallback
+            && self.good_coherent(&good)?
+        {
+            let state = self.publication.lock().map_err(|_| Error::Worker)?;
+            if state.closed {
+                return Err(Error::Closed);
+            }
+            if !state
+                .demands
+                .get(&key)
+                .is_some_and(|owner| owner.generation > generation)
+                && state.last_good.get(&key).is_some_and(|stored| {
+                    stored.generation == generation
+                        && Arc::ptr_eq(&stored.publication, &good.publication)
+                })
+            {
+                return Ok(Some(good.publication));
+            }
+        }
+        Ok(None)
     }
 
     pub fn prepared(
@@ -816,6 +1064,19 @@ impl Service {
             && state.demands.get_mut(&key).is_some_and(|owner| {
                 owner.generation == generation && std::mem::take(&mut owner.pending)
             });
+        if let Ok(publication) = &value {
+            state.last_good.insert(
+                key.clone(),
+                GoodPublication {
+                    generation,
+                    epoch: epoch.clone(),
+                    expected_epoch,
+                    credentials: credentials.as_ref().ok().cloned(),
+                    accounting: accounting.clone(),
+                    publication: publication.clone(),
+                },
+            );
+        }
         state.values.insert(
             key,
             Published {
@@ -1449,6 +1710,20 @@ impl Service {
                 }
             }
             observations.insert(key, snapshot.clone());
+            if observations.len() > 256 {
+                let now = snapshot.updated_at.get();
+                observations.retain(|_, value| current_observation(value, now).is_some());
+                while observations.len() > 256 {
+                    let Some(oldest) = observations
+                        .iter()
+                        .min_by_key(|(_, value)| value.updated_at)
+                        .map(|(key, _)| key.clone())
+                    else {
+                        break;
+                    };
+                    observations.remove(&oldest);
+                }
+            }
         }
         if let Some(account) = &profile_source {
             self.record(&snapshot, account);
@@ -2129,4 +2404,204 @@ fn publish(events: Option<&crate::event_feed::Feed>, alert: &super::pace_alerts:
             None,
         )
         .is_ok()
+}
+
+#[cfg(test)]
+mod pure_read_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ycoding_schema::{DomainDecode, parse_json};
+    use ycoding_store::{Metadata, Options, Store, native};
+
+    #[compio::test]
+    async fn read_prepared_is_pure_survives_unrelated_commits_and_refresh_until_revocation() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([75; 16], 1),
+        )
+        .unwrap();
+        let credentials = crate::resources::credential::Service::new(store.client());
+        let service = Service::new(credentials, Endpoints::default())
+            .unwrap()
+            .with_store(store.client());
+        let views = crate::usage_view::Service::new(
+            crate::session::store::Service::new(store.client()),
+            None,
+        );
+        let location =
+            location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap()).unwrap();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let observed = wakes.clone();
+        service.observe_changes(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+
+        assert!(service.read_prepared(&location, 3).unwrap().is_none());
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(!service.requested(&location, 3));
+
+        assert!(
+            service
+                .publish(&views, &location, 3, &[], NonNegativeInt::new(1).unwrap())
+                .await
+                .unwrap()
+        );
+        let first = service.read_prepared(&location, 3).unwrap().unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(!service.requested(&location, 3));
+
+        store
+            .submit(|tx| {
+                tx.put::<ycoding_store::resources::KvTable>(&ycoding_store::resources::Kv {
+                    key: "unrelated_key".into(),
+                    value: ycoding_store::session::Document::new(JsonValue::Bool(true))?,
+                    time_created: 1,
+                    time_updated: 1,
+                })
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let after_unrelated = service.read_prepared(&location, 3).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &after_unrelated));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        service.request_refresh(&location, 3).unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let during_refresh = service.read_prepared(&location, 3).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &during_refresh));
+
+        let secret = ycoding_store::resources::Secret::new(
+            parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#).unwrap(),
+        )
+        .unwrap();
+        store
+            .submit(move |tx| {
+                tx.put::<ycoding_store::resources::CredentialTable>(
+                    &ycoding_store::resources::Credential {
+                        id: "cred_quota_test".into(),
+                        integration_id: Some("openrouter".into()),
+                        label: "work".into(),
+                        value: secret,
+                        connector_id: None,
+                        method_id: None,
+                        active: Some(1),
+                        generation: 1,
+                        account_generation: 1,
+                        time_created: 1,
+                        time_updated: 1,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(service.read_prepared(&location, 3).unwrap().is_none());
+
+        service.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn read_prepared_serves_coherent_last_good_across_expiry_revision_and_transient_error() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([76; 16], 1),
+        )
+        .unwrap();
+        let credentials = crate::resources::credential::Service::new(store.client());
+        let service = Service::new(credentials, Endpoints::default())
+            .unwrap()
+            .with_store(store.client());
+        let views = crate::usage_view::Service::new(
+            crate::session::store::Service::new(store.client()),
+            None,
+        );
+        let location =
+            location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap()).unwrap();
+
+        assert!(
+            service
+                .publish(&views, &location, 4, &[], NonNegativeInt::new(1).unwrap())
+                .await
+                .unwrap()
+        );
+        let first = service.read_prepared(&location, 4).unwrap().unwrap();
+
+        let key = publication_key(&location);
+        {
+            let mut state = service.publication.lock().unwrap();
+            state.revision = state.revision.wrapping_add(1);
+            if let Some(entry) = state.values.get_mut(&key) {
+                entry.expires = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
+            }
+        }
+        let stale_served = service.read_prepared(&location, 4).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &stale_served));
+
+        {
+            let mut state = service.publication.lock().unwrap();
+            let revision = state.revision;
+            if let Some(entry) = state.values.get_mut(&key) {
+                entry.observation = revision;
+                entry.expires = Instant::now() + Duration::from_secs(60);
+                entry.value = Err(Error::Worker);
+            }
+        }
+        let error_fallback = service.read_prepared(&location, 4).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &error_fallback));
+
+        views.invalidate();
+        assert!(service.read_prepared(&location, 4).unwrap().is_none());
+
+        service.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn observations_are_bounded_at_256_entries() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([77; 16], 1),
+        )
+        .unwrap();
+        let credentials = crate::resources::credential::Service::new(store.client());
+        let service = Service::new(credentials, Endpoints::default()).unwrap();
+        for index in 0..300_i64 {
+            let observation = Observation::decode(
+                &parse_json(&format!(
+                    r#"{{"providerID":"provider-{index}","label":"P{index}","source":"response_stream","stability":"observed","observedAt":{},"windows":[]}}"#,
+                    index + 1
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            service.observe(observation, None).unwrap();
+        }
+        let len = service.observations.lock().unwrap().len();
+        assert_eq!(len, 256);
+        assert!(
+            !service
+                .observations
+                .lock()
+                .unwrap()
+                .contains_key(&(provider::Id("provider-0".into()), None))
+        );
+        assert!(
+            service
+                .observations
+                .lock()
+                .unwrap()
+                .contains_key(&(provider::Id("provider-299".into()), None))
+        );
+        service.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
 }

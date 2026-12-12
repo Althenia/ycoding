@@ -390,9 +390,15 @@ describe("paged shell output", () => {
       await test.flush()
       await test.flush()
 
-      // The replaced connection owns no session view, so the late page has nowhere to land.
-      expect(test.store.state().activeSessionID).toBeUndefined()
-      expect(test.store.state().view).toBeUndefined()
+      // A same-device reconnect keeps the selected session, but the page the replaced
+      // connection asked for never lands: the view keeps the bytes its snapshot read.
+      expect(test.store.state().activeSessionID).toBe("ses_a")
+      expect(shellOutputFor(test.store.state().view!, "sh_page")).toEqual({
+        text: "first\n",
+        cursor: 6,
+        size: 20,
+        truncated: false,
+      })
     } finally {
       gate.release()
       await test.stop()

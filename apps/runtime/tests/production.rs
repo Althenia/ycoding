@@ -755,6 +755,12 @@ async fn production_flow(host: &production_owner::Host) {
         let mut publication = ycoding_core::exec::interval(Duration::from_millis(20));
         loop {
             publication.tick().await;
+            core.sessions
+                .request_usage(Some(&usage_session), None)
+                .unwrap();
+            core.sessions
+                .request_usage(Some(&usage_session), Some(&usage_report))
+                .unwrap();
             let summary = core.sessions.usage(&usage_session).map(|_| ());
             let report = core
                 .sessions

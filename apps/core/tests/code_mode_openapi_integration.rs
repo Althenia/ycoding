@@ -16,7 +16,7 @@ async fn openapi_generated_tools_serialize_real_http_and_decode_vendor_json() {
     let address = listener.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = requests.clone();
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         let (mut connection, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
         loop {
@@ -103,7 +103,7 @@ const LIMIT: usize = 50 * 1024 * 1024;
 async fn serve(response: Vec<u8>) -> (String, ycoding_core::exec::TaskHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         let (mut connection, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
         loop {

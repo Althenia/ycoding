@@ -987,6 +987,42 @@ async fn slow_track_ended_replay_is_not_truncated_by_drain_timer() {
 }
 
 #[compio::test]
+async fn track_ended_replay_waits_for_a_backpressured_receiver_past_inactivity() {
+    let (initiator, mut responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
+    let requests = responder.take_track_requests().unwrap();
+
+    let mut log_rx = initiator
+        .subscribe_track("session/ses-log/log/sub-held")
+        .unwrap();
+    let log_req = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let log_pub = log_req.accept(1);
+
+    const TOTAL: u64 = 3 * limits::EVENT_BATCH_COUNT;
+    for ordinal in 0..TOTAL {
+        assert!(log_pub.send(frame(ordinal, 128)));
+    }
+    log_pub.end(PublishDoneCode::TrackEnded, "log complete");
+
+    sleep(Duration::from_secs(11)).await;
+    for ordinal in 0..TOTAL {
+        assert_eq!(
+            next_track_event(&mut log_rx).await,
+            TrackEvent::Frame {
+                subgroup: 0,
+                payload: frame(ordinal, 128).into(),
+            }
+        );
+    }
+    assert_eq!(
+        next_track_event(&mut log_rx).await,
+        TrackEvent::Done {
+            code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
+            reason: "log complete".into(),
+        }
+    );
+}
+
+#[compio::test]
 async fn track_ended_drains_finishing_delta_subgroup_without_reset() {
     let (initiator, mut responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
     let requests = responder.take_track_requests().unwrap();

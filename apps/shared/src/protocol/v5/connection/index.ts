@@ -247,6 +247,7 @@ export class Connection {
   private pending = new Map<string, Pending>()
   private inbound = new Map<string, Pending>()
   private awaitingSubscription = new Map<string, Pending>()
+  private abandoned = new Map<string, { scope: Scope; isLog: boolean }>()
   private authority = 0
   private transfers = new Map<string, Transfer>()
   private outgoingTransfers = new Map<string, Transfer>()
@@ -457,6 +458,18 @@ export class Connection {
     )
     subscription.resyncRequired = batches.some((decision) => decision.type === "resync")
     return [...decisions, ...batches]
+  }
+
+  /**
+   * Releases a successful EVENTS Result this receiver will not register. The producer still owns `subscriptionID`, so its
+   * later batches are dropped and its one StreamEnd retires the identity instead of failing the connection.
+   */
+  abandonSubscription(requestID: string, subscriptionID?: string) {
+    const pending = this.awaitingSubscription.get(requestID)
+    this.awaitingSubscription.delete(requestID)
+    if (!pending || subscriptionID === undefined || this.subscriptions.has(subscriptionID)) return
+    this.abandoned.set(subscriptionID, { scope: pending.scope, isLog: pending.operation.diagnosticName === "session.log" })
+    if (this.abandoned.size > WireLimit.SUBSCRIPTIONS) this.abandoned.delete(this.abandoned.keys().next().value!)
   }
 
   releaseSubscription(subscriptionID: string, now: number, direction: "send" | "receive" = "receive"): Decision[] {
@@ -1975,6 +1988,11 @@ export class Connection {
     if (frame.body.case === "streamEnd") {
       const subscriptionID = frame.body.value.subscriptionId
       const subscription = this.subscriptions.get(subscriptionID)
+      if (!subscription && this.abandoned.delete(subscriptionID)) {
+        const consumed = this.consumeFor(trackID, LedgerClass.EVENT, frame.deliveryOrdinal, now)
+        this.dropped.events++
+        return [...consumed, { type: "dropped", reason: "unknown" }]
+      }
       if (!subscription || subscription.hydrating || subscription.invalidated || subscription.resyncRequired)
         return this.close(FailureCategory.MALFORMED)
       const decisions =
@@ -2553,7 +2571,7 @@ export class Connection {
 
   private validResult(result: Result, operation: OperationDescriptor) {
     if (result.operationId !== operation.operationId) return false
-    if (this.remote && unsupportedResult(result)) return true
+    if (this.remote && remoteSettlement(result)) return true
     if (result.settlement !== operation.settlement) return false
     if (result.outcome.case === "assetMetadata") {
       if (operation.streaming !== Streaming.ASSET_BULK) return false
@@ -2960,11 +2978,12 @@ export class Connection {
       return `bulk/${frame.body.value.transferId}`
     if (frame.body.case === "eventBatch") {
       const batch = frame.body.value
-      const isLog = this.subscriptions.get(batch.subscriptionId)?.isLog === true
+      const isLog = (this.subscriptions.get(batch.subscriptionId) ?? this.abandoned.get(batch.subscriptionId))?.isLog === true
       return subscriptionTrackID(batch.scope, batch.subscriptionId, isLog)
     }
     if (frame.body.case === "streamEnd") {
-      const subscription = this.subscriptions.get(frame.body.value.subscriptionId)
+      const subscription =
+        this.subscriptions.get(frame.body.value.subscriptionId) ?? this.abandoned.get(frame.body.value.subscriptionId)
       return subscription
         ? subscriptionTrackID(subscription.scope, frame.body.value.subscriptionId, subscription.isLog === true)
         : undefined
@@ -3089,7 +3108,13 @@ function logDigestMismatch(digest: Uint8Array) {
     console.warn("Contract digest differs", { localDigest: CONTRACT_DIGEST, peerDigest })
 }
 
-function unsupportedResult(result: Result) {
+export const remoteSettlementCodes: ReadonlySet<Connector_Error_code> = new Set([
+  Connector_Error_code.CONNECTOR_ERROR_CODE_UNKNOWN_OPERATION,
+  Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE,
+  Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN,
+])
+
+function remoteSettlement(result: Result) {
   if (
     result.settlement !== Settlement.COMPLETED ||
     result.outcome.case !== "error" ||
@@ -3097,10 +3122,7 @@ function unsupportedResult(result: Result) {
   )
     return false
   try {
-    return (
-      decodeCompatible(Connector_ErrorSchema, result.outcome.value.payload).code ===
-      Connector_Error_code.CONNECTOR_ERROR_CODE_UNKNOWN_OPERATION
-    )
+    return remoteSettlementCodes.has(decodeCompatible(Connector_ErrorSchema, result.outcome.value.payload).code)
   } catch {
     return false
   }

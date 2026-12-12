@@ -203,8 +203,8 @@ test("real remote Team opens on phone, tablet, and desktop with no Office activi
       await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
       for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__task[data-session-id="ses_child"]') !== null`); attempt += 1) await Bun.sleep(25)
       for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__task[data-session-id="ses_child"]')?.textContent.includes('$0.25') ?? false`); attempt += 1) await Bun.sleep(25)
-      expect(await page.evaluate(`[...document.querySelectorAll('.team-view__task[data-session-id="ses_child"] .team-view__usage-cell')].map((cell) => cell.querySelector('dt').textContent + '=' + cell.querySelector('dd').textContent)`)).toEqual(["Tokens (inclusive)=20", "Cost (inclusive)=$0.25", "Context=800 / 2,000", "Cache=75% hit"])
-      expect(await page.evaluate(`document.querySelector('.team-view [role="tablist"]') === null && document.querySelectorAll('.team-view > section[role="region"]').length === 3 && document.querySelector('.team-view__task[data-session-id="ses_child"]') !== null && (document.querySelector('.team-view')?.closest('dialog[open]') !== null) === (innerWidth < 768) && document.documentElement.scrollWidth <= innerWidth && (window.remoteOperationReport().operations['session.family.activity'] ?? 0) === 0`)).toBe(true)
+      expect(await page.evaluate(`[...document.querySelectorAll('.team-view__task[data-session-id="ses_child"] .team-view__usage-cell')].map((cell) => cell.querySelector('dt').textContent + '=' + cell.querySelector('dd').textContent)`)).toEqual(["Tokens (inclusive)=20", "Cost (inclusive)=$0.25", "Context=800 / 2,000", "Step cache=75% hit"])
+      expect(await page.evaluate(`document.querySelector('#session-companion-panel:not([inert]) .team-view [role="tablist"]') !== null && [...document.querySelectorAll('.team-view > section[role="tabpanel"]')].map((section) => section.id).join() === 'team-panel-subagents,team-panel-review,team-panel-shell,team-panel-side-chats' && document.querySelector('.team-view__task[data-session-id="ses_child"]') !== null && document.querySelector('.team-view')?.closest('dialog') === null && document.documentElement.scrollWidth <= innerWidth && (window.remoteOperationReport().operations['session.family.activity'] ?? 0) === 0`)).toBe(true)
     } finally { await page.close() }
   }
 }, 30_000)
@@ -621,7 +621,7 @@ test("subagent details on a connector without task costs ask for an update inste
     await page.navigate(`http://127.0.0.1:${port}/verify/team-fixture.html?mode=child&accounting=unsupported`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.subagent-bar__agent') !== null`); attempt += 1) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('.subagent-bar [aria-label="Subagent details"]').click()`)
-    expect(await page.evaluate(`[...document.querySelectorAll('dialog[aria-label="Subagent details"][open] .subagent-bar__metric dt')].map((item) => item.textContent)`)).toEqual(["Model", "Cache"])
+    expect(await page.evaluate(`[...document.querySelectorAll('dialog[aria-label="Subagent details"][open] .subagent-bar__metric dt')].map((item) => item.textContent)`)).toEqual(["Model", "Step cache"])
     expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open] [role="status"]')?.textContent ?? ''`)).toBe("Update YCoding: this machine cannot report task tokens and cost.")
   } finally { await page.close() }
 }, 15_000)
@@ -639,7 +639,7 @@ test("subagent details preserve complete metrics and answer access without growi
       expect(await page.evaluate(`document.querySelector('.subagent-bar__metrics') === null`)).toBe(true)
       expect(await page.evaluate(`({ contained: document.documentElement.scrollWidth <= innerWidth, title: document.querySelector('.subagent-bar__agent')?.getAttribute('data-tooltip') })`)).toEqual({ contained: true, title: "documentation-and-runtime-reviewer-with-a-long-agent-name" })
       await page.evaluate(`window.barNode = document.querySelector('.subagent-bar'); window.barHeight = window.barNode.getBoundingClientRect().height; document.querySelector('.subagent-bar [aria-label="Subagent details"]').click()`)
-      expect(await page.evaluate(`[...document.querySelectorAll('dialog[aria-label="Subagent details"][open] .subagent-bar__metric')].map((item) => item.textContent)`)).toEqual(["Modelopenai/gpt-6-sol#high", "Tokens (inclusive)50,000,000", "Cache100% hit · 4,000,000 read · 0 write", "Cost (inclusive)$25.00", "Context500,000 / 1,000,000"])
+      expect(await page.evaluate(`[...document.querySelectorAll('dialog[aria-label="Subagent details"][open] .subagent-bar__metric')].map((item) => item.textContent)`)).toEqual(["Modelopenai/gpt-6-sol#high", "Tokens (inclusive)50,000,000", "Step cache100% hit · 4,000,000 read · 0 write", "Cost (inclusive)$25.00", "Context500,000 / 1,000,000"])
       expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]')?.textContent.includes('Review asynchronous worker behavior and connection lifetime safety across the selected workspace') && document.querySelector('.subagent-bar').getBoundingClientRect().height === window.barHeight && document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       await page.evaluate(`window.dialogNode = document.querySelector('dialog[aria-label="Subagent details"][open]'); window.teamUsage('ses_child'); window.teamRefresh()`)
       expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]') === window.dialogNode && document.querySelector('[data-metric="tokens"] dd')?.textContent === '20'`)).toBe(true)
@@ -725,10 +725,10 @@ test("phone companion reopens before its previous exit completes", async () => {
       await page.evaluate(`document.querySelector('[aria-label="Open Team"]').focus()`)
       await page.pressKey(" ", "Space", 32)
       expect(await page.evaluate(`document.querySelector('#session-companion-panel:not([aria-hidden="true"])') !== null`)).toBe(true)
-      await page.evaluate(`document.querySelector('.companion__back').click()`)
-      expect(await page.evaluate(`document.querySelector('#session-companion-panel[inert]') !== null && document.activeElement?.getAttribute('aria-label') === 'Open Team'`)).toBe(true)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#session-companion-panel').getAnimations().length === 0`); attempt += 1) await Bun.sleep(25)
+      expect(await page.evaluate(`(() => { window.companionPanel = document.querySelector('#session-companion-panel'); document.querySelector('.companion__back').click(); return window.companionPanel.inert && window.companionPanel.getAnimations().length > 0 && document.activeElement?.getAttribute('aria-label') === 'Open Team' })()`)).toBe(true)
       await page.pressKey(" ", "Space", 32)
-      expect(await page.evaluate(`document.querySelectorAll('#session-companion-panel').length === 1 && document.querySelector('#session-companion-panel:not([inert])') !== null`)).toBe(true)
+      expect(await page.evaluate(`document.querySelectorAll('#session-companion-panel').length === 1 && document.querySelector('#session-companion-panel') === window.companionPanel && !window.companionPanel.inert`)).toBe(true)
     } finally { await page.close() }
   }
 }, 20_000)

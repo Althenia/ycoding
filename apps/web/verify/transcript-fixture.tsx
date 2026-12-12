@@ -244,7 +244,7 @@ const store = createRemoteStore({
   },
 })
 if (imagesMode) store.connect("dev_1")
-const fixtureState = { ...store.state(), activeSessionID: "ses_a", activeDeviceID: "dev_1" }
+const fixtureState = { ...store.state(), activeSessionID: "ses_a", activeDeviceID: "dev_1", live: { sessionID: "ses_a", status: "live", verified: true } as const }
 const fixtureSnapshot = () => ({ ...fixtureState, history: history(), view: costsMode ? { ...createSessionView("ses_a"), messages: messages(), promptCosts: [costUnit("msg_cost_known", false), costUnit("msg_cost_partial", true)], promptCostState: "ready" as const } : fileChangesMode ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages(), capturedChanges } : compactionMode ? { ...createSessionView("ses_a"), compactionHistory: compactionHistory() } : fileChangeStatus() === "running" ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages() } : fixtureState.view })
 Object.defineProperty(store, "container", { value: new Store(fixtureSnapshot()) })
 createRoot(() => createEffect(() => store.container.setState(() => fixtureSnapshot())))

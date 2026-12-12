@@ -204,7 +204,7 @@ The TUI waits 500 ms after a pending guardrail checkpoint. If the review is stil
 
 ## Provider usage
 
-The provider-usage service is read-only and best effort. A refresh failure never blocks Session startup or model execution. The TUI keeps a previous valid snapshot as `stale` when a later refresh fails.
+The provider-usage service is read-only and best effort. Standard reads serve the prepared publication without initiating provider refreshes; explicit `refresh: true` requests refresh snapshots asynchronously with bounded concurrency. A refresh failure never blocks Session startup or model execution, and the last valid snapshot stays readable as `stale` until revoked or expired.
 
 The Session footer's **usage** action and `<leader>Shift+U` open the dedicated Usage screen; `<leader>u` remains Undo. Escape or **back** returns to the Session with its draft intact, and `r` or **refresh** reloads statistics and quotas. It is not a command-palette item. Overview, Models, Daily, Hourly, Monthly, Sessions, Projects, Stats, and Agents show retained usage across all Sessions in the local backend. The Usage view renders provider-reported quotas, with one section per available configured provider in the current Location, including connected providers not selected by any Session. A provider with several stored credential profiles renders one section per profile, named by its stored profile name. YCoding local Today spend sections appear after all provider quota sections. Account-level percentages are never combined. Backend statistics describe retained records, not complete historical invoices. See [runtime report controls](./runtime.md#telemetry).
 
@@ -223,7 +223,7 @@ Percentage windows show stable ten-cell progress bars, reset times, freshness, a
 
 Named quota profiles remain visible even when only one profile is configured. Local quota alerts name the provider, profile, and affected window; remote notifications keep generic copy. The Usage view lists accounts independently of the Session's selected model. The single-provider usage API defaults to the provider's active profile, not the Session's bound profile. Compare the named account and each relevant window: an exhausted Claude subscription or model window blocks requests even when another account or window has capacity. A rejected unified response remains exhausted until its reported reset or a later response for that window; a best-effort OAuth poll cannot clear it.
 
-Unknown quota values render as `Not reported`; unreported report values render as `Unknown` rather than a bare placeholder, and an empty activity period reads `No usage yet`. Displayed report costs are catalog/provider estimates, not provider bills; unpriced requests contribute $0, and aggregates include cost and provenance when any request is priced.
+Unknown quota values render as `Not reported`; unreported report values render as `Unknown` rather than a bare placeholder, and an empty activity period reads `No usage yet`. Displayed report costs are catalog/provider estimates, not provider bills; missing prices remain unreported and never become a bare `$0.00` (a partial cost shows its known subtotal qualified `incomplete`, `$0.00 · incomplete` when nothing is priced), and aggregates include cost and provenance when any request is priced.
 
 ### Sources
 

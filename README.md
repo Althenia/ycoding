@@ -81,7 +81,7 @@ On macOS you can also use the Desktop app from [GitHub Releases](https://github.
                 event feed -> every client
 ```
 
-- The runtime is Rust on `compio` (thread-per-core `CorePool`). The terminal client uses Ratatui and Crossterm, the macOS app uses GPUI, and the browser workspace is SolidJS built with Vite. All of them speak the same v5 protocol through `ycoding-client` or the browser bindings in `apps/shared`.
+- The runtime is Rust on `compio` (thread-per-core `CorePool` with `io_uring`/epoll fusion on Linux, `kqueue` on macOS, and IOCP on Windows) with incrementally maintained projections (`SessionIndex`, staged usage/analytics views) backed by `core.redb`. The terminal client uses Ratatui and Crossterm, the macOS app uses GPUI, and the browser workspace is SolidJS built with Vite. All of them speak the same v5 protocol through `ycoding-client` or the browser bindings in `apps/shared`.
 - Local clients reach the runtime over MoQ on WebTransport. The browser reaches it through the relay, over MoQ on a WebSocket in both legs. The relay forwards requests and events and holds no repository, tool or model authority.
 - Bun builds, tests and bundles the TypeScript parts (web, relay Worker, extensions, release scripts). It runs no Session, tool or model request.
 - A ChatGPT Dot reaches the same runtime through the native Dots connector, a path separate from the local client connection and the relay.
@@ -124,7 +124,7 @@ The two executables land in `target/debug`. `ycoding-tui` starts the `ycoding-ru
 
 ## Shared Rust compile cache
 
-Local builds and GitHub Actions share compiled crates through [`sccache`](https://github.com/mozilla/sccache) 0.21.0 and the private Cloudflare R2 bucket `ycoding-rust-cache`. Objects expire 30 days after creation. Entries are keyed by compiler version, target, flags and sources, so only macOS ARM64 builds with the same Rust `1.100.0` toolchain reuse each other's output.
+Local builds and GitHub Actions share compiled crates through [`sccache`](https://github.com/mozilla/sccache) 0.21.0 and the private Cloudflare R2 bucket `ycoding-rust-cache`. Objects expire 30 days after creation. Entries are keyed by compiler version, target, flags and sources, so only macOS ARM64 builds with the same Rust `1.100.1` toolchain reuse each other's output.
 
 ### Local setup
 
@@ -137,6 +137,10 @@ bash script/sccache-setup.sh   # prompts for the secret access key
 ```
 
 The script is idempotent. It installs `sccache` with Homebrew when missing, writes the `sccache` configuration, replaces the `ycoding-r2` credentials profile, writes `~/.cargo/sccache.toml` (`rustc-wrapper = "sccache"`, `incremental = false`, `SCCACHE_SKIP_CACHE_CHECK=1`) and adds `include = ["sccache.toml"]` to `~/.cargo/config.toml`. Incremental compilation is off because `sccache` cannot cache it. To stop using the cache, remove that `include` line. Every local build then writes its compiled crates to R2, and the macOS runners read them.
+
+### Warm the cache before a release
+
+`sccache` hashes the compile's working directory and every `CARGO_*` variable, so a cache hit across machines needs the same release profile, `CARGO_INCREMENTAL`, `CARGO_HOME` and base directories. The checkout is deliberately not a base directory: the vendored `openssl-src` builder compiles its checkout path into the build, so an entry built in one checkout would point another checkout's OpenSSL build at a missing source tree. Third-party crates are shared across machines; workspace crates are reused only within one checkout path. `bash script/sccache-warm.sh` builds the release runtime, Chrome host and TUI with the settings `release.yml` uses for packaging (`CARGO_PROFILE_RELEASE_OPT_LEVEL=1`, `CARGO_PROFILE_RELEASE_LTO=false`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256`, `SCCACHE_BASEDIRS` set to the Cargo registry sources and the rustup home) and prints the hit and miss counts. It writes to the shared Cargo target directory and installs nothing, so it never touches `~/.local/bin` or a running Session. Pass `--desktop` to also build the Desktop launcher. Run it on the commit you are about to tag, then push the tag. Rust hits in the release job's "Report sccache statistics" step confirm the keys match.
 
 ### CI behavior
 

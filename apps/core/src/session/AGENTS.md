@@ -17,7 +17,8 @@ It does not own tool execution or permission decisions (`../tools`), guardrail c
 | `pending.rs` | One-transaction admission (`admit_in`), pending rows, steer and queue delivery. |
 | `run_coordinator.rs`, `execution.rs`, `execution/interrupted.rs` | One drain per Session, wakes, the process-global `Execution`, settlement of interrupted runs. |
 | `runner/` | The only prompt loop ([guide](./runner/AGENTS.md)). |
-| `projector.rs`, `store.rs`, `history.rs`, `live_state.rs` | Event to row projection, the store `Service`, history reads. |
+| `projector.rs`, `store.rs`, `index.rs`, `history.rs`, `live_state.rs` | Event to row projection, the store `Service`, lock-free `SessionIndex` (`ArcSwapOption<SessionIndexSnapshot>`), history reads. |
+| `activity.rs` | Live sources (`Source`, `Tracked`) that publish process-local running, owed and waiting Session sets into the index's prepared activity. |
 | `lifecycle.rs`, `completion.rs`, `snapshot.rs`, `revert.rs`, `fork.rs` | Archive, pin and rename changes, work completion, Git file snapshots, revert, fork. |
 | `compaction*.rs`, `context_*.rs`, `prompt_cache.rs` | Checkpoints, summaries, admission estimates, prompt-cache identity. |
 | `autonomy/`, `goal*.rs`, `review*.rs` | Autonomy, Goal, decision loop and its startup restart pass (`goal_decisions/restart.rs`), review box ([autonomy guide](./autonomy/AGENTS.md)). |
@@ -29,6 +30,8 @@ It does not own tool execution or permission decisions (`../tools`), guardrail c
 ## Rules
 
 - The projector inserts the message row and removes the pending row in the same write that records promotion.
+- `SessionIndex` (`index.rs`) attaches to `store::Client` via `observe_commits`/`observe_events` (leak-free `WeakClient` + `Weak<SessionIndex>`) and updates synchronously before the write `Receipt` resolves so `session.list`, `session.status`, `decision.list`, and root/review lookups see strict read-your-writes in O(log N + limit) or O(1) without full-inventory scans. Active-order revisions are scoped per project and directory so unrelated workspace activity does not invalidate cursors. Live work (active drains, shell jobs, pending permission, question, guardrail and Form requests) reaches the index only through `activity::Source`; producers publish while holding their own lock, and `SessionIndex::set_live` takes only the index's leaf `live` lock and never reads the store, so no read path aggregates live state and no lock order inverts.
+- Coupled reads (`orchestration/page.rs`, `autonomy/service.rs`, `usage_read.rs`) share one `Snapshot`; never open multiple snapshots per read or mutate expiry state during reads (`tools/policy/forms.rs`).
 - Every `session.created.2` emitter writes `"scope"` explicitly. Duplicate `inputID` retries return the first admission without committing a staged revert, without waking an already-consumed Session, and without failing a deactivated explicit skill activation.
 - History assembly appends: tool results, skill messages, TeamView observations and new prompts never rewrite earlier provider input on the same model, account and instruction epoch. Changes to `model_history.rs`, `instruction_assembly*` or `system_prompt/` extend `apps/core/tests/prompt_prefix_stability.rs` with the real transition ([provider rules](../../../../AGENTS.md#providers-and-usage)).
 - Keep Session history, OKF memory, Recall receipts and Harness² guidance separate; compaction summaries are never written to memory.

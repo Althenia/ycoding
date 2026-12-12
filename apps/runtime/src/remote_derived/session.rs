@@ -4,14 +4,12 @@ use crate::{
     dispatch::{Failure, Invocation},
     ids,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{cmp::Ordering, collections::BTreeSet, ops::Bound, sync::Arc};
 use ycoding_core::{
     regexp::{Budget, RegExp},
     session::{
-        list::{Parent, Query},
+        index::UpdatedKey,
+        list::{Background, Order, Parent, Query},
         prompt_cache::sha256,
     },
     ycoding_schema::{
@@ -26,144 +24,23 @@ pub async fn status(
     _: v5::SessionStatusRequest,
 ) -> Result<v5::SessionStatusResult, Failure> {
     let core = invocation.core()?;
-    let inventory = core
+    let index = core
         .sessions
-        .list(&Query::default())
-        .map_err(|_| target::error(10, "Session inventory unavailable"))?
-        .into_iter()
-        .map(|info| Ok(target::living(core, &info.id)?.then_some((info.id.clone(), info))))
-        .collect::<Result<Vec<_>, Failure>>()?
-        .into_iter()
-        .flatten()
-        .collect::<BTreeMap<_, _>>();
-    let root = |id: &session::Id| {
-        let mut current = id.clone();
-        let mut seen = BTreeSet::new();
-        while seen.insert(current.clone()) {
-            match inventory.get(&current)?.parent_id.as_ref() {
-                Some(parent) => current = parent.clone(),
-                None => return Some(current),
-            }
-        }
-        None
-    };
-    let active = core.execution.active();
-    let work = ycoding_core::session::outstanding::read(
-        &core.sessions,
-        &core.orchestration,
-        core.execution.jobs(),
-        &active,
-        true,
-    )
-    .map_err(|_| target::error(10, "Outstanding work unavailable"))?;
-    let roots = |ids: &BTreeSet<LosslessString>| {
-        ids.iter()
-            .filter_map(|id| session::Id::new(id.clone()).ok())
-            .filter_map(|id| root(&id))
+        .index_snapshot()
+        .map_err(|_| target::error(10, "Session inventory unavailable"))?;
+    let activity = &index.activity;
+    let ids = |ids: &mut dyn Iterator<Item = &LosslessString>| {
+        ids.filter_map(|id| session::Id::new(id.clone()).ok())
             .collect::<BTreeSet<_>>()
     };
-    let running = roots(&work.running);
-    let outstanding = roots(&work.sessions)
-        .difference(&running)
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let failed = roots(&work.failed);
-    let lost = roots(&work.lost);
-    let mut requests = BTreeSet::new();
-    let mut locations = BTreeMap::new();
-    for id in &work.running {
-        let Some(info) = session::Id::new(id.clone())
-            .ok()
-            .and_then(|id| inventory.get(&id))
-        else {
-            continue;
-        };
-        let key = (
-            info.location.directory.as_lossless().clone(),
-            info.location
-                .workspace_id
-                .as_ref()
-                .map(|id| id.as_lossless().clone()),
-        );
-        if locations.contains_key(&key) {
-            continue;
-        }
-        locations.insert(key, target::verify_async(core, &info.id).await?.1);
-    }
-    for root in &running {
-        let owner = target::verify_async(core, root).await?.1;
-        locations.insert(
-            (
-                owner.info.directory.as_lossless().clone(),
-                owner
-                    .info
-                    .workspace_id
-                    .as_ref()
-                    .map(|id| id.as_lossless().clone()),
-            ),
-            owner,
-        );
-    }
-    for (directory, workspace) in core.locations.cached() {
-        let services = core
-            .locations
-            .location_async(&directory, workspace.as_ref())
-            .await
-            .map_err(|_| target::error(10, "Session Location is unavailable"))?;
-        locations.entry((directory, workspace)).or_insert(services);
-    }
-    for services in locations.values() {
-        for services in core.locations.policy_sets(&services.info) {
-            for permission in services.permissions.list() {
-                if let Some(owner) = root(&permission.session_id) {
-                    requests.insert(owner);
-                }
-            }
-            for question in services.questions.list() {
-                if let Some(owner) = root(&question.session_id) {
-                    requests.insert(owner);
-                }
-            }
-            let mut reviewed = BTreeSet::new();
-            for info in inventory.values().filter(|info| {
-                info.location.directory == services.info.directory
-                    && info.location.workspace_id == services.info.workspace_id
-            }) {
-                let Some(owner) = root(&info.id).filter(|id| reviewed.insert(id.clone())) else {
-                    continue;
-                };
-                for request in services
-                    .guardrails
-                    .for_session(&owner)
-                    .map_err(|_| target::error(10, "Guardrail requests unavailable"))?
-                {
-                    if let Some(owner) = root(&request.session_id) {
-                        requests.insert(owner);
-                    }
-                }
-            }
-        }
-    }
-    for forms in core.locations.all_form_sets() {
-        for form in forms.list(None) {
-            if let Some(owner) = session::Id::new(form.session_id.clone())
-                .ok()
-                .and_then(|id| root(&id))
-            {
-                requests.insert(owner);
-            }
-        }
-    }
-    for info in inventory.values().filter(|info| info.parent_id.is_none()) {
-        if !core
-            .reviews
-            .list(&info.id)
-            .map_err(|_| target::error(10, "Session reviews unavailable"))?
-            .is_empty()
-        {
-            requests.insert(info.id.clone());
-        }
-    }
+    let running = ids(&mut activity.running_roots.iter());
+    let outstanding = ids(&mut activity
+        .owed_roots
+        .iter()
+        .filter(|id| !activity.running_roots.contains(*id)));
+    let failed = ids(&mut index.status.failed_roots.iter());
+    let lost = ids(&mut activity.lost_roots.iter());
+    let requests = ids(&mut activity.waiting_roots.iter());
     let attention = requests
         .iter()
         .chain(failed.iter())
@@ -297,14 +174,114 @@ pub async fn side_list(
     {
         return Err(target::error(1, "Child cursor belongs to another query"));
     }
-    let rows = invocation
+    let index = invocation
         .core()?
         .sessions
-        .list(&Query {
-            limit: Some(50),
-            ..query.clone()
-        })
+        .index_snapshot()
         .map_err(|_| target::error(10, "Child Session list unavailable"))?;
+    let backward = query
+        .anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.direction.as_str() == Some("previous"));
+    let ascending = (query.order == Order::Ascending) != backward;
+    let anchor = query.anchor.as_ref().map(|anchor| {
+        (
+            anchor.time.get(),
+            convert::readable(anchor.id.as_lossless()),
+        )
+    });
+    let mut rows = Vec::with_capacity(50);
+    if let Some(scope) = index.scope_orders_for_parent(Some(root.id.as_lossless())) {
+        let matches_side = |entry: &ycoding_core::session::index::SessionEntry| {
+            entry.info.parent_id.as_ref() == Some(&root.id)
+                && entry
+                    .info
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.as_str() == Some("btw"))
+                && (query.background == Background::Include || !entry.is_dots_unattributed)
+        };
+        if ascending {
+            let lower = match &anchor {
+                None => Some(Bound::Unbounded),
+                Some((time, _)) => {
+                    if !time.is_finite() || *time <= i64::MIN as f64 {
+                        Some(Bound::Unbounded)
+                    } else if *time > i64::MAX as f64 {
+                        None
+                    } else {
+                        Some(Bound::Included(UpdatedKey::lower_bound(
+                            time.floor() as i64,
+                            "",
+                        )))
+                    }
+                }
+            };
+            if let Some(lower) = lower {
+                for key in scope.by_updated.range((lower, Bound::Unbounded)) {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if let Some((time, id)) = &anchor {
+                        let position = (entry.updated as f64)
+                            .partial_cmp(time)
+                            .unwrap_or(Ordering::Equal)
+                            .then_with(|| entry.id_text.as_str().cmp(id.as_str()));
+                        if position != Ordering::Greater {
+                            continue;
+                        }
+                    }
+                    if matches_side(entry) {
+                        rows.push(Arc::clone(entry));
+                        if rows.len() >= 50 {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let upper = match &anchor {
+                None => Some(Bound::Unbounded),
+                Some((time, _)) => {
+                    if !time.is_finite() || *time >= i64::MAX as f64 {
+                        Some(Bound::Unbounded)
+                    } else if *time < i64::MIN as f64 {
+                        None
+                    } else {
+                        Some(match (time.ceil() as i64).checked_add(1) {
+                            Some(next) => Bound::Excluded(UpdatedKey::lower_bound(next, "")),
+                            None => Bound::Unbounded,
+                        })
+                    }
+                }
+            };
+            if let Some(upper) = upper {
+                for key in scope.by_updated.range((Bound::Unbounded, upper)).rev() {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if let Some((time, id)) = &anchor {
+                        let position = (entry.updated as f64)
+                            .partial_cmp(time)
+                            .unwrap_or(Ordering::Equal)
+                            .then_with(|| entry.id_text.as_str().cmp(id.as_str()));
+                        if position != Ordering::Less {
+                            continue;
+                        }
+                    }
+                    if matches_side(entry) {
+                        rows.push(Arc::clone(entry));
+                        if rows.len() >= 50 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if backward {
+        rows.reverse();
+    }
     let link = |row: &session::Info, direction: &str| -> Result<v5::LosslessString, Failure> {
         Ok(convert::text(&cursor::encode_list(
             &query,
@@ -322,23 +299,22 @@ pub async fn side_list(
         data: v5::SessionSideChatListResultData {
             items: rows
                 .iter()
-                .filter(|row| {
-                    row.parent_id.as_ref() == Some(&root.id)
-                        && row
-                            .agent
-                            .as_ref()
-                            .is_some_and(|agent| agent.as_str() == Some("btw"))
-                })
-                .map(|row| v5::SessionSideChatListResultDataItem {
-                    id: convert::wire(row.id.as_lossless()),
-                    title: convert::wire(&row.title),
-                    updated_at: row.time.updated.epoch_millis() as f64,
+                .map(|entry| v5::SessionSideChatListResultDataItem {
+                    id: convert::wire(entry.info.id.as_lossless()),
+                    title: convert::wire(&entry.info.title),
+                    updated_at: entry.info.time.updated.epoch_millis() as f64,
                 })
                 .collect(),
         },
         cursor: v5::ConnectorCursor {
-            previous: rows.first().map(|row| link(row, "previous")).transpose()?,
-            next: rows.last().map(|row| link(row, "next")).transpose()?,
+            previous: rows
+                .first()
+                .map(|entry| link(&entry.info, "previous"))
+                .transpose()?,
+            next: rows
+                .last()
+                .map(|entry| link(&entry.info, "next"))
+                .transpose()?,
         },
     })
 }

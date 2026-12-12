@@ -106,6 +106,7 @@ test.each([
   ["a Protocol definition", "protocol/ycoding/v5/service.proto", all],
   ["a native client crate source", "apps/client/src/lib.rs", nativeClients],
   ["a native TUI source", "apps/tui/src/main.rs", nativeTui],
+  ["the installer compiled into the TUI", "script/install.sh", selection(true, true, true, false, true)],
   ["a native TUI regression fixture", "apps/tui/tests/fixtures/usage-overview-110x40.panel", nativeTui],
   ["the bundled model snapshot", "apps/runtime/assets/models-dev.snapshot.json", nativeOnly],
   ["the Rust setup action", ".github/actions/setup-rust/action.yml", nativeClients],
@@ -160,8 +161,6 @@ test("keeps branch pushes out of CI while retaining pull requests and manual run
   }
   expect(workflowEvents("release").push).toEqual({
     tags: ["v*", "desktop-v*", "web-v*"],
-    branches: ["main"],
-    paths: ["docs/releases/**"],
   })
   expect(workflowEvents("release")).toHaveProperty("workflow_dispatch")
   const selector = workflowJobs("test")["build-inputs"]?.steps.find((step) => step.id === "select")
@@ -257,10 +256,10 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v')"
   const target = (name: string) => `needs.release-target.outputs.target == '${name}'`
   const tagPush = "github.event_name == 'push' && !github.event.deleted"
-  expect(jobs["release-target"]?.if).toBe(`\${{ github.event_name == 'workflow_dispatch' || (${tagPush} && (${releaseTag} || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}`)
+  expect(jobs["release-target"]?.if).toBe(`\${{ github.event_name == 'workflow_dispatch' || (${tagPush} && (${releaseTag})) }}`)
   const packaging = `${target("full")} || ${target("desktop")}`
-  expect(jobs["verify-source"]?.if).toBe("needs.release-target.outputs.target != 'prepare'")
-  expect(jobs["build-desktop-runtime"]?.if).toBe(`\${{ ${packaging} || ${target("prepare")} }}`)
+  expect(jobs["verify-source"]?.if).toBeUndefined()
+  expect(jobs["build-desktop-runtime"]?.if).toBe(`\${{ ${packaging} }}`)
   expect(jobs["finalize-release"]?.if).toBe(`\${{ ${packaging} }}`)
   expect(jobs["release-tui"]?.if).toBe(`\${{ ${tagPush} && startsWith(github.ref, 'refs/tags/v') && ${target("full")} }}`)
   expect(jobs["release-desktop"]?.if).toBe(`\${{ ${tagPush} && startsWith(github.ref, 'refs/tags/desktop-v') && ${target("desktop")} }}`)

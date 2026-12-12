@@ -178,7 +178,78 @@ impl Link {
 
 fn allowed_target(raw: &str) -> Option<url::Url> {
     let url = url::Url::parse(raw).ok()?;
-    matches!(url.scheme(), "http" | "https" | "mailto").then_some(url)
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return None;
+    }
+    if matches!(url.scheme(), "http" | "https") && !url.has_host() {
+        return None;
+    }
+    Some(url)
+}
+
+fn scan_uris(text: &str) -> Vec<(Range<usize>, url::Url)> {
+    const PREFIXES: [&str; 3] = ["https://", "http://", "mailto:"];
+    let mut found = Vec::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some((offset, prefix)) = PREFIXES
+            .iter()
+            .filter_map(|prefix| text[cursor..].find(prefix).map(|at| (at, *prefix)))
+            .min_by_key(|(at, _)| *at)
+        else {
+            break;
+        };
+        let start = cursor + offset;
+        let preceded_by_word = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric());
+        if preceded_by_word {
+            cursor = start + prefix.len();
+            continue;
+        }
+        let mut end = start + prefix.len();
+        for (rel, ch) in text[end..].char_indices() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '[' | ']')
+            {
+                break;
+            }
+            end = start + prefix.len() + rel + ch.len_utf8();
+        }
+        while end > start + prefix.len() {
+            let candidate = &text[start..end];
+            let Some(last) = candidate.chars().next_back() else {
+                break;
+            };
+            let strip = if last == ')' {
+                let opens = candidate.bytes().filter(|&b| b == b'(').count();
+                let closes = candidate.bytes().filter(|&b| b == b')').count();
+                closes > opens
+            } else {
+                matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
+            };
+            if !strip {
+                break;
+            }
+            end -= last.len_utf8();
+        }
+        if let Some(url) = allowed_target(&text[start..end]) {
+            found.push((start..end, url));
+            cursor = end;
+        } else {
+            cursor = start + prefix.len();
+        }
+    }
+    found
+}
+
+pub(crate) fn plain_text_links(text: &str) -> (Vec<(Range<usize>, Style)>, Vec<Link>) {
+    let mut parsed = Text::default();
+    parsed.push(text, Style::default());
+    parsed.add_bare_links();
+    (parsed.spans, parsed.links)
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -212,8 +283,59 @@ impl Text {
         }
     }
 
+    fn add_bare_links(&mut self) {
+        let uris = scan_uris(&self.value);
+        if uris.is_empty() {
+            return;
+        }
+        let mut added = Vec::new();
+        for (range, target) in uris {
+            let overlaps_link = self.links.iter().any(|existing| {
+                existing.range.start < range.end && range.start < existing.range.end
+            });
+            let overlaps_code = self.spans.iter().any(|(span, style)| {
+                style.monospace && span.start < range.end && range.start < span.end
+            });
+            if !overlaps_link && !overlaps_code {
+                added.push(Link { range, target });
+            }
+        }
+        if added.is_empty() {
+            return;
+        }
+        let mut updated = Vec::with_capacity(self.spans.len() + added.len() * 2);
+        for (span, style) in std::mem::take(&mut self.spans) {
+            let mut cursor = span.start;
+            for link in &added {
+                if link.range.end <= cursor || link.range.start >= span.end {
+                    continue;
+                }
+                let hit_start = link.range.start.max(cursor);
+                let hit_end = link.range.end.min(span.end);
+                if cursor < hit_start {
+                    updated.push((cursor..hit_start, style));
+                }
+                updated.push((
+                    hit_start..hit_end,
+                    Style {
+                        link: true,
+                        ..style
+                    },
+                ));
+                cursor = hit_end;
+            }
+            if cursor < span.end {
+                updated.push((cursor..span.end, style));
+            }
+        }
+        self.spans = updated;
+        self.links.extend(added);
+        self.links.sort_by_key(|link| link.range.start);
+    }
+
     fn finish(&mut self, blocks: &mut Vec<Block>, quote_depth: usize) {
         if !self.value.trim().is_empty() {
+            self.add_bare_links();
             if quote_depth > 0 {
                 let prefix = "│ ".repeat(quote_depth);
                 let offset = prefix.len();
@@ -300,7 +422,9 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             }
             Event::End(TagEnd::TableCell) => {
                 if let Some(table) = &mut table {
-                    table.row.push(std::mem::take(&mut paragraph));
+                    let mut cell = std::mem::take(&mut paragraph);
+                    cell.add_bare_links();
+                    table.row.push(cell);
                 }
             }
             Event::End(TagEnd::TableHead) => {
@@ -662,6 +786,40 @@ mod tests {
         assert!(spans.iter().any(|(range, style)| {
             style.link && style.strong && &text[range.clone()] == "🧪 docs"
         }));
+    }
+
+    #[test]
+    fn bare_http_https_and_mailto_uris_become_clickable_links_while_file_stays_blocked() {
+        let blocks = parse(
+            "See https://example.test/a, http://127.0.0.1:4096/b and mailto:user@example.test (plus https://en.wikipedia.org/wiki/Rust_(programming_language)). Ignore file:///etc/hosts.",
+        );
+        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+            panic!("unexpected blocks {blocks:?}");
+        };
+        let actual: Vec<(&str, &str)> = links
+            .iter()
+            .map(|link| (&text[link.range.clone()], link.target.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("https://example.test/a", "https://example.test/a"),
+                ("http://127.0.0.1:4096/b", "http://127.0.0.1:4096/b"),
+                ("mailto:user@example.test", "mailto:user@example.test"),
+                (
+                    "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                    "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+                ),
+            ]
+        );
+        assert!(spans.iter().any(|(range, style)| {
+            style.link && &text[range.clone()] == "https://example.test/a"
+        }));
+
+        let (plain_spans, plain_links) = plain_text_links("User posted https://example.test/u.");
+        assert_eq!(plain_links.len(), 1);
+        assert_eq!(plain_links[0].target.as_str(), "https://example.test/u");
+        assert!(plain_spans.iter().any(|(_, style)| style.link));
     }
 
     #[test]

@@ -1316,7 +1316,7 @@ describe("remote shell layout", () => {
     const size = () => firstBytes + secondBytes + new TextEncoder().encode(third).length
     const relay = await startRelayDouble({
       handler: (request) => {
-        if (request.operation !== "session.shell.output") return "default"
+        if (request.operation !== "shell.output") return "default"
         if (request.input?.cursor === firstBytes) return { ok: true, value: { data: { output: second, cursor: firstBytes + secondBytes, size: size(), truncated: false } } }
         if (request.input?.cursor === firstBytes + secondBytes) return { ok: true, value: { data: { output: third, cursor: size(), size: size(), truncated: false } } }
         return "default"
@@ -1345,9 +1345,9 @@ describe("remote shell layout", () => {
         expect((await paged())?.output).toBe(first + second + third)
         expect((await paged())?.buttons).not.toContain("Load more output")
         expect(relay.rejectedFrames).toEqual([])
-        expect(relay.requests.filter((request) => request.operation === "session.shell.output" && request.input?.shellID === "sh_paged").map((request) => ({ operation: request.operation, sessionID: request.sessionID, input: request.input }))).toEqual([
-          { operation: "session.shell.output", sessionID: "ses_fixture", input: { shellID: "sh_paged", cursor: firstBytes, limit: 65_536 } },
-          { operation: "session.shell.output", sessionID: "ses_fixture", input: { shellID: "sh_paged", cursor: firstBytes + secondBytes, limit: 65_536 } },
+        expect(relay.requests.filter((request) => request.operation === "shell.output" && request.input?.id === "sh_paged").map((request) => ({ operation: request.operation, sessionID: request.sessionID, input: request.input }))).toEqual([
+          { operation: "shell.output", sessionID: "ses_fixture", input: { id: "sh_paged", cursor: firstBytes, limit: 65_536 } },
+          { operation: "shell.output", sessionID: "ses_fixture", input: { id: "sh_paged", cursor: firstBytes + secondBytes, limit: 65_536 } },
         ])
         expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       } finally {

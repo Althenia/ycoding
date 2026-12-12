@@ -14,7 +14,6 @@ const DIRECTORY_MIME: &str = "inode/directory";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProviderStyle {
     Acp,
-    AntigravityHeadless,
     Claude,
 }
 
@@ -225,16 +224,14 @@ impl SkillFile {
 
 fn call_name(tool: &ToolEntry, style: ProviderStyle) -> String {
     match style {
-        ProviderStyle::Acp | ProviderStyle::AntigravityHeadless => {
-            format!("mcp_ycoding_{}", tool.mcp_name)
-        }
+        ProviderStyle::Acp => format!("mcp_ycoding_{}", tool.mcp_name),
         ProviderStyle::Claude => format!("mcp__ycoding__{}", tool.mcp_name),
     }
 }
 
 fn render_instructions(count: usize, style: ProviderStyle) -> String {
     let invocation = match style {
-        ProviderStyle::Acp | ProviderStyle::AntigravityHeadless => {
+        ProviderStyle::Acp => {
             "Invoke them as `mcp_ycoding_<name>` or via `call_mcp_tool` with `ServerName: \"ycoding\"` using the exact MCP tool names listed by `tools/list`."
         }
         ProviderStyle::Claude => {
@@ -265,16 +262,6 @@ fn render_skill_md(tools: &[&ToolEntry], style: ProviderStyle) -> String {
                 "- Call a YCoding tool directly as `mcp_ycoding_<name>` (or `mcp_ycoding_<hash>_<name>`), or through `call_mcp_tool` with `ServerName: \"ycoding\"` (or `ycoding_<hash>`), `ToolName: \"<name>\"`, and `Arguments: { ... }`.\n",
             );
         }
-        ProviderStyle::AntigravityHeadless => {
-            out.push_str(crate::resources::downstream::ANTIGRAVITY_HEADLESS_DOWNSTREAM_CONTRACT);
-            out.push_str("\n\n");
-            out.push_str(
-                "Use the tools exposed on the `ycoding` MCP server rather than host-native tools. Every call executes inside YCoding's active Session, Location, permissions, guardrails, and durable transcript.\n\n",
-            );
-            out.push_str(
-                "- Call a YCoding tool directly as `mcp_ycoding_<name>`, or through `call_mcp_tool` with `ServerName: \"ycoding\"`, `ToolName: \"<name>\"`, and `Arguments: { ... }`.\n",
-            );
-        }
         ProviderStyle::Claude => {
             out.push_str(crate::resources::downstream::DOWNSTREAM_CONTRACT);
             out.push_str("\n\n");
@@ -292,7 +279,7 @@ fn render_skill_md(tools: &[&ToolEntry], style: ProviderStyle) -> String {
 
     out.push_str("## Exposed Tools\n\n");
     match style {
-        ProviderStyle::Acp | ProviderStyle::AntigravityHeadless => {
+        ProviderStyle::Acp => {
             out.push_str("| YCoding Tool | Call As | Required Args | Summary |\n");
             out.push_str("|---|---|---|---|\n");
         }
@@ -315,7 +302,7 @@ fn render_skill_md(tools: &[&ToolEntry], style: ProviderStyle) -> String {
         let summary = summarize_description(&tool.description, &tool.logical_name);
         let invoked = call_name(tool, style);
         match style {
-            ProviderStyle::Acp | ProviderStyle::AntigravityHeadless => {
+            ProviderStyle::Acp => {
                 out.push_str(&format!(
                     "| `{}` | `{}` | {} | {} |\n",
                     escape_cell(&tool.logical_name),

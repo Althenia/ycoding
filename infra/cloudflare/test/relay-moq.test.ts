@@ -1,5 +1,6 @@
 import { expect, jest, test } from "bun:test"
 import {
+  Connector_Error_code,
   ControlSchema,
   EventBatchSchema,
   EventRecordSchema,
@@ -45,6 +46,7 @@ import { RemoteLimits, frameReservation, handoffBinary } from "../../../apps/sha
 import { writeWireMessage } from "../../../apps/shared/src/remote/wire"
 import { attachmentBytes, attachmentLimitBytes, closeDelayMs } from "../src/relay/binary-adapter"
 import { moqSubprotocol, withDevice, type DeviceFixture, type DevicePeer } from "./support/device-relay"
+import { relayFailures } from "./support/relay"
 
 const sessionScope = create(ScopeSchema, { target: { case: "session", value: "ses_moq" } })
 const machineScope = create(ScopeSchema, { target: { case: "machine", value: {} } })
@@ -172,10 +174,10 @@ test("a wake that finds a partially received object closes the device's sockets 
     const messages = splitStatus(d.agent)
     await d.agent.deliver(messages.slice(0, 1))
     d.hibernate()
-    expect(d.agent.closes).toEqual([{ code: 1012, reason: "EPOCH" }])
-    expect(d.client.closes).toEqual([{ code: 1012, reason: "EPOCH" }])
+    expect(d.agent.closes).toEqual([{ code: 1012, reason: "EPOCH:relay-restarted" }])
+    expect(d.client.closes).toEqual([{ code: 1012, reason: "EPOCH:relay-restarted" }])
     await d.agent.deliver(messages.slice(1))
-    expect(d.agent.closes).toEqual([{ code: 1012, reason: "EPOCH" }])
+    expect(d.agent.closes).toEqual([{ code: 1012, reason: "EPOCH:relay-restarted" }])
     const presence = await d.fetch(new Request("https://relay.internal/_ycoding/v5/presence", { headers: { "x-ycoding-internal": "1" } }))
     expect(await presence.json()).toEqual({ online: false })
   })
@@ -199,8 +201,8 @@ test("a relay snapshot that does not fit beside the carrier state degrades to a 
       expect(attachment).not.toHaveProperty("device")
     }
     d.hibernate()
-    expect(d.agent.closes).toEqual([{ code: 1012, reason: "EPOCH" }])
-    expect(d.client.closes).toEqual([{ code: 1012, reason: "EPOCH" }])
+    expect(d.agent.closes).toEqual([{ code: 1012, reason: "EPOCH:relay-restarted" }])
+    expect(d.client.closes).toEqual([{ code: 1012, reason: "EPOCH:relay-restarted" }])
   })
 })
 
@@ -210,17 +212,17 @@ test("carrier failures send the QMux close first and close the WebSocket with th
     await d.agent.deliver(["not a QMux record"])
     expect(d.agent.closes).toEqual([])
     await d.agent.exchange()
-    expect(d.agent.moq.closes).toEqual([{ code: 1008, reason: "MALFORMED" }])
+    expect(d.agent.moq.closes).toEqual([{ code: 1008, reason: "MALFORMED:carrier" }])
     await d.advance(closeDelayMs)
-    expect(d.agent.closes).toEqual([{ code: 1008, reason: "MALFORMED" }])
+    expect(d.agent.closes).toEqual([{ code: 1008, reason: "MALFORMED:carrier" }])
 
     await d.client.open(60_000)
     await d.client.deliver([Uint8Array.of(0xff, 0xff, 0xff, 0xff)])
     expect(d.client.closes).toEqual([])
     await d.client.exchange()
-    expect(d.client.moq.closes).toEqual([{ code: 1002, reason: "MALFORMED" }])
+    expect(d.client.moq.closes).toEqual([{ code: 1002, reason: "MALFORMED:carrier" }])
     await d.advance(closeDelayMs)
-    expect(d.client.closes).toEqual([{ code: 1002, reason: "MALFORMED" }])
+    expect(d.client.closes).toEqual([{ code: 1002, reason: "MALFORMED:carrier" }])
   })
 })
 
@@ -293,9 +295,9 @@ test("the MoQ legs forward exactly the sessionless Dots operations and refuse se
       request(browser, name, create(ScopeSchema, { target: { case: "location", value: encodeLossless("loc") } }), empty)
       await browser.exchange()
       await browser.exchange()
-      expect(browser.moq.closes).toEqual([{ code: 1002, reason: "MALFORMED" }])
+      expect(browser.moq.closes).toEqual([{ code: 1002, reason: "MALFORMED:connection" }])
       await d.advance(closeDelayMs)
-      expect(browser.closes).toEqual([{ code: 1002, reason: "MALFORMED" }])
+      expect(browser.closes).toEqual([{ code: 1002, reason: "MALFORMED:connection" }])
       await d.agent.exchange()
       expect(d.agent.decisions.filter((entry) => entry.type === "dispatch")).toEqual([])
     }
@@ -715,6 +717,154 @@ test("consecutive finite session.log streams in tracks mode credit their log tra
   })
 })
 
+test("a session.log result the relay declines for a missing backend epoch keeps the agent when its stream ends", async () => {
+  await withDevice(async (d) => {
+    const agent = d.peer("agent", "device", operations, "tracks")
+    const browser = d.peer("client", "browser", operations, "tracks")
+    await agent.open(60_000)
+    await browser.open(60_000)
+    for (const index of [1, 2, 3]) {
+      const sessionID = `ses_declined_${index}`
+      const subID = `sub_declined_${index}`
+      const scope = create(ScopeSchema, { target: { case: "session", value: sessionID } })
+      const declined = request(
+        browser,
+        "session.log",
+        scope,
+        encodeStrict(
+          session_log_RequestSchema,
+          create(session_log_RequestSchema, { params: { sessionID: encodeLossless(sessionID) }, query: { follow: false } }),
+        ),
+      )
+      await browser.exchange()
+      await agent.exchange()
+      const dispatch = take(agent, "dispatch", "session.log")
+      await agent.send(
+        result(
+          dispatch,
+          encodeStrict(session_log_ResultSchema, create(session_log_ResultSchema, { subscriptionId: encodeLossless(subID) })),
+        ),
+      )
+      expect(agent.connection.acceptSubscription(dispatch.requestID, subID, scope, performance.now(), "send", "backend-epoch")).toEqual([])
+      await browser.settle(2)
+      expect(relayFailures([{ decisions: browser.decisions.splice(0) }])).toEqual([
+        { requestID: declined, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "backend-epoch-missing: The machine could not take this request" },
+      ])
+      expect(
+        agent.connection.enqueueEvent(
+          create(EventRecordSchema, {
+            eventId: `declined-synced-${index}`,
+            createdMs: 1n,
+            event: {
+              typeName: SessionLogItemSchema.typeName,
+              payload: encodeStrict(
+                SessionLogItemSchema,
+                writeWireMessage(SessionLogItemSchema, { type: "log.synced", aggregateID: sessionID, sourceEpoch: "backend-epoch", seq: 1 }),
+              ),
+            },
+          }),
+          { subscriptionID: subID, scope, sourceEpoch: "backend-epoch" },
+          performance.now(),
+        ),
+      ).toEqual([])
+      const endBody: Frame["body"] = { case: "streamEnd", value: create(StreamEndSchema, { subscriptionId: subID }) }
+      expect(agent.connection.enqueue(endBody, frameReservation(endBody), performance.now())).toEqual([])
+      await d.advance(defaultBudgets.interactiveCoalesceMs)
+      await agent.settle(3)
+      await browser.settle(2)
+      expect(agent.moq.closes).toEqual([])
+      expect(agent.closes).toEqual([])
+      expect(agent.connection.state).toBe("established")
+      expect(browser.closes).toEqual([])
+      expect(browser.connection.state).toBe("established")
+    }
+    const listed = request(browser, "session.list", machineScope, encodeStrict(session_list_RequestSchema, create(session_list_RequestSchema, { query: {} })))
+    await browser.exchange()
+    await agent.exchange()
+    await agent.send(result(take(agent, "dispatch", "session.list"), encodeStrict(session_list_ResultSchema, create(session_list_ResultSchema, { data: { data: { items: [] }, cursor: {} } }))))
+    await browser.settle(2)
+    expect(browser.decisions).toContainEqual(expect.objectContaining({ type: "settled", requestID: listed, status: "success" }))
+  })
+})
+
+test("the relay applies each socket's frames and track objects in arrival order while the Durable Object interleaves its messages", async () => {
+  await withDevice(async (d) => {
+    const agent = d.peer("agent", "device", operations, "tracks")
+    const browser = d.peer("client", "browser", operations, "tracks")
+    await agent.open(60_000)
+    await browser.open(60_000)
+    await agent.settle(2)
+    await browser.settle(2)
+
+    const lists = Array.from({ length: 3 }, () =>
+      request(browser, "session.list", machineScope, encodeStrict(session_list_RequestSchema, create(session_list_RequestSchema, { query: {} }))))
+    const requests = handed(browser)
+    expect(requests).toHaveLength(3)
+    await browser.deliverInterleaved([concat(requests[0], requests[1]), concat(requests[2])])
+    await agent.exchange()
+    expect(agent.decisions.filter((entry) => entry.type === "dispatch").map((entry) => entry.operation.diagnosticName))
+      .toEqual(["session.list", "session.list", "session.list"])
+    expect(lists).toHaveLength(3)
+
+    for (const running of ["ses_1", "ses_2", "ses_3"]) enqueueStatus(agent, running)
+    const statuses = handed(agent)
+    expect(statuses).toHaveLength(3)
+    await agent.deliverInterleaved([concat(statuses[0], statuses[1]), concat(statuses[2])])
+    await browser.settle(2)
+    expect(forwardedStatus(browser)).toEqual([["ses_1"], ["ses_2"], ["ses_3"]])
+
+    await browser.subscribeTrack("session/ses_order/live")
+    await agent.exchange()
+    const subscribe = agent.trackEvents.find((event) => event.type === "subscribe" && event.track === "session/ses_order/live")!
+    await agent.acceptTrack(subscribe.requestID)
+    await browser.exchange()
+    const first = sampleEventFrame("ses_order", "sub_order", "epoch-order", "evt_order_1", 1n)
+    const second = sampleEventFrame("ses_order", "sub_order", "epoch-order", "evt_order_2", 2n)
+    enqueueStatus(agent, "ses_4")
+    const status = handed(agent)
+    expect(status).toHaveLength(1)
+    await agent.deliverInterleaved([
+      concat(status[0], agent.carrier.sendOnTrack(subscribe.requestID, first, { subgroup: 0, priority: 1 })),
+      concat(agent.carrier.sendOnTrack(subscribe.requestID, second, { subgroup: 0, priority: 1 })),
+    ])
+    await browser.exchange()
+    expect(browser.trackFrames.filter((item) => item.track === "session/ses_order/live").map((item) => item.bytes)).toEqual([first, second])
+    expect(forwardedStatus(browser).at(-1)).toEqual(["ses_4"])
+
+    expect(d.closed).toEqual([])
+    expect([agent.moq, browser.moq]).toEqual([{ closes: [], failures: [] }, { closes: [], failures: [] }])
+    expect([agent.connection.state, browser.connection.state]).toEqual(["established", "established"])
+  })
+})
+
+function handed(peer: DevicePeer) {
+  const messages: (readonly Uint8Array[])[] = []
+  handoffBinary(peer.connection, (bytes) => messages.push(peer.carrier.send(bytes)), performance.now())
+  return messages
+}
+
+function concat(...parts: readonly (readonly Uint8Array[])[]) {
+  const chunks = parts.flat()
+  const joined = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0))
+  chunks.reduce((offset, chunk) => {
+    joined.set(chunk, offset)
+    return offset + chunk.byteLength
+  }, 0)
+  return joined
+}
+
+function enqueueStatus(agent: DevicePeer, running: string) {
+  const body: Frame["body"] = { case: "control", value: create(ControlSchema, { kind: { case: "status", value: create(StatusSchema, { running: [running] }) } }) }
+  expect(agent.connection.enqueue(body, frameReservation(body), performance.now())).toEqual([])
+}
+
+function forwardedStatus(browser: DevicePeer) {
+  return browser.frames.flatMap((frame) =>
+    frame.body.case === "control" && frame.body.value.kind.case === "status" && frame.body.value.kind.value.running.length
+      ? [frame.body.value.kind.value.running]
+      : [])
+}
+
 function sampleEventRecord(id: string) {
   return create(EventRecordSchema, {
     eventId: id,
@@ -801,3 +951,84 @@ function expectBounded(peer: DevicePeer) {
   expect(peer.attachments.length).toBeGreaterThan(0)
   for (const attachment of peer.attachments) expect(attachmentBytes(attachment)).toBeLessThanOrEqual(attachmentLimitBytes)
 }
+
+test("a browser track subscribe during the agent's reconnect window waits for the replacement agent across repeated restarts", async () => {
+  await withDevice(async (d) => {
+    const browser = d.peer("client", "browser", operations, "tracks")
+    let agent = d.peer("agent", "device", operations, "tracks")
+    await agent.open(600_000)
+    await browser.open(600_000)
+    for (const cycle of [1, 2, 3]) {
+      const track = `session/ses_cycle${cycle}/live`
+      await agent.disconnect({ deviceStaysActive: true })
+      await d.advance(1_000)
+      const requestID = await browser.subscribeTrack(track)
+      await browser.exchange()
+      expect(browser.trackEvents.filter((event) => "requestID" in event && event.requestID === requestID)).toEqual([])
+
+      agent = d.peer("agent", "device", operations, "tracks")
+      await agent.open(600_000)
+      await agent.exchange()
+      const upstream = agent.trackEvents.find((event) => event.type === "subscribe" && event.track === track)
+      if (upstream?.type !== "subscribe") throw new Error("Missing upstream subscribe")
+      await agent.acceptTrack(upstream.requestID)
+      await browser.exchange()
+      expect(browser.trackEvents).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID, track }))
+
+      const frame = sampleEventFrame(`ses_cycle${cycle}`, `sub_${cycle}`, "epoch", `evt_${cycle}`, 1n)
+      await agent.sendOnTrack(upstream.requestID, frame, { subgroup: 0, priority: 1 })
+      await browser.exchange()
+      expect(browser.trackFrames.filter((item) => item.track === track).map((item) => item.bytes)).toEqual([frame])
+    }
+    expect(browser.closes).toEqual([])
+    expect(browser.connection.state).toBe("established")
+  })
+})
+
+test("a Frame for an agent whose socket left before its close event settles that agent, never the browser that sent", async () => {
+  await withDevice(async (d) => {
+    const browser = d.peer("client", "browser", operations, "tracks")
+    let agent = d.peer("agent", "device", operations, "tracks")
+    await agent.open(600_000)
+    await browser.open(600_000)
+    for (const round of [1, 2, 3]) {
+      agent.vanish()
+      const listed = request(browser, "session.list", machineScope, encodeStrict(session_list_RequestSchema, create(session_list_RequestSchema, { query: {} })))
+      await browser.exchange()
+      for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+      await browser.exchange()
+      expect(browser.closes).toEqual([])
+      expect(browser.connection.state).toBe("established")
+      expect(relayFailures([{ decisions: browser.decisions.splice(0) }])).toEqual([
+        { requestID: listed, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "agent-lost: The machine could not take this request" },
+      ])
+      expect(agent.closes).toEqual([])
+      if (round === 3) break
+      agent = d.peer("agent", "device", operations, "tracks")
+      await agent.open(600_000)
+    }
+  })
+})
+
+test("a held browser track subscribe is refused with agent-unavailable once the outage is confirmed", async () => {
+  await withDevice(async (d) => {
+    const browser = d.peer("client", "browser", operations, "tracks")
+    const agent = d.peer("agent", "device", operations, "tracks")
+    await agent.open(600_000)
+    await browser.open(600_000)
+    await agent.disconnect({ deviceStaysActive: true })
+    const requestID = await browser.subscribeTrack("session/ses_gone/live")
+    await browser.exchange()
+    await d.advance(RemoteLimits.agentOfflineConfirmMs - 1_000)
+    await browser.exchange()
+    expect(browser.trackEvents.filter((event) => "requestID" in event && event.requestID === requestID)).toEqual([])
+    await d.advance(1_000)
+    for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+    await browser.exchange()
+    expect(browser.trackEvents).toContainEqual(
+      expect.objectContaining({ type: "subscribeError", requestID, code: MOQ_REQUEST_ERROR_DOES_NOT_EXIST, reason: "agent-unavailable" }),
+    )
+    expect(browser.closes).toEqual([])
+    expect(browser.connection.state).toBe("established")
+  })
+})

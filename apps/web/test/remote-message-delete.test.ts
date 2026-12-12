@@ -22,7 +22,15 @@ test("message deletion sends operation 4112 and records the connector name after
     socket!.result(dispatch!, { data: {} })
     expect(await pending).toMatchObject({ status: "ok" })
     expect(timings).toEqual([
-      { operation: "session.message.delete", outcome: "ok", queueMs: 0, settlementMs: 17, totalMs: 17 },
+      {
+        operation: "session.message.delete",
+        outcome: "ok",
+        queueMs: 0,
+        settlementMs: 17,
+        totalMs: 17,
+        connection: socket!.connection.connectionEpoch,
+        requestID: dispatch!.requestID,
+      },
     ])
   } finally {
     transport.close()

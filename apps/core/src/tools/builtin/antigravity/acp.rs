@@ -62,8 +62,18 @@ impl Host {
         context: &Context,
     ) -> Result<i64, Error> {
         let selection = selected_options(selection, slug)?;
-        let host = self.host(cwd)?;
-        host.capacity(selection, context).await.map_err(acp_error)
+        let host = self.host(cwd).await?;
+        // Capacity probes also run from Session ingress (`session.compact`,
+        // `session.switchModel`) on the thread serving the client connection. The probe owns
+        // an `agy acp` process whose I/O tasks stay on the spawning thread, so it runs on the
+        // Session's core like the Session's own ACP runs.
+        let context = context.clone();
+        let key = crate::session::run_coordinator::session_key(&context.session_id).into_owned();
+        crate::exec::spawn_pinned(&key, async move {
+            host.capacity(selection, &context).await.map_err(acp_error)
+        })
+        .await
+        .unwrap_or(Err(Error::ExecutionFailed))
     }
 
     pub(crate) async fn model(
@@ -84,7 +94,7 @@ impl Host {
                 && bound.slug == slug
                 && bound.cwd.as_deref() == cwd
         }) {
-            let spawn = spawn(&self.executable, cwd)?;
+            let spawn = spawn(&self.executable, cwd).await?;
             run.cancel().await;
             run.0 = Some(Bound {
                 executable: self.executable.clone(),
@@ -108,9 +118,9 @@ impl Host {
         .map_err(acp_error)
     }
 
-    fn host(&self, cwd: Option<&Path>) -> Result<acp::Host, Error> {
+    async fn host(&self, cwd: Option<&Path>) -> Result<acp::Host, Error> {
         Ok(acp::Host::new(
-            spawn(&self.executable, cwd)?,
+            spawn(&self.executable, cwd).await?,
             self.runtime.clone(),
             self.policy.clone(),
         ))
@@ -131,7 +141,7 @@ pub(super) async fn verify_subscription_with_capacities(
     executable: &Path,
     models: &[String],
 ) -> Result<(Tier, std::collections::BTreeMap<String, i64>), Error> {
-    let spawn = spawn_discovery(executable)?;
+    let spawn = spawn_discovery(executable).await?;
     let request = NewSessionRequest::new(&spawn.cwd);
     let inspection = acp::discover_capacities(&spawn, request, Some(validate_subscription), models)
         .await
@@ -153,7 +163,7 @@ async fn inspect(
     executable: &Path,
     selection: Option<(&model::Ref, &str)>,
 ) -> Result<(Tier, Option<i64>), Error> {
-    let spawn = spawn_discovery(executable)?;
+    let spawn = spawn_discovery(executable).await?;
     let request = NewSessionRequest::new(&spawn.cwd);
     let selection = selection
         .map(|(selection, slug)| selected_options(selection, slug))
@@ -165,30 +175,35 @@ async fn inspect(
     Ok((tier, inspection.capacity))
 }
 
-fn spawn(executable: &Path, cwd: Option<&Path>) -> Result<acp::Spawn, Error> {
-    spawn_with_settings(executable, cwd, SESSION_SETTINGS)
+async fn spawn(executable: &Path, cwd: Option<&Path>) -> Result<acp::Spawn, Error> {
+    spawn_with_settings(executable, cwd, SESSION_SETTINGS).await
 }
 
-fn spawn_discovery(executable: &Path) -> Result<acp::Spawn, Error> {
-    spawn_with_settings(executable, None, DISCOVERY_SETTINGS)
+async fn spawn_discovery(executable: &Path) -> Result<acp::Spawn, Error> {
+    spawn_with_settings(executable, None, DISCOVERY_SETTINGS).await
 }
 
-fn spawn_with_settings(
+async fn spawn_with_settings(
     executable: &Path,
     cwd: Option<&Path>,
     settings: &str,
 ) -> Result<acp::Spawn, Error> {
+    let requested = cwd.filter(|dir| dir.is_absolute()).map(Path::to_path_buf);
     let (cwd, lifetime): (PathBuf, Option<Arc<dyn Send + Sync>>) =
-        if let Some(dir) = cwd.filter(|dir| dir.is_absolute() && dir.is_dir()) {
-            (dir.to_owned(), None)
-        } else {
-            let scratch = Arc::new(
-                crate::resources::downstream::IsolatedWorkspace::new("ycoding-antigravity-")
-                    .map_err(|_| Error::ConfinementUnavailable)?,
-            );
-            let dir = scratch.path().to_owned();
-            (dir, Some(scratch))
-        };
+        crate::exec::spawn_blocking(move || match requested.filter(|dir| dir.is_dir()) {
+            Some(dir) => Ok((dir, None)),
+            None => {
+                let scratch = Arc::new(crate::resources::downstream::IsolatedWorkspace::new(
+                    "ycoding-antigravity-",
+                )?);
+                let dir = scratch.path().to_owned();
+                Ok::<_, std::io::Error>((dir, Some(scratch as Arc<dyn Send + Sync>)))
+            }
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(Error::ConfinementUnavailable)?;
     Ok(acp::Spawn {
         executable: executable.to_owned(),
         args: ["--settings", settings, "acp", "--disable-telemetry"]
@@ -282,7 +297,7 @@ mod real_metadata_test {
     async fn real_neon_low_metadata_capacity() {
         let executable = super::super::executable(&std::env::var_os("PATH").unwrap())
             .expect("official CLI unavailable");
-        let spawn = spawn(&executable, None).expect("sandbox unavailable");
+        let spawn = spawn(&executable, None).await.expect("sandbox unavailable");
         let mut command = compio::process::Command::new(&spawn.executable);
         command
             .args(&spawn.args)
@@ -361,13 +376,13 @@ mod real_metadata_test {
 mod tests {
     use super::*;
 
-    #[test]
-    fn spawn_uses_session_directory_and_enables_all_tools() {
+    #[compio::test]
+    async fn spawn_uses_session_directory_and_enables_all_tools() {
         let workspace =
             crate::resources::downstream::IsolatedWorkspace::new("ycoding-antigravity-test-")
                 .unwrap();
         let executable = Path::new("/usr/local/bin/agy");
-        let launched = spawn(executable, Some(workspace.path())).unwrap();
+        let launched = spawn(executable, Some(workspace.path())).await.unwrap();
         assert_eq!(launched.cwd, workspace.path());
         assert!(launched.lifetime.is_none());
         assert_eq!(
@@ -383,10 +398,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn spawn_falls_back_to_isolated_workspace_when_cwd_is_none() {
+    #[compio::test]
+    async fn spawn_falls_back_to_isolated_workspace_when_cwd_is_none() {
         let executable = Path::new("/usr/local/bin/agy");
-        let launched = spawn(executable, None).unwrap();
+        let launched = spawn(executable, None).await.unwrap();
         assert!(launched.cwd.is_absolute());
         assert!(launched.cwd.is_dir());
         assert!(launched.lifetime.is_some());
@@ -396,10 +411,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn spawn_discovery_uses_minimal_settings_without_native_tool_allows() {
+    #[compio::test]
+    async fn spawn_discovery_uses_minimal_settings_without_native_tool_allows() {
         let executable = Path::new("/usr/local/bin/agy");
-        let launched = spawn_discovery(executable).unwrap();
+        let launched = spawn_discovery(executable).await.unwrap();
         assert!(launched.cwd.is_absolute());
         assert!(launched.cwd.is_dir());
         assert!(launched.lifetime.is_some());

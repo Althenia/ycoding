@@ -37,7 +37,7 @@ The YCoding AI component owns provider request lowering, response normalization,
 
 Every model call leaves the YCoding runner through one `services.executor.stream(request)` call per physical attempt.[^arch-doc]
 
-A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, a tool-result continuation starts a new logical request, `x-should-retry: false` stops automatic retry immediately, and downstream agent routes (`claude-agent`, `antigravity-acp`, `antigravity-headless`) are never automatically replayed after streaming begins.[^runtime-doc]
+A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, a tool-result continuation starts a new logical request, `x-should-retry: false` stops automatic retry immediately, and downstream agent routes (`claude-agent`, `antigravity-acp`) are never automatically replayed after streaming begins.[^runtime-doc]
 
 ## Inference and Tool Execution by Route
 
@@ -69,14 +69,12 @@ YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sa
 
 Antigravity with `providers.antigravity.route` set to `oauth` sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
 
-Antigravity headless runs `agy` in streaming-JSON print mode inside an isolated mode-`0700` workspace and isolated `HOME` (symlinking only `.gemini/antigravity-cli`), denies every native `agy` action, and bridges the permission-filtered YCoding toolset through the private `ycoding` MCP `2026-07-28` relay (`allow: ["mcp(ycoding/*)"]`, or denying `mcp(*)` too on text-only turns); YCoding gates process launch, mediates every bridged tool call through YCoding permissions, guardrails, and durable transcripts, and ignores native `agy` tool step updates.[^arch-doc][^runtime-doc]
-
-Antigravity ACP reports usage per prompt, while headless reports cumulative usage that YCoding converts into increments across turns and resumes. Neither substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI routes price reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
+Antigravity ACP reports usage per prompt. It never substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI route prices reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
 
 Claude Code ACP merges cache-write time-to-live buckets per message before summing them across the Step. The estimate applies the one-hour rate to that bucket without counting its tokens twice.[^efficiency-doc]
 
-On every route except the ACP and Antigravity headless routes, YCoding dispatches every tool other than provider-executed parts and mediates permissions and guardrails.[^arch-doc]
-On every route YCoding owns request assembly, Session history, the tool registry, permissions, guardrails and the durable record, and on the ACP and Antigravity headless routes the downstream agent also owns its inner loop.[^arch-doc]
+On every route except the ACP routes, YCoding dispatches every tool other than provider-executed parts and mediates permissions and guardrails.[^arch-doc]
+On every route YCoding owns request assembly, Session history, the tool registry, permissions, guardrails and the durable record, and on the ACP routes the downstream agent also owns its inner loop.[^arch-doc]
 
 ## Stable Prefix and Namespace
 

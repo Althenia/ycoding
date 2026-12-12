@@ -149,7 +149,7 @@ pub fn catalog(base: &str, api_model: &str) -> Catalog {
         "model":{"providerID":"openai","model":"selected"},
         "providers":{"openai":{"package":"@ycoding-ai/ai/providers/openai-compatible",
             "settings":{"baseURL":format!("{base}/v1")},
-            "models":{"selected":{"modelID":api_model,"variants":[{"id":"high","settings":{"providerOptions":{"openai":{"reasoningEffort":"high"}}}}]}}}}
+            "models":{"selected":{"modelID":api_model,"limit":{"context":128000,"output":8192},"variants":[{"id":"high","settings":{"providerOptions":{"openai":{"reasoningEffort":"high"}}}}]}}}}
     }).to_string()).unwrap()]).unwrap();
     catalog
 }
@@ -322,6 +322,15 @@ pub fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     fields.get(&key.into())
 }
 
+pub fn entrypoint_provider(package: &str) -> &'static str {
+    match model::family(&package.into()).unwrap() {
+        model::ProviderFamily::OpenAI => "openai",
+        model::ProviderFamily::Anthropic => "anthropic",
+        model::ProviderFamily::OpenRouter => "openrouter",
+        _ => "local",
+    }
+}
+
 pub fn entrypoint(
     package: &str,
     saved: &[credential::Info],
@@ -329,10 +338,11 @@ pub fn entrypoint(
     variant: Option<&str>,
     transport: Option<&str>,
 ) -> ycoding_ai::route::Prepared {
+    let provider = entrypoint_provider(package);
     let mut catalog = Catalog::default();
-    let mut document = serde_json::json!({"providers":{"local":{"package":package,"settings":{"apiKey":"synthetic-key","baseURL":"http://127.0.0.1:1/v1"},"models":{"contract":{"variants":[{"id":"high","body":{"metadata":{"variant":"high"}}}]}}}}});
+    let mut document = serde_json::json!({"providers":{provider:{"package":package,"settings":{"apiKey":"synthetic-key","baseURL":"http://127.0.0.1:1/v1"},"models":{"contract":{"variants":[{"id":"high","body":{"metadata":{"variant":"high"}}}]}}}}});
     if let Some(transport) = transport {
-        document["providers"]["local"]["settings"]["transport"] = transport.into();
+        document["providers"][provider]["settings"]["transport"] = transport.into();
     }
     catalog
         .configure(&[parse_json(&document.to_string()).unwrap()])
@@ -346,7 +356,7 @@ pub fn entrypoint(
     let resolved = model::Resolver::new(catalog)
         .resolve(
             &ycoding_schema::model::Ref {
-                provider_id: ycoding_schema::provider::Id("local".into()),
+                provider_id: ycoding_schema::provider::Id(provider.into()),
                 id: "contract".into(),
                 variant: variant.map(Into::into),
                 profile: profile.map(|profile| ycoding_schema::model::ProfileName(profile.into())),

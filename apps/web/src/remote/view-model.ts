@@ -14,7 +14,7 @@ import type { KeepAwakeState } from "./keep-awake"
 import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
 import { describeOutcome } from "./outcome"
-import type { PendingMutation } from "./store"
+import type { LiveCause, PendingMutation, SessionLive } from "./store"
 import { dotSteerDisplay, formatPartDuration, transcriptPartVisible, type FormAnswerView, type FormFieldView, type FormView, type MessageAttachment, type RemoteMessageView, type SessionView, type ShellOutputFetch, type ShellOutputView } from "./projection"
 
 export type FormDraft = Readonly<Record<string, FormAnswerView[string] | undefined>>
@@ -1103,4 +1103,67 @@ export function reasoningSummary(input: { readonly started?: number; readonly co
 
 export function childQuestionBlocked(view: SessionView | undefined, sessionID: string | undefined): boolean {
   return sessionID === undefined || view?.id !== sessionID || view.requests.length > 0
+}
+
+export type TranscriptPresentation =
+  | { readonly state: "loading" | "ready" | "empty" }
+  | { readonly state: "recovering"; readonly verified: boolean; readonly detail?: string }
+  | { readonly state: "disconnected"; readonly verified: boolean }
+  | { readonly state: "stale" | "unavailable"; readonly detail: string }
+
+export const liveCauseText = (cause: LiveCause) => `${cause.message} (${cause.stage} · ${cause.code})`
+
+/**
+ * What the transcript area may claim about the selected Session. Only a transcript verified by a snapshot
+ * can be empty; a Session whose history was never read is loading, recovering, disconnected or unavailable.
+ */
+const relayCategories: Readonly<Record<string, string>> = {
+  EPOCH: "The relay ended this connection's epoch",
+  DIRECTION: "The relay refused a message in this direction",
+  LIMIT: "A relay limit was reached",
+  MALFORMED: "The relay received a malformed frame",
+  INCOMPATIBLE: "The relay and this page use incompatible protocol versions",
+}
+const relayStages: Readonly<Record<string, string>> = {
+  "agent-lost": "The machine's connection to the relay was lost",
+  "agent-unavailable": "The machine is not connected to the relay",
+  "agent-replaced": "The machine reconnected to the relay",
+  "source-epoch-changed": "YCoding on the machine restarted",
+  "relay-restarted": "The relay restarted",
+  superseded: "A newer connection from this browser replaced this one",
+}
+
+/**
+ * Readable text for a relay close reason. The relay sends `<CATEGORY>:<stage>`; older relays send the bare
+ * category. Any other reason is the peer's own text and is shown as received.
+ */
+export function relayCloseText(reason: string): string {
+  const typed = /^([A-Z][A-Z_]{0,31})(?::([a-z][a-z0-9-]{0,47}))?$/.exec(reason)
+  const category = typed?.[1]
+  const stage = typed?.[2]
+  if (category === undefined || (stage === undefined && relayCategories[category] === undefined)) return reason
+  const meaning = (stage === undefined ? undefined : relayStages[stage]) ?? relayCategories[category] ?? "The relay closed the connection"
+  return stage === undefined ? `${meaning} (${category}, no stage reported)` : `${meaning} (${category} · ${stage})`
+}
+
+export function transcriptPresentation(input: {
+  readonly sessionID?: string
+  readonly live?: SessionLive
+  readonly transport: RemoteTransportStatus["kind"]
+  readonly connection: string
+  readonly messages: number
+}): TranscriptPresentation {
+  const live = input.live?.sessionID === input.sessionID ? input.live : undefined
+  if (live === undefined) return { state: "loading" }
+  const settled = live.verified ? { state: input.messages > 0 ? "ready" as const : "empty" as const } : undefined
+  if (input.transport !== "open" || input.connection === "offline") return { state: "disconnected", verified: live.verified }
+  if (live.status === "loading") return settled ?? { state: "loading" }
+  if (live.status === "recovering")
+    return { state: "recovering", verified: live.verified, ...(live.cause === undefined ? {} : { detail: liveCauseText(live.cause) }) }
+  if (live.status === "unavailable") {
+    const detail = live.cause === undefined ? "The machine refused this Session." : liveCauseText(live.cause)
+    return live.verified ? { state: "stale", detail } : { state: "unavailable", detail }
+  }
+  if (settled !== undefined) return settled
+  return live.cause === undefined ? { state: "loading" } : { state: "unavailable", detail: liveCauseText(live.cause) }
 }

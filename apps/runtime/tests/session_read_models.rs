@@ -110,6 +110,8 @@ fn request(spec: &Usage) -> Request {
 #[path = "../../core/tests/report_support/prepared.rs"]
 mod prepared_support;
 
+static PREPARATION: async_lock::Mutex<()> = async_lock::Mutex::new(());
+
 async fn ready_call(
     client: &mut Client,
     name: &str,
@@ -135,9 +137,8 @@ async fn ready_call(
             "usage never became ready"
         );
         let (store, views) = (store.clone(), views.clone());
+        let _serial = PREPARATION.lock().await;
         ycoding_core::exec::spawn_blocking(move || {
-            static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _serial = PUBLISH.lock().unwrap_or_else(|error| error.into_inner());
             if published {
                 store.analytics().unwrap().prepare_presentations().unwrap();
             } else {
@@ -269,6 +270,10 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
                 .await,
         );
         let root = root.data;
+        assert_eq!(
+            root.scope,
+            Some(v5::ProviderRequestSummaryScope::ProviderrequestSummaryScopeFamily as i32)
+        );
         assert_eq!((root.logical, root.physical, root.helpers), (3, 3, 0));
         assert_eq!(root.cost, Some(5.0));
         assert_eq!(root.cache_read_reported, Some(true));
@@ -297,6 +302,10 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
                 .await,
         );
         assert_eq!((child.data.logical, child.data.cost), (1, Some(3.0)));
+        assert_eq!(
+            child.data.scope,
+            Some(v5::ProviderRequestSummaryScope::ProviderrequestSummaryScopeSession as i32)
+        );
 
         let empty: v5::SessionUsageResult = success(
             ready_call(
@@ -304,6 +313,10 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
                 .await,
         );
         assert_eq!(empty.data.logical, 0);
+        assert_eq!(
+            empty.data.scope,
+            Some(v5::ProviderRequestSummaryScope::ProviderrequestSummaryScopeSession as i32)
+        );
         assert_eq!(empty.data.cost, None);
         assert!(empty.data.models.is_none());
 
@@ -313,6 +326,130 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
                 .await,
         );
         assert_eq!(missing.type_name, v5::SessionNotFoundError::full_name());
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+async fn session_usage_totals(client: &mut Client, session: &str) -> (u64, u64) {
+    let summary: v5::SessionUsageResult = success(
+        client
+            .call(
+                "session.usage",
+                session_scope(session),
+                v5::SessionUsageRequest {
+                    params: usage_params(session),
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    let report: v5::SessionUsageReportResult = success(
+        client
+            .call(
+                "session.usageReport",
+                session_scope(session),
+                report_request(
+                    session,
+                    report_query(
+                        v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupModel,
+                    ),
+                ),
+            )
+            .await,
+    );
+    (summary.data.logical, report.data.total.logical)
+}
+
+#[compio::test]
+async fn a_stale_usage_read_serves_the_last_good_revision_until_publication_refreshes_it() {
+    bounded(async {
+        let session = "ses_wire_usage_refresh";
+        let usage = |id: &'static str, request_number: i64| Usage {
+            session,
+            id,
+            request: request_number,
+            model: "gpt",
+            cost: 1.0,
+            time: 1000 * request_number,
+            timing: None,
+        };
+        seed_sessions(vec![session_row(session, None)]).await;
+        seed_requests(vec![request(&usage("prq_wire_refresh_1", 1))]).await;
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let summary: v5::SessionUsageResult = success(
+            ready_call(
+                &mut client,
+                "session.usage",
+                session_scope(session),
+                v5::SessionUsageRequest {
+                    params: usage_params(session),
+                }
+                .encode_to_vec(),
+            )
+            .await,
+        );
+        assert_eq!(summary.data.logical, 1);
+        let report: v5::SessionUsageReportResult = success(
+            ready_call(
+                &mut client,
+                "session.usageReport",
+                session_scope(session),
+                report_request(
+                    session,
+                    report_query(
+                        v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupModel,
+                    ),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(report.data.total.logical, 1);
+
+        let _serial = PREPARATION.lock().await;
+        let store = world().store.clone();
+        let views = ycoding_core::usage_view::Service::new(
+            ycoding_core::session::store::Service::new(store.clone()),
+            None,
+        );
+        let revision = || {
+            store
+                .analytics()
+                .unwrap()
+                .prepared_revision_latest()
+                .unwrap()
+        };
+        let first = revision();
+        seed_requests(vec![request(&usage("prq_wire_refresh_2", 2))]).await;
+        assert_eq!(session_usage_totals(&mut client, session).await, (1, 1));
+
+        let (published_store, published_views) = (store.clone(), views.clone());
+        ycoding_core::exec::spawn_blocking(move || {
+            use ycoding_core::ycoding_store::{analytics::Maintenance, usage_cells};
+            while !usage_cells::maintain(&published_store).unwrap() {}
+            while usage_cells::consume(&published_store)
+                .unwrap()
+                .position
+                .behind()
+                > 0
+            {}
+            let handle = published_store.analytics().unwrap();
+            while handle.maintain().unwrap() == Maintenance::Pending {}
+            assert!(published_views.publish().unwrap());
+        })
+        .await
+        .unwrap();
+        assert_ne!(revision(), first);
+        for _ in 0..3 {
+            assert_eq!(session_usage_totals(&mut client, session).await, (1, 1));
+        }
+
+        let handle = store.analytics().unwrap();
+        ycoding_core::exec::spawn_blocking(move || handle.prepare_presentations().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(session_usage_totals(&mut client, session).await, (2, 2));
         server.shutdown().await.unwrap();
     })
     .await;

@@ -295,7 +295,8 @@ describe("opening a Session", () => {
       await test.connect()
       await test.store.selectSession("ses_a")
       await test.flush()
-      expect(test.store.state().notice).toBe("This session is not available from the connected device.")
+      expect(test.store.state().live).toEqual({ sessionID: "ses_a", status: "unavailable", verified: false,
+        cause: { stage: "subscribe", code: "session_not_allowed", message: "refused" } })
       expect(test.store.state().view?.messages).toEqual([])
       expect(test.store.state().view?.autonomy?.goal).toBeUndefined()
     } finally { await test.stop() }

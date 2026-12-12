@@ -265,9 +265,6 @@ impl Route {
     pub(crate) fn is_antigravity_acp(&self, request: &Request) -> bool {
         self.is_antigravity_language(request, "antigravity-acp")
     }
-    pub(crate) fn is_antigravity_headless(&self, request: &Request) -> bool {
-        self.is_antigravity_language(request, "antigravity-headless")
-    }
     fn is_antigravity_interactions(&self, request: &Request) -> bool {
         self.id == "antigravity-interactions"
             && self.provider.0.as_str() == Some("antigravity")
@@ -280,7 +277,6 @@ impl Route {
             || request.model.provider.0.as_str() == Some("antigravity");
         if (antigravity
             && !self.is_antigravity_acp(request)
-            && !self.is_antigravity_headless(request)
             && !self.is_antigravity_interactions(request))
             || self.provider.is_retired_route()
             || request.model.provider.is_retired_route()
@@ -1256,24 +1252,24 @@ mod transport_source_tests {
     }
 
     #[test]
-    fn antigravity_headless_route_prepares_valid_shape_and_rejects_invalid_shapes() {
+    fn antigravity_acp_route_prepares_valid_shape_and_rejects_invalid_shapes() {
         use crate::{
             auth::Credential,
             llm::{Message, Part, Role, ToolResult, ToolResultValue},
         };
 
-        struct Headless;
-        impl LanguageAttempt for Headless {
+        struct Language;
+        impl LanguageAttempt for Language {
             fn attempt(&self, _: ProcessInput) -> LanguageFuture<'_> {
                 Box::pin(async { Err(Error::invalid("not invoked")) })
             }
         }
 
         let mut route = Route::openai_chat();
-        route.id = "antigravity-headless".into();
+        route.id = "antigravity-acp".into();
         route.provider = provider::Id("antigravity".into());
         route.protocol = Arc::new(crate::ai_sdk::Protocol);
-        route.transport = Transport::Language(Arc::new(Headless));
+        route.transport = Transport::Language(Arc::new(Language));
 
         let mut request = Request::new(route.model("fixture-model"));
         request.messages.push(Message::new(

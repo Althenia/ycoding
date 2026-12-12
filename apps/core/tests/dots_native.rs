@@ -35,6 +35,37 @@ type BlockingGate = (
     std::sync::mpsc::Receiver<()>,
 );
 
+async fn synthetic_rest_response(
+    client: cyper::Client,
+    status: u16,
+    body: &str,
+) -> Result<cyper::Response, cyper::Error> {
+    use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+    let body = body.to_owned();
+    let address = compio::runtime::spawn(async move {
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind synthetic rest listener");
+        let address = listener.local_addr().expect("synthetic rest address");
+        compio::runtime::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(Vec::with_capacity(4096)).await;
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.into_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        })
+        .detach();
+        address
+    })
+    .await
+    .expect("synthetic rest listener task");
+    client.get(format!("http://{address}/"))?.send().await
+}
+
 struct Execution {
     client: ycoding_store::Client,
     recoveries: Arc<AtomicUsize>,
@@ -814,7 +845,7 @@ async fn conversation_unanswered_interrupt_returns_unknown_at_its_deadline() {
             })
         })
     };
-    let rest: RestDriver = Arc::new(|_, request| {
+    let rest: RestDriver = Arc::new(|client, request| {
         Box::pin(async move {
             let body = match request.url().path() {
                 "/backend-api/tbo" => {
@@ -824,11 +855,7 @@ async fn conversation_unanswered_interrupt_returns_unknown_at_its_deadline() {
                 "/backend-api/tbo/dot_test/threads" => r#"{"items":[],"cursor":null}"#,
                 path => panic!("unexpected REST path {path}"),
             };
-            Ok(axum::http::Response::builder()
-                .status(200)
-                .body(body.to_owned())
-                .unwrap()
-                .into())
+            synthetic_rest_response(client, 200, body).await
         })
     });
     let service = Service::start(
@@ -2748,7 +2775,7 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
             })
         })
     };
-    let rest: RestDriver = Arc::new(|_, request| {
+    let rest: RestDriver = Arc::new(|client, request| {
         Box::pin(async move {
             let (status, body) = match request.url().path() {
                 "/backend-api/tbo" => (
@@ -2779,11 +2806,7 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
                 "/v1/threads/thr_missing" => (404, r#"{"detail":"not found"}"#),
                 path => panic!("unexpected REST path {path}"),
             };
-            Ok(axum::http::Response::builder()
-                .status(status)
-                .body(body.to_owned())
-                .unwrap()
-                .into())
+            synthetic_rest_response(client, status, body).await
         })
     });
     let service = Service::start(
@@ -3075,7 +3098,7 @@ async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_uses_a
             })
         })
     };
-    let rest: RestDriver = Arc::new(|_, request| {
+    let rest: RestDriver = Arc::new(|client, request| {
         Box::pin(async move {
             let (status, body) = match request.url().path() {
                 "/backend-api/tbo" => (
@@ -3095,11 +3118,7 @@ async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_uses_a
                 ),
                 path => panic!("unexpected REST path {path}"),
             };
-            Ok(axum::http::Response::builder()
-                .status(status)
-                .body(body.to_owned())
-                .unwrap()
-                .into())
+            synthetic_rest_response(client, status, body).await
         })
     });
     let service = Service::start(
@@ -3373,7 +3392,7 @@ async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_forei
     };
     let rest: RestDriver = {
         let rest_paths = rest_paths.clone();
-        Arc::new(move |_, request| {
+        Arc::new(move |client, request| {
             let rest_paths = rest_paths.clone();
             Box::pin(async move {
                 let path = request.url().path().to_owned();
@@ -3435,11 +3454,7 @@ async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_forei
                     ),
                     other => panic!("unexpected REST path {other}"),
                 };
-                Ok(axum::http::Response::builder()
-                    .status(status)
-                    .body(body.to_owned())
-                    .unwrap()
-                    .into())
+                synthetic_rest_response(client, status, body).await
             })
         })
     };
@@ -3836,7 +3851,7 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
             })
         })
     };
-    let rest: RestDriver = Arc::new(|_, request| {
+    let rest: RestDriver = Arc::new(|client, request| {
         Box::pin(async move {
             let (status, body) = match request.url().path() {
                 "/backend-api/tbo" => (
@@ -3856,11 +3871,7 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
                 ),
                 path => panic!("unexpected REST path {path}"),
             };
-            Ok(axum::http::Response::builder()
-                .status(status)
-                .body(body.to_owned())
-                .unwrap()
-                .into())
+            synthetic_rest_response(client, status, body).await
         })
     });
     let service = Service::start(

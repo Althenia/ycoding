@@ -211,7 +211,7 @@ test("narrow desktop Activity keeps task titles and inclusive usage labels reada
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove();document.querySelector('[aria-label="Open Team"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelectorAll('.team-view__task').length===6`); attempt++) await Bun.sleep(25)
     const layout = await page.evaluate(`(()=>{const rows=[...document.querySelectorAll('.team-view__task')];return{labels:rows.every(row=>[...row.querySelectorAll('dt')].every(label=>label.scrollWidth<=label.clientWidth+1)),titles:rows.every(row=>{const title=row.querySelector('.team-view__title');return title.scrollHeight<=title.clientHeight+1}),slots:[...rows[0].querySelectorAll('dt')].map(label=>label.textContent),overflow:document.documentElement.scrollWidth>innerWidth}})()`)
-    expect(layout).toEqual({ labels: true, titles: true, slots: ["Tokens (inclusive)", "Cost (inclusive)", "Context", "Cache"], overflow: false })
+    expect(layout).toEqual({ labels: true, titles: true, slots: ["Tokens (inclusive)", "Cost (inclusive)", "Context", "Step cache"], overflow: false })
   } finally { await page.close() }
 }, 20000)
 
@@ -223,7 +223,7 @@ test("selected-child inspector retains complete inclusive usage labels in its 32
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('[aria-label="Expand Team"]').click();document.querySelector('[data-action="inspect-child"]').click()`)
     const layout = await page.evaluate(`(()=>{const panel=document.querySelector('.team-overview__inspector');return{width:panel.getBoundingClientRect().width,labels:[...panel.querySelectorAll('dt')].every(label=>label.scrollWidth<=label.clientWidth+1),slots:[...panel.querySelectorAll('dt')].map(label=>label.textContent)}})()`)
-    expect(layout).toEqual({ width: 320, labels: true, slots: ["Tokens (inclusive)", "Cost (inclusive)", "Context", "Cache"] })
+    expect(layout).toEqual({ width: 320, labels: true, slots: ["Tokens (inclusive)", "Cost (inclusive)", "Context", "Step cache"] })
   } finally { await page.close() }
 }, 20000)
 

@@ -507,7 +507,7 @@ impl Fixture {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
-        let task = ycoding_core::exec::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             for (index, (status, headers, body)) in responses.into_iter().enumerate() {
                 let (mut socket, _) =
                     ycoding_core::exec::timeout(Duration::from_secs(10), listener.accept())

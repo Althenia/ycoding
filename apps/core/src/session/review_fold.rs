@@ -304,6 +304,63 @@ pub(crate) fn append(
     )
 }
 
+pub(crate) fn is_review_event(type_: &str) -> bool {
+    TYPES.contains(&type_)
+}
+
+pub(crate) fn fold_session(
+    snapshot: &Snapshot,
+    aggregate: &LosslessString,
+) -> Result<(BTreeMap<Id, Folded>, i64), Error> {
+    let Ok(session_id) = session::Id::new(aggregate.clone()) else {
+        return Ok((BTreeMap::new(), -1));
+    };
+    let mut read = Read::Snapshot(snapshot);
+    let mut events = Vec::new();
+    let mut after = None;
+    loop {
+        let page = read.page(
+            aggregate,
+            DEFERRED,
+            IndexOrder::Ascending,
+            after.as_ref(),
+            PAGE,
+        )?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(last.cursor.clone());
+        events.extend(page.into_iter().map(|entry| entry.record));
+    }
+    if events.is_empty() {
+        return Ok((BTreeMap::new(), -1));
+    }
+    for type_ in [DECIDED, WITHDRAWN, CONSUMED] {
+        let mut after = None;
+        loop {
+            let page = read.page(
+                aggregate,
+                type_,
+                IndexOrder::Ascending,
+                after.as_ref(),
+                PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.cursor.clone());
+            events.extend(page.into_iter().map(|entry| entry.record));
+        }
+    }
+    events.sort_by_key(|event| event.seq);
+    let max_seq = events.last().map_or(-1, |event| event.seq);
+    let mut items = BTreeMap::new();
+    for event in &events {
+        apply(&mut items, &session_id, event);
+    }
+    Ok((items, max_seq))
+}
+
 fn history(snapshot: &Snapshot, aggregate: &LosslessString) -> Result<Vec<Event>, Error> {
     let mut read = Read::Snapshot(snapshot);
     let mut events = Vec::new();
@@ -328,7 +385,7 @@ fn history(snapshot: &Snapshot, aggregate: &LosslessString) -> Result<Vec<Event>
     Ok(events)
 }
 
-fn apply(items: &mut BTreeMap<Id, Folded>, session_id: &session::Id, event: &Event) {
+pub(crate) fn apply(items: &mut BTreeMap<Id, Folded>, session_id: &session::Id, event: &Event) {
     let path = JsonPath::default();
     let Ok(object) = ObjectDecoder::new(&event.data, &path) else {
         return;

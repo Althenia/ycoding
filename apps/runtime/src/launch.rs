@@ -782,16 +782,16 @@ pub fn run_inherited(
     launch_results([body, cleanup])
 }
 
-fn storage_lease_held(config: &LaunchConfig) -> bool {
-    let Storage::File(storage) = &config.storage else {
-        return false;
-    };
-    if !std::fs::symlink_metadata(&storage.lease).is_ok_and(|meta| meta.is_file()) {
+const STORE_OWNED: &str =
+    "Another runtime owns the selected store. Stop its owner before retrying.";
+
+fn lease_held(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
         return false;
     }
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&storage.lease)
+        .open(path)
         .is_ok_and(|lease| matches!(lease.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
@@ -801,7 +801,20 @@ fn run_started(
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
 ) -> Result<(), LaunchError> {
     let started = Instant::now();
-    if config.mode == Mode::Service && storage_lease_held(&config) {
+    // A managed owner takes this channel's election lease before the store
+    // lease and releases the store first, so a held election lease means an
+    // owner of this channel is starting or retiring and admission waits for it.
+    // Otherwise another channel's service or a private runtime owns the store:
+    // yield, and record why so the launching client fails at once instead of
+    // waiting for a registration that cannot appear.
+    if config.mode == Mode::Service
+        && let Storage::File(storage) = &config.storage
+        && lease_held(&storage.lease)
+        && !lease_held(&service_lease_path(&config))
+    {
+        if let Some(file) = &config.startup_error_file {
+            write_private(file, STORE_OWNED.as_bytes())?;
+        }
         return Ok(());
     }
     let mut managed = if config.mode == Mode::Service {
@@ -876,15 +889,17 @@ fn run_bootstrap(
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) if managed.is_some() => {
                 return match managed.as_mut() {
-                    Some(managed) => runtime.block_on(managed.close_http()),
+                    Some(managed) => {
+                        let recorded = managed.record_failure(config, &message(STORE_OWNED));
+                        let closed = runtime.block_on(managed.close_http());
+                        launch_results([recorded, closed])
+                    }
                     None => Ok(()),
                 };
             }
             Err(error) => {
                 let error = match error {
-                    std::fs::TryLockError::WouldBlock => message(
-                        "Another runtime owns the selected store. Stop its owner before retrying.",
-                    ),
+                    std::fs::TryLockError::WouldBlock => message(STORE_OWNED),
                     error => message(error),
                 };
                 return runtime.block_on(boot_failure(
@@ -926,28 +941,74 @@ fn run_bootstrap(
     };
     startup_stage("launch_admission", started);
     let prepare_started = Instant::now();
-    let existing_store = match prepare_store(config) {
-        Ok(existing) => existing,
-        Err(error) => {
-            let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
-            return launch_results([
-                body,
-                memory.close().map_err(message),
-                diagnostics.close().map_err(message),
-            ]);
+    let existing_store = if managed.is_some() {
+        let prepare_config = config.clone();
+        let prepared = runtime.block_on(async {
+            ycoding_core::exec::spawn_blocking(move || prepare_store(&prepare_config))
+                .await
+                .map_err(|error| BootFailure::Retained(message(error)))?
+        });
+        match prepared {
+            Ok(existing) => existing,
+            Err(error) => {
+                let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+                return launch_results([
+                    body,
+                    memory.close().map_err(message),
+                    diagnostics.close().map_err(message),
+                ]);
+            }
+        }
+    } else {
+        match prepare_store(config) {
+            Ok(existing) => existing,
+            Err(error) => {
+                let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+                return launch_results([
+                    body,
+                    memory.close().map_err(message),
+                    diagnostics.close().map_err(message),
+                ]);
+            }
         }
     };
     startup_stage("store_prepare", prepare_started);
+    if managed
+        .as_ref()
+        .is_some_and(|managed| *managed.stopped.borrow())
+    {
+        return launch_results([
+            memory.close().map_err(message),
+            diagnostics.close().map_err(message),
+        ]);
+    }
     let open_started = Instant::now();
-    let store = match open_store(config, existing_store) {
-        Ok(store) => store,
-        Err(error) => {
-            let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
-            return launch_results([
-                body,
-                memory.close().map_err(message),
-                diagnostics.close().map_err(message),
-            ]);
+    let store = if managed.is_some() {
+        match runtime.block_on(HostedStore::open_off_reactor(
+            config.clone(),
+            existing_store,
+        )) {
+            Ok(store) => store,
+            Err(error) => {
+                let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+                return launch_results([
+                    body,
+                    memory.close().map_err(message),
+                    diagnostics.close().map_err(message),
+                ]);
+            }
+        }
+    } else {
+        match open_store(config, existing_store) {
+            Ok(store) => HostedStore::Local(store),
+            Err(error) => {
+                let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+                return launch_results([
+                    body,
+                    memory.close().map_err(message),
+                    diagnostics.close().map_err(message),
+                ]);
+            }
         }
     };
     startup_stage("store_open", open_started);
@@ -960,7 +1021,7 @@ fn run_bootstrap(
                 runtime.block_on(run_hosted(
                     &owner,
                     config,
-                    &store,
+                    store.client(),
                     managed.as_mut(),
                     started,
                 ))
@@ -986,7 +1047,7 @@ fn run_bootstrap(
     };
     let memory_result = memory.close().map_err(message);
     let diagnostics_result = diagnostics.close().map_err(message);
-    let store_result = store.shutdown().map_err(message);
+    let store_result = store.shutdown();
     launch_results([
         body,
         cleanup,
@@ -1013,7 +1074,7 @@ pub(crate) fn startup_stage(stage: &'static str, started: Instant) {
 async fn run_hosted(
     owner: &crate::Handle,
     config: &LaunchConfig,
-    store: &Store,
+    client: ycoding_core::ycoding_store::Client,
     managed: Option<&mut ManagedLaunch>,
     started: Instant,
 ) -> Result<(), LaunchError> {
@@ -1029,7 +1090,7 @@ async fn run_hosted(
         None => process_identity(config)?,
     };
     let (announce, ready) = see::sync::channel(false);
-    let built = build_services(owner, config, store.client(), identity, Some(ready)).await;
+    let built = build_services(owner, config, client, identity, Some(ready)).await;
     startup_stage("service_composition", composition_started);
     let services = match built {
         Ok(services) => services,
@@ -1123,6 +1184,7 @@ impl ManagedLaunch {
             options.mode(0o600);
         }
         let election = options.open(service_lease_path(config))?;
+        let mut retiring = false;
         let elected = ycoding_core::exec::timeout(Duration::from_secs(15), async {
             loop {
                 match election.try_lock() {
@@ -1136,6 +1198,7 @@ impl ManagedLaunch {
                         }
                         Incumbent::Changed => continue,
                         Incumbent::Unclaimed => {
+                            retiring = true;
                             ycoding_core::exec::sleep(Duration::from_millis(50)).await;
                         }
                     },
@@ -1148,6 +1211,12 @@ impl ManagedLaunch {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => return Ok(None),
             Ok(Err(error)) => return Err(error),
+            Err(_) if retiring => {
+                return Err(LaunchError::Message(
+                    "The previous managed service did not release ownership within 15 seconds"
+                        .into(),
+                ));
+            }
             Err(_) => {
                 return Err(LaunchError::Message(
                     "Managed service owner could not be authenticated".into(),
@@ -1320,11 +1389,16 @@ impl ManagedLaunch {
 
     async fn close_http(&mut self) -> Result<(), LaunchError> {
         let stopping = self.state.stopping().map_err(LaunchError::from);
+        // The registration names a serving endpoint. Withdraw it before the
+        // listener closes so a client never finds a registered endpoint that
+        // refuses connections while this process still owns the service and
+        // the store; contenders wait on the election lease instead.
+        let withdrawn = self.registration.remove_if_owned();
         let closed = match self.server.take() {
             Some(server) => server.shutdown().await.map_err(LaunchError::from),
             None => Ok(()),
         };
-        launch_results([stopping, closed])
+        launch_results([stopping, withdrawn, closed])
     }
 
     async fn finish(&mut self) -> Result<(), LaunchError> {
@@ -1342,7 +1416,15 @@ impl ManagedLaunch {
                 match watcher.await {
                     Ok(()) => Ok(()),
                     Err(error) if error.is_cancelled() => Ok(()),
-                    Err(error) => Err(io::Error::other(error).into()),
+                    Err(error) => {
+                        if error.is_overloaded() {
+                            tracing::warn!(
+                                error = %error,
+                                "runtime watcher task rejected due to core overload"
+                            );
+                        }
+                        Err(io::Error::other(error).into())
+                    }
                 }
             }
             None => Ok(()),
@@ -1498,25 +1580,30 @@ async fn bind(config: &LaunchConfig) -> io::Result<TcpListener> {
 
 struct Signals {
     triggered: futures_channel::oneshot::Receiver<()>,
+    #[cfg(unix)]
+    _handlers: ycoding_core::ycoding_crash::signals::Handlers,
+    #[cfg(not(unix))]
     _task: TaskHandle<()>,
 }
 
+#[cfg(unix)]
+fn shutdown_signals() -> io::Result<Signals> {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    let handlers =
+        ycoding_core::ycoding_crash::signals::install(&[libc::SIGINT, libc::SIGTERM], move || {
+            let _ = tx.send(());
+        })?;
+    Ok(Signals {
+        triggered: rx,
+        _handlers: handlers,
+    })
+}
+
+#[cfg(not(unix))]
 fn shutdown_signals() -> io::Result<Signals> {
     let (tx, rx) = futures_channel::oneshot::channel();
     let task = ycoding_core::exec::spawn(async move {
-        #[cfg(unix)]
-        {
-            let mut interrupt = std::pin::pin!(compio::signal::ctrl_c().fuse());
-            let mut terminate = std::pin::pin!(compio::signal::unix::signal(libc::SIGTERM).fuse());
-            futures_util::select! {
-                _ = interrupt => {}
-                _ = terminate => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = compio::signal::ctrl_c().await;
-        }
+        let _ = compio::signal::ctrl_c().await;
         let _ = tx.send(());
     });
     Ok(Signals {
@@ -1658,7 +1745,11 @@ fn spawn_registration_watch(registration: Registration, stop: Arc<WaitQueue>) ->
     ycoding_core::exec::spawn(async move {
         loop {
             ycoding_core::exec::sleep(Duration::from_secs(5)).await;
-            if !registration.owns() {
+            let check = registration.clone();
+            let owned = ycoding_core::exec::spawn_blocking(move || check.owns())
+                .await
+                .unwrap_or(false);
+            if !owned {
                 stop.wake();
                 return;
             }
@@ -1947,6 +2038,89 @@ fn metadata() -> Result<Metadata, LaunchError> {
         *byte = u8::from_str_radix(&id[index * 2..index * 2 + 2], 16).map_err(message)?;
     }
     Ok(Metadata::new(bytes, 1))
+}
+
+enum HostedStore {
+    Local(Store),
+    Threaded(ThreadedStore),
+}
+
+struct ThreadedStore {
+    client: ycoding_core::ycoding_store::Client,
+    shutdown: Option<std::sync::mpsc::SyncSender<()>>,
+    owner: Option<std::thread::JoinHandle<Result<(), LaunchError>>>,
+}
+
+impl Drop for ThreadedStore {
+    fn drop(&mut self) {
+        self.shutdown.take();
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+    }
+}
+
+impl HostedStore {
+    async fn open_off_reactor(config: LaunchConfig, existing: bool) -> Result<Self, BootFailure> {
+        let (ready_tx, ready_rx) = futures_channel::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let owner = std::thread::Builder::new()
+            .name("ycoding-store-owner".into())
+            .spawn(move || {
+                let store = match open_store(&config, existing) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return Ok(());
+                    }
+                };
+                if ready_tx.send(Ok(store.client())).is_err() {
+                    return store.shutdown().map_err(message);
+                }
+                let _ = shutdown_rx.recv();
+                store.shutdown().map_err(message)
+            })
+            .map_err(BootFailure::from)?;
+        match ready_rx.await {
+            Ok(Ok(client)) => Ok(Self::Threaded(ThreadedStore {
+                client,
+                shutdown: Some(shutdown_tx),
+                owner: Some(owner),
+            })),
+            Ok(Err(error)) => {
+                let _ = owner.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = owner.join();
+                Err(BootFailure::Retained(LaunchError::Message(
+                    "store owner thread exited during startup".into(),
+                )))
+            }
+        }
+    }
+
+    fn client(&self) -> ycoding_core::ycoding_store::Client {
+        match self {
+            Self::Local(store) => store.client(),
+            Self::Threaded(store) => store.client.clone(),
+        }
+    }
+
+    fn shutdown(self) -> Result<(), LaunchError> {
+        match self {
+            Self::Local(store) => store.shutdown().map_err(message),
+            Self::Threaded(mut store) => {
+                store.shutdown.take();
+                match store.owner.take() {
+                    Some(owner) => owner.join().unwrap_or_else(|_| {
+                        Err(LaunchError::Message("store owner panicked".into()))
+                    }),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
 }
 
 fn prepare_store(config: &LaunchConfig) -> Result<bool, BootFailure> {

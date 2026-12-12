@@ -1761,6 +1761,7 @@ export type RemoteUsageMetrics = { readonly logical: number; readonly physical: 
   readonly outcomes?: { readonly completed: number; readonly failed: number; readonly cancelled: number } }
 export type RemoteUsageCostCoverage = { readonly pricedRequests: number; readonly unpricedRequests: number }
 export type RemoteUsageSummaryValue = { readonly data: RemoteUsageMetrics & {
+  readonly scope?: "session" | "family" | "backend";
   readonly models?: readonly { readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string };
     readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cacheReadReported?: boolean;
     readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog" }[];

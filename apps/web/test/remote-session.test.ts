@@ -2108,7 +2108,8 @@ describe("remote store integration", () => {
       await test.store.selectSession("ses_b")
       await waitFor(() => unsubscribes().length === 1)
       expect(unsubscribes().map((request) => request.sessionID)).toEqual(["ses_a"])
-      expect(test.store.state().notice).toBe("This session is not available from the connected device.")
+      expect(test.store.state().live).toEqual({ sessionID: "ses_b", status: "unavailable", verified: false,
+        cause: { stage: "subscribe", code: "unauthorized", message: "Session is not served by the connected agent" } })
       expect(test.store.state().activeSessionID).toBe("ses_b")
     } finally {
       await test.stop()
@@ -4306,7 +4307,10 @@ describe("remote store integration", () => {
       if (action === "switch") await test.store.selectSession("ses_b")
       gate.resolve()
       if (action === "denied") {
-        await test.runUntil(() => test.store.state().notice?.includes("could not be reopened") === true)
+        await test.runUntil(() => test.store.state().live?.status === "unavailable")
+        expect(test.store.state().live).toEqual({ sessionID: "ses_a", status: "unavailable", verified: true,
+          cause: { stage: "subscribe", code: "unauthorized", message: "Session access revoked" } })
+        expect(test.store.state().notice).toBe("Live updates refused: Session access revoked (subscribe · unauthorized). The last confirmed history stays visible.")
         expect(requests("event.unsubscribe")).toHaveLength(0)
       } else {
         await test.runUntil(() => requests("event.unsubscribe").length === 1)

@@ -35,36 +35,53 @@ fn payload(name: &str, value: Value) -> v5::TypedPayload {
     }
 }
 
-async fn run(
-    args: &[&str],
-    expected_name: &str,
-    expected: Value,
-    response: Result<Value, Value>,
-    server_first: bool,
-) -> std::process::Output {
-    let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
-    let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = health.local_addr().unwrap();
-    let document = json!({"healthy":true,"version":"fixture","pid":1,"sourceEpoch":SOURCE,"moq":{"port":listener.port(),"certificateSha256":listener.certificate_sha256()}}).to_string();
-    let health_task = compio::runtime::spawn(async move {
-        let (mut stream, _) = health.accept().await.unwrap();
-        let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
-        let count = res.unwrap();
-        assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /api/health "));
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            document.len(),
-            document
-        );
-        stream.write_all(reply).await.0.unwrap();
-    });
-    let descriptor = OPERATIONS
-        .iter()
-        .find(|op| op.diagnostic_name == expected_name)
-        .unwrap()
-        .clone();
-    let (done, finished) = oneshot::channel();
-    let peer = async move {
+struct FakeRuntime {
+    listener: Listener,
+    health: TcpListener,
+}
+
+impl FakeRuntime {
+    async fn bind() -> Self {
+        Self {
+            listener: Listener::bind("127.0.0.1".parse().unwrap()).unwrap(),
+            health: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        }
+    }
+
+    fn address(&self) -> std::net::SocketAddr {
+        self.health.local_addr().unwrap()
+    }
+
+    /// Answers one health request and the expected v5 request, then waits for `finished`.
+    async fn answer(
+        self,
+        expected_name: &str,
+        expected: Value,
+        response: Result<Value, Value>,
+        finished: oneshot::Receiver<()>,
+    ) {
+        let Self {
+            mut listener,
+            health,
+        } = self;
+        let document = json!({"healthy":true,"version":"fixture","pid":1,"sourceEpoch":SOURCE,"moq":{"port":listener.port(),"certificateSha256":listener.certificate_sha256()}}).to_string();
+        let health_task = compio::runtime::spawn(async move {
+            let (mut stream, _) = health.accept().await.unwrap();
+            let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+            let count = res.unwrap();
+            assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /api/health "));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                document.len(),
+                document
+            );
+            stream.write_all(reply).await.0.unwrap();
+        });
+        let descriptor = OPERATIONS
+            .iter()
+            .find(|op| op.diagnostic_name == expected_name)
+            .unwrap()
+            .clone();
         let incoming = listener.accept().await.unwrap();
         let mut socket = incoming.accept(limits::CLIENT_FRAME_BYTES).await.unwrap();
         let mut machine = Connection::new(
@@ -155,10 +172,23 @@ async fn run(
             }
             if complete {
                 let _ = finished.await;
-                return;
+                break;
             }
         }
-    };
+        health_task.await.unwrap();
+    }
+}
+
+async fn run(
+    args: &[&str],
+    expected_name: &str,
+    expected: Value,
+    response: Result<Value, Value>,
+    server_first: bool,
+) -> std::process::Output {
+    let runtime = FakeRuntime::bind().await;
+    let address = runtime.address();
+    let (done, finished) = oneshot::channel();
     let command = async {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
         command.env_remove("YCODING_PASSWORD");
@@ -185,8 +215,10 @@ async fn run(
         let _ = done.send(());
         output
     };
-    let ((), output) = futures_util::join!(peer, command);
-    health_task.await.unwrap();
+    let ((), output) = futures_util::join!(
+        runtime.answer(expected_name, expected, response, finished),
+        command
+    );
     output
 }
 
@@ -240,4 +272,680 @@ async fn executable_named_calls_use_moq_and_preserve_goal_refusal() {
         String::from_utf8_lossy(&rejected.stderr)
             .contains("ycoding: API request failed: InvalidRequestError")
     );
+}
+
+const PINNED_SIGNER: &str = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85";
+const RELEASE_LIST: &str = "https://api.github.com/repos/Althenia/ycoding/releases?per_page=20";
+const EXTENSION_FILES: [&str; 14] = [
+    "icons/active-16.png",
+    "icons/active-32.png",
+    "icons/idle-128.png",
+    "icons/idle-16.png",
+    "icons/idle-32.png",
+    "icons/idle-48.png",
+    "manifest.json",
+    "panel.css",
+    "panel.html",
+    "panel.js",
+    "popup.css",
+    "popup.html",
+    "popup.js",
+    "service-worker.js",
+];
+const FIXTURE_PROGRAM: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+  const char *log = getenv("UPDATE_FIXTURE_LOG");
+  FILE *file = log ? fopen(log, "a") : NULL;
+  if (file) {
+    fputs(ROLE, file);
+    for (int i = 1; i < argc; i++) fprintf(file, " %s", argv[i]);
+    fputc('\n', file);
+    fclose(file);
+  }
+  if (argc == 2 && strcmp(argv[1], "--version") == 0) { printf("%s %s\n", ROLE, VERSION); return 0; }
+  if (argc == 2 && strcmp(argv[1], "--paths") == 0) {
+    const char *state = getenv("UPDATE_FIXTURE_STATE");
+    if (!state) return 4;
+    printf("{\"state\":\"%s\",\"serviceFilename\":\"service.json\"}\n", state);
+    return 0;
+  }
+  if (argc == 3 && strcmp(argv[1], "service") == 0 && strcmp(argv[2], "restart") == 0) {
+    puts("Managed runtime restarted (PID 4242)");
+    return 0;
+  }
+  return 3;
+}
+"#;
+const FAKE_CURL: &str = r#"#!/bin/sh
+set -eu
+output=
+url=
+proto=false
+proto_redir=false
+status=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) output=$2; shift 2 ;;
+    -w) [ "$2" = '%{http_code}' ] || exit 46; status=true; shift 2 ;;
+    --proto) [ "$2" = '=https' ] || exit 43; proto=true; shift 2 ;;
+    --proto-redir) [ "$2" = '=https' ] || exit 44; proto_redir=true; shift 2 ;;
+    --max-filesize) shift 2 ;;
+    -fsS | -fsSL) shift ;;
+    -*) exit 47 ;;
+    *) [ -z "$url" ] || exit 48; url=$1; shift ;;
+  esac
+done
+[ "$proto" = true ] && [ "$proto_redir" = true ] && [ -n "$output" ] || exit 45
+printf '%s\n' "$url" >> "$FIXTURE/requests"
+case "$url" in
+  'https://api.github.com/repos/Althenia/ycoding/releases?per_page=20')
+    [ "$status" = true ] || exit 49
+    cp "$FIXTURE/releases" "$output"
+    printf 200 ;;
+  https://github.com/Althenia/ycoding/releases/download/v*/*)
+    name=${url#https://github.com/Althenia/ycoding/releases/download/}
+    [ "$status" = false ] && [ -f "$FIXTURE/assets/$name" ] || exit 22
+    cp "$FIXTURE/assets/$name" "$output" ;;
+  *)
+    printf 'unexpected URL: %s\n' "$url" >&2
+    exit 42 ;;
+esac
+"#;
+
+fn sha256(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn write_executable(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn succeed(command: &mut std::process::Command) {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The pinned release identity signs fixtures through `script/macos-signing.sh`, exactly as a
+/// release does; without it the archive cannot pass the installer's designated requirement.
+fn pinned_signing() -> bool {
+    if !cfg!(target_os = "macos")
+        || std::env::var_os("YCODING_TEST_WITHOUT_SIGNING_IDENTITIES")
+            .is_some_and(|value| value == "1")
+    {
+        eprintln!("skipped: the pinned macOS signing identity is not available");
+        return false;
+    }
+    let identities = std::process::Command::new("/usr/bin/security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+        .unwrap();
+    let available = String::from_utf8_lossy(&identities.stdout)
+        .to_lowercase()
+        .contains(PINNED_SIGNER);
+    if !available {
+        eprintln!("skipped: the pinned macOS signing identity is not available");
+    }
+    available
+}
+
+fn sign(component: &str, path: &std::path::Path) {
+    succeed(
+        std::process::Command::new("/bin/sh")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../script/macos-signing.sh"
+            ))
+            .args(["sign", component])
+            .arg(path),
+    );
+}
+
+enum Payload {
+    Unsigned,
+    Signed,
+}
+
+/// An installer-managed `$HOME/.local/bin` holding this build as `ycoding`, plus the fake
+/// GitHub release boundary (`curl`) and platform (`uname`) on `PATH`.
+struct Install {
+    root: std::path::PathBuf,
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Install {
+    fn new(installed: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-update-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let install = Self { root };
+        for directory in [
+            "home/.local/bin",
+            "bin",
+            "fixture/assets",
+            "state",
+            "tmp",
+            "xdg",
+        ] {
+            std::fs::create_dir_all(install.root.join(directory)).unwrap();
+        }
+        let binary = install.dir().join("ycoding");
+        std::fs::copy(env!("CARGO_BIN_EXE_ycoding-tui"), &binary).unwrap();
+        let runtime = "#!/bin/sh\nexit 0\n";
+        write_executable(&install.dir().join("ycoding-runtime"), runtime);
+        std::fs::write(
+            install.dir().join(".ycoding-native-release"),
+            format!(
+                "{installed} {} {}\n",
+                sha256(&std::fs::read(&binary).unwrap()),
+                sha256(runtime.as_bytes())
+            ),
+        )
+        .unwrap();
+        write_executable(&install.root.join("bin/curl"), FAKE_CURL);
+        write_executable(
+            &install.root.join("bin/uname"),
+            "#!/bin/sh\ncase \"$1\" in\n  -s) echo Darwin ;;\n  -m) echo arm64 ;;\n  *) exit 1 ;;\nesac\n",
+        );
+        install.releases(&[]);
+        install
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.root.join("home/.local/bin")
+    }
+
+    fn fixture(&self) -> std::path::PathBuf {
+        self.root.join("fixture")
+    }
+
+    fn releases(&self, releases: &[(&str, bool, bool)]) {
+        let list: Vec<_> = releases
+            .iter()
+            .map(|(tag, draft, prerelease)| json!({"tag_name": tag, "draft": draft, "prerelease": prerelease, "body": "notes"}))
+            .collect();
+        std::fs::write(
+            self.fixture().join("releases"),
+            Value::from(list).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn requests(&self) -> Vec<String> {
+        std::fs::read_to_string(self.fixture().join("requests"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.fixture().join("log")).unwrap_or_default()
+    }
+
+    /// Every path below the install directory with the digest of each file.
+    fn snapshot(&self) -> std::collections::BTreeMap<String, String> {
+        fn walk(
+            base: &std::path::Path,
+            directory: &std::path::Path,
+            out: &mut std::collections::BTreeMap<String, String>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(base).unwrap().display().to_string();
+                if path.is_dir() {
+                    out.insert(name, "directory".into());
+                    walk(base, &path, out);
+                } else {
+                    out.insert(name, sha256(&std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(&self.dir(), &self.dir(), &mut out);
+        out
+    }
+
+    fn receipt(&self) -> String {
+        std::fs::read_to_string(self.dir().join(".ycoding-native-release")).unwrap()
+    }
+
+    /// Publishes a darwin-arm64 release archive and its checksum manifest; `edit` changes the
+    /// staged archive tree before it is packed.
+    fn publish(&self, version: &str, payload: Payload, edit: impl FnOnce(&std::path::Path)) {
+        let stage = self.fixture().join(format!("stage-{version}"));
+        let app = stage.join("YCoding Interaction.app/Contents");
+        std::fs::create_dir_all(app.join("MacOS")).unwrap();
+        std::fs::create_dir_all(app.join("Resources")).unwrap();
+        std::fs::write(app.join("Info.plist"), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>ycoding-interaction</string><key>CFBundleIdentifier</key><string>app.ycoding.interaction</string><key>CFBundleDisplayName</key><string>YCoding Interaction</string><key>CFBundleIconFile</key><string>YCoding.icns</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>1</string></dict></plist>").unwrap();
+        std::fs::write(app.join("Resources/YCoding.icns"), "fixture icon\n").unwrap();
+        for file in EXTENSION_FILES {
+            let path = stage.join("ycoding-chrome-extension").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("fixture {file}\n")).unwrap();
+        }
+        let programs = [
+            ("ycoding-native", "ycoding", "cli"),
+            ("ycoding-runtime", "ycoding-runtime", "runtime"),
+            ("ycoding-chrome-host", "ycoding-chrome-host", "chrome-host"),
+        ];
+        match payload {
+            Payload::Unsigned => {
+                for (file, role, _) in programs {
+                    write_executable(&stage.join(file), &format!("#!/bin/sh\necho {role}\n"));
+                }
+                write_executable(&app.join("MacOS/ycoding-interaction"), "#!/bin/sh\n");
+                std::fs::create_dir_all(app.join("_CodeSignature")).unwrap();
+                std::fs::write(app.join("_CodeSignature/CodeResources"), "unsigned\n").unwrap();
+            }
+            Payload::Signed => {
+                let source = stage.join("fixture.c");
+                std::fs::write(&source, FIXTURE_PROGRAM).unwrap();
+                for (file, role, component) in programs {
+                    succeed(
+                        std::process::Command::new("cc")
+                            .arg(format!("-DROLE=\"{role}\""))
+                            .arg(format!("-DVERSION=\"{version}\""))
+                            .arg("-o")
+                            .arg(stage.join(file))
+                            .arg(&source),
+                    );
+                    sign(component, &stage.join(file));
+                }
+                std::fs::remove_file(source).unwrap();
+                std::fs::copy("/usr/bin/true", app.join("MacOS/ycoding-interaction")).unwrap();
+                sign("interaction", &stage.join("YCoding Interaction.app"));
+            }
+        }
+        edit(&stage);
+        let release = self.fixture().join(format!("assets/v{version}"));
+        std::fs::create_dir_all(&release).unwrap();
+        let asset = format!("ycoding-{version}-darwin-arm64.tar.gz");
+        let mut entries: Vec<_> = std::fs::read_dir(&stage)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        succeed(
+            std::process::Command::new("tar")
+                .env("COPYFILE_DISABLE", "1")
+                .arg("-czf")
+                .arg(release.join(&asset))
+                .arg("-C")
+                .arg(&stage)
+                .args(entries),
+        );
+        let digest = sha256(&std::fs::read(release.join(&asset)).unwrap());
+        std::fs::write(
+            release.join(format!("ycoding-{version}-checksums.txt")),
+            format!("{digest}  {asset}\n"),
+        )
+        .unwrap();
+    }
+
+    fn register(&self, address: std::net::SocketAddr) {
+        std::fs::write(
+            self.root.join("state/service.json"),
+            json!({"id": SOURCE, "pid": 1, "version": "fixture", "url": format!("http://{address}"), "password": "synthetic"}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn command(&self, executable: &std::path::Path, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new(executable);
+        command
+            .args(args)
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
+            )
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("SHELL", "/bin/zsh")
+            .env("XDG_CONFIG_HOME", self.root.join("xdg/config"))
+            .env("XDG_DATA_HOME", self.root.join("xdg/data"))
+            .env("XDG_STATE_HOME", self.root.join("xdg/state"))
+            .env("XDG_CACHE_HOME", self.root.join("xdg/cache"))
+            .env("FIXTURE", self.fixture())
+            .env("UPDATE_FIXTURE_LOG", self.fixture().join("log"))
+            .env("UPDATE_FIXTURE_STATE", self.root.join("state"))
+            .stdin(std::process::Stdio::null());
+        command
+    }
+
+    fn update(&self, args: &[&str]) -> std::process::Output {
+        let mut arguments = vec!["update"];
+        arguments.extend_from_slice(args);
+        self.command(&self.dir().join("ycoding"), &arguments)
+            .output()
+            .unwrap()
+    }
+
+    async fn update_against(&self, args: &[&str], running: &[&str]) -> std::process::Output {
+        let runtime = FakeRuntime::bind().await;
+        self.register(runtime.address());
+        let (done, finished) = oneshot::channel();
+        let mut arguments = vec!["update"];
+        arguments.extend_from_slice(args);
+        let mut command = self.command(&self.dir().join("ycoding"), &arguments);
+        let update = async move {
+            let output = compio::runtime::spawn_blocking(move || command.output().unwrap())
+                .await
+                .unwrap();
+            let _ = done.send(());
+            output
+        };
+        let ((), output) = timeout(
+            Duration::from_secs(120),
+            futures_util::future::join(
+                runtime.answer(
+                    "session.outstanding",
+                    json!({"query":{}}),
+                    Ok(json!({"data":[],"running":running,"failed":[],"lost":[]})),
+                    finished,
+                ),
+                update,
+            ),
+        )
+        .await
+        .expect("update finished");
+        output
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn asset_requests(version: &str) -> [String; 2] {
+    let base = format!("https://github.com/Althenia/ycoding/releases/download/v{version}");
+    [
+        format!("{base}/ycoding-{version}-checksums.txt"),
+        format!("{base}/ycoding-{version}-darwin-arm64.tar.gz"),
+    ]
+}
+
+#[test]
+fn update_without_version_never_reinstalls_or_downgrades() {
+    let install = Install::new("0.15.2");
+    let before = install.snapshot();
+    install.releases(&[
+        ("v0.15.2", false, false),
+        ("v0.16.0", true, false),
+        ("v0.17.0", false, true),
+        ("desktop-v0.18.0", false, false),
+    ]);
+    let current = install.update(&[]);
+    assert!(current.status.success(), "{}", text(&current.stderr));
+    assert_eq!(
+        text(&current.stdout),
+        "ycoding 0.15.2 is already up to date\n"
+    );
+
+    install.releases(&[("v0.15.1", false, false), ("v0.14.0", false, false)]);
+    let older = install.update(&[]);
+    assert!(older.status.success(), "{}", text(&older.stderr));
+    assert_eq!(
+        text(&older.stdout),
+        "ycoding 0.15.2 is newer than the latest release 0.15.1; nothing to update\n"
+    );
+    assert_eq!(install.requests(), [RELEASE_LIST, RELEASE_LIST]);
+    assert_eq!(install.snapshot(), before);
+}
+
+#[test]
+fn update_rejects_a_bad_checksum_or_archive_inventory_before_touching_the_install() {
+    for (case, error) in [
+        (
+            "checksum",
+            "Checksum verification failed for ycoding-0.15.2-darwin-arm64.tar.gz",
+        ),
+        (
+            "missing",
+            "Release archive is missing required entries: ycoding-chrome-host",
+        ),
+        ("extra", "Release archive has unexpected entries"),
+    ] {
+        let install = Install::new("0.15.1");
+        let before = install.snapshot();
+        install.releases(&[("v0.15.2", false, false)]);
+        install.publish("0.15.2", Payload::Unsigned, |stage| match case {
+            "missing" => std::fs::remove_file(stage.join("ycoding-chrome-host")).unwrap(),
+            "extra" => std::fs::write(stage.join("unexpected.txt"), "extra\n").unwrap(),
+            _ => {}
+        });
+        if case == "checksum" {
+            std::fs::write(
+                install
+                    .fixture()
+                    .join("assets/v0.15.2/ycoding-0.15.2-checksums.txt"),
+                format!("{}  ycoding-0.15.2-darwin-arm64.tar.gz\n", sha256(b"other")),
+            )
+            .unwrap();
+        }
+        let output = install.update(&[]);
+        assert_eq!(output.status.code(), Some(1), "{case}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(error), "{case}: {stderr}");
+        assert!(
+            stderr.contains("ycoding update: installing 0.15.2 failed"),
+            "{case}: {stderr}"
+        );
+        assert!(!text(&output.stdout).contains("Updated"), "{case}");
+        let mut expected = vec![RELEASE_LIST.to_owned()];
+        expected.extend(asset_requests("0.15.2"));
+        assert_eq!(install.requests(), expected, "{case}");
+        assert_eq!(install.snapshot(), before, "{case}");
+        assert_eq!(install.log(), "", "{case}");
+    }
+}
+
+#[test]
+fn update_refuses_unmanaged_executables_and_unverified_installations() {
+    let install = Install::new("0.15.1");
+    let elsewhere = install
+        .command(
+            std::path::Path::new(env!("CARGO_BIN_EXE_ycoding-tui")),
+            &["update"],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(elsewhere.status.code(), Some(1));
+    let stderr = text(&elsewhere.stderr);
+    assert!(stderr.contains("self-update is unavailable"), "{stderr}");
+    assert!(stderr.contains(".local/bin/ycoding"), "{stderr}");
+    assert_eq!(install.requests(), Vec::<String>::new());
+
+    write_executable(
+        &install.dir().join("ycoding-runtime"),
+        "#!/bin/sh\nexit 9\n",
+    );
+    let before = install.snapshot();
+    install.releases(&[("v0.15.2", false, false)]);
+    let unverified = install.update(&[]);
+    assert_eq!(unverified.status.code(), Some(1));
+    let stderr = text(&unverified.stderr);
+    assert!(
+        stderr.contains("no verified YCoding installation"),
+        "{stderr}"
+    );
+    assert_eq!(install.requests(), [RELEASE_LIST]);
+    assert_eq!(install.snapshot(), before);
+}
+
+#[test]
+fn update_installs_only_the_newest_stable_release_after_verifying_signatures() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.15.1");
+    install.releases(&[
+        ("v0.17.0-rc.1", false, true),
+        ("v0.16.0", true, false),
+        ("v0.15.2", false, false),
+        ("v0.14.9", false, false),
+    ]);
+    install.publish("0.15.2", Payload::Signed, |_| {});
+    let output = install.update(&[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.starts_with("Updating ycoding from 0.15.1 to 0.15.2\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Updated ycoding to 0.15.2\n"), "{stdout}");
+    assert!(
+        stdout.ends_with("No background server is running; nothing to restart\n"),
+        "{stdout}"
+    );
+    let mut expected = vec![RELEASE_LIST.to_owned()];
+    expected.extend(asset_requests("0.15.2"));
+    assert_eq!(install.requests(), expected);
+    assert!(install.receipt().starts_with("0.15.2 "));
+    assert_eq!(
+        std::fs::read(install.dir().join("ycoding")).unwrap(),
+        std::fs::read(install.fixture().join("stage-0.15.2/ycoding-native")).unwrap()
+    );
+    assert_eq!(
+        install.log(),
+        "ycoding-runtime --version\nycoding-runtime --paths\n"
+    );
+}
+
+#[compio::test]
+async fn update_to_an_explicit_older_release_restarts_an_idle_server() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.15.2");
+    install.releases(&[("v0.15.2", false, false)]);
+    install.publish("0.15.1", Payload::Signed, |_| {});
+    let output = install.update_against(&["--version", "0.15.1"], &[]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.starts_with("Updating ycoding from 0.15.2 to 0.15.1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with("Restarting the background server...\nManaged runtime restarted (PID 4242)\nRestarted the background server\n"),
+        "{stdout}"
+    );
+    assert_eq!(install.requests(), asset_requests("0.15.1"));
+    assert!(install.receipt().starts_with("0.15.1 "));
+    assert_eq!(
+        install.log(),
+        "ycoding-runtime --version\nycoding-runtime --paths\nycoding service restart\n"
+    );
+}
+
+#[compio::test]
+async fn update_leaves_a_busy_server_running_unless_forced() {
+    if !pinned_signing() {
+        return;
+    }
+    for force in [false, true] {
+        let install = Install::new("0.15.1");
+        install.releases(&[("v0.15.2", false, false)]);
+        install.publish("0.15.2", Payload::Signed, |_| {});
+        let args: &[&str] = if force { &["--force"] } else { &[] };
+        let output = install.update_against(args, &["ses_a", "ses_b"]).await;
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let stdout = text(&output.stdout);
+        assert!(stdout.contains("Updated ycoding to 0.15.2\n"), "{stdout}");
+        assert!(install.receipt().starts_with("0.15.2 "));
+        if force {
+            assert!(
+                stdout.ends_with("Interrupting 2 running Sessions to restart the background server...\nManaged runtime restarted (PID 4242)\nRestarted the background server; interrupted 2 running Sessions\n"),
+                "{stdout}"
+            );
+            assert!(install.log().ends_with("ycoding service restart\n"));
+        } else {
+            assert!(
+                stdout.ends_with("2 Sessions have running work, so the background server was not restarted. Run `ycoding service restart` to apply the update once they finish.\n"),
+                "{stdout}"
+            );
+            assert!(!install.log().contains("service restart"));
+        }
+    }
+}
+
+#[test]
+fn update_rejects_a_release_outside_the_pinned_designated_requirement() {
+    if !pinned_signing() {
+        return;
+    }
+    for case in ["ad-hoc", "runtime identity"] {
+        let install = Install::new("0.15.1");
+        let before = install.snapshot();
+        install.releases(&[("v0.15.2", false, false)]);
+        install.publish("0.15.2", Payload::Signed, |stage| {
+            let native = stage.join("ycoding-native");
+            if case == "ad-hoc" {
+                succeed(
+                    std::process::Command::new("/usr/bin/codesign")
+                        .args(["--force", "--sign", "-", "--identifier", "app.ycoding.cli"])
+                        .arg(&native),
+                );
+            } else {
+                sign("runtime", &native);
+            }
+        });
+        let output = install.update(&[]);
+        assert_eq!(output.status.code(), Some(1), "{case}");
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("YCoding executable signature verification failed"),
+            "{case}: {stderr}"
+        );
+        assert_eq!(install.snapshot(), before, "{case}");
+        assert_eq!(install.log(), "", "{case}");
+    }
+}
+
+#[test]
+fn update_restores_the_previous_install_when_replacement_fails() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.15.1");
+    let before = install.snapshot();
+    install.releases(&[("v0.15.2", false, false)]);
+    install.publish("0.15.2", Payload::Signed, |_| {});
+    write_executable(
+        &install.root.join("bin/mv"),
+        "#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ \"$destination\" = \"$HOME/.local/bin/.ycoding-native-release\" ] && [ ! -e \"$FIXTURE/mv-failed\" ]; then touch \"$FIXTURE/mv-failed\"; exit 70; fi\nexec /bin/mv \"$@\"\n",
+    );
+    let output = install.update(&[]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("Failed to install the native release receipt"),
+        "{stderr}"
+    );
+    assert!(!text(&output.stdout).contains("Updated"));
+    assert_eq!(install.snapshot(), before);
+    assert_eq!(install.receipt().split(' ').next(), Some("0.15.1"));
 }

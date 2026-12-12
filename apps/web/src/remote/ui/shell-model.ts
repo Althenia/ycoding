@@ -7,6 +7,7 @@ import { WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import {
   connectionBanner,
   lostResultLabel,
+  relayCloseText,
   sessionActivityGroup,
   sessionStateChips,
   summarizeConnection,
@@ -87,9 +88,10 @@ export function connectionStripView(input: {
   const summary = summarizeConnection(input.connection)
   const banner = connectionBanner(input.connection)
   const body = banner === undefined ? `${summary.label} — ${summary.detail}` : `${banner.title} — ${banner.body}`
+  const dropText = input.lastRelayDrop === undefined ? undefined : relayCloseText(input.lastRelayDrop.reason)
   const drop = input.activeDeviceID !== undefined && input.lastRelayDrop !== undefined &&
     (input.connection.kind === "connected" || input.connection.kind === "connecting" || input.connection.kind === "error")
-    ? `Last browser relay drop (${input.lastRelayDrop.code})${input.connection.kind === "error" && summary.detail === input.lastRelayDrop.reason ? "" : `: ${input.lastRelayDrop.reason}`}` : undefined
+    ? `Last browser relay drop (${input.lastRelayDrop.code})${input.connection.kind === "error" && summary.detail === dropText ? "" : `: ${dropText}`}` : undefined
   return {
     tone: summary.tone,
     body: drop === undefined ? body : `${body} · ${drop}`,

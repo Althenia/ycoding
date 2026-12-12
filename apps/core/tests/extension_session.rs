@@ -80,7 +80,7 @@ async fn services(
     };
     let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         let app = axum::Router::new().route(
             "/chat/completions",
             axum::routing::post(move |body: String| {

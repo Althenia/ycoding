@@ -248,6 +248,7 @@ impl Cache {
                     };
                     let _ = sender.send(Some(result));
                 });
+                state.tasks.retain(|task| !task.is_finished());
                 state.tasks.push(task);
                 receiver
             }
@@ -435,5 +436,43 @@ pub(crate) fn window(id: &str, label: &str, unit: &str) -> Window {
         unlimited: None,
         reset_at: None,
         period_seconds: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn cache_drains_finished_task_handles_on_subsequent_loads() {
+        let cache = Cache::new();
+        for index in 0..8_i64 {
+            let result = cache
+                .get(
+                    format!("key-{index}"),
+                    1,
+                    index,
+                    1_000,
+                    false,
+                    move || async move {
+                        Ok(empty(
+                            provider::Id("openai".into()),
+                            "OpenAI",
+                            index,
+                            "provider_api",
+                            "stable",
+                        ))
+                    },
+                )
+                .await;
+            assert!(result.is_ok());
+            crate::exec::yield_now().await;
+        }
+        let remaining = cache.0.lock().unwrap().tasks.len();
+        assert!(
+            remaining <= 2,
+            "finished task handles were not drained: {remaining}"
+        );
+        cache.shutdown().await.unwrap();
     }
 }

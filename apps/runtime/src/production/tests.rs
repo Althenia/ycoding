@@ -23,7 +23,7 @@ use ycoding_core::{
     ycoding_store::{
         Metadata, Options, Store, project,
         resources::{Request, RequestTable, Secret},
-        session::{Document, SessionTable},
+        session::{Document, Revision, RevisionTable, SessionTable},
     },
 };
 
@@ -31,9 +31,11 @@ use ycoding_core::{
 #[allow(dead_code)]
 mod catalog_fixture;
 
-const MODELS: &str = r#"{"openai":{"id":"openai","name":"OpenAI","api":"http://127.0.0.1:1","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai-compatible","models":{"gpt-runtime":{"id":"gpt-runtime","name":"Runtime","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192},"cost":{"input":2,"output":3}},"gpt-helper":{"id":"gpt-helper","name":"Helper","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":false,"limit":{"context":64000,"output":4096},"cost":{"input":1,"output":2}}}}}"#;
+const MODELS: &str = r#"{"openai":{"id":"openai","name":"OpenAI","api":"http://127.0.0.1:1","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","models":{"gpt-runtime":{"id":"gpt-runtime","name":"Runtime","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192},"cost":{"input":2,"output":3}},"gpt-helper":{"id":"gpt-helper","name":"Helper","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":false,"limit":{"context":64000,"output":4096},"cost":{"input":1,"output":2}}}}}"#;
 
 static FIXTURE: AtomicU64 = AtomicU64::new(0);
+// The analytics engine is a process-wide singleton; tests that start it take turns.
+static ANALYTICS_ENGINE: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 #[compio::test]
 async fn harness_versions_use_the_xdg_repository_path() {
@@ -193,10 +195,14 @@ async fn repository_resource_layers_keep_configured_and_noncolliding_resources()
             "child.md",
             "Repository child guidance",
         ),
-        (&roots.config, "decision.md", "Configured decision guidance"),
     ] {
         std::fs::write(root.join("prompts").join(name), text).unwrap();
     }
+    std::fs::write(
+        roots.config.join("agents").join("decision.md"),
+        "Configured decision guidance",
+    )
+    .unwrap();
     for (root, names) in [
         (&repository_resources, ["shared", "repo-only"]),
         (&roots.config, ["shared", "config-only"]),
@@ -436,7 +442,21 @@ fn fixture_with(
             let mut row = catalog_fixture::record("ses_one");
             row.directory = placement.into();
             row.time_updated = crate::ids::now_millis();
-            SessionTable::insert(tx, &row)
+            SessionTable::insert(tx, &row)?;
+            RevisionTable::insert(
+                tx,
+                &Revision {
+                    session_id: row.id,
+                    revision: 0,
+                    parent_revision: None,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activation_event_id: None,
+                    activation_sequence: None,
+                    time_created: row.time_created,
+                },
+            )
         })
         .unwrap()
         .wait()
@@ -1795,6 +1815,7 @@ async fn unclaimed_model_packages_fail_without_launching_the_frontend() {
 #[test]
 fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_execution() {
     let runtime = compio::runtime::Runtime::new().unwrap();
+    let _engine = runtime.block_on(ANALYTICS_ENGINE.lock());
     let f = fixture("{}", "{}");
     let joined = owner::ProductionOwner::scope(&runtime, |owner| {
         runtime.block_on(async {
@@ -1828,8 +1849,10 @@ fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_ex
                 .await,
                 Err(Failure::Unavailable(_))
             ));
-            let mut configuration = f.factory.options.clone();
-            configuration.roots.home = f.roots.home.join("missing");
+            let global = f.roots.config.join("ycoding.json");
+            std::fs::remove_file(&global).unwrap();
+            std::fs::create_dir(&global).unwrap();
+            let configuration = f.factory.options.clone();
             for _ in 0..2 {
                 let failed = Core::production(
                     &owner,
@@ -1848,7 +1871,7 @@ fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_ex
                 )
                 .await;
                 assert!(
-                    matches!(&failed, Err(Failure::Unavailable(message)) if message == "Location guardrail directory is unavailable"),
+                    matches!(&failed, Err(Failure::ServiceUnavailable { service, message }) if *service == GLOBAL_CONFIGURATION && message.starts_with("a configuration file or referenced file points to a directory")),
                     "a failure after the globals started must release the process-wide analytics owner and keep its own error: {:?}",
                     failed.err()
                 );
@@ -1862,6 +1885,7 @@ fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_ex
 
 #[compio::test]
 async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
+    let _engine = ANALYTICS_ENGINE.lock().await;
     use ycoding_core::ycoding_store::{Error as StoreError, analytics::Query};
 
     let f = fixture_with("{}", "{}", BTreeMap::new(), true);
@@ -1896,12 +1920,18 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
     .await
     .expect("accounting must publish");
     let (enter, entered) = oneshot::channel();
+    let enter = std::sync::Mutex::new(Some(enter));
     let (release, held) = std::sync::mpsc::channel();
+    let held = std::sync::Mutex::new(held);
     assert!(
         handle
             .presentation("held-report".into(), false, move || {
-                enter.send(()).ok();
-                held.recv_timeout(Duration::from_secs(15))
+                if let Some(enter) = enter.lock().unwrap().take() {
+                    enter.send(()).ok();
+                }
+                held.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(15))
                     .map_err(|_| StoreError::Rejected("held report was not released"))?;
                 Err(StoreError::Rejected("held report finished"))
             })
@@ -1944,6 +1974,7 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
 
 #[compio::test]
 async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() {
+    let _engine = ANALYTICS_ENGINE.lock().await;
     let root = std::env::temp_dir().join(format!(
         "composition-analytics-{}-{}",
         std::process::id(),
@@ -2123,12 +2154,12 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
         (globals, credentials)
     };
     let report = |sessions: &Service| {
-        sessions.usage_report_all(
-            &ycoding_core::ycoding_schema::provider_request::ReportInput::decode(
-                &parse_json(r#"{"group":"session"}"#).unwrap(),
-            )
-            .unwrap(),
+        let input = ycoding_core::ycoding_schema::provider_request::ReportInput::decode(
+            &parse_json(r#"{"group":"session"}"#).unwrap(),
         )
+        .unwrap();
+        sessions.request_usage(None, Some(&input))?;
+        sessions.usage_report_all(&input)
     };
     let (healthy, credentials) = start(client.clone());
     let healthy = healthy.unwrap();
@@ -2499,7 +2530,7 @@ fn retention_settings_survive_a_failed_reload_and_recover_on_the_next_valid_load
         r#"{"analytics_retention":{"latency_days":90,"usage_days":45}}"#,
     )
     .unwrap();
-    let settings = retention_settings(&options).unwrap();
+    let settings = retention_settings(&options).unwrap().reload;
     assert_eq!(
         (
             settings().latency_days,
@@ -2527,6 +2558,30 @@ fn retention_settings_survive_a_failed_reload_and_recover_on_the_next_valid_load
 }
 
 #[test]
+fn accounting_reads_serve_the_last_loaded_retention_without_reloading_configuration() {
+    let f = fixture("{}", "{}");
+    let source = f.roots.config.join("extra.json");
+    let mut options = f.factory.options.clone();
+    options.file = Some(source.clone());
+    std::fs::write(&source, r#"{"session_retention":{"records_days":11}}"#).unwrap();
+    let settings = retention_settings(&options).unwrap();
+    let reads = settings.current.clone();
+    assert_eq!(reads().records_days, 11);
+    std::fs::write(&source, r#"{"session_retention":{"records_days":3}}"#).unwrap();
+    assert_eq!(
+        reads().records_days,
+        11,
+        "an accounting read must not reload the global configuration"
+    );
+    assert_eq!((settings.reload)().records_days, 3);
+    assert_eq!(
+        reads().records_days,
+        3,
+        "the next maintenance reload publishes the new settings to reads"
+    );
+}
+
+#[test]
 fn retention_settings_fail_startup_when_the_first_load_fails() {
     let f = fixture("{}", "{}");
     let source = f.roots.config.join("extra.json");
@@ -2542,6 +2597,7 @@ fn retention_settings_fail_startup_when_the_first_load_fails() {
 
 #[compio::test]
 async fn telemetry_housekeeping_prunes_expired_latency_samples_at_start_and_joins_on_stop() {
+    let _engine = ANALYTICS_ENGINE.lock().await;
     use ycoding_core::{
         ycoding_schema::telemetry,
         ycoding_store::resources::{Latency, LatencyTable},
@@ -3148,8 +3204,11 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
                     .unwrap();
             }
             "evict" => {
-                locations
-                    .evict(held.info.directory.as_lossless(), None)
+                let evicting = locations.clone();
+                let directory = held.info.directory.as_lossless().clone();
+                ycoding_core::exec::spawn_blocking(move || evicting.evict(&directory, None))
+                    .await
+                    .unwrap()
                     .unwrap();
             }
             _ => unreachable!(),
@@ -3858,6 +3917,7 @@ async fn fixture_composition_registers_the_project_tool_and_fails_closed_until_t
 #[test]
 fn startup_preserves_project_member_whose_location_is_missing() {
     let runtime = compio::runtime::Runtime::new().unwrap();
+    let _engine = runtime.block_on(ANALYTICS_ENGINE.lock());
     let f = fixture("{}", "{}");
     let directory = f.factory.options.directory.join("removed-worktree");
     assert!(!directory.exists());

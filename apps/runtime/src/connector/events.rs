@@ -1,8 +1,8 @@
 use super::Driver;
-use crate::{Dispatcher, Environment, Settled, connector::Error, convert};
+use crate::{Environment, Settled, connector::Error, convert, dispatch::Failure};
 use prost::{Message, Name};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     sync::Arc,
 };
 use ycoding_core::event_feed::{Item, Payload, SUBSCRIBER_CAPACITY, Scope, Subscriber};
@@ -22,6 +22,22 @@ pub(super) struct Interests {
     wake: Arc<maitake_sync::WaitQueue>,
     pending: BTreeMap<String, VecDeque<Arc<Item>>>,
     pending_count: usize,
+    starting: BTreeMap<String, Starting>,
+    unavailable: BTreeSet<String>,
+    next_start: u64,
+}
+
+/// A Session interest whose `event.subscribe` runs off the connector thread. Remote `event.subscribe` and
+/// `session.log` results for the Session wait here so its `ResyncRequired` always precedes them.
+struct Starting {
+    token: u64,
+    deferred: Vec<(v5::Result, v5::Scope)>,
+}
+
+pub(super) struct Start {
+    pub(super) session: String,
+    pub(super) token: u64,
+    pub(super) request: v5::Request,
 }
 
 struct Log {
@@ -47,6 +63,9 @@ impl Interests {
             wake,
             pending: BTreeMap::new(),
             pending_count: 0,
+            starting: BTreeMap::new(),
+            unavailable: BTreeSet::new(),
+            next_start: 0,
         }
     }
 
@@ -107,11 +126,14 @@ impl Driver {
         }
         Ok(())
     }
-    pub(super) async fn snapshot(
+    /// Applies a relay interest snapshot and returns the interests to start. A Session whose interest failed is
+    /// retried when a later snapshot names it again.
+    pub(super) fn snapshot(
         &mut self,
         snapshot: v5::SubscriptionSnapshot,
-        dispatcher: &Dispatcher,
-    ) -> Result<(), Error> {
+        operation_id: u32,
+    ) -> Result<Vec<Start>, Error> {
+        let named = snapshot.session_ids.clone();
         let delta = self
             .machine
             .update_relay_interests(snapshot, self.now())
@@ -127,104 +149,195 @@ impl Driver {
                     .subscriptions
                     .remove(&self.epoch, &id);
             }
+            self.events.unavailable.remove(&session);
+            if let Some(starting) = self.events.starting.remove(&session) {
+                for (result, scope) in starting.deferred {
+                    if let Some(settled) =
+                        self.subscription_result(Settled::Result(result), scope)?
+                    {
+                        self.complete(settled)?;
+                    }
+                }
+            }
         }
         if self.events.identities.is_empty() && self.events.logs.is_empty() {
             self.events.observer = None;
             self.events.pending.clear();
             self.events.pending_count = 0;
         }
-        for session in delta.added {
-            let scope = v5::Scope {
-                target: Some(v5::scope::Target::Session(session.clone())),
-            };
-            let request = v5::Request {
-                request_id: format!("interest:{session}"),
-                operation_id: dispatcher
-                    .operation_id("event.subscribe")
-                    .ok_or(Error::Setup)?,
-                scope: scope.clone(),
-                payload: v5::EventSubscribeRequest {
-                    scope: scope.clone(),
+        let retried = named
+            .into_iter()
+            .filter(|session| self.events.unavailable.remove(session))
+            .collect::<Vec<_>>();
+        Ok(delta
+            .added
+            .into_iter()
+            .chain(retried)
+            .map(|session| {
+                self.events.next_start += 1;
+                let token = self.events.next_start;
+                self.events.starting.insert(
+                    session.clone(),
+                    Starting {
+                        token,
+                        deferred: Vec::new(),
+                    },
+                );
+                let scope = v5::Scope {
+                    target: Some(v5::scope::Target::Session(session.clone())),
+                };
+                Start {
+                    request: v5::Request {
+                        request_id: format!("interest:{session}"),
+                        operation_id,
+                        scope: scope.clone(),
+                        payload: v5::EventSubscribeRequest { scope }.encode_to_vec(),
+                    },
+                    session,
+                    token,
                 }
-                .encode_to_vec(),
-            };
-            let settled = dispatcher
-                .invoke_remote(
-                    self.events.environment.clone(),
-                    self.epoch.clone(),
-                    &self.peer,
-                    request,
-                )
-                .await;
-            let Some(Settled::Result(v5::Result {
+            })
+            .collect())
+    }
+
+    /// Settles an interest started by [`Driver::snapshot`] on the connector thread: it registers the identity and
+    /// queues `ResyncRequired` before any remote `event.subscribe` result that waited for it. A failed interest
+    /// settles those results as unavailable and leaves the connection running.
+    pub(super) fn interest_settled(
+        &mut self,
+        session: String,
+        token: u64,
+        settled: Option<Settled>,
+    ) -> Result<(), Error> {
+        let (session, starting) = match self.events.starting.entry(session) {
+            Entry::Occupied(entry) if entry.get().token == token => entry.remove_entry(),
+            _ => return Ok(()),
+        };
+        match settled {
+            Some(Settled::Result(v5::Result {
                 outcome: Some(v5::result::Outcome::Success(payload)),
                 ..
-            })) = settled
-            else {
-                continue;
-            };
-            let accepted = decode_strict::<v5::EventSubscribeResult>(&payload.payload)
-                .map_err(|_| Error::Incompatible)?;
-            let id = convert::domain(&accepted.subscription_id)
-                .map_err(|_| Error::Incompatible)?
-                .to_utf8()
-                .map_err(|_| Error::Incompatible)?;
-            if self.events.observer.is_none() {
-                let wake = self.events.wake.clone();
-                self.events.observer = Some(
-                    self.events
-                        .environment
-                        .services
-                        .core
-                        .as_ref()
-                        .ok_or(Error::Setup)?
-                        .events
-                        .subscribe_with_watermark(Scope::Global, None, move || wake.wake())
-                        .map(|(subscriber, _)| subscriber)
-                        .map_err(|_| Error::Transport)?,
-                );
+            })) => {
+                let accepted = decode_strict::<v5::EventSubscribeResult>(&payload.payload)
+                    .map_err(|_| Error::Incompatible)?;
+                let id = convert::domain(&accepted.subscription_id)
+                    .map_err(|_| Error::Incompatible)?
+                    .to_utf8()
+                    .map_err(|_| Error::Incompatible)?;
+                self.register_interest(session, id)?;
             }
-            let epoch = self
-                .events
-                .environment
-                .services
-                .identity
-                .source_epoch
-                .clone();
-            self.machine
-                .register_relay_interest(session.clone(), id.clone(), epoch.clone(), self.now())
-                .map_err(super::protocol_error)?;
-            self.events
-                .environment
-                .subscriptions
-                .arm(&self.epoch, id.clone());
-            self.events.identities.insert(session, id);
-            let body = v5::frame::Body::Control(v5::Control {
-                kind: Some(v5::control::Kind::ResyncRequired(v5::ResyncRequired {
-                    scope,
-                    source_epoch: epoch,
-                    message_id: None,
-                })),
-            });
-            self.machine
-                .enqueue(
-                    body.clone(),
-                    self.reserve(v5::LedgerClass::Normal, body),
-                    self.now(),
-                )
-                .map_err(super::protocol_error)?;
+            settled => {
+                let outcome = match &settled {
+                    Some(Settled::Result(v5::Result {
+                        outcome: Some(v5::result::Outcome::Error(error)),
+                        ..
+                    })) => error.type_name.as_str(),
+                    _ => "unsettled",
+                };
+                tracing::warn!(
+                    session = %session,
+                    outcome,
+                    "remote event interest is unavailable until the relay names the Session again"
+                );
+                self.events.unavailable.insert(session);
+            }
+        }
+        for (result, scope) in starting.deferred {
+            if let Some(settled) = self.subscription_result(Settled::Result(result), scope)? {
+                self.complete(settled)?;
+            }
         }
         Ok(())
     }
 
+    fn register_interest(&mut self, session: String, id: String) -> Result<(), Error> {
+        if self.events.observer.is_none() {
+            let wake = self.events.wake.clone();
+            self.events.observer = Some(
+                self.events
+                    .environment
+                    .services
+                    .core
+                    .as_ref()
+                    .ok_or(Error::Setup)?
+                    .events
+                    .subscribe_with_watermark(Scope::Global, None, move || wake.wake())
+                    .map(|(subscriber, _)| subscriber)
+                    .map_err(|_| Error::Transport)?,
+            );
+        }
+        let epoch = self
+            .events
+            .environment
+            .services
+            .identity
+            .source_epoch
+            .clone();
+        self.machine
+            .register_relay_interest(session.clone(), id.clone(), epoch.clone(), self.now())
+            .map_err(super::protocol_error)?;
+        self.events
+            .environment
+            .subscriptions
+            .arm(&self.epoch, id.clone());
+        let scope = v5::Scope {
+            target: Some(v5::scope::Target::Session(session.clone())),
+        };
+        self.events.identities.insert(session, id);
+        let body = v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::ResyncRequired(v5::ResyncRequired {
+                scope,
+                source_epoch: epoch,
+                message_id: None,
+            })),
+        });
+        self.machine
+            .enqueue(
+                body.clone(),
+                self.reserve(v5::LedgerClass::Normal, body),
+                self.now(),
+            )
+            .map_err(super::protocol_error)
+    }
+
+    pub(super) fn forget_deferred(&mut self, request_id: &str) {
+        self.events.pending_logs.remove(request_id);
+        for starting in self.events.starting.values_mut() {
+            starting
+                .deferred
+                .retain(|(result, _)| result.request_id != request_id);
+        }
+    }
+
+    /// Rewrites a remote subscription result for the relay. `None` means the result waits for its Session interest.
     pub(super) fn subscription_result(
         &mut self,
-        settled: Option<Settled>,
+        settled: Settled,
         scope: v5::Scope,
     ) -> Result<Option<Settled>, Error> {
-        let Some(Settled::Result(mut result)) = settled else {
-            return Ok(settled);
+        let Settled::Result(mut result) = settled else {
+            return Ok(Some(settled));
         };
+        if self.events.pending_logs.contains_key(&result.request_id)
+            && matches!(result.outcome, Some(v5::result::Outcome::Success(_)))
+            && let Some(v5::scope::Target::Session(session)) = scope.target.clone()
+            && !self.events.identities.contains_key(&session)
+        {
+            if let Some(starting) = self.events.starting.get_mut(&session) {
+                starting.deferred.push((result, scope));
+                return Ok(None);
+            }
+            self.events.pending_logs.remove(&result.request_id);
+            let descriptor = ycoding_protocol::OPERATIONS
+                .iter()
+                .find(|operation| operation.operation_id == result.operation_id)
+                .ok_or(Error::Incompatible)?;
+            result.outcome = Some(v5::result::Outcome::Error(
+                Failure::Unavailable("Session event interest is unavailable".into())
+                    .payload(descriptor),
+            ));
+            return Ok(Some(Settled::Result(result)));
+        }
         if let Some(request) = self.events.pending_logs.remove(&result.request_id) {
             if let Some(v5::result::Outcome::Success(payload)) = &result.outcome {
                 let answer = decode_strict::<v5::SessionLogResult>(&payload.payload)
@@ -238,7 +351,7 @@ impl Driver {
                     .environment
                     .subscriptions
                     .arm(&self.epoch, id.clone());
-                let owner = crate::remote_derived::target::verify(
+                let owner = crate::remote_derived::target::verify_recorded(
                     self.events
                         .environment
                         .services
@@ -247,8 +360,7 @@ impl Driver {
                         .ok_or(Error::Setup)?,
                     &session,
                 )
-                .map_err(|_| Error::Transport)?
-                .0;
+                .map_err(|_| Error::Transport)?;
                 self.events.logs.insert(
                     id.clone(),
                     Log {
@@ -282,30 +394,39 @@ impl Driver {
             }
             return Ok(Some(Settled::Result(result)));
         }
-        if !ycoding_protocol::OPERATIONS.iter().any(|operation| {
+        let Some(descriptor) = ycoding_protocol::OPERATIONS.iter().find(|operation| {
             operation.operation_id == result.operation_id
                 && operation.diagnostic_name == "event.subscribe"
-        }) {
+        }) else {
+            return Ok(Some(Settled::Result(result)));
+        };
+        if !matches!(result.outcome, Some(v5::result::Outcome::Success(_))) {
             return Ok(Some(Settled::Result(result)));
         }
-        if let Some(v5::result::Outcome::Success(payload)) = &mut result.outcome {
-            let Some(v5::scope::Target::Session(session)) = &scope.target else {
-                return Err(Error::Incompatible);
-            };
-            let id = self
-                .events
-                .identities
-                .get(session)
-                .ok_or(Error::Transport)?
-                .clone();
-            payload.payload = v5::EventSubscribeResult {
+        let Some(v5::scope::Target::Session(session)) = scope.target.clone() else {
+            return Err(Error::Incompatible);
+        };
+        if let Some(starting) = self.events.starting.get_mut(&session) {
+            starting.deferred.push((result, scope));
+            return Ok(None);
+        }
+        let Some(id) = self.events.identities.get(&session).cloned() else {
+            result.outcome = Some(v5::result::Outcome::Error(
+                Failure::Unavailable("Session event interest is unavailable".into())
+                    .payload(descriptor),
+            ));
+            return Ok(Some(Settled::Result(result)));
+        };
+        result.outcome = Some(v5::result::Outcome::Success(v5::TypedPayload {
+            type_name: descriptor.result_type.clone(),
+            payload: v5::EventSubscribeResult {
                 subscription_id: convert::text(&id),
             }
-            .encode_to_vec();
-            self.events
-                .associations
-                .insert(result.request_id.clone(), (id, scope));
-        }
+            .encode_to_vec(),
+        }));
+        self.events
+            .associations
+            .insert(result.request_id.clone(), (id, scope));
         Ok(Some(Settled::Result(result)))
     }
 
@@ -402,7 +523,24 @@ impl Driver {
                 || !self.enqueue_observed(&session, &item)?
             {
                 if self.events.pending_count >= SUBSCRIBER_CAPACITY {
-                    return Err(Error::Transport);
+                    let victim = self
+                        .events
+                        .pending
+                        .iter()
+                        .max_by_key(|(_, queue)| queue.len())
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_else(|| session.clone());
+                    tracing::warn!(
+                        session = %victim,
+                        pending = self.events.pending_count,
+                        "retiring stalled remote event interest after pending queue reached capacity"
+                    );
+                    if !self.retire_interest(&victim)? {
+                        return Err(Error::Transport);
+                    }
+                    if victim == session {
+                        continue;
+                    }
                 }
                 self.events
                     .pending
@@ -523,9 +661,8 @@ impl Driver {
                 }
                 continue;
             }
-            let current = crate::remote_derived::target::verify(core, &log.session)
-                .map_err(|_| Error::Transport)?
-                .0;
+            let current = crate::remote_derived::target::verify_recorded(core, &log.session)
+                .map_err(|_| Error::Transport)?;
             if current.parent_id != log.owner.parent_id
                 || current.location != log.owner.location
                 || current.project_id != log.owner.project_id
@@ -1015,8 +1152,8 @@ mod tests {
     }
 
     #[test]
-    fn pending_overflow_returns_transport_error() {
-        if !isolated("pending_overflow_returns_transport_error") {
+    fn pending_overflow_retires_stalled_session_and_keeps_sibling_delivering() {
+        if !isolated("pending_overflow_retires_stalled_session_and_keeps_sibling_delivering") {
             return;
         }
         let mut fixture = fixture(budgets(), false);
@@ -1027,10 +1164,22 @@ mod tests {
             fixture.driver.feed_events().unwrap();
         }
         publish(&fixture.feed, "ses_a", "overflow", "x");
-        assert!(matches!(
-            fixture.driver.feed_events(),
-            Err(Error::Transport)
-        ));
+        publish(&fixture.feed, "ses_b", "b_still_live", "ok");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(fixture.driver.events.pending_count, 0);
+        assert!(!fixture.driver.events.pending.contains_key("ses_a"));
+        assert!(!fixture.driver.events.identities.contains_key("ses_a"));
+        assert!(fixture.driver.events.identities.contains_key("ses_b"));
+        assert_eq!(
+            next_body(&mut fixture.driver),
+            v5::frame::Body::StreamEnd(v5::StreamEnd {
+                subscription_id: "sub_a".into(),
+            })
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_still_live".into()])
+        );
     }
 
     fn next_body(driver: &mut Driver) -> v5::frame::Body {

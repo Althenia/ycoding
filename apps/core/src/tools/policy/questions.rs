@@ -3,6 +3,7 @@ use super::{
     goal_answer::{GOAL_VIA, GoalReconsider},
     state,
 };
+use crate::session::activity::{self, Tracked};
 use crate::{
     coordination::{
         Error as CoordError,
@@ -44,7 +45,7 @@ struct Inner {
     spending_policy: Option<spending::LocationPolicy>,
     authority: Authority,
     publish: Publisher,
-    pending: Mutex<BTreeMap<question::Id, Pending>>,
+    pending: Tracked<BTreeMap<question::Id, Pending>>,
     reviews: OnceLock<Reviews>,
     reviewer: OnceLock<super::reviewer::Reviewer>,
     reconsidering: Arc<Mutex<BTreeSet<question::Id>>>,
@@ -143,7 +144,7 @@ impl Questions {
             authority,
             spending_policy,
             publish,
-            pending: Mutex::new(BTreeMap::new()),
+            pending: Tracked::new(BTreeMap::new()),
             reviews: OnceLock::new(),
             reviewer: OnceLock::new(),
             reconsidering: Arc::new(Mutex::new(BTreeSet::new())),
@@ -625,6 +626,18 @@ impl Questions {
         let _ = item.sender.send(answers.ok_or(Error::Rejected));
         Ok(())
     }
+    /// Publishes the Sessions with a pending question whenever the set changes.
+    pub fn bind_live(&self, source: activity::Source) {
+        self.0.pending.bind(move |pending| {
+            source.publish(
+                pending
+                    .values()
+                    .map(|item| item.request.session_id.as_lossless().clone())
+                    .collect(),
+            )
+        });
+    }
+
     pub fn list(&self) -> Vec<question::Request> {
         self.list_ordered()
             .into_iter()

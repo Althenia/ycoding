@@ -5,17 +5,18 @@ use serde_json::{Map, Value, json};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 const CURRENT: &str = "current";
 const PUBLISH_LOCK: &str = "publish.lock";
 const VERSIONS: &str = "versions";
 
+#[derive(Clone)]
 pub struct FileVersions {
     directory: PathBuf,
     previous_directories: Vec<PathBuf>,
-    guard: Mutex<()>,
+    guard: Arc<Mutex<()>>,
 }
 
 impl FileVersions {
@@ -23,7 +24,7 @@ impl FileVersions {
         Self {
             directory: directory.into(),
             previous_directories: Vec::new(),
-            guard: Mutex::new(()),
+            guard: Arc::new(Mutex::new(())),
         }
     }
 
@@ -130,20 +131,35 @@ impl FileVersions {
 
 impl Versions for FileVersions {
     fn current(&self) -> Pending<'_, Version> {
-        Box::pin(async move { self.head() })
+        let store = self.clone();
+        Box::pin(async move {
+            crate::exec::spawn_blocking(move || store.head())
+                .await
+                .map_err(|error| Error::Unavailable(error.to_string()))?
+        })
     }
 
     fn get(&self, id: &VersionId) -> Pending<'_, Option<Version>> {
+        let store = self.clone();
         let id = id.clone();
         Box::pin(async move {
-            let _guard = self.guard.lock().map_err(poisoned)?;
-            self.load(&id)
+            crate::exec::spawn_blocking(move || {
+                let _guard = store.guard.lock().map_err(poisoned)?;
+                store.load(&id)
+            })
+            .await
+            .map_err(|error| Error::Unavailable(error.to_string()))?
         })
     }
 
     fn publish(&self, version: Version, expected: &VersionId) -> Pending<'_, ()> {
+        let store = self.clone();
         let expected = expected.clone();
-        Box::pin(async move { self.advance(version, &expected) })
+        Box::pin(async move {
+            crate::exec::spawn_blocking(move || store.advance(version, &expected))
+                .await
+                .map_err(|error| Error::Unavailable(error.to_string()))?
+        })
     }
 }
 

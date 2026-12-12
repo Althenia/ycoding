@@ -32,6 +32,8 @@ use ycoding_protocol::{
 };
 
 const LOG_PAGE: usize = 64;
+const LANE_CAPACITY: usize = 256;
+const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Inflight {
     cancelled: Arc<AtomicBool>,
@@ -74,6 +76,10 @@ struct LiveSub {
     hydrated: bool,
     dirty: bool,
     last_created_ms: i64,
+    prefetched: Option<(
+        Option<i64>,
+        Result<ycoding_core::session::log::Page, ycoding_core::ycoding_store::Error>,
+    )>,
 }
 
 fn durable_aggregate(scope: &v5::Scope, sub_id: &str) -> String {
@@ -83,24 +89,101 @@ fn durable_aggregate(scope: &v5::Scope, sub_id: &str) -> String {
     }
 }
 
+type LaneMap = HashMap<Option<String>, (u64, async_channel::Sender<Boxed<()>>)>;
+
 struct Lanes {
-    senders: HashMap<Option<String>, async_channel::Sender<Boxed<()>>>,
+    senders: Arc<std::sync::Mutex<LaneMap>>,
+    next_id: u64,
 }
 
 impl Lanes {
-    fn submit(&mut self, key: Option<String>, job: Boxed<()>) {
-        let sender = self.senders.entry(key).or_insert_with(|| {
-            let (sender, receiver) = async_channel::unbounded::<Boxed<()>>();
-            ycoding_core::exec::spawn(async move {
-                while let Ok(job) = receiver.recv().await {
-                    job.await;
-                }
-            })
-            .detach();
-            sender
-        });
-        let _ = sender.try_send(job);
+    fn new() -> Self {
+        Self {
+            senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_id: 0,
+        }
     }
+
+    fn submit(&mut self, key: Option<String>, mut job: Boxed<()>) {
+        let mut senders = self
+            .senders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, sender)) = senders.get(&key) {
+            match sender.try_send(job) {
+                Ok(()) => return,
+                Err(async_channel::TrySendError::Full(returned)) => {
+                    let sender = sender.clone();
+                    drop(senders);
+                    ycoding_core::exec::spawn(async move {
+                        let _ = sender.send(returned).await;
+                    })
+                    .detach();
+                    return;
+                }
+                Err(async_channel::TrySendError::Closed(returned)) => {
+                    job = returned;
+                }
+            }
+        }
+        let lane_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let (sender, receiver) = async_channel::bounded::<Boxed<()>>(LANE_CAPACITY);
+        let _ = sender.try_send(job);
+        senders.insert(key.clone(), (lane_id, sender));
+        let weak_senders = Arc::downgrade(&self.senders);
+        let core_key = key.clone().unwrap_or_default();
+        offload(&core_key, async move {
+            loop {
+                match ycoding_core::exec::timeout(LANE_IDLE_TIMEOUT, receiver.recv()).await {
+                    Ok(Ok(job)) => job.await,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        let Some(senders) = weak_senders.upgrade() else {
+                            break;
+                        };
+                        let should_exit = {
+                            let mut map = senders
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if receiver.is_empty() {
+                                if map.get(&key).is_some_and(|(id, _)| *id == lane_id) {
+                                    map.remove(&key);
+                                }
+                                receiver.close();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_exit {
+                            while let Ok(job) = receiver.try_recv() {
+                                job.await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+// Request handlers run on the CorePool, pinned by Session, so the runtime thread that accepts
+// connections, drives QUIC and WebSocket I/O and answers /api/health never runs handler work.
+// The local shim owns the remote handle: aborting or dropping it cancels the handler.
+fn offload<F>(key: &str, job: F) -> TaskHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Some(pool) = ycoding_core::exec::CorePool::global() else {
+        return ycoding_core::exec::spawn(job);
+    };
+    let core = pool.core_for_session(key);
+    ycoding_core::exec::spawn_local(async move {
+        let _ = pool.spawn_on_core_bounded(core, job).await.await;
+    })
 }
 
 struct Driver {
@@ -175,9 +258,7 @@ pub(crate) async fn run(
         closed: Arc::new(AtomicBool::new(false)),
         started: Instant::now(),
         inflight: HashMap::new(),
-        lanes: Lanes {
-            senders: HashMap::new(),
-        },
+        lanes: Lanes::new(),
         completions,
         close: None,
         pending_completions: VecDeque::new(),
@@ -195,6 +276,7 @@ pub(crate) async fn run(
     };
     let wake = driver.wake.clone();
     loop {
+        driver.prefetch_subs().await;
         for frame in driver.pump() {
             let stopped = if stop.pending() {
                 v5::Frame::decode(frame.as_slice())
@@ -510,25 +592,30 @@ impl Driver {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
                     return;
                 };
-                match core.sessions.get(&id) {
-                    Ok(Some(_)) => {}
-                    _ => {
-                        request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
-                        return;
-                    }
-                }
-                let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(Box::pin(crate::tracks::run_session_live_track(
-                    publisher,
-                    core,
-                    id,
-                    epoch,
-                    source_epoch,
-                    None,
-                    stop,
-                )))
+                let key = session_id.clone();
+                offload(&key, async move {
+                    let sessions = core.sessions.clone();
+                    let lookup = id.clone();
+                    match ycoding_core::exec::spawn_blocking(move || sessions.get(&lookup)).await {
+                        Ok(Ok(Some(_))) => {}
+                        _ => {
+                            request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
+                            return;
+                        }
+                    }
+                    crate::tracks::run_session_live_track(
+                        request,
+                        core,
+                        id,
+                        epoch,
+                        source_epoch,
+                        None,
+                        stop,
+                    )
+                    .await;
+                })
                 .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {
@@ -558,35 +645,57 @@ impl Driver {
                         }
                         (sub.initial_after, sub.follow)
                     });
-                let (after, follow) = match bound {
-                    Some(cursor) => cursor,
-                    None => {
-                        match core.sessions.get(&id) {
-                            Ok(Some(_)) => {}
-                            _ => {
-                                request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
-                                return;
-                            }
-                        }
-                        (None, false)
-                    }
-                };
-                let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(Box::pin(crate::tracks::run_session_log_track(
-                    publisher,
-                    core,
-                    id,
-                    sub_id,
-                    after,
-                    follow,
-                    epoch,
-                    source_epoch,
-                    None,
-                    stop,
-                )))
-                .detach();
+                match bound {
+                    Some((after, follow)) => {
+                        let publisher = request.accept(1);
+                        ycoding_core::exec::spawn(Box::pin(crate::tracks::run_session_log_track(
+                            publisher,
+                            core,
+                            id,
+                            sub_id,
+                            after,
+                            follow,
+                            epoch,
+                            source_epoch,
+                            None,
+                            stop,
+                        )))
+                        .detach();
+                    }
+                    None => {
+                        ycoding_core::exec::spawn(Box::pin(async move {
+                            let sessions = core.sessions.clone();
+                            let lookup = id.clone();
+                            match ycoding_core::exec::spawn_blocking(move || sessions.get(&lookup))
+                                .await
+                            {
+                                Ok(Ok(Some(_))) => {}
+                                _ => {
+                                    request
+                                        .reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
+                                    return;
+                                }
+                            }
+                            let publisher = request.accept(1);
+                            crate::tracks::run_session_log_track(
+                                publisher,
+                                core,
+                                id,
+                                sub_id,
+                                None,
+                                false,
+                                epoch,
+                                source_epoch,
+                                None,
+                                stop,
+                            )
+                            .await;
+                        }))
+                        .detach();
+                    }
+                }
             }
             crate::tracks::TrackName::Bulk(transfer_id) => {
                 let known = self
@@ -662,7 +771,7 @@ impl Driver {
             self.lanes.submit(lane, Box::pin(job));
             None
         } else {
-            Some(ycoding_core::exec::spawn(job))
+            Some(offload(lane.as_deref().unwrap_or(&request_id), job))
         };
         if let Some(stashed) = stashed {
             self.pending_logs.insert(request_id.clone(), stashed);
@@ -920,6 +1029,7 @@ impl Driver {
             hydrated: false,
             dirty: true,
             last_created_ms: 0,
+            prefetched: None,
         });
     }
 
@@ -937,6 +1047,33 @@ impl Driver {
                 }
             }
             self.note_stream_handed(&result.request_id);
+        }
+    }
+
+    async fn prefetch_subs(&mut self) {
+        self.drain_follow_feed();
+        let Some(core) = self.shared.environment.services.core.clone() else {
+            return;
+        };
+        for sub in &mut self.subs {
+            if (!sub.accepted && !sub.result_handed)
+                || (sub.hydrated && (!sub.follow || !sub.dirty))
+                || sub
+                    .prefetched
+                    .as_ref()
+                    .is_some_and(|(cursor, _)| *cursor == sub.next)
+            {
+                continue;
+            }
+            let sessions = core.sessions.clone();
+            let session = sub.session.clone();
+            let next = sub.next;
+            if let Ok(result) =
+                ycoding_core::exec::spawn_blocking(move || sessions.log(&session, next, LOG_PAGE))
+                    .await
+            {
+                sub.prefetched = Some((next, result));
+            }
         }
     }
 
@@ -1027,10 +1164,16 @@ impl Driver {
                 sub.follow,
             )
         };
-        let Some(core) = &self.shared.environment.services.core else {
-            return Progress::Failed(ProtocolError::Closed);
+        let page_result = match self.subs[position].prefetched.take() {
+            Some((cursor, result)) if cursor == next => result,
+            _ => {
+                let Some(core) = &self.shared.environment.services.core else {
+                    return Progress::Failed(ProtocolError::Closed);
+                };
+                core.sessions.log(&session, next, LOG_PAGE)
+            }
         };
-        let page = match core.sessions.log(&session, next, LOG_PAGE) {
+        let page = match page_result {
             Ok(page) => page,
             Err(ycoding_core::ycoding_store::Error::Domain {
                 kind: "not_found", ..
@@ -1459,9 +1602,7 @@ mod tests {
                 closed: Arc::new(AtomicBool::new(false)),
                 started: Instant::now(),
                 inflight: HashMap::new(),
-                lanes: Lanes {
-                    senders: HashMap::new(),
-                },
+                lanes: Lanes::new(),
                 completions,
                 close: None,
                 pending_completions: VecDeque::new(),

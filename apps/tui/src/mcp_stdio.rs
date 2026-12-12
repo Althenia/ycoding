@@ -75,9 +75,11 @@ pub(crate) fn run(options: Options) -> io::Result<()> {
     let runtime = compio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let args = crate::launch::Arguments::operator(options.server, options.standalone);
+        let location = args.location()?;
         let never = std::future::pending::<()>();
         let mut never = std::pin::pin!(never);
-        let Some((mut target, _, _)) = crate::launch::Target::prepare(args, never.as_mut()).await?
+        let Some((mut target, _, _)) =
+            crate::launch::Target::prepare(args, location, never.as_mut()).await?
         else {
             return Err(io::Error::other("connection cancelled"));
         };

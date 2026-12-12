@@ -8,6 +8,7 @@
 - `correlate(run)`: replaces the random run identity with the runtime's diagnostic run ID.
 - `Recorder`, `retain`, `log_directory`, `timestamp`: the record format, 16 KiB retention and the per-channel `log/crash.log` location.
 - `ensure_private_directory`: the owner-only log directory check that Core's diagnostic logger shares.
+- `signals::install(signals, notify)` (Unix): self-pipe delivery of termination signals for the runtime, TUI, `ycoding decision` and `native-executor`. The handler only calls `write(2)`; a dedicated thread runs `notify` once. Dropping the returned `Handlers` restores default delivery. Callers never use `compio::signal`, whose handler wakes a task from signal context and can abort the process while `std` is spawning a thread.
 
 Where each record lives and what it omits is specified in [Crash records](../../docs/runtime.md#crash-records).
 
@@ -15,8 +16,10 @@ Where each record lives and what it omits is specified in [Crash records](../../
 
 | Path | Responsibility |
 | --- | --- |
-| `src/lib.rs` | The whole crate |
+| `src/lib.rs` | Panic hook, record format, retention and log directory |
+| `src/signals.rs` | Self-pipe signal helper (Unix) |
 | `tests/records.rs` | Format, redaction, once-only, retention, permissions and path rules against a `Recorder` |
+| `tests/signals.rs` | Delivers a real signal to the process: the listener thread wakes once, repeated signals during thread spawns do not abort, and drop restores default delivery |
 | `tests/process.rs` | `harness = false`; re-runs its own executable with a real hook installed and checks exit codes, the chained hook, one record per fatal failure and no record for contained failures |
 
 ## Rules

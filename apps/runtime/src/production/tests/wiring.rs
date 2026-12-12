@@ -12,7 +12,7 @@ const TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":
 async fn production_runner_titles_only_the_first_promoted_prompt_and_uses_reference_guidance() {
     let (endpoint, requests, stop, server) = provider(vec![TEXT.into(), TEXT.into()]).await;
     let f = fixture("{}", &policy(&endpoint, "{}"));
-    std::fs::write(f.directory().join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"references":{{"manual":{{"path":".","description":"Production reference requirement"}}}}}}"#)).unwrap();
+    std::fs::write(f.directory().join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"baseURL":"{endpoint}"}}}}}},"references":{{"manual":{{"path":".","description":"Production reference requirement"}}}}}}"#)).unwrap();
     let locations = f.locations();
     let held = f.services(&locations);
     admit(&f, "ses_one", "first_title").await;
@@ -33,7 +33,7 @@ async fn production_runner_titles_only_the_first_promoted_prompt_and_uses_refere
         stringify_json(&requests.recv().await.unwrap())
             .contains("Production reference requirement")
     );
-    locations.reload(&held.info).unwrap();
+    reload(&locations, &held.info).await.unwrap();
     admit(&f, "ses_one", "second_title").await;
     let fresh = f.services(&locations);
     Coordinator::new(Arc::new(fresh.production.as_ref().unwrap().runner.clone()))
@@ -179,7 +179,7 @@ async fn wellknown_sources_rebuild_with_the_latest_saved_key_and_explicit_refres
     );
     revision.store(2, std::sync::atomic::Ordering::Release);
     assert!(!f.factory.globals.wellknown.refresh().await.unwrap());
-    locations.reload(&first.info).unwrap();
+    reload(&locations, &first.info).await.unwrap();
     let refreshed = f.services(&locations);
     assert_eq!(
         refreshed
@@ -201,7 +201,7 @@ async fn wellknown_sources_rebuild_with_the_latest_saved_key_and_explicit_refres
         "held configuration remains immutable"
     );
     revision.store(500, std::sync::atomic::Ordering::Release);
-    assert!(locations.reload(&first.info).is_err());
+    assert!(reload(&locations, &first.info).await.is_err());
     assert_eq!(
         f.services(&locations)
             .production
@@ -341,7 +341,7 @@ async fn production_reference_acquisition_is_cached_and_only_explicit_refresh_fe
         "one",
         "ordinary rebuilds must not fetch or reset a reference"
     );
-    locations.reload(&first.info).unwrap();
+    reload(&locations, &first.info).await.unwrap();
     let fetched = f.services(&locations);
     assert_eq!(
         std::fs::read_to_string(target.join("README.md")).unwrap(),
@@ -349,7 +349,7 @@ async fn production_reference_acquisition_is_cached_and_only_explicit_refresh_fe
     );
     stop.send(()).unwrap();
     server.await.unwrap();
-    assert!(locations.reload(&first.info).is_err());
+    assert!(reload(&locations, &first.info).await.is_err());
     assert_eq!(
         f.services(&locations)
             .production
@@ -360,6 +360,17 @@ async fn production_reference_acquisition_is_cached_and_only_explicit_refresh_fe
         "failed explicit fetch keeps the published reference generation"
     );
     locations.close().unwrap();
+}
+
+async fn reload(
+    locations: &crate::Locations,
+    info: &ycoding_core::ycoding_schema::location::Info,
+) -> Result<(), crate::dispatch::Failure> {
+    let locations = locations.clone();
+    let info = info.clone();
+    ycoding_core::exec::spawn_blocking(move || locations.reload(&info))
+        .await
+        .unwrap()
 }
 
 async fn admit(f: &Fixture, session: &str, suffix: &str) {
@@ -417,7 +428,7 @@ async fn provider(
 
 fn policy(endpoint: &str, capabilities: &str) -> String {
     format!(
-        r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"capabilities":{capabilities}}}"#
+        r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"baseURL":"{endpoint}"}}}}}},"capabilities":{capabilities}}}"#
     )
 }
 
@@ -609,7 +620,7 @@ async fn next_step_reload_applies_capabilities_and_removes_old_guidance() {
         configured(&initial_capabilities),
     )
     .unwrap();
-    locations.reload(&current.info).unwrap();
+    reload(&locations, &current.info).await.unwrap();
     admit(&f, "ses_one", "reenable").await;
     Coordinator::new(Arc::new(
         f.services(&locations)

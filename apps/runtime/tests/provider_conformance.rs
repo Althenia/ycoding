@@ -322,8 +322,9 @@ async fn verify_provider_protocol_conformance(
 
     // Bridge::open_with_names compiles jsonschema::options().offline().build() for 100% of
     // inputSchema and outputSchema definitions; failure here means a schema incompatibility.
-    let mut bridge =
-        Bridge::open_with_names(&prepared, runtime, is_claude).unwrap_or_else(|error| {
+    let mut bridge = Bridge::open_with_names(&prepared, runtime, is_claude)
+        .await
+        .unwrap_or_else(|error| {
             panic!("{kind:?}: Bridge::open_with_names rejected catalog: {error}")
         });
 

@@ -207,16 +207,19 @@ fn an_independent_presentation_producer_runs_while_another_waits() {
     };
     let handle = client.analytics().unwrap();
     let (independent_started, wait_for_independent) = std::sync::mpsc::channel();
+    let wait_for_independent = std::sync::Mutex::new(wait_for_independent);
     let first = value.clone();
     assert!(
         handle
             .presentation("a-held".into(), false, move || {
                 wait_for_independent
+                    .lock()
+                    .unwrap()
                     .recv_timeout(Duration::from_secs(2))
                     .map_err(|_| {
                         ycoding_store::Error::Rejected("independent Usage producer did not start")
                     })?;
-                Ok(first)
+                Ok(first.clone())
             })
             .unwrap()
             .is_none()
@@ -225,7 +228,7 @@ fn an_independent_presentation_producer_runs_while_another_waits() {
         handle
             .presentation("b-independent".into(), false, move || {
                 let _ = independent_started.send(());
-                Ok(value)
+                Ok(value.clone())
             })
             .unwrap()
             .is_none()

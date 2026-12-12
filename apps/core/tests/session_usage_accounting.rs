@@ -1170,6 +1170,218 @@ async fn pruning_user_message_rows_leaves_prompt_and_task_costs_unchanged() {
     expect(&before_prompts, "units.0.history", &text("retained"));
 }
 
+fn insert_unpublished(store: &Fixture, specs: Vec<Spec>) {
+    let rows = specs.iter().map(Spec::row).collect::<Vec<_>>();
+    store
+        .submit(move |tx| {
+            rows.iter()
+                .try_for_each(|row| RequestTable::insert(tx, row))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let client = store.client();
+    while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+    while ycoding_store::usage_cells::consume(&client)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+}
+
+fn reparent(store: &Fixture, session: &str, parent: &str) {
+    let key = tuple_key(&[KeyPart::String(&session.into())]);
+    let parent = parent.to_owned();
+    store
+        .submit(move |tx| {
+            let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+            row.parent_id = Some(parent.as_str().into());
+            SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.publish();
+}
+
+#[compio::test]
+async fn reads_serve_the_published_family_revision_while_newer_member_cells_wait_for_publication() {
+    let _serial = SERIAL.lock().await;
+    let store = Fixture::new();
+    family(&store);
+    session_row(&store, TASK, Some(ROOT), CREATED);
+    let sessions = store::Service::new(store.client());
+    input(&sessions, ROOT, "msg_acct_first", None, CREATED + 10).await;
+    task_row(
+        &store,
+        TASK,
+        ROOT,
+        "msg_acct_task_input",
+        Some(anchor(ROOT, "msg_acct_first")),
+        "completed",
+        CREATED + 11,
+    );
+    insert(
+        &store,
+        vec![spec("root", ROOT, 1, Some(2.0)).anchored(ROOT, "msg_acct_first")],
+    );
+    let active = BTreeSet::new();
+    let published_prompts = prompts(&sessions, ROOT, &["msg_acct_first"], &context(&active, 7));
+    let published_tasks = tasks(&sessions, ROOT, &[TASK], &context(&active, 7));
+    expect(&published_prompts, "units.0.total.requests", "1");
+    expect(&published_tasks, "tasks.0.total.requests", "0");
+
+    insert_unpublished(
+        &store,
+        vec![
+            spec("child", CHILD, 1, Some(1.0)).anchored(ROOT, "msg_acct_first"),
+            spec("task", TASK, 1, Some(4.0)).anchored(ROOT, "msg_acct_first"),
+        ],
+    );
+    assert!(same(
+        &prompts(&sessions, ROOT, &["msg_acct_first"], &context(&active, 7)),
+        &published_prompts
+    ));
+    assert!(same(
+        &tasks(&sessions, ROOT, &[TASK], &context(&active, 7)),
+        &published_tasks
+    ));
+
+    store.publish();
+    let republished = prompts(&sessions, ROOT, &["msg_acct_first"], &context(&active, 7));
+    expect(&republished, "units.0.total.requests", "3");
+    expect(&republished, "units.0.total.cost.total", "7");
+    expect(&republished, "units.0.main.cost.total", "2");
+    expect(&republished, "units.0.children.cost.total", "5");
+    let republished = tasks(&sessions, ROOT, &[TASK], &context(&active, 7));
+    expect(&republished, "tasks.0.total.cost.total", "4");
+    expect(&republished, "total.cost.total", "4");
+}
+
+#[compio::test]
+async fn published_family_totals_follow_children_spawned_or_moved_after_the_first_publication() {
+    let _serial = SERIAL.lock().await;
+    let store = Fixture::new();
+    family(&store);
+    session_row(&store, STRANGER, None, CREATED);
+    let sessions = store::Service::new(store.client());
+    input(&sessions, ROOT, "msg_acct_first", None, CREATED + 10).await;
+    insert(
+        &store,
+        vec![
+            spec("root", ROOT, 1, Some(1.0)).anchored(ROOT, "msg_acct_first"),
+            spec("child", CHILD, 1, Some(2.0)).anchored(ROOT, "msg_acct_first"),
+        ],
+    );
+    let active = BTreeSet::new();
+    let first = prompts(&sessions, ROOT, &["msg_acct_first"], &context(&active, 7));
+    expect(&first, "units.0.total.requests", "2");
+    expect(&first, "units.0.total.cost.total", "3");
+
+    session_row(&store, TASK, Some(CHILD), CREATED);
+    task_row(
+        &store,
+        TASK,
+        CHILD,
+        "msg_acct_task_input",
+        Some(anchor(ROOT, "msg_acct_first")),
+        "completed",
+        CREATED + 11,
+    );
+    insert(
+        &store,
+        vec![
+            spec("task", TASK, 1, Some(4.0)).anchored(ROOT, "msg_acct_first"),
+            spec("task_title", TASK, 2, Some(8.0))
+                .source("title")
+                .anchored(ROOT, "msg_acct_first"),
+            spec("task_loose", TASK, 3, Some(16.0)),
+        ],
+    );
+    let spawned = prompts(&sessions, ROOT, &["msg_acct_first"], &context(&active, 7));
+    expect(&spawned, "units.0.total.requests", "4");
+    expect(&spawned, "units.0.total.cost.known", "15");
+    expect(&spawned, "units.0.main.cost.known", "1");
+    expect(&spawned, "units.0.children.cost.known", "14");
+    expect(&spawned, "units.0.helpers.0.source", &text("title"));
+    expect(&spawned, "units.0.helpers.0.cost.known", "8");
+    expect(&spawned, "units.0.attribution", &text("partial"));
+    expect(&spawned, "unattributed.cost.known", "16");
+    let from_root = tasks(&sessions, ROOT, &[TASK], &context(&active, 7));
+    expect(&from_root, "tasks.0.total.requests", "3");
+    expect(&from_root, "tasks.0.total.cost.total", "28");
+    expect(&from_root, "tasks.0.main.cost.total", "28");
+    expect(&from_root, "tasks.0.children.requests", "0");
+    expect(&from_root, "total.cost.total", "28");
+    assert!(same(
+        &tasks(&sessions, CHILD, &[TASK], &context(&active, 7)),
+        &from_root
+    ));
+
+    reparent(&store, TASK, STRANGER);
+    let moved = prompts(&sessions, ROOT, &["msg_acct_first"], &context(&active, 7));
+    expect(&moved, "units.0.total.requests", "2");
+    expect(&moved, "units.0.total.cost.total", "3");
+    expect(&moved, "units.0.attribution", &text("complete"));
+    assert_eq!(len(&moved, "units.0.helpers"), 0);
+    let rejected = sessions
+        .task_costs(&ses(ROOT), &task_input(&[TASK]), &context(&active, 7))
+        .unwrap_err();
+    assert!(
+        matches!(&rejected, Error::SessionNotFound(id) if *id == ses(TASK)),
+        "{rejected:?}"
+    );
+    let adopted = tasks(&sessions, STRANGER, &[TASK], &context(&active, 7));
+    expect(&adopted, "tasks.0.total.cost.total", "28");
+}
+
+#[compio::test]
+async fn reads_before_the_first_publication_are_unavailable_with_the_preparation_state() {
+    let _serial = SERIAL.lock().await;
+    let store = Fixture::new();
+    let row = ycoding_store::session::Session {
+        time_created: CREATED,
+        time_updated: CREATED,
+        ..autonomy::record(ROOT)
+    };
+    store
+        .submit(move |tx| SessionTable::insert(tx, &row))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let sessions = store::Service::new(store.client());
+    let active = BTreeSet::new();
+    for error in [
+        sessions
+            .prompt_costs(
+                &ses(ROOT),
+                &prompt_input(&["msg_acct_first"]),
+                &context(&active, 7),
+            )
+            .unwrap_err(),
+        sessions
+            .task_costs(&ses(ROOT), &task_input(&[TASK]), &context(&active, 7))
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, Error::Unavailable(reason) if *reason == sessions.usage_unavailable_reason()),
+            "{error:?}"
+        );
+    }
+    let missing = sessions
+        .prompt_costs(
+            &ses("ses_acct_unknown"),
+            &prompt_input(&["msg_acct_first"]),
+            &context(&active, 7),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&missing, Error::SessionNotFound(id) if *id == ses("ses_acct_unknown")),
+        "{missing:?}"
+    );
+}
+
 fn begin(session: &str) -> Begin {
     Begin {
         session: ses(session),

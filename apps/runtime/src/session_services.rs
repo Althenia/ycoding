@@ -226,9 +226,11 @@ pub async fn context(
 ) -> Result<v5::SessionContextResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    let context = core
-        .sessions
-        .context(&id)
+    let sessions = core.sessions.clone();
+    let read_id = id.clone();
+    let context = ycoding_core::exec::spawn_blocking(move || sessions.context(&read_id))
+        .await
+        .map_err(|_| Failure::Unavailable("Session context read worker unavailable".into()))?
         .map_err(|error| failure(error, &id))?;
     let items = context
         .iter()

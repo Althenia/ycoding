@@ -92,8 +92,14 @@ impl Wake {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
-        let _ = self.mirror.try_send(());
+        self.notify_mirror();
         self.notify_usage()
+    }
+
+    fn notify_mirror(&self) {
+        if !self.stopped.load(Ordering::Acquire) {
+            let _ = self.mirror.try_send(());
+        }
     }
 
     fn notify_usage(&self) -> bool {
@@ -111,6 +117,47 @@ impl Wake {
             let _ = self.presentations.try_send(());
         }
     }
+}
+
+fn is_mirror_table(table: &str) -> bool {
+    use ycoding_core::ycoding_store::{
+        TableSpec, analytics, project, resources, session, usage_cells,
+    };
+    matches!(
+        table,
+        analytics::DeliveryTable::NAME
+            | analytics::IntentTable::NAME
+            | resources::RequestTable::NAME
+            | resources::UsageAnalyticsRequestTable::NAME
+            | resources::UsageTable::NAME
+            | resources::ConsentTable::NAME
+            | resources::LatencyTable::NAME
+            | usage_cells::CellTable::NAME
+            | usage_cells::LeafTable::NAME
+            | usage_cells::SampleTable::NAME
+            | usage_cells::UnpricedTable::NAME
+            | usage_cells::BackfillTable::NAME
+            | session::SessionTable::NAME
+            | session::TaskTable::NAME
+            | project::ProjectTable::NAME
+    )
+}
+
+fn is_usage_table(table: &str) -> bool {
+    use ycoding_core::ycoding_store::{TableSpec, analytics, resources};
+    ycoding_core::usage_view::USAGE_SOURCE_TABLES.contains(&table)
+        || matches!(
+            table,
+            analytics::DeliveryTable::NAME
+                | analytics::facts::BackfillTable::NAME
+                | resources::CredentialTable::NAME
+        )
+}
+
+fn until_next_hour(now_ms: i64) -> std::time::Duration {
+    let elapsed = now_ms.rem_euclid(3_600_000) as u64;
+    let remaining = 3_600_000_u64.saturating_sub(elapsed).max(1_000);
+    std::time::Duration::from_millis(remaining)
 }
 
 #[derive(Clone)]
@@ -237,9 +284,20 @@ impl Composition {
             .unwrap_or_else(PoisonError::into_inner) =
             ViewConsumers::start(client.clone(), self.ready.clone());
         let wake = self.wake.clone();
-        client.observe_commits(move |_| wake.notify());
+        client.observe_commits(move |tables| {
+            if wake.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            if tables.iter().any(|table| is_mirror_table(table)) {
+                wake.notify_mirror();
+            }
+            if tables.iter().any(|table| is_usage_table(table)) {
+                wake.notify_usage();
+            }
+            true
+        });
         let wake = self.wake.clone();
-        quota.observe_changes(move || wake.notify());
+        quota.observe_changes(move || wake.notify_usage());
         let quota_published = self.quota_published.clone();
         quota.observe_publications(move |location, generation| {
             if locations
@@ -470,8 +528,10 @@ fn maintain(
             tracing::error!("Usage preparation failed to start ({error})");
         }
         while !wake.stopped.load(Ordering::Acquire) {
+            let mut needs_retry = false;
             let result = (|| {
                 if !usage_cells::ready(&client.snapshot()?)? {
+                    needs_retry = true;
                     return Ok(None);
                 }
                 handle.maintain().map(Some)
@@ -479,12 +539,19 @@ fn maintain(
             match result {
                 Ok(Some(Maintenance::Pending)) => continue,
                 Ok(_) => {}
-                Err(error) => tracing::error!("Analytics maintenance failed ({error})"),
+                Err(error) => {
+                    needs_retry = true;
+                    tracing::error!("Analytics maintenance failed ({error})");
+                }
             }
-            if matches!(
-                mirror_incoming.recv_timeout(std::time::Duration::from_secs(30)),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-            ) {
+            let wait = if needs_retry {
+                mirror_incoming.recv_timeout(std::time::Duration::from_secs(30))
+            } else {
+                mirror_incoming
+                    .recv()
+                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+            };
+            if matches!(wait, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
                 break;
             }
         }
@@ -574,13 +641,18 @@ fn maintain_usage(
             }
             continue;
         }
+        let mut needs_retry = false;
         use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
         match facts::seed_batch(client) {
             Ok(Maintenance::Pending) => {
-                wake.notify();
+                needs_retry = true;
+                wake.notify_usage();
             }
             Ok(Maintenance::Complete) => {}
-            Err(error) => tracing::error!("Usage fact backfill failed ({error})"),
+            Err(error) => {
+                needs_retry = true;
+                tracing::error!("Usage fact backfill failed ({error})");
+            }
         }
         let result = match ycoding_core::ycoding_store::usage_cells::maintain(client) {
             Ok(false) => continue,
@@ -594,6 +666,7 @@ fn maintain_usage(
             Ok(false) => {
                 capacity_blocked = false;
                 retry_at = None;
+                needs_retry = true;
             }
             Err(error) => {
                 if capacity_error(&error) {
@@ -611,6 +684,7 @@ fn maintain_usage(
                 }
                 capacity_blocked = false;
                 retry_at = None;
+                needs_retry = true;
                 tracing::error!("Usage publication failed ({error}); reads remain unavailable")
             }
             Ok(true) => {
@@ -650,8 +724,20 @@ fn maintain_usage(
                             directory: set.info.directory.clone(),
                             workspace_id: set.info.workspace_id.clone(),
                         };
-                        if !source.quota.requested(&reference, composed.generation) {
+                        if let Err(error) = source
+                            .quota
+                            .ensure_loaded_demand(&reference, composed.generation)
+                        {
+                            tracing::error!("Usage Location preparation failed ({error})");
                             continue;
+                        }
+                        match source.quota.needs_publish(&reference, composed.generation) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                tracing::error!("Quota publication check failed ({error})");
+                                continue;
+                            }
                         }
                         let providers = composed
                             .models
@@ -665,6 +751,7 @@ fn maintain_usage(
                         ) {
                             Ok(now) => now,
                             Err(_) => {
+                                needs_retry = true;
                                 tracing::error!("Quota publication clock unavailable");
                                 break;
                             }
@@ -696,9 +783,11 @@ fn maintain_usage(
                             None => break,
                             Some(Ok(true)) => {}
                             Some(Ok(false)) => {
-                                wake.notify();
+                                needs_retry = true;
+                                wake.notify_usage();
                             }
                             Some(Err(error)) => {
+                                needs_retry = true;
                                 tracing::error!("Quota publication failed ({error})")
                             }
                         }
@@ -723,8 +812,13 @@ fn maintain_usage(
                 }
             }
         }
+        let wait_timeout = if needs_retry {
+            std::time::Duration::from_secs(30)
+        } else {
+            until_next_hour(crate::ids::now_millis())
+        };
         if matches!(
-            incoming.recv_timeout(std::time::Duration::from_secs(30)),
+            incoming.recv_timeout(wait_timeout),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         ) {
             break;
@@ -844,5 +938,37 @@ mod tests {
         runtime.close().unwrap();
         runtime.close().unwrap();
         assert!(runtime.run(async { Ok(()) }).is_err());
+    }
+
+    #[test]
+    fn commit_filters_skip_unrelated_tables_and_hour_wait_targets_boundary() {
+        use ycoding_core::ycoding_store::{TableSpec, resources, session, usage_cells};
+
+        for unrelated in [
+            session::EventTable::NAME,
+            session::MessageTable::NAME,
+            session::AdmissionReceiptTable::NAME,
+            "consumer_cursor",
+        ] {
+            assert!(!is_mirror_table(unrelated), "{unrelated}");
+            assert!(!is_usage_table(unrelated), "{unrelated}");
+        }
+        assert!(is_mirror_table(usage_cells::CellTable::NAME));
+        assert!(is_usage_table(usage_cells::CellTable::NAME));
+        assert!(is_usage_table(resources::CredentialTable::NAME));
+        assert!(!is_mirror_table(resources::CredentialTable::NAME));
+
+        assert_eq!(
+            until_next_hour(0),
+            std::time::Duration::from_millis(3_600_000)
+        );
+        assert_eq!(
+            until_next_hour(3_599_500),
+            std::time::Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            until_next_hour(1_800_000),
+            std::time::Duration::from_millis(1_800_000)
+        );
     }
 }

@@ -201,7 +201,7 @@ export function usageSlots(task: TeamSubagent, economics: { readonly loading?: b
     slot("tokens", "Tokens (inclusive)", task.accounting === undefined ? undefined : tokenCount(task.accounting.total.tokens).toLocaleString("en-US"), undefined, true),
     slot("cost", "Cost (inclusive)", task.accounting === undefined ? undefined : inclusiveCostText(task.accounting, task.accountingUnavailable), undefined, true),
     slot("context", "Context", context, meter),
-    slot("cache", "Cache", task.cacheHitRatio === undefined || cache === "—" ? undefined : cache),
+    slot("cache", "Step cache", task.cacheHitRatio === undefined || cache === "—" ? undefined : cache),
   ]
 }
 

@@ -6,6 +6,7 @@ use crate::coordination::decisions::{
     id_text,
 };
 use crate::coordination::{Error as CoordError, runtime::DecisionOutcome};
+use crate::session::activity::{self, Tracked};
 use crate::session::review;
 use futures_channel::oneshot;
 use std::{
@@ -74,7 +75,7 @@ struct Inner {
     authority: Authority,
     publish: Publisher,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    forms: Mutex<BTreeMap<form::Id, Entry>>,
+    forms: Tracked<BTreeMap<form::Id, Entry>>,
     reviews: OnceLock<Reviews>,
     reviewer: OnceLock<super::reviewer::Reviewer>,
     reconsidering: Arc<Mutex<BTreeSet<form::Id>>>,
@@ -170,7 +171,7 @@ impl Forms {
             authority,
             publish,
             clock,
-            forms: Mutex::new(BTreeMap::new()),
+            forms: Tracked::new(BTreeMap::new()),
             reviews: OnceLock::new(),
             reviewer: OnceLock::new(),
             reconsidering: Arc::new(Mutex::new(BTreeSet::new())),
@@ -388,13 +389,14 @@ impl Forms {
         }
         Ok(deferred)
     }
+    fn is_expired(entry: &Entry, now: u64) -> bool {
+        entry
+            .settled_at
+            .is_some_and(|settled| now.saturating_sub(settled) >= RETENTION)
+    }
     fn expire(&self, forms: &mut BTreeMap<form::Id, Entry>) {
         let now = (self.0.clock)();
-        forms.retain(|_, entry| {
-            entry
-                .settled_at
-                .is_none_or(|settled| now.saturating_sub(settled) < RETENTION)
-        });
+        forms.retain(|_, entry| !Self::is_expired(entry, now));
     }
     pub fn create(&self, mut form: form::Info) -> Result<form::Info, Error> {
         form.assessment = None;
@@ -727,29 +729,45 @@ impl Forms {
         }))
     }
     pub fn get(&self, id: &form::Id) -> Result<form::Info, Error> {
-        let mut forms = self
+        let forms = self
             .0
             .forms
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.expire(&mut forms);
+        let now = (self.0.clock)();
         forms
             .get(id)
+            .filter(|entry| !Self::is_expired(entry, now))
             .map(|entry| entry.form.clone())
             .ok_or(Error::NotFound)
     }
     pub fn state(&self, id: &form::Id) -> Result<form::State, Error> {
-        let mut forms = self
+        let forms = self
             .0
             .forms
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.expire(&mut forms);
+        let now = (self.0.clock)();
         forms
             .get(id)
+            .filter(|entry| !Self::is_expired(entry, now))
             .map(|entry| entry.state.clone())
             .ok_or(Error::NotFound)
     }
+    /// Publishes the Sessions with a visible pending Form whenever the set
+    /// changes. Expiry applies only to settled Forms, so it never changes the set.
+    pub fn bind_live(&self, source: activity::Source) {
+        self.0.forms.bind(move |forms| {
+            source.publish(
+                forms
+                    .values()
+                    .filter(|entry| entry.visible && entry.state == form::State::Pending)
+                    .map(|entry| entry.form.session_id.clone())
+                    .collect(),
+            )
+        });
+    }
+
     pub fn list(&self, session: Option<&ycoding_schema::LosslessString>) -> Vec<form::Info> {
         self.list_ordered(session)
             .into_iter()
@@ -760,16 +778,17 @@ impl Forms {
         &self,
         session: Option<&ycoding_schema::LosslessString>,
     ) -> Vec<(u64, form::Info)> {
-        let mut forms = self
+        let forms = self
             .0
             .forms
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.expire(&mut forms);
+        let now = (self.0.clock)();
         let mut pending = forms
             .values()
             .filter(|entry| {
-                entry.visible
+                !Self::is_expired(entry, now)
+                    && entry.visible
                     && entry.state == form::State::Pending
                     && session.is_none_or(|session| &entry.form.session_id == session)
             })
@@ -779,15 +798,19 @@ impl Forms {
         pending
     }
     pub fn snapshot(&self, id: &form::Id) -> Option<Snapshot<form::Info>> {
-        let mut forms = self
+        let forms = self
             .0
             .forms
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.expire(&mut forms);
+        let now = (self.0.clock)();
         forms
             .get(id)
-            .filter(|entry| entry.visible && entry.state == form::State::Pending)
+            .filter(|entry| {
+                !Self::is_expired(entry, now)
+                    && entry.visible
+                    && entry.state == form::State::Pending
+            })
             .map(|entry| Snapshot {
                 order: entry.order,
                 fingerprint: fingerprint_of(&entry.form),

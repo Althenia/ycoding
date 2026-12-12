@@ -213,17 +213,6 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
         run: cargo test --locked --release -p ycoding-ai --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact
 
-      - name: Verify confined Rust plugin initialization
-        if: needs.build-inputs.outputs.native != 'false' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/harness-delivery-v'
-        timeout-minutes: 5
-        run: |
-          if [[ ! -x /usr/bin/bwrap ]]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends bubblewrap
-          fi
-          target=$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)
-          ./script/test-harness-plugin-linux.sh "$target/release/ycoding-runtime"
-
       - name: Save Rust dependencies
         if: ${{ !cancelled() && needs.build-inputs.outputs.native != 'false' && steps.rust.outcome == 'success' }}
         uses: ./.github/actions/setup-rust/save
@@ -348,6 +337,7 @@ jobs:
         if: needs.build-inputs.outputs.clients != 'false'
         run: |
           cargo test --locked --manifest-path Cargo.toml -p native-executor --test native_app_server
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-moq --test carrier
           cargo test --locked --manifest-path Cargo.toml -p ycoding-crash -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
           cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
 
@@ -520,43 +510,3 @@ jobs:
           cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
           build-succeeded: ${{ steps.desktop-tests.outcome == 'success' && (needs.build-inputs.outputs.tui == 'false' || steps.tui-tests.outcome == 'success') }}
-
-  legacy-packaged-upgrade:
-    name: Packaged legacy startup (${{ matrix.os }})
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.legacy_upgrade_only && github.ref == 'refs/heads/fix-legacy-startup' }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, windows-2025]
-    defaults:
-      run:
-        shell: bash
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-        with:
-          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
-          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
-          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
-          sccache-read-only: true
-          components: ""
-      - name: Build the candidate runtime
-        run: cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
-      - name: Report sccache statistics
-        if: ${{ always() }}
-        uses: ./.github/actions/sccache-stats
-      - name: Exercise the installed store through the candidate runtime
-        run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            python script/legacy-startup-rehearsal.py
-          else
-            python3 script/legacy-startup-rehearsal.py
-          fi

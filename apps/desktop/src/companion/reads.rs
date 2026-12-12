@@ -245,6 +245,13 @@ fn section(label: &'static str, result: Result<Value>) -> Section {
     }
 }
 
+pub(super) fn usage_label(usage: &Result<Value>) -> &'static str {
+    match usage.as_ref().map(|data| data["scope"].as_str()) {
+        Ok(Some("family")) => "Family usage",
+        _ => "Session usage",
+    }
+}
+
 async fn context(
     workspace: &Workspace,
     lease: &Lease,
@@ -285,7 +292,7 @@ async fn context(
         crate::application::autonomy_defaults(workspace, lease),
     );
     let mut sections = vec![
-        section("Session usage", usage),
+        section(usage_label(&usage), usage),
         section("Session tasks", todos),
         section("Diagnostics", diagnostics),
     ];

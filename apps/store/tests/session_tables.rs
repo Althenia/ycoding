@@ -357,6 +357,7 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<session::SessionTable>(),
         TableDeclaration::of::<session::MessageTable>(),
         TableDeclaration::of::<session::PendingTable>(),
+        TableDeclaration::of::<session::AdmissionReceiptTable>(),
         TableDeclaration::of::<session::TodoTable>(),
         TableDeclaration::of::<session::TodoStateTable>(),
         TableDeclaration::of::<session::FileChangeTable>(),
@@ -873,12 +874,12 @@ fn task(id: &str) -> session::Task {
     session::Task {
         session_id: id.into(),
         parent_id: "s".into(),
-        parent_assistant_message_id: Some("assistant".into()),
+        parent_assistant_message_id: Some("msg_assistant".into()),
         tool_call_id: Some("call".into()),
         source: Some(
             session::Document::from_domain(&ycoding_schema::tool_invocation::Source::Assistant(
                 ycoding_schema::tool_invocation::AssistantSource {
-                    message_id: ycoding_schema::session_message::Id::new("assistant").unwrap(),
+                    message_id: ycoding_schema::session_message::Id::new("msg_assistant").unwrap(),
                     call_id: "call".into(),
                 },
             ))
@@ -988,7 +989,7 @@ fn external_task_source_keeps_assistant_identity_columns_empty() {
     );
     let invalid = session::Task {
         session_id: "invalid".into(),
-        parent_assistant_message_id: Some("assistant".into()),
+        parent_assistant_message_id: Some("msg_assistant".into()),
         ..external
     };
     assert!(
@@ -1314,7 +1315,7 @@ fn every_session_primary_codec_and_named_index_matches_baseline() {
                 "session_task_launch_identity_idx",
                 Some(k(&[
                     KeyPart::String(&"s".into()),
-                    KeyPart::String(&"assistant".into()),
+                    KeyPart::String(&"msg_assistant".into()),
                     KeyPart::String(&"call".into()),
                 ])),
             ),
@@ -1513,7 +1514,7 @@ fn every_unique_index_rejects_a_second_primary_owner() {
                 session::Document::from_domain(
                     &ycoding_schema::tool_invocation::Source::Assistant(
                         ycoding_schema::tool_invocation::AssistantSource {
-                            message_id: ycoding_schema::session_message::Id::new("assistant")
+                            message_id: ycoding_schema::session_message::Id::new("msg_assistant")
                                 .unwrap(),
                             call_id: "different".into(),
                         },
@@ -2457,9 +2458,14 @@ fn task_identities_lookup_and_delete_cascade_notifications_not_child_session() {
         .unwrap();
     let snapshot = store.snapshot().unwrap();
     assert!(
-        session::task_by_launch(&snapshot, &"s".into(), &"assistant".into(), &"call".into())
-            .unwrap()
-            .is_some()
+        session::task_by_launch(
+            &snapshot,
+            &"s".into(),
+            &"msg_assistant".into(),
+            &"call".into()
+        )
+        .unwrap()
+        .is_some()
     );
     assert!(
         session::notification_by_transition(&snapshot, &"child".into(), &"completed".into(), 0)

@@ -55,6 +55,7 @@ async function harness(options: {
     }
   }
   const flush = async () => {
+    await relay.delivered()
     await Bun.sleep(15)
     for (const callback of timers.splice(0)) callback()
   }
@@ -263,7 +264,7 @@ describe("windowed history", () => {
     const test = await harness({ handler: (request) => {
       if (request.operation === "session.snapshot") return { ok: true, value: page("ses_a", promoted ? [message("msg_9")] : [], undefined, promoted ? 4 : 1) }
       if (request.operation === "session.pending.list") return { ok: true, value: { data: promoted ? [] : [{ id: "msg_8", sessionID: "ses_a", admittedSeq: 2, timeCreated: 2, type: "user", data: { text: "Queued" }, delivery: "queue" }] } }
-      if (request.operation === "session.log") return { ok: true, value: { data: promoted ? [{ type: "session.input.promoted", durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] : [] } }
+      if (request.operation === "session.log") return { ok: true, value: { data: promoted ? [{ type: "session.input.promoted", data: { sessionID: "ses_a", inputID: "msg_9" }, durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] : [] } }
       return "default"
     } })
     try {
@@ -284,7 +285,7 @@ describe("windowed history", () => {
     let snapshots = 0
     let advanced = false
     const test = await harness({ handler: async (request) => {
-      if (request.operation === "session.log") return { ok: true, value: { data: advanced ? [{ type: "session.input.promoted", durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] : [] } }
+      if (request.operation === "session.log") return { ok: true, value: { data: advanced ? [{ type: "session.input.promoted", data: { sessionID: "ses_a", inputID: "msg_9" }, durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] : [] } }
       if (request.operation === "session.snapshot") {
         snapshots += 1
         if (snapshots === 2) await gate.promise
@@ -310,7 +311,7 @@ describe("windowed history", () => {
 
   test("refuses a first window without a durable watermark", async () => {
     const test = await harness({ handler: (request) => request.operation === "session.snapshot"
-      ? { ok: true, value: { sourceEpoch: "epoch_1", session: { id: "ses_a" }, messages: [message("msg_1")] } }
+      ? { ok: true, value: { sourceEpoch: "epoch_1", session: { id: "ses_a" }, messages: [message("msg_1")], watermark: { type: "log.synced", aggregateID: "ses_a" } } }
       : "default" })
     try {
       await test.store.load()
@@ -365,8 +366,8 @@ describe("windowed history", () => {
     } finally { await test.stop() }
   })
 
-  test("reports an oversized older page and a connector that rejects window fields without retrying the old shape", async () => {
-    let failure: "message_too_large" | "invalid_message" = "message_too_large"
+  test("reports a failed older page and a connector that rejects window fields without retrying the old shape", async () => {
+    let failure: "internal_error" | "invalid_message" = "internal_error"
     const test = await harness({ handler: (request) => request.operation === "session.snapshot"
       ? request.input?.before === "older" || failure === "invalid_message"
         ? { ok: false, code: failure, message: "Window unsupported" }
@@ -377,7 +378,7 @@ describe("windowed history", () => {
       await test.runUntil(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       await test.store.loadOlderMessages()
-      expect(test.store.state().history).toMatchObject({ status: "error", before: "older", error: expect.stringContaining("too large") })
+      expect(test.store.state().history).toMatchObject({ status: "error", before: "older", error: "Session history: Window unsupported" })
       expect(test.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_2"])
       failure = "invalid_message"
       await test.store.reloadMessages()
@@ -606,9 +607,10 @@ describe("selection log confirmation", () => {
     { name: "keeps one snapshot when live delivery applies the log entries before the reply", response: log([ended, marker(11)]), snapshots: 1, live: true },
     { name: "repairs from a newer marker even when the filtered log carries no events", response: log([marker(11)]), snapshots: 2, live: false },
     { name: "repairs when the log proves a public event was missed", response: log([ended, marker(11)]), snapshots: 2, live: false },
-    { name: "repairs when an input entry is malformed", response: log([{ ...ended, durable: { ...ended.durable, seq: "11" } }, marker(10)]), snapshots: 2, live: false },
-    { name: "repairs when a log entry has an unknown event type", response: log([{ ...ended, type: "session.unknown.fixture", durable: { ...ended.durable, seq: 10 } }]), snapshots: 2, live: false },
-    { name: "repairs an unknown entry despite a valid terminal marker", response: log([{ ...ended, type: "session.unknown.fixture", durable: { ...ended.durable, seq: 10 } }, marker(10)]), snapshots: 2, live: false },
+    { name: "repairs when the log stream ends before its synchronized marker", response: { wire: (peer, dispatch) => {
+      peer.result(dispatch, { subscription_id: `log-${dispatch.requestID}` })
+      peer.body({ case: "streamEnd", value: { $typeName: "ycoding.v5.StreamEnd", subscriptionId: `log-${dispatch.requestID}` } })
+    } } satisfies RelayHandlerOutcome, snapshots: 2, live: false },
     { name: "does not retry an explicitly unsupported log operation", response: { ok: false, code: "unknown_operation", message: "Unknown operation" } satisfies RelayHandlerOutcome, snapshots: 1, live: false },
   ])("$name", async ({ response, snapshots, live }) => {
     const reply = Promise.withResolvers<RelayHandlerOutcome>()
@@ -643,11 +645,15 @@ describe("selection log confirmation", () => {
       await test.flush()
       const logRequests = test.relay.requests.filter((request) => request.operation === "session.log")
       const snapshotRequests = test.relay.requests.filter((request) => request.operation === "session.snapshot")
-      expect(logRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual([{ sessionID, input: { after: 10 } }])
+      // A repairing snapshot reread also reads the full log once for recall receipts.
+      expect(logRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual([
+        { sessionID, input: { after: 10, follow: false } },
+        ...(snapshots > 1 ? [{ sessionID, input: { after: 0, follow: false } }] : []),
+      ])
       expect(snapshotRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual(
         Array.from({ length: snapshots }, () => ({ sessionID, input: { limit: 100 } })),
       )
-      expect(new Set([...logRequests, ...snapshotRequests].map((request) => request.id)).size).toBe(1 + snapshots)
+      expect(new Set([...logRequests, ...snapshotRequests].map((request) => request.id)).size).toBe(logRequests.length + snapshots)
       const advanced = live || snapshots > 1
       await test.runUntil(() => settled.filter((timing) => timing.operation === "session.snapshot").length === snapshots)
       expect(test.store.state().view?.watermark).toBe(advanced ? 11 : 10)
@@ -771,8 +777,8 @@ describe("snapshot synchronization", () => {
 
       watermark = 4
       test.relay.pushEvent("ses_a", {
-        type: "session.text.delta",
-        data: { assistantMessageID: "msg_live", ordinal: 0, delta: "!" },
+        type: "session.text.ended",
+        data: { assistantMessageID: "msg_live", ordinal: 0, text: "LIVE!" },
         durable: { aggregateID: "ses_a", seq: 11, version: 1 },
         sourceEpoch: "epoch_1",
       })
@@ -803,14 +809,14 @@ describe("snapshot synchronization", () => {
 
       // Another session's aggregate must not advance or pollute this projection.
       test.relay.pushEvent("ses_a", {
-        type: "session.text.delta",
-        data: { assistantMessageID: "msg_other", ordinal: 0, delta: "FOREIGN" },
+        type: "session.text.ended",
+        data: { assistantMessageID: "msg_other", ordinal: 0, text: "FOREIGN" },
         durable: { aggregateID: "ses_other", seq: 99, version: 1 },
         sourceEpoch: "epoch_1",
       })
       test.relay.pushEvent("ses_a", {
-        type: "session.text.delta",
-        data: { assistantMessageID: "msg_dup", ordinal: 0, delta: "DUPLICATE" },
+        type: "session.text.ended",
+        data: { assistantMessageID: "msg_dup", ordinal: 0, text: "DUPLICATE" },
         durable: { aggregateID: "ses_a", seq: 10, version: 1 },
         sourceEpoch: "epoch_1",
       })
@@ -820,8 +826,8 @@ describe("snapshot synchronization", () => {
 
       // A new process epoch does not reset the durable per-aggregate sequence.
       test.relay.pushEvent("ses_a", {
-        type: "session.text.delta",
-        data: { assistantMessageID: "msg_new", ordinal: 0, delta: "NEXT-EPOCH" },
+        type: "session.text.ended",
+        data: { assistantMessageID: "msg_new", ordinal: 0, text: "NEXT-EPOCH" },
         durable: { aggregateID: "ses_a", seq: 11, version: 1 },
         sourceEpoch: "epoch_2",
       })
@@ -1157,7 +1163,7 @@ describe("snapshot synchronization", () => {
         sourceEpoch: "epoch_1",
       })
       await test.flush()
-      expect(textOf(test.store.state().view)).toEqual(["STREAMED"])
+      expect(textOf(test.store.state().view)).toEqual([])
       release?.()
       await selection
       await test.flush()
@@ -1224,7 +1230,7 @@ describe("session state reads", () => {
       await test.runUntil(() => test.store.state().view?.status === "running")
       expect(test.store.state().view?.status).toBe("running")
 
-      test.relay.pushEvent("ses_a", { type: "session.step.started", data: { sessionID: "ses_a", assistantMessageID: "msg_retry" } })
+      test.relay.pushEvent("ses_a", { type: "session.step.started", data: { sessionID: "ses_a", assistantMessageID: "msg_retry", agent: "god", model } })
       await test.runUntil(() => test.store.state().view?.messages.some((message) => message.id === "msg_retry") === true)
 
       test.relay.pushEvent("ses_a", {

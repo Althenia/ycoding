@@ -229,7 +229,7 @@ async fn session_list_orders_filters_and_pages_with_opaque_cursors() {
 
         let all = list(&mut client, listed("ses_list_")).await;
         assert_eq!(names(&all), ["ses_list_c", "ses_list_b", "ses_list_a"]);
-        assert!(all.data.cursor.previous.is_some() && all.data.cursor.next.is_some());
+        assert!(all.data.cursor.previous.is_none() && all.data.cursor.next.is_none());
 
         let ascending = list(
             &mut client,

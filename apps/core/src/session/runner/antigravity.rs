@@ -67,7 +67,11 @@ impl Local {
             .antigravity
             .as_ref()
             .ok_or_else(|| model_error(antigravity::Error::MissingExecutable))?;
-        source.catalog.executable_path().map_err(model_error)?;
+        source
+            .catalog
+            .executable_path()
+            .await
+            .map_err(model_error)?;
         let catalog = match source.catalog.selection(selection).await {
             Ok(catalog) => catalog,
             Err(antigravity::Error::CatalogUnavailable)
@@ -106,7 +110,6 @@ impl Local {
             return Err(model_error(antigravity::Error::ReselectionRequired));
         }
         let catalog = self.0.services.models.catalog();
-        let route = catalog.antigravity_route();
         if !catalog.uses_antigravity_cli(selection)
             || !catalog.provider_policy_allows(&selection.provider_id)
         {
@@ -123,11 +126,9 @@ impl Local {
             .map_err(host_error)?;
         let choice = linked.resolve(selection).map_err(model_error)?;
         host.capacity_for(
-            route,
             &linked,
             Some(authorized_executable.as_path()),
             selection,
-            choice.id,
             choice.slug,
             context,
         )
@@ -218,37 +219,6 @@ impl Local {
                         cwd.as_deref(),
                         context,
                         acp_run,
-                    )
-                    .await
-                {
-                    Ok(model) => model,
-                    Err(error) => {
-                        host.catalog.invalidate(&linked, &error);
-                        return Err(resolve_error(error));
-                    }
-                }
-            }
-            antigravity::Route::Headless => {
-                let reported_capacity = linked
-                    .capacity(choice.id)
-                    .filter(|&size| size > 0)
-                    .unwrap_or(crate::resources::config::DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS);
-                let effective_capacity = self.0.services.models.catalog().effective_context_window(
-                    &selection.provider_id,
-                    &selection.id,
-                    reported_capacity,
-                );
-                let headless_run = run.headless().await;
-                match host
-                    .headless(&linked, self.0.services.store.clone())
-                    .model(
-                        selection,
-                        choice.slug,
-                        effective_capacity,
-                        &linked.link,
-                        cwd.as_deref(),
-                        context,
-                        headless_run,
                     )
                     .await
                 {
@@ -365,6 +335,7 @@ impl AntigravityHost {
         let executable = self
             .catalog
             .executable_path()
+            .await
             .map_err(HostError::Antigravity)?;
         self.authorize_unconfined(&executable, context).await?;
         let linked = self
@@ -379,22 +350,14 @@ impl AntigravityHost {
         &self.catalog
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn capacity_for(
         &self,
-        route: antigravity::Route,
         catalog: &antigravity::LinkedCatalog,
         authorized_executable: Option<&std::path::Path>,
         selection: &schema::Ref,
-        choice_id: &str,
         slug: &str,
         context: &Context,
     ) -> Result<i64, HostError> {
-        if route == antigravity::Route::Headless
-            && let Some(size) = catalog.capacity(choice_id).filter(|&size| size > 0)
-        {
-            return Ok(size);
-        }
         if authorized_executable != Some(catalog.executable.as_path()) {
             self.authorize_unconfined(&catalog.executable, context)
                 .await?;
@@ -411,19 +374,6 @@ impl AntigravityHost {
             catalog.executable.clone(),
             self.runtime.clone(),
             self.policy.clone(),
-        )
-    }
-
-    fn headless(
-        &self,
-        catalog: &antigravity::LinkedCatalog,
-        store: crate::session::store::Service,
-    ) -> antigravity::headless::Host {
-        antigravity::headless::Host::new(
-            catalog.executable.clone(),
-            self.runtime.clone(),
-            self.policy.clone(),
-            store,
         )
     }
 }

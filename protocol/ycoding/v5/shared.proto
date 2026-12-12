@@ -39,6 +39,12 @@ enum ProviderRequest_ModelSpend_costProvenance {
   PROVIDERREQUEST_MODELSPEND_COSTPROVENANCE_CURRENT_CATALOG = 2 [(ycoding.v5.domain_label) = "current_catalog"];
 }
 
+enum ProviderRequest_Summary_scope {
+  PROVIDERREQUEST_SUMMARY_SCOPE_SESSION = 1 [(ycoding.v5.domain_label) = "session"];
+  PROVIDERREQUEST_SUMMARY_SCOPE_FAMILY = 2 [(ycoding.v5.domain_label) = "family"];
+  PROVIDERREQUEST_SUMMARY_SCOPE_BACKEND = 3 [(ycoding.v5.domain_label) = "backend"];
+}
+
 enum ProviderRequest_Summary_latestInvalidation {
   PROVIDERREQUEST_SUMMARY_LATESTINVALIDATION_FIRST_REQUEST = 1 [(ycoding.v5.domain_label) = "first-request"];
   PROVIDERREQUEST_SUMMARY_LATESTINVALIDATION_COMPACTION_RESET = 2 [(ycoding.v5.domain_label) = "compaction-reset"];
@@ -281,6 +287,7 @@ message ProviderRequest_Summary {
   optional ProviderRequest_Summary_latestInvalidation latestInvalidation = 10;
   optional LosslessString latestNamespace = 11 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.Summary" utf16_min: 8 utf16_max: 8 }];
   optional ProviderRequest_Timing latestTiming = 12;
+  optional ProviderRequest_Summary_scope scope = 13;
 }
 
 message ProviderRequest_Summary_models {

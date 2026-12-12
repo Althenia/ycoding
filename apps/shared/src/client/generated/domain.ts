@@ -27,6 +27,11 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "1": "recorded",
     "2": "current_catalog",
   },
+  "ycoding.v5.ProviderRequest_Summary_scope": {
+    "1": "session",
+    "2": "family",
+    "3": "backend",
+  },
   "ycoding.v5.ProviderRequest_Summary_latestInvalidation": {
     "1": "first-request",
     "2": "compaction-reset",

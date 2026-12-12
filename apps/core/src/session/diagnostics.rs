@@ -55,26 +55,55 @@ impl Service {
         }
         Ok(history)
     }
+    /// Diagnostics at the Session's own revert boundary, read from one snapshot.
+    pub fn current_diagnostics(
+        &self,
+        id: &session::Id,
+        activity: &crate::generation_activity::Service,
+    ) -> Result<Option<cache_diagnostics::Info>, Error> {
+        let snapshot = self.client.snapshot()?;
+        let Some(row) =
+            snapshot.get::<ycoding_store::session::SessionTable>(&key(id.as_lossless()))?
+        else {
+            return Ok(None);
+        };
+        let boundary = row
+            .revert
+            .as_ref()
+            .map(|revert| revert.domain())
+            .transpose()?
+            .map(|revert: ycoding_schema::session_revert::Revert| revert.message_id);
+        diagnostics_in(&snapshot, id, boundary.as_ref(), activity)
+    }
+
     pub fn diagnostics(
         &self,
         id: &session::Id,
         boundary: Option<&session_message::Id>,
         activity: &crate::generation_activity::Service,
     ) -> Result<Option<cache_diagnostics::Info>, Error> {
-        let snapshot = self.client.snapshot()?;
-        let mut diagnostics = read(&snapshot, id, boundary)?.map(|step| step.info);
-        if boundary.is_none()
-            && let Some(diagnostics) = &mut diagnostics
-            && let Some(live) = active_speed(&snapshot, id, activity)?
-        {
-            diagnostics.generation_speed = Some(live);
-        }
-        Ok(diagnostics)
+        diagnostics_in(&self.client.snapshot()?, id, boundary, activity)
     }
 
     pub fn step_diagnostics(&self, id: &session::Id) -> Result<Option<StepDiagnostics>, Error> {
         read(&self.client.snapshot()?, id, None)
     }
+}
+
+fn diagnostics_in(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    boundary: Option<&session_message::Id>,
+    activity: &crate::generation_activity::Service,
+) -> Result<Option<cache_diagnostics::Info>, Error> {
+    let mut diagnostics = read(snapshot, id, boundary)?.map(|step| step.info);
+    if boundary.is_none()
+        && let Some(diagnostics) = &mut diagnostics
+        && let Some(live) = active_speed(snapshot, id, activity)?
+    {
+        diagnostics.generation_speed = Some(live);
+    }
+    Ok(diagnostics)
 }
 
 pub(crate) fn active_speed(

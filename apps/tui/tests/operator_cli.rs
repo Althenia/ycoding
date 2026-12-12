@@ -51,3 +51,46 @@ fn api_help_and_invalid_requests_do_not_start_the_tui() {
         assert!(stderr.contains(expected), "{stderr}");
     }
 }
+
+#[test]
+fn help_lists_update_and_a_missing_starting_directory_is_named() {
+    let help = cli(&["--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8_lossy(&help.stdout)
+            .contains("ycoding update [--version <version>] [--force]")
+    );
+
+    let update = cli(&["update", "--help"]);
+    assert!(update.status.success());
+    let usage = String::from_utf8_lossy(&update.stdout);
+    for expected in [
+        "Usage: ycoding update",
+        "--version <version>",
+        "-f, --force",
+    ] {
+        assert!(usage.contains(expected), "{usage}");
+    }
+
+    let directory = std::env::temp_dir().join(format!("ycoding-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("notes.txt"), "file").unwrap();
+    for (argument, expected) in [
+        (
+            "meeting",
+            "\"meeting\" is not a ycoding command or an existing directory",
+        ),
+        ("notes.txt", "\"notes.txt\" is not a directory"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
+            .arg(argument)
+            .current_dir(&directory)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

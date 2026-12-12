@@ -57,7 +57,10 @@ pub async fn evict(
     let (directory, workspace) = invocation
         .location_key_async(request.query.location.as_ref())
         .await?;
-    core.locations.evict(&directory, workspace.as_ref())?;
+    let locations = core.locations.clone();
+    ycoding_core::exec::spawn_blocking(move || locations.evict(&directory, workspace.as_ref()))
+        .await
+        .map_err(|_| Failure::Unavailable("Location eviction worker failed".into()))??;
     Ok(v5::DebugLocationEvictResult { data: v5::Empty {} })
 }
 

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { declarationsWhere, parseStylesheet, readStylesheet, type Declarations, type Stylesheet } from "../../styles/css-rules"
 import { readReviewItems, type AssistantPart, type PendingRequestView, type SessionView } from "../projection"
 import { parseSessionStatus, readSessionInfo, type SessionInfoView } from "../store"
-import { sessionStateChips } from "../view-model"
+import { relayCloseText, sessionStateChips } from "../view-model"
 import { partKey, toolPartExpanded } from "./conversation"
 import { notificationAge } from "./notifications"
 import {
@@ -122,6 +122,24 @@ describe("connection strip", () => {
       transportKind: "closed", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
     })
     expect(closed?.body).toBe("Connection error — Relay restarted · Last browser relay drop (1012)")
+  })
+
+  test.each([
+    ["EPOCH", "The relay ended this connection's epoch (EPOCH, no stage reported)"],
+    ["EPOCH:agent-lost", "The machine's connection to the relay was lost (EPOCH · agent-lost)"],
+    ["EPOCH:source-epoch-changed", "YCoding on the machine restarted (EPOCH · source-epoch-changed)"],
+    ["EPOCH:carrier-missing", "The relay ended this connection's epoch (EPOCH · carrier-missing)"],
+    ["LIMIT:budget-forward", "A relay limit was reached (LIMIT · budget-forward)"],
+  ])("states the relay close reason %p with its meaning and the reason received", (reason, text) => {
+    const drop = { code: 1012, reason }
+    const reconnecting = connectionStripView({
+      connection: { kind: "connecting" }, transportKind: "reconnecting", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
+    })
+    expect(reconnecting?.body).toBe(`Connecting — Opening the relay connection. · Last browser relay drop (1012): ${text}`)
+    const closed = connectionStripView({
+      connection: { kind: "error", message: relayCloseText(reason) }, transportKind: "closed", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
+    })
+    expect(closed?.body).toBe(`Connection error — ${text} · Last browser relay drop (1012)`)
   })
 
   test("offers nothing to retry before any device has reported", () => {

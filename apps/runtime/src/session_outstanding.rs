@@ -1,6 +1,7 @@
 use crate::{
     convert,
     dispatch::{Failure, Invocation},
+    session_list::index_failure,
 };
 use ycoding_core::session::outstanding;
 use ycoding_protocol::v5;
@@ -10,17 +11,8 @@ pub async fn read(
     request: v5::SessionOutstandingRequest,
 ) -> Result<v5::SessionOutstandingResult, Failure> {
     let core = invocation.core()?;
-    let active = core.execution.active();
-    let sessions = core.sessions.clone();
-    let orchestration = core.orchestration.clone();
-    let jobs = core.execution.jobs().clone();
-    let failures = request.query.failures.unwrap_or(false);
-    let found = ycoding_core::exec::spawn_blocking(move || {
-        outstanding::read(&sessions, &orchestration, &jobs, &active, failures)
-    })
-    .await
-    .map_err(|_| Failure::Unavailable("Session outstanding work unavailable".into()))?
-    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
+    let index = core.sessions.index_snapshot().map_err(index_failure)?;
+    let found = outstanding::read_from_snapshot(&index, request.query.failures.unwrap_or(false));
     let items = |ids: &std::collections::BTreeSet<_>| ids.iter().map(convert::wire).collect();
     Ok(v5::SessionOutstandingResult {
         waiting: Some(v5::SessionOutstandingResultWaiting {

@@ -665,20 +665,36 @@ impl Intelligence {
         lock(&self.states).insert(meeting_id.into(), json!({ "status": "analyzing" }));
         let (sender, receiver) = watch::channel(None);
         requests.running.insert(meeting_id.into(), receiver.clone());
-        drop(requests);
         let (this, id) = (self.clone(), meeting_id.to_owned());
-        crate::exec::spawn(async move {
-            let result = match crate::exec::spawn(this.clone().serve(id.clone())).await {
-                Ok(result) => result,
-                Err(_) => Err("Analysis task failed".into()),
+        let error_sender = sender.clone();
+        let task = async move {
+            let result = match crate::exec::try_spawn(this.clone().serve(id.clone())) {
+                Ok(handle) => match handle.await {
+                    Ok(result) => result,
+                    Err(_) => Err("Analysis task failed".into()),
+                },
+                Err(_) => Err("Analysis task overloaded".into()),
             };
             let mut requests = lock(&this.requests);
             requests.requests.remove(&id);
             requests.running.remove(&id);
             drop(requests);
             let _ = sender.send(Some(result));
-        })
-        .detach();
+        };
+        match crate::exec::try_spawn(task) {
+            Ok(handle) => {
+                handle.detach();
+                drop(requests);
+            }
+            Err(error) => {
+                requests.requests.remove(meeting_id);
+                requests.running.remove(meeting_id);
+                drop(requests);
+                self.fail(meeting_id, "Analysis task overloaded");
+                let _ = error_sender.send(Some(Err("Analysis task overloaded".into())));
+                tracing::warn!(meeting_id, error = %error, "meeting analysis dispatch rejected");
+            }
+        }
         Analysis(receiver)
     }
 

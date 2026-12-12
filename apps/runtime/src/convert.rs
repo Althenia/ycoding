@@ -718,6 +718,16 @@ pub fn provider_summary(
         "retry-fallback",
     ];
     Ok(v5::ProviderRequestSummary {
+        scope: summary
+            .scope
+            .as_ref()
+            .map(|value| match value.0.as_str() {
+                Some("session") => Ok(1),
+                Some("family") => Ok(2),
+                Some("backend") => Ok(3),
+                _ => Err(invalid()),
+            })
+            .transpose()?,
         logical: count(summary.logical),
         physical: count(summary.physical),
         helpers: count(summary.helpers),
@@ -1008,6 +1018,19 @@ mod tests {
         assert_eq!(timing.estimated_tokens, Some(12));
         assert_eq!(timing.estimated_generation_duration_ns, Some(2_000_000_000));
         assert!(timing.generated_tokens.is_none());
+    }
+
+    #[test]
+    fn usage_summary_wire_carries_its_aggregation_scope() {
+        use ycoding_core::ycoding_schema::{DomainDecode, parse_json, provider_request};
+        let wire = |scope: &str| {
+            let summary = provider_request::Summary::decode(&parse_json(&format!(r#"{{{scope}"logical":1,"physical":1,"helpers":0,"continued":0,"fallback":0,"tokens":{{"input":1,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}}}}"#)).unwrap()).unwrap();
+            super::provider_summary(&summary).unwrap().scope
+        };
+        assert_eq!(wire(r#""scope":"session","#), Some(1));
+        assert_eq!(wire(r#""scope":"family","#), Some(2));
+        assert_eq!(wire(r#""scope":"backend","#), Some(3));
+        assert_eq!(wire(""), None);
     }
 }
 

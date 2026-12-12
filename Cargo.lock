@@ -1540,7 +1540,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c19d81c636b0f47aa50041d25b02d9d8289a3319727a8051209f71bea10e89d6"
 dependencies = [
  "compio-buf",
- "compio-dispatcher",
  "compio-driver",
  "compio-fs",
  "compio-io",
@@ -1567,18 +1566,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "compio-dispatcher"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f0d298a8606024581cb0065a07d116065f1a4683a0b1826a9b87cc816b504c8"
-dependencies = [
- "compio-driver",
- "compio-runtime",
- "flume",
- "futures-channel",
-]
-
-[[package]]
 name = "compio-driver"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1592,7 +1579,9 @@ dependencies = [
  "crossbeam-queue",
  "flume",
  "futures-util",
+ "io-uring",
  "libc",
+ "linux-raw-sys 0.12.1",
  "mod_use",
  "once_cell",
  "pastey 0.2.3",
@@ -4663,6 +4652,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
@@ -11694,6 +11694,7 @@ name = "ycoding-core"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "arc-swap",
  "async-broadcast",
  "async-channel",
  "async-lock",
@@ -11845,6 +11846,7 @@ dependencies = [
 name = "ycoding-runtime"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-broadcast",
  "async-channel",
  "async-lock",

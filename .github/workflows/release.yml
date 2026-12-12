@@ -6,25 +6,20 @@ on:
       - v*
       - desktop-v*
       - web-v*
-    branches:
-      - main
-    paths:
-      - 'docs/releases/**'
   workflow_dispatch:
     inputs:
       version:
-        description: Release version without leading v (for example 0.7.0). Defaults to the newest shared release note. For prepare, an explicit version may also use a Desktop release note.
+        description: Release version without leading v (for example 0.7.0). Defaults to the newest shared release note.
         required: false
         default: ""
       target:
-        description: Release target. full checks the CLI, Desktop and Web; desktop checks Desktop only; web checks Web only; prepare caches the unsigned Apple Silicon executables on the default branch. Manual runs never publish or deploy.
+        description: Release target. full checks the CLI, Desktop and Web; desktop checks Desktop only; web checks Web only. Manual runs never publish or deploy.
         required: false
         type: choice
         options:
           - full
           - desktop
           - web
-          - prepare
         default: full
 
 concurrency:
@@ -40,12 +35,11 @@ env:
   REQUESTED_RELEASE_TARGET: ${{ inputs.target }}
   RELEASE_REF_NAME: ${{ github.ref_name }}
   RELEASE_REF_TYPE: ${{ github.ref_type }}
-  RELEASE_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
 
 jobs:
   release-target:
     name: resolve release target
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v') || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -66,7 +60,6 @@ jobs:
   verify-source:
     name: verify release source (${{ matrix.suite }})
     needs: release-target
-    if: needs.release-target.outputs.target != 'prepare'
     strategy:
       fail-fast: false
       matrix:
@@ -157,7 +150,7 @@ jobs:
 
       - name: Verify native release bootstrap
         if: matrix.suite == 'tui-runtime'
-        run: bun test --cwd script ./native-bootstrap.test.ts ./native-setup-release.test.ts ./runtime-receipt.test.ts
+        run: bun test --cwd script ./native-bootstrap.test.ts ./native-setup-release.test.ts ./runtime-receipt.test.ts ./macos-signing.test.ts
 
       - name: Setup Rust for native contracts
         id: native-rust
@@ -252,9 +245,13 @@ jobs:
   build-desktop-runtime:
     name: build Apple Silicon release packages
     needs: release-target
-    if: ${{ needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop' || needs.release-target.outputs.target == 'prepare' }}
+    if: ${{ needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop' }}
     runs-on: macos-26
     timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
     defaults:
       run:
         shell: bash
@@ -267,7 +264,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify release tag provenance
-        if: github.event_name == 'push' && needs.release-target.outputs.target != 'prepare'
+        if: github.event_name == 'push'
         run: bash script/release-version.sh --verify-tag
 
       - name: Resolve release version
@@ -277,6 +274,7 @@ jobs:
         run: test "$(uname -s)-$(uname -m)" = Darwin-arm64
 
       - name: Setup Rust
+        id: rust
         uses: ./.github/actions/setup-rust
         with:
           sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
@@ -284,48 +282,6 @@ jobs:
           sccache-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
           cache-profile: release
           components: ""
-
-      - name: Resolve unsigned Apple Silicon build identity
-        id: native-key
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          source="$(git rev-parse HEAD)"
-          test "$source" = "$GITHUB_SHA"
-          git diff --quiet HEAD --
-          test "$YCODING_VERSION" = "$RELEASE_VERSION"
-          toolchain="$(RECEIPT_PROFILE=release bash script/runtime-receipt.sh identity)"
-          digest=$(printf '%s\0' "$source" "$RELEASE_VERSION" "$YCODING_CHANNEL" "$toolchain" \
-            "${MACOSX_DEPLOYMENT_TARGET:-}" "${SDKROOT:-}" | shasum -a 256 | cut -d' ' -f1)
-          printf 'key=macos-arm64-unsigned-release-v2-%s\n' "$digest" >> "$GITHUB_OUTPUT"
-
-      - name: Restore prepared Apple Silicon executables
-        id: native-cache
-        if: steps.native-key.outcome == 'success'
-        continue-on-error: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/ycoding-runtime
-            ${{ runner.temp }}/ycoding-chrome-host
-            ${{ runner.temp }}/launchers/ycoding-desktop
-            ${{ runner.temp }}/launchers/ycoding-tui
-          key: ${{ steps.native-key.outputs.key }}
-
-      - name: Check prepared Apple Silicon executables
-        id: prepared
-        if: steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'
-        run: |
-          set -euo pipefail
-          for name in ycoding-runtime ycoding-chrome-host launchers/ycoding-desktop launchers/ycoding-tui; do
-            file="$RUNNER_TEMP/$name"
-            if [[ ! -s "$file" || ! -f "$file" || -L "$file" || ! -x "$file" ]] || [[ $(lipo -archs "$file") != arm64 ]]; then
-              echo "::warning::The exact unsigned cache has an invalid $name; compiling instead."
-              exit 0
-            fi
-          done
-          echo "Exact unsigned cache hit: reusing the native executables. No Cargo timings for this run."
-          echo 'usable=true' >> "$GITHUB_OUTPUT"
 
       - name: Compile Apple Silicon release runtime
         id: compile-runtime
@@ -363,7 +319,7 @@ jobs:
           install -m 755 "$target/release/ycoding-chrome-host" "$RUNNER_TEMP/ycoding-chrome-host"
 
       - name: Upload release build timings
-        if: steps.compile-runtime.outcome == 'success' && (needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop')
+        if: steps.compile-runtime.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-runtime-timings-${{ github.run_attempt }}
@@ -376,25 +332,24 @@ jobs:
         uses: ./.github/actions/sccache-stats
 
       - name: Compile native release launchers
-        if: steps.prepared.outputs.usable != 'true'
         env:
           RELEASE_TARGET: ${{ needs.release-target.outputs.target }}
         run: |
           set -euo pipefail
           release=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path Cargo.toml | jq -er .target_directory)/release
           packages=()
-          if [[ "$RELEASE_TARGET" == desktop || "$RELEASE_TARGET" == prepare ]]; then
+          if [[ "$RELEASE_TARGET" == desktop ]]; then
             packages+=(-p ycoding-desktop --bin ycoding-desktop)
           fi
-          if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
+          if [[ "$RELEASE_TARGET" == full ]]; then
             packages+=(-p ycoding-tui --bin ycoding-tui)
           fi
           cargo build --locked --release --manifest-path Cargo.toml "${packages[@]}"
           mkdir -p "$RUNNER_TEMP/launchers"
-          if [[ "$RELEASE_TARGET" == desktop || "$RELEASE_TARGET" == prepare ]]; then
+          if [[ "$RELEASE_TARGET" == desktop ]]; then
             install -m 755 "$release/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-desktop"
           fi
-          if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
+          if [[ "$RELEASE_TARGET" == full ]]; then
             install -m 755 "$release/ycoding-tui" "$RUNNER_TEMP/launchers/ycoding-tui"
           fi
 
@@ -407,36 +362,22 @@ jobs:
           runtime="$RUNNER_TEMP/ycoding-runtime"
           test "$(lipo -archs "$runtime")" = arm64
           test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
-          if [[ "$RELEASE_TARGET" == desktop || "$RELEASE_TARGET" == prepare ]]; then
+          if [[ "$RELEASE_TARGET" == desktop ]]; then
             desktop="$RUNNER_TEMP/launchers/ycoding-desktop"
             test "$(lipo -archs "$desktop")" = arm64
             digest=$(shasum -a 256 < "$desktop" | cut -d' ' -f1)
             printf 'desktop-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           fi
-          if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
+          if [[ "$RELEASE_TARGET" == full ]]; then
             tui="$RUNNER_TEMP/launchers/ycoding-tui"
             test "$(lipo -archs "$tui")" = arm64
             test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"
           fi
 
-      - name: Save prepared Apple Silicon executables
-        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && needs.release-target.outputs.target == 'prepare'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/ycoding-runtime
-            ${{ runner.temp }}/ycoding-chrome-host
-            ${{ runner.temp }}/launchers/ycoding-desktop
-            ${{ runner.temp }}/launchers/ycoding-tui
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-
       - name: Install Bun
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
         uses: ./.github/actions/install-bun
 
       - name: Import macOS signing identity
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
         env:
           YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}
           YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}
@@ -465,14 +406,13 @@ jobs:
 
       - name: Sign and stage Apple Silicon release runtime
         id: runtime
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
         run: |
           set -euo pipefail
           runtime="$RUNNER_TEMP/runtime-signing/ycoding-runtime"
           requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"'
           mkdir "$RUNNER_TEMP/runtime-signing"
           install -m 755 "$RUNNER_TEMP/ycoding-runtime" "$runtime"
-          codesign --sign 9dd524184b0db949ffac7f0ada0ae860ac7f5f85 --force --timestamp=none --identifier app.ycoding.runtime "$runtime"
+          /bin/sh script/macos-signing.sh sign runtime "$runtime"
           codesign --verify --strict -R "$requirement" "$runtime"
           test "$(lipo -archs "$runtime")" = arm64
           test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
@@ -481,19 +421,19 @@ jobs:
           codesign --verify --strict -R "$requirement" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
           digest=$(shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json" | cut -d' ' -f1)
           printf 'receipt-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          host="$RUNNER_TEMP/release-runtime/ycoding-chrome-host"
+          mkdir -p "$RUNNER_TEMP/chrome-host"
+          host="$RUNNER_TEMP/chrome-host/ycoding-chrome-host"
           install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"
-          codesign --sign 9dd524184b0db949ffac7f0ada0ae860ac7f5f85 --force --timestamp=none --identifier app.ycoding.chrome-host "$host"
+          /bin/sh script/macos-signing.sh sign chrome-host "$host"
           codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"9dd524184b0db949ffac7f0ada0ae860ac7f5f85\"" "$host"
 
       - name: Upload Apple Silicon release runtime
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-runtime-darwin-arm64-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/release-runtime/ycoding-runtime
-            ${{ runner.temp }}/release-runtime/ycoding-chrome-host
+            ${{ runner.temp }}/chrome-host/ycoding-chrome-host
             ${{ runner.temp }}/release-runtime/receipt.json
           compression-level: 0
           if-no-files-found: error
@@ -509,14 +449,14 @@ jobs:
           staging="dist/release-bin/darwin-arm64"
           mkdir -p "$staging"
           install -m 755 "$RUNNER_TEMP/launchers/ycoding-tui" "$staging/ycoding"
-          codesign --sign "$YCODING_MACOS_SIGNING_SHA1" --force --timestamp=none --identifier app.ycoding.cli "$staging/ycoding"
+          /bin/sh script/macos-signing.sh sign cli "$staging/ycoding"
           RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 \
             bash script/runtime-receipt.sh verify "$RUNNER_TEMP/release-runtime" "$staging/ycoding-runtime"
           codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"
-          install -m 755 "$RUNNER_TEMP/release-runtime/ycoding-chrome-host" "$staging/ycoding-chrome-host"
+          install -m 755 "$RUNNER_TEMP/chrome-host/ycoding-chrome-host" "$staging/ycoding-chrome-host"
           codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-chrome-host"
           bun script/chrome-extension.ts "$staging"
-          bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app" "$YCODING_MACOS_SIGNING_SHA1"
+          bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app"
 
       - name: Create and validate native archive
         if: needs.release-target.outputs.target == 'full'
@@ -534,7 +474,7 @@ jobs:
           executable="$(bun script/release-archive.ts executable darwin-arm64 "$RELEASE_VERSION")"
           cmp "$payload/$executable" dist/release-bin/darwin-arm64/ycoding
           cmp "$payload/ycoding-runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
-          cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/release-runtime/ycoding-chrome-host"
+          cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/chrome-host/ycoding-chrome-host"
           codesign --verify --strict -R "=identifier \"app.ycoding.cli\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/$executable"
           codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/ycoding-runtime"
           codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/ycoding-chrome-host"
@@ -621,7 +561,7 @@ jobs:
           retention-days: 7
 
       - name: Remove macOS signing keychain
-        if: always() && (needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop')
+        if: always()
         run: |
           set -euo pipefail
           keychain="$RUNNER_TEMP/ycoding-signing.keychain-db"
@@ -634,6 +574,14 @@ jobs:
             rm -f "$saved"
           fi
           if [ -e "$keychain" ]; then security delete-keychain "$keychain"; fi
+
+      - name: Save release dependencies
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        uses: ./.github/actions/setup-rust/save
+        with:
+          cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
+          cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
+          build-succeeded: ${{ steps.compile-runtime.outcome == 'success' }}
 
   finalize-release:
     name: finalize release archives and checksums

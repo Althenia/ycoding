@@ -13,6 +13,7 @@ use ycoding_core::resources::{agent, memory};
 use ycoding_core::session::{
     autonomy,
     helper_generation::{Dependencies, Generate},
+    index::Live,
     prediction, prompt_generator,
     snapshot::GitSnapshots,
     store::Service as SessionStore,
@@ -890,7 +891,9 @@ impl Locations {
             service: self.0.review.clone(),
             limit: self.0.configuration.guardrails.limits.reviews as usize,
         };
-        Ok(Forms::new(authority, publisher).with_reviews(review))
+        let forms = Forms::new(authority, publisher).with_reviews(review);
+        forms.bind_live(self.0.sessions.live_source(Live::Waiting));
+        Ok(forms)
     }
 
     pub(crate) fn close(&self) -> Result<(), Failure> {
@@ -1667,6 +1670,11 @@ impl Locations {
             reviews,
             loaded: 0,
         };
+        let waiting = || self.0.sessions.live_source(Live::Waiting);
+        services.permissions.bind_live(waiting());
+        services.questions.bind_live(waiting());
+        services.forms.bind_live(waiting());
+        services.guardrails.bind_live(waiting());
         if let Some(prepared) = prepared {
             let composed = self
                 .0

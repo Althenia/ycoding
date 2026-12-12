@@ -273,6 +273,15 @@ type Owner = {
 
 const deliveryOrdinalField = FrameSchema.fields.find((field) => field.localName === "deliveryOrdinal")!
 const neverWritten = new WeakSet<RemoteRequestOutcome>()
+// Track rejection reasons that name a lost or replaced machine connection rather than the Session.
+const agentReasons: ReadonlySet<string> = new Set([
+  "agent-unavailable",
+  "agent-lost",
+  "source-epoch-changed",
+  "agent offline",
+  "agent disconnected",
+  "epoch changed",
+])
 const noCloseCode = 1006
 const resendWaitMs = 10_000
 
@@ -625,18 +634,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             entry.resolve({ status: "failed", error })
             continue
           }
-          entry.resolve({
-            status: "failed",
-            error: {
-              code: record.code ?? (
-                entry.operation === "session.deleteMessage" &&
-                  decision.payload.typeName === "ycoding.v5.InvalidRequestError" && record.kind === "subagent_read_only"
-                  ? "subagent_read_only"
-                  : failureCode(decision.payload.typeName, record.kind)
-              ),
-              message: record.message ?? record._tag ?? "The device rejected the request",
-            },
-          })
+          const error: RemoteError = {
+            code: record.code ?? (
+              entry.operation === "session.deleteMessage" &&
+                decision.payload.typeName === "ycoding.v5.InvalidRequestError" && record.kind === "subagent_read_only"
+                ? "subagent_read_only"
+                : failureCode(decision.payload.typeName, record.kind)
+            ),
+            message: record.message ?? record._tag ?? "The device rejected the request",
+          }
+          entry.resolve(decision.payload.typeName === Connector_ErrorSchema.typeName && error.code === "outcome_unknown"
+            ? { status: "unknown", error } : { status: "failed", error })
           continue
         }
         if (entry.operation === "session.attachment.read") {
@@ -998,7 +1006,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           trackEvent.code === MOQ_REQUEST_ERROR_UNAUTHORIZED
             ? "unauthorized"
             : trackEvent.code === MOQ_REQUEST_ERROR_DOES_NOT_EXIST
-              ? "not_found"
+              ? agentReasons.has(trackEvent.reason) ? "agent_unavailable" : "not_found"
               : "internal_error"
         pending.resolve({
           status: "failed",

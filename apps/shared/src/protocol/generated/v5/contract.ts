@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "bbf03e6c2cebb34b9c1fede428225f0f71ca9cde14af401420e7927b4b7077e8"
+export const CONTRACT_DIGEST = "aede7e68d9b5da13e0ca80b4bca6693f0fd548f67f64533ac7531a937ea33a82"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -3002,6 +3002,14 @@ export const messages = {
         required: false,
         repeated: false,
         target: "ycoding.v5.ProviderRequest_Timing",
+      },
+      {
+        tag: 13,
+        name: "scope",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.ProviderRequest_Summary_scope",
       },
     ],
   },
@@ -85351,6 +85359,7 @@ export const enums = {
   "ycoding.v5.ServiceUnavailableError__tag": [1],
   "ycoding.v5.InvalidCursorError__tag": [1],
   "ycoding.v5.ProviderRequest_ModelSpend_costProvenance": [1, 2],
+  "ycoding.v5.ProviderRequest_Summary_scope": [1, 2, 3],
   "ycoding.v5.ProviderRequest_Summary_latestInvalidation": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
   "ycoding.v5.ProviderRequest_Report_group": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
   "ycoding.v5.ProviderRequest_ReportDimensionsValue1_group": [1],

@@ -33,6 +33,8 @@ Prompt, command and skill submissions stay accepted while offline, reconnecting 
 
 Reopen, close, offline hold/wake and same-device reconnect transitions batch state updates atomically and retain last-confirmed rail, carousel, catalog, team, todo, workspace, MCP App, interaction and captured-change state while revalidating in the background.
 
+The store's `live` state (`loading`, `live`, `recovering`, `unavailable`, a `verified` flag and the observed cause) owns selected-Session recovery. One subscription attempt runs per connection and selection; a lost track, a reconnect, the machine's `status` frame or `inventoryInvalidated` resumes a recovering Session, and a refusal that names the Session (`not_found`, `unauthorized`, `forbidden`, `session_not_allowed`) waits for `inventoryInvalidated` or a reopen. Nothing polls while the machine is away. The transport settles a typed `AGENT_UNAVAILABLE` at once (offline reporting depends on it), settles a typed `OUTCOME_UNKNOWN` as unknown without replay, and never repeats a read a dropped connection cut off: an older connector closes the connection on an operation it does not know. Run `bun test src/remote/recovery.test.ts src/remote/transport-resend.test.ts src/remote/store.test.ts` after changing this lifecycle.
+
 ## Fatal records
 
 `src/boot.tsx` and `src/lib/crash.ts` record a failed start (`boot`) or an unhandled root render failure (`root_render`) as a bounded, fixed-field entry under `localStorage["ycoding.crash"]`, once per page load, and rethrow the original error. Never store an error message, stack, URL, route or payload there, and never record an error an inner boundary handled. Run `bun test src/boot.test.tsx`; the record's contract is in [Crash records](../../docs/runtime.md#crash-records).

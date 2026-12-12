@@ -184,7 +184,7 @@ test("a connector without task costs states the update in Tokens and Cost, never
   const base: TeamSubagent = { sessionID: "ses_child", parentID: "ses_root", description: "Task", state: "running", revision: 1, updatedAt: 1, cacheHitRatio: 0.5 }
   const slots = usageSlots(base, { accountingUnsupported: true })
   expect(slots.map((slot) => [slot.label, slot.state, slot.value])).toEqual([
-    ["Tokens (inclusive)", "unsupported", "Update YCoding"], ["Cost (inclusive)", "unsupported", "Update YCoding"], ["Context", "unreported", "—"], ["Cache", "value", "50% hit"],
+    ["Tokens (inclusive)", "unsupported", "Update YCoding"], ["Cost (inclusive)", "unsupported", "Update YCoding"], ["Context", "unreported", "—"], ["Step cache", "value", "50% hit"],
   ])
   expect(usageSlots(base, { accountingUnsupported: true, loading: true }).map((slot) => slot.state)).toEqual(["unsupported", "unsupported", "loading", "value"])
   expect(usageSlots(base, { loading: true }).slice(0, 2).map((slot) => slot.state)).toEqual(["loading", "loading"])

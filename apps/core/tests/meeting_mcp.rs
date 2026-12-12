@@ -44,7 +44,7 @@ impl Server {
             ..Wiki::default()
         }));
         let shared = state.clone();
-        let task = ycoding_core::exec::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             let mut connections = JoinSet::new();
             loop {
                 let incoming = if connections.is_empty() {
@@ -61,7 +61,7 @@ impl Server {
                 };
                 let (mut stream, _) = incoming.unwrap();
                 let wiki = shared.clone();
-                connections.spawn(async move { serve(&mut stream, wiki).await });
+                connections.spawn_local(async move { serve(&mut stream, wiki).await });
             }
         });
         Self { url, state, task }

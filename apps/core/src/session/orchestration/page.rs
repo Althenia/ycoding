@@ -3,11 +3,15 @@ use super::{
     view::task_from_row,
 };
 use crate::session::key;
+use std::ops::Bound;
 use ycoding_schema::{
     session,
     session_orchestration::{Direction, ListAnchor, ListRank, State, Summary, Task},
 };
-use ycoding_store::session::SessionTable;
+use ycoding_store::{
+    IndexOrder, IndexQuery,
+    session::{SessionTable, TaskTable},
+};
 
 const PAGE_SIZE: usize = 10;
 const PINNED_RANK: u8 = 5;
@@ -29,11 +33,36 @@ impl Service {
         limit: Option<usize>,
         cursor: Option<&ListAnchor>,
     ) -> Result<Listing, Error> {
-        self.require_session(parent_id)?;
         let limit = limit.unwrap_or(PAGE_SIZE).min(PAGE_SIZE);
         let snapshot = self.sessions.client.snapshot()?;
-        let mut entries = self
-            .children(parent_id)?
+        if snapshot
+            .get::<SessionTable>(&key(parent_id.as_lossless()))?
+            .is_none()
+        {
+            return Err(Error::SessionNotFound(parent_id.clone()));
+        }
+        let prefix = key(parent_id.as_lossless());
+        let mut after = None;
+        let mut children = Vec::new();
+        loop {
+            let page = snapshot.index_range::<TaskTable>(
+                "session_task_parent_state_updated_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: after.as_ref(),
+                    limit: 128,
+                },
+            )?;
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|entry| entry.cursor.clone());
+            children.extend(page.into_iter().map(|entry| entry.record));
+        }
+        let mut entries = children
             .iter()
             .map(|row| {
                 let mut task = task_from_row(row)?;

@@ -810,6 +810,14 @@ async fn relay_close_before_ready_reports_handshake_failure_and_reconnects() {
 }
 
 #[compio::test]
+async fn relay_silent_before_ready_reports_handshake_timeout_and_reconnects() {
+    assert_eq!(
+        relay_retry_message(FirstConnection::WithholdReady).await,
+        "The relay did not complete the Remote handshake in time; retrying."
+    );
+}
+
+#[compio::test]
 async fn relay_upgrade_refusal_reports_unavailable_and_reconnects() {
     assert_eq!(
         relay_retry_message(FirstConnection::RefuseUpgrade).await,
@@ -1313,6 +1321,83 @@ async fn connection_epoch_and_input_byte_limits_reject_before_domain_dispatch() 
         connector.shutdown().await.unwrap();
         relay.shutdown().await;
     }
+}
+
+#[compio::test]
+async fn a_forged_relay_context_settles_alone_before_dispatch_and_the_connection_keeps_serving() {
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let (control, connector, _) = setup(test_dispatcher(), access(&relay, None)).await;
+    let opening = relay.opening().await;
+    wait_state(&control, State::On).await;
+    let context = v5::McpEventsRequestContext {
+        request_id: text("relay-frame-7"),
+        principal: v5::McpEventsRequestContextPrincipal {
+            owner_id: text("owner-a"),
+            device_id: text("device-a"),
+            client_id: text("client-a"),
+        },
+        epoch: text("epoch-forged"),
+    }
+    .encode_to_vec();
+    let mut payload = v5::SessionPromptRequestPayload {
+        text: text("hello"),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    payload.push(0x42);
+    prost::encoding::encode_varint(context.len() as u64, &mut payload);
+    payload.extend(context);
+    let params = v5::SessionPromptRequestParams {
+        session_id: text("ses_forged"),
+    }
+    .encode_to_vec();
+    let mut forged = vec![0x0a];
+    prost::encoding::encode_varint(params.len() as u64, &mut forged);
+    forged.extend(params);
+    forged.push(0x12);
+    prost::encoding::encode_varint(payload.len() as u64, &mut forged);
+    forged.extend(payload);
+    let id = opening
+        .request(
+            operation("session.prompt").operation_id,
+            session_scope("ses_forged"),
+            forged,
+        )
+        .await;
+    let frame = relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == id)).await;
+    let Some(v5::frame::Body::Result(result)) = frame.body else {
+        unreachable!()
+    };
+    let Some(v5::result::Outcome::Error(error)) = result.outcome else {
+        panic!("a forged relay context was admitted");
+    };
+    assert_eq!(error.type_name, v5::ConnectorError::full_name());
+    assert_eq!(
+        decode_strict::<v5::ConnectorError>(&error.payload)
+            .unwrap()
+            .code,
+        v5::ConnectorErrorCode::UnknownOperation as i32
+    );
+    let id = opening
+        .request(
+            operation("workspace.list").operation_id,
+            machine(),
+            v5::WorkspaceListRequest {
+                payload: Default::default(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    let frame = relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == id)).await;
+    let Some(v5::frame::Body::Result(result)) = frame.body else {
+        unreachable!()
+    };
+    assert!(matches!(
+        result.outcome,
+        Some(v5::result::Outcome::Success(_))
+    ));
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[compio::test]

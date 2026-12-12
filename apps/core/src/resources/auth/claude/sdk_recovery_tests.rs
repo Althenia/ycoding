@@ -1111,9 +1111,12 @@ async fn claude_mid_tool_steer_reopens_on_canonical_history_with_tool_result_and
     ))
     .unwrap();
     let history = lowered["history"].as_array().unwrap();
-    let prompt = crate::resources::acp::current_user_prompt(history, &[1], |message| {
-        message["text"].as_str().map(str::to_owned)
-    })
+    let prompt = crate::resources::acp::current_user_prompt(
+        history,
+        &[1],
+        |message| message["text"].as_str().map(str::to_owned),
+        usize::MAX,
+    )
     .expect("mid-tool steer history should construct a fresh-session reopen prompt");
     assert!(prompt.contains("toolu_read"), "{prompt}");
     assert!(prompt.contains("readme contents"), "{prompt}");

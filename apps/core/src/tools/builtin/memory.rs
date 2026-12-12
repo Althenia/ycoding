@@ -74,7 +74,11 @@ impl Tool for Memory {
                 "knowledge" => Scope::Knowledge,
                 _ => return Err(Failure::message("Invalid memory scope.")),
             };
-            let status = self.service.status(scope).map_err(memory_failure)?;
+            let service = self.service.clone();
+            let status = crate::exec::spawn_blocking(move || service.status(scope))
+                .await
+                .map_err(|_| memory_failure(memory::Error::Unavailable))?
+                .map_err(memory_failure)?;
             if !status.enabled && action != "status" {
                 return Err(Failure::message("Workspace memory is disabled."));
             }
@@ -198,34 +202,60 @@ impl Tool for Memory {
             };
             let mut changed = None;
             let result = match action.as_str() {
-                "list" => self
-                    .service
-                    .list_at(&status, number(input, "limit")?, number(input, "offset")?)
-                    .map(listing_output),
+                "list" => {
+                    let service = self.service.clone();
+                    let status = status.clone();
+                    let limit = number(input, "limit")?;
+                    let offset = number(input, "offset")?;
+                    crate::exec::spawn_blocking(move || {
+                        service.list_at(&status, limit, offset).map(listing_output)
+                    })
+                    .await
+                    .unwrap_or(Err(memory::Error::Unavailable))
+                }
                 "search" => {
+                    let service = self.service.clone();
+                    let status = status.clone();
                     let query = text(input, "query")?;
                     let type_ = optional_text(input, "type")?;
                     let tag = optional_text(input, "tag")?;
-                    self.service
-                        .search_at(
-                            &status,
-                            memory::Search {
-                                query: &query,
-                                limit: number(input, "limit")?,
-                                type_: type_.as_deref(),
-                                tag: tag.as_deref(),
-                            },
-                        )
-                        .map(search_output)
+                    let limit = number(input, "limit")?;
+                    crate::exec::spawn_blocking(move || {
+                        service
+                            .search_at(
+                                &status,
+                                memory::Search {
+                                    query: &query,
+                                    limit,
+                                    type_: type_.as_deref(),
+                                    tag: tag.as_deref(),
+                                },
+                            )
+                            .map(search_output)
+                    })
+                    .await
+                    .unwrap_or(Err(memory::Error::Unavailable))
                 }
-                "read" => self
-                    .service
-                    .read_at(&status, &text(input, "id")?)
-                    .map(read_output),
-                "trash" => self
-                    .service
-                    .trash(scope, number(input, "limit")?, number(input, "offset")?)
-                    .map(trash_output),
+                "read" => {
+                    let service = self.service.clone();
+                    let status = status.clone();
+                    let id = text(input, "id")?;
+                    crate::exec::spawn_blocking(move || {
+                        service.read_at(&status, &id).map(read_output)
+                    })
+                    .await
+                    .unwrap_or(Err(memory::Error::Unavailable))
+                }
+                "trash" => {
+                    let service = self.service.clone();
+                    let limit = number(input, "limit")?;
+                    let offset = number(input, "offset")?;
+                    crate::exec::spawn_blocking(move || {
+                        service.trash(scope, limit, offset).map(trash_output)
+                    })
+                    .await
+                    .unwrap_or(Err(memory::Error::Unavailable))
+                }
                 "write" => {
                     let expected = optional_text(input, "expectedDigest")?;
                     self.service
@@ -266,7 +296,12 @@ impl Tool for Memory {
                     )
                     .await
                     .map(lifecycle_output),
-                "review" => self.service.review(scope).map(review_output),
+                "review" => {
+                    let service = self.service.clone();
+                    crate::exec::spawn_blocking(move || service.review(scope).map(review_output))
+                        .await
+                        .unwrap_or(Err(memory::Error::Unavailable))
+                }
                 "template" => memory::templates::by_kind(&text(input, "kind")?)
                     .map(template_output)
                     .ok_or(memory::Error::InvalidConcept),

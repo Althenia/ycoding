@@ -21,11 +21,23 @@ use ycoding_store::{
         self, UsageFamily, UsageHint, UsagePrice, UsageRepresentative, UsageSession,
         UsageStageFence, UsageStagePage, UsageTask,
     },
-    resources::{CredentialTable, RequestTable, UsageAnalyticsRequestTable},
-    session::{AdmissionReceiptTable, EventTable, MessageTable, SessionTable, TaskTable},
+    resources::{RequestTable, UsageAnalyticsRequestTable},
+    session::{AdmissionReceiptTable, MessageTable, SessionTable, TaskTable},
     tuple_key,
     usage_cells::UnpricedTable,
 };
+
+pub const USAGE_SOURCE_TABLES: &[&str] = &[
+    RequestTable::NAME,
+    UsageAnalyticsRequestTable::NAME,
+    ycoding_store::usage_cells::CellTable::NAME,
+    ycoding_store::usage_cells::SampleTable::NAME,
+    UnpricedTable::NAME,
+    ycoding_store::usage_cells::BackfillTable::NAME,
+    ycoding_store::project::ProjectTable::NAME,
+    SessionTable::NAME,
+    TaskTable::NAME,
+];
 
 pub type PricingReader = Arc<dyn Fn(&PricingRef) -> Result<Option<Pricing>, Error> + Send + Sync>;
 type PriceCache = BTreeMap<PricingRef, (Instant, Option<Pricing>)>;
@@ -38,12 +50,22 @@ pub struct Service {
     prices: Arc<Mutex<PriceCache>>,
     price_epochs: Arc<Mutex<BTreeMap<analytics::UsagePriceKey, u64>>>,
     canonical_capacity_blocked: Arc<AtomicBool>,
+    last_standard_now: Arc<Mutex<Option<i64>>>,
 }
 
 #[derive(Clone)]
 pub struct Prepared {
     pub summary: provider_request::Summary,
     pub reports: Vec<provider_request::Report>,
+    pub revision: LosslessString,
+    pub as_of: ycoding_schema::schema::NonNegativeInt,
+    pub backfilling: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedDashboard {
+    pub summary: provider_request::Summary,
+    pub reports: Vec<Option<provider_request::Report>>,
     pub revision: LosslessString,
     pub as_of: ycoding_schema::schema::NonNegativeInt,
     pub backfilling: bool,
@@ -58,6 +80,7 @@ impl Service {
             prices: Arc::default(),
             price_epochs: Arc::default(),
             canonical_capacity_blocked: Arc::default(),
+            last_standard_now: Arc::default(),
         }
     }
 
@@ -158,7 +181,36 @@ impl Service {
                         .client
                         .analytics()
                         .map_err(usage_read::analytics_error)?
-                        .prepared_revision()
+                        .prepared_revision_latest()
+                        .map_err(usage_read::analytics_error)?
+                        .is_none()
+                {
+                    return Err(Error::StorageBudgetExceeded);
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn dashboard_isolated(
+        &self,
+        inputs: &[provider_request::ReportInput],
+        refresh: bool,
+    ) -> Result<Option<PreparedDashboard>, Error> {
+        match usage_read::presentation_isolated(&self.sessions.client, None, inputs, refresh) {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::Domain {
+                kind: "Usage.PreparedUnavailable",
+                ..
+            }) => {
+                if self.canonical_capacity_blocked.load(Ordering::Acquire)
+                    && self
+                        .sessions
+                        .client
+                        .analytics()
+                        .map_err(usage_read::analytics_error)?
+                        .prepared_revision_latest()
                         .map_err(usage_read::analytics_error)?
                         .is_none()
                 {
@@ -189,6 +241,10 @@ impl Service {
     }
 
     pub fn register_standard(&self, now: i64) -> Result<(), Error> {
+        *self
+            .last_standard_now
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(now);
         let environment = std::env::var("TZ").ok().filter(|value| !value.is_empty());
         let local = std::fs::read_link("/etc/localtime").ok().and_then(|path| {
             path.to_str().and_then(|path| {
@@ -200,24 +256,36 @@ impl Service {
             std::fs::read_to_string("/etc/timezone")
                 .ok()
                 .map(|zone| zone.trim().to_owned())
+                .filter(|zone| !zone.is_empty())
         });
-        self.read_prepared(&[])?;
+        let zones = standard_zones(server.as_deref());
+        let mut active = BTreeSet::new();
+        active.insert(usage_read::register_standard_summary(
+            &self.sessions.client,
+        )?);
         for time in [now, now.saturating_add(3_600_000)] {
-            for zone in [
-                None,
-                server
-                    .as_ref()
-                    .map(|zone| LosslessString::from(zone.trim_start_matches(':'))),
-            ] {
-                for input in usage_read::standard(time, zone)? {
-                    self.read_prepared(std::slice::from_ref(&input))?;
+            for zone in &zones {
+                for input in usage_read::standard(time, zone.clone())? {
+                    active.insert(usage_read::register_standard_report(
+                        &self.sessions.client,
+                        &input,
+                    )?);
                 }
             }
         }
-        if server.is_none() {
-            return Err(Error::Rejected("Server time zone identity is unavailable"));
-        }
+        usage_read::retain_standard_presentations(&self.sessions.client, &active)?;
         Ok(())
+    }
+
+    fn warm_standard_presentations(&self) {
+        let _ = usage_read::register_standard_summary(&self.sessions.client);
+        let now = *self
+            .last_standard_now
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(now) = now {
+            let _ = self.register_standard(now);
+        }
     }
 
     fn publish_inner(&self) -> Result<bool, Error> {
@@ -239,6 +307,7 @@ impl Service {
                 .values()
                 .any(|(at, value)| value.is_none() && at.elapsed() >= Duration::from_secs(60))
             {
+                let _ = usage_read::register_standard_summary(&self.sessions.client);
                 return Ok(true);
             }
             let mut epoch = self
@@ -255,22 +324,7 @@ impl Service {
         else {
             return Ok(false);
         };
-        let tables = [
-            SessionTable::NAME,
-            MessageTable::NAME,
-            EventTable::NAME,
-            AdmissionReceiptTable::NAME,
-            TaskTable::NAME,
-            CredentialTable::NAME,
-            RequestTable::NAME,
-            UsageAnalyticsRequestTable::NAME,
-            ycoding_store::project::ProjectTable::NAME,
-            ycoding_store::usage_cells::CellTable::NAME,
-            ycoding_store::usage_cells::SampleTable::NAME,
-            UnpricedTable::NAME,
-            ycoding_store::usage_cells::BackfillTable::NAME,
-        ];
-        let Some(versions) = UsageStageFence::versions(&snapshot, &tables) else {
+        let Some(versions) = UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES) else {
             return Ok(false);
         };
         let fence = UsageStageFence {
@@ -292,14 +346,18 @@ impl Service {
             .and_then(|()| {
                 let mut snapshot = self.sessions.client.snapshot()?;
                 self.prepare_buckets(&mut snapshot, &handle, &build)?;
-                let versions = UsageStageFence::versions(&snapshot, &tables)
+                prepare_costs(&snapshot, &handle, &build)?;
+                let versions = UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES)
                     .ok_or(Error::Rejected("Usage snapshot retired"))?;
                 handle
                     .publish_usage(build, versions)
                     .map_err(usage_read::analytics_error)
             });
         match result {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.warm_standard_presentations();
+                Ok(true)
+            }
             Err(Error::Domain {
                 kind: "Usage.PreparedUnavailable",
                 ..
@@ -405,19 +463,7 @@ impl Service {
                 if row.usage_anchor.is_none()
                     && let Some(input) = &row.input_id
                 {
-                    let input = usage_anchor::Ref {
-                        session_id: session::Id::new(row.session_id.clone())
-                            .map_err(|error| Error::Record(Box::new(error)))?,
-                        input_id: session_message_id::Id::new(input.clone())
-                            .map_err(|error| Error::Record(Box::new(error)))?,
-                    };
-                    let resolved = crate::session::usage_attribution::resolve(snapshot, &input)?;
-                    let started = crate::session::usage_attribution::started(snapshot, &input)?;
-                    page.hints.push(UsageHint {
-                        input,
-                        resolved,
-                        started,
-                    });
+                    page.hints.push(hint(snapshot, &row.session_id, input)?);
                 }
                 page.representatives.push(UsageRepresentative {
                     family: UsageFamily::Session,
@@ -702,23 +748,7 @@ impl Service {
                         choose(&pricing.provider).or_else(|| choose(&pricing.router))
                     });
                 let (amount, requests) = if let Some(price) = price {
-                    let amount = row.tokens[0]
-                        .checked_mul(&Decimal::from_f64(price.input.get())?)?
-                        .checked_add(
-                            &row.tokens[1]
-                                .checked_add(&row.tokens[2])?
-                                .checked_mul(&Decimal::from_f64(price.output.get())?)?,
-                        )?
-                        .checked_add(
-                            &row.tokens[3]
-                                .checked_mul(&Decimal::from_f64(price.cache.read.get())?)?,
-                        )?
-                        .checked_add(
-                            &row.tokens[4]
-                                .checked_mul(&Decimal::from_f64(price.cache.write.get())?)?,
-                        )?
-                        .scale10(6)?;
-                    (amount, row.requests)
+                    price_unpriced_row(&price, &row.tokens, row.requests)?
                 } else {
                     (Decimal::default(), 0)
                 };
@@ -791,6 +821,34 @@ impl Service {
     }
 }
 
+fn prepare_costs(
+    snapshot: &Snapshot,
+    handle: &analytics::Handle,
+    build: &analytics::UsageBuild,
+) -> Result<(), Error> {
+    let (scopes, prompts) = handle
+        .read_usage_candidate(build, |data| {
+            crate::session::usage_accounting::stage(snapshot, data)
+        })
+        .map_err(usage_read::analytics_error)??;
+    let mut scopes = scopes.into_iter();
+    let mut prompts = prompts.into_iter();
+    loop {
+        let page = UsageStagePage {
+            cost_scopes: scopes.by_ref().take(analytics::BATCH_SIZE).collect(),
+            cost_prompts: prompts.by_ref().take(analytics::BATCH_SIZE).collect(),
+            ..UsageStagePage::default()
+        };
+        if page.cost_scopes.is_empty() && page.cost_prompts.is_empty() {
+            return Ok(());
+        }
+        handle
+            .append_usage(build, page)
+            .map_err(usage_read::analytics_error)?;
+        std::thread::yield_now();
+    }
+}
+
 fn hint(
     snapshot: &mut Snapshot,
     session: &LosslessString,
@@ -834,6 +892,43 @@ fn validate_anchor(anchor: &usage_anchor::Ref) -> Result<(), Error> {
     Ok(())
 }
 
+fn price_unpriced_row(
+    price: &ycoding_schema::model::Cost,
+    tokens: &[Decimal],
+    requests: i64,
+) -> Result<(Decimal, i64), Error> {
+    let zero_priced = price.input.get() == 0.0
+        && price.output.get() == 0.0
+        && price.cache.read.get() == 0.0
+        && price.cache.write.get() == 0.0;
+    let has_reported_tokens = tokens.iter().any(|token| !token.is_zero());
+    if !zero_priced && !has_reported_tokens {
+        return Ok((Decimal::default(), 0));
+    }
+    let amount = tokens[0]
+        .checked_mul(&Decimal::from_f64(price.input.get())?)?
+        .checked_add(
+            &tokens[1]
+                .checked_add(&tokens[2])?
+                .checked_mul(&Decimal::from_f64(price.output.get())?)?,
+        )?
+        .checked_add(&tokens[3].checked_mul(&Decimal::from_f64(price.cache.read.get())?)?)?
+        .checked_add(&tokens[4].checked_mul(&Decimal::from_f64(price.cache.write.get())?)?)?
+        .scale10(6)?;
+    Ok((amount, requests))
+}
+
+fn standard_zones(server: Option<&str>) -> Vec<Option<LosslessString>> {
+    let mut zones = vec![None];
+    if let Some(zone) = server
+        .map(|zone| zone.trim().trim_start_matches(':'))
+        .filter(|zone| !zone.is_empty())
+    {
+        zones.push(Some(LosslessString::from(zone)));
+    }
+    zones
+}
+
 fn namespace(value: &LosslessString) -> LosslessString {
     value
         .to_utf8()
@@ -842,4 +937,112 @@ fn namespace(value: &LosslessString) -> LosslessString {
         .take(8)
         .collect::<String>()
         .into()
+}
+
+#[cfg(test)]
+pub(crate) static ANALYTICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ycoding_schema::{DomainDecode, model, parse_json};
+
+    #[test]
+    fn unreported_zero_token_rows_do_not_fabricate_zero_dollar_catalog_cost() {
+        let paid = model::Cost::decode(
+            &parse_json(r#"{"input":2,"output":6,"cache":{"read":0.5,"write":2.5}}"#).unwrap(),
+        )
+        .unwrap();
+        let free = model::Cost::decode(
+            &parse_json(r#"{"input":0,"output":0,"cache":{"read":0,"write":0}}"#).unwrap(),
+        )
+        .unwrap();
+        let zero_tokens = vec![Decimal::default(); 5];
+        assert_eq!(
+            price_unpriced_row(&paid, &zero_tokens, 3).unwrap(),
+            (Decimal::default(), 0)
+        );
+        assert_eq!(
+            price_unpriced_row(&free, &zero_tokens, 3).unwrap(),
+            (Decimal::default(), 3)
+        );
+        let reported_tokens = vec![
+            Decimal::from_i64(1_000_000),
+            Decimal::from_i64(500_000),
+            Decimal::default(),
+            Decimal::default(),
+            Decimal::default(),
+        ];
+        let (amount, requests) = price_unpriced_row(&paid, &reported_tokens, 2).unwrap();
+        assert_eq!(requests, 2);
+        assert!((amount.to_f64().unwrap() - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn usage_source_tables_exclude_unrelated_event_message_receipt_and_credential_tables() {
+        for excluded in [
+            ycoding_store::session::EventTable::NAME,
+            MessageTable::NAME,
+            AdmissionReceiptTable::NAME,
+            ycoding_store::resources::CredentialTable::NAME,
+        ] {
+            assert!(
+                !USAGE_SOURCE_TABLES.contains(&excluded),
+                "{excluded} should not invalidate UsageData"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_zones_registers_utc_once_without_duplicating_missing_server_zone() {
+        assert_eq!(standard_zones(None), vec![None]);
+        assert_eq!(standard_zones(Some("")), vec![None]);
+        assert_eq!(standard_zones(Some(":")), vec![None]);
+        assert_eq!(
+            standard_zones(Some(":Asia/Bangkok")),
+            vec![None, Some("Asia/Bangkok".into())]
+        );
+    }
+
+    #[test]
+    fn register_standard_prunes_expired_day_rollover_keys() {
+        use ycoding_store::{Metadata, Options, Store, analytics, native};
+
+        let _serial = ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([77; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-register-standard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        let views = Service::new(store::Service::new(client.clone()), None);
+        assert!(views.publish().unwrap());
+
+        let day_one = 1_789_000_000_000_i64;
+        let day_three = day_one + 2 * 86_400_000_i64;
+        views.register_standard(day_one).unwrap();
+        let old_input = usage_read::standard(day_one, None).unwrap().remove(0);
+        let old_key = usage_read::presentation_key(None, Some(&old_input)).unwrap();
+        assert!(engine.is_standard_presentation(&old_key).unwrap());
+
+        views.register_standard(day_three).unwrap();
+        assert!(!engine.is_standard_presentation(&old_key).unwrap());
+
+        engine.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        store.shutdown().unwrap();
+    }
 }

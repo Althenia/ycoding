@@ -9,6 +9,7 @@ import {
   LedgerClass,
   SenderMask,
   TextPredicate,
+  schemas,
 } from "../generated/v5/index.js"
 import type { Frame, LosslessString } from "../generated/v5/index.js"
 import { validateConstraints } from "./constraints.js"
@@ -31,6 +32,11 @@ type Rule = {
 }
 const rules: Readonly<Record<string, { oneofs: number; fields: readonly Rule[] }>> = messages
 const enumValues: Readonly<Record<string, readonly number[]>> = enums
+const reserved = new Map(
+  schemas
+    .filter((schema) => schema.proto.reservedRange.length > 0)
+    .map((schema) => [schema.typeName, schema.proto.reservedRange]),
+)
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 
 export function validateBinary(name: string, bytes: Uint8Array) {
@@ -100,6 +106,8 @@ function scan(
     const field = rule.fields.find((field) => field.tag === tag)
     if (!field) {
       if (!work.compatible) throw new Error("unknown field")
+      if (reserved.get(name)?.some((range) => tag >= range.start && tag < range.end))
+        throw new UnsupportedVariant("reserved field")
       unknown = true
       if (wire === 0) varint()
       else {

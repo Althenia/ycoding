@@ -10,7 +10,7 @@ Provider-native request lowering and incremental response settlement. This AGPL-
 | Codex/ChatGPT subscription                    | `openai_codex`                                                    |
 | Anthropic API and custom Messages endpoints   | `Route::anthropic_provider`, `Route::anthropic_compatible`        |
 | Claude Code subscription                      | `claude_code`, with upstream account resolution                   |
-| Antigravity                                   | `google_interactions` SSE, `antigravity-acp`, and `antigravity-headless` via `ai_sdk` |
+| Antigravity                                   | `google_interactions` SSE and `antigravity-acp` via `ai_sdk` |
 | OpenRouter                                    | `providers::openrouter`, stateless Responses                      |
 | Custom OpenAI-compatible endpoints            | `providers::compatible`, Chat/Responses with an explicit base URL |
 | Google Gemini                                 | `google::route`, `gemini` streamGenerateContent                   |

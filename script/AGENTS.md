@@ -16,12 +16,14 @@ It does not own the workflows that call these scripts (`.github/workflows`), rel
 | --- | --- |
 | `release-layout.ts` | Shared archive layout: extension file lists, helper application names, version cutoffs (`usesInteractionLayout`, `usesNativeReleaseLayout`). |
 | `release-archive.ts`, `release-publish.ts`, `release-version.sh` | Create and finalize archives and checksums; publish with replacement; resolve target, tag and version. |
-| `install.sh` | The published installer; verifies archives before it replaces anything, and registers the `ycoding-chrome-host` native messaging manifest for Chrome and Chromium profile directories that already exist. |
+| `macos-signing.sh` | The one production macOS signing contract: pinned identity, per-component identifier, explicit designated requirement and options ([macOS signing contract](../docs/releases/README.md#macos-signing-contract)). |
+| `install.sh` | The published installer, also compiled into `ycoding` as the `ycoding update` installer (`--check` prints the verified installed and selected versions without downloading); verifies archives before it replaces anything, and registers the `ycoding-chrome-host` native messaging manifest for Chrome and Chromium profile directories that already exist. |
 | `build-web-assets.ts`, `ycoding.schema.json` | Add the installer, config example, fonts, licenses and the checked-in configuration schema to `apps/web/dist`. |
 | `chrome-extension.ts`, `build-interaction-macos.ts`, `interaction-macos/`, `computer-use/` | Bundle `extensions/interaction-chrome`; build the macOS helper apps from the Swift sources. |
 | `ci-build-inputs.ts` | Maps a PR's changed paths to the `web`, `native`, `clients`, `appkit`, `tui` and `rust-audit` build selections. |
 | `rust-workspace-check.py`, `rust_test_layout.py` | Dependency direction, license closure and Rust test registration checks. |
 | `rust-notices.ts`, `rust-notices/` | Generator and evidence for the generated section of `NOTICE` ([`rust-notices/README.md`](./rust-notices/README.md)). |
+| `sccache-setup.sh`, `sccache-warm.sh` | Configure local `sccache` against the R2 bucket; build the release binaries with the CI profile and base directories so a tag run reuses the entries. |
 | `chrome-for-testing.ts` | Provisions the pinned Chrome for Testing build for local browser checks. |
 | `ast-grep/` | Pattern rules (`no-import-alias`, `no-json-parse-cast`, `no-star-import`) with `rule-tests/` and snapshots. |
 | `ycoding-rebrand.ts`, `ycoding-residuals.ts` | Classification and scan of legacy product names ([migration identifiers](../docs/ycoding-migration.md)). |
@@ -31,8 +33,9 @@ It does not own the workflows that call these scripts (`.github/workflows`), rel
 ## Rules
 
 - Every script is a plain file run by path from the repository root. Resolve paths from `import.meta.dir` or the script's own directory, export functions for tests, and keep the entry behind `import.meta.main` (see `chrome-extension.ts`, `build-web-assets.ts`). Shell scripts start with `set -eu` (`-o pipefail` in Bash).
-- `install.sh` and `ycoding.schema.json` are published URLs. Treat a change as a public-contract change, and extend `install.test.ts` or `build-web-assets.test.ts`. `build-web-assets.ts` copies `ycoding.schema.json` verbatim; no generator for it exists in this checkout.
+- `install.sh` and `ycoding.schema.json` are published URLs. Treat a change as a public-contract change, and extend `install.test.ts` or `build-web-assets.test.ts`. `install.sh` also ships inside `ycoding`, so a change needs the `ycoding update` cases in `apps/tui/tests/operator_peer.rs`. `build-web-assets.ts` copies `ycoding.schema.json` verbatim; no generator for it exists in this checkout.
 - Release scripts fail closed: verify digests and sizes before swapping, never delete a replaced asset, never add an ad-hoc signing fallback. `release-publish.ts` keeps replaced assets as `prior-<run>-<name>`.
+- Sign macOS release artifacts only with `macos-signing.sh`, from CI and from a workstation alike. Never call `codesign --sign` elsewhere or accept a signing identity argument; `macos-signing.test.ts` enforces both.
 - A new top-level input to a build (a crate, a directory, a script) goes into the matching list in `ci-build-inputs.ts` and its test, or CI skips the build when only that input changes.
 - `release.test.ts` asserts workflow text. Edit it with any change to `release.yml` steps that it names.
 - A new or removed file in `extensions/interaction-chrome` or `extensions/chrome` that ships updates the lists in `release-layout.ts`; `install.test.ts` and `release-archive.test.ts` read them.
@@ -56,4 +59,4 @@ bun script/rust-notices.ts --check              # after Cargo dependency changes
 bun test --cwd script ./rust-test-layout.test.ts ./rust-notices.test.ts ./ci-build-inputs.test.ts
 ```
 
-CI runs `release.test.ts`, `native-bootstrap.test.ts`, `native-setup-release.test.ts`, `runtime-receipt.test.ts`, `install.test.ts`, `build-web-assets.test.ts`, `release-archive.test.ts` and one `chrome-for-testing.test.ts` case ([`release.yml`](../.github/workflows/release.yml)), plus the notices and workspace checks in [`test.yml`](../.github/workflows/test.yml). `python3 script/rust-workspace-check.py` needs `cargo` and a fetched locked dependency set, and `script/rust_test_layout.py [root]` prints the target mapping as JSON.
+CI runs `release.test.ts`, `native-bootstrap.test.ts`, `native-setup-release.test.ts`, `runtime-receipt.test.ts`, `macos-signing.test.ts`, `install.test.ts`, `build-web-assets.test.ts`, `release-archive.test.ts` and one `chrome-for-testing.test.ts` case ([`release.yml`](../.github/workflows/release.yml)), plus the notices and workspace checks in [`test.yml`](../.github/workflows/test.yml). `python3 script/rust-workspace-check.py` needs `cargo` and a fetched locked dependency set, and `script/rust_test_layout.py [root]` prints the target mapping as JSON.

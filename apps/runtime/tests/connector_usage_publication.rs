@@ -119,6 +119,31 @@ fn terminal_dashboard_quota_publications_push_inventory_invalidation() {
             .await
             .expect("accounting must be ready before requesting quota");
 
+            let quota = core.provider_usage.as_ref().unwrap()(&location.info).unwrap();
+            let revision = match dashboard.read(usage_dashboard::Quota::Preparing, &input) {
+                usage_dashboard::Info::Ready(ready) => {
+                    encode_lossless(&ready.revision.code_units().collect::<Vec<_>>())
+                }
+                state => panic!("expected ready accounting: {state:?}"),
+            };
+            let visible =
+                |failed: bool| match quota.quota.read_prepared(&reference, quota.generation) {
+                    Ok(Some(value)) if !failed => {
+                        value.accounting_revision.as_ref().is_some_and(|current| {
+                            encode_lossless(&current.code_units().collect::<Vec<_>>()) == revision
+                        })
+                    }
+                    Err(quota::Error::Storage) if failed => true,
+                    _ => false,
+                };
+            ycoding_core::exec::timeout(WAIT, async {
+                while !visible(false) {
+                    ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("loaded location quota must publish proactively before connecting");
+
             let mut relay = Relay::start(5, false, Budgets::default()).await;
             let control = core.remote.clone().unwrap();
             let connector = Connector::start(
@@ -147,22 +172,26 @@ fn terminal_dashboard_quota_publications_push_inventory_invalidation() {
             let opening = relay.opening().await;
             let generation = opening.generation;
             relay.matching(generation, inventory).await;
-            let quota = core.provider_usage.as_ref().unwrap()(&location.info).unwrap();
-            let revision = match dashboard.read(usage_dashboard::Quota::Preparing, &input) {
-                usage_dashboard::Info::Ready(ready) => {
-                    encode_lossless(&ready.revision.code_units().collect::<Vec<_>>())
-                }
-                state => panic!("expected ready accounting: {state:?}"),
+            let initial_cached = dashboard_request(&opening, false).await;
+            let cached_frame = relay
+                .matching(generation, |frame| {
+                    assert!(
+                        !inventory(frame),
+                        "a read-only dashboard query must not push an invalidation"
+                    );
+                    matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == initial_cached)
+                })
+                .await;
+            let Some(v5::frame::Body::Result(cached_result)) = cached_frame.body else {
+                unreachable!()
             };
-            let visible = |failed: bool| match quota.quota.prepared(&reference, quota.generation) {
-                Ok(Some(value)) if !failed => {
-                    value.accounting_revision.as_ref().is_some_and(|current| {
-                        encode_lossless(&current.code_units().collect::<Vec<_>>()) == revision
-                    })
-                }
-                Err(quota::Error::Storage) if failed => true,
-                _ => false,
-            };
+            assert!(
+                matches!(
+                    dashboard_quota(cached_result),
+                    v5::usage_dashboard_quota::Kind::Value2(_)
+                ),
+                "proactively published quota must be immediately ready on refresh=false"
+            );
             let ready = settlement(&mut relay, &opening, false, || visible(false)).await;
             core.credentials.shutdown().await.unwrap();
             let failed = settlement(&mut relay, &opening, true, || visible(true)).await;
@@ -217,15 +246,15 @@ fn dashboard_quota(result: v5::Result) -> v5::usage_dashboard_quota::Kind {
 async fn settlement(
     relay: &mut Relay,
     opening: &Opening,
-    refresh: bool,
+    expect_failed: bool,
     quota_visible: impl Fn() -> bool,
 ) -> (bool, usize, usize) {
     use v5::usage_dashboard_quota::Kind;
 
-    let request = dashboard_request(opening, refresh).await;
+    let request = dashboard_request(opening, true).await;
     let expected = |state| {
         matches!(
-            (refresh, state),
+            (expect_failed, state),
             (false, Kind::Value2(_)) | (true, Kind::Value3(_))
         )
     };

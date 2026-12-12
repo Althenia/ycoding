@@ -6,6 +6,8 @@ mod agy_live;
 mod fixture;
 #[path = "support/launcher.rs"]
 mod launcher;
+#[path = "support/process.rs"]
+mod process;
 
 use compio::{io::AsyncWriteExt, net::UnixListener};
 use futures_util::FutureExt;
@@ -124,6 +126,916 @@ async fn antigravity_subscription_tools_route_configured_children_through_the_se
 }
 
 #[compio::test]
+async fn navigating_an_antigravity_family_with_running_children_keeps_one_connection_and_health() {
+    let rounds = env_usize("YCODING_NAVIGATION_ROUNDS", 6);
+    timeout(
+        Duration::from_secs(240 + 30 * rounds as u64),
+        navigation_stress(rounds, env_usize("YCODING_NAVIGATION_CLIENTS", 1)),
+    )
+    .await
+    .expect("navigation stress timed out");
+}
+
+async fn navigation_stress(rounds: usize, clients: usize) {
+    let directory = launcher::Directory::new();
+    let (release, endpoint, mut server) = synthetic_endpoint(false, "Child complete").await;
+    let (mut runtime, url, client, location) =
+        spawn_server(&directory, Some(&endpoint), false).await;
+    capture_stderr(&mut runtime, &directory);
+    let (parent, children) = running_family(&client, &location, &directory).await;
+    let (observer, sibling, mut sibling_events) =
+        running_acp_sibling(&client, &url, &location, &directory).await;
+
+    let pid = runtime.child.id();
+    let before = process::sample(pid);
+    let prober = HealthProbe::start(&url, pid);
+    let mut navigators = vec![client.clone()];
+    for _ in 1..clients {
+        navigators.push(connect(&url).await);
+    }
+    let started = std::time::Instant::now();
+    let results = futures_util::future::join_all(
+        navigators
+            .iter()
+            .map(|navigator| navigate(navigator, &parent, &children, rounds)),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let (health, failures, resources) = prober.stop();
+    let after = process::sample(pid);
+    let (switches, requests): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+    let switches = switches.concat();
+    eprintln!(
+        "navigation load: clients={clients} rounds={rounds} switches={} in {elapsed:?}",
+        switches.len()
+    );
+    report("navigation switch", switches);
+    report("navigation request", requests.concat());
+    report("health request", health);
+    report_resources("navigation", before, after, &resources, &directory);
+    assert!(
+        failures.is_empty(),
+        "health requests failed during navigation: {failures:?}"
+    );
+
+    assert_running(&observer, &sibling, &children).await;
+    call(
+        &observer,
+        "session.interrupt",
+        Scope::Session(sibling.clone()),
+        &format!(r#"{{"params":{{"sessionID":"{sibling}"}}}}"#),
+    )
+    .await;
+    next(
+        &mut sibling_events,
+        "session.execution.interrupted",
+        None,
+        true,
+    )
+    .await;
+    drop(sibling_events);
+    for navigator in navigators.drain(1..) {
+        navigator.shutdown().await.unwrap();
+    }
+
+    release.send(true).unwrap();
+    for child in &children {
+        let mut child_events = subscribe(&client, child).await;
+        let status = call(
+            &client,
+            "session.get",
+            Scope::Session(child.clone()),
+            &format!(r#"{{"params":{{"sessionID":"{child}"}}}}"#),
+        )
+        .await;
+        assert_eq!(launcher::string(field(&status, "data"), "id"), *child);
+        let log = log(&client, child, None).await;
+        if !log
+            .iter()
+            .any(|event| kind(event) == Some("session.execution.succeeded"))
+        {
+            next(&mut child_events, "session.execution.succeeded", None, true).await;
+        }
+    }
+    observer.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[compio::test]
+#[ignore = "stability soak: YCODING_RECONNECT_CYCLES reconnects, then kill -9 mid-execution and restart; YCODING_TEST_RUNTIME_BINARY selects an installed runtime"]
+async fn reconnect_soak_and_kill_restart_keep_unrelated_work_and_settle_history() {
+    let cycles = env_usize("YCODING_RECONNECT_CYCLES", 100);
+    timeout(
+        Duration::from_secs(300 + cycles as u64),
+        reconnect_soak(cycles),
+    )
+    .await
+    .expect("reconnect soak timed out");
+}
+
+async fn reconnect_soak(cycles: usize) {
+    let directory = launcher::Directory::new();
+    let (_release, endpoint, mut server) = synthetic_endpoint(false, "Child complete").await;
+    let (mut runtime, url, client, location) =
+        spawn_server(&directory, Some(&endpoint), false).await;
+    capture_stderr(&mut runtime, &directory);
+    let (parent, children) = running_family(&client, &location, &directory).await;
+    let (observer, sibling, mut sibling_events) =
+        running_acp_sibling(&client, &url, &location, &directory).await;
+    let pid = runtime.child.id();
+    let before = process::sample(pid);
+    let prober = HealthProbe::start(&url, pid);
+    let (mut connects, mut resubscribes, mut snapshots, mut totals) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let targets = std::iter::once(&parent)
+        .chain(&children)
+        .chain(std::iter::once(&sibling))
+        .collect::<Vec<_>>();
+    for cycle in 0..cycles {
+        let target = targets[cycle % targets.len()];
+        let started = std::time::Instant::now();
+        let reconnected = connect(&url).await;
+        let connected = started.elapsed();
+        let index = reconnected.subscribe_index().await.unwrap();
+        let live = reconnected.subscribe_session(target.clone()).await.unwrap();
+        let resubscribed = started.elapsed();
+        let snapshot = call(
+            &reconnected,
+            "session.snapshot",
+            Scope::Session(target.clone()),
+            &format!(r#"{{"params":{{"sessionID":"{target}"}},"query":{{"limit":100}}}}"#),
+        )
+        .await;
+        let total = started.elapsed();
+        assert_eq!(
+            launcher::string(field(field(&snapshot, "data"), "session"), "id"),
+            *target
+        );
+        connects.push(connected);
+        resubscribes.push(resubscribed - connected);
+        snapshots.push(total - resubscribed);
+        totals.push(total);
+        if cycle % 2 == 0 {
+            drop((index, live));
+            reconnected.shutdown().await.unwrap();
+        } else {
+            drop((reconnected, index, live));
+        }
+    }
+    let drained = settle_descriptors(pid, before.descriptors).await;
+    let (health, failures, resources) = prober.stop();
+    let after = process::sample(pid);
+    eprintln!("reconnect soak: cycles={cycles}, descriptors drained in {drained:?}");
+    report("reconnect connect", connects);
+    report("reconnect resubscribe", resubscribes);
+    report("reconnect snapshot", snapshots);
+    report("reconnect total", totals);
+    report("reconnect health request", health);
+    report_resources("reconnect", before, after, &resources, &directory);
+    assert!(
+        failures.is_empty(),
+        "health requests failed during reconnects: {failures:?}"
+    );
+    assert_running(&observer, &sibling, &children).await;
+    assert_running(&client, &sibling, &children).await;
+
+    let killed = std::time::Instant::now();
+    runtime.child.kill().unwrap();
+    runtime.child.wait().unwrap();
+    let detected = timeout(Duration::from_secs(90), async {
+        loop {
+            match sibling_events.next().await {
+                Ok(Some(_)) => continue,
+                result => return result.map(|_| ()),
+            }
+        }
+    })
+    .await
+    .expect("the observer did not notice the killed runtime within 90s");
+    eprintln!(
+        "kill -9: observer subscription ended after {:?} ({detected:?})",
+        killed.elapsed()
+    );
+    drop((sibling_events, observer, client));
+
+    let restarted = std::time::Instant::now();
+    let (mut runtime, url, client, _) = spawn_server(&directory, Some(&endpoint), false).await;
+    let ready = restarted.elapsed();
+    capture_stderr(&mut runtime, &directory);
+    let second = connect(&url).await;
+    let pid = runtime.child.id();
+    let restarted_sample = process::sample(pid);
+    eprintln!(
+        "kill -9 restart: ready+connect in {ready:?}, {restarted_sample}, store {} bytes",
+        directory_bytes(&directory.0.join("data"))
+    );
+    let running = outstanding(&client).await;
+    for session in targets {
+        assert!(
+            !running.contains(session),
+            "{session} still reports running after a kill -9 restart"
+        );
+        let history = log(&second, session, None).await;
+        let last_start = history
+            .iter()
+            .rposition(|event| kind(event) == Some("session.execution.started"));
+        if let Some(start) = last_start {
+            assert!(
+                history[start..].iter().any(|event| matches!(
+                    kind(event),
+                    Some(
+                        "session.execution.succeeded"
+                            | "session.execution.failed"
+                            | "session.execution.interrupted"
+                    )
+                )),
+                "{session} kept an unsettled execution after restart"
+            );
+        }
+        let live = client.subscribe_session(session.clone()).await.unwrap();
+        let snapshot = call(
+            &second,
+            "session.snapshot",
+            Scope::Session(session.clone()),
+            &format!(r#"{{"params":{{"sessionID":"{session}"}},"query":{{"limit":100}}}}"#),
+        )
+        .await;
+        assert_eq!(
+            launcher::string(field(field(&snapshot, "data"), "session"), "id"),
+            *session
+        );
+        drop(live);
+    }
+    second.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[compio::test]
+#[ignore = "stability scale: YCODING_SCALE_SESSIONS wire-created Sessions and a YCODING_TRANSCRIPT_TURNS transcript across a restart; YCODING_TEST_RUNTIME_BINARY selects an installed runtime"]
+async fn seeded_inventory_and_long_transcript_stay_responsive_across_restart() {
+    timeout(Duration::from_secs(3600), seeded_scale())
+        .await
+        .expect("seeded scale run timed out");
+}
+
+async fn seeded_scale() {
+    let sessions = env_usize("YCODING_SCALE_SESSIONS", 10_000);
+    let turns = env_usize("YCODING_TRANSCRIPT_TURNS", 1_000);
+    let answer = "x".repeat(env_usize("YCODING_TRANSCRIPT_BYTES", 2_048));
+    let directory = launcher::Directory::new();
+    let (_release, endpoint, mut server) = synthetic_endpoint(true, &answer).await;
+    let (mut runtime, url, client, location) =
+        spawn_server(&directory, Some(&endpoint), false).await;
+    capture_stderr(&mut runtime, &directory);
+    let project = quoted(directory.0.join("project").to_str().unwrap());
+    let create = |client: Client, title: String| {
+        let location = location.clone();
+        let project = project.clone();
+        async move {
+            let created = call(
+                &client,
+                "session.create",
+                location,
+                &format!(
+                    r#"{{"payload":{{"title":{},"location":{{"directory":{project}}}}}}}"#,
+                    quoted(&title)
+                ),
+            )
+            .await;
+            launcher::string(field(&created, "data"), "id")
+        }
+    };
+
+    let seeded = std::time::Instant::now();
+    let mut seeders = Vec::new();
+    for _ in 0..25 {
+        seeders.push(connect(&url).await);
+    }
+    futures_util::future::join_all(seeders.iter().enumerate().map(|(lane, seeder)| {
+        let create = &create;
+        async move {
+            for index in (lane..sessions).step_by(25) {
+                create(seeder.clone(), format!("Seeded {index}")).await;
+            }
+        }
+    }))
+    .await;
+    for seeder in seeders {
+        seeder.shutdown().await.unwrap();
+    }
+    eprintln!("seeded {sessions} sessions in {:?}", seeded.elapsed());
+
+    let transcript = create(client.clone(), "Long transcript".into()).await;
+    switch_fixture_model(
+        &client,
+        &transcript,
+        r#"{"providerID":"openai","id":"gpt-6.2-sol-fast"}"#,
+        "Synthetic",
+    )
+    .await;
+    let written = std::time::Instant::now();
+    let mut events = subscribe(&client, &transcript).await;
+    for turn in 0..turns {
+        prompt(
+            &client,
+            &transcript,
+            &format!("msg_long_{turn:05}"),
+            &format!("turn {turn}"),
+        )
+        .await;
+        next(&mut events, "session.execution.succeeded", None, true).await;
+    }
+    drop(events);
+    eprintln!(
+        "wrote a {turns}-turn transcript in {:?}, store {} bytes",
+        written.elapsed(),
+        directory_bytes(&directory.0.join("data"))
+    );
+
+    let pid = runtime.child.id();
+    measure_scale("seeded", &client, &transcript, pid, &directory).await;
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+
+    let restarted = std::time::Instant::now();
+    let (mut runtime, _, client, _) = spawn_server(&directory, Some(&endpoint), false).await;
+    eprintln!(
+        "warm restart with {sessions} sessions: ready+connect in {:?}",
+        restarted.elapsed()
+    );
+    capture_stderr(&mut runtime, &directory);
+    measure_scale(
+        "restarted",
+        &client,
+        &transcript,
+        runtime.child.id(),
+        &directory,
+    )
+    .await;
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+async fn measure_scale(
+    label: &str,
+    client: &Client,
+    transcript: &str,
+    pid: u32,
+    directory: &launcher::Directory,
+) {
+    let before = process::sample(pid);
+    let mut pacer = Pacer::new();
+    let timed = |operation: &'static str, scope: Scope, request: String| async move {
+        let started = std::time::Instant::now();
+        let value = call(client, operation, scope, &request).await;
+        (value, started.elapsed())
+    };
+    for (name, request) in [
+        ("list 25", r#"{"query":{"limit":25}}"#),
+        (
+            "list roots 50",
+            r#"{"query":{"parentID":null,"background":"exclude","limit":50}}"#,
+        ),
+    ] {
+        let mut samples = Vec::new();
+        for _ in 0..30 {
+            pacer.admit(1).await;
+            let (page, elapsed) = timed("session.list", Scope::Machine, request.into()).await;
+            assert!(!array(field(field(&page, "data"), "data")).is_empty());
+            samples.push(elapsed);
+        }
+        report(&format!("{label} session.{name}"), samples);
+    }
+    let started = std::time::Instant::now();
+    let (mut pages, mut messages, mut cursor, mut page_samples) = (0, 0, None, Vec::new());
+    loop {
+        pacer.admit(1).await;
+        let before = cursor
+            .as_ref()
+            .map(|cursor: &String| format!(r#","before":{}"#, quoted(cursor)))
+            .unwrap_or_default();
+        let (snapshot, elapsed) = timed(
+            "session.snapshot",
+            Scope::Session(transcript.into()),
+            format!(
+                r#"{{"params":{{"sessionID":"{transcript}"}},"query":{{"limit":200{before}}}}}"#
+            ),
+        )
+        .await;
+        page_samples.push(elapsed);
+        pages += 1;
+        messages += snapshot_messages(&snapshot);
+        cursor = optional(field(&snapshot, "data"), "before")
+            .and_then(string)
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    eprintln!(
+        "{label} long transcript full page-back: {messages} messages in {pages} pages, {:?}",
+        started.elapsed()
+    );
+    report(&format!("{label} long transcript page"), page_samples);
+    let window = format!(r#"{{"params":{{"sessionID":"{transcript}"}},"query":{{"limit":100}}}}"#);
+    let mut samples = Vec::new();
+    for _ in 0..30 {
+        pacer.admit(1).await;
+        let (snapshot, elapsed) = timed(
+            "session.snapshot",
+            Scope::Session(transcript.into()),
+            window.clone(),
+        )
+        .await;
+        assert_eq!(snapshot_messages(&snapshot), messages.min(100));
+        samples.push(elapsed);
+    }
+    report(&format!("{label} long transcript newest window"), samples);
+
+    let after = process::sample(pid);
+    report_resources(label, before, after, &[], directory);
+}
+
+fn snapshot_messages(snapshot: &JsonValue) -> usize {
+    match field(field(snapshot, "data"), "messages") {
+        JsonValue::Array(items) => items.len(),
+        messages => array(field(messages, "items")).len(),
+    }
+}
+
+async fn synthetic_endpoint(
+    released: bool,
+    text: &str,
+) -> (
+    see::sync::Sender<bool>,
+    String,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (release, wait) = see::sync::channel(released);
+    let body = format!(
+        "data: {{\"id\":\"child\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+        quoted(text)
+    );
+    let router = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move |_: axum::body::Bytes| {
+            let mut wait = wait.clone();
+            let body = body.clone();
+            async move {
+                wait.wait_for(|released| *released).await.unwrap();
+                ([("content-type", "text/event-stream")], body)
+            }
+        }),
+    );
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router).await.unwrap()
+    });
+    (release, endpoint, server)
+}
+
+fn capture_stderr(runtime: &mut launcher::Runtime, directory: &launcher::Directory) {
+    let stderr = runtime.child.stderr.take().unwrap();
+    let log_file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(directory.0.join("runtime-stderr.log"))
+        .unwrap();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(
+            &mut std::io::BufReader::new(stderr),
+            &mut std::io::BufWriter::new(log_file),
+        );
+    });
+}
+
+async fn connect(url: &str) -> Client {
+    Client::connect(Endpoint::explicit(url, Some(PASSWORD.into())).unwrap())
+        .await
+        .unwrap()
+}
+
+/// Creates the navigation family: an Antigravity parent whose ACP turn launched five worker
+/// children that stay running until the synthetic endpoint is released.
+async fn running_family(
+    client: &Client,
+    location: &Scope,
+    directory: &launcher::Directory,
+) -> (String, Vec<String>) {
+    let created = call(
+        client,
+        "session.create",
+        location.clone(),
+        &format!(
+            r#"{{"payload":{{"title":"Navigation","location":{{"directory":{}}}}}}}"#,
+            quoted(directory.0.join("project").to_str().unwrap())
+        ),
+    )
+    .await;
+    let parent = launcher::string(field(&created, "data"), "id");
+    switch_fixture_model(client, &parent, MODEL, "Antigravity").await;
+    let mut events = subscribe(client, &parent).await;
+    prompt(client, &parent, "msg_workers", "route five workers").await;
+    next(&mut events, "session.execution.succeeded", None, true).await;
+    drop(events);
+    let page = call(
+        client,
+        "session.subagent.list",
+        Scope::Session(parent.clone()),
+        &format!(r#"{{"params":{{"parentID":"{parent}"}},"query":{{}}}}"#),
+    )
+    .await;
+    let children = array(field(field(&page, "data"), "data"))
+        .iter()
+        .map(|task| launcher::string(task, "sessionID"))
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 5);
+    (parent, children)
+}
+
+/// Starts an unrelated Antigravity ACP turn that keeps running until it is interrupted, watched by
+/// a second native client on its own connection.
+async fn running_acp_sibling(
+    client: &Client,
+    url: &str,
+    location: &Scope,
+    directory: &launcher::Directory,
+) -> (Client, String, Subscription) {
+    let created = call(
+        client,
+        "session.create",
+        location.clone(),
+        &format!(
+            r#"{{"payload":{{"title":"Running sibling","location":{{"directory":{}}}}}}}"#,
+            quoted(directory.0.join("project").to_str().unwrap())
+        ),
+    )
+    .await;
+    let sibling = launcher::string(field(&created, "data"), "id");
+    switch_fixture_model(client, &sibling, MODEL, "Antigravity").await;
+    let observer = connect(url).await;
+    let mut events = subscribe(&observer, &sibling).await;
+    prompt(client, &sibling, "msg_sibling", "interrupt fixture turn").await;
+    next(&mut events, "session.text.delta", Some("waiting"), true).await;
+    (observer, sibling, events)
+}
+
+async fn outstanding(client: &Client) -> Vec<String> {
+    let value = call(
+        client,
+        "session.outstanding",
+        Scope::Machine,
+        r#"{"query":{}}"#,
+    )
+    .await;
+    array(field(&value, "running"))
+        .iter()
+        .filter_map(string)
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn assert_running(client: &Client, sibling: &String, children: &[String]) {
+    let running = outstanding(client).await;
+    for session in std::iter::once(sibling).chain(children) {
+        assert!(
+            running.contains(session),
+            "{session} stopped running: {running:?}"
+        );
+        assert!(
+            !log(client, session, None)
+                .await
+                .iter()
+                .any(|event| matches!(
+                    kind(event),
+                    Some(
+                        "session.execution.succeeded"
+                            | "session.execution.failed"
+                            | "session.execution.interrupted"
+                    )
+                )),
+            "{session} execution ended while unrelated clients navigated"
+        );
+    }
+}
+
+async fn navigate(
+    client: &Client,
+    parent: &str,
+    children: &[String],
+    rounds: usize,
+) -> (Vec<Duration>, Vec<Duration>) {
+    let mut targets = vec![parent.to_owned()];
+    for child in children {
+        targets.push(child.clone());
+        targets.push(parent.to_owned());
+    }
+    let mut pacer = Pacer::new();
+    pacer.admit(SETUP_REQUESTS).await;
+    let mut switches = Vec::new();
+    let mut requests = Vec::new();
+    let mut subscription: Option<Subscription> = None;
+    for round in 0..rounds {
+        for target in &targets {
+            pacer.admit(NAVIGATION_READS).await;
+            let started = std::time::Instant::now();
+            let next_subscription = client.subscribe_session(target.clone()).await;
+            let next_subscription = next_subscription
+                .unwrap_or_else(|error| panic!("round {round}: subscribe {target}: {error}"));
+            drop(subscription.replace(next_subscription));
+            requests.extend(
+                navigation_reads(client, target, parent)
+                    .await
+                    .unwrap_or_else(|error| panic!("round {round}: switch to {target}: {error}")),
+            );
+            switches.push(started.elapsed());
+        }
+    }
+    (switches, requests)
+}
+
+/// Waits for a runtime's open descriptors to return to `baseline` after clients disconnect and
+/// returns how long that took; the deadline is the carrier's idle timeout plus slack.
+async fn settle_descriptors(pid: u32, baseline: usize) -> Duration {
+    let started = std::time::Instant::now();
+    loop {
+        let current = process::sample(pid).descriptors;
+        if current <= baseline + 4 {
+            return started.elapsed();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "runtime descriptors stayed at {current} (baseline {baseline}) after clients left"
+        );
+        ycoding_core::exec::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn directory_bytes(path: &Path) -> u64 {
+    std::fs::read_dir(path).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| match entry.file_type() {
+                Ok(kind) if kind.is_dir() => directory_bytes(&entry.path()),
+                Ok(_) => entry.metadata().map_or(0, |metadata| metadata.len()),
+                Err(_) => 0,
+            })
+            .sum()
+    })
+}
+
+fn report_resources(
+    label: &str,
+    before: process::Sample,
+    after: process::Sample,
+    during: &[process::Sample],
+    directory: &launcher::Directory,
+) {
+    let peak =
+        during
+            .iter()
+            .chain([&before, &after])
+            .fold(process::Sample::default(), |peak, sample| process::Sample {
+                resident_bytes: peak.resident_bytes.max(sample.resident_bytes),
+                threads: peak.threads.max(sample.threads),
+                descriptors: peak.descriptors.max(sample.descriptors),
+            });
+    eprintln!(
+        "{label} resources: before {before}; after {after}; peak {peak}; drift rss={:+.1}MiB threads={:+} fds={:+}; store {} bytes",
+        (after.resident_bytes as f64 - before.resident_bytes as f64) / 1_048_576.0,
+        after.threads as i64 - before.threads as i64,
+        after.descriptors as i64 - before.descriptors as i64,
+        directory_bytes(&directory.0.join("data"))
+    );
+}
+
+const SETUP_REQUESTS: usize = 8;
+const NAVIGATION_READS: usize = 11;
+
+/// Paces navigation to the published v5 client rate. The client queues its own sends past
+/// `client_rate` over a window longer than `rate_window_ms`, so admitting at most
+/// `client_rate` requests per two windows keeps every switch out of that queue and the
+/// measured latency is the runtime's.
+struct Pacer {
+    window: Duration,
+    cap: usize,
+    sent: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl Pacer {
+    fn new() -> Self {
+        let budgets = ycoding_protocol::connection::Budgets::default();
+        Self {
+            window: Duration::from_millis(budgets.rate_window_ms * 2),
+            cap: budgets.client_rate,
+            sent: Default::default(),
+        }
+    }
+
+    async fn admit(&mut self, count: usize) {
+        loop {
+            let now = std::time::Instant::now();
+            while self
+                .sent
+                .front()
+                .is_some_and(|sent| now.duration_since(*sent) >= self.window)
+            {
+                self.sent.pop_front();
+            }
+            let Some(oldest) = self.sent.front().copied() else {
+                break;
+            };
+            if self.sent.len() + count <= self.cap {
+                break;
+            }
+            ycoding_core::exec::sleep(self.window - now.duration_since(oldest)).await;
+        }
+        let now = std::time::Instant::now();
+        self.sent.extend(std::iter::repeat_n(now, count));
+    }
+}
+
+async fn navigation_reads(
+    client: &Client,
+    id: &str,
+    parent: &str,
+) -> Result<[Duration; NAVIGATION_READS], ycoding_client::Error> {
+    let session = Scope::Session(id.into());
+    let params = format!(r#"{{"params":{{"sessionID":"{id}"}}}}"#);
+    let read = |operation: &'static str, scope: Scope, request: String| async move {
+        let started = std::time::Instant::now();
+        client.call(operation, scope, payload(&request)).await?;
+        Ok::<_, ycoding_client::Error>(started.elapsed())
+    };
+    let (
+        get,
+        snapshot,
+        pending,
+        active,
+        autonomy,
+        todo,
+        permission,
+        question,
+        guardrail,
+        review,
+        subagents,
+    ) = futures_util::try_join!(
+        read("session.get", session.clone(), params.clone()),
+        read(
+            "session.snapshot",
+            session.clone(),
+            format!(r#"{{"params":{{"sessionID":"{id}"}},"query":{{"limit":100}}}}"#),
+        ),
+        read("session.pending.list", session.clone(), params.clone()),
+        read("session.active", Scope::Machine, "{}".into()),
+        read("session.autonomy.get", session.clone(), params.clone()),
+        read("session.todo.list", session.clone(), params.clone()),
+        read("session.permission.list", session.clone(), params.clone()),
+        read("session.question.list", session.clone(), params.clone()),
+        read(
+            "session.guardrail.request.list",
+            session.clone(),
+            params.clone()
+        ),
+        read("session.review.list", session.clone(), params.clone()),
+        read(
+            "session.subagent.list",
+            Scope::Session(parent.into()),
+            format!(r#"{{"params":{{"parentID":"{parent}"}},"query":{{}}}}"#),
+        ),
+    )?;
+    Ok([
+        get, snapshot, pending, active, autonomy, todo, permission, question, guardrail, review,
+        subagents,
+    ])
+}
+
+/// Polls authenticated `GET /api/health` every 20 ms on its own thread and samples the runtime's
+/// resources about once a second until stopped.
+struct HealthProbe {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<(Vec<Duration>, Vec<String>, Vec<process::Sample>)>,
+}
+
+impl HealthProbe {
+    fn start(url: &str, pid: u32) -> Self {
+        let address = url.trim_start_matches("http://").to_owned();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let stop = stop.clone();
+            move || health_probe(&address, pid, &stop)
+        });
+        Self { stop, thread }
+    }
+
+    fn stop(self) -> (Vec<Duration>, Vec<String>, Vec<process::Sample>) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.join().unwrap()
+    }
+}
+
+fn health_probe(
+    address: &str,
+    pid: u32,
+    stop: &std::sync::atomic::AtomicBool,
+) -> (Vec<Duration>, Vec<String>, Vec<process::Sample>) {
+    use std::io::{Read, Write};
+    let authorization = base64_basic(&format!("ycoding:{PASSWORD}"));
+    let mut samples = Vec::new();
+    let mut failures = Vec::new();
+    let mut resources = Vec::new();
+    let mut sampled = std::time::Instant::now();
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let started = std::time::Instant::now();
+        let result = (|| -> std::io::Result<()> {
+            let mut stream = std::net::TcpStream::connect(address)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            write!(
+                stream,
+                "GET /api/health HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {authorization}\r\nConnection: close\r\n\r\n"
+            )?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response)?;
+            if !response.starts_with("HTTP/1.1 200") {
+                return Err(std::io::Error::other(
+                    response.lines().next().unwrap_or("empty").to_owned(),
+                ));
+            }
+            Ok(())
+        })();
+        let elapsed = started.elapsed();
+        match result {
+            Ok(()) => samples.push(elapsed),
+            Err(error) => failures.push(format!("{elapsed:?}: {error}")),
+        }
+        if sampled.elapsed() >= Duration::from_secs(1) {
+            resources.push(process::sample(pid));
+            sampled = std::time::Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (samples, failures, resources)
+}
+
+fn base64_basic(value: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = value.as_bytes();
+    let mut encoded = String::new();
+    for chunk in bytes.chunks(3) {
+        let block = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                encoded.push(TABLE[(block >> (18 - index * 6)) as usize & 63] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
+}
+
+fn report(label: &str, mut samples: Vec<Duration>) {
+    samples.sort();
+    let at = |quantile: f64| {
+        samples
+            .get(((samples.len() as f64 * quantile).ceil() as usize).saturating_sub(1))
+            .copied()
+            .unwrap_or_default()
+    };
+    eprintln!(
+        "{label}: n={} p50={:?} p95={:?} p99={:?} max={:?}",
+        samples.len(),
+        at(0.50),
+        at(0.95),
+        at(0.99),
+        samples.last().copied().unwrap_or_default()
+    );
+}
+
+#[compio::test]
 async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     let directory = launcher::Directory::new();
     let blocked = directory.0.join("blocked");
@@ -146,12 +1058,9 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
         );
         async move { call(client, "session.create", scope, &input).await }
     };
+    let project = directory.0.join("project");
     let (one, two) = futures_util::join!(
-        create(
-            &client,
-            first.clone(),
-            directory.0.join("project").to_str().unwrap()
-        ),
+        create(&client, first.clone(), project.to_str().unwrap()),
         create(&sibling, second.clone(), other.to_str().unwrap()),
     );
     assert_ne!(
@@ -273,7 +1182,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
             .all(|provider| {
                 !matches!(
                     optional(provider, "package").and_then(string),
-                    Some("antigravity-acp" | "antigravity-headless")
+                    Some("antigravity-acp")
                 )
             })
     );
@@ -281,7 +1190,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     assert!(array(field(&oauth_models, "data")).iter().all(|model| {
         !matches!(
             optional(model, "package").and_then(string),
-            Some("antigravity-acp" | "antigravity-headless")
+            Some("antigravity-acp")
         )
     }));
     let oauth_provider = call(
@@ -297,7 +1206,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     );
     assert!(!matches!(
         optional(field(&oauth_provider, "data"), "package").and_then(string),
-        Some("antigravity-acp" | "antigravity-headless")
+        Some("antigravity-acp")
     ));
     let oauth_integrations = call(&client, "integration.list", oauth_scope.clone(), query).await;
     assert!(
@@ -307,10 +1216,11 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     );
     assert!(!directory.0.join("bin/agy-model-listings").exists());
 
+    // The removed "headless" route value falls back to the default Acp route.
     for (scope, expected_package) in [
         (default_scope, "antigravity-acp"),
         (acp_scope.clone(), "antigravity-acp"),
-        (headless_scope.clone(), "antigravity-headless"),
+        (headless_scope.clone(), "antigravity-acp"),
     ] {
         let integrations = call(&client, "integration.list", scope.clone(), query).await;
         assert!(
@@ -356,7 +1266,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     .await;
     assert_eq!(
         optional(field(&headless_provider, "data"), "package").and_then(string),
-        Some("antigravity-headless")
+        Some("antigravity-acp")
     );
 
     let oauth_providers = call(&client, "provider.list", oauth_scope.clone(), query).await;
@@ -366,7 +1276,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
             .all(|provider| {
                 !matches!(
                     optional(provider, "package").and_then(string),
-                    Some("antigravity-acp" | "antigravity-headless")
+                    Some("antigravity-acp")
                 )
             })
     );
@@ -374,7 +1284,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     assert!(array(field(&oauth_models, "data")).iter().all(|model| {
         !matches!(
             optional(model, "package").and_then(string),
-            Some("antigravity-acp" | "antigravity-headless")
+            Some("antigravity-acp")
         )
     }));
 
@@ -676,9 +1586,9 @@ async fn spawn_server(
 ) -> (launcher::Runtime, String, Client, Scope) {
     let project = directory.0.join("project");
     let bin = directory.0.join("bin");
-    std::fs::create_dir(&project).unwrap();
-    std::fs::create_dir(&bin).unwrap();
-    std::fs::create_dir(directory.0.join("tmp")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(directory.0.join("tmp")).unwrap();
     let exe = std::env::current_exe().unwrap();
     let exe = exe.to_str().unwrap().replace('\'', "'\\''");
     let adapter = bin.join("agy");
@@ -897,12 +1807,12 @@ async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
     client.shutdown().await.unwrap();
     let client = connect().await.unwrap();
     let mut events = subscribe(&client, &session).await;
-    held.write_all([b'1']).await.0.unwrap();
+    held.write_all(*b"1").await.0.unwrap();
     phase.set("waiting for the Antigravity tool input");
     next(&mut events, "session.tool.input.ended", None, true).await;
     phase.set("waiting for the Antigravity tool results gate");
     let mut held = wait_for_results_gate(&finish, &mut events).await;
-    held.write_all([b'1']).await.0.unwrap();
+    held.write_all(*b"1").await.0.unwrap();
     phase.set("waiting for Antigravity settlement and replay");
     next(&mut events, "session.execution.succeeded", None, true).await;
     let prompts = std::fs::read_to_string(directory.0.join("tmp/antigravity-prompts")).unwrap();
@@ -1029,12 +1939,12 @@ async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
     client.shutdown().await.unwrap();
     let client = connect().await.unwrap();
     let mut events = subscribe(&client, &session).await;
-    held.write_all([b'1']).await.0.unwrap();
+    held.write_all(*b"1").await.0.unwrap();
     phase.set("waiting for the Claude tool input");
     next(&mut events, "session.tool.input.ended", None, true).await;
     phase.set("waiting for the Claude tool results gate");
     let mut held = wait_for_results_gate(&claude_finish, &mut events).await;
-    held.write_all([b'1']).await.0.unwrap();
+    held.write_all(*b"1").await.0.unwrap();
     phase.set("waiting for Claude settlement and replay");
     next(&mut events, "session.execution.succeeded", None, true).await;
     let replay = log(&client, &session, Some(cursor)).await;

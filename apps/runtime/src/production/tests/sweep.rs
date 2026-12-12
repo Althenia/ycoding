@@ -375,9 +375,23 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
                     .field("messageID", boundary.as_str())
                     .field("seq", &206.0)
                     .finish();
-                let manifest = ObjectEncoder::new().field("schemaVersion", &1.0);
+                let manifest = ObjectEncoder::new()
+                    .field("schemaVersion", &1.0)
+                    .field("baseContextRevision", &0.0)
+                    .field("coveredThrough", &covered)
+                    .field("protectedState", &JsonValue::Array(vec![]))
+                    .field("exclusions", &JsonValue::Array(vec![]))
+                    .field("inputTokens", &1000.0)
+                    .field("retainedTokens", &100.0);
                 let manifest = if name == "remote" {
-                    manifest.field("remote", &parse_json(r#"{"provider":"openai"}"#).unwrap())
+                    manifest.field(
+                        "remote",
+                        &parse_json(&format!(
+                            r#"{{"provider":"openai","modelID":"gpt-5.6","digest":"{}","itemID":"item_remote","retained":[]}}"#,
+                            "a".repeat(64)
+                        ))
+                        .unwrap(),
+                    )
                 } else {
                     manifest.field(
                         "summary",
@@ -478,7 +492,10 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
         !present("msg_local_205"),
         "startup must complete all bounded batches"
     );
-    assert!(present("msg_local_206"));
+    assert!(
+        !present("msg_local_206"),
+        "compacted pruning removes the summary boundary itself"
+    );
     assert!(present("msg_remote_1"));
     assert!(present("msg_active_1"));
     active.lock().unwrap().clear();
@@ -490,7 +507,10 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
         !present("msg_active_1"),
         "the hourly sweep retries a formerly executing Session"
     );
-    assert!(present("msg_active_206"));
+    assert!(
+        !present("msg_active_206"),
+        "compacted pruning removes the summary boundary itself"
+    );
     assert!(present("msg_remote_1"));
     assert!(
         stringify_json(

@@ -21,7 +21,7 @@ use crate::{
 use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::{Future, poll_fn},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -3982,6 +3982,7 @@ fn connection_ready(
             version,
             pid,
         };
+        state.connection.cause = None;
         if !same_session && !reconnecting {
             state.dot_threads = ui::Read::Unavailable;
         }
@@ -4818,12 +4819,16 @@ fn ui_settings(value: &Preferences) -> ui::Settings {
 }
 
 fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
+    let cause = match connection {
+        connection::State::Reconnecting { cause, .. } => Some(cause.to_string()),
+        _ => None,
+    };
     let (mode, phase) = match connection {
         connection::State::Idle => (None, ui::ConnectionPhase::Idle),
         connection::State::Connecting { mode } => {
             (Some(ui_mode(mode)), ui::ConnectionPhase::Connecting)
         }
-        connection::State::Reconnecting { mode } => {
+        connection::State::Reconnecting { mode, .. } => {
             (Some(ui_mode(mode)), ui::ConnectionPhase::Reconnecting)
         }
         connection::State::Disconnecting { mode } => {
@@ -4839,6 +4844,7 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.connection.generation = state.connection.generation.saturating_add(1);
         state.connection.mode = mode;
         state.connection.phase = phase;
+        state.connection.cause = cause;
         if !reconnecting {
             state.sessions = ui::Read::Unavailable;
             state.dot_threads = ui::Read::Unavailable;
@@ -5195,6 +5201,16 @@ async fn refresh_with_overlay(
             dot_threads_future,
         );
         publish(&workspace, &snapshot, request.revision, |state| {
+            let known: HashMap<String, (bool, bool)> = match &state.sessions {
+                ui::Read::Ready(page) => page
+                    .value
+                    .items
+                    .iter()
+                    .filter(|row| row.status_known)
+                    .map(|row| (row.id.clone(), (row.running, row.waiting)))
+                    .collect(),
+                _ => HashMap::new(),
+            };
             if let Some(dot_threads) = dot_threads {
                 match dot_threads {
                     Ok(threads) if threads.revision == request.revision => {
@@ -5228,9 +5244,16 @@ async fn refresh_with_overlay(
                     }
                 }
                 for row in &mut items {
-                    row.running = running.as_ref().is_some_and(|ids| ids.contains(&row.id));
-                    row.waiting = waiting.as_ref().is_some_and(|ids| ids.contains(&row.id));
-                    row.status_known = running.is_some() && waiting.is_some();
+                    let last = known.get(&row.id);
+                    row.running = match &running {
+                        Some(ids) => ids.contains(&row.id),
+                        None => last.is_some_and(|known| known.0),
+                    };
+                    row.waiting = match &waiting {
+                        Some(ids) => ids.contains(&row.id),
+                        None => last.is_some_and(|known| known.1),
+                    };
+                    row.status_known = (running.is_some() && waiting.is_some()) || last.is_some();
                 }
                 ui::SessionPage {
                     items,
@@ -8152,6 +8175,78 @@ mod workspace_page_tests {
         assert_eq!(client.calls().len(), 0);
     }
 
+    #[compio::test]
+    async fn rail_keeps_the_last_known_session_status_when_activity_reads_fail() {
+        let activity = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = activity.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let reads = reads.clone();
+            Box::pin(async move {
+                match workspace_support::operation(&request)
+                    .diagnostic_name
+                    .as_str()
+                {
+                    "session.list" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"data":[{"id":"ses_local","projectID":"prj_1","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":10},"title":"Local Session","location":{"directory":"/work"}}],"cursor":{}}}),
+                    )),
+                    "session.outstanding"
+                        if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 =>
+                    {
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":[],"running":["ses_local"],"failed":[],"lost":[]}),
+                        ))
+                    }
+                    "decision.list" if reads.load(std::sync::atomic::Ordering::SeqCst) == 1 => {
+                        Ok(workspace_support::success(request, json!({"data":[]})))
+                    }
+                    _ => Err(crate::client::ClientError::Unavailable),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+        );
+        let rail = || Refresh {
+            revision: 2,
+            reads: Reads {
+                rail: true,
+                ..Reads::default()
+            },
+            selected: None,
+            search: String::new(),
+            cursor: None,
+            page: ui::Page::Sessions,
+        };
+        let status = |snapshot: &Snapshot| match &lock(snapshot).sessions {
+            ui::Read::Ready(page) => page
+                .value
+                .items
+                .iter()
+                .map(|row| (row.id.clone(), row.status_known, row.running))
+                .collect::<Vec<_>>(),
+            other => panic!("the rail is not ready: {other:?}"),
+        };
+        refresh(workspace.clone(), snapshot.clone(), rail()).await;
+        assert_eq!(status(&snapshot), [("ses_local".to_owned(), true, true)]);
+        refresh(workspace.clone(), snapshot.clone(), rail()).await;
+        assert_eq!(activity.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            status(&snapshot),
+            [("ses_local".to_owned(), true, true)],
+            "a failed activity read replaced the last known status"
+        );
+    }
+
     #[test]
     fn reconnect_retains_only_read_only_session_content() {
         let mut state = ui::State::default();
@@ -8190,10 +8285,17 @@ mod workspace_page_tests {
 
         mark_connection(
             &snapshot,
-            connection::State::Reconnecting { mode: Mode::Shared },
+            connection::State::Reconnecting {
+                mode: Mode::Shared,
+                cause: connection::LifecycleError::Stream,
+            },
         );
         let state = lock(&snapshot).clone();
         assert_eq!(state.connection.revision(), None);
+        assert_eq!(
+            state.connection.cause.as_deref(),
+            Some("The native event stream disconnected. Check the backend and try again.")
+        );
         let session = state.chat.session.as_ref().unwrap();
         assert_eq!(session.id, "ses_selected");
         assert!(!session.status_known && !session.running);
@@ -8203,6 +8305,7 @@ mod workspace_page_tests {
 
         mark_connection(&snapshot, connection::State::Connecting { mode: Mode::Own });
         assert_eq!(lock(&snapshot).chat, ui::Chat::default());
+        assert_eq!(lock(&snapshot).connection.cause, None);
     }
 
     #[test]
@@ -8378,7 +8481,10 @@ mod workspace_page_tests {
 
         mark_connection(
             &snapshot,
-            connection::State::Reconnecting { mode: Mode::Shared },
+            connection::State::Reconnecting {
+                mode: Mode::Shared,
+                cause: connection::LifecycleError::Stream,
+            },
         );
         {
             let state = lock(&snapshot).clone();

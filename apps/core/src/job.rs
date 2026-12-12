@@ -1,4 +1,5 @@
 use crate::exec::TaskHandle;
+use crate::session::activity::{Source, Tracked, TrackedGuard};
 use futures_util::FutureExt;
 use see::sync as watch;
 use serde_json::{Map, Value};
@@ -6,7 +7,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 use ycoding_schema::session;
@@ -97,7 +98,24 @@ struct State {
 
 #[derive(Default)]
 struct Inner {
-    state: Mutex<State>,
+    state: Tracked<State>,
+}
+
+impl State {
+    fn shell_sessions(&self, include_pending_notices: bool) -> BTreeSet<session::Id> {
+        self.jobs
+            .values()
+            .filter(|job| {
+                job.info.kind == "shell"
+                    && (job.info.status == Status::Running
+                        || (include_pending_notices && job.notice_pending))
+            })
+            .filter_map(|job| {
+                let id = job.info.metadata.as_ref()?.get("sessionID")?.as_str()?;
+                session::Id::new(id).ok()
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -124,20 +142,22 @@ impl Jobs {
     }
 
     pub(crate) fn shell_sessions(&self, include_pending_notices: bool) -> BTreeSet<session::Id> {
-        self.0
-            .lock()
-            .jobs
-            .values()
-            .filter(|job| {
-                job.info.kind == "shell"
-                    && (job.info.status == Status::Running
-                        || (include_pending_notices && job.notice_pending))
-            })
-            .filter_map(|job| {
-                let id = job.info.metadata.as_ref()?.get("sessionID")?.as_str()?;
-                session::Id::new(id).ok()
-            })
-            .collect()
+        self.0.lock().shell_sessions(include_pending_notices)
+    }
+
+    /// Publishes live shells as running and shells with an undelivered notice
+    /// as owed whenever the job state changes.
+    pub fn bind_live(&self, running: Source, owed: Source) {
+        let ids = |sessions: BTreeSet<session::Id>| {
+            sessions
+                .into_iter()
+                .map(|id| id.as_lossless().clone())
+                .collect()
+        };
+        self.0.state.bind(move |state| {
+            running.publish(ids(state.shell_sessions(false)));
+            owed.publish(ids(state.shell_sessions(true)));
+        });
     }
 
     pub fn notice_admitted(&self, id: &str) {
@@ -381,7 +401,7 @@ impl Jobs {
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> TrackedGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

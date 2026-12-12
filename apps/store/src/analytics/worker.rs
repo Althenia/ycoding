@@ -13,9 +13,9 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 const REBUILD_COMMIT_SLICES: usize = 4;
 const REBUILD_COMMIT_BYTES: usize = 32 * 1024 * 1024;
@@ -69,6 +69,7 @@ pub(super) fn run(
         before_release: None,
         lease: None,
     };
+    let mut watchdog = Watchdog::start().ok();
     while let Ok(command) = receiver.recv() {
         let cancellation = &command.cancellation;
         let deadline = command.deadline;
@@ -81,9 +82,13 @@ pub(super) fn run(
                     &operation,
                     Operation::Wake | Operation::Rebuild | Operation::Purge | Operation::Report(..)
                 );
-                let result = serve(&mut worker, cancellation, deadline, |worker| {
-                    worker.execute(operation, cancellation, deadline)
-                });
+                let result = serve(
+                    &mut worker,
+                    &mut watchdog,
+                    cancellation,
+                    deadline,
+                    |worker| worker.execute(operation, cancellation, deadline),
+                );
                 let querying = cancellation
                     .0
                     .state
@@ -98,9 +103,13 @@ pub(super) fn run(
                 }
             }
             Request::Maintain(reply) => {
-                let result = serve(&mut worker, cancellation, deadline, |worker| {
-                    worker.maintain(cancellation, deadline)
-                });
+                let result = serve(
+                    &mut worker,
+                    &mut watchdog,
+                    cancellation,
+                    deadline,
+                    |worker| worker.maintain(cancellation, deadline),
+                );
                 if !matches!(result, Ok(Maintenance::Pending)) {
                     publish_storage(&storage_exhausted, &result);
                 }
@@ -120,6 +129,7 @@ fn publish_storage<T>(exhausted: &AtomicBool, result: &Result<T, Error>) {
 
 fn serve<T>(
     worker: &mut Worker,
+    watchdog: &mut Option<Watchdog>,
     cancellation: &Cancellation,
     deadline: Instant,
     work: impl FnOnce(&mut Worker) -> Result<T, Error>,
@@ -127,31 +137,36 @@ fn serve<T>(
     let result = cancellation
         .enter(Phase::Worker, None, deadline)
         .and_then(|_| {
-            DeadlineGuard::start(cancellation.clone(), deadline).and_then(|guard| {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let lease = worker
-                        .lease
-                        .is_none()
-                        .then(|| lock_root(&worker.root))
-                        .transpose()?;
-                    if worker.connection.is_none()
-                        && worker.progress.is_none()
-                        && worker.staged.is_none()
-                    {
-                        cleanup_spill(&worker.root)?;
-                    }
-                    if let Some(lease) = lease {
-                        worker.lease = Some(lease);
-                    }
-                    work(worker)
-                }))
-                .unwrap_or_else(|_| {
-                    worker.progress = None;
-                    Err(Error::Unavailable)
-                });
-                drop(guard);
-                cancellation.check(deadline).and(result)
-            })
+            if watchdog.is_none() {
+                *watchdog = Some(Watchdog::start()?);
+            }
+            let guard = watchdog
+                .as_ref()
+                .ok_or(Error::Unavailable)?
+                .arm(cancellation.clone(), deadline);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let lease = worker
+                    .lease
+                    .is_none()
+                    .then(|| lock_root(&worker.root))
+                    .transpose()?;
+                if worker.connection.is_none()
+                    && worker.progress.is_none()
+                    && worker.staged.is_none()
+                {
+                    cleanup_spill(&worker.root)?;
+                }
+                if let Some(lease) = lease {
+                    worker.lease = Some(lease);
+                }
+                work(worker)
+            }))
+            .unwrap_or_else(|_| {
+                worker.progress = None;
+                Err(Error::Unavailable)
+            });
+            drop(guard);
+            cancellation.check(deadline).and(result)
         });
     if let Err(error) = &result
         && !matches!(
@@ -162,7 +177,7 @@ fn serve<T>(
         worker.connection.take();
         worker.staged.take();
         worker.generation = None;
-        if !matches!(error, Error::Cancelled | Error::Deadline) {
+        if !matches!(error, Error::Cancelled) {
             worker.progress = None;
         }
     }
@@ -1394,28 +1409,139 @@ fn lock_root(root: &Path) -> Result<std::fs::File, Error> {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RootStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RootStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+fn root_metadata_valid(metadata: &std::fs::Metadata) -> bool {
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (metadata.permissions().mode() & 0o777) == 0o700
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn root_stamp(metadata: &std::fs::Metadata) -> Option<RootStamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(RootStamp {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mode: metadata.mode(),
+            len: metadata.len(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(RootStamp {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+}
+
+pub(super) fn verify_root_cached(
+    root: &Path,
+    cache: &Mutex<Option<RootStamp>>,
+) -> Result<(), Error> {
+    if let Ok(metadata) = std::fs::symlink_metadata(root)
+        && root_metadata_valid(&metadata)
+        && let Some(stamp) = root_stamp(&metadata)
+        && cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|cached| cached == stamp)
+    {
+        return Ok(());
+    }
+    *cache.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    private_root(root)?;
+    if let Ok(metadata) = std::fs::symlink_metadata(root)
+        && root_metadata_valid(&metadata)
+        && metadata
+            .modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= Duration::from_secs(1))
+        && let Some(stamp) = root_stamp(&metadata)
+    {
+        *cache.lock().unwrap_or_else(|error| error.into_inner()) = Some(stamp);
+    }
+    Ok(())
+}
+
 pub(super) fn private_root(root: &Path) -> Result<(), Error> {
-    match std::fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+    let needs_chmod = match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                (metadata.permissions().mode() & 0o777) != 0o700
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
         Ok(_) => return Err(Error::Configuration),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::create_dir(root) {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if !std::fs::symlink_metadata(root)?.is_dir() {
+                    let metadata = std::fs::symlink_metadata(root)?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
                         return Err(Error::Configuration);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        (metadata.permissions().mode() & 0o777) != 0o700
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
                     }
                 }
                 Err(error) => return Err(error.into()),
             }
         }
         Err(error) => return Err(error.into()),
-    }
+    };
     #[cfg(unix)]
-    {
+    if needs_chmod {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(not(unix))]
+    let _ = needs_chmod;
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry
@@ -1534,48 +1660,299 @@ fn open(root: &Path, state: &Delivery, bytes: u64) -> Result<numeric::Native, Er
     numeric::open(root, Some(&filename(state)), bytes)
 }
 
-struct DeadlineGuard {
-    done: Option<mpsc::SyncSender<()>>,
-    worker: Option<JoinHandle<()>>,
+struct WatchdogState {
+    active: Option<(Cancellation, Instant)>,
+    generation: u64,
+    stopped: bool,
 }
-impl DeadlineGuard {
-    fn start(cancellation: Cancellation, deadline: Instant) -> Result<Self, Error> {
-        let (done, receipt) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
+
+struct Watchdog {
+    shared: Arc<(Mutex<WatchdogState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct WatchdogGuard<'a> {
+    watchdog: &'a Watchdog,
+    generation: u64,
+}
+
+fn trigger_deadline(cancellation: &Cancellation) {
+    let interrupt = {
+        let mut state = cancellation
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.expired = true;
+        state.interrupt.clone()
+    };
+    if let Some(interrupt) = interrupt {
+        interrupt.interrupt();
+    }
+}
+
+impl Watchdog {
+    fn start() -> Result<Self, Error> {
+        let shared = Arc::new((
+            Mutex::new(WatchdogState {
+                active: None,
+                generation: 0,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let thread = thread::Builder::new()
             .name("ycoding-analytics-deadline".to_owned())
             .spawn(move || {
-                if receipt
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .is_err()
-                {
-                    let interrupt = {
-                        let mut state = cancellation
-                            .0
-                            .state
-                            .lock()
+                let (lock, condvar) = &*worker_shared;
+                let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                loop {
+                    if state.stopped {
+                        break;
+                    }
+                    let Some((cancellation, deadline)) = state.active.clone() else {
+                        state = condvar
+                            .wait(state)
                             .unwrap_or_else(|error| error.into_inner());
-                        state.expired = true;
-                        state.interrupt.clone()
+                        continue;
                     };
-                    if let Some(interrupt) = interrupt {
-                        interrupt.interrupt();
+                    let expected = state.generation;
+                    let now = Instant::now();
+                    if now >= deadline {
+                        state.active = None;
+                        drop(state);
+                        trigger_deadline(&cancellation);
+                        state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                        continue;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (guard, timeout) = condvar
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|error| error.into_inner());
+                    state = guard;
+                    if state.stopped {
+                        break;
+                    }
+                    if timeout.timed_out()
+                        && state.generation == expected
+                        && state.active.is_some()
+                        && Instant::now() >= deadline
+                    {
+                        state.active = None;
+                        drop(state);
+                        trigger_deadline(&cancellation);
+                        state = lock.lock().unwrap_or_else(|error| error.into_inner());
                     }
                 }
             })?;
         Ok(Self {
-            done: Some(done),
-            worker: Some(worker),
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn arm(&self, cancellation: Cancellation, deadline: Instant) -> WatchdogGuard<'_> {
+        let generation = self.arm_raw(cancellation, deadline);
+        WatchdogGuard {
+            watchdog: self,
+            generation,
+        }
+    }
+
+    fn arm_raw(&self, cancellation: Cancellation, deadline: Instant) -> u64 {
+        let (lock, condvar) = &*self.shared;
+        let generation = {
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.active = Some((cancellation, deadline));
+            state.generation
+        };
+        condvar.notify_one();
+        generation
+    }
+
+    fn disarm_raw(&self, generation: u64) {
+        let (lock, condvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if state.generation == generation {
+            state.active = None;
+            condvar.notify_one();
+        }
+    }
+}
+
+impl Drop for WatchdogGuard<'_> {
+    fn drop(&mut self) {
+        self.watchdog.disarm_raw(self.generation);
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            state.stopped = true;
+            state.active = None;
+        }
+        condvar.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+struct DeadlineGuard {
+    watchdog: Watchdog,
+    generation: u64,
+}
+#[cfg(test)]
+impl DeadlineGuard {
+    fn start(cancellation: Cancellation, deadline: Instant) -> Result<Self, Error> {
+        let watchdog = Watchdog::start()?;
+        let generation = watchdog.arm_raw(cancellation, deadline);
+        Ok(Self {
+            watchdog,
+            generation,
         })
     }
 }
+#[cfg(test)]
 impl Drop for DeadlineGuard {
     fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            let _ = done.send(());
+        self.watchdog.disarm_raw(self.generation);
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn single_persistent_watchdog_reuses_one_thread_and_fires_only_on_timeout() {
+        let watchdog = Watchdog::start().unwrap();
+        let thread_id = watchdog.thread.as_ref().unwrap().thread().id();
+
+        for _ in 0..8 {
+            let cancellation = Cancellation::default();
+            let guard = watchdog.arm(
+                cancellation.clone(),
+                Instant::now() + Duration::from_secs(5),
+            );
+            drop(guard);
+            assert!(!cancellation.0.state.lock().unwrap().expired);
+            assert_eq!(watchdog.thread.as_ref().unwrap().thread().id(), thread_id);
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+
+        let expiring = Cancellation::default();
+        let _guard = watchdog.arm(expiring.clone(), Instant::now() + Duration::from_millis(20));
+        let start = Instant::now();
+        while !expiring.0.state.lock().unwrap().expired {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
         }
+        drop(_guard);
+        drop(watchdog);
+    }
+
+    #[test]
+    fn deadline_during_rebuild_releases_progress_snapshot_for_compaction() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-worker-deadline-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::Store::disposable(
+            crate::Options::core(),
+            crate::native::catalog(crate::native::DatabaseKind::Core),
+            crate::Metadata::new([91; 16], 1),
+        )
+        .unwrap();
+        let derived = root.join("derived");
+        let mut worker = Worker {
+            schema: schema(crate::analytics::reports::SOURCES),
+            store: store.client(),
+            root: derived,
+            sources: crate::analytics::reports::SOURCES,
+            connection: None,
+            generation: None,
+            progress: None,
+            exhausted: None,
+            staged: None,
+            storage_bytes: crate::analytics::STORAGE_BYTES,
+            before_release: None,
+            lease: None,
+        };
+        let mut watchdog = Some(Watchdog::start().unwrap());
+        let start_deadline = Instant::now() + REPORT_DEADLINE;
+        worker
+            .start_rebuild(&Cancellation::default(), start_deadline)
+            .unwrap();
+        assert!(worker.progress.is_some());
+        assert!(store.client().active_snapshots() >= 1);
+        assert!(!store.reclaim_compacted().unwrap().wait().unwrap());
+
+        let cancellation = Cancellation::default();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let result = serve(&mut worker, &mut watchdog, &cancellation, expired, |_| {
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Deadline)));
+        assert!(worker.progress.is_none());
+        assert_eq!(store.client().active_snapshots(), 0);
+        assert!(store.reclaim_compacted().unwrap().wait().unwrap());
+
+        drop(watchdog);
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_root_cached_rejects_foreign_entries_and_restores_permissions() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ycoding-root-cache-{}-{nanos}", std::process::id()));
+        let cache = Mutex::new(None);
+        verify_root_cached(&root, &cache).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            verify_root_cached(&root, &cache).unwrap();
+            assert_eq!(
+                std::fs::symlink_metadata(&root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        std::fs::write(root.join("foreign-file"), b"unowned").unwrap();
+        assert!(matches!(
+            verify_root_cached(&root, &cache),
+            Err(Error::Configuration)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

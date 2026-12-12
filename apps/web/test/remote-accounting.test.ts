@@ -7,6 +7,7 @@ import { accountingPresentation } from "../src/remote/ui/usage-accounting"
 import { accountedTask } from "./usage-fixture"
 import { startRelayDouble, waitFor } from "./relay-double"
 import { createRemoteStoreClock } from "./remote-store-clock"
+import { fixtureTokens } from "./wire-peer"
 
 test("transcript hydration and settlement do not fetch per-prompt accounting", async () => {
   const relay = await startRelayDouble({ messages: { ses_a: [
@@ -23,7 +24,7 @@ test("transcript hydration and settlement do not fetch per-prompt accounting", a
     relay.pushEvent("ses_a", { id: "evt_started", created: 10, type: "session.execution.started", data: { sessionID: "ses_a" } })
     await waitFor(() => store.state().view?.status === "running")
     relay.pushEvent("ses_a", { id: "evt_child_settled", created: 11, type: "session.task.updated", data: { sessionID: "ses_child", revision: 1, change: { type: "completed" } } })
-    relay.pushEvent("ses_a", { id: "evt_usage", created: 12, type: "session.usage.updated", data: { sessionID: "ses_a" } })
+    relay.pushEvent("ses_a", { id: "evt_usage", created: 12, type: "session.usage.updated", data: { sessionID: "ses_a", cost: 0, tokens: fixtureTokens } })
     relay.pushEvent("ses_a", { id: "evt_settled", created: 13, type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
     await waitFor(() => store.state().view?.status === "idle")
     expect(relay.requests.filter((request) => request.operation === "session.promptCosts")).toEqual([])
@@ -34,9 +35,9 @@ test("transcript hydration and settlement do not fetch per-prompt accounting", a
 test("Team accounting refreshes despite retained diagnostics and qualifies a failed lookup until recovery", async () => {
   const source = { failed: false, cost: 0.25 }
   const relay = await startRelayDouble({ handler: (request) => {
-    if (request.operation === "session.subagent.list") return { ok: true, value: { data: [{ sessionID: "ses_child", parentID: "ses_a", description: "Task", state: "running", revision: 1, time: { created: 1, updated: 2 } }], summary: { total: 1, active: 1 }, cursor: {} } }
+    if (request.operation === "session.subagent.list") return { ok: true, value: { data: [{ sessionID: "ses_child", parentID: "ses_a", description: "Task", agent: "builder", model: { providerID: "openai", id: "gpt-5" }, background: true, state: "running", revision: 1, time: { created: 1, updated: 2 } }], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } }
     if (request.operation === "session.taskCosts") return source.failed ? { ok: false, code: "internal_error", message: "Unavailable" } : { ok: true, value: { data: { tasks: [accountedTask("ses_child", source.cost, 20)], total: accountedTask("ses_child", source.cost, 20).total, history: "retained" } } }
-    if (request.operation === "session.team.economics") return { ok: true, value: { data: [{ sessionID: "ses_child", tokens: accountedTask("ses_child", 0.25, 20).total.tokens, cacheHitRatio: 0.75, contextTotal: 800, contextLimit: 2000 }] } }
+    if (request.operation === "session.team.economics") return { ok: true, value: { data: [{ sessionID: "ses_child", cost: 0.25, tokens: accountedTask("ses_child", 0.25, 20).total.tokens, cacheHitRatio: 0.75, contextTotal: 800, contextLimit: 2000 }] } }
     return "default"
   } })
   const clock = createRemoteStoreClock()
@@ -66,7 +67,7 @@ test("Team cost reads use frozen recursive task results while context/cache stay
   const task = accountedTask("ses_child", 0.25, 20)
   const partial = { ...task, status: "so-far" as const, attribution: "partial" as const, total: { ...task.total, cost: { known: 0.25, pricedRequests: 1, unpricedRequests: 1, provenance: "recorded" as const } } }
   const relay = await startRelayDouble({ handler: (request) => {
-    if (request.operation === "session.subagent.list") return { ok: true, value: { data: [{ sessionID: "ses_child", parentID: "ses_a", description: "Recursive task", state: "running", revision: 1, time: { created: 1, updated: 2 } }], summary: { total: 1, active: 1 }, cursor: {} } }
+    if (request.operation === "session.subagent.list") return { ok: true, value: { data: [{ sessionID: "ses_child", parentID: "ses_a", description: "Recursive task", agent: "builder", model: { providerID: "openai", id: "gpt-5" }, background: true, state: "running", revision: 1, time: { created: 1, updated: 2 } }], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } }
     if (request.operation === "session.taskCosts") return { ok: true, value: { data: { tasks: [partial, accountedTask("ses_foreign", 999)], total: partial.total, history: "retained" } } }
     if (request.operation === "session.team.economics") return { ok: true, value: { data: [{ sessionID: "ses_child", cost: 999, tokens: task.total.tokens, cacheHitRatio: 0.75, contextTotal: 800, contextLimit: 2000 }] } }
     return "default"
@@ -81,21 +82,21 @@ test("Team cost reads use frozen recursive task results while context/cache stay
     await waitFor(() => store.state().team?.tasks[0]?.accounting !== undefined)
     const row = store.state().team!.tasks[0]!
     expect(row.accounting).toEqual(partial)
-    expect(usageSlots(row, {}).map((slot) => slot.value)).toEqual(["20", "Known $0.25 + unreported · so far · incomplete", "800 / 2,000", "75% hit"])
+    expect(usageSlots(row, {}).map((slot) => slot.value)).toEqual(["20", "$0.25 · so far · incomplete", "800 / 2,000", "75% hit"])
     expect(relay.requests.filter((request) => request.operation === "session.taskCosts").map((request) => request.input)).toEqual([{ sessionIDs: ["ses_child"] }])
     expect(store.state().team?.tasks).toHaveLength(1)
   } finally { store.dispose(); await relay.stop() }
 })
 
 function manyTasks(count: number) {
-  return Array.from({ length: count }, (_, index) => ({ sessionID: `ses_task_${index}`, parentID: "ses_a", description: `Task ${index}`, state: "running", revision: 1, time: { created: 1, updated: 2 } }))
+  return Array.from({ length: count }, (_, index) => ({ sessionID: `ses_task_${index}`, parentID: "ses_a", description: `Task ${index}`, agent: "builder", model: { providerID: "openai", id: "gpt-5" }, background: true, state: "running", revision: 1, time: { created: 1, updated: 2 } }))
 }
 
 test("with more than 100 tasks and continuous events one task-cost read completes every page, and rereads wait out the interval", async () => {
   const gate = Promise.withResolvers<void>()
   let held = true
   const relay = await startRelayDouble({ handler: async (request) => {
-    if (request.operation === "session.subagent.list") return { ok: true, value: { data: manyTasks(150), summary: { total: 150, active: 150 }, cursor: {} } }
+    if (request.operation === "session.subagent.list") return { ok: true, value: { data: manyTasks(150), summary: { total: 150, active: 150, running: 150, waiting: 0 }, cursor: {} } }
     if (request.operation === "session.taskCosts") {
       if (held) await gate.promise
       const ids = (request.input as { sessionIDs: string[] }).sessionIDs
@@ -107,7 +108,7 @@ test("with more than 100 tasks and continuous events one task-cost read complete
   const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }), createTransport: (id, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(id), handlers }), schedule: clock.schedule, monotonicNow: clock.now })
   const costReads = () => relay.requests.filter((request) => request.operation === "session.taskCosts").map((request) => (request.input as { sessionIDs: string[] }).sessionIDs.length)
   const burst = async (prefix: string) => {
-    for (let index = 0; index < 20; index += 1) relay.pushEvent("ses_a", { id: `evt_${prefix}_${index}`, created: 10 + index, type: "session.usage.updated", data: { sessionID: "ses_a" } })
+    for (let index = 0; index < 20; index += 1) relay.pushEvent("ses_a", { id: `evt_${prefix}_${index}`, created: 10 + index, type: "session.usage.updated", data: { sessionID: "ses_a", cost: 0, tokens: fixtureTokens } })
     await Bun.sleep(40)
     await clock.advanceBy(100)
     await Bun.sleep(20)
@@ -137,7 +138,7 @@ test("with more than 100 tasks and continuous events one task-cost read complete
 
 test("a connector without task costs shows the update state once and is not asked again", async () => {
   const relay = await startRelayDouble({ handler: (request) => {
-    if (request.operation === "session.subagent.list") return { ok: true, value: { data: manyTasks(2), summary: { total: 2, active: 2 }, cursor: {} } }
+    if (request.operation === "session.subagent.list") return { ok: true, value: { data: manyTasks(2), summary: { total: 2, active: 2, running: 2, waiting: 0 }, cursor: {} } }
     if (request.operation === "session.taskCosts") return { ok: false, code: "unknown_operation", message: "Unavailable" }
     return "default"
   } })

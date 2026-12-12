@@ -212,6 +212,10 @@ async function device(db: Database) {
       output: () => output,
       exchange,
       deliver,
+      async deliverInterleaved(messages: readonly Uint8Array[]) {
+        inbound += messages.length
+        await Promise.all(messages.map((message) => adapter.webSocketMessage(socket, message.slice().buffer)))
+      },
       async subscribeTrack(track: string) {
         const subscribed = carrier.subscribe(track)
         await deliver(subscribed.send)
@@ -272,6 +276,11 @@ async function device(db: Database) {
         expect(connection.state).toBe("established")
         await exchange()
         return response
+      },
+      /** Removes the socket from `getWebSockets` without running its close event, as Workerd does before it delivers one. */
+      vanish() {
+        sockets.delete(socket)
+        socket.readyState = WebSocket.CLOSED
       },
       async disconnect(options: { readonly deviceStaysActive?: boolean } = {}) {
         sockets.delete(socket)

@@ -291,14 +291,17 @@ async fn open_verified(
     write: bool,
     create: bool,
     mode: u32,
-) -> Result<std::fs::File, ExecutorError> {
+) -> Result<(std::fs::File, std::fs::Metadata), ExecutorError> {
     let owned = target.to_owned();
-    let file = blocking(move || open_verified_blocking(&owned, write, create, mode))
-        .await
-        .map_err(|error| os_error(&error))?;
-    let metadata = file.metadata().map_err(|error| os_error(&error))?;
+    let (file, metadata) = blocking(move || {
+        let file = open_verified_blocking(&owned, write, create, mode)?;
+        let metadata = file.metadata()?;
+        Ok((file, metadata))
+    })
+    .await
+    .map_err(|error| os_error(&error))?;
     recheck(&pin_of(target, &metadata)).await?;
-    Ok(file)
+    Ok((file, metadata))
 }
 
 #[cfg(unix)]
@@ -718,19 +721,23 @@ impl FsExtended {
         parent: &Pin,
     ) -> Result<std::fs::File, ExecutorError> {
         recheck(parent).await?;
-        let file = open_verified(
+        let (file, metadata) = open_verified(
             target,
             mode == OpenMode::Replace,
             mode == OpenMode::Replace,
             0o666,
         )
         .await?;
-        let metadata = file.metadata().map_err(|error| os_error(&error))?;
         if !metadata.is_file() {
             return Err(invalid_input(format!("path `{requested}` is not a file")));
         }
         if mode == OpenMode::Replace {
-            file.set_len(0).map_err(|error| os_error(&error))?;
+            return blocking(move || {
+                file.set_len(0)?;
+                Ok(file)
+            })
+            .await
+            .map_err(|error| os_error(&error));
         }
         Ok(file)
     }
@@ -1316,17 +1323,18 @@ impl FsExtended {
     }
 
     async fn assert_tree_writable(scope: &Scope, directory: &str) -> Result<(), ExecutorError> {
-        let entries = crate::exec::fs::read_dir_entries(directory)
-            .await
-            .map_err(|error| os_error(&error))?;
-        let mut children = vec![];
-        for entry in entries {
-            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-            children.push((
-                join(directory, &[&entry.file_name().to_string_lossy()]),
-                is_dir,
-            ));
-        }
+        let dir = directory.to_owned();
+        let children = blocking(move || {
+            let mut children = vec![];
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                children.push((join(&dir, &[&entry.file_name().to_string_lossy()]), is_dir));
+            }
+            Ok(children)
+        })
+        .await
+        .map_err(|error| os_error(&error))?;
         for (child, is_dir) in children {
             scope.check_access(&child, &child, SandboxAccess::Write)?;
             if is_dir {
@@ -1342,17 +1350,18 @@ impl FsExtended {
         if !own.directory {
             return Err(outside_roots());
         }
-        let entries = crate::exec::fs::read_dir_entries(&directory)
-            .await
-            .map_err(|error| os_error(&error))?;
-        let mut children = vec![];
-        for entry in entries {
-            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-            children.push((
-                join(&directory, &[&entry.file_name().to_string_lossy()]),
-                is_dir,
-            ));
-        }
+        let dir = directory.clone();
+        let children = blocking(move || {
+            let mut children = vec![];
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                children.push((join(&dir, &[&entry.file_name().to_string_lossy()]), is_dir));
+            }
+            Ok(children)
+        })
+        .await
+        .map_err(|error| os_error(&error))?;
         for (child, is_dir) in children {
             recheck(&own).await?;
             if is_dir {
@@ -1485,16 +1494,14 @@ impl FsExtended {
     ) -> Result<(), ExecutorError> {
         let target = scope.guard(self.contained(destination, true).await)?;
         scope.check_access(&target, destination, SandboxAccess::Write)?;
-        let input = open_verified(source, false, false, 0).await?;
-        let source_metadata = input.metadata().map_err(|error| os_error(&error))?;
+        let (input, source_metadata) = open_verified(source, false, false, 0).await?;
         if !source_metadata.is_file() {
             return Err(invalid_input(
                 "fs/copy only supports regular files, directories, and symlinks",
             ));
         }
         let mode = file_mode(&source_metadata);
-        let output = open_verified(&target, true, true, mode).await?;
-        let output_metadata = output.metadata().map_err(|error| os_error(&error))?;
+        let (output, output_metadata) = open_verified(&target, true, true, mode).await?;
         if file_id(&output_metadata) == file_id(&source_metadata)
             && file_id(&source_metadata) != (0, 0)
         {
@@ -1565,16 +1572,20 @@ impl FsExtended {
         if !source_pin.directory {
             return Err(outside_roots());
         }
-        let entries = crate::exec::fs::read_dir_entries(&source)
-            .await
-            .map_err(|error| os_error(&error))?;
-        let mut children = vec![];
-        for entry in entries {
-            children.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.file_type().map_err(|error| os_error(&error))?,
-            ));
-        }
+        let source_dir = source.clone();
+        let children = blocking(move || {
+            let mut children = vec![];
+            for entry in std::fs::read_dir(&source_dir)? {
+                let entry = entry?;
+                children.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.file_type()?,
+                ));
+            }
+            Ok(children)
+        })
+        .await
+        .map_err(|error| os_error(&error))?;
         recheck(&source_pin).await?;
         for (name, kind) in children {
             let from = join(&source, &[&name]);

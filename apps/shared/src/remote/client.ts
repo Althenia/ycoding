@@ -1,4 +1,4 @@
-import { Connection } from "../protocol/v5/connection/index"
+import { Connection, remoteSettlementCodes } from "../protocol/v5/connection/index"
 import type { Options } from "../protocol/v5/connection/index"
 import {
   PeerRole,
@@ -9,7 +9,6 @@ import {
   encodeStrict,
   decodeCompatible,
   Connector_ErrorSchema,
-  Connector_Error_code,
 } from "../protocol/v5/index"
 import type { TypedPayload, Scope } from "../protocol/v5/index"
 import { remoteDescriptors, remoteEventTypes } from "./binary"
@@ -69,7 +68,7 @@ export function decodeRemoteResult(operation: string, payload: TypedPayload, sch
   const selected = payload.typeName === codec.result.schema.typeName ? codec.result : codec.errors.get(payload.typeName)
   if (!selected && payload.typeName === Connector_ErrorSchema.typeName && (!schema || schema.typeName === payload.typeName)) {
     const error = decodeCompatible(Connector_ErrorSchema, payload.payload)
-    if (error.code === Connector_Error_code.CONNECTOR_ERROR_CODE_UNKNOWN_OPERATION) return error
+    if (remoteSettlementCodes.has(error.code)) return error
   }
   if (!selected || (schema && schema.typeName !== payload.typeName))
     throw new Error("Remote result type does not match its operation")

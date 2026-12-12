@@ -404,7 +404,7 @@ async fn quotas_are_location_owned_normalized_and_best_effort_with_stale_and_par
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let openrouter_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let (stop, mut stopped) = futures_channel::oneshot::channel();
-        let worker = ycoding_core::exec::spawn({
+        let worker = ycoding_core::exec::spawn_local({
             let openrouter_mode = openrouter_mode.clone();
             async move {
                 loop {
@@ -471,8 +471,8 @@ async fn quotas_are_location_owned_normalized_and_best_effort_with_stale_and_par
         assert_eq!((first.data.status, first.data.source, first.data.stability), (1, 1, 1));
         let window = &first.data.windows.items[0];
         assert_eq!((window.used, window.limit, window.remaining), (Some(0.0), None, None));
-        let queued = rejected(client.call("providerUsage.get", location("/project"), v5::ProviderUsageGetRequest { params: v5::ProviderUsageGetRequestParams { provider_id: text("openrouter") }, query: query(Some(true)) }.encode_to_vec()).await);
-        assert_eq!(queued.type_name, v5::ServiceUnavailableError::full_name());
+        let queued: v5::ProviderUsageGetResult = success(client.call("providerUsage.get", location("/project"), v5::ProviderUsageGetRequest { params: v5::ProviderUsageGetRequestParams { provider_id: text("openrouter") }, query: query(Some(true)) }.encode_to_vec()).await);
+        assert_eq!(queued.data, first.data);
         openrouter_mode.store(1, std::sync::atomic::Ordering::SeqCst);
         quota.get(provider::Id("openrouter".into()), None, true, 101).await;
         other.get(provider::Id("openrouter".into()), None, false, 101).await;

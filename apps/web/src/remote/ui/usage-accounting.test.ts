@@ -37,8 +37,9 @@ test("prompt cost separates children and helpers and qualifies running and histo
 
 test("prompt cost lines drop parts and helpers with no cost and keep the headline, coverage and reason", () => {
   const missing = { pricedRequests: 0, unpricedRequests: 2 }
+  expect(unitCostLines({ ...unit, cost: missing, settled: true }, "Task cost (inclusive)")[0]).toBe("Task cost (inclusive) $0.00 · incomplete")
   expect(unitCostLines({ ...unit, children: missing, helpers: [{ label: "Decision", cost: missing }, { label: "Title", cost: zero }] })).toEqual(["Prompt cost $0.00 · so far · incomplete", "Main $0.00", "Title $0.00", "1 priced · 2 unpriced", "Historical attribution is partial"])
-  expect(unitCostLines({ ...unit, cost: { ...missing, provenance: "current_catalog" }, main: missing, children: missing, helpers: [{ label: "Decision", cost: missing }], reason: "" })).toEqual(["Prompt cost · so far · incomplete", "0 priced · 2 unpriced · current-catalog estimate"])
+  expect(unitCostLines({ ...unit, cost: { ...missing, provenance: "current_catalog" }, main: missing, children: missing, helpers: [{ label: "Decision", cost: missing }], reason: "" })).toEqual(["Prompt cost $0.00 · so far · incomplete", "0 priced · 2 unpriced · current-catalog estimate"])
   expect(unitCostLines({ ...unit, settled: true, complete: true, cost: zero, main: missing, children: missing, helpers: [] })).toEqual(["Prompt cost $0.00", "1 priced · 0 unpriced", "Historical attribution is partial"])
 })
 
